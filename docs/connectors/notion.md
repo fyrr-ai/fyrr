@@ -40,7 +40,7 @@ root_pages = ["11111111-2222-3333-4444-555555555555"]
 
 `root_pages` takes IDs with or without dashes. You can also paste a page link
 (needs v0.3.0), for example
-`root_pages = ["https://www.notion.so/Handbook-11111111222233334444555555555555"]`.
+`root_pages = ["https://app.notion.com/p/Handbook-11111111222233334444555555555555"]`.
 Use the page's own link. A block link selects the whole page.
 
 If a page is deleted or not shared with the integration, a content sync fails.

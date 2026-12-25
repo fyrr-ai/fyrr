@@ -43,9 +43,13 @@ team_ids = ["11111111-1111-4111-8111-111111111111"]
 and uppercase keys, or use just `team_ids = ["ENG"]` (needs v0.3.0).
 
 If a key matches no team or more than one, or two entries select the same team,
-the run fails with `linear_team_ids_invalid`. A sync also stops if a key now
-points to a different team while the old team's issues are indexed. Check the
-API key's access and use the original team's UUID or its new key.
+the run fails with `linear_team_ids_invalid`. Each sync remembers the team UUID
+for each key, even for an empty team. If the key changes hands, check the API
+key's access and use the original team's UUID or its new key.
+
+`writer check` only checks the current selection. A full sync (`--full`) resets
+the cursor, so it needs an indexed issue for each key to verify the team.
+For an empty team, run a regular sync or specify its UUID.
 
 ## Documents
 

@@ -5,6 +5,7 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime
+from itertools import chain
 from typing import Self
 
 from .. import _http
@@ -13,8 +14,8 @@ from .._http import entries
 from .._profiles import Principal
 from .._snapshot import MAX_KNOWN, Document
 from .._snapshot_http import client
-from ..arrow import Upsert
-from ..connector import ListingBatch
+from ..arrow import Upsert, document_changes
+from ..connector import ContentBatch, ListingBatch, PermissionBatch, PrincipalBatch
 from .config import KEY, UUID, Scope, Settings
 
 # Linear multiplies the cost of the nested connection by 50 issues. Keep
@@ -195,6 +196,8 @@ class Linear(DelegatedSnapshot[Settings, Scope]):
 
     _resolved: dict[str, str] | None = None
     _personal = False
+    _start: str | None = None
+    _checkpoint: str | None = None
 
     def _teams(self, api, *, check=False) -> dict[str, str]:
         scope = self.context.scope.team_ids
@@ -245,7 +248,52 @@ class Linear(DelegatedSnapshot[Settings, Scope]):
         self._known = known
         yield from super()._upserts(known, seen)
 
+    def _bind(self, pinned: dict[str, str]) -> None:
+        # Each kind gets its own cursor. Revisions also guard a fresh kind and
+        # --full, which resets the cursor even when the scope did not change.
+        saved = []
+        if self._start and self._start.startswith("linear:"):
+            saved = self._start.removeprefix("linear:").split(",")
+        verified = set()
+        for revision in chain(saved, getattr(self, "_known", {}).values()):
+            stamp, _, rest = revision.partition(":")
+            if stamp in pinned:
+                if rest.partition(":")[0] != pinned[stamp]:
+                    raise ValueError("linear_team_ids_invalid")
+                verified.add(stamp)
+        if self.context.full and verified != pinned.keys():
+            raise ValueError("linear_team_ids_invalid")
+        self._checkpoint = "linear:" + ",".join(f"{key}:{team}" for key, team in pinned.items())
+
+    def content(self, cursor: str | None) -> Iterator[ContentBatch]:
+        self._start = cursor
+        for batch in super().content(cursor):
+            if self._checkpoint:
+                cursor = self._checkpoint
+                batch = replace(batch, cursor=cursor)
+            yield batch
+        # An initially empty team has no document revision to remember it by.
+        if self._checkpoint and self._checkpoint != cursor:
+            yield ContentBatch(changes=document_changes([]), cursor=self._checkpoint)
+
+    def permissions(self, cursor: str | None) -> Iterator[PermissionBatch]:
+        self._start = cursor
+        yield from super().permissions(cursor)
+
+    def members(self, cursor: str | None) -> Iterator[PrincipalBatch]:
+        self._start = cursor
+        yield from super().members(cursor)
+
+    def split_batches(self, kind, cursor, entries, make):
+        # Size non-content batches with the cursor that will actually be sent.
+        def bound(rows, part, last):
+            batch = make(rows, part, last)
+            return replace(batch, cursor=self._checkpoint) if self._checkpoint else batch
+
+        yield from super().split_batches(kind, cursor, entries, bound)
+
     def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
+        self._start = cursor
         if any(KEY.fullmatch(team) for team in self.context.scope.team_ids):
             self._known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
         yield from super().listing(cursor)
@@ -275,15 +323,9 @@ class Linear(DelegatedSnapshot[Settings, Scope]):
         settings = self.context.settings
         with client(settings.api_endpoint, {"Authorization": settings.api_key.reveal()}) as api:
             resolved = self._teams(api)
-            # While a key still has indexed issues, its reassignment must not turn
-            # their old team into a successful empty scan or grant another team access.
             stamps = {key: hashlib.sha256(key.encode()).hexdigest() for key in resolved}
             if stamps and not self._personal:
-                pinned = {stamps[key]: team for key, team in resolved.items()}
-                for revision in getattr(self, "_known", {}).values():
-                    stamp, _, rest = revision.partition(":")
-                    if stamp in pinned and rest.partition(":")[0] != pinned[stamp]:
-                        raise ValueError("linear_team_ids_invalid")
+                self._bind({stamps[key]: team for key, team in resolved.items()})
             for selected in self.context.scope.team_ids:
                 team = resolved.get(selected, selected)
                 binding = f"{stamps[selected]}:{team}:" if selected in resolved else ""

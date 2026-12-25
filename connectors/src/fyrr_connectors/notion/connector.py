@@ -58,7 +58,9 @@ def _root(value: str) -> str:
     match = re.fullmatch(r"/(?:[a-zA-Z0-9_-]+/)?(?:[^/]+-)?([a-fA-F0-9]{32})/?", url.path)
     if (
         url.scheme != "https"
-        or not re.fullmatch(r"(?:[a-z0-9][a-z0-9-]*\.)?notion\.(?:so|site)", url.netloc.lower())
+        or not re.fullmatch(
+            r"(?:[a-z0-9][a-z0-9-]*\.)?notion\.(?:so|site)|app\.notion\.com", url.netloc.lower()
+        )
         or re.search(r"[\s\\\x00-\x1f\x7f]", value)
         or not match
         or re.search(r"[a-fA-F0-9]{32}", url.path[: match.start(1)].replace("-", ""))

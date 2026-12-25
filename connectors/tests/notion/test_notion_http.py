@@ -282,14 +282,25 @@ def test_page_links(server: FakeServer, remote: Index) -> None:
     root = ident("root")
     page_id = root.replace("-", "")
     link = f"https://www.notion.so/workspace/Příručka-{page_id}?source=copy_link#{ident('block')}"
-    scope = {"root_pages": [link, f"https://docs.notion.site/{page_id.upper()}", root]}
+    app = f"https://app.notion.com/p/Avocado-{page_id}?source=copy_link"
+    scope = {
+        "root_pages": [
+            link,
+            app,
+            f"https://app.notion.com/p/{page_id}",
+            f"https://docs.notion.site/{page_id.upper()}",
+            root,
+        ]
+    }
     assert check_source("notion", remote.settings, scope) == {"t": "done", "count": 1}
     assert len(server.world.requests) == 1
     server.world.page("plan", "root", blocks=[block("paragraph", "Ship it.")])
-    remote.roots = [link]
+    remote.roots = [app]
     assert remote.sync()["plan"]["root_id"] == ident("plan")
     assert remote.listing() == ["plan", "root"]
     for bad in (
+        f"https://app.notion.com.evil.example/p/{page_id}",
+        f"https://evil.notion.com/p/{page_id}",
         f"https://notion.so.example/Secret-{page_id}",
         f"https://user@notion.so/{page_id}",
         f"https://notion.so/{page_id}/Secret-{page_id}",

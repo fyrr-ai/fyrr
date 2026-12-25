@@ -68,32 +68,43 @@ def test_key_check_and_listing(linear):
         run("content", teams(TEAM), page(ISSUE), teams=["ENG"])
 
 
-def test_key_binds_reader_proofs_and_later_scans_to_team_id(linear, monkeypatch):
+@pytest.fixture
+def keyed(linear, monkeypatch):
     _, calls, settings, replies = linear
     monkeypatch.setenv("FYRR_PERSONAL", "personal")
     settings["profiles"] = [{"user_id": "reader", "api_key": {"env": "FYRR_PERSONAL"}}]
-    source = {
-        "source_id": "eng",
-        "provider": "linear",
-        "permissions": "sync",
-        "scope": {"team_ids": ["ENG"]},
-        "settings": settings,
-        "limits": asdict(testkit.DEFAULT_LIMITS),
-    }
-    replies.extend([teams(TEAM), issues()])
-    [batch] = runtime.open_connector(source).content(None)
-    [row] = batch.changes.to_pylist()
-    known = [(row["root_id"], row["source_revision"])]
-    assert "ENG" not in row["source_revision"]
+    source = dict(
+        source_id="eng",
+        provider="linear",
+        permissions="sync",
+        settings=settings,
+        scope={"team_ids": ["ENG"]},
+        limits=asdict(testkit.DEFAULT_LIMITS),
+    )
+    known = {}
 
-    def scan():
-        pages = iter([known])
+    def scan(**options):
+        pages = iter([list(known.items())])
         return runtime.open_connector(
-            source, revision_view=(lambda _: dict(known), lambda: next(pages, []))
+            source | options, revision_view=(lambda _: known, lambda: next(pages, []))
         )
+
+    return calls, replies, known, scan
+
+
+def test_key_binds_reader_proofs_and_later_scans_to_team_id(keyed):
+    calls, replies, known, scan = keyed
+    replies.extend([teams(TEAM), issues()])
+    [batch] = scan().content(None)
+    [row] = batch.changes.to_pylist()
+    known[row["root_id"]] = row["source_revision"]
+    assert "ENG" not in row["source_revision"]
 
     replies.extend([teams(TEAM), issues()])
     assert not list(scan().content(batch.cursor))
+    replies.extend([teams(TEAM), issues()])
+    [reset] = scan(full=True).content(None)
+    assert reset.cursor == batch.cursor and not reset.changes.num_rows
     for kind in ("permissions", "members"):
         calls.clear()
         replies.extend([teams(TEAM), issues(), issues()] * 2)
@@ -112,3 +123,48 @@ def test_key_binds_reader_proofs_and_later_scans_to_team_id(linear, monkeypatch)
             replies.append(changed)
             with pytest.raises(ValueError, match=r"^linear_team_ids_invalid$"):
                 next(scan().run(kind, None))
+
+
+@pytest.mark.parametrize("initial", ["empty", "pending", "committed"])
+def test_empty_team_keeps_its_identity(keyed, initial):
+    calls, replies, known, scan = keyed
+    empty = page()
+    empty["data"]["team"]["key"] = "ENG"
+    cursor = None
+    if initial != "empty":
+        replies.extend([teams(TEAM), issues()])
+        [batch] = scan().content(None)
+        [row] = batch.changes.to_pylist()
+        known[row["root_id"]] = row["source_revision"]
+        cursor = batch.cursor
+    replies.extend([teams(TEAM), empty] * (2 if known else 1))
+    [content] = scan().content(cursor)
+    if known:
+        [change] = content.changes.to_pylist()
+        assert change["op"] == "delete"
+        # Pending deletes mask the last revision. It stays absent after commit.
+        known.clear()
+        if initial == "committed":
+            # A complete, unchanged rescan must not discard the saved binding.
+            replies.extend([teams(TEAM), empty])
+            assert not list(scan().content(content.cursor))
+    else:
+        assert not content.changes.num_rows
+    replies.extend([teams(TEAM), empty] * 2)
+    [listing] = scan().listing(None)
+    cursors = {"content": content.cursor, "reconcile": listing.cursor}
+    for kind in ("permissions", "members"):
+        replies.extend([teams(TEAM), empty, empty] * 2)
+        [batch] = scan().run(kind, None)
+        cursors[kind] = batch.cursor
+
+    for kind, saved in cursors.items():
+        assert "ENG" not in saved
+        calls.clear()
+        replies.append(teams(OTHER))
+        with pytest.raises(ValueError, match=r"^linear_team_ids_invalid$"):
+            list(scan().run(kind, saved))
+        assert len(calls) == 1 and "issues" not in calls[0][2]["query"]
+    replies.append(teams(OTHER))
+    with pytest.raises(ValueError, match=r"^linear_team_ids_invalid$"):
+        list(scan(full=True).content(None))
