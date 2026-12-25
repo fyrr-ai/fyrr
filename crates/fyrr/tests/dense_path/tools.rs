@@ -2107,14 +2107,15 @@ async fn tools_mcp_follows_a_private_folder_on_storage() {
     }
     let outside = sandbox.input("outside.md", "excluded");
     symlink(outside, notes.join("link.md")).unwrap();
-    let open = |log: Option<&Path>| {
+    let command = |root: &Path| {
         let mut cmd = common::fyrr();
         cmd.arg("mcp")
-            .arg(&notes)
+            .arg(root)
             .env("HOME", &home)
             .env_remove("XDG_STATE_HOME");
-        Mcp::spawn(&mut cmd, log)
+        cmd
     };
+    let open = |log: Option<&Path>| Mcp::spawn(&mut command(&notes), log);
     let chmod = |path: &std::path::Path, mode| {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     };
@@ -2136,15 +2137,18 @@ async fn tools_mcp_follows_a_private_folder_on_storage() {
     assert_eq!(notice["retryable"], true);
     assert!(notice["message"].as_str().unwrap().contains("indexing"));
     let mut second = open(None);
-    if denied {
-        chmod(&notes, 0);
+    let wait_failed = |client: &mut Mcp| {
         wait_until(
-            "folder scan failure reported to another session",
+            "folder scan failure",
             Duration::from_secs(30),
             Duration::from_millis(250),
             || {
-                let error = second.call("search", json!({"query":"hello"}));
+                let error = client.call("search", json!({"query":"outside"}));
                 let notice = &error["structuredContent"];
+                assert!(
+                    notice["hits"].as_array().is_none_or(Vec::is_empty),
+                    "{error}"
+                );
                 if notice["retryable"] == true
                     && notice["message"]
                         .as_str()
@@ -2156,6 +2160,10 @@ async fn tools_mcp_follows_a_private_folder_on_storage() {
                 }
             },
         );
+    };
+    if denied {
+        chmod(&notes, 0);
+        wait_failed(&mut second);
         chmod(&notes, 0o700);
     }
     let note = notes.join("čaj.md");
@@ -2294,7 +2302,19 @@ async fn tools_mcp_follows_a_private_folder_on_storage() {
         chmod(&note, 0o600);
         wait(&mut second, "updated", 1);
     }
-    fs::remove_file(note).unwrap();
+    let original = home.join("original");
+    let other = home.join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("new.md"), "outside").unwrap();
+    fs::rename(&notes, &original).unwrap();
+    symlink(&other, &notes).unwrap();
+    wait_failed(&mut second);
+    fs::remove_file(&notes).unwrap();
+    fs::rename(&original, &notes).unwrap();
+    wait(&mut second, "updated", 1);
+    wait(&mut second, "outside", 0);
+
+    fs::remove_file(&note).unwrap();
     wait(&mut second, "updated", 0);
     second.finish(true);
     let mut restarted = open(None);
@@ -2305,5 +2325,25 @@ async fn tools_mcp_follows_a_private_folder_on_storage() {
         fs::metadata(state.join("key")).unwrap().modified().unwrap(),
         key.modified().unwrap()
     );
+    fs::write(&note, "restored").unwrap();
+    wait(&mut restarted, "restored", 1);
     restarted.finish(false);
+
+    // A missing interpreter must surface both before the first publication
+    // and after an offline deletion in a previously indexed folder.
+    fs::remove_file(&note).unwrap();
+    let fresh = home.join("fresh");
+    fs::create_dir(&fresh).unwrap();
+    for root in [&fresh, &notes] {
+        let mut client = Mcp::spawn(command(root).env("VIRTUAL_ENV", home.join("missing")), None);
+        wait_failed(&mut client);
+        let refused = fetch_note(&mut client);
+        assert!(
+            refused["structuredContent"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("scan failed")
+        );
+        client.finish(false);
+    }
 }

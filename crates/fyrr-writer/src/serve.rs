@@ -17,27 +17,35 @@ use std::time::{Duration, Instant};
 /// until a later commit has drained them, including after a worker takeover.
 #[derive(Debug)]
 struct FolderRecovery {
-    root: PathBuf,
+    root: crate::folder::Root,
     marker: PathBuf,
     scanned: std::sync::Mutex<Option<Instant>>,
 }
 
 impl FolderRecovery {
-    fn observe(&self, report: &crate::sync::PreparedReport) {
+    fn observe(&self, report: Option<&crate::sync::PreparedReport>) {
         let mut scanned = self
             .scanned
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((_, cause)) = report.failure() {
-            if cause.is_some_and(|c| c.as_str() == "source_unavailable") {
-                *scanned = None;
-                let _ = std::fs::File::create_new(&self.marker);
-            }
-        } else if report.kinds.iter().flatten().any(|k| {
-            k.kind == fyrr_core::connector::SyncKind::Content
-                && k.stats.is_some()
-                && k.skipped.is_none()
-        }) && self.marker.exists()
+        // A busy lease means another scan owns the cursor. Every other
+        // failure, including a worker without a report, blocks cached reads.
+        if report.is_none_or(|r| {
+            r.error
+                .into_iter()
+                .chain(r.kinds.iter().flatten().filter_map(|k| k.error))
+                .any(|error| error != WriterError::SyncBusy)
+        }) {
+            *scanned = None;
+            let _ = std::fs::File::create_new(&self.marker);
+        } else if let Some(report) = report
+            && !report.failed()
+            && report.kinds.iter().flatten().any(|k| {
+                k.kind == fyrr_core::connector::SyncKind::Content
+                    && k.stats.is_some()
+                    && k.skipped.is_none()
+            })
+            && self.marker.exists()
         {
             scanned.get_or_insert_with(Instant::now);
         }
@@ -51,7 +59,7 @@ impl namespace::Observer for FolderRecovery {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if scanned.is_some_and(|at| at <= began)
-            && crate::folder::readable(&self.root)
+            && self.root.readable()
             && std::fs::remove_file(&self.marker).is_ok()
         {
             *scanned = None;
@@ -66,7 +74,7 @@ pub(crate) async fn run(
     path: &Path,
     jobs: usize,
     timeout: Duration,
-    client: Option<(tokio_util::sync::CancellationToken, &Path)>,
+    client: Option<(tokio_util::sync::CancellationToken, &crate::folder::Root)>,
 ) -> Result<serde_json::Value> {
     if jobs == 0 || timeout.is_zero() {
         return Err(WriterError::ConfigInvalid);
@@ -81,7 +89,7 @@ pub(crate) async fn run(
     let (requested, requested_admin) = (stop.clone(), stop_admin.clone());
     let recovery = client.as_ref().map(|(_, root)| {
         Arc::new(FolderRecovery {
-            root: root.to_path_buf(),
+            root: (*root).clone(),
             marker: path.with_extension("failed"),
             scanned: Default::default(),
         })
@@ -161,7 +169,7 @@ pub(crate) async fn run(
                 &stopped,
                 &heads,
                 |i, report| {
-                    if let Some(reads) = &mut reads {
+                    if let (Some(reads), Some(report)) = (&mut reads, report) {
                         reads.observe(i, report, fyrr_core::clock::now());
                     }
                     if let Some(folder) = &folder {

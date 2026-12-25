@@ -103,7 +103,7 @@ pub(super) fn run(
     timeout: Duration,
     stopped: &AtomicBool,
     observed: &AtomicU64,
-    mut observe: impl FnMut(usize, &crate::sync::PreparedReport),
+    mut observe: impl FnMut(usize, Option<&crate::sync::PreparedReport>),
 ) -> impl Iterator<Item = Running> {
     let memory = config.writer.worker_memory_max_bytes.as_u64();
     let embedding_cap = config.embedding.spend.as_ref().map(|s| s.limit_microusd);
@@ -142,9 +142,7 @@ pub(super) fn run(
                     _ => None,
                 };
                 let report = line.and_then(|line| crate::sync::prepared_report(&source.id, line));
-                if let Some(report) = &report {
-                    observe(*i, report);
-                }
+                observe(*i, report.as_ref());
                 schedules[*i].finish(source, now, result, report.is_some());
                 false
             }
@@ -180,6 +178,7 @@ pub(super) fn run(
                 }
                 Err(_) => {
                     schedule.report_failure(true);
+                    observe(i, None);
                     let retry = now + TimeDelta::seconds(1);
                     schedule.due = Due::At(retry);
                     failed_worker(

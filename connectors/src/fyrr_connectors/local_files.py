@@ -54,9 +54,10 @@ class LocalFilesSettings(ConfigModel):
         default=False,
     )
 
-    personal_folder: bool = setting(
-        description="Mirror readable files even when none remain, ignoring case in exclusions",
-        default=False,
+    personal_folder: str = setting(
+        description="Device and inode of the private MCP folder to mirror, separated by a colon",
+        default="",
+        pattern=r"^([0-9]+:[0-9]+)?$",
     )
     profiles: list[LocalProfile] = setting(
         description="Local accounts to check for effective access in sync mode",
@@ -338,11 +339,24 @@ def _markdown(
     return title, sections or [Section(text=text)]
 
 
+def _personal_root(base: Path, expected: str) -> int:
+    """Check the directory we actually opened, including search permission."""
+    handle = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.stat(".", dir_fd=handle)
+        if f"{info.st_dev}:{info.st_ino}" != expected:
+            raise OSError("folder replaced")
+        return handle
+    except OSError:
+        os.close(handle)
+        raise
+
+
 def _walk(
     base: Path,
     skip_dir: Callable[[tuple[str, ...]], bool] | None = None,
     *,
-    skip_denied: bool = False,
+    personal: str = "",
 ) -> Iterator[Path]:
     """The regular files beneath `base`, in name order, a directory's own files
     before its subdirectories. Links are not followed, not even a directory
@@ -357,13 +371,16 @@ def _walk(
         directory, rel_parts = stack.pop()
         try:
             flags = os.O_RDONLY | os.O_DIRECTORY
-            handle = os.open(directory, flags if directory is base else flags | os.O_NOFOLLOW)
+            if personal and directory is base:
+                handle = _personal_root(directory, personal)
+            else:
+                handle = os.open(directory, flags if directory is base else flags | os.O_NOFOLLOW)
         except OSError as error:
             gone = isinstance(error, FileNotFoundError | NotADirectoryError)
             if directory is not base and (
                 gone
                 or error.errno == errno.ELOOP
-                or (skip_denied and isinstance(error, PermissionError))
+                or (personal and isinstance(error, PermissionError))
             ):
                 continue
             raise ValueError("source_unavailable") from error
@@ -384,10 +401,10 @@ def _walk(
                     except FileNotFoundError:
                         continue
                     except PermissionError:
-                        if not skip_denied:
+                        if not personal:
                             raise
         except OSError as error:
-            if skip_denied and directory is not base and isinstance(error, PermissionError):
+            if personal and directory is not base and isinstance(error, PermissionError):
                 continue
             raise ValueError("source_unavailable") from error
         finally:
@@ -429,7 +446,7 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
         for index, directory in enumerate(scope.paths):
             base = Path(directory)
             if personal:
-                walked = _walk(base, skip_dir, skip_denied=True)
+                walked = _walk(base, skip_dir, personal=personal)
             else:
                 walked = _walk(base, skip_dir) if excludes else _walk(base)
             for path in walked:
@@ -454,10 +471,11 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
         personal = self.context.settings.personal_folder
         for index, directory in enumerate(self.context.scope.paths):
             try:
-                # Opening "/." also checks search permission on the root. A
-                # failed read must never authorize deleting the whole index.
-                with os.scandir(os.path.join(directory, ".") if personal else directory) as entries:
-                    if next(entries, None) is not None or personal:
+                if personal:
+                    os.close(_personal_root(Path(directory), personal))
+                    continue
+                with os.scandir(directory) as entries:
+                    if next(entries, None) is not None:
                         continue
             except OSError as error:
                 if personal:
@@ -496,7 +514,9 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
 
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
         batcher = ContentBatcher(self.context.limits, max_rows=256)
-        changes = self._content(cursor, batcher, skip_denied=self.context.settings.personal_folder)
+        changes = self._content(
+            cursor, batcher, skip_denied=bool(self.context.settings.personal_folder)
+        )
         yield from _scan_batches(changes, batcher, cursor)
 
     def _content(
@@ -573,7 +593,7 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                         settings.metadata,
                         settings.markdown_sections,
                         readers,
-                        sync=self.context.permissions == "sync",
+                        sync=skip_denied or self.context.permissions == "sync",
                     )
                 except FileNotFoundError:
                     continue
@@ -651,7 +671,7 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
             for root, path in self._files():
                 if self.context.settings.personal_folder:
                     try:
-                        os.close(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW))
+                        os.close(_local_probe._open(str(path), os.O_RDONLY))
                     except (FileNotFoundError, PermissionError):
                         continue
                 found.add(root)

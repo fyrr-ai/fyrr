@@ -30,14 +30,36 @@ fn publish(path: &Path, contents: &str) -> io::Result<()> {
     fs::rename(temp, path)
 }
 
-// Opening "/." requires search permission as well as a readable directory.
-pub(crate) fn readable(root: &Path) -> bool {
-    fs::read_dir(root.join("."))
-        .and_then(|mut entries| entries.next().transpose())
-        .is_ok()
+#[derive(Clone, Debug)]
+pub(crate) struct Root {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
 }
 
-fn setup(folder: &Path, home: &Path, include: bool) -> io::Result<(PathBuf, File, String)> {
+impl Root {
+    fn open(path: &Path) -> Option<Self> {
+        let path = path.canonicalize().ok()?;
+        let meta = path.symlink_metadata().ok()?;
+        (meta.is_dir() && path.to_str().is_some()).then(|| Self {
+            path,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+
+    pub(crate) fn readable(&self) -> bool {
+        self.path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && (m.dev(), m.ino()) == (self.dev, self.ino))
+            && fs::read_dir(self.path.join(".")) // Also require search permission.
+                .and_then(|mut entries| entries.next().transpose())
+                .is_ok()
+    }
+}
+
+fn setup(root: &Root, home: &Path, include: bool) -> io::Result<(PathBuf, File, String)> {
+    let folder = &root.path;
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -50,8 +72,7 @@ fn setup(folder: &Path, home: &Path, include: bool) -> io::Result<(PathBuf, File
     }
     // Bind mounts of different folders can all be named /data. A session with
     // exclusions must never open a publication made with them switched off.
-    let meta = folder.metadata()?;
-    let id = digest_json(&(folder, meta.dev(), meta.ino(), include), Json::Compact);
+    let id = digest_json(&(folder, root.dev, root.ino, include), Json::Compact);
     let state = base.join(id.trim_start_matches("sha256:"));
     private_directory(&state)?;
     let directory = File::open(&state)?;
@@ -115,11 +136,13 @@ permissions = "fixed"
 readers = ["usr:me"]
 intervals.content = "2s"
 settings.metadata = true
-settings.personal_folder = true
+settings.personal_folder = "{}:{}"
 scope.paths = [{}]
 scope.exclude = {}
 "#,
         json!(state.join("mirror")),
+        root.dev,
+        root.ino,
         json!(folder),
         json!(excludes)
     );
@@ -128,7 +151,7 @@ scope.exclude = {}
         publish(&path, &text)?;
     }
     // A previous publication can open before the first worker reports.
-    if !readable(folder) {
+    if !root.readable() {
         publish(&path.with_extension("failed"), "")?;
     }
     directory.sync_all()?;
@@ -142,15 +165,11 @@ pub fn run(folder: &Path, allow_broad: bool, include: bool) -> ExitCode {
         eprintln!("error: set HOME to your home directory");
         return invalid;
     };
-    let Some(folder) = folder
-        .canonicalize()
-        .ok()
-        .filter(|p| p.is_dir() && p.to_str().is_some())
-    else {
+    let Some(folder) = Root::open(folder) else {
         eprintln!("error: choose an existing, readable folder with a UTF-8 path");
         return invalid;
     };
-    if !allow_broad && home.starts_with(&folder) {
+    if !allow_broad && home.starts_with(&folder.path) {
         eprintln!(
             "error: choose a smaller folder or pass --allow-broad to index your home directory or its parents"
         );
@@ -192,7 +211,7 @@ async fn session(
     loaded: &LoadedConfig,
     path: &Path,
     lock: File,
-    folder: &Path,
+    folder: &Root,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate())?;
