@@ -214,6 +214,30 @@ def test_oversized_aggregate_stops_accumulating_and_continues(github, index):
     assert reads and all(int(params["page"]) == 1 for params in reads)
 
 
+def test_a_failed_blob_keeps_only_files_the_repository_confirms(github, index):
+    github.branch(1, {"a.md": "Old."})
+    index.sync()
+    commit = github.branch(1, {"a.md": "\n", "b č.md": "Přehled.", "c.md": "Later."})
+    github.fail(REPO + "/git/blobs/" + github.commits[commit]["c.md"], 403)
+    # The first check after the blob failure cannot confirm the repository.
+    github.after(
+        lambda _, path, params: path == REPO + "/commits" and params["path"] == "b č.md",
+        lambda: github.fail("/repositories/1", 404),
+    )
+    with pytest.raises(ApiError, match="github_http_403"):
+        index.sync()
+    assert set(index.published) == {file_root("a.md")}
+    github._faults.clear()
+    github.fail(REPO + "/git/blobs/" + github.commits[commit]["c.md"], 403)
+    with pytest.raises(ApiError, match="github_http_403"):
+        index.sync()
+    assert set(index.published) == {file_root("a.md"), file_root("b č.md")}
+    assert {root: row["op"] for root, row in index.sync().items()} == {
+        file_root("a.md"): "delete",
+        file_root("c.md"): "upsert",
+    }
+
+
 def test_changed_files_request_count(github, index):
     files = {f"file-{number}.md": "Prose." for number in range(10)} | {"empty.md": ""}
     github.branch(1, files)
