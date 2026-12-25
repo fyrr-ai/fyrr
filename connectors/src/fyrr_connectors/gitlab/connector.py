@@ -169,6 +169,7 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
         page = 1
         seen: set[int | str] = set()
         tree = path.endswith("/repository/tree")
+        branches = path.endswith("/repository/branches")
         totals: dict[str, int] = {}
         # New issues and merge requests join at the end. Members have no such order.
         grows = params.get("order_by") == "created_at"
@@ -191,9 +192,16 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
             # Reject overlaps even when one copy was filtered out as confidential.
             for item in items:
                 # Paths are unique in a tree. Two paths can have the same blob ID.
-                identity = tree_path(item) if tree else item.get("id")
-                if not tree and (type(identity) is not int or not 0 < identity < 1 << 63):
-                    raise ValueError("gitlab_identity_invalid")
+                if tree:
+                    identity = tree_path(item)
+                elif branches:
+                    identity = item.get("name")
+                    if not isinstance(identity, str) or not identity.strip():
+                        raise ValueError("gitlab_branch_invalid")
+                else:
+                    identity = item.get("id")
+                    if type(identity) is not int or not 0 < identity < 1 << 63:
+                        raise ValueError("gitlab_identity_invalid")
                 if identity in seen or len(seen) >= _http.MAX_ENTRIES:
                     raise ValueError("gitlab_identity_invalid")
                 seen.add(identity)

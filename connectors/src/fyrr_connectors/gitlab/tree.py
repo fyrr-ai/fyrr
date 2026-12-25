@@ -47,6 +47,11 @@ class File(Document):
     api: _Client
     repository: str
 
+    def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
+        # Keep the digest but discard the synthetic path and blob section. Only
+        # materialize() has the file bytes to which the document limit applies.
+        return replace(super().upsert(readers, limit), sections=[Section(text="")])
+
     def materialize(self, change: Upsert, limit: int) -> Upsert:
         try:
             data = _raw(self.api, f"{self.repository}/blobs/{self.text}/raw", limit)
@@ -96,8 +101,21 @@ def files(api, info: dict, project: str, scope: Scope, items) -> Iterator[File]:
         raise ValueError("gitlab_branch_invalid")
     repository = f"/api/v4/projects/{info['id']}/repository"
 
-    def head() -> str:
-        body = api.get(repository + "/branches/" + quote(branch, safe=""), params={})
+    def head() -> str | None:
+        try:
+            body = api.get(repository + "/branches/" + quote(branch, safe=""), params={})
+        except ValueError as error:
+            if (
+                scope.group_id is None
+                or scope.branch is None
+                or getattr(error, "status", None) != 404
+            ):
+                raise
+            # Only a complete listing can confirm absence. Compare literal names
+            # so that GitLab's search syntax cannot change which branch we check.
+            if any(item["name"] == branch for item in items(api, repository + "/branches")):
+                raise
+            return None
         if (
             not isinstance(body, dict)
             or body.get("name") != branch
@@ -107,6 +125,8 @@ def files(api, info: dict, project: str, scope: Scope, items) -> Iterator[File]:
         return _sha(body["commit"].get("id"))
 
     commit = consistent_read(head, error="gitlab_branch_unstable")
+    if commit is None:
+        return
     for entry in items(api, repository + "/tree", recursive="true", ref=commit):
         path, blob = entry["path"], entry["id"]
         if (

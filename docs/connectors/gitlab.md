@@ -73,16 +73,23 @@ Set `code = true` to read source files such as `.py`, `.rs`, `.ts` and `.yaml`.
 Both options are off by default.
 
 fyrr follows each project's default branch. To follow the same named branch in
-every project, add `branch = "release"`. A missing branch fails the scan. Check
-the name or remove the setting to use each default branch.
+every project, add `branch = "release"`. An empty repository contributes only
+issues and merge requests.
+
+- With `group_id`, fyrr skips a project's files when the complete branch list
+  confirms the named branch is missing. It still reads the other projects.
+- With `project_id`, a missing branch fails the scan. Check the name or remove
+  the setting to use the default branch.
 
 Each file is one `gitlab-file` document. Its title is the path and its link opens
 the file on the branch. Markdown splits at headings outside code fences. Other
 files have one section. Empty files, symbolic links and submodules are skipped.
 
 Each scan lists the files at one commit per project, even after a force push.
-A push downloads only new or changed files. A rename adds the new path. Two
-complete scans must miss the old path before fyrr removes it.
+fyrr skips downloads for unchanged files it has indexed. It retries rejected
+files on each content scan, including whitespace-only, invalid UTF-8 and
+oversized files. A rename adds the new path. Two complete scans must miss
+the old path before fyrr removes it.
 
 ## Issues and merge requests
 
@@ -104,9 +111,12 @@ A source can have up to 100,000 documents. A page lists up to 100 entries.
 A repository tree can have up to 100,000 entries, including directories.
 Files must be UTF-8 and fit both `writer.document_max_bytes` and the 16 MiB download limit.
 
-A group scan (needs v0.3.0) can make up to 10,000 API requests. This covers about 4,970
+A scan can make up to 10,000 API requests. This covers about 4,970
 projects if each needs one page of issues and one page of merge requests. Extra pages,
 project details, branch checks, file downloads and retries reduce that number.
+If downloads push a scan over the limit, the run fails but keeps the files already
+indexed. Subsequent runs skip those downloads and can finish the initial import.
+If listing alone exceeds the limit, split the source into smaller groups.
 
 ## Synchronized access
 
