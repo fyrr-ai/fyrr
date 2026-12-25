@@ -20,7 +20,7 @@ def _mtime(fd: int) -> datetime | None:
 def _open(path: str, flags: int, *, root: tuple[Path, int] | None = None) -> int:
     # Traverse under this account without following replaced components. The
     # standalone permissions probe always starts at / after dropping credentials.
-    search = getattr(os, "O_PATH", getattr(os, "O_SEARCH", 0)) | os.O_DIRECTORY | os.O_NOFOLLOW
+    search = os.O_DIRECTORY | os.O_NOFOLLOW
     if root is None:
         relative = Path(path).absolute().relative_to("/")
         directory = os.open("/", search)

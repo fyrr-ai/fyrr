@@ -920,13 +920,16 @@ def test_kernel_read_requires_the_published_file_and_configured_uid(monkeypatch,
     with pytest.raises(ConfigError, match="duplicate user ID"):
         LocalFilesSettings.parse({"profiles": [profile, profile]})
     with tempfile.TemporaryDirectory(dir="/tmp") as name:
-        base = Path(name)
+        parent = Path(name)
+        parent.chmod(0o755)
+        base = parent / "notes"
+        base.mkdir()
         base.chmod(0o755)
         file = base / "Žluťoučký %.md"
         file.write_text("# Notes\nFirst revision")
         file.chmod(0o644)
         (base / "invalid.txt").write_bytes(b"\xff")
-        scope = {"paths": [name]}
+        scope = {"paths": [str(base)]}
 
         def run(kind, readers=()):
             result = testkit.run_sync(
@@ -973,6 +976,12 @@ def test_kernel_read_requires_the_published_file_and_configured_uid(monkeypatch,
         assert first_grants[file.name][1].startswith(f"fyrr:proof:v1:{file_rev}:")
         assert first_grants["invalid.txt"][0] == ()
         none = {file.name: (), "invalid.txt": ()}
+        # Account probes start at / and require read permission on every ancestor.
+        parent.chmod(0o311)
+        try:
+            assert {k: v[0] for k, v in grants().items()} == none
+        finally:
+            parent.chmod(0o755)
         with monkeypatch.context() as patch:
             script = tmp_path / "probe.py"
             patch.setattr(_local_probe, "__file__", str(script))

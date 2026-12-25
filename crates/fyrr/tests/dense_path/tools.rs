@@ -2252,16 +2252,20 @@ async fn tools_mcp_follows_a_private_folder_on_storage() {
     .await
     .unwrap();
     let log = home.join("busy.log");
-    let mut second = open(Some(&log));
-    wait_until(
-        "content lease contention",
-        Duration::from_secs(30),
-        Duration::from_millis(100),
-        || {
-            let text = fs::read_to_string(&log).unwrap();
-            text.contains("code=sync_busy").then_some(()).ok_or(text)
-        },
-    );
+    let open_busy = || {
+        let client = open(Some(&log));
+        wait_until(
+            "content lease contention",
+            Duration::from_secs(30),
+            Duration::from_millis(100),
+            || {
+                let text = fs::read_to_string(&log).unwrap();
+                text.contains("code=sync_busy").then_some(()).ok_or(text)
+            },
+        );
+        client
+    };
+    let mut second = open_busy();
     assert!(!marker.exists());
     wait(&mut second, "updated", 1);
     assert!(
@@ -2269,7 +2273,60 @@ async fn tools_mcp_follows_a_private_folder_on_storage() {
             .to_string()
             .contains("updated")
     );
+    second.finish(false);
+
+    // Keep the content lease busy across a shutdown that has to stop its
+    // worker. The same contention must now keep the cached note hidden.
+    let python = home.join("stalled/bin/python");
+    fs::create_dir_all(python.parent().unwrap()).unwrap();
+    fs::write(&python, "#!/bin/sh\n: > \"$0.started\"\nexec sleep 30\n").unwrap();
+    chmod(&python, 0o755);
+    let stalled = Mcp::spawn(
+        command(&notes).env("VIRTUAL_ENV", home.join("stalled")),
+        None,
+    );
+    wait_until(
+        "stalled folder worker",
+        Duration::from_secs(20),
+        Duration::from_millis(50),
+        || {
+            python
+                .with_extension("started")
+                .exists()
+                .then_some(())
+                .ok_or("not started")
+        },
+    );
+    stalled.finish(false);
+    fs::remove_file(&note).unwrap();
+    let mut second = open_busy();
+    let refused = fetch_note(&mut second);
+    assert!(
+        refused["structuredContent"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("scan failed")),
+        "{refused}"
+    );
     lease.release().await.unwrap();
+    let wait_recovered = |client: &mut Mcp| {
+        // The first successful fetch after recovery must already see the deletion.
+        wait_until(
+            "recovered folder publication",
+            Duration::from_secs(30),
+            Duration::from_millis(25),
+            || {
+                let fetched = fetch_note(client);
+                if fetched["isError"] == true {
+                    return Err(fetched);
+                }
+                assert_eq!(body(fetched)["documents"], json!([]));
+                Ok(())
+            },
+        );
+    };
+    wait_recovered(&mut second);
+    fs::write(&note, "updated").unwrap();
+    wait(&mut second, "updated", 1);
 
     if denied {
         second.finish(false);
@@ -2285,20 +2342,7 @@ async fn tools_mcp_follows_a_private_folder_on_storage() {
             "{refused}"
         );
         chmod(&notes, 0o700);
-        // The first successful fetch after recovery must already see the deletion.
-        wait_until(
-            "recovered folder publication",
-            Duration::from_secs(30),
-            Duration::from_millis(25),
-            || {
-                let fetched = fetch_note(&mut second);
-                if fetched["isError"] == true {
-                    return Err(fetched);
-                }
-                assert_eq!(body(fetched)["documents"], json!([]));
-                Ok(())
-            },
-        );
+        wait_recovered(&mut second);
         chmod(&note, 0o600);
         wait(&mut second, "updated", 1);
     }

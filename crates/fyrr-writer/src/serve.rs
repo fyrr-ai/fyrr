@@ -180,14 +180,26 @@ pub(crate) async fn run(
                     }
                 },
             );
-            if folder.is_some() {
-                // Let the one local scan release its cursor lease so the next
-                // session can resume immediately. Never wait out a stuck read.
-                let until = std::time::Instant::now() + Duration::from_secs(2);
+            if let Some(folder) = &folder {
+                // Let the local scan release its lease. Record a missing report
+                // before dropping the worker so its leftover lease cannot be
+                // mistaken for healthy contention on restart.
+                let until = Instant::now() + Duration::from_secs(2);
                 for mut worker in running {
-                    while std::time::Instant::now() < until && matches!(worker.poll(), Ok(None)) {
-                        std::thread::sleep(crate::worker::POLL);
-                    }
+                    let report = loop {
+                        match worker.poll() {
+                            Ok(None) if Instant::now() < until => {
+                                std::thread::sleep(crate::worker::POLL);
+                            }
+                            Ok(Some(outcome)) => {
+                                break outcome
+                                    .result_line()
+                                    .and_then(|line| crate::sync::prepared_report("folder", line));
+                            }
+                            _ => break None,
+                        }
+                    };
+                    folder.observe(report.as_ref());
                 }
             }
         })
