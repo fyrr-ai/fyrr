@@ -62,7 +62,7 @@ def _field(parent: Element, name: str) -> str:
     return (fields[0].text or "") if fields else ""
 
 
-def _objects(api, scope: Scope) -> Iterator[tuple[str, str, int]]:
+def _objects(api, scope: Scope, listed) -> Iterator[tuple[str, str, int]]:
     params = {"list-type": "2", "prefix": scope.prefix}
     previous = ""
     seen: set[str] = set()
@@ -96,6 +96,7 @@ def _objects(api, scope: Scope) -> Iterator[tuple[str, str, int]]:
             or token != token.strip()
         ):
             raise ValueError("s3_page_invalid")
+        listed(len(items))
         for item in items:
             key = _field(item, ns + "Key")
             etag = _field(item, ns + "ETag")
@@ -158,7 +159,7 @@ class S3(DelegatedSnapshot[Settings, Scope]):
             require_documents()
         with client(self.context.settings.api_endpoint, {"Accept-Encoding": "identity"}) as api:
             api.session.auth = _auth(self.context.settings)
-            for key, etag, size in _objects(api, scope):
+            for key, etag, size in _objects(api, scope, self._listed):
                 path = f"/{scope.bucket}/{quote(key)}"
                 text = _text(api, key, path, etag, size, self.context.limits.document_max_bytes)
                 if not text.strip():

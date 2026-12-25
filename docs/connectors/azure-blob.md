@@ -59,6 +59,9 @@ is.
 The ID is `azure-blob:` and the SHA-256 digest of the blob's URL. Renaming a blob or
 moving it to another account makes a new one.
 
+A mistyped prefix that matches nothing fails the sync and deletes nothing: see
+[An empty folder or prefix](README.md#an-empty-folder-or-prefix).
+
 ## PDF and Office files
 
 Set `include_documents = true` under `[sources.scope]` and install the extra

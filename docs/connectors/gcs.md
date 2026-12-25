@@ -53,6 +53,9 @@ is.
 The ID is made from the object's address, such as `gs://example/docs/Team%20guide.md`. Writing
 the same name again keeps the ID. Renaming an object makes a new one.
 
+A mistyped prefix that matches nothing fails the sync and deletes nothing: see
+[An empty folder or prefix](README.md#an-empty-folder-or-prefix).
+
 ## PDF and Office files
 
 Set `include_documents = true` under `[sources.scope]` and install the extra

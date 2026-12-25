@@ -26,7 +26,7 @@ class _Object(Document):
         return replace(change, source_revision=f"{self.generation}-{change.source_revision}")
 
 
-def _objects(api, path: str, scope: Scope) -> Iterator[dict]:
+def _objects(api, path: str, scope: Scope, listed) -> Iterator[dict]:
     params = {"prefix": scope.prefix}
     seen: set[str] = set()
     previous = ""
@@ -51,7 +51,9 @@ def _objects(api, path: str, scope: Scope) -> Iterator[dict]:
             or token in seen
         ):
             raise ValueError("gcs_token_invalid")
-        for item in _http.entries(page.get("items", []), ValueError("gcs_page_invalid")):
+        items = _http.entries(page.get("items", []), ValueError("gcs_page_invalid"))
+        listed(len(items))
+        for item in items:
             count += 1
             if count > _http.MAX_ENTRIES:
                 raise ValueError("gcs_page_invalid")
@@ -142,7 +144,7 @@ class GCS(DelegatedSnapshot[Settings, Scope]):
             raise ConfigError("settings.access_token", "invalid Google Cloud Storage token")
         headers = {"Authorization": f"Bearer {token}", "Accept-Encoding": "identity"}
         with client(settings.api_endpoint, headers) as api:
-            for item in _objects(api, path, scope):
+            for item in _objects(api, path, scope, self._listed):
                 name = item["name"]
                 uri = f"gs://{scope.bucket}/{quote(name)}"
                 root = "gcs:" + hashlib.sha256(uri.encode()).hexdigest()

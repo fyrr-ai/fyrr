@@ -65,6 +65,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - One Compose file searches local notes by meaning as soon as the first batch is ready.
   Existing local cache users should change their MCP command from
   `cache reader serve` to `python3 /cache reader serve`.
+- An empty folder or a mistyped `prefix` no longer deletes the documents of a source of
+  type `azure-blob`, `box`, `dropbox`, `gcs`, `nextcloud`, `onedrive`, `s3`, `smb` or
+  `sharepoint` (its library). The sync fails with `file_source_empty`. If you deleted the files
+  on purpose, [put any file there](docs/connectors/README.md#an-empty-folder-or-prefix).
 
 ## [0.2.1] - 2026-12-24
 

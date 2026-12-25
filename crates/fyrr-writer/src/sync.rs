@@ -727,6 +727,9 @@ fn provider_hint(
             (true, _) if code == Some("local_files_root_empty") => Some(
                 "A folder in scope.paths is empty, so its documents stay in the index. Check that its disk is mounted and the path is right. If you emptied it on purpose, create any file in it and sync again.",
             ),
+            (false, _) if code == Some("file_source_empty") => Some(
+                "The service lists nothing at all in the folder or prefix of the scope, so its documents stay in the index. Check the scope, and that the server has its disk mounted. If you emptied it on purpose, put any file in it and sync again.",
+            ),
             _ => reason.hint(),
         };
         if let Some(hint) = hint {

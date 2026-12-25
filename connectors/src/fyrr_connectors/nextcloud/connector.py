@@ -105,7 +105,7 @@ def _request(api, method, path, *, _retry, **kwargs):
         return _http.read_body(response, _http.MAX_RESPONSE, ValueError("response_limit")), headers
 
 
-def _files(api, folder: str, scope: Scope) -> list[tuple[str, str, str, int]]:
+def _files(api, folder: str, scope: Scope, listed) -> list[tuple[str, str, str, int]]:
     data, headers = _request(
         api,
         "PROPFIND",
@@ -186,6 +186,7 @@ def _files(api, folder: str, scope: Scope) -> list[tuple[str, str, str, int]]:
             files.append((identity, name, etag, size))
     if expected != (file_count, folder_count):
         raise ValueError("nextcloud_listing_incomplete")
+    listed(file_count + folder_count)
     return files
 
 
@@ -244,7 +245,7 @@ class Nextcloud(DelegatedSnapshot[Settings, Scope]):
         auth = "Basic " + b64encode(credentials.encode()).decode("ascii")
         headers = {"Authorization": auth, "Accept-Encoding": "identity"}
         with client(settings.api_endpoint, headers) as api:
-            for identity, name, etag, size in _files(api, base, scope):
+            for identity, name, etag, size in _files(api, base, scope, self._listed):
                 text = _read(api, quote(base + name), name, etag, size, limit)
                 if not text.strip():
                     continue

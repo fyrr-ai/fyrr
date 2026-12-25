@@ -199,6 +199,8 @@ everywhere:
   only what changed. They find some deletions only in a complete listing, once a day by
   default (`intervals.reconcile`). To run it at once:
   `fyrr writer sync SOURCE --kind reconcile`.
+- **An empty folder or prefix** of a file service does not delete its documents. See
+  [below](#an-empty-folder-or-prefix).
 - **An incomplete answer** fails the run: a page that is missing, cut short or not what
   the service documents. No document is deleted because it was missing from such an
   answer. Changes that the run sent before stay, and the next run tries again.
@@ -228,6 +230,30 @@ Gmail, Google Calendar, Google Chat and Miro have quotas for each minute and do 
 always say how long to wait. With `fixed`, the connector waits and repeats the request
 for about two minutes. With `sync` it fails at once, because waiting for one person
 would hold up the rights of everybody else.
+
+### An empty folder or prefix
+
+This applies to Azure Blob Storage, Box, Dropbox, Google Cloud Storage, Nextcloud, OneDrive,
+S3, SMB and the library of a SharePoint source. `local-files` has [the same
+rule](local-files.md#an-empty-directory).
+
+When the service lists nothing at all, the usual reason is a mistake: a mistyped `prefix`,
+for which S3, Google Cloud Storage and Azure answer with an empty list, or a disk that is not
+mounted on the server. The sync therefore **deletes none of these documents**. It fails with
+`file_source_empty`, and they stay searchable.
+
+- **If the files should be there,** correct the scope or mount the disk. The next sync goes on.
+- **If you deleted them on purpose,** put any file in the folder or under the prefix, even an
+  empty one or one that fyrr does not read, and sync again. This also applies when you delete
+  the last file. To stop using the source,
+  [purge it](../blocked-sources.md#retiring-and-purging-sources).
+
+fyrr cannot notice a mistyped scope that names another folder with something in it, even if
+that is only a subfolder: the documents of the old one are deleted. A source that never held
+a document may be empty.
+
+With `permissions = "sync"`, a permissions run over an empty folder takes its documents from
+every reader until the files are back and the next permissions run is committed.
 
 ## When a connector fails
 
