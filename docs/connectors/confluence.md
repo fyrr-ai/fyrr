@@ -2,8 +2,8 @@
 
 > **In short**
 >
-> - **Reads** the current pages of the spaces you select, nested pages too.
-> - **Leaves out** comments, attachments, media, blog posts and old versions.
+> - **Reads** current pages, nested pages and optionally [footer comments](#footer-comments-needs-v030).
+> - **Leaves out** inline comments, attachments, media, blog posts and old versions.
 > - **Needs** the API token of a service account.
 > - **Rights with `sync`** come from Confluence, for
 >   [the accounts you list](#synchronized-access).
@@ -60,6 +60,33 @@ selected space.
 
 Macros are not expanded, and linked content is not read. A page that is archived, or that
 the service account can no longer open, is removed.
+
+## Footer comments (needs v0.3.0)
+
+To find decisions in the discussion below a page, give the service account's token
+the additional scope `read:comment:confluence` and set `comments = true` in
+`[sources.scope]`. The default is `false`.
+
+Footer comments and replies have the same readers as the page. Each part of a long
+comment repeats the author's Atlassian account ID, posting date and direct link.
+If Confluence supplies no author ID, the byline says `unknown`.
+
+fyrr skips comments the API marks as restricted or does not list as current,
+along with their replies. It leaves out
+[inline comments](https://support.atlassian.com/confluence-cloud/docs/comment-on-pages-and-blog-posts/)
+because some are visible only to editors.
+
+The next content sync picks up additions, edits and deletions even when the page's
+`updated_at` stays the same. With `sync`, both access checks read the discussion too.
+Each pass follows all [comment pages](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-comment/)
+and checks every comment for replies. Each edited comment takes one more request for
+its original author and date.
+
+For large discussions, allow enough time for both passes. If a worker reaches the
+default 10-minute limit, raise [`--timeout`](../cli.md#sync-sources) on `writer sync`
+or `writer serve`. If listing pages and reading discussions together exceed 10,000
+requests per pass, split the spaces into smaller sources. The document size limit
+applies to the whole page including its discussion.
 
 ## Synchronized access
 

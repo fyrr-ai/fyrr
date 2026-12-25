@@ -173,7 +173,10 @@ indexed content stays the same. Add `--only <provider>` to repeat one check.
   `reader_group_id` and adds it back. That group is the only one allowed on the
   test page. Both organization service accounts sign in with OAuth 2.0 client
   credentials. Allow the sync account on the page too, and give it the Confluence
-  roles App admin and User access admin.
+  roles App admin and User access admin. To test footer comments, give its OAuth
+  client the additional scope `read:comment:confluence` and keep a footer comment
+  on the test page. Then set `scope.comments` to `true` and `expected.query` to
+  a unique word found only in that comment.
 - **Jira** hands the project lead from the person in `reader_account_id` to the
   sync account and back. Nobody else may browse the project. The reader must be a
   person, because the connector grants nothing to service accounts, so the check
