@@ -438,7 +438,11 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                 runtime_command(runtime, async {
                     // Storage can recover after startup. Every publication still
                     // checks the identity under its lease.
-                    if let Ok(Some(head)) = fyrr_storage::optional_head(config).await
+                    if let Ok(Ok(Some(head))) = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        fyrr_storage::optional_head(config),
+                    )
+                    .await
                         && let Err(error) =
                             crate::io::check_hashing_key(config, head.hashing_key_mac.as_deref())
                         && (error == WriterError::HashingKeyMismatch

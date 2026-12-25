@@ -106,6 +106,7 @@ Do not change them in place:
     Readers with the original key keep working.
     The [first commit after an upgrade from 0.2](upgrades.md#upgrade-step-by-step)
     stores a check value for the key and cannot detect a change made at the same time.
+    Until then, even a v0.3.0 worker cannot detect a wrong key during `writer sync`.
   - **After a refusal**, restore the original value on every host. If an older worker
     already prepared batches with the wrong key, **do not commit them**. Follow the
     recovery instructions below. Otherwise, restart the writer service or retry the

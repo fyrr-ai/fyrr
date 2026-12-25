@@ -551,12 +551,17 @@ async fn requests_to_the_write_api_read_the_published_keys_one_read_at_a_time() 
 /// namespace that was published with a different key.
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
-async fn a_wrong_key_write_is_refused_after_one_lease() {
+async fn a_wrong_key_write_is_refused_before_embedding_or_schema_changes() {
     use super::write_service::{WRITE_KEY, Writer, configure, embed};
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
     configure(&config, &address, "open = true");
-    success(&config, &["writer", "namespace", "create"]);
+    embed(&root, &["seed", "ledger"]);
+    let writer = Writer::start(&config, &root, address).await;
+    let seed = json!({"upserts":[{"id":"seed","text":"seed"}]});
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &seed).await.0, 200);
+    drop(writer);
+    let (published, _) = hosts::publication(&config).await;
     let text = std::fs::read_to_string(&config)
         .unwrap()
         .replace_exactly("name = \"dense-fixture\"", "name = \"other\"", 1)
@@ -568,22 +573,35 @@ async fn a_wrong_key_write_is_refused_after_one_lease() {
     let seen = Seen::default();
     let (service, stop, _observer) = behind(root.join("service.toml"), &text, seen.hook());
     let writer = Writer::start(&service, &root, address).await;
-    embed(&root, &["ledger"]);
     let mark = seen.len();
-    let body = json!({"upserts":[{"id":"a","text":"ledger"}]});
-    let reply = tokio::time::timeout(
-        Duration::from_secs(10),
-        writer.post(WRITE_KEY, "dense-fixture", &body),
-    )
-    .await
-    .expect("write kept retrying");
-    assert_eq!(reply, (503, json!({"error":"hashing_key_mismatch"})));
-    let puts = seen
-        .all(mark)
-        .into_iter()
-        .filter(|r| r == "PUT head.json")
-        .count();
-    assert!(puts <= 2, "{puts} head writes");
+    let calls = root.embedding.calls();
+    let mut replies = Vec::new();
+    for body in [
+        json!({"upserts":[{"id":"a","text":"ledger"}]}),
+        json!({"settings":{"attributes":{"z":"int"}}}),
+        json!({"upserts":[{"id":"new","text":"ledger","inferred":1}]}),
+    ] {
+        let reply = tokio::time::timeout(
+            Duration::from_secs(10),
+            writer.post(WRITE_KEY, "dense-fixture", &body),
+        )
+        .await
+        .expect("write kept retrying");
+        replies.push(reply);
+    }
+    assert_eq!(
+        replies,
+        vec![(503, json!({"error":"hashing_key_mismatch"})); 3]
+    );
+    assert_eq!(root.embedding.calls(), calls);
+    assert!(
+        seen.all(mark)
+            .iter()
+            .all(|request| !writes_storage(request))
+    );
+    let (after, _) = hosts::publication(&config).await;
+    assert_eq!(after.policy, published.policy);
+    assert_eq!(after.content, published.content);
     stop.store(true, Ordering::SeqCst);
     drop(writer);
     std::fs::remove_dir_all(root).unwrap();
