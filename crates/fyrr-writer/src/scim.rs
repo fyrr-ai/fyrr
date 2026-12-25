@@ -275,22 +275,6 @@ fn ignored_user_attribute(path: &str, item: &Value) -> bool {
         | "timezone" | "password" => suffix.is_empty(),
         "phonenumbers" | "ims" | "photos" | "addresses" | "groups" | "entitlements" | "roles"
         | "x509certificates" => {
-            let suffix = if let Some(filter) = suffix.strip_prefix('[') {
-                let Some((filter, tail)) = filter.split_once(']') else {
-                    return false;
-                };
-                let Some((key, literal)) = filter.split_once(" eq ") else {
-                    return false;
-                };
-                if !matches!(key, "type" | "value" | "primary" | "display")
-                    || !(matches!(literal, "true" | "false") || eq_filter(filter).is_some())
-                {
-                    return false;
-                }
-                tail
-            } else {
-                suffix
-            };
             let known = |key: &str| {
                 matches!(key, "type" | "primary" | "display" | "$ref" | "value")
                     || field == "addresses"
@@ -303,6 +287,25 @@ fn ignored_user_attribute(path: &str, item: &Value) -> bool {
                                 | "postalcode"
                                 | "country"
                         )
+            };
+            let suffix = if let Some(filter) = suffix.strip_prefix('[') {
+                // Only a subattribute may follow the closing bracket. Parse the
+                // entire literal so quoted brackets and escaped quotes stay inside.
+                let Some((filter, tail)) = filter.rsplit_once(']') else {
+                    return false;
+                };
+                let Some((key, literal)) = filter.split_once(" eq ") else {
+                    return false;
+                };
+                if !known(key)
+                    || !(matches!(literal, "true" | "false")
+                        || serde_json::from_str::<String>(literal).is_ok())
+                {
+                    return false;
+                }
+                tail
+            } else {
+                suffix
             };
             if suffix.is_empty() {
                 known_subattributes(item, known)
