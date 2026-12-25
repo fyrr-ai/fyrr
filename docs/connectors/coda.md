@@ -50,7 +50,15 @@ Hiding a page removes it from fyrr with the next successful sync and commit, not
 - Right after an edit, Coda can answer that its copy is not up to date yet. The run then
   fails; sync again a little later.
 - Each page takes at least one request, so one scan reads fewer than 10,000 visible pages.
-  A page may have up to 100,000 lines and 16 MiB of text. A larger one stops the scan.
+  A page may have up to 100,000 lines and 16 MiB of text.
+- **Needs v0.3.0.** A page goes into [quarantine](../architecture.md#terms) if it is
+  larger, has no name, has an unknown content type or contains unreadable lines.
+  It stays in the listing. The next run tries it again even if it has not changed.
+- If the main account returns an unusable page ID, fyrr reads the other
+  pages, then fails the run. It cannot safely decide which old pages to
+  remove or who can read them. If only one reader's list has a missing ID, only
+  that reader loses access.
+  If every visible canvas fails or the listing is incomplete, the run fails.
 
 ## Synchronized access
 

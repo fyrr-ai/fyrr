@@ -49,8 +49,18 @@ and the description, or only the name when there is no description.
 | `status` | `active` |
 
 Deactivated and deleted accounts are removed. **So is everything when Dataverse answers with an
-empty list**, which it can do when the connector's identity loses its read access. An account
-without a name stops the scan.
+empty list**, which it can do when the connector's identity loses its read access.
+
+## Limits
+
+- **Needs v0.3.0.** An account with a missing name or a malformed description goes
+  into [quarantine](../architecture.md#terms). It stays in the listing. The next run
+  tries it again even if it has not changed.
+- If the main account returns an unusable account ID, fyrr reads the other
+  accounts, then fails the run. It cannot safely decide which old accounts to
+  remove or who can read them. If only one reader's list has a missing ID, only
+  that reader loses access.
+  If every account fails or the listing is inconsistent, the run fails.
 
 ## Synchronized access
 

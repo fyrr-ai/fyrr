@@ -80,7 +80,8 @@ def coda(monkeypatch):
                 return self.send_json(401, {})
             if self.path not in views[auth]:
                 return self.send_json(404, {})
-            self.send_json(200, views[auth][self.path])
+            reply = views[auth][self.path]
+            self.send_json(*(reply if isinstance(reply, tuple) else (200, reply)))
 
     with Serving(Handler) as server:
         settings = {"api_endpoint": server.endpoint, "api_token": {"env": "FYRR_CODA_TOKEN"}}
@@ -121,17 +122,11 @@ def test_visible_canvases(coda):
     [
         (PAGES, {"href": ORIGIN + "/apis/v1/docs/other/pages"}, "scope_mismatch"),
         (PAGES, {"items": [page("A", href=ORIGIN + PAGES + "/canvas-X")]}, "scope_mismatch"),
-        (PAGES, {"items": [page("A", browserLink=ORIGIN + "/d/_dOther/X_sA")]}, "page_invalid"),
         (PAGES, {"items": [page("A", isHidden=0)]}, "page_invalid"),
         (PAGES, {"items": [page("A", isEffectivelyHidden=None)]}, "page_invalid"),
-        (PAGES, {"items": [page("A", contentType="unknown")]}, "page_invalid"),
-        (PAGES, {"items": [page("A", updatedAt="2026-01-02")]}, "timestamp_invalid"),
-        (PAGES, {"items": [page("../other")]}, "id_invalid"),
+        (PAGES, {"items": [None]}, "pagination_invalid"),
         (MORE_PAGES, {"items": [page("C")]}, "id_invalid"),
         (CONTENT, {"href": ORIGIN + PAGES + "/canvas-X/content"}, "scope_mismatch"),
-        (CONTENT, {"items": [line(1, None)]}, "line_invalid"),
-        (CONTENT, {"items": [{"id": "cl-1", "type": "line"}]}, "line_invalid"),
-        (CONTENT, {"items": [line(1, "text") | {"type": "table"}]}, "line_invalid"),
         (MORE_LINES, {"items": [line(1, "overlap")]}, "id_invalid"),
         (MORE_LINES, {"nextPageToken": "l/2"}, "pagination_invalid"),
         (MORE_PAGES, {"nextPageLink": ORIGIN + MORE_PAGES}, "pagination_invalid"),
@@ -143,7 +138,6 @@ def test_visible_canvases(coda):
         (CONTENT, {"items": [line(1, "text") | {"truncated": True}]}, "pagination_invalid"),
         (MORE_PAGES, {"truncated": True}, "pagination_invalid"),
         (PAGES, {"items": [page("A", isHidden=True)]}, "page_invalid"),
-        (CONTENT, {"items": [line(1, "text", "html")]}, "line_invalid"),
     ],
 )
 def test_incomplete_scan_cannot_reconcile(coda, path, changes, error):
@@ -151,6 +145,60 @@ def test_incomplete_scan_cannot_reconcile(coda, path, changes, error):
     views[PRIMARY][path].update(changes)
     with pytest.raises(ValueError, match=f"^coda_{error}$"):
         fixed(settings, "reconcile")
+
+
+@pytest.mark.parametrize(
+    ("path", "changes", "error"),
+    [
+        (PAGES, {"items": [page("A", browserLink=ORIGIN + "/d/_dOther/X_sA")]}, "page_invalid"),
+        (PAGES, {"items": [page("A", updatedAt="2026-01-02")]}, "timestamp_invalid"),
+        (PAGES, {"items": [page("A", contentType="unknown")]}, "page_invalid"),
+        (CONTENT, {"items": [None]}, "line_invalid"),
+        (CONTENT, (404, {}), "line_invalid"),
+        (CONTENT, (410, {}), "line_invalid"),
+        (CONTENT, (200, b"not JSON"), "line_invalid"),
+        (CONTENT, {"items": [line(1, None)]}, "line_invalid"),
+        (CONTENT, {"items": [{"id": "cl-1", "type": "line"}]}, "line_invalid"),
+        (CONTENT, {"items": [line(1, "text") | {"type": "table"}]}, "line_invalid"),
+        (CONTENT, {"items": [line(1, "text", "html")]}, "line_invalid"),
+        (PAGES, {"items": [page("A", name="")]}, "page_invalid"),
+        (CONTENT, {"items": [line(1, "x" * 100)]}, "content_limit"),
+    ],
+)
+def test_quarantine_canvas(coda, monkeypatch, path, changes, error):
+    settings, views, _ = coda
+    if error == "content_limit":
+        monkeypatch.setattr("fyrr_connectors.coda.connector.MAX_RESPONSE", 99)
+    data = views[PRIMARY]
+    if isinstance(changes, tuple):
+        data[path] = changes
+    else:
+        data[path].update(changes)
+    data[PAGES]["items"].insert(0, page("before"))
+    before = PAGES + "/canvas-before/content"
+    data[before] = {"href": ORIGIN + before, "items": []}
+    for _ in range(2):
+        first, middle, last = fixed(settings, "content")["changes"]
+        assert middle["sections"] == [{"text": "\0"}]
+        assert first["sections"] != middle["sections"] != last["sections"]
+    assert fixed(settings, "reconcile")["root_ids"] == sorted(
+        r["root_id"] for r in (first, middle, last)
+    )
+    data[PAGES] = {"items": [data[PAGES]["items"][1]]}
+    with pytest.raises(ValueError, match=f"^coda_{error}$"):
+        fixed(settings, "content")
+    views.clear()
+    with pytest.raises(ValueError, match=r"^http_failure$"):
+        fixed(settings, "content")
+
+
+def test_unusable_page_id(coda):
+    settings, views, calls = coda
+    views[PRIMARY][PAGES]["items"] = [page("../other"), page("A", id=None)]
+    for kind in ("content", "reconcile"):
+        with pytest.raises(ValueError, match=r"^coda_id_invalid$"):
+            fixed(settings, kind)
+    assert [path for _, path in calls] == [PAGES, MORE_PAGES, PAGES + "/canvas-F/content"] * 2
 
 
 def test_doc_id_is_one_path_segment():
@@ -186,6 +234,7 @@ def test_delegated_canvases(coda, monkeypatch):
     first = full[PAGES]["items"][0]
     states = {
         "full": full,
+        "bad": {**full, CONTENT: {"href": ORIGIN + CONTENT, "items": [line(1, None)]}},
         "redacted": {**full, MORE_LINES: {"href": ORIGIN + MORE_LINES, "items": [line(2, "…")]}},
         "hidden": {
             **full,
@@ -208,7 +257,9 @@ def test_delegated_canvases(coda, monkeypatch):
     revisions["stale"] = {a: "old", f: "old"}
     views["Bearer bob"] = full
     # Page A varies with the view. F is identical in every complete scan.
-    for primary, alice, published in product(("full", "redacted", "hidden"), states, revisions):
+    for primary, alice, published in product(
+        ("full", "redacted", "hidden", "bad"), states, revisions
+    ):
         views[PRIMARY], views["Bearer alice"] = states[primary], states[alice]
         grants = next(scan(revisions[published]).permissions(None)).documents
         assert [g.root_id for g in grants] == [a, f]
@@ -226,6 +277,19 @@ def test_delegated_canvases(coda, monkeypatch):
                 expected
             )
 
+    missing = {**full, PAGES: {"items": [first, page("B", id=None)]}}
+    views[PRIMARY] = missing
+    with pytest.raises(ValueError, match=r"^coda_id_invalid$"):
+        next(scan(known).permissions(None))
+
+    # Alice's incomplete view must not delay Bob's loss of page A.
+    views[PRIMARY] = views["Bearer alice"] = full
+    both = ("usr:profile:docs:alice", "usr:profile:docs:bob")
+    assert [g.readers for g in next(scan(known).permissions(None)).documents] == [both, both]
+    views["Bearer alice"], views["Bearer bob"] = missing, states["hidden"]
+    grants = next(scan(known).permissions(None)).documents
+    assert {g.root_id: g.readers for g in grants} == {a: (), f: (both[1],)}
+    views["Bearer bob"] = full
     views[PRIMARY] = states["partial"]
     with pytest.raises(ValueError, match="coda_pagination_invalid"):
         next(scan(known).permissions(None))

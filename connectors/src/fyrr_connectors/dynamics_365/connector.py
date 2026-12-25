@@ -4,6 +4,7 @@ from collections.abc import Iterator
 
 from .._delegated import DelegatedSnapshot
 from .._http import entries
+from .._item_scan import ItemError, ItemScan
 from .._profiles import Principal
 from .._snapshot import Document
 from .._snapshot_http import client
@@ -32,7 +33,7 @@ def _identity(endpoint: str, token: str) -> tuple[str, str]:
     return info["OrganizationId"], info["UserId"]
 
 
-class Dynamics365(DelegatedSnapshot[Settings, Scope]):
+class Dynamics365(DelegatedSnapshot[Settings, Scope], ItemScan[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
@@ -50,7 +51,7 @@ class Dynamics365(DelegatedSnapshot[Settings, Scope]):
             return set()
         return super()._visible(profile, current)
 
-    def documents(self) -> Iterator[Document]:
+    def _items(self) -> Iterator[Document]:
         ids = self.context.scope.account_ids
         selected = " or ".join(f"accountid eq {i}" for i in ids)
         params = {
@@ -85,14 +86,26 @@ class Dynamics365(DelegatedSnapshot[Settings, Scope]):
         documents = []
         remaining = set(ids)
         for row in rows:
+            if row.keys() & {"error", "errors", "partial"}:
+                raise error
+            if not valid_guid(row.get("accountid")):
+                self._skipped = ValueError("dynamics_365_account_invalid")
+                continue
             match row:
                 case {
                     "accountid": str(identity),
-                    "name": str(name),
-                    "description": (str() | None) as body,
                     "statecode": state,
-                } if identity in remaining and type(state) is int and state == 0 and name.strip():
+                } if identity in remaining and type(state) is int and state == 0:
                     remaining.remove(identity)
+                    name, body = row.get("name"), row.get("description")
+                    if (
+                        not isinstance(name, str)
+                        or not name.strip()
+                        or "description" not in row
+                        or not isinstance(body, str | None)
+                    ):
+                        self._failure = ItemError("dynamics_365_account_invalid")
+                        name, body = "", "\0"
                     documents.append(
                         Document(
                             f"dynamics-365:account:{identity}",
@@ -106,5 +119,4 @@ class Dynamics365(DelegatedSnapshot[Settings, Scope]):
                     )
                 case _:
                     raise ValueError("dynamics_365_account_invalid")
-        # A bad final row must fail before even a one-row batch can be published.
         yield from documents

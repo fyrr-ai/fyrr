@@ -7,9 +7,11 @@ from urllib.parse import parse_qs
 
 from .._delegated import DelegatedSnapshot
 from .._http import MAX_ENTRIES, MAX_RESPONSE, entries
+from .._item_scan import ItemError, ItemScan
 from .._snapshot import Document
 from .._snapshot_http import client
 from ..config import ConfigError
+from ..validate import MAX_ID_BYTES, MAX_URI_BYTES, check_text
 from .config import Scope, Settings
 
 _ORIGIN = r"https://(?:coda\.io|docs\.superhuman\.com)"
@@ -26,6 +28,8 @@ def _query(link, path: str) -> str:
 def _items(client, path: str) -> Iterator[dict]:
     tokens: set[str] = set()
     seen: set[str] = set()
+    count = 0
+    content = path.endswith("/content")
     params: dict[str, str] = {}
     while True:
         data, headers = client.get_with_headers(path, params=params)
@@ -37,9 +41,11 @@ def _items(client, path: str) -> Iterator[dict]:
             or data.get("truncated", False) is not False
         ):
             raise error
-        if "href" in data or path.endswith("/content"):
+        if "href" in data or content:
             _query(data.get("href"), path)
-        items = entries(data.get("items"), error)
+        items = data.get("items")
+        if not isinstance(items, list):
+            raise error
         more = "nextPageToken" in data or "nextPageLink" in data
         if not items and (tokens or more):
             raise error
@@ -59,18 +65,23 @@ def _items(client, path: str) -> Iterator[dict]:
                     raise error
             tokens.add(token)
             params = {"pageToken": token}
-        for item in items:
+        for item in entries(items, ItemError("coda_line_invalid") if content else error):
             if item.keys() & {"error", "errors", "partial", "truncated"}:
                 raise error
-            identity = item.get("id")
-            if (
-                not isinstance(identity, str)
-                or not re.fullmatch(r"[a-zA-Z0-9_-]{1,512}", identity)
-                or identity in seen
-                or len(seen) >= MAX_ENTRIES
-            ):
+            count += 1
+            if count > MAX_ENTRIES:
+                if content:
+                    raise ItemError("coda_content_limit")
                 raise ValueError("coda_id_invalid")
-            seen.add(identity)
+            identity = item.get("id")
+            if not isinstance(identity, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,512}", identity):
+                if content:
+                    raise ItemError("coda_line_invalid")
+                item["id"] = None
+            elif identity in seen:
+                raise ValueError("coda_id_invalid")
+            else:
+                seen.add(identity)
             yield item
 
         if not more:
@@ -83,12 +94,15 @@ def _body(client, path: str) -> str:
     for item in _items(client, path):
         match item:
             case {"type": "line", "itemContent": {"format": "plainText", "content": str(text)}}:
-                size += len(text.encode()) + bool(lines)
+                try:
+                    size += len(text.encode()) + bool(lines)
+                except UnicodeEncodeError:
+                    raise ItemError("coda_line_invalid") from None
                 if size > MAX_RESPONSE:
-                    raise ValueError("coda_content_limit")
+                    raise ItemError("coda_content_limit")
                 lines.append(text)
             case _:
-                raise ValueError("coda_line_invalid")
+                raise ItemError("coda_line_invalid")
     return "\n".join(lines)
 
 
@@ -98,25 +112,32 @@ def _document(client, page: dict, doc: str, pages: str) -> Document | None:
     match page:
         case {
             "type": "page",
-            "contentType": ("canvas" | "embed" | "syncPage") as kind,
             "isHidden": bool(hidden),
             "isEffectivelyHidden": bool(effective),
-            "name": str(title),
-            "browserLink": str(url),
         }:
             if hidden and not effective:
                 raise ValueError("coda_page_invalid")
-            if effective or kind != "canvas":
+            kind = page.get("contentType")
+            if effective or kind in ("embed", "syncPage"):
                 return None
+            if kind != "canvas":
+                raise ItemError("coda_page_invalid")
         case _:
             raise ValueError("coda_page_invalid")
+    title, url = page.get("name"), page.get("browserLink")
     subtitle = page.get("subtitle", "")
     if (
-        not title.strip()
+        not isinstance(title, str)
+        or not title.strip()
+        or not isinstance(url, str)
         or not isinstance(subtitle, str)
         or not re.fullmatch(_ORIGIN + rf"/d/[^/?#\\\s]*_d{doc}/[^/?#\\\s]+", url)
     ):
-        raise ValueError("coda_page_invalid")
+        raise ItemError("coda_page_invalid")
+    try:
+        check_text("source_uri", url, MAX_URI_BYTES)
+    except ValueError:
+        raise ItemError("coda_page_invalid") from None
     updated = None
     if "updatedAt" in page:
         try:
@@ -125,8 +146,15 @@ def _document(client, page: dict, doc: str, pages: str) -> Document | None:
                 raise ValueError
             updated = updated.astimezone(UTC)
         except (ValueError, TypeError, OverflowError):
-            raise ValueError("coda_timestamp_invalid") from None
-    body = _body(client, f"{path}/content")
+            raise ItemError("coda_timestamp_invalid") from None
+    try:
+        body = _body(client, f"{path}/content")
+    except ValueError as error:
+        if error.args == ("response_limit",):
+            raise ItemError("coda_content_limit") from None
+        if error.args == ("response_invalid",) or getattr(error, "status", 0) in (404, 410):
+            raise ItemError("coda_line_invalid") from None
+        raise
     return Document(
         f"coda:{doc}:{page['id']}",
         "coda-page",
@@ -138,11 +166,11 @@ def _document(client, page: dict, doc: str, pages: str) -> Document | None:
     )
 
 
-class Coda(DelegatedSnapshot[Settings, Scope]):
+class Coda(DelegatedSnapshot[Settings, Scope], ItemScan[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
-    def documents(self) -> Iterator[Document]:
+    def _items(self) -> Iterator[Document]:
         doc = self.context.scope.doc_id
         pages = f"/apis/v1/docs/{doc}/pages"
         settings = self.context.settings
@@ -152,5 +180,14 @@ class Coda(DelegatedSnapshot[Settings, Scope]):
         headers = {"Authorization": f"Bearer {token}", "X-Coda-Doc-Version": "latest"}
         with client(settings.api_endpoint, headers) as api:
             for page in _items(api, pages):
-                if document := _document(api, page, doc, pages):
+                root = f"coda:{doc}:{page['id']}"
+                if not page["id"] or len(root.encode()) > MAX_ID_BYTES:
+                    self._skipped = ValueError("coda_id_invalid")
+                    continue
+                try:
+                    document = _document(api, page, doc, pages)
+                except ItemError as error:
+                    self._failure = error.with_traceback(None)
+                    document = Document(root, "coda-page", "https://coda.io" + pages, "", "\0")
+                if document:
                     yield document

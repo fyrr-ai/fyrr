@@ -1,6 +1,6 @@
 """Public feeds through the installed provider and a loopback origin."""
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from hashlib import sha256
 from itertools import product
 
@@ -47,12 +47,16 @@ def feed():
 
     with Serving(Handler) as server:
 
-        def run(body, kind="content"):
+        def run(body, kind="content", limits=testkit.DEFAULT_LIMITS):
             if isinstance(body, str):
                 body = body.replace("https://example.org", server.endpoint).encode()
             replies.extend([body] * (2 if kind == "reconcile" else 1))
             return testkit.run_sync(
-                "rss", kind, settings={"api_endpoint": server.endpoint}, scope={"feed_path": PATH}
+                "rss",
+                kind,
+                settings={"api_endpoint": server.endpoint},
+                scope={"feed_path": PATH},
+                limits=limits,
             )
 
         yield run, calls, server.endpoint, replies
@@ -121,7 +125,6 @@ def test_current_window(feed, monkeypatch):
             RSS.format(ITEM.replace("https://example.org/42", "javascript:void(0)")),
             "rss_item_invalid",
         ),
-        (ATOM.replace("<id>urn:1</id>", ""), "rss_item_invalid"),
         (ATOM.replace("urn:1", "urn:1<id>nested</id>"), "rss_item_invalid"),
     ],
 )
@@ -130,6 +133,29 @@ def test_incomplete_listing_fails(feed, body, error):
     with pytest.raises(ValueError, match=f"^{error}$"):
         run(body, "reconcile")
     assert len(calls) == 1
+
+
+def test_quarantine_in_feed(feed):
+    run, _, _, _ = feed
+    bad = "<item><guid>43</guid></item>"
+    body = RSS.format(ITEM + bad + ITEM.replace(">42<", ">44<"))
+    changes = run(body).documents[0]["body"]["changes"]
+    assert [row["root_id"] for row in changes] == ["rss:42", "rss:43", "rss:44"]
+    assert changes[1]["sections"] == [{"text": "\0"}]
+    assert run(body, "reconcile").documents[0]["body"]["root_ids"] == [
+        row["root_id"] for row in changes
+    ]
+    with pytest.raises(ValueError, match=r"^rss_item_invalid$"):
+        run(RSS.format(bad))
+    with pytest.raises(ValueError, match=r"^no_readable_items$"):
+        run(RSS.format(ITEM.replace("</script>", "")))
+    with pytest.raises(ValueError, match=r"^no_readable_items$"):
+        run(
+            RSS.format(ITEM.replace("東京", "猫" * 2048)),
+            limits=replace(testkit.DEFAULT_LIMITS, max_bytes=4096),
+        )
+    with pytest.raises(ValueError, match=r"^http_failure$"):
+        run((403, b"", {}))
 
 
 def test_unusable_dates_and_long_ids(feed):
@@ -226,6 +252,26 @@ def test_public_revisions(feed):
             members = next(source([page, page], known).members(None))
             assert [user.id for user in members.users] == users
 
+    damaged = RSS.format("<item><guid>42</guid></item>" + ITEM.replace(">42<", ">43<"))
+    known["rss:43"] = next(source([damaged], {}).content(None)).changes.to_pylist()[1][
+        "source_revision"
+    ]
+    for _ in range(2):
+        [batch] = source([damaged], known).content(None)
+        [bad] = batch.changes.to_pylist()
+        assert bad["root_id"] == "rss:42" and bad["sections"][0]["text"] == "\0"
+    grants = next(source([damaged, damaged], known).permissions(None)).documents
+    assert [grant.readers for grant in grants] == [(), ("usr:public:news",)]
+    del known["rss:43"]
+    missing = ATOM.replace("<id>urn:1</id>", "")
+    content = source([missing], known).content(None)
+    [row] = next(content).changes.to_pylist()
+    assert (row["op"], row["root_id"]) == ("upsert", "rss:urn:2")
+    with pytest.raises(ValueError, match=r"^rss_item_invalid$"):
+        next(content)
+    for method in ("listing", "permissions", "members"):
+        with pytest.raises(ValueError, match=r"^rss_item_invalid$"):
+            next(getattr(source([missing, missing], known), method)(None))
     [change] = next(source([empty, empty], known).content(None)).changes.to_pylist()
     assert (change["op"], change["root_id"]) == ("delete", "rss:42")
     assert all(call == (PATH, None, None) for call in calls)
