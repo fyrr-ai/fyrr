@@ -4,11 +4,10 @@ import imaplib
 import re
 import ssl
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import datetime
 from email import policy
 from email.message import MIMEPart
 from email.parser import BytesParser
-from email.utils import parsedate_to_datetime
 from itertools import pairwise
 from urllib.parse import quote
 
@@ -53,7 +52,7 @@ def _uids(client, *criteria) -> list[bytes]:
     raise ValueError("imap_search_invalid")
 
 
-def _fetch(client, uid: bytes) -> tuple[bytes, datetime] | None:
+def _fetch(client, uid: bytes) -> tuple[bytes, datetime | None] | None:
     client.expect_body = True
     # One byte over the limit tells a message that is too large.
     parts = f"(UID FLAGS INTERNALDATE BODY.PEEK[]<0.{MAX_BYTES + 1}>)"
@@ -76,20 +75,9 @@ def _fetch(client, uid: bytes) -> tuple[bytes, datetime] | None:
     if not header.upper().endswith((b" " + marker, b"(" + marker)):
         raise ValueError("imap_fetch_invalid")
     fields = header[: -len(marker)].rstrip() + tail
-    stamp = re.search(
-        rb'(?<=[( ])INTERNALDATE "([ 0-9][0-9]-[a-z]{3}-[0-9]{4} [0-9:]{8} [+-][0-9]{4})"(?=[ )])',
-        fields,
-        re.I,
-    )
+    stamp = re.search(rb'(?<=[( ])INTERNALDATE "([^"()\r\n]*)"(?=[ )])', fields, re.I)
     if not stamp:
         raise ValueError("imap_fetch_invalid")
-    try:
-        received = parsedate_to_datetime(stamp[1].decode("ascii"))
-        # The email parser treats -0000 as a naive UTC time.
-        if received.tzinfo is None:
-            received = received.replace(tzinfo=UTC)
-    except (ValueError, OverflowError):
-        raise ValueError("imap_fetch_invalid") from None
     fields = fields[: stamp.start()].rstrip() + fields[stamp.end() :]
     identity = b"UID " + uid
     flags = rb"FLAGS \(([^()]*)\)"
@@ -100,7 +88,14 @@ def _fetch(client, uid: bytes) -> tuple[bytes, datetime] | None:
     values = found[1] if found[1] is not None else found[2]
     if {b"\\draft", b"\\deleted"}.intersection(values.lower().split()):
         return None
-    return raw, received
+    # Only a verified UID and flags let us quarantine an invalid receipt time.
+    date = rb" ?[0-9]{1,2}-[a-z]{3}-[0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} [+-][0-9]{4}"
+    if not re.fullmatch(date, stamp[1], re.I):
+        return raw, None
+    try:
+        return raw, _mail.mail_date(stamp[1].decode("ascii"))
+    except (ValueError, OverflowError):
+        return raw, None
 
 
 def _body(part: MIMEPart) -> _mail.Body:
@@ -187,7 +182,7 @@ class IMAP(DelegatedSnapshot[Settings, Scope]):
             if fetched is None:
                 continue
             raw, received = fetched
-            title, content = _render(raw)
+            title, content = _render(raw) if received else ("(No subject)", "\0")
             yield Document(
                 root_id=f"imap:{settings.username}@{host}:{folder}:{epoch.decode()}:{uid.decode()}",
                 source_type="imap-message",

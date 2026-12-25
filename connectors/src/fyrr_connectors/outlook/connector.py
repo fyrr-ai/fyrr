@@ -5,6 +5,8 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime
+from email import policy
+from email.errors import NonASCIILocalPartDefect
 from email.headerregistry import Address
 from urllib.parse import quote, urlsplit
 
@@ -77,10 +79,16 @@ def _visible(item: dict) -> bool:
     return visible
 
 
+def _timestamp(raw: str) -> datetime:
+    if not re.search(r"(?:Z|[+-](?:[01][0-9]|2[0-3]):?[0-5][0-9])$", raw):
+        raise ValueError
+    return datetime.fromisoformat(raw)
+
+
 def _header(item: dict, name: str) -> _mail.Header:
     if name == "Date":
         sent = item.get("sentDateTime")
-        return datetime.fromisoformat(sent) if isinstance(sent, str) else None
+        return _timestamp(sent) if isinstance(sent, str) else None
     recipients = [item.get("from")] if name == "From" else item.get(name.lower() + "Recipients", [])
     if not isinstance(recipients, list):
         return None
@@ -89,11 +97,23 @@ def _header(item: dict, name: str) -> _mail.Header:
         match recipient:
             case {"emailAddress": {"address": str(address)} as person}:
                 display = person.get("name")
-                if not isinstance(display, str | None) or not address:
-                    return None
-                people.append(Address(display or "", addr_spec=address))
             case _:
-                return None
+                continue
+        if not isinstance(display, str | None) or not address or address.splitlines() != [address]:
+            continue
+        try:
+            if _mail.too_complex(address) or _mail.too_complex(display or ""):
+                continue
+            # Address(addr_spec=...) rejects international local parts.
+            field = policy.default.header_fetch_parse("To", address)
+            if any(not isinstance(d, NonASCIILocalPartDefect) for d in field.defects):
+                continue
+            [parsed] = field.addresses
+            people.append(Address(display or "", parsed.username, parsed.domain))
+        except (MemoryError, OSError, ImportError):
+            raise
+        except Exception:
+            continue
     return people
 
 
@@ -113,7 +133,7 @@ def _message(item: dict, mailbox: str) -> Document:
         case _:
             raise ValueError("outlook_message_invalid")
     try:
-        updated = datetime.fromisoformat(received)
+        updated = _timestamp(received)
     except ValueError:
         raise ValueError("outlook_timestamp_invalid") from None
     if updated.tzinfo is None:

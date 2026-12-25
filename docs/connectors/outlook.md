@@ -72,8 +72,12 @@ subject, or `(No subject)`, and the body as plain text.
 With v0.3.0, fyrr adds `From`, `To`, `Cc` and the sent date (`Date`, in UTC)
 between the subject and the first visible text. It includes names and addresses,
 sorted by address, with up to 50 recipients each for `To` and `Cc`. It skips
-`Bcc` and any missing or damaged header. A blank message keeps only its subject.
+`Bcc`, missing headers and damaged addresses. A bad address does not hide the
+other recipients. A blank message keeps only its subject.
 `From` is what the message claims. It does not prove who sent it.
+
+To keep a damaged message from slowing down the whole scan, fyrr skips a
+name or address over 32 KiB or with a run of 64 commas, periods or semicolons.
 
 | Field | Value |
 | --- | --- |

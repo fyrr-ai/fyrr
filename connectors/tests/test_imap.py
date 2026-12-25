@@ -202,6 +202,21 @@ def test_read_only_folder(mailbox, monkeypatch):
     }
     assert first["sections"][0]["text"].strip() == "Přehled\n\na < b & 東京 🦊"
     assert second["sections"][0]["text"] == "(No subject)\n\nB & C"
+    original = responses[_fetch(7)]
+    for stamp, expected in (
+        (b"1-Jan-2024 00:00:00 -0000", first),
+        (b" 1-Jan-2024 00:00:00 -0000", first),
+        (b"1-Jan-2024", None),
+        (b" 1-Jan-2024 05:30:60 +0530", None),
+        (b" 1-Jan-2024 05:30:00 +0060", None),
+    ):
+        responses[_fetch(7)] = original.replace(b" 1-Jan-2024 05:30:00 +0530", stamp)
+        row, following = sync("content").documents[0]["body"]["changes"]
+        assert following == second
+        if expected:
+            assert row == expected
+        else:
+            assert row["root_id"] == roots[0] and row["sections"] == [{"text": "\0"}]
     listing = sync("reconcile").documents[-1]["body"]
     assert listing["complete"] and listing["root_ids"] == roots
     responses[b'EXAMINE "Ops Team"'] = b"* 0 EXISTS\r\n* OK [UIDVALIDITY 14] epoch\r\n"

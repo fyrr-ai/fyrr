@@ -55,8 +55,12 @@ messages without `--full`.
 With v0.3.0, fyrr adds `From`, `To`, `Cc` and the sent date (`Date`, in UTC)
 between the subject and the first visible text. It includes names and addresses,
 sorted by address, with up to 50 recipients each for `To` and `Cc`. It skips
-`Bcc` and any missing or damaged header.
+`Bcc`, missing headers and damaged addresses. A bad address does not hide the
+other recipients.
 `From` is what the message claims. It does not prove who sent it.
+
+To keep a damaged message from slowing down the whole scan, fyrr skips a
+header value over 32 KiB or with a run of 64 commas, periods or semicolons.
 
 | Field | Value |
 | --- | --- |
@@ -68,7 +72,7 @@ v0.3.0 counts from receipt. Older messages can disappear from search after the u
 
 The ID contains the login, the server and the folder, so readers can see them. When the
 server creates the folder anew, its messages get new IDs. A message that cannot be decoded
-goes into quarantine.
+or has an invalid `INTERNALDATE` goes into quarantine. The scan continues.
 
 Mail that arrives during a run is picked up by the next one.
 

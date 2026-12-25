@@ -1,5 +1,6 @@
 """Choose the inline text before adding searchable mail headers."""
 
+import re
 import unicodedata
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
@@ -7,6 +8,7 @@ from email import policy
 from email.errors import MessageError
 from email.headerregistry import Address
 from email.message import Message
+from email.utils import parsedate_to_datetime
 
 from ._html import text
 
@@ -58,6 +60,31 @@ def multipart(kind: str, parts: Iterable[Body]) -> Body:
 Header = Iterable[Address] | datetime | None
 
 
+def mail_date(raw: str) -> datetime:
+    # The standard parser normalizes +0060 and returns a naive time for -0000.
+    zone = re.search(r"(?<=:[0-9]{2})\s*([+-][0-9]+)(?=\s|$)", raw)
+    if zone and not re.fullmatch(r"[+-](?:[01][0-9]|2[0-3])[0-5][0-9]", zone[1]):
+        raise ValueError
+    date = parsedate_to_datetime(raw)
+    return date.replace(tzinfo=UTC) if zone and zone[1] == "-0000" else date
+
+
+def too_complex(raw: str) -> bool:
+    # The email parser repeatedly slices the remaining input for each token.
+    return (
+        len(raw) > 32 * 1024
+        or len(raw.encode("utf-8", "surrogateescape")) > 32 * 1024
+        or bool(re.search(r"(?:[.,;][ \t]*){64}", raw))
+    )
+
+
+def _usable(person: Address) -> bool:
+    if not person.username or not person.domain:
+        return False
+    value = str(person)
+    return value.splitlines() == [value] and not re.search(r"[\0\ud800-\udfff]", value)
+
+
 def render(body: str, read: Callable[[str], Header]) -> str:
     if not _visible(body):
         return ""
@@ -73,14 +100,11 @@ def render(body: str, read: Callable[[str], Header]) -> str:
                 value = field.astimezone(UTC).isoformat().replace("+00:00", "Z")
             elif field:
                 # The same recipients can arrive in a different order for each reader.
-                people = sorted(field, key=lambda a: (a.addr_spec, a.display_name))
-                if any(not a.username or not a.domain for a in people):
-                    continue
+                people = sorted(filter(_usable, field), key=lambda a: (a.addr_spec, a.display_name))
                 value = ", ".join(map(str, people[:50]))
             else:
                 continue
-            if value and "\0" not in value and value.splitlines() == [value]:
-                value.encode("utf-8")
+            if value:
                 lines.append(f"{name}: {value}")
         except (MemoryError, OSError, ImportError):
             raise
@@ -97,13 +121,16 @@ def content(body: Body, message: Message) -> str:
 
     def read(name: str) -> Header:
         values = [v for k, v in message.raw_items() if k.lower() == name.lower()]
-        if len(values) != 1:
+        if len(values) != 1 or too_complex(values[0]):
             return None
         # BytesParser preserves raw UTF-8 bytes as surrogates.
         raw = values[0].encode("utf-8", "surrogateescape").decode()
-        header = policy.default.header_fetch_parse(name, raw)
-        if header.defects:
+        raw = re.sub(r"\r?\n(?=[ \t])", "", raw)
+        if "\r" in raw or "\n" in raw:
             return None
-        return header.datetime if name == "Date" else header.addresses
+        if name == "Date":
+            return mail_date(raw)
+        # Parser defects also flag dotted display names and UTF-8 local parts.
+        return policy.default.header_fetch_parse(name, raw).addresses
 
     return render(value, read)

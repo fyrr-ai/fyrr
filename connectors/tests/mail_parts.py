@@ -72,6 +72,64 @@ def headers():
         "To: " + ", ".join(recipients[:50]) + "\n\nBody",
     )
 
+    for offset, expected in (
+        ("-0000", "Date: 2024-02-29T12:34:56Z\n\nBody"),
+        ("+0060", "Body"),
+        ("-2400", "Body"),
+        ("", "Body"),
+    ):
+        zone = offset[:3] + ":" + offset[3:] if offset else ""
+        yield (
+            [("Date", f"Thu, 29 Feb 2024 12:34:56 {offset}")],
+            {"sentDateTime": f"2024-02-29T12:34:56{zone}"},
+            "Body",
+            expected,
+        )
+    yield (
+        [("From", "John Q. Public <j@x.org>"), ("Cc", "Amazon.com <a@example.org>")],
+        {
+            "from": _person("j@x.org", "John Q. Public"),
+            "ccRecipients": [_person("a@example.org", "Amazon.com")],
+        },
+        "Body",
+        'From: "John Q. Public" <j@x.org>\nCc: "Amazon.com" <a@example.org>\n\nBody',
+    )
+    yield (
+        [("From", '"=?utf-8?Q?Ren=C3=A9?=" <r@example.org>'), ("To", "a@x.org,, b@x.org")],
+        {**graph, "toRecipients": [_person("a@x.org"), _person("b@x.org")]},
+        "Body",
+        "From: René <r@example.org>\nTo: a@x.org, b@x.org\n\nBody",
+    )
+    hana = _person("hananormal@example.org", "Hana")
+    yield (
+        [("To", "Zoë <zoë@example.org>, Hana <hananormal@example.org>")],
+        {"toRecipients": [_person("zoë@example.org", "Zoë"), hana]},
+        "Body",
+        "To: Hana <hananormal@example.org>, Zoë <zoë@example.org>\n\nBody",
+    )
+    yield (
+        [("Cc", "broken, bad\0name <a@x.org>, Hana <hananormal@example.org>")],
+        {"ccRecipients": [_person("broken"), _person("a@x.org", "bad\0name"), None, hana]},
+        "Body",
+        "Cc: Hana <hananormal@example.org>\n\nBody",
+    )
+    for damaged in ("," * 100_000, "." * 100_000):
+        yield (
+            [("To", damaged), ("Cc", "team@example.org")],
+            {"toRecipients": [_person(damaged)], "ccRecipients": [_person("team@example.org")]},
+            "Body",
+            "Cc: team@example.org\n\nBody",
+        )
+
+    # Otherwise valid names exercise both limits without a wall-clock assertion.
+    for name in (";" * 64, "東" * 11_000):
+        yield (
+            [("To", f'"{name}" <a@example.org>')],
+            {"toRecipients": [_person("a@example.org", name)]},
+            "Body",
+            "Body",
+        )
+
 
 def bodies(part, multipart, damaged_html):
     html = part("text/html", "<p>Žluťoučký &amp; 東京</p>")

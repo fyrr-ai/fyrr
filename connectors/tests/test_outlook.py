@@ -185,6 +185,7 @@ def test_visibility(outlook):
         ({"changeKey": ""}, "message_invalid"),
         ({"body": {"contentType": "unknown", "content": ""}}, "message_invalid"),
         ({"receivedDateTime": "2026-03-01"}, "timestamp_invalid"),
+        ({"receivedDateTime": "2026-03-01T10:00:00+00:60"}, "timestamp_invalid"),
     ],
 )
 def test_incomplete_listing_fails(outlook, changes, error):
