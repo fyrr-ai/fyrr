@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Iterator
+from time import monotonic
 from urllib.parse import unquote, urlsplit
 
 from .config import ORIGIN, ConfigModel, Secret, secret, setting
@@ -22,7 +23,7 @@ def _segments(raw: str) -> tuple[str, ...]:
 
 
 class Settings(ConfigModel):
-    access_token: Secret = secret(description="Microsoft Graph OAuth access token")
+    access_token: Secret | None = secret(description="Microsoft Graph OAuth access token")
     api_endpoint: str = setting(
         description="Trusted Microsoft Graph origin without the version path",
         default="https://graph.microsoft.com",
@@ -30,7 +31,61 @@ class Settings(ConfigModel):
     )
 
     def headers(self) -> dict[str, str]:
+        if self.access_token is None:
+            return {}
         return {"Authorization": f"Bearer {self.access_token.reveal()}"}
+
+
+_GUID = r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"
+
+
+class App(ConfigModel):
+    tenant_id: str = setting(description="Microsoft Entra tenant ID", pattern=_GUID)
+    client_id: str = setting(description="Application (client) ID", pattern=_GUID)
+    client_secret: Secret = secret(description="Microsoft Entra client secret")
+
+
+class AppToken:
+    def __init__(self, app: App):
+        self.app = app
+        self._token = ""
+        self._renew_at = 0.0
+
+    def __call__(self, refresh: bool) -> str:
+        from . import _http
+
+        now = monotonic()
+        if not refresh and self._token and now < self._renew_at:
+            return self._token
+        self._token = ""
+        url = f"https://login.microsoftonline.com/{self.app.tenant_id}/oauth2/v2.0/token"
+        form = {
+            "grant_type": "client_credentials",
+            "scope": "https://graph.microsoft.com/.default",
+            "client_id": self.app.client_id,
+            "client_secret": self.app.client_secret.reveal(),
+        }
+        # Keep Graph headers, cookies and .netrc credentials out of the token exchange.
+        with _http.session() as login:
+            login.auth = lambda request: request
+            with _http.response(login, "POST", url, data=form) as response:
+                if response.status_code != 200:
+                    status = 401 if response.status_code == 400 else response.status_code
+                    raise _http.ApiError("graph_token_refused", status=status)
+                invalid = ValueError("graph_token_invalid")
+                data = _http.decode_json(_http.read_body(response, 64 << 10, invalid), invalid)
+        if (
+            not isinstance(data, dict)
+            or "error" in data
+            or not isinstance(token := data.get("access_token"), str)
+            or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token)
+            or type(seconds := data.get("expires_in")) is not int
+            or not 0 < seconds <= 2**31 - 1
+        ):
+            raise invalid
+        self._token = token
+        self._renew_at = now + seconds - min(60, seconds / 10)
+        return token
 
 
 def pages(client, path: str, *, params=None) -> Iterator[dict]:

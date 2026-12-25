@@ -5,7 +5,7 @@
 > - **Reads** the published pages and news posts of one site, and the files in one library
 >   folder if you [add it](#add-a-library-folder).
 > - **Leaves out** drafts, lists, comments, subsites, and web parts other than text.
-> - **Needs** a Microsoft Graph token.
+> - **Needs** a Microsoft Graph token or [automatic renewal](#automatic-renewal-needs-v030).
 > - **Rights with `sync`** come from
 >   [reader profiles with Microsoft accounts](access.md#microsoft-accounts).
 > - **Tested** only against an imitation of the service, so start with test data
@@ -37,7 +37,20 @@ access_token = { env = "FYRR_SHAREPOINT_TOKEN" }
 site_id = "contoso.sharepoint.com,11111111-1111-4111-8111-111111111111,22222222-2222-4222-8222-222222222222"
 ```
 
-The connector does not renew the token: replace it before it expires.
+Replace a pasted token before it expires and restart the writer.
+
+### Automatic renewal (needs v0.3.0)
+
+[App registration](README.md#microsoft-365-app-registration-needs-v030) requires
+`permissions = "fixed"`. The app does not check each reader's Microsoft rights.
+App-only renewal has not been tested against a real Microsoft tenant.
+
+Prefer [`Sites.Selected`](https://learn.microsoft.com/en-us/graph/permissions-selected-overview)
+with an explicit read grant on this site if all the reads work.
+Microsoft lists `Sites.Read.All` as the least application permission for
+[pages](https://learn.microsoft.com/en-us/graph/api/sitepage-list).
+Its [delta documentation](https://learn.microsoft.com/en-us/graph/api/driveitem-delta)
+omits `Sites.Selected`. Try delta reads on a real tenant before relying on them.
 
 ### Add a library folder
 

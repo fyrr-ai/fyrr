@@ -2,8 +2,10 @@
 
 import re
 
-from .._graph_access import Settings as Settings
+from .._graph_access import TokenSettings as Settings
 from ..config import ConfigError, ConfigModel, setting
+
+__all__ = ["ID", "Scope", "Settings"]
 
 ID = r"^[A-Za-z0-9][A-Za-z0-9!._~-]{0,479}$"
 

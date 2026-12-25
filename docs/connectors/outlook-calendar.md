@@ -5,7 +5,7 @@
 > - **Reads** the events of one work or school calendar between two dates.
 > - **Leaves out** cancelled events, drafts, events marked private, personal or
 >   confidential, attendees and attachments.
-> - **Needs** a Microsoft Graph token.
+> - **Needs** a Microsoft Graph token or [automatic renewal](#automatic-renewal-needs-v030).
 > - **Rights with `sync`** come from
 >   [reader profiles with Microsoft accounts](access.md#microsoft-accounts).
 > - **Tested** only against an imitation of the service, so start with test data
@@ -47,8 +47,18 @@ end_date = "2026-04-01"
   included. An event that crosses the start date is.
 - With `fixed`, everybody in `readers` finds every event, with the notes, meeting links and
   access codes in its text. Choose a calendar that all of them may see.
-- The connector does not renew the token. Replace it before it expires, then restart the
-  writer.
+- Replace a pasted token before it expires and restart the writer.
+
+### Automatic renewal (needs v0.3.0)
+
+[App registration](README.md#microsoft-365-app-registration-needs-v030) requires
+`permissions = "fixed"`. The app does not check each reader's Microsoft rights.
+App-only renewal has not been tested against a real Microsoft tenant.
+
+Use the application permission
+[`Calendars.Read`](https://learn.microsoft.com/en-us/graph/permissions-reference#calendarsread)
+with admin consent and restrict access to the intended mailbox in Exchange.
+`Calendars.ReadBasic.All` omits event bodies.
 
 ## Documents
 

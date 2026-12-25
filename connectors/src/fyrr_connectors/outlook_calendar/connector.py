@@ -11,7 +11,6 @@ from .._graph import pages
 from .._graph_access import GraphSnapshot
 from .._html import text
 from .._snapshot import Document
-from .._snapshot_http import client
 from ..arrow import Upsert
 from ..validate import MAX_ID_BYTES, check_text
 from .config import Scope, Settings
@@ -85,7 +84,6 @@ class OutlookCalendar(GraphSnapshot[Scope]):
 
     def documents(self) -> Iterator[Document]:
         scope = self.context.scope
-        settings = self.context.settings
         # /me would switch mailboxes with each delegated token.
         calendar = quote(scope.calendar_id, safe="")
         path = f"/v1.0/users/{scope.owner_id}/calendars/{calendar}/calendarView"
@@ -99,7 +97,7 @@ class OutlookCalendar(GraphSnapshot[Scope]):
             "$top": "25",
         }
         seen: set[str] = set()
-        with client(settings.api_endpoint, {**settings.headers(), "Prefer": _PREFER}) as api:
+        with self._client(Prefer=_PREFER) as api:
             for item in pages(api, path, params=params):
                 match item:
                     case {

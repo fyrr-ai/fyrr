@@ -5,7 +5,7 @@
 > - **Reads** the `.txt` and `.md` files directly in one OneDrive folder, and
 >   [PDF and Office files](#pdf-and-office-files) if you turn them on.
 > - **Leaves out** subfolders and shortcuts to files elsewhere.
-> - **Needs** a Microsoft Graph token.
+> - **Needs** a Microsoft Graph token or [automatic renewal](#automatic-renewal-needs-v030).
 > - **Rights with `sync`** come from
 >   [reader profiles with Microsoft accounts](access.md#microsoft-accounts).
 > - **Tested** only against an imitation of the service, so start with test data
@@ -41,10 +41,24 @@ drive_id = "b!ExampleDriveId"
 folder_id = "01EXAMPLEFOLDERID"
 ```
 
-The connector does not renew the token: replace it before it expires.
+Replace a pasted token before it expires and restart the writer.
 
 The writer needs to reach `graph.microsoft.com` and the hosts that serve the files:
 `*.sharepoint.com`, `*.files.1drv.com` and `my.microsoftpersonalcontent.com`.
+
+### Automatic renewal (needs v0.3.0)
+
+[App registration](README.md#microsoft-365-app-registration-needs-v030) requires
+`permissions = "fixed"`. The app does not check each reader's Microsoft rights.
+App-only renewal has not been tested against a real Microsoft tenant.
+
+For OneDrive for Business, prefer
+[`Sites.Selected`](https://learn.microsoft.com/en-us/graph/permissions-selected-overview)
+with an explicit read grant on the drive's site if all the reads work.
+Microsoft lists `Files.Read.All` as the least application permission for
+[listing files](https://learn.microsoft.com/en-us/graph/api/driveitem-list-children).
+Its [delta documentation](https://learn.microsoft.com/en-us/graph/api/driveitem-delta)
+omits `Sites.Selected`. Try delta reads on a real tenant before relying on them.
 
 ## Documents
 

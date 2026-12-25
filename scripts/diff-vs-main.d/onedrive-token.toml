@@ -1,0 +1,39 @@
+# A fixed OneDrive source keeps its pasted token, file revision and reader list.
+storage = ["local"]
+
+[fixture]
+documents = 0
+publish = false
+env = { FYRR_TEST_ONEDRIVE = "synthetic" }
+
+[fixture.fake]
+script = "test_onedrive.py"
+source = """
+[[sources]]
+id = "docs"
+type = "onedrive"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+access_token = { env = "FYRR_TEST_ONEDRIVE" }
+api_endpoint = "{endpoint}"
+[sources.scope]
+drive_id = "b!docs"
+folder_id = "folder"
+"""
+
+[[step]]
+name = "read a file with a pasted token"
+run = ["writer", "sync", "docs", "--kind", "content"]
+want = 0
+
+[[step]]
+name = "publish the file"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "check the file again"
+run = ["writer", "sync", "docs", "--kind", "content", "--kind", "reconcile"]
+want = 0
