@@ -686,8 +686,9 @@ def test_a_refused_parent_reusing_a_window_retires_its_old_messages(
 
 
 @pytest.mark.parametrize(("packed", "days"), [(False, None), (True, None), (False, 1)])
-def test_an_interrupted_split_retries_the_parent_when_the_reply_is_refused(
-    slack, slack_index, monkeypatch, packed, days
+@pytest.mark.parametrize("refuse_edit", [False, True])
+def test_an_interrupted_split_retries_each_message_independently(
+    slack, slack_index, monkeypatch, packed, days, refuse_edit
 ):
     slack_index.limits = replace(slack_index.limits, retention_days=days)
     if packed:
@@ -698,20 +699,28 @@ def test_an_interrupted_split_retries_the_parent_when_the_reply_is_refused(
         slack.page_size = 100
         for n in range(1, 300):
             slack.channel(f"C{n:031}", f"room-{n}")
-    parent = slack.post(text="Question.")
-    deleted = slack.post(text="Removed.")
+    slack_index.mode = "sync"
+    slack.channels["C001"].update(is_private=True)
+    messages = ("Healthy.", "Before.", "Parent.") if refuse_edit else ("Parent.", "Removed.")
+    stamps = {text: slack.post(text=text)["ts"] for text in messages}
     slack_index.sync()
-    slack.remove("C001", deleted["ts"])
-    slack.post(text="Reply.", thread=parent["ts"])
-    slack_index.refused.add("Reply.")
+    if refuse_edit:
+        slack.edit("C001", stamps["Before."], "Refused.")
+        slack_index.refused.add("Refused.")
+    else:
+        slack.remove("C001", stamps["Removed."])
+        slack_index.refused.add("Reply.")
+    slack.post(text="Reply.", thread=stamps["Parent."])
     slack.post(text="Later.", seconds=600)
     batches = slack_index.run(cursor=slack_index.cursor)
     assert any(change["op"] == "delete" for change in slack_index.apply(next(batches)))
     batches.close()
     if packed:
         assert '"packed"' in slack_index.cursor
-    slack_index.sync()
-    assert sorted(bodies(slack_index.published).split()) == ["Later.", "Question."]
+    expected = ["Healthy.", "Later.", "Parent.", "Reply."] if refuse_edit else ["Later.", "Parent."]
+    for _ in range(3):
+        slack_index.sync()
+        assert sorted(bodies(slack_index.published).split()) == expected
 
 
 @pytest.mark.parametrize("refuse_parent", [False, True])

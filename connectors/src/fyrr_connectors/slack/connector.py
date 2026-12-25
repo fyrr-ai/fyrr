@@ -188,10 +188,6 @@ class Slack(Connector[Settings, Scope]):
         }
         # The cursor also has windows that are not published, such as a quarantined one.
         for identity, state in self.state.channels.items():
-            # A channel restarting at a split has a window due before its
-            # first read. The packed cursor keeps this position but no anchors.
-            if state.empty and not state.since and state.windows:
-                self.ledger[identity].setdefault(state.windows, [state.windows, state.windows])
             for start, end in state.anchors:
                 published = self.ledger[identity].get(start, (start, end))
                 self.ledger[identity][start] = [start, max(end, published[1])]
@@ -323,7 +319,7 @@ class Slack(Connector[Settings, Scope]):
             return Delete(root_id=identity, source_revision="empty")
         return self._change(channel, "thread", stamp, thread.messages)
 
-    def _parts(self, channel, low, high, look, news=None):
+    def _parts(self, channel, low, high, look, news=None, retry=None):
         """The changes that the messages from `low` to `high` make, in parts in the order of
         time, each with the time of the next: all before it is in this part or an earlier one.
         A part holds the threads within its windows, as they are and as they were published,
@@ -353,7 +349,9 @@ class Slack(Connector[Settings, Scope]):
 
         # Keep published parents in windows until their threads have revisions.
         waiting: set[int] = set()
-        splitting: list[tuple[int, int]] = []
+        # The deletion batch may already have published the thread. Its
+        # neighbors still need separate windows when we retry the split.
+        splitting: list[tuple[int, int]] = [retry] if retry else []
 
         def windows():
             isolated: dict[int, Message] = {}
@@ -367,12 +365,14 @@ class Slack(Connector[Settings, Scope]):
                     right = bisect_right(ordered, end, key=lambda m: m.ts)
                     parts = [self._rendered(m) for m in ordered[left:right]]
                     isolated.update((m.ts, m) for m in parts)
+                    if retry and start == retry[0]:
+                        continue  # This window was already retired.
                     if start in published and start != end:
                         # If the conversation is unchanged, it can safely stay
                         # until the writer accepts the individual messages.
                         old = self._change(channel, "window", start, parts)
                         if self.known.get(old.root_id) != old.source_revision:
-                            self.split[old.root_id] = parts[0].ts
+                            self.split[old.root_id] = (parts[0].ts, parts[-1].ts)
             for item in build(messages, own, self._rendered, isolated):
                 built[item.start] = item.end
                 ledger[item.start] = [item.start, item.end]
@@ -467,6 +467,14 @@ class Slack(Connector[Settings, Scope]):
         saved = self.state.channels.get(channel.id, new)
         previous = saved.until(frontier)
         ledger = self.ledger[channel.id]
+        retry = None
+        if saved.empty and not saved.since and saved.windows:
+            # Even a packed cursor keeps both rotation positions. Only the
+            # first replacement anchors the read so threads can checkpoint
+            # independently inside the split.
+            retry = (saved.windows, saved.threads or saved.windows)
+            ledger.setdefault(saved.windows, [saved.windows, saved.windows])
+            previous.windows = previous.threads = 0
         if large and len(previous.look) == 2:
             # Even within the overlap, resume at the next unread part. The
             # following complete pass checks the overlap again.
@@ -492,7 +500,9 @@ class Slack(Connector[Settings, Scope]):
         if large:
             begun.threads = 0
         news = recent, max(0, previous.sweeps[0] - OVERLAP)
-        for rest, changes in self._parts(channel, oldest, latest, max(0, look - OVERLAP), news):
+        for rest, changes in self._parts(
+            channel, oldest, latest, max(0, look - OVERLAP), news, retry
+        ):
             # Stopped here, the next run reads from `rest` on. Without anchors, which would
             # make it begin at the last window again.
             limit = 10**18 - 1 if large else frontier
@@ -695,7 +705,7 @@ class Slack(Connector[Settings, Scope]):
 
     def content(self, cursor):
         self._open(cursor)
-        self.split: dict[str, int] = {}
+        self.split: dict[str, tuple[int, int]] = {}
         self.state.seen = self.note
         # A channel can disappear during the scan. Use one cursor format
         # throughout the run, even if the remaining count falls to 64.
@@ -759,9 +769,9 @@ class Slack(Connector[Settings, Scope]):
             state = self.state
             if resume:
                 # The delete may remove the last live window. Restart this
-                # channel with the first replacement still due on interruption.
-                channel, stamp = resume
-                retry = ChannelCursor(windows=stamp, empty=True)
+                # channel with all replacements still separate on interruption.
+                channel, (first, last) = resume
+                retry = ChannelCursor(windows=first, threads=last, empty=True)
                 state = replace(state, channels={**state.channels, channel: retry})
             kept = state.encode(len(self.channels))
             batch = ContentBatch(changes=document_changes(pending.values()), cursor=kept)
@@ -813,10 +823,10 @@ class Slack(Connector[Settings, Scope]):
             if targets & bad or targets - acknowledged:
                 return
             if change.root_id in self.split and change.root_id in self.known:
-                stamp = self.split.pop(change.root_id)
+                bounds = self.split.pop(change.root_id)
                 # Retire the mixed window in a separate batch. The parent can be refused.
                 yield from take(Delete(root_id=change.root_id, source_revision="empty"))
-                yield flush((change.root_id.split(":")[2], stamp))
+                yield flush((change.root_id.split(":")[2], bounds))
             if pending and over():
                 yield flush()
             identity = change.root_id.split(":")[2]
