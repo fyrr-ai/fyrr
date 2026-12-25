@@ -345,6 +345,40 @@ struct Recovering {
 }
 
 impl Preparation<'_> {
+    /// Only a new Linear key needs the other kinds' bindings. A team may
+    /// have no issues, so even the entire revision view cannot supply them.
+    async fn linear_cursors(&self, cursor: Option<&str>) -> Result<Vec<String>> {
+        let mut saved = Vec::new();
+        let Some(teams) = self.source.scope.get("team_ids").and_then(|v| v.as_array()) else {
+            return Ok(saved);
+        };
+        // Validated scope entries are dashed UUIDs or uppercase keys.
+        let missing = teams.iter().filter_map(|v| v.as_str()).any(|team| {
+            !team.contains('-')
+                && !cursor
+                    .is_some_and(|c| c.contains(&fyrr_core::limits::digest(team.as_bytes())[7..]))
+        });
+        if missing {
+            for kind in SyncKind::ALL {
+                if kind != self.kind
+                    && let Some(other) =
+                        crate::sync_lease::CursorLease::peek(self.config, &self.source.id, kind)
+                            .await?
+                {
+                    // Two kinds must not independently establish a first binding.
+                    if other
+                        .lease
+                        .is_some_and(|l| l.expires_at > fyrr_core::clock::now())
+                    {
+                        return Err(WriterError::SyncBusy);
+                    }
+                    saved.extend(other.cursor);
+                }
+            }
+        }
+        Ok(saved)
+    }
+
     async fn read(
         &self,
         state: &mut CursorState,
@@ -388,7 +422,11 @@ impl Preparation<'_> {
             WriterError::ProviderFailureCause(Some(error.code()), crate::ProviderReason::Other)
         })?;
         let limits = crate::batch::Limits::for_source(self.config, self.source);
-        let source_json = crate::sync::source_json(self.config, self.source, limits, context.full);
+        let mut source = crate::sync::source_json(self.config, self.source, limits, context.full);
+        if self.source.provider == "linear" && !context.full {
+            source["related_cursors"] = self.linear_cursors(state.cursor.as_deref()).await?.into();
+        }
+        let source_json = source.to_string();
         // shortcut: a members snapshot is held whole until the provider read
         // ends, as the commit holds it whole too.
         let mut held: Vec<ConnectorBatch> = Vec::new();

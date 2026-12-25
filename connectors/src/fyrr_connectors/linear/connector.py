@@ -249,11 +249,12 @@ class Linear(DelegatedSnapshot[Settings, Scope]):
         yield from super()._upserts(known, seen)
 
     def _bind(self, pinned: dict[str, str]) -> None:
-        # Each kind gets its own cursor. Revisions also guard a fresh kind and
-        # --full, which resets the cursor even when the scope did not change.
+        # A first read may only have another kind's cursor. A full reset
+        # discards all cursors and needs an indexed revision for each key.
         saved = []
-        if self._start and self._start.startswith("linear:"):
-            saved = self._start.removeprefix("linear:").split(",")
+        for cursor in (self._start, *self.context.related_cursors):
+            if cursor and cursor.startswith("linear:"):
+                saved.extend(cursor.removeprefix("linear:").split(","))
         verified = set()
         for revision in chain(saved, getattr(self, "_known", {}).values()):
             stamp, _, rest = revision.partition(":")
@@ -263,7 +264,9 @@ class Linear(DelegatedSnapshot[Settings, Scope]):
                 verified.add(stamp)
         if self.context.full and verified != pinned.keys():
             raise ValueError("linear_team_ids_invalid")
-        self._checkpoint = "linear:" + ",".join(f"{key}:{team}" for key, team in pinned.items())
+        self._checkpoint = "linear:" + ",".join(
+            f"{key}:{team}" for key, team in sorted(pinned.items())
+        )
 
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
         self._start = cursor

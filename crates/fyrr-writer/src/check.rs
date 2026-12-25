@@ -176,7 +176,9 @@ pub(crate) async fn worker(config: &Config, id: &str) -> ExitCode {
         return ExitCode::FAILURE;
     };
     let json = sync::source_json(config, source, Limits::for_source(config, source), false);
-    host.check(&json).await.map_or(ExitCode::FAILURE, send)
+    host.check(&json.to_string())
+        .await
+        .map_or(ExitCode::FAILURE, send)
 }
 
 fn send(report: Report) -> ExitCode {

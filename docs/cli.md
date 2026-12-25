@@ -261,7 +261,9 @@ once before the first sync. A dry run works without it.
   source does not use is skipped, also when you name it.
 - **`--full`** forgets the position in the source and reads it from the start. Use it when a
   page tells you to, for example after you widen the scope of a source. A first sync does not
-  need it, and an interrupted one would start over.
+  need it, and an interrupted one would start over. For [Linear team keys](connectors/linear.md)
+  (needs v0.3.0), `--full` needs an indexed issue for each key to verify the team.
+  Use a normal sync for empty teams.
 - **`--dry-run`** runs the providers and checks their output, and writes nothing. It
   cannot be combined with `--due` or `--full`.
 - **`--due`** runs only the kinds whose configured interval has passed. Use it from cron.

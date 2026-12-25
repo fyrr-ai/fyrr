@@ -157,7 +157,7 @@ def open_connector(
 ) -> Connector:
     """Instantiate the connector of one configured source (fyrr's JSON form:
     source_id, provider, permissions, readers, settings, scope, limits, optional
-    preparation, full). The provider metadata comes from its entry point unless given."""
+    preparation, full, related_cursors). Metadata defaults to the provider entry point."""
     if info is None:
         info = provider_entry_point(source["provider"]).load()()
     cls = connector_class(info)
@@ -169,6 +169,7 @@ def open_connector(
         scope=cls.Scope.parse(source.get("scope"), "scope"),
         limits=Limits(**source["limits"], **source.get("preparation", {})),
         full=source.get("full") is True,
+        related_cursors=tuple(source.get("related_cursors", ())),
         lookup_revisions=revision_view[0] if revision_view else None,
         next_revisions=revision_view[1] if revision_view else None,
     )

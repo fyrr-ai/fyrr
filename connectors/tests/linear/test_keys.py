@@ -125,6 +125,22 @@ def test_key_binds_reader_proofs_and_later_scans_to_team_id(keyed):
                 next(scan().run(kind, None))
 
 
+def test_team_order_does_not_change_the_cursor(keyed):
+    _, replies, _, scan = keyed
+    scope = {"team_ids": ["ENG", "OPS"]}
+    result = teams(TEAM, OTHER)
+    nodes = result["data"]["teams"]["nodes"]
+    nodes[1]["key"] = "OPS"
+    eng, ops = page(), page(team=OTHER)
+    eng["data"]["team"]["key"] = "ENG"
+    ops["data"]["team"]["key"] = "OPS"
+    replies.extend([result, eng, ops])
+    [first] = scan(scope=scope).content(None)
+    nodes.reverse()
+    replies.extend([result, eng, ops])
+    assert not list(scan(scope=scope).content(first.cursor))
+
+
 @pytest.mark.parametrize("initial", ["empty", "pending", "committed"])
 def test_empty_team_keeps_its_identity(keyed, initial):
     calls, replies, known, scan = keyed

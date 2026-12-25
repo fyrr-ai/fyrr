@@ -69,8 +69,30 @@ if __name__ == "__main__":
     # scripts/diff-vs-main compares the published issue and its unchanged rescan.
     class Handler(JsonHandler):
         def do_POST(self):
-            self.read_body()
-            self.send_json(200, page(ISSUE, SECOND))
+            request = json.loads(self.read_body())
+            if self.path == "/fake/reassign":
+                Handler.reassigned = True
+                self.send_json(200, {"result": True})
+            elif self.path == "/fake/reads":
+                self.send_json(200, {"result": Handler.reads})
+            elif "teams(" in request["query"]:
+                team = OTHER if self.reassigned else TEAM
+                teams = comments({"key": "ENG", "id": team})
+                teams["pageInfo"]["endCursor"] = None
+                self.send_json(200, {"data": {"teams": teams}})
+            elif " key" in request["query"]:
+                team = request["variables"]["team"]
+                result = page()
+                if team == OTHER:
+                    Handler.reads += 1
+                    result = page({**SECOND, "team": {"id": OTHER}}, team=OTHER)
+                result["data"]["team"]["key"] = "ENG"
+                self.send_json(200, result)
+            else:
+                self.send_json(200, page(ISSUE, SECOND))
+
+        reassigned = False
+        reads = 0
 
     with Serving(Handler) as server:
         print(json.dumps({"endpoint": server.endpoint}), flush=True)

@@ -3,6 +3,53 @@
 //! it reads, and the batches it prepares.
 use super::*;
 
+/// A team without issues has no document revision to pin its key. Each kind
+/// must consult the binding another kind saved before requesting issues.
+#[test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+fn incremental_linear_keeps_empty_team_bindings_across_kinds_on_storage() {
+    for (first, later) in [
+        ("reconcile", &["content"][..]),
+        ("content", &["reconcile", "permissions", "members"][..]),
+    ] {
+        let api = synthetic::Server::start("test_linear.py");
+        let (worker, root) = setup_sized(Backend::Local, 0);
+        let mut config = std::fs::read_to_string(&worker).unwrap();
+        config.push_str(&format!(
+            "\n[[sources]]\nid='linear'\ntype='linear'\n{}\n[sources.settings]\n\
+             api_key={{env='FYRR_LINEAR_TEST'}}\napi_endpoint='{}'\n\
+             [[sources.settings.profiles]]\nuser_id='reader'\napi_key={{env='FYRR_LINEAR_USER'}}\n\
+             [sources.scope]\nteam_ids=['ENG']\n",
+            synthetic::SYNC,
+            api.endpoint
+        ));
+        std::fs::write(&worker, config).unwrap();
+        command(&worker, &["writer", "namespace", "create"]);
+        let sync = |kind: &str| {
+            worker_command(&worker)
+                .env("FYRR_LINEAR_TEST", "synthetic")
+                .env("FYRR_LINEAR_USER", "personal")
+                .args(["writer", "sync", "linear", "--kind", kind])
+                .output()
+                .unwrap()
+        };
+        synthetic::synced(&sync(first));
+        publish(&committer_host(&worker, &root));
+        api.call("reassign", json!({}));
+        for kind in later {
+            let output = sync(kind);
+            let text = report(&output);
+            assert_eq!(
+                api.call("reads", json!({})),
+                0,
+                "{first} then {kind}: {text}"
+            );
+            assert_eq!(output.status.code(), Some(1), "{text}");
+            assert!(text.contains("linear_team_ids_invalid"), "{text}");
+        }
+    }
+}
+
 /// A non-content batch is a header with no rows and may be as large as the
 /// configured envelope: one members part (at most 256 users and groups) whose
 /// groups list a thousand members each is a header of over 2 MiB, which both
