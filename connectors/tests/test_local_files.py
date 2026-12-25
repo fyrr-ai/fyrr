@@ -31,6 +31,8 @@ class Writer:
         metadata: bool = False,
         markdown_sections: bool = False,
         include_documents: bool = False,
+        limits: Limits = LIMITS,
+        permissions: str = "fixed",
     ) -> LocalFiles:
         view = self.view()
         pages = iter([list(view.items())])
@@ -43,13 +45,13 @@ class Writer:
         return LocalFiles(
             SourceContext(
                 source_id="files",
-                permissions="fixed",
-                readers=("grp:a",),
+                permissions=permissions,
+                readers=("grp:a",) if permissions == "fixed" else (),
                 settings=LocalFilesSettings.parse(
                     {"metadata": metadata, "markdown_sections": markdown_sections}
                 ),
                 scope=LocalFilesScope.parse(raw_scope),
-                limits=LIMITS,
+                limits=limits,
                 lookup_revisions=lambda roots: {r: view[r] for r in roots if r in view},
                 next_revisions=lambda: next(pages, []),
             )
@@ -637,6 +639,13 @@ def test_metadata_title_and_updated_at(tmp_path: Path) -> None:
         ),
         "h2_only.md": "## Only H2\nBody.\n",
         "plain.txt": "# Heading in text file\nBody.\n",
+        "Příliš žlutý_kůň-42.txt": "Body.",
+        ".notes": "Hidden",
+        "README": "No extension",
+        "same-title.md": "---\ntitle: Same Title\n---\nBody.",
+        "same_heading.md": "Intro\n# Same heading ###\nBody.",
+        "first line.md": "first line\nBody.",
+        "globex-invoice-7731.md": "# Payment\nBody.",
         "long_fm.md": f"---\ntitle: {'ž' * 600}\n---\nBody.\n",
     }
     for name, body in files.items():
@@ -644,6 +653,7 @@ def test_metadata_title_and_updated_at(tmp_path: Path) -> None:
         path.write_text(body, encoding="utf-8")
         os.utime(path, (stamp, stamp))
 
+    (tmp_path / "empty.txt").write_bytes(b"")
     bad_utf8 = tmp_path / "broken.md"
     bad_utf8.write_bytes(b"bad\xffbytes")
     os.utime(bad_utf8, (stamp, stamp))
@@ -657,7 +667,8 @@ def test_metadata_title_and_updated_at(tmp_path: Path) -> None:
     default_changes = {c["root_id"]: c for c in default_writer.sync([tmp_path])}
     assert default_changes["fm_unquoted.md"]["metadata"].get("title") is None
     assert default_changes["fm_unquoted.md"]["metadata"].get("updated_at") is None
-    assert len(default_changes["fm_unquoted.md"]["sections"]) == 1
+    for name, body in files.items():
+        assert default_changes[name]["sections"] == [{"text": body}]
 
     # Opt-in metadata extracts titles (with YAML edge cases) and updated_at.
     extra = {
@@ -696,6 +707,11 @@ def test_metadata_title_and_updated_at(tmp_path: Path) -> None:
     assert changes["h1_after_fence.md"]["metadata"]["title"] == "Skutečný nadpis"
     assert changes["h2_only.md"]["metadata"]["title"] == "h2_only"
     assert changes["plain.txt"]["metadata"]["title"] == "plain"
+    assert "empty.txt" not in changes
+    for name in ("Příliš žlutý_kůň-42.txt", ".notes", "README", "globex-invoice-7731.md"):
+        assert changes[name]["sections"] == [{"text": f"{Path(name).stem}\n\n{files[name]}"}]
+    for name in ("same-title.md", "same_heading.md", "first line.md"):
+        assert changes[name]["sections"] == [{"text": files[name]}]
     long_title = changes["long_fm.md"]["metadata"]["title"]
     assert len(long_title.encode("utf-8")) <= MAX_METADATA_VALUE_BYTES
     assert long_title == "ž" * (MAX_METADATA_VALUE_BYTES // 2)
@@ -722,6 +738,182 @@ def test_metadata_title_and_updated_at(tmp_path: Path) -> None:
     # Enabling markdown_sections also advances source_revision for existing files.
     re_extracted = writer.sync([tmp_path], metadata=True, markdown_sections=True)
     assert len(re_extracted) == len(changes)
+
+
+@pytest.mark.parametrize("name", ["čaj.txt", "čaj.md"])
+def test_file_name_yields_to_the_document_byte_limit(tmp_path: Path, name: str) -> None:
+    # The prefix needs six bytes. Count the body across all sections in UTF-8.
+    path = tmp_path / name
+    header = "# A\n## B\n" if path.suffix == ".md" else ""
+    size = LIMITS.document_max_bytes - (8 if header else 0)
+    for spare in (5, 6):
+        body = header + "ž" + "x" * (size - spare - 2)
+        path.write_text(body)
+        [plain] = Writer().sync([tmp_path], markdown_sections=True)
+        [named] = Writer().sync([tmp_path], metadata=True, markdown_sections=True)
+        expected = plain["sections"]
+        if spare == 6:
+            expected[0]["text"] = "čaj\n\n" + expected[0]["text"]
+        assert named["sections"] == expected
+
+
+def test_file_name_yields_to_the_commit_group_limit(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    # The name adds a fourteenth 16 KiB chunk. Each keyword-only record costs 2 KiB.
+    path = tmp_path / "acme-framework-agreement.txt"
+    body = "bordercases " + "a " * 106_490
+    path.write_text(body)
+    limits = Limits(
+        max_rows=256,
+        document_max_bytes=220 << 10,
+        max_bytes=251 << 10,
+        change_max_bytes=(251 - 16) << 10,
+        record_bytes=2048,
+    )
+    raised = replace(limits, max_bytes=255 << 10, change_max_bytes=(255 - 16) << 10)
+    writer = Writer()
+    [original] = writer.sync([tmp_path], metadata=True, limits=limits)
+    assert original["sections"] == [{"text": body}]
+    writer.commit()
+    assert not writer.sync([tmp_path], metadata=True, limits=limits)
+    [updated] = writer.sync([tmp_path], metadata=True, limits=raised)
+    assert updated["sections"] == [{"text": f"{path.stem}\n\n{body}"}]
+
+    writer.sync([tmp_path], markdown_sections=True, limits=limits)
+    writer.commit()
+    assert not writer.sync([tmp_path], markdown_sections=True, limits=raised)
+
+
+@pytest.mark.parametrize("body", ["\ufeff", "\ufeff \t\n", "\ufeff\ufeff"])
+def test_bom_without_text_has_no_searchable_name(tmp_path: Path, body: str) -> None:
+    (tmp_path / "emptymarker.md").write_text(body)
+    assert not Writer().sync([tmp_path], metadata=True)
+
+
+@pytest.mark.parametrize(
+    ("name", "body"),
+    [
+        ("Füße.md", "# FÜSSE\nBody."),
+        ("Escaped.md", '---\ntitle: "\\u0045scaped"\n---\nBody.'),
+    ],
+)
+def test_markdown_keeps_name_missing_from_indexed_text(
+    tmp_path: Path, name: str, body: str
+) -> None:
+    (tmp_path / name).write_text(body)
+    [change] = Writer().sync([tmp_path], metadata=True)
+    assert change["sections"] == [{"text": f"{Path(name).stem}\n\n{body}"}]
+
+
+def _publish_v1(writer: Writer, path: Path, permissions: str = "fixed") -> None:
+    import os
+    from hashlib import sha256
+
+    os.utime(path, (1_700_000_000, 1_700_000_000))
+    # The published v1 revision includes the readers, URI, raw bytes and metadata tag.
+    digest = sha256()
+    readers = [b"grp:a"] if permissions == "fixed" else []
+    for token in [*readers, path.as_uri().encode()]:
+        digest.update(len(token).to_bytes(8, "big") + token)
+    tag = b"v1:meta=1:md=0:mtime=2023-11-14T22:13:20.000000+00:00"
+    digest.update(path.read_bytes() + len(tag).to_bytes(8, "big") + tag)
+    writer.published[path.name] = (digest.hexdigest(), path.as_uri())
+
+
+def test_metadata_upgrade_republishes_only_files_that_gain_a_name(tmp_path: Path) -> None:
+    writer = Writer()
+    for name, body in (
+        ("acme-framework-agreement.txt", "Terms"),
+        ("same-title.md", "# Same title\nBody"),
+        ("full.txt", "x" * LIMITS.document_max_bytes),
+    ):
+        path = tmp_path / name
+        path.write_text(body)
+        _publish_v1(writer, path)
+
+    [change] = writer.sync([tmp_path], metadata=True)
+    assert change["sections"] == [{"text": "acme-framework-agreement\n\nTerms"}]
+    writer.commit()
+    assert not writer.sync([tmp_path], metadata=True)
+
+
+def _agreement(work: str, uri_bytes: int) -> Path:
+    # Pin the URI length because it counts towards the group budget.
+    name = "acme-framework-agreement.txt"
+    base = Path(work) / ("d" * (uri_bytes - len((Path(work) / name).as_uri()) - 1))
+    base.mkdir()
+    return base / name
+
+
+@pytest.mark.parametrize("permissions", ["fixed", "sync"])
+@pytest.mark.parametrize("group", [253 << 10, 200_000])
+def test_upgrade_keeps_a_file_without_room_for_a_replacement(permissions, group) -> None:
+    from dataclasses import replace
+    from tempfile import TemporaryDirectory
+
+    # A replacement adds 93 bytes for the prior revision even without the name.
+    if group == 200_000:
+        size = 162_668 if permissions == "fixed" else 162_600
+        document, uri = 199_999, 78
+    else:
+        size, document, uri = 213_466, 220 << 10, 127
+    limits = Limits(
+        max_rows=256,
+        document_max_bytes=document,
+        max_bytes=group,
+        change_max_bytes=group - (16 << 10),
+        record_bytes=2048,
+    )
+    raised = replace(limits, max_bytes=256 << 10, change_max_bytes=240 << 10)
+    with TemporaryDirectory(dir="/tmp") as work:
+        path = _agreement(work, uri)
+        body = "bordercases " + "a " * ((size - 12) // 2)
+        path.write_text(body)
+        writer = Writer()
+        _publish_v1(writer, path, permissions)
+
+        def sync(budget):
+            return writer.sync([path.parent], metadata=True, limits=budget, permissions=permissions)
+
+        assert not sync(limits)
+        assert not sync(limits)
+        [change] = sync(raised)
+        assert change["sections"] == [{"text": f"{path.stem}\n\n{body}"}]
+        writer.commit()
+        assert not sync(raised)
+
+
+@pytest.mark.parametrize(
+    ("permissions", "size", "uri"), [("fixed", 162_596, 89), ("sync", 162_561, 85)]
+)
+def test_edit_after_name_upgrade_fits_the_original_group(permissions, size, uri) -> None:
+    import json
+    import os
+    from tempfile import TemporaryDirectory
+
+    limits = Limits(
+        max_rows=256,
+        document_max_bytes=199_999,
+        max_bytes=200_000,
+        change_max_bytes=200_000 - (16 << 10),
+        record_bytes=2048,
+    )
+    with TemporaryDirectory(dir="/tmp") as work:
+        path = _agreement(work, uri)
+        path.write_text("startertext")
+        writer = Writer()
+        _publish_v1(writer, path, permissions)
+        [named] = writer.sync([path.parent], metadata=True, limits=limits, permissions=permissions)
+        writer.commit()
+        # The writer adds the prior revision before weighing the edit and its ten chunks.
+        path.write_text("bordercases " + "a" * (size - 12))
+        os.utime(path, (1_700_000_000, 1_700_000_000))
+        [edit] = writer.sync([path.parent], metadata=True, limits=limits, permissions=permissions)
+        assert edit["sections"][0]["text"].endswith(path.read_text())
+        edit["expected_prior_revision"] = named["source_revision"]
+        encoded = json.dumps(edit, separators=(",", ":")).encode()
+        assert len(encoded) + 10 * limits.record_bytes <= limits.change_max_bytes
 
 
 def test_include_keeps_path_match_semantics(tmp_path: Path) -> None:
@@ -812,6 +1004,7 @@ def test_markdown_heading_sections(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     (tmp_path / "no_headings.md").write_text("Just a paragraph.\nSecond line.\n", encoding="utf-8")
+    (tmp_path / "steps.md").write_text("# Start\nOne\n## Finish\nTwo")
     (tmp_path / "empty.md").write_text("   \n", encoding="utf-8")
     (tmp_path / "notes.txt").write_text("# One\nBody\n## Two\nMore\n", encoding="utf-8")
 
@@ -853,6 +1046,20 @@ def test_markdown_heading_sections(tmp_path: Path) -> None:
     assert changes["no_headings.md"]["sections"] == [{"text": "Just a paragraph.\nSecond line.\n"}]
     assert changes["empty.md"]["sections"] == [{"text": "   \n"}]
     assert changes["notes.txt"]["sections"] == [{"text": "# One\nBody\n## Two\nMore\n"}]
+
+    named = {
+        c["root_id"]: c for c in Writer().sync([tmp_path], metadata=True, markdown_sections=True)
+    }
+    assert named["guide.md"]["sections"] == [
+        {"text": "guide\n\nIntro before headings."},
+        *guide_sections[1:],
+    ]
+    first, second = changes["steps.md"]["sections"]
+    assert named["steps.md"]["sections"] == [{**first, "text": "steps\n\n# Start\nOne"}, second]
+    assert (
+        named["steps.md"]["metadata"]["source_uri"] == changes["steps.md"]["metadata"]["source_uri"]
+    )
+    assert "empty.md" not in named
 
 
 def test_binary_extraction_is_opt_in_and_bounded(tmp_path, monkeypatch) -> None:
@@ -940,6 +1147,7 @@ def test_kernel_read_requires_the_published_file_and_configured_uid(monkeypatch,
                 source_id="files",
                 permissions="sync",
                 readers=readers,
+                limits=LIMITS,
             )
             return result.documents[0]["body"]
 
@@ -951,7 +1159,7 @@ def test_kernel_read_requires_the_published_file_and_configured_uid(monkeypatch,
             for c in changes
         )
 
-        def grants():
+        def grants(limits=LIMITS):
             pages = iter([[(c["root_id"], c["source_revision"]) for c in changes]])
             connector = LocalFiles(
                 SourceContext(
@@ -960,7 +1168,7 @@ def test_kernel_read_requires_the_published_file_and_configured_uid(monkeypatch,
                     readers=("grp:ignored",),
                     settings=LocalFilesSettings.parse(settings),
                     scope=LocalFilesScope.parse(scope),
-                    limits=LIMITS,
+                    limits=limits,
                     next_revisions=lambda: next(pages, []),
                 )
             )
@@ -975,6 +1183,17 @@ def test_kernel_read_requires_the_published_file_and_configured_uid(monkeypatch,
         assert first_grants[file.name][0] == ("usr:" + user,)
         assert first_grants[file.name][1].startswith(f"fyrr:proof:v1:{file_rev}:")
         assert first_grants["invalid.txt"][0] == ()
+        # A permissions sync before the content upgrade must still prove the published v1.
+        legacy, _, _ = _local_probe.read(file, LIMITS.document_max_bytes, False, True, True)
+        assert legacy != file_rev
+        with monkeypatch.context() as patch:
+            row = next(c for c in changes if c["root_id"] == file.name)
+            patch.setitem(row, "source_revision", legacy)
+            readers, proof = grants()[file.name]
+            assert readers == ("usr:" + user,)
+            assert proof.startswith(f"fyrr:proof:v1:{legacy}:")
+        # A larger budget alone does not change the published file or its proof.
+        assert grants(testkit.DEFAULT_LIMITS) == first_grants
         none = {file.name: (), "invalid.txt": ()}
         # Account probes start at / and require read permission on every ancestor.
         parent.chmod(0o311)

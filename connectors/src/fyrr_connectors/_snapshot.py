@@ -19,6 +19,7 @@ from .connector import (
     ContentBatch,
     ContentBatcher,
     DocumentPermission,
+    EncodedChange,
     Limits,
     ListingBatch,
     PermissionBatch,
@@ -310,8 +311,11 @@ class Snapshot(Connector[SettingsT, ScopeT]):
         limits = self.context.limits
         batcher = ContentBatcher(limits)
         row = batcher.encode(change)
-        if batcher.oversized(row):
-            return False
+        return not batcher.oversized(row) and self._fits_preparation(row)
+
+    def _fits_preparation(self, row: EncodedChange, known: dict[str, str] | None = None) -> bool:
+        """Check the writer's change budget, reusing an existing revision page if available."""
+        limits = self.context.limits
         if not limits.record_bytes:
             return True
 
@@ -319,19 +323,19 @@ class Snapshot(Connector[SettingsT, ScopeT]):
         # chunk. Snapshot documents have no connector map or supplied vectors.
         [value] = rows_to_json(row.rows)
         encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
-        left = (
-            limits.change_max_bytes
-            - len(encoded)
-            - limits.record_bytes * _chunk_count(text.encode())
-        )
+        chunks = sum(_chunk_count(section["text"].encode()) for section in value["sections"])
+        left = limits.change_max_bytes - len(encoded) - limits.record_bytes * chunks
         if left < 0:
             return False
         # The writer fills in the prior revision before weighing a replacement.
         # Only look it up when even a fully escaped revision could change the verdict.
         field = len(',"expected_prior_revision":')
         lookup = self.context.lookup_revisions
-        if lookup and left < field + 2 + 2 * MAX_REVISION_BYTES:
-            prior = lookup([doc.root_id]).get(doc.root_id)
+        if left < field + 2 + 2 * MAX_REVISION_BYTES:
+            root = value["root_id"]
+            if known is None:
+                known = lookup([root]) if lookup else {}
+            prior = known.get(root)
             if prior is not None:
                 return field + len(json.dumps(prior, ensure_ascii=False).encode()) <= left
         return True

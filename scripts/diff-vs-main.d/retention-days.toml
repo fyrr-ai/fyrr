@@ -142,3 +142,7 @@ why = "Return the previous publication on both sides. Neither commit writes."
 [[expect]]
 match = '^idle commit( \(2\))? \| request HEAD not_found dataset\.lance/_versions/(12\.manifest: 1 -> 0|14\.manifest: 0 -> 1)$'
 why = "Probe the next version once, two versions further along after expiry."
+
+[[expect]]
+match = '^(?:index the dated file|unchanged content(?: \(2\))?) \| report\[0\]: (.*"text_bytes": )18(.*"text_bytes": )18(.*) -> (?:\1)21(?:\2)21\3$'
+why = "With metadata enabled, the stem of 0.txt and two newlines add three bytes."

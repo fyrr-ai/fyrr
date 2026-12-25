@@ -19,6 +19,7 @@ from urllib.parse import unquote_to_bytes, urlsplit
 
 from . import _local_probe
 from ._files import FORMATS, FileScope, file_text, require_documents
+from ._local_probe import named_revision
 from ._snapshot import MAX_ENTRIES, Grant, SyncedSnapshot
 from .arrow import Delete, Location, Metadata, Section, Upsert, rows_to_json
 from .config import ConfigError, ConfigModel, setting
@@ -47,7 +48,7 @@ class LocalFilesSettings(ConfigModel):
     """Local file metadata, Markdown sections and Linux access profiles."""
 
     metadata: bool = setting(
-        description="Populate title and updated_at from file contents and mtime",
+        description="Index the file name and populate title and updated_at",
         default=False,
     )
     markdown_sections: bool = setting(
@@ -233,25 +234,24 @@ def _yaml_scalar(raw: str) -> str | None:
     return _fit(stripped)
 
 
-def _frontmatter(lines: list[str]) -> tuple[str | None, int]:
-    """Return `(title, body_start)` if `lines` opens with YAML frontmatter."""
+def _frontmatter(lines: list[str]) -> tuple[str | None, int, bool]:
+    """Return the title, body start and whether the title occurs literally in the YAML."""
     if not lines or lines[0].rstrip(" \t") != "---":
-        return None, 0
+        return None, 0, False
     end: int | None = None
     for index in range(1, len(lines)):
         if lines[index].rstrip(" \t") in ("---", "..."):
             end = index
             break
     if end is None:
-        return None, 0
-    title: str | None = None
+        return None, 0, False
     for line in lines[1:end]:
         match = _FRONTMATTER_TITLE.match(line)
         if match is not None:
             title = _yaml_scalar(match.group(1))
             if title is not None:
-                break
-    return title, end + 1
+                return title, end + 1, title in match.group(1)
+    return None, end + 1, False
 
 
 def _atx_heading(line: str) -> tuple[int, str] | None:
@@ -292,15 +292,35 @@ def _markdown_lines(lines: Iterable[str]) -> Iterator[tuple[str, tuple[int, str]
             yield line, _atx_heading(line)
 
 
+def _name_words(value: str) -> str:
+    """Compare a file name with a heading written with spaces instead of separators."""
+    return re.sub(r"[\s_-]+", " ", value.lower()).strip()
+
+
+def _prepend_name(change: Upsert, name: str, limit: int) -> Upsert:
+    """Keep the original text if adding the name would exceed the text limit."""
+    prefix = f"{name}\n\n"
+    sections = change.sections
+    if len(prefix.encode()) + sum(len(section.text.encode()) for section in sections) <= limit:
+        first = replace(sections[0], text=prefix + sections[0].text)
+        return replace(
+            change,
+            source_revision=named_revision(change.source_revision),
+            sections=[first, *sections[1:]],
+        )
+    return change
+
+
 def _markdown(
-    text: str, stem: str, *, want_title: bool, split_sections: bool
-) -> tuple[str | None, list[Section]]:
-    """Extract optional title and optional heading-delimited sections from Markdown."""
+    text: str, stem: str | None, *, split_sections: bool
+) -> tuple[str | None, list[Section], str | None]:
+    """Return the title, sections and the file name still missing from the text."""
     all_lines = _LINES.split(text)
     if all_lines and all_lines[0].startswith("\ufeff"):
         all_lines[0] = all_lines[0].removeprefix("\ufeff")
-    fm_title, body_start = _frontmatter(all_lines)
+    fm_title, body_start, literal_title = _frontmatter(all_lines)
     first_h1: str | None = None
+    first_line = ""
     has_heading = False
     sections: list[Section] = []
     buffer: list[str] = list(all_lines[:body_start])
@@ -319,6 +339,8 @@ def _markdown(
         sections.append(Section(text=body, location=location))
 
     for line, heading in _markdown_lines(all_lines[body_start:]):
+        if stem and not first_line:
+            first_line = heading[1] if heading else line.strip()
         if heading is not None:
             level, raw_label = heading
             label = _fit(raw_label)
@@ -333,11 +355,22 @@ def _markdown(
         elif split_sections:
             buffer.append(line)
 
-    title = (fm_title or first_h1 or _fit(stem)) if want_title else None
-    if not split_sections or not has_heading:
-        return title, [Section(text=text)]
-    flush()
-    return title, sections or [Section(text=text)]
+    if has_heading:
+        flush()
+    else:
+        sections = [Section(text=text)]
+
+    if stem is None:
+        return None, sections, None
+    indexed_title = fm_title if literal_title else first_h1
+    name = _fit(stem)
+    title = fm_title or first_h1 or name
+    if name and _name_words(name) in (
+        _name_words(indexed_title or ""),
+        _name_words(first_line),
+    ):
+        name = None
+    return title, sections, name
 
 
 def _personal_root(base: Path, expected: str) -> int:
@@ -552,6 +585,7 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
         assert isinstance(settings, LocalFilesSettings)
         if self.context.scope.include_documents:
             require_documents()
+        limit = self.context.limits.document_max_bytes
         width = min(256, self.context.limits.max_rows)
         batch_number = 0
 
@@ -567,8 +601,24 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                 fingerprint.update((change.source_revision or "delete").encode())
             return ContentBatch(changes=rows, cursor=fingerprint.hexdigest())
 
-        def hand(change: Upsert | Delete) -> Iterator[ContentBatch]:
-            encoded = batcher.encode(change)
+        def hand(
+            change: Upsert | Delete, name: str | None = None, known: dict[str, str] | None = None
+        ) -> Iterator[ContentBatch]:
+            candidate = (
+                _prepend_name(change, name, limit)
+                if name and isinstance(change, Upsert)
+                else change
+            )
+            encoded = batcher.encode(candidate) if candidate is not change else None
+            if (
+                encoded is None
+                or batcher.oversized(encoded)
+                or not self._fits_preparation(encoded, known)
+            ):
+                # Even an identical replacement costs the bytes of its prior revision.
+                if known and known.get(change.root_id) == change.source_revision:
+                    return
+                encoded = batcher.encode(change)
             if batcher.oversized(encoded) and isinstance(change, Upsert):
                 # Its own row is over a batch: quarantined, as a file over the text limit is.
                 change = replace(change, sections=[Section(text="\0")])
@@ -611,7 +661,7 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                 try:
                     revision, data, updated_at = _local_probe.read(
                         path,
-                        self.context.limits.document_max_bytes,
+                        limit,
                         extract,
                         settings.metadata,
                         settings.markdown_sections,
@@ -626,13 +676,14 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                         continue
                     raise
                 found.add(root)
-                if known.get(root) == revision:
+                # Reconsider a v1 file on each scan: the name may now fit.
+                if known.get(root) == (named_revision(revision) if settings.metadata else revision):
                     continue
                 text: str | None
                 if data is None:
                     text = None
                 elif extract:
-                    text = file_text(path.name, data, self.context.limits.document_max_bytes)
+                    text = file_text(path.name, data, limit)
                 else:
                     try:
                         # Normalize extracted text, never the bytes used for source revisions.
@@ -641,25 +692,25 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                         text = data.decode("utf-8").translate(_CONTROLS)
                     except UnicodeDecodeError:
                         text = None
-                if text == "":
+                if text == "" or (
+                    settings.metadata and text is not None and not text.lstrip("\ufeff").strip()
+                ):
                     # Delete any old revision after a complete walk, like a missing file.
                     found.remove(root)
                     continue
-                if text is None:
-                    title = _fit(path.stem) if settings.metadata else None
-                    sections = [Section(text="\0")]
-                elif path.suffix.lower() in _MARKDOWN and (
-                    settings.metadata or settings.markdown_sections
+                stem = path.stem if settings.metadata else None
+                if (
+                    text is not None
+                    and path.suffix.lower() in _MARKDOWN
+                    and (settings.metadata or settings.markdown_sections)
                 ):
-                    title, sections = _markdown(
-                        text,
-                        path.stem,
-                        want_title=settings.metadata,
-                        split_sections=settings.markdown_sections,
+                    title, sections, name = _markdown(
+                        text, stem, split_sections=settings.markdown_sections
                     )
                 else:
-                    title = _fit(path.stem) if settings.metadata else None
-                    sections = [Section(text=text)]
+                    title = _fit(stem) if stem else None
+                    sections = [Section(text=text or "\0")]
+                    name = title if text is not None and text != "\0" else None
                 yield from hand(
                     Upsert(
                         root_id=root,
@@ -675,7 +726,9 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                         permission_revision="fyrr:require-proof:v1"
                         if self.context.permissions == "sync"
                         else None,
-                    )
+                    ),
+                    name,
+                    known,
                 )
         try:
             for root in self._gone(found, empty):
@@ -727,8 +780,13 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
             for batch in scan._content(None, batcher, skip_denied=True):
                 for row in rows_to_json(batch.changes):
                     root, revision = row["root_id"], row["source_revision"]
-                    if self.context.next_revisions and self._known.get(root) != revision:
-                        continue
+                    if self.context.next_revisions:
+                        # Preparation may have omitted the name to fit a replacement.
+                        # Prove the same bytes and bind the grant to the published form.
+                        published = self._known.get(root)
+                        if not published or named_revision(published) != named_revision(revision):
+                            continue
+                        revision = published
                     if any("\0" in section["text"] for section in row["sections"]):
                         continue
                     uri = urlsplit(row["metadata"]["source_uri"])
@@ -812,7 +870,7 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
             ):
                 continue
             for (root, revision), observed in zip(current.items(), revisions, strict=True):
-                if observed == revision:
+                if observed != "-" and revision in (observed, named_revision(observed)):
                     grants.setdefault(root, []).append(
                         f"usr:local-files:{self.context.source_id}:{profile.uid}:{profile.username}"
                     )
