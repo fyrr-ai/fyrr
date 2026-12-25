@@ -46,7 +46,6 @@ repeat_p95 = "systems[id=fyrr,variant=default].metrics.warm_c1_p95_ms.value"
 searches = "systems[id=fyrr,variant=default].metrics.warm_c1_p50_ms.n"
 first_ask_p50 = "systems[id=fyrr,variant=default].metrics.first_ask_c1_p50_ms.value"
 recall = "systems[id=fyrr,variant=default].metrics.recall_at_10.value"
-questions = "systems[id=fyrr,variant=default].metrics.recall_at_10.n"
 other_a_recall = "systems[id=onyx,variant=default].metrics.recall_at_10.value"
 
 [results."docs/assets/handbook-run.json"]
@@ -84,12 +83,6 @@ doc = "README.md"
 results = "site/data/compare-results.json"
 text = "Median latency was {} ms for a repeated search and {} ms for a first search"
 values = ["repeat_p50", "first_ask_p50"]
-
-[[figure]]
-doc = "README.md"
-results = "site/data/compare-results.json"
-text = "{} recall@10 over {} questions"
-values = [{ at = "recall", format = ".1%" }, "questions"]
 
 [[figure]]
 doc = "site/src/page.html"
