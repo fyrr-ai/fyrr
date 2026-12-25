@@ -133,6 +133,8 @@ fn setup(root: &Root, home: &Path, include: bool) -> io::Result<(PathBuf, File, 
         r#"
 [namespace]
 name = "folder"
+[namespace.analyzer]
+ascii_folding = true
 [storage]
 uri = "{uri}"
 [identity]
@@ -241,7 +243,12 @@ async fn session(
                 () = tokio::time::sleep(Duration::from_millis(250)) => {}
             }
         }
-        crate::commit::create(&loaded.config).await?;
+        // The generated settings are defaults for new folders. Workers and
+        // readers use the stored analyzer for an index created without folding.
+        match crate::commit::create(&loaded.config).await {
+            Ok(()) | Err(crate::WriterError::NamespaceSettingsFixed) => {}
+            Err(error) => return Err(error.into()),
+        }
         if !stop.is_cancelled() {
             crate::serve::run(
                 loaded,

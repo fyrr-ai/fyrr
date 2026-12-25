@@ -64,7 +64,7 @@ example of the format and leaves out keys that a running deployment may need, su
 | --- | --- | --- |
 | `[storage]`, `[embedding]`, `[[sources]]` | Where the index lives, who makes the vectors, what is indexed | This page |
 | `[identity]` | Who calls, and what they may read | [Identity](identity.md) |
-| `[namespace]` | Name, language, attributes, vectors, ranking | [Namespace settings](tuning.md) |
+| `[namespace]` | Name, language, accents, attributes, vectors, ranking | [Namespace settings](tuning.md) |
 | `[reader]`, `[writer]` | HTTP, cache, limits, schedules, maintenance | [Reader and writer settings](reader-writer.md), and for search depth and memory [Search performance and memory](performance.md) |
 
 ### How fyrr reads the file
@@ -189,8 +189,12 @@ documents, and with `reader_live = true` the reader embeds queries.
 
 **Choose the model before you create the namespace.** The model, `dimensions`,
 `send_dimensions` and the `roles` are fixed for its life. Another model needs a
-[new namespace](upgrades.md#switch-to-a-fresh-namespace). The same holds for the
-[language](tuning.md#the-analyzer-of-the-text) of the full-text search, so choose both now.
+[new namespace](upgrades.md#switch-to-a-fresh-namespace).
+
+Choose the [language and accent handling](tuning.md#the-analyzer-of-the-text) for
+keyword search at the same time. Both `language` and `ascii_folding` in
+`[namespace.analyzer]` are fixed at creation. The quickstart sets `ascii_folding = true`
+so you can search without typing accents.
 
 | Key | Default | Meaning |
 | --- | --- | --- |

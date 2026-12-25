@@ -2185,13 +2185,33 @@ async fn tools_mcp_follows_a_private_folder_on_storage() {
             },
         );
     };
-    fs::write(&note, "hello světe").unwrap();
+    let gap = "další text ".repeat(20);
+    fs::write(
+        &note,
+        format!("hello světe {gap}reklamační řád {gap}mlčenlivosti {gap}byt"),
+    )
+    .unwrap();
     for client in [&mut first, &mut second] {
         wait(client, "hello", 1);
         let fetch = client.call("fetch", json!({"source_id":"folder","root_id":"čaj.md"}));
         assert!(body(fetch).to_string().contains("světe"));
         let excluded = client.call("search", json!({"query":"excluded"}));
         assert_eq!(body(excluded)["hits"], json!([]));
+    }
+    for (query, expected) in [
+        ("reklamační řád", "reklamační řád"),
+        ("reklamacni rad", "reklamační řád"),
+        ("mlcenlivosti", "mlčenlivosti"),
+        ("být", "byt"),
+    ] {
+        let page = body(first.call("search", json!({"query":query,"excerpt_chars":40})));
+        let excerpt = &page["hits"][0]["excerpt"];
+        assert!(
+            excerpt["text"]
+                .as_str()
+                .is_some_and(|s| s.contains(expected)),
+            "{query}: {page}"
+        );
     }
     if denied {
         wait(&mut first, "private", 0);
