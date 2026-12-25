@@ -676,26 +676,28 @@ def test_a_large_workspace_resumes_after_the_busy_channel(slack, slack_index):
     }
 
 
-@pytest.mark.parametrize("incremental,bot", [(False, False), (False, True), (True, False)])
+@pytest.mark.parametrize("kind", ["first", "bots", "incremental", "quarantine"])
 def test_a_timeout_inside_one_window_still_gives_the_next_channel_a_turn(
-    slack, slack_index, sync, incremental, bot
+    slack, slack_index, sync, kind
 ):
     slack.workspace_channels()
     slack_index.scope["channel_types"] = ["public_channel"]
     busy = f"C{1:031}"
-    if incremental:
+    if kind == "incremental":
         slack.post()
         slack_index.sync()
     else:
         slack.messages[busy].clear()
     slack.post(busy, seconds=400)
-    for _ in range(60):
+    bot = kind == "bots"
+    for n in range(33 if kind == "quarantine" else 60):
         parent = slack.post(busy, bot=bot)
-        slack.post(busy, thread=parent["ts"], bot=bot)
+        text = "x" * 17_000 if kind == "quarantine" and n < 30 else "Good reply"
+        slack.post(busy, text, thread=parent["ts"], bot=bot)
     slack.post(busy, "End of window")
     # Catalog first, then 3 seconds per request. All threads overlap a single window.
     assert sync(slack_index, 330) is None
-    if not bot:
+    if kind != "quarantine" and not bot:
         assert slack_index.published
     slack.requests.clear()
     assert sync(slack_index, 360) is None
@@ -706,9 +708,33 @@ def test_a_timeout_inside_one_window_still_gives_the_next_channel_a_turn(
             break
     else:
         pytest.fail("the overlapping threads blocked publication of their window")
-    assert sum(":thread:" in key for key in slack_index.published) == (0 if bot else 60)
-    if incremental:
+    expected = {"bots": 0, "quarantine": 3}.get(kind, 60)
+    assert sum(":thread:" in key for key in slack_index.published) == expected
+    assert slack_index.cursor.startswith("U0:")
+    if kind == "incremental":
         assert len(slack_index.published) == 361
+
+
+def test_an_interrupted_update_before_the_first_rotation_stays_read(slack, slack_index):
+    keys = rooms(slack, 32)
+    new = slack.channels.pop(keys[0])
+    for key in keys[1:]:
+        slack.post(key)
+    slack_index.sync()
+    slack.channels[keys[0]] = new
+    slack.post(keys[0])
+    slack.post(keys[1], seconds=400)
+    # The second channel's change hands over the new channel's first read.
+    slack_index.limits = replace(slack_index.limits, max_rows=1)
+    stream = slack_index.run(cursor=slack_index.cursor)
+    slack_index.apply(next(stream))
+    stream.close()
+    assert slack_index.cursor.startswith("U0:")
+    for _ in range(2):
+        slack.post(keys[0], seconds=400)
+    for batch in slack_index.run(cursor=slack_index.cursor):
+        slack_index.apply(batch)
+        assert slack_index.cursor.startswith("U0:")
 
 
 @pytest.mark.parametrize("age", [0, 10])

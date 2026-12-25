@@ -148,7 +148,8 @@ def test_300_independent_channel_frontiers_fit_even_without_compression(width):
             windows=times[3],
             threads=times[4],
             start=times[0],
-            step=times[9] if n % 3 else 0,
+            step=times[9] if n % 2 else 0,
+            initial=n % 6 in (0, 2),
             anchors=[times[1:3]],
             sweeps=times[5:7],
             look=times[7:9],
@@ -163,6 +164,7 @@ def test_300_independent_channel_frontiers_fit_even_without_compression(width):
     assert resumed.channels.keys() == cursor.channels.keys()
     for key, old in cursor.channels.items():
         new = resumed.channels[key]
+        assert new.initial == old.initial
         assert (new.since, new.windows, new.threads, new.empty) == (
             old.since,
             old.windows,

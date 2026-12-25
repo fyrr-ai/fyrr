@@ -321,6 +321,7 @@ class Slack(Connector[Settings, Scope]):
             return Delete(root_id=identity, source_revision="empty")
 
         spans = []
+        migrating: set[int] = set()
         for start, end in own:
             if end > high:
                 continue
@@ -330,9 +331,12 @@ class Slack(Connector[Settings, Scope]):
                     bisect_left(shown, (start, 0)) : bisect_right(shown, (end, end))
                 ]
             }
+            if start in published:
+                migrating.update(stamps)
             spans.append((start, 3, end, partial(emptied, start, end, stamps)))
         changed = signs(messages)
         due = {thread for thread, sign in changed.items() if sign >= look}
+        due |= {thread for _, thread in shown} - known_threads
         saved = self.state.channels.get(channel.id)
         if (
             news
@@ -341,13 +345,12 @@ class Slack(Connector[Settings, Scope]):
             and len(saved.look) == 2
             and saved.threads
         ):
-            # A completed read can yield a delete (e.g. a bot-only thread).
-            # Its position is durable even without a published revision.
+            # Filtered and quarantined threads have no published revision.
+            # Only a message leaving a published window must be read again
+            # behind the marker, before that window can be rebuilt.
             marker = (found.get(saved.threads, saved.threads), saved.threads)
             due = {stamp for stamp in due if (found[stamp], stamp) > marker}
-        # A first reply can move a message out of its window behind the
-        # saved marker. Publish the thread before rebuilding that window.
-        due |= {thread for _, thread in shown} - known_threads
+            due |= migrating - known_threads
         rest = changed.keys() - due
         open_ones = {m.ts for m in messages if m.ts in rest - known_threads and self._answered(m)}
         again = rest & known_threads
@@ -385,11 +388,11 @@ class Slack(Connector[Settings, Scope]):
     def _news(self, channel, hand):
         """Hands over what is new since the channel's cursor, oldest first."""
         frontier = self.client.now
-        new = ChannelCursor(start=frontier, sweeps=[frontier, frontier])
+        large = len(self.channels) > SMALL_SCOPE
+        new = ChannelCursor(start=frontier, sweeps=[frontier, frontier], initial=large)
         saved = self.state.channels.get(channel.id, new)
         previous = saved.until(frontier)
         ledger = self.ledger[channel.id]
-        large = len(self.channels) > SMALL_SCOPE
         if large and len(previous.look) == 2:
             # Even within the overlap, resume at the next unread part. The
             # following complete pass checks the overlap again.
@@ -422,7 +425,7 @@ class Slack(Connector[Settings, Scope]):
             place = replace(begun, since=min(rest + OVERLAP, limit), anchors=[])
             yield from hand(channel, changes, place)
         anchors = [ledger[key] for key in sorted(ledger)[-PER_CHANNEL_ANCHORS:]]
-        place = replace(begun, since=frontier, anchors=anchors, look=[])
+        place = replace(begun, since=frontier, anchors=anchors, look=[], initial=False)
         if going_on:
             place = replace(place, look=[first])
         elif large:
@@ -711,7 +714,9 @@ class Slack(Connector[Settings, Scope]):
             pending[change.root_id] = change
             weights[change.root_id] = weight
             if isinstance(change, Upsert):
-                self.filled.add(identity)
+                # A batch of only quarantines leaves no live roots on reopen.
+                if not large or change.root_id not in bad:
+                    self.filled.add(identity)
                 self.known[change.root_id] = change.source_revision
             else:
                 self.known.pop(change.root_id, None)

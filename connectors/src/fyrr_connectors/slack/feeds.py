@@ -143,6 +143,8 @@ class ChannelCursor:
     sweeps: list[int] = field(default_factory=list)
     #: No document of the channel was ever handed over.
     empty: bool = False
+    #: The first history read has started and has yet to finish.
+    initial: bool = False
     #: Already finished this rotation, even if another channel times out.
     rotated: bool = False
     #: Next thread in the bounded check before the first window.
@@ -232,7 +234,9 @@ class Cursor:
                         or not 0 <= value[key] < 10**18
                     ):
                         raise ValueError
-                if any(type(value.get(k, False)) is not bool for k in ("empty", "rotated")):
+                if any(
+                    type(value.get(k, False)) is not bool for k in ("empty", "initial", "rotated")
+                ):
                     raise ValueError
                 offset = value.get("early_offset", 0)
                 if type(offset) is not int or not 0 <= offset < 1_000_000:
@@ -280,7 +284,7 @@ class Cursor:
                         return result
         # Only the count is visible to writer status. Include interrupted first reads.
         unread = max(total, len(self.channels)) - sum(
-            bool(place.step) or len(place.look) != 2 for place in self.channels.values()
+            not place.initial for place in self.channels.values()
         )
         prefix = f"U{unread}:"
         # Reserve the newest window for every channel. Clocks and keys repeat, but
@@ -307,7 +311,8 @@ class Cursor:
                 name: held
                 for name, held in part.items()
                 if held
-                or name not in ("anchors", "look", "sweeps", "empty", "rotated", "early_offset")
+                or name
+                not in ("anchors", "look", "sweeps", "empty", "initial", "rotated", "early_offset")
             }
         body = {"v": 1, "scope": self.scope, "channels": channels}
         if self.early:
@@ -323,8 +328,8 @@ class Cursor:
 # (C/G as 1/2 to preserve leading zeroes), three 18-digit markers and
 # six combinations of empty and look length fit: 3 * 36**31 * 10**54 * 6 < 256**43.
 # Grouping by progress preserves a separate step for the channels that have
-# finished this rotation. The first group has no step at all.
-_CLOCKS = struct.Struct(">5QHH?")
+# finished this rotation. Of those with no step, first reads come first.
+_CLOCKS = struct.Struct(">5QHHH?")
 
 
 def _pack(channels):
@@ -342,13 +347,15 @@ def _pack(channels):
         _CLOCKS.pack(
             *steps,
             *starts,
+            sum(p.initial for p in places),
             sum(not p.step for p in places),
             sum(not p.rotated for p in places),
             short,
         )
     )
     for key, place in sorted(
-        channels.items(), key=lambda item: (item[1].rotated, bool(item[1].step), item[0])
+        channels.items(),
+        key=lambda item: (item[1].rotated, bool(item[1].step), not item[1].initial, item[0]),
     ):
         n = int(("1" if key[0] == "C" else "2") + key[1:], 36)
         # A completed read ends at Slack's Date header (whole seconds).
@@ -374,10 +381,16 @@ def _unpack(text):
     raw = base64.b85decode(text)
     if len(raw) < _CLOCKS.size:
         raise ValueError
-    step, done, start, before, current, unrotated, pending, short = _CLOCKS.unpack_from(raw)
+    step, done, start, before, current, initial, unrotated, pending, short = _CLOCKS.unpack_from(
+        raw
+    )
     raw = raw[_CLOCKS.size :]
     size = 42 if short else 43
-    if not raw or len(raw) % size or not unrotated <= pending <= len(raw) // size <= MAX_CHANNELS:
+    if (
+        not raw
+        or len(raw) % size
+        or not initial <= unrotated <= pending <= len(raw) // size <= MAX_CHANNELS
+    ):
         raise ValueError
     channels: dict[str, dict] = {}
     for offset in range(0, len(raw), size):
@@ -410,6 +423,7 @@ def _unpack(text):
                 threads=threads,
                 empty=bool(flags % 2),
                 look=[0] * (flags // 2),
+                initial=len(channels) < initial,
                 rotated=rotated,
                 step=0 if len(channels) < unrotated else clocks[0],
                 start=clocks[1],
