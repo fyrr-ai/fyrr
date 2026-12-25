@@ -118,7 +118,7 @@ class Tree:
         #: shown before it on the same page, reached: the walk passes them by as
         #: seen. By ID, in the order they were met.
         self.copied: dict[str, Ref] = {}
-        #: Parents with children in `copied` until a complete render resolves them.
+        #: Parents with deferred children or missing nested lists until a complete render.
         self.copying: set[str] = set()
         #: The pages read for `copied`.
         self.shown: set[str] = set()
@@ -150,7 +150,7 @@ class Tree:
         and the pages and databases beneath the page are returned in document
         order. A nested block list that is gone is left out; the page's own
         list, and any other failure, raises."""
-        # A missing nested list can hide children found on an earlier read.
+        # A missing nested list can hide both text and child pages.
         can_clear_copy = text is not None
         children: list[Ref] = []
         seen = {page_id}
@@ -166,6 +166,8 @@ class Tree:
                 if len(levels) == 1 or not error.missing:
                     raise
                 can_clear_copy = False
+                if text is not None:
+                    self.copying.add(page_id)
                 block = None
             if block is None:
                 levels.pop()

@@ -199,13 +199,20 @@ def test_a_failed_row_reordered_before_the_checkpoint_still_leads_to_its_child(
     assert partial == ["done", "first"]
 
 
-def test_search_retries_a_page_whose_synced_copy_left_a_child_for_later(
-    notion: FakeNotion, index: Index
+@pytest.mark.parametrize("first_read", ["synced copy", "nested 404"])
+def test_search_retries_a_page_whose_first_read_missed_a_child(
+    notion: FakeNotion, index: Index, first_read: str
 ) -> None:
     index.sync()
     notion.page("later", "root", blocks=_note("Later."))
     notion.page("done", "root", blocks=_note("Done."))
-    notion.page("parent", "root", blocks=_copy_above_original())
+    if first_read == "nested 404":
+        blocks = [block("toggle", "Open", block("paragraph", "Nested text."), name="container")]
+        container = f"/v1/blocks/{ident('parent/container')}/children"
+        notion.fail(lambda url, _: url == container, 404, "object_not_found")
+    else:
+        blocks = _copy_above_original()
+    notion.page("parent", "root", blocks=blocks)
     notion.page("inner", "parent", under="container", blocks=_note("Inner."))
     notion.hidden.update(map(ident, ("root", "inner")))
     # Handing over parent flushes the previous batch of newer edits.
@@ -217,7 +224,10 @@ def test_search_retries_a_page_whose_synced_copy_left_a_child_for_later(
     with pytest.raises(ApiError):
         index.sync()
     partial = list(index.batches[-1])
-    assert sorted(index.sync()) == ["inner", "later", "parent"]
+    retry = index.sync()
+    assert sorted(retry) == ["inner", "later", "parent"]
+    if first_read == "nested 404":
+        assert "Nested text." in text(retry["parent"])
     assert partial == ["done"]
 
 
