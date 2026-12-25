@@ -93,7 +93,7 @@ class Tree:
             try:
                 body = self.client.get(repo.path + "/branches/" + quote(scope.branch, safe=""))
             except ApiError as error:
-                if error.status != 404 or not scope.by_pattern:
+                if error.status not in (301, 404) or not scope.by_pattern:
                     raise
                 # Confirm a missing pin across all pages. A missing default
                 # is safe to skip only if the repository has no branches.

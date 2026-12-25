@@ -120,7 +120,8 @@ def test_missing_branch_fails_instead_of_empty_tree(github, index):
         index.listing()
 
 
-def test_pattern_with_pinned_branch_keeps_reading_other_repositories(github, index):
+@pytest.mark.parametrize("status", [301, 404])
+def test_pattern_with_pinned_branch_keeps_reading_other_repositories(github, index, status):
     index.mode = "sync"
     index.scope = {"repositories": [{"pattern": "*", "branch": "main"}]}
     github.collaborator(1, 7)
@@ -139,6 +140,7 @@ def test_pattern_with_pinned_branch_keeps_reading_other_repositories(github, ind
     github.repo(2)
     github.repo(3)
     github.branch(3, {"other.md": "Other."}, branch="release")
+    github.fail("/repos/synthetic/repo-3/branches/main", status, times=100)
     github.topic(3)
     roots = set(index.sync())
     assert len(roots) == 2 and roots == index.listing()
@@ -147,8 +149,7 @@ def test_pattern_with_pinned_branch_keeps_reading_other_repositories(github, ind
     assert readers() == ()
     github.page_size = 1
     github.branch(3, {}, branch="main")
-    github.fail("/repos/synthetic/repo-3/branches/main", 404)
-    with pytest.raises(ApiError, match="404"):
+    with pytest.raises(ApiError, match=str(status)):
         next(index.run("reconcile"))
 
 

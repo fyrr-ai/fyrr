@@ -214,16 +214,25 @@ def test_an_issue_found_gone_is_bound_to_nobody(github, index, status):
     }
     assert documents[gone].permission_revision != before.permission_revision
 
-    index.scope = {"repositories": [{"pattern": "*"}]}
-    github.repos[1]["has_issues"] = False
-    github.collaborator(1, 44)
-    batches = list(index.run("permissions"))
-    readers = {g.container_id: g.readers for batch in batches for g in batch.container_grants}
-    documents = {d.root_id: d for batch in batches for d in batch.documents}
-    assert "usr:github.com:44" in readers["github:repo:1"]
-    for root in (gone, kept):
-        assert documents[root].containers == documents[root].readers == ()
-    assert documents[unread].containers == ("github:repo:1",)
+    index.scope = {
+        "repositories": [
+            {"pattern": "synthetic/repo-*"},
+            {"pattern": "synthetic/files-*", "issues": False, "pull_requests": False},
+        ]
+    }
+    for user, name, issues, pr_containers in [
+        (44, "synthetic/repo-1", False, ("github:repo:1",)),
+        (45, "synthetic/files-1", True, ()),
+    ]:
+        github.repos[1].update(full_name=name, has_issues=issues)
+        github.collaborator(1, user)
+        batches = list(index.run("permissions"))
+        readers = {g.container_id: g.readers for batch in batches for g in batch.container_grants}
+        documents = {d.root_id: d for batch in batches for d in batch.documents}
+        assert f"usr:github.com:{user}" in readers["github:repo:1"]
+        for root in (gone, kept):
+            assert documents[root].containers == documents[root].readers == ()
+        assert documents[unread].containers == pr_containers
 
 
 def test_who_joins_while_the_documents_are_listed_waits_for_the_next_read(github, index):
