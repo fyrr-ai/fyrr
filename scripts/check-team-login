@@ -10,6 +10,15 @@ docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt ./root.crt
 
 umask 077
 oidc=$kc/realms/team/protocol/openid-connect
+# Keep Keycloak's built-in scopes for account management.
+admin 'clients?clientId=account-console' |
+  jq -e '.[0].defaultClientScopes | contains(["roles","basic","email","profile","web-origins","acr"])'
+# Claude Code, Codex and OpenCode request offline access when discovery advertises it.
+req -f "$kc/realms/team/.well-known/openid-configuration" |
+  jq -e '.scopes_supported | index("fyrr:read") != null and index("offline_access") == null'
+req -f -o /dev/null -w '%{redirect_url}' \
+  "$oidc/auth?client_id=fyrr-mcp&response_type=code&scope=fyrr:read%20offline_access&code_challenge=$(openssl rand -hex 32)&code_challenge_method=S256&redirect_uri=http://127.0.0.1:19876/mcp/oauth/callback" |
+  grep -Eq '[?&]error=invalid_scope(&|$)'
 cookies=$(mktemp)
 trap 'rm -f "$cookies"' EXIT
 
@@ -65,3 +74,8 @@ done
 echo "Refused the same token after $SECONDS seconds"
 jq -e '.error == "authorization_unavailable"' result.json
 check_documents "$ada" "$handbook"
+
+# Caddy still reports healthy while the replacement Keycloak starts.
+docker compose rm -sf reader writer keycloak-init keycloak
+docker compose up --wait
+test "$(req -o /dev/null -w '%{http_code}' https://localhost:19443/readyz)" = 200

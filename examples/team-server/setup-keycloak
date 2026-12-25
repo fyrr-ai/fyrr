@@ -32,6 +32,7 @@ EOF
 )
 sed -i -e '/^# BEGIN ada$/,/^# END grace$/d' \
   -e '/^\[identity\]$/a encryption_key = { env = "FYRR_ENCRYPTION_KEY" }' \
+  -e '/^# connect_page = true$/a # oauth_client_id = "fyrr-mcp"' \
   -e 's/grp:team/grp:keycloak:19249955-246b-4acd-9747-9cdf802dfb3c/g' \
   -e 's/grp:finance/grp:keycloak:e3512596-f9d7-4964-bc51-4391200755df/g' fyrr.toml
 cat >> fyrr.toml <<EOF

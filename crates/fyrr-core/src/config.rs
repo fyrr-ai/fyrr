@@ -700,6 +700,13 @@ pub struct HttpConfig {
     pub listen: String,
     #[schemars(length(min = 1, max = URL_MAX_BYTES))]
     pub public_url: String,
+    /// Serve public MCP setup instructions at GET /.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub connect_page: bool,
+    /// Public OAuth client ID for the connect page. Never a client secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = URL_MAX_BYTES))]
+    pub oauth_client_id: Option<String>,
     /// Bearer credential of `POST /admin/refresh`; absent, the route is not served.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator_credential: Option<SecretRef>,
@@ -731,6 +738,8 @@ impl fmt::Debug for HttpConfig {
         let Self {
             listen,
             public_url,
+            connect_page,
+            oauth_client_id,
             public_read,
             operator_credential,
             user_requests_per_minute,
@@ -740,6 +749,8 @@ impl fmt::Debug for HttpConfig {
         f.debug_struct("HttpConfig")
             .field("listen", listen)
             .field("public_url", &redacted_url(public_url))
+            .field("connect_page", connect_page)
+            .field("oauth_client_id", oauth_client_id)
             .field("public_read", public_read)
             .field("operator_credential", operator_credential)
             .field("user_requests_per_minute", user_requests_per_minute)

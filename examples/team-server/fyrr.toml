@@ -48,6 +48,8 @@ version_check_interval = "5s"
 listen = "0.0.0.0:8080"
 # Compose fills in the host and port when it starts the reader.
 public_url = "https://localhost/mcp"
+# Compose enables these reader settings on images that support them (needs v0.3.0).
+# connect_page = true
 
 [writer.commit]
 coalescing_timer = "5s"

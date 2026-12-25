@@ -479,6 +479,112 @@ async fn listing_namespaces_is_one_delimited_listing() {
 }
 
 #[tokio::test]
+#[ignore = "real HTTP reader and local storage; scripts/ci"]
+async fn connect_page_is_public_and_reads_nothing() {
+    use super::http_reader::{Issuer, Reader};
+
+    let (_, root, text, namespace, key) = keyed("readers=['grp:allow']");
+    let issuer = Issuer::new(&root).await;
+    let seen = Seen::default();
+    let (observed, stop, _observer) = behind(root.join("connect.toml"), &text, seen.hook());
+    let mut default = Reader::start_http(&observed, &root).await;
+    assert_eq!(
+        default
+            .client
+            .get(&default.base)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    default.stop().await;
+
+    for login in [false, true] {
+        let mut reader = Reader::start_appended(&observed, &root, |address, _| {
+            let http = format!(
+                "\n[reader.http]\nlisten='{address}'\npublic_url='https://{address}/mcp'\nconnect_page=true\noperator_credential={{env='FYRR_HTTP_OPERATOR'}}\n"
+            );
+            if login {
+                format!(
+                    "{http}oauth_client_id=\"tým & <client> ' \\\"\"\n[identity.oidc]\nissuer='{0}'\naudience='fyrr-http-test'\njwks_url='{0}/jwks'\n", issuer.url
+                )
+            } else {
+                http
+            }
+        }).await;
+        reader.warm().await;
+        let get = || reader.client.get(&reader.base);
+        let mark = seen.len();
+        let response = get()
+            .header("X-Forwarded-Host", "other.invalid")
+            .header("X-Forwarded-Proto", "http")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let headers = response.headers();
+        assert_eq!(headers["content-type"], "text/html; charset=utf-8");
+        let policy = headers["content-security-policy"].to_str().unwrap();
+        assert!(policy.contains("default-src 'none'") && policy.contains("frame-ancestors 'none'"));
+        assert!(!policy.contains("unsafe-inline"));
+        assert_eq!(headers["referrer-policy"], "no-referrer");
+        let page = response.text().await.unwrap();
+        within("connect page", seen.since(mark), 0, 0);
+        let address = reader.base.strip_prefix("http://").unwrap();
+        assert!(page.contains(&format!("https://{address}/mcp")));
+        for path in ["customize", "admin-settings"] {
+            assert!(page.contains(&format!(
+                "https://claude.ai/{path}/connectors?modal=add-custom-connector&amp;connectorName=fyrr&amp;connectorUrl=https%3A%2F%2F{}%2Fmcp\"",
+                address.replace(':', "%3A")
+            )));
+        }
+        assert!(page.contains("503 authorization_unavailable"));
+        assert_eq!(
+            page.contains("tým &amp; &lt;client&gt; &#39; &quot;"),
+            login
+        );
+        assert_eq!(page.contains("FYRR_API_KEY"), !login);
+        for private in [
+            "<script",
+            "<client>",
+            "other.invalid",
+            "owned-http-operator-canary",
+            &namespace,
+            &key,
+            "allowed",
+            "denied",
+            "kept.txt",
+            "publication_id",
+            "ledger",
+        ] {
+            assert!(!page.contains(private));
+        }
+        for (header, value) in [
+            ("Host", "other.invalid"),
+            ("Origin", "https://other.invalid"),
+        ] {
+            assert_eq!(
+                get().header(header, value).send().await.unwrap().status(),
+                403
+            );
+        }
+        assert_eq!(
+            reader
+                .client
+                .post(format!("{}/mcp", reader.base))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        reader.stop().await;
+    }
+    stop.store(true, Ordering::SeqCst);
+}
+
+#[tokio::test]
 #[ignore = "real writer and HTTP reader on local storage; scripts/ci"]
 async fn public_queries_require_open_api_data_and_read_no_keys() {
     use super::http_reader::Reader;

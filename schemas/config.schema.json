@@ -1233,6 +1233,19 @@
           "minLength": 1,
           "maxLength": 2048
         },
+        "connect_page": {
+          "type": "boolean",
+          "description": "Serve public MCP setup instructions at GET /."
+        },
+        "oauth_client_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Public OAuth client ID for the connect page. Never a client secret.",
+          "minLength": 1,
+          "maxLength": 2048
+        },
         "operator_credential": {
           "anyOf": [
             {

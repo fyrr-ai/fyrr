@@ -1615,6 +1615,15 @@ pub(crate) async fn serve(
     let mut router = Router::new()
         .route_service("/mcp", mcp)
         .route("/readyz", get(readiness));
+    if h.connect_page {
+        let page = connect::page(
+            &public,
+            config.identity.oidc.is_some(),
+            h.oauth_client_id.as_deref(),
+            config.reader.mcp_format == fyrr_core::config::McpFormat::Chatgpt,
+        );
+        router = router.route("/", get(page));
+    }
     // Without an authorization server there is no metadata to advertise: the
     // routes are absent (404), which clients read as "no OAuth here".
     if config.identity.oidc.is_some() {
@@ -1830,3 +1839,4 @@ mod limits;
 use limits::{ControlLimits, count_principal, spend};
 
 mod admission;
+mod connect;

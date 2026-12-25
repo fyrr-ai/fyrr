@@ -86,10 +86,23 @@ Change provider credentials in **Identity providers → company** after import.
 The `fyrr-directory` service account has `realm-management`'s `view-users`
 role. Only the writer uses it. The public `fyrr-mcp` client uses PKCE
 (S256). Its default scope `fyrr:read` adds the audience `fyrr`.
-Keep `CreateDefaultClientScopes` enabled so Keycloak also creates
-`basic`, `email` and `profile`.
+After import, `keycloak-init` uses the temporary administrator to hide
+`offline_access` from discovery. It keeps Keycloak’s built-in scopes and
+does not grant `offline_access` to `fyrr-mcp`. On later starts it skips
+sign-in if the scope is already hidden.
+
+Before upgrading an existing **team** realm, open **Client scopes →
+offline_access → Settings**. Turn off **Include in OpenID Provider Metadata**
+and save. If you already removed `bootstrap`, this lets the reader start
+without it.
+This changes discovery for the whole realm. When Keycloak advertises
+`offline_access`, Claude Code, Codex and OpenCode request it and get `invalid_scope`.
 
 ## Try Claude Code first
+
+With a v0.3.0 reader, send colleagues the [setup page](connect.md#the-team-setup-page)
+at `https://fyrr.example.com/`. The example enables it and shows the public
+client ID `fyrr-mcp`. The pinned 0.2 image serves no page. Use the command below.
 
 ```bash
 claude mcp add --scope user --transport http --client-id fyrr-mcp fyrr https://fyrr.example.com/mcp
@@ -102,7 +115,13 @@ person, sign in once, then add them to **Users → Groups → Join group →
 finance** in the team realm. Ask each person to search for salaries.
 
 Use `https://fyrr.example.com/mcp` and client ID `fyrr-mcp` without a secret.
-Hosted clients need to reach both HTTPS addresses.
+Hosted clients need to reach both HTTPS addresses. Claude’s custom connector
+requires HTTPS on port 443. Use a URL without a custom port.
+
+For an existing **team** realm, add the OpenCode and VS Code redirects
+below by hand under
+**Clients → fyrr-mcp → Valid redirect URIs**. Keep the existing entries.
+Keycloak accepts the client’s chosen loopback port when you omit it here.
 
 | Client | Setup and allowed redirect |
 | --- | --- |
@@ -110,6 +129,8 @@ Hosted clients need to reach both HTTPS addresses.
 | [ChatGPT](https://developers.openai.com/plugins/build/auth) | Select OAuth with a public client. The realm allows `https://chatgpt.com/connector_platform_oauth_redirect`. If the app shows a callback ID, add that exact URI to the client in Keycloak. |
 | [Cursor IDE](https://forum.cursor.com/t/oauth-redirect-uri-changed-from-cursor-to-http-localhost-for-streamable-http-mcp/165019) | Set `url` and `"auth": {"CLIENT_ID": "fyrr-mcp"}` in the [MCP entry](connect.md#cursor). Use `http://localhost:8787/callback`. |
 | [Codex](https://developers.openai.com/codex/mcp) | Use [the Codex command](http-users.md#5-connect-an-mcp-client). Check the printed callback against `http://127.0.0.1/callback` or `http://127.0.0.1/callback/*` for an ID. |
+| OpenCode | After adding the server, run `opencode mcp auth fyrr`. Allow `http://127.0.0.1/mcp/oauth/callback`. |
+| VS Code | Start `fyrr` from **MCP: List Servers**. Allow `http://127.0.0.1/` and `https://vscode.dev/redirect`. |
 
 ## First answer and removal
 

@@ -104,6 +104,10 @@ services:
     command:
       - |
         sed "s|https://localhost/mcp|$$PUBLIC_URL|" /etc/fyrr.toml > /tmp/reader.toml
+        # Keep the shared file valid for the released 0.2 writer and reader.
+        if fyrr config schema | grep '"connect_page"' >/dev/null; then
+          sed -i -e 's/^# connect_page =/connect_page =/' -e 's/^# oauth_client_id =/oauth_client_id =/' /tmp/reader.toml
+        fi
         exec fyrr --config /tmp/reader.toml reader serve
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/readyz')"]

@@ -26,6 +26,19 @@ Merge JSON entries into existing files, keeping your other servers. Restart the 
 after editing. If an install link is blocked, copy the JSON instead. Review the
 command or URL before trusting a server.
 
+## The team setup page
+
+Open your reader’s address without `/mcp`, for example `https://fyrr.example.com/`.
+If your administrator enabled the page (needs v0.3.0), choose your client
+and use the settings shown there. The Claude links send the reader address
+to Claude and open a form for you or your organization owner to review.
+Copy the client ID by hand if shown. If you get `404`, use the steps below.
+
+To offer this page, set `connect_page = true` in [`[reader.http]`](reader-writer.md#readerhttp)
+and restart the reader. With company login, set `oauth_client_id` there
+if your clients need a public ID. Anyone can see these connection details.
+The page grants no access to documents.
+
 ## Claude Code
 
 **Local Compose**
@@ -241,7 +254,7 @@ Codex signs you in while it adds the server:
 codex mcp add fyrr --url https://fyrr.example.com/mcp
 ```
 
-If your administrator gave you an OAuth client ID, add `--oauth-client-id ID`.
+If your administrator gave you an OAuth client ID, add `--oauth-client-id=ID`.
 
 **To check it,** run `/mcp` in Codex and look for `search` under `fyrr`. To sign in again, run
 `codex mcp login fyrr`.

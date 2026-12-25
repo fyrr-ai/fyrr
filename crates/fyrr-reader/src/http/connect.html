@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connect your assistant to fyrr</title>
+<style>{style}</style>
+</head>
+<body>
+<main>
+<h1>Connect your assistant to fyrr</h1>
+<p>Search your team’s documents from a chat. Choose one client below.</p>
+<section aria-label="Connection details">
+<p><strong>MCP server</strong><br><code>{address}</code></p>
+<p>{sign_in}</p>
+</section>
+<h2>Set up your client</h2>
+<details open>
+<summary>Claude Desktop and Claude on the web</summary>
+<p>Open <strong>Add custom connector</strong>
+<a href="https://claude.ai/customize/connectors?{query}">for yourself</a> or
+<a href="https://claude.ai/admin-settings/connectors?{query}">as an organization owner</a>.
+The link shares the server address with Claude. Anthropic must be able to reach it
+over HTTPS on port 443. Use a URL without a custom port.</p>
+<p>Check the name <strong>fyrr</strong> and the address above. {claude_login}
+Choose <strong>Add</strong>, then connect in Claude.</p>
+</details>
+<details>
+<summary>Claude Code</summary>
+<p>Run this in your terminal, then open <code>/mcp</code> in Claude Code and select <strong>fyrr</strong>.</p>
+<pre><code>{claude}</code></pre>
+</details>
+<details>
+<summary>Codex</summary>
+<p>Run this in your terminal, then open <code>/mcp</code> in Codex and look for <strong>fyrr</strong>.</p>
+<pre><code>{codex}</code></pre>
+</details>
+<details>
+<summary>Cursor</summary>
+<p>Merge this into <code>~/.cursor/mcp.json</code>. Restart Cursor and enable <strong>fyrr</strong> in MCP settings.</p>
+<pre><code>{cursor}</code></pre>
+</details>
+<details>
+<summary>VS Code</summary>
+<p>Merge this into <code>{vs_file}</code> in your workspace.
+Run <strong>MCP: List Servers</strong> and start <strong>fyrr</strong>.</p>
+<pre><code>{vs_code}</code></pre>
+</details>
+<details>
+<summary>OpenCode</summary>
+<p>Merge this into <code>opencode.json</code> in your project.
+Restart OpenCode. {opencode_login}Check <code>opencode mcp list</code>.</p>
+<pre><code>{opencode}</code></pre>
+</details>
+<details>
+<summary>ChatGPT</summary>
+<p>{chatgpt}</p>
+</details>
+<details>
+<summary>Open WebUI</summary>
+<p>Ask your administrator to add the MCP server above to Open WebUI.
+In a chat, choose <strong>+ → Tools → fyrr</strong>.</p>
+</details>
+<details>
+<summary>Another MCP client</summary>
+<p>Add <strong>fyrr</strong> as a Streamable HTTP server with the address above. {other}</p>
+</details>
+<h2>Try a question</h2>
+<p>In a new chat, ask <strong>“What’s our backup procedure? Cite the document.”</strong>
+Check that the assistant uses <code>search</code> under <strong>fyrr</strong>.</p>
+<p>First answer is <code>503 authorization_unavailable</code>? {retry}</p>
+</main>
+</body>
+</html>

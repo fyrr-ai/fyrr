@@ -1,7 +1,7 @@
 services:
   keycloak:
     # Keycloak 26.7.5, linux/amd64. Import only on the first start.
-    image: quay.io/keycloak/keycloak@sha256:6529db34610ce6328824218dce3bbe55c4ba4757bc5c8a09b5a4c746e28b6e9d
+    image: &keycloak quay.io/keycloak/keycloak@sha256:6529db34610ce6328824218dce3bbe55c4ba4757bc5c8a09b5a4c746e28b6e9d
     restart: unless-stopped
     command: [start, --import-realm, --db=dev-file]
     environment:
@@ -32,6 +32,38 @@ services:
         aliases: ["${SSO_HOST:?}"]
       proxy:
         aliases: ["${SSO_HOST:?}"]
+
+  # Let Keycloak create its built-in scopes before changing discovery on loopback.
+  keycloak-init:
+    image: *keycloak
+    network_mode: service:keycloak
+    depends_on:
+      caddy:
+        condition: service_healthy
+    environment:
+      KC_CLI_PASSWORD: ${KC_BOOTSTRAP_ADMIN_PASSWORD:?}
+    entrypoint: ["/bin/bash", "-euc"]
+    command:
+      - |
+        set -o pipefail
+        server=http://127.0.0.1:8180
+        kcadm() { /opt/keycloak/bin/kcadm.sh "$$@" --server "$$server" --realm master --no-config; }
+        # Caddy can still report healthy while Keycloak restarts.
+        until scopes=$$(kcadm get "$$server/realms/team/.well-known/openid-configuration" --fields scopes_supported); do
+          (( SECONDS < 180 ))
+          sleep 2
+        done
+        # On later starts the temporary administrator may already be gone.
+        [[ $$scopes == *'"offline_access"'* ]] || exit 0
+        trap 'echo "Check bootstrap access or hide offline_access manually. See docs/team-login.md." >&2' ERR
+        id=$$(kcadm get client-scopes -r team --user bootstrap --fields name,id --format csv --noquotes |
+          sed -n 's/^offline_access,//p')
+        kcadm update "client-scopes/$${id:?}" -r team --user bootstrap -s 'attributes."include.in.openid.provider.metadata"=false'
+
+  reader:
+    depends_on:
+      keycloak-init:
+        condition: service_completed_successfully
 
   writer:
     depends_on:
