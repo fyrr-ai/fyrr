@@ -38,7 +38,17 @@ def check_type(value: str) -> None:
 
 
 def encoded(path: str) -> str:
-    return quote(path, safe="/:@!$&'()*+,;=")
+    return quote(path, safe="%/:@!$&'()*+,;=")
+
+
+def _decoded(path: str) -> str:
+    # Keep escaped URI delimiters distinct from their literal spellings.
+    def protect(match):
+        if chr(int(match[1], 16)) in ":/?#[]@!$&'()*+,;=":
+            return "%25" + match[1].upper()
+        return match[0]
+
+    return unquote(re.sub(r"%([0-9a-fA-F]{2})", protect, path), errors="strict")
 
 
 def _robots(data: bytes):
@@ -63,16 +73,24 @@ def _robots(data: bytes):
                 rules = groups.setdefault(agent, [])
                 if value.startswith("/"):
                     # Quote each literal separately so only robots '*' is a glob operator.
-                    parts = [quote(unquote(p)) for p in value.removesuffix("$").split("*")]
-                    pattern = "*".join(parts) + ("" if value.endswith("$") else "*")
-                    rules.append((sum(map(len, parts)), field == "allow", pattern))
+                    try:
+                        parts = [encoded(_decoded(p)) for p in value.removesuffix("$").split("*")]
+                    except UnicodeDecodeError:
+                        continue
+                    rule = "*".join(parts)
+                    pattern = rule if value.endswith("$") else rule + "*"
+                    rules.append((len(rule), field == "allow", pattern))
     # Most specific first. Allow wins ties.
     return sorted(groups.get("fyrrbot", groups.get("*", [])), reverse=True)
 
 
 def _lastmod(value: str) -> float | None:
     try:
-        date = datetime.fromisoformat(value.strip())
+        value = value.strip()
+        date = datetime.fromisoformat(value)
+        if len(value) == 10:
+            # A day without a time can include edits after this morning's sync.
+            date = date.replace(hour=23, minute=59, second=59)
         if date.tzinfo is None:
             date = date.replace(tzinfo=UTC)
         return date.timestamp()
@@ -106,9 +124,10 @@ class Site:
     def __init__(self, origin, scope):
         self.origin = urlsplit(origin)
         self.scope = scope
+        self.validators: dict[str, str] = {}
         self.deadline = time.monotonic() + 600
 
-    def _path(self, url):
+    def _path(self, url, *, robots=False):
         if re.search(r"[\x00-\x1f\x7f-\x9f]", url):
             return None
         target = urlsplit(url)
@@ -120,11 +139,15 @@ class Site:
             or target.query
         ):
             return None
-        path = unquote(target.path or "/", errors="strict")
+        if re.search(r"%(?![0-9a-fA-F]{2})|%25", target.path):
+            return None
+        try:
+            path = _decoded(target.path or "/")
+        except UnicodeDecodeError:
+            return None
         if not valid_path(path, discovered=True):
             return None
-        # For explicit paths only robots.txt can redirect.
-        if not self.scope.sitemap or any(
+        if robots or any(
             path == p or path.startswith(p.rstrip("/") + "/") for p in self.scope.prefixes
         ):
             return path
@@ -150,8 +173,11 @@ class Site:
         # The adapter sends one request, without session cookies, proxies, netrc or redirect reads.
         with self.adapter.send(request, stream=True, timeout=(10, 30)) as response:
             status, fields = response.status_code, response.headers
-            missing = kind == "robots" or (kind == "page" and self.scope.sitemap)
-            if response.is_redirect or (missing and status in (404, 410)):
+            if kind == "robots" and 400 <= status < 500 and status != 429:
+                return status, fields, b""
+            if response.is_redirect or (
+                kind == "page" and self.scope.sitemap and status in (404, 410)
+            ):
                 return status, fields, b""
             if validator and status == 304:
                 return status, fields, None if blocked(fields.get("X-Robots-Tag", "")) else b""
@@ -202,7 +228,7 @@ class Site:
             if path in chain:
                 raise ValueError("http_failure")
             chain.add(path)
-            name = quote(path)
+            name = encoded(path)
             allowed = kind == "robots" or next(
                 (allow for _, allow, pattern in self.rules if fnmatchcase(name, pattern)),
                 True,
@@ -212,21 +238,23 @@ class Site:
                     return None
                 raise ValueError("web_sitemap_invalid")
             validator = None
-            if kind == "page" and self.since and (revision := self.known.get("web:" + path)):
+            if kind == "page" and self.since and "web:" + path in self.known:
                 if modified is not None:
                     if modified < self.since:
                         visited.update(chain)
                         return path, 304, {}, b""
                     self.earliest_checked = min(self.earliest_checked, modified)
-                validator = revision.partition(":")[2] or formatdate(self.since - 1, usegmt=True)
+                validator = self.validators.get(path) or formatdate(self.since - 1, usegmt=True)
             status, headers, data = self._get(path, kind, validator)
-            if status in (200, 304, 404, 410):
+            if status in (200, 304) or status >= 400:
                 visited.update(chain)
                 return path, status, headers, data
             if kind == "page" and not self.scope.sitemap:
                 raise ValueError("http_failure")
             location = headers["Location"].encode("latin1").decode("utf-8")
-            path = self._path(urljoin(self.origin.geturl() + encoded(path), location))
+            path = self._path(
+                urljoin(self.origin.geturl() + encoded(path), location), robots=kind == "robots"
+            )
             modified = None
             if not path:
                 raise ValueError("web_destination")

@@ -53,13 +53,16 @@ prefixes = ["/guide/", "/reference/"]
   must also be under those prefixes, on the same origin. The connector follows up to
   five redirects. Two addresses that lead to the same path give one document with
   the final address. Page paths can include spaces and percent-encoded UTF-8.
+  Escaped reserved characters stay distinct, so `a+b` and `a%2Bb` are two pages.
 - The limit is 2,048 distinct page paths. An unreadable, empty or over-limit sitemap
   stops the scan without deleting anything. If no pages match, check the prefixes.
 - A page disappears after two complete passes omit it or get `404` or `410` and the
   writer commits. Other page errors stop the scan.
 - Content sync skips a known page if its sitemap `lastmod` predates the last
-  completed scan. Otherwise it asks the server to check the page's `ETag` or
-  `Last-Modified` value, falling back to the scan date. A `304` saves the download.
+  completed scan. A date without a time counts as the end of that UTC day.
+  Otherwise it asks the server to check the page's `ETag` or `Last-Modified` value.
+  It uses the scan date for pages without a value or beyond the 16 KiB cursor
+  limit. A `304` saves the download. Changing these headers alone preserves access.
 - The first content sync after 24 hours reads every page in full. An incorrect
   sitemap date can hide an edit or a missing page until then. Reconciliation and
   access checks always fetch the pages.
@@ -82,9 +85,10 @@ rely on styles to keep text private.
 
 The connector calls itself `FyrrBot/<SDK version>`. In both modes it checks
 `/robots.txt` before each pass (needs v0.3.0). It follows same-origin redirects for
-this file and skips pages excluded by the `FyrrBot` groups, or by `*` if there is
-no matching group. The longest matching rule wins. A tie favors `Allow`. A missing
-file (`404` or `410`) allows the scan. Other errors stop it.
+this file even outside the page prefixes. It skips pages excluded by the `FyrrBot`
+groups, or by `*` if there is no matching group. The longest matching rule wins.
+A tie favors `Allow`. A `4xx` response other than `429` counts as a missing file and
+allows the scan. If rate limits or server errors persist, the scan stops.
 
 It leaves out a page with `noindex`, `none`, `noarchive`, `nosnippet` or `max-snippet:0` in its [robots
 directives](https://developers.google.com/search/docs/crawling-indexing/robots-meta-tag):

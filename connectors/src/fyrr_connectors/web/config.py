@@ -29,10 +29,10 @@ class Settings(ConfigModel):
 
 def valid_path(path: str, *, discovered=False) -> bool:
     return bool(
-        re.fullmatch(r"/[^\\?#%\x00-\x1f\x7f-\x9f]*" if discovered else r"/[\w./~-]*", path)
+        re.fullmatch(r"/[^\\?#\x00-\x1f\x7f-\x9f]*" if discovered else r"/[\w./~-]*", path)
         and path == path.rstrip()
         and "//" not in path
-        and not {".", ".."}.intersection(path.split("/"))
+        and not {".", ".."}.intersection(path.replace("%2F", "/").split("/"))
         and len(path.encode()) <= MAX_ID_BYTES - len("web:")
     )
 

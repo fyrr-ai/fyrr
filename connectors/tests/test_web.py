@@ -100,7 +100,7 @@ def test_selected_pages(site, monkeypatch):
 
 
 def test_robots_exclude_pages_from_content_and_listing(site):
-    run, replies, _, _ = site
+    run, replies, _, origin = site
     html = {"Content-Type": "text/html"}
     replies["/a"] = (200, b"private", {**html, "X-Robots-Tag": "index, FyrrBot: NoIndex"})
     replies["/b"] = (200, b'private<meta name="ROBOTS" content="none">', html)
@@ -116,6 +116,10 @@ def test_robots_exclude_pages_from_content_and_listing(site):
     assert change["root_id"] == "web:/d"
     listing = run(*paths, kind="reconcile").documents[-1]["body"]
     assert listing["complete"] and listing["root_ids"] == ["web:/d"]
+    entries = "".join(f"<url><loc>{origin}{path}</loc></url>" for path in ("/d", "/blocked"))
+    replies["/map"] = 200, f"<urlset>{entries}</urlset>".encode(), {}
+    source = _source(origin, {"sitemap": "/map", "prefixes": ["/d", "/blocked"]}, {})
+    assert next(source.listing(None)).root_ids == ["web:/d"]
 
 
 def test_robots_rules(site):
@@ -125,6 +129,8 @@ def test_robots_rules(site):
         ("User-agent: *\nAllow: /\nDisallow: /private/", "/private/x"),
         ("User-agent: *\nDisallow: /*/private/", "/r/private/x"),
         ("User-agent: *\nDisallow: /private*", "/private-page"),
+        ("User-agent: *\nAllow: /a\nDisallow: /a*", "/abc"),
+        ("User-agent: *\nDisallow: /ok\nAllow: /ok*\nDisallow: /x", "/x"),
         ("User-agent: *\nDisallow: /*.php$", "/index.php"),
         ("User-agent: FyrrBot\nDisallow: /x\nUser-agent: FYRRBOT\nDisallow: /y", "/y"),
         ("User-agent: *\n\nDisallow: /private/", "/private/x"),
@@ -149,6 +155,9 @@ def test_sitemap_paths(site):
         "ตัวอย่าง",
         "ภาษาไทยนี้",
         "c++",
+        "a+b",
+        "a%2Bb",
+        "a%2Fb%3F%23%26%3D",
         "Foo_(bar)",
         "a:b",
         "a,b",
@@ -158,12 +167,13 @@ def test_sitemap_paths(site):
     )
     urls = [origin + "/docs/" + name for name in ("old", "cafe%CC%81", *names[1:-1])]
     urls.append("https://other.example/caf%E9")
-    urls.extend(origin + "/docs/" + x for x in ("%23", "%3F", "%5c", "%25", "%00", "%2e%2e/x"))
+    urls.extend(origin + "/docs/" + x for x in ("%5c", "%25", "%00", "%2e%2e/x", "..%2Fx"))
+    urls.extend(origin + "/docs/" + x for x in ("a%2bb", "%61+b"))
     entries = "".join(f"<url><loc>{url}</loc></url>" for url in urls)
     replies["/map"] = 200, f"<urlset>{entries}</urlset>".encode(), {}
     replies["/docs/old"] = 302, b"", {"Location": "/docs/ê".encode().decode("latin1")}
     for name in names:
-        replies["/docs/" + quote(name, safe=":@!$&'()*+,;=")] = (
+        replies["/docs/" + quote(name, safe="%:@!$&'()*+,;=")] = (
             200,
             b"page",
             {"Content-Type": "text/html"},
@@ -171,6 +181,9 @@ def test_sitemap_paths(site):
     source = _source(origin, {"sitemap": "/map", "prefixes": ["/docs/"]}, {})
     rows = next(source.content(None)).changes.to_pylist()
     assert {row["root_id"] for row in rows} == {"web:/docs/" + name for name in names}
+    assert {row["source_uri"] for row in rows} == {
+        origin + p for p in replies if p not in ("/map", "/docs/old")
+    }
     assert {p for p, _, _ in calls} == {"/robots.txt", *replies}
 
 
@@ -201,7 +214,7 @@ def test_sitemap_refresh(site, monkeypatch):
         )
         replies["/map"] = 200, f"<urlset>{entries}</urlset>".encode(), {}
 
-    now = 1767225600
+    now = start = 1767225600
     monkeypatch.setattr(time, "time", lambda: now)
     sitemap("2024-01-01")
     batches = list(_source(origin, scope, {}).content(None))
@@ -234,14 +247,38 @@ def test_sitemap_refresh(site, monkeypatch):
     calls.clear()
     assert not list(_source(origin, scope, known).content(cursor))
     assert "/docs/dated" not in [p for p, _, _ in calls]
-    now += 86400 - 2
+    sitemap("2026-01-01")
+    now += 3600
+    replies["/docs/dated"] = 200, b"edited today", html
+    [edit] = next(_source(origin, scope, known).content(cursor)).changes.to_pylist()
+    assert edit["root_id"] == "web:/docs/dated"
+    sitemap("2024-01-01")
+    now = start + 86400
     calls.clear()
     list(_source(origin, scope, known).content(cursor))
     assert "/docs/dated" in [p for p, _, _ in calls]
     assert downloads == ["If-Modified-Since", "If-None-Match"]
 
 
-def test_invalid_page_aborts_listing(site):
+def test_sitemap_validators_preserve_grants(site):
+    _, replies, _, origin = site
+    scope = {"sitemap": "/map", "prefixes": ["/"]}
+    replies["/map"] = 200, f"<urlset><url><loc>{origin}/</loc></url></urlset>".encode(), {}
+    for header, before, after in (
+        ("ETag", '"a"', '"b"'),
+        ("Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT", "Wed, 21 Oct 2015 07:29:00 GMT"),
+    ):
+        replies["/"] = 200, b"page", {"Content-Type": "text/html", header: before}
+        first, checkpoint = _source(origin, scope, {}).content(None)
+        known = {"web:/": first.changes.to_pylist()[0]["source_revision"]}
+        replies["/"] = 200, b"page", {"Content-Type": "text/html", header: after}
+        [grant] = next(_source(origin, scope, known).permissions(None)).documents
+        assert grant.readers == ("usr:public:docs",)
+        [updated] = _source(origin, scope, known).content(checkpoint.cursor)
+        assert not len(updated.changes) and updated.cursor != checkpoint.cursor
+
+
+def test_invalid_page_aborts_listing(site, monkeypatch):
     run, replies, calls, _ = site
     html = {"Content-Type": "text/html"}
     for answer, error in [
@@ -273,6 +310,15 @@ def test_invalid_page_aborts_listing(site):
         with pytest.raises(ValueError, match=f"^{error}$"):
             run("/", kind="reconcile")
     assert [p for p, _, _ in calls] == ["/robots.txt", "/"] * (len(calls) // 2)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    replies["/"] = 200, b"page", html
+    for status, error in ((429, "rate_header_invalid"), (500, "transient_failure")):
+        replies["/robots.txt"] = status, b"", {}
+        with pytest.raises(ValueError, match=error):
+            run("/")
+    for status in (401, 403):
+        replies["/robots.txt"] = status, b"", {}
+        assert run("/").documents[0]["body"]["changes"][0]["root_id"] == "web:/"
 
 
 def test_one_origin_and_unique_absolute_paths():
@@ -426,7 +472,7 @@ def test_sitemap_snapshots(site, monkeypatch):
     def sitemap(*paths):
         entries = "".join(f"<url><loc>{origin}/docs/{path}</loc></url>" for path in paths)
         if paths:
-            entries += f"<url><loc>{origin}/outside</loc></url>"
+            entries += f"<url><loc>{origin}/old/%FCmlat.html</loc></url>"
             entries += "<url><loc>https://other.example/docs/private</loc></url>"
         xml = f'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{entries}</urlset>'
         return 200, gzip.compress(xml.encode()), {}

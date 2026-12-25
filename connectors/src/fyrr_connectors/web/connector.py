@@ -5,7 +5,6 @@ import re
 import time
 from collections.abc import Iterator
 from contextlib import closing
-from dataclasses import dataclass, replace
 from functools import cached_property
 from io import StringIO
 
@@ -14,6 +13,7 @@ from .._html import _Article
 from .._snapshot import Document
 from ..arrow import document_changes
 from ..connector import ContentBatch
+from ..validate import MAX_CURSOR_BYTES
 from .config import Scope, Settings
 from .site import Site, blocked, check_type, encoded
 
@@ -96,28 +96,22 @@ class _Page(_Article):
             super().handle_data(data)
 
 
-@dataclass(frozen=True)
-class _WebDocument(Document):
-    validator: str
-
-    def upsert(self, readers, limit):
-        row = super().upsert(readers, limit)
-        if self.validator:
-            return replace(row, source_revision=f"{row.source_revision}:{self.validator}")
-        return row
+_TAG = re.compile(r'(?:W/)?"[!#-~]{0,96}"')
+_DATE = re.compile(r"[A-Za-z]{3}, [0-9]{2} [A-Za-z]{3} [0-9]{4} [0-9:]{8} GMT")
 
 
-def _validator(headers) -> str:
-    # Leave room for both the content hash and the permission proof.
-    tag = headers.get("ETag", "")
-    if re.fullmatch(r'(?:W/)?"[!#-~]{0,96}"', tag):
-        return tag
-    date = headers.get("Last-Modified", "")
-    return (
-        date
-        if re.fullmatch(r"[A-Za-z]{3}, [0-9]{2} [A-Za-z]{3} [0-9]{4} [0-9:]{8} GMT", date)
-        else ""
-    )
+def _checkpoint(stamp, validators):
+    # Neither paths nor validators can contain tabs or newlines. Excess pages
+    # fall back to the scan date, just like pages without a validator.
+    remaining = MAX_CURSOR_BYTES - len(stamp)
+    lines = [stamp]
+    for path, value in validators.items():
+        line = f"\n{path}\t{value}"
+        size = len(line.encode())
+        if size <= remaining:
+            lines.append(line)
+            remaining -= size
+    return "".join(lines)
 
 
 class Web(PublicSnapshot[Settings, Scope]):
@@ -138,28 +132,39 @@ class Web(PublicSnapshot[Settings, Scope]):
         key = (context.settings, context.scope, context.permissions, context.readers)
         prefix = hashlib.sha256(repr(key).encode()).hexdigest() + ":"
         now = int(time.time())
-        stamp = re.fullmatch(prefix + r"([0-9]{10}):([0-9]{10})", cursor or "")
+        date, *lines = (cursor or "").split("\n")
+        stamp = re.fullmatch(prefix + r"([0-9]{10}):([0-9]{10})", date)
         full = now
+        self._site.validators.clear()
         if stamp and now - 86400 < int(stamp[1]) <= int(stamp[2]) <= now:
             full = int(stamp[1])
             self._since = int(stamp[2])
+            for line in lines:
+                path, _, value = line.partition("\t")
+                if _TAG.fullmatch(value) or _DATE.fullmatch(value):
+                    self._site.validators[path] = value
         changed = False
         try:
             for batch in super().content(cursor):
                 changed = True
                 yield batch
             # Only a complete walk can acknowledge a newer lastmod with unchanged text.
-            if changed or not self._since or self._site.earliest_checked < now:
-                yield ContentBatch(changes=document_changes([]), cursor=f"{prefix}{full}:{now}")
+            advance = changed or not self._since or self._site.earliest_checked < now
+            updated = _checkpoint(f"{prefix}{full}:{now}" if advance else date, self._updated)
+            if changed or updated != cursor:
+                yield ContentBatch(changes=document_changes([]), cursor=updated)
         finally:
             self._since = None
 
     def _upserts(self, known, seen):
         self._known = known
         yield from super()._upserts(known, seen)
+        # A second walk for deletes can see newer text than the upsert walk.
+        self._updated = self._checked
 
     def _scan(self, seen):
         self._seen = seen
+        self._checked: dict[str, str] = {}
         yield from super()._scan(seen)
 
     def documents(self) -> Iterator[Document]:
@@ -169,6 +174,8 @@ class Web(PublicSnapshot[Settings, Scope]):
                     continue
                 if status == 304:
                     self._seen.add("web:" + path)
+                    if path in self._site.validators:
+                        self._checked[path] = self._site.validators[path]
                     continue
                 url = self.context.settings.api_endpoint + encoded(path)
                 if b"\0" in data:
@@ -193,8 +200,11 @@ class Web(PublicSnapshot[Settings, Scope]):
                 )
                 if page.hidden or page.in_title or not body:
                     raise ValueError("web_page_invalid")
-                yield _WebDocument(
-                    validator=_validator(headers) if self.context.scope.sitemap else "",
+                if _TAG.fullmatch(tag := headers.get("ETag", "")):
+                    self._checked[path] = tag
+                elif _DATE.fullmatch(date := headers.get("Last-Modified", "")):
+                    self._checked[path] = date
+                yield Document(
                     root_id="web:" + path,
                     source_type="web-page",
                     source_uri=url,
