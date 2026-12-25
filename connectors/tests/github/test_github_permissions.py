@@ -214,6 +214,17 @@ def test_an_issue_found_gone_is_bound_to_nobody(github, index, status):
     }
     assert documents[gone].permission_revision != before.permission_revision
 
+    index.scope = {"repositories": [{"pattern": "*"}]}
+    github.repos[1]["has_issues"] = False
+    github.collaborator(1, 44)
+    batches = list(index.run("permissions"))
+    readers = {g.container_id: g.readers for batch in batches for g in batch.container_grants}
+    documents = {d.root_id: d for batch in batches for d in batch.documents}
+    assert "usr:github.com:44" in readers["github:repo:1"]
+    for root in (gone, kept):
+        assert documents[root].containers == documents[root].readers == ()
+    assert documents[unread].containers == ("github:repo:1",)
+
 
 def test_who_joins_while_the_documents_are_listed_waits_for_the_next_read(github, index):
     """The issue moves to another repository right after the feed names it. Who joins the

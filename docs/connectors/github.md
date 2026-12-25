@@ -83,8 +83,10 @@ exclude = ["acme/sandbox", "acme/archive-*"]
   Names ignore case. In patterns and exclusions, `*` matches any number of characters
   and `?` matches one. Only a pattern takes `exclude`. Keep tables disjoint.
 - Leave out `branch` to follow the default branch, or set it to pin one branch.
-  The four content switches above apply to every match. A pattern follows an empty
-  repository from its first commit. If Issues are off, it still reads pull requests.
+  The four content switches above apply to every match. If a complete branch list
+  confirms that a repository is empty or lacks the pinned branch, a pattern skips
+  its files and still reads its conversations. If Issues are off, a pattern still
+  reads pull requests.
 - A name follows that exact name. Use an ID to follow one repository through a rename.
   Switching an existing source from `id` to `pattern` republishes its documents once.
   A rename within a pattern keeps the numeric ID and does not re-index unchanged text.
@@ -201,7 +203,7 @@ A sync [names the error](README.md#when-a-connector-fails) after `provider_failu
 | --- | --- |
 | `github_installation_mismatch`, `github_repository_account_mismatch` | The numbers in `settings` do not belong together, or a repository belongs to another account. Check them |
 | `github_inventory_duplicate` | Check for overlapping repository selections. If GitHub repeated a repository during paging, retry the read |
-| `github_repository_limit` | More than 200 repositories selected. Narrow the patterns or split the source. The run stops before reading content |
+| `github_repository_limit` | More than 200 repositories selected. Content, permissions, members and reconciliation all stop. Revocations wait until you narrow the scope or split the source |
 | `github_cursor_limit` | Saved progress would exceed the [cursor size limit](../limits.md). Narrow the scope before retrying |
 | `github_repository_not_installed` | The App cannot see a repository from the scope. Select it in the installation |
 | `github_sync_private_only` | A repository is public or internal. Move it to a source with `fixed` |

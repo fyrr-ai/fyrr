@@ -391,8 +391,9 @@ def listed(client: Client, repo: Repository, scope: SelectedRepository, start: d
         return
     params: dict[str, Any] = {"state": "all", "sort": "updated", "direction": "asc"}
     if scope.by_pattern and repo.issues_disabled:
-        # /pulls has no since parameter. Keep only the hints needed to resume
-        # in (second, ID) order, including ties that cross a page boundary.
+        # /pulls has no since parameter. Page by creation so edits cannot
+        # move a PR across the offset, then resume in (update second, ID) order.
+        params["sort"] = "created"
         hints = []
         for entries in client.pages(repo.path + "/pulls", params, repository=repo.id):
             repo.verify(client)

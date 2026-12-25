@@ -120,6 +120,38 @@ def test_missing_branch_fails_instead_of_empty_tree(github, index):
         index.listing()
 
 
+def test_pattern_with_pinned_branch_keeps_reading_other_repositories(github, index):
+    index.mode = "sync"
+    index.scope = {"repositories": [{"pattern": "*", "branch": "main"}]}
+    github.collaborator(1, 7)
+    github.branch(1, {"notes.md": "Notes."})
+
+    def readers():
+        grants = {
+            g.container_id: g.readers
+            for batch in index.run("permissions")
+            for g in batch.container_grants
+        }
+        return grants["github:repo:1"]
+
+    assert readers() == ("usr:github.com:7",)
+    github.acls[1].clear()
+    github.repo(2)
+    github.repo(3)
+    github.branch(3, {"other.md": "Other."}, branch="release")
+    github.topic(3)
+    roots = set(index.sync())
+    assert len(roots) == 2 and roots == index.listing()
+    assert "github:repo:3:issue:101:1" in roots
+    assert list(index.run("members"))[-1].users == ()
+    assert readers() == ()
+    github.page_size = 1
+    github.branch(3, {}, branch="main")
+    github.fail("/repos/synthetic/repo-3/branches/main", 404)
+    with pytest.raises(ApiError, match="404"):
+        next(index.run("reconcile"))
+
+
 def test_fetched_issue_parent_is_verified(github, index, monkeypatch):
     github.topic()
     original = github._topic
@@ -268,7 +300,7 @@ def test_installation_selection_tracks_numeric_roots_across_pages(github, index)
     assert not any(path.startswith("/repos/") for _, path, _ in github.requests)
 
 
-@pytest.mark.parametrize("previous", ["outside", "files", "issues"])
+@pytest.mark.parametrize("previous", ["outside", "files", "issues", "uninstalled"])
 def test_old_conversations_return_with_the_repository_or_feed(github, index, previous):
     index.scope = {
         "repositories": [
@@ -281,14 +313,20 @@ def test_old_conversations_return_with_the_repository_or_feed(github, index, pre
     github.topic(kind="pr", number=2)
     github._tick += 180
     name = github.repos[1]["full_name"]
-    if previous != "outside":
+    if previous == "uninstalled":
+        index.scope = {"repositories": [{"id": 1}]}
+    elif previous != "outside":
         github.repos[1]["full_name"] = "synthetic/" + previous
     index.sync()
-    if previous == "outside":
-        github.repos[1]["full_name"] = "synthetic/outside"
+    if previous in ("outside", "uninstalled"):
+        if previous == "outside":
+            github.repos[1]["full_name"] = "synthetic/outside"
+        else:
+            github.repos[1]["installed"] = False
         assert not index.listing()
         index.revisions.clear()
         index.published.clear()
+        github.repos[1]["installed"] = True
     github.repos[1]["full_name"] = name
     index.sync()
     assert set(index.published) == {"github:repo:1:issue:101:1", "github:repo:1:pr:1002:2"}

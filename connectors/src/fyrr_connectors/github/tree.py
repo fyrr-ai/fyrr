@@ -13,7 +13,7 @@ from urllib.parse import quote
 from .._http import MAX_ENTRIES
 from ..consistency import consistent_read
 from .client import ApiError, Client
-from .config import SelectedRepository
+from .config import SelectedRepository, valid_branch
 from .feeds import Repository
 
 PROSE = {".md", ".markdown", ".rst", ".txt", ".text"}
@@ -93,12 +93,17 @@ class Tree:
             try:
                 body = self.client.get(repo.path + "/branches/" + quote(scope.branch, safe=""))
             except ApiError as error:
-                # A new empty repository names a default branch it does not yet have.
-                # A missing branch alone is never evidence of an empty tree.
-                if error.status != 404 or not (scope.by_pattern and scope.default_branch):
+                if error.status != 404 or not scope.by_pattern:
                     raise
-                if any(self.client.pages(repo.path + "/branches", repository=repo.id)):
-                    raise
+                # Confirm a missing pin across all pages. A missing default
+                # is safe to skip only if the repository has no branches.
+                for entries in self.client.pages(repo.path + "/branches", repository=repo.id):
+                    for entry in entries:
+                        name = entry.get("name")
+                        if not isinstance(name, str) or not valid_branch(name):
+                            raise ValueError("github_branch_invalid") from None
+                        if scope.default_branch or name == scope.branch:
+                            raise
                 return None
             if body.get("name") != scope.branch or not isinstance(body.get("commit"), dict):
                 raise ValueError("github_branch_invalid")

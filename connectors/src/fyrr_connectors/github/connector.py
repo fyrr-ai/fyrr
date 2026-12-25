@@ -210,10 +210,14 @@ class GitHub(Connector[Settings, Scope]):
                 indexed[ref.repo_id] = indexed.get(ref.repo_id, 0) | (
                     1 if ref.kind == FeedKind.ISSUE else 2
                 )
-        for key, place in state.repos.items():
-            if key in self.explicit:
-                continue
-            item = self.items[key]
+        # Only legacy numeric IDs with pinned branches keep the original cursor.
+        tracked = {
+            key
+            for key, item in self.items.items()
+            if key not in self.explicit or item.default_branch
+        }
+        for key in tracked:
+            item, place = self.items[key], state.repos[key]
             enabled = int(item.issues) | (int(item.pull_requests) << 1)
             present = indexed.get(key, 0) & enabled
             if enabled != place.coverage & 3 or (place.coverage >> 2) & ~present:
@@ -265,7 +269,7 @@ class GitHub(Connector[Settings, Scope]):
                 due = 2 * age
                 yield flush()
 
-        def hand(change: Upsert | Delete | None):
+        def hand(change: Upsert | Delete | None, ref: ConversationRef | None = None):
             if change is None:
                 return
             known = self._lookup(change.root_id)
@@ -306,6 +310,9 @@ class GitHub(Connector[Settings, Scope]):
             pending[change.root_id] = change
             weights[change.root_id] = weight
             if isinstance(change, Upsert):
+                # Quarantine leaves no new revision in the next run's view.
+                if ref and ref.repo_id in tracked and change.sections is not QUARANTINE:
+                    state.repos[ref.repo_id].coverage |= 4 if ref.kind == FeedKind.ISSUE else 8
                 self.known[change.root_id] = change.source_revision
                 self.missed.discard(change.root_id)
             else:
@@ -320,9 +327,7 @@ class GitHub(Connector[Settings, Scope]):
             if not isinstance(change, Upsert) and ref.root not in state.denied:
                 # Those of former runs stay: they are asked for again.
                 state.denied = [*state.denied, ref.root][:DENIED]
-            yield from hand(change)
-            if isinstance(change, Upsert) and repo.id not in self.explicit:
-                state.repos[repo.id].coverage |= 4 if ref.kind == FeedKind.ISSUE else 8
+            yield from hand(change, ref)
 
         def repository(item: SelectedRepository) -> Iterator[ContentBatch]:
             repo, place = self.repos[item.id], state.repos[item.id]
@@ -534,7 +539,7 @@ class GitHub(Connector[Settings, Scope]):
     def _listing_ids(self, observed: set[int] | None = None) -> set[str]:
         self._missing_roots(observed or set())
         roots: set[str] = set()
-        # Known roots this pass read and found gone.
+        # Known roots that must no longer inherit the repository grant.
         self._gone: set[str] = set()
         for repo_id, item in self.items.items():
             repo = self.repos[repo_id]
@@ -560,6 +565,8 @@ class GitHub(Connector[Settings, Scope]):
                     (ref.kind == FeedKind.ISSUE and item.issues)
                     or (ref.kind == FeedKind.PR and item.pull_requests)
                 ):
+                    if ref.kind == FeedKind.ISSUE and repo.issues_disabled:
+                        self._gone.add(root)
                     continue
                 if ref.number in pulls or conversation.find(self, repo, ref):
                     roots.add(root)

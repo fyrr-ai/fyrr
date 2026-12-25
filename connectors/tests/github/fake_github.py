@@ -350,9 +350,10 @@ class FakeGitHub:
                 if params.get("since") and topic["updated_at"] <= params["since"]:
                     continue
                 entries.append(topic)
+            order = "created_at" if params.get("sort") == "created" else "updated_at"
             entries.sort(
                 # GitHub names no order within a second.
-                key=lambda entry: (entry["updated_at"], -entry["id"]),
+                key=lambda entry: (entry[order], -entry["id"]),
                 reverse=params.get("direction") == "desc",
             )
             entries, paging = self._page(entries, path, params)
