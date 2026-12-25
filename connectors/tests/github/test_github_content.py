@@ -292,6 +292,16 @@ def test_only_indexed_files_are_deleted_when_blank(github, index):
     assert index.sync() == {}
 
 
+def test_only_blank_blobs_beyond_the_cursor_limit_are_read_again(github, index):
+    commit = github.branch(1, {f"{i:03}.md": " " * i for i in range(1, 130)})
+    assert index.sync() == {}
+    github.requests.clear()
+    assert index.sync() == {}
+    assert [path for _, path, _ in github.requests if "/git/blobs/" in path] == [
+        REPO + "/git/blobs/" + github.commits[commit]["129.md"]
+    ]
+
+
 def test_changed_files_request_count(github, index, monkeypatch):
     files = {f"file-{number}.md": "Prose." for number in range(10)} | {"empty.md": ""}
     github.branch(1, files)

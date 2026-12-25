@@ -767,6 +767,9 @@ def test_named_branch_code_and_bounds(api):
         [
             blob(respond, "empty.md", ""),
             blob(respond, "blank.md", " \n\t"),
+            blob(respond, "İzmir.md", "# İzmir"),
+            blob(respond, "docs/İstanbul.md", "# İstanbul"),
+            blob(respond, "docs/İnegöl.md", "docs/İnegöl.md"),
             blob(respond, "at-limit.txt", "Ž" * 32),
             blob(respond, "large.txt", "Ž" * (4 * 1024 * 1024 + 1)),
             blob(respond, "main.py", "# one\n# two"),
@@ -782,7 +785,12 @@ def test_named_branch_code_and_bounds(api):
         limits=replace(testkit.DEFAULT_LIMITS, document_max_bytes=64),
     )
     [batch] = result.record_batches
-    at_limit, large, code = batch.to_pylist()[2:]
+    *titles, at_limit, large, code = batch.to_pylist()[2:]
+    assert [row["sections"][0]["text"] for row in titles] == [
+        "# İzmir",
+        "docs\n\n# İstanbul",
+        "docs/İnegöl.md",
+    ]
     assert at_limit["sections"][0]["text"] == "Ž" * 32
     assert not at_limit["source_revision"].startswith("bad:")
     assert large["sections"][0]["text"] == "\0"

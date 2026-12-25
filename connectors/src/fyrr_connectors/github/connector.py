@@ -493,8 +493,12 @@ class GitHub(Connector[Settings, Scope]):
                                     change, source_revision=change.source_revision + ":" + stamp
                                 )
                             else:
-                                if file.size and file.blob not in state.blank:
-                                    state.blank = [file.blob, *state.blank][:MAX_BLANK_BLOBS]
+                                if (
+                                    file.size
+                                    and len(state.blank) < MAX_BLANK_BLOBS
+                                    and file.blob not in state.blank
+                                ):
+                                    state.blank.append(file.blob)
                                 change = (
                                     Delete(root_id=file.root, source_revision=rendered.revision)
                                     if known is not None

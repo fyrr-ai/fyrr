@@ -206,15 +206,11 @@ def _path_prefix(path: PurePosixPath, title: str | None, first_line: str) -> str
 
     def words(value: str) -> str:
         # The tokenizer lowercases one character at a time, even for Greek final sigma.
-        lower = "".join(c.lower() for c in value)
+        # Keep İ distinct from a literal i plus U+0307, which can split a token.
+        lower = "".join(c if c == "İ" else c.lower() for c in value)
         return re.sub(r"[\s_-]+", " ", lower).strip()
 
-    # Lowercasing İ introduces a combining dot that can split a token in the label.
-    labels = {
-        label
-        for label in (words(title or ""), words(first_line))
-        if label and "\u0307" not in label
-    }
+    labels = {words(title or ""), words(first_line)} - {""}
     if words(str(path)) in labels or words(str(path).removesuffix(path.suffix)) in labels:
         return ""
     if words(path.name) in labels or words(path.stem) in labels:
