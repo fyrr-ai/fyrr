@@ -236,6 +236,44 @@ fn known_subattributes(item: &Value, known: impl Fn(&str) -> bool) -> bool {
     })
 }
 
+// Parse the part after '[' once, before scanning any entries. Let the JSON
+// decoder consume each string so escaped quotes, ']' and " and " stay data.
+fn value_path(mut input: &str, mut accept: impl FnMut(&str, Value) -> bool) -> Option<&str> {
+    loop {
+        let (key, rest) = input.split_once(' ')?;
+        let (op, rest) = rest.split_once(' ')?;
+        if !op.eq_ignore_ascii_case("eq") {
+            return None;
+        }
+        let key = key.to_ascii_lowercase();
+        let (literal, tail) = if rest.starts_with('"') {
+            let mut strings = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+            (strings.next()?.ok()?, &rest[strings.byte_offset()..])
+        } else if key == "primary" {
+            let (literal, tail) = rest.split_at(rest.find([' ', ']'])?);
+            (literal.to_owned(), tail)
+        } else {
+            return None;
+        };
+        let mut expected = Value::String(literal);
+        if key == "primary" {
+            // Entra also sends the quoted boolean "True".
+            expected = active(&expected).ok()?;
+        }
+        if !accept(&key, expected) {
+            return None;
+        }
+        if let Some(suffix) = tail.strip_prefix(']') {
+            return Some(suffix);
+        }
+        let (join, next) = tail.strip_prefix(' ')?.split_once(' ')?;
+        if !join.eq_ignore_ascii_case("and") {
+            return None;
+        }
+        input = next;
+    }
+}
+
 // RFC 7643 sections 4.1 and 4.3. Discard these before building a resource
 // or a replay fingerprint. Unknown attributes must still fail the whole request.
 fn ignored_user_attribute(path: &str, item: &Value) -> bool {
@@ -254,8 +292,7 @@ fn ignored_user_attribute(path: &str, item: &Value) -> bool {
         | "manager.displayname" => !value.is_object() && !value.is_array(),
         _ => false,
     };
-    let path = path.to_ascii_lowercase();
-    if path == ENTERPRISE {
+    if path.eq_ignore_ascii_case(ENTERPRISE) {
         return item.is_null()
             || item.as_object().is_some_and(|fields| {
                 fields
@@ -263,14 +300,15 @@ fn ignored_user_attribute(path: &str, item: &Value) -> bool {
                     .all(|(key, value)| enterprise_field(&key.to_ascii_lowercase(), value))
             });
     }
-    if let Some(sub) = path
-        .strip_prefix(ENTERPRISE)
-        .and_then(|tail| tail.strip_prefix(':'))
+    if let Some((prefix, tail)) = path.split_at_checked(ENTERPRISE.len())
+        && prefix.eq_ignore_ascii_case(ENTERPRISE)
+        && let Some(sub) = tail.strip_prefix(':')
     {
-        return enterprise_field(sub, item);
+        return enterprise_field(&sub.to_ascii_lowercase(), item);
     }
     let (field, suffix) = path.split_at(path.find(['[', '.']).unwrap_or(path.len()));
-    match field {
+    let field = field.to_ascii_lowercase();
+    match field.as_str() {
         "nickname" | "profileurl" | "title" | "usertype" | "preferredlanguage" | "locale"
         | "timezone" | "password" => suffix.is_empty(),
         "phonenumbers" | "ims" | "photos" | "addresses" | "groups" | "entitlements" | "roles"
@@ -289,20 +327,9 @@ fn ignored_user_attribute(path: &str, item: &Value) -> bool {
                         )
             };
             let suffix = if let Some(filter) = suffix.strip_prefix('[') {
-                // Only a subattribute may follow the closing bracket. Parse the
-                // entire literal so quoted brackets and escaped quotes stay inside.
-                let Some((filter, tail)) = filter.rsplit_once(']') else {
+                let Some(tail) = value_path(filter, |key, _| known(key)) else {
                     return false;
                 };
-                let Some((key, literal)) = filter.split_once(" eq ") else {
-                    return false;
-                };
-                if !known(key)
-                    || !(matches!(literal, "true" | "false")
-                        || serde_json::from_str::<String>(literal).is_ok())
-                {
-                    return false;
-                }
                 tail
             } else {
                 suffix
@@ -310,7 +337,9 @@ fn ignored_user_attribute(path: &str, item: &Value) -> bool {
             if suffix.is_empty() {
                 known_subattributes(item, known)
             } else {
-                suffix.strip_prefix('.').is_some_and(known)
+                suffix
+                    .strip_prefix('.')
+                    .is_some_and(|key| known(&key.to_ascii_lowercase()))
             }
         }
         _ => false,
@@ -703,19 +732,30 @@ fn patch(resource: &Value, body: &Value, users: bool) -> Result<Value> {
         } else if let Some((field, tail)) = path.split_once('[')
             && let Some(field @ ("members" | "emails")) = canonical_field(field)
         {
-            let (filter, suffix) = tail
-                .split_once(']')
-                .ok_or(ScimError::new(400, "invalidFilter"))?;
-            let (filter_field, expected) = eq_filter(filter)
-                .filter(|(f, _)| matches!(*f, "value" | "type"))
-                .ok_or(ScimError::new(400, "invalidFilter"))?;
+            let mut filters = Vec::new();
+            let suffix = value_path(tail, |key, expected| {
+                // Keep group membership changes limited to the existing selectors.
+                if field == "members" && (!filters.is_empty() || !matches!(key, "value" | "type")) {
+                    return false;
+                }
+                let Some(index) = EDITABLE.iter().position(|name| *name == key) else {
+                    return false;
+                };
+                filters.push((index, expected));
+                true
+            })
+            .ok_or(ScimError::new(400, "invalidFilter"))?;
             let sub = if suffix.is_empty() {
                 None
             } else {
                 Some(
                     suffix
                         .strip_prefix('.')
-                        .and_then(|name| EDITABLE.iter().position(|key| *key == name))
+                        .and_then(|name| {
+                            EDITABLE
+                                .iter()
+                                .position(|key| key.eq_ignore_ascii_case(name))
+                        })
                         .ok_or(ScimError::new(400, "invalidPath"))?,
                 )
             };
@@ -728,10 +768,6 @@ fn patch(resource: &Value, body: &Value, users: bool) -> Result<Value> {
                     .map(PatchEntry::new)
                     .collect()
             });
-            let filter = EDITABLE
-                .iter()
-                .position(|key| *key == filter_field)
-                .ok_or(ScimError::new(400, "invalidFilter"))?;
             let mut matched = false;
             let mut missing = false;
             let item = &operation["value"];
@@ -739,11 +775,16 @@ fn patch(resource: &Value, body: &Value, users: bool) -> Result<Value> {
             let replacement = (!remove && sub.is_none()).then(|| PatchEntry::new(item.clone()));
             let field_value = (!remove && sub.is_some()).then(|| PatchValue::shared(item.clone()));
             entries.retain_mut(|entry| {
-                if !entry.fields[filter]
-                    .as_ref()
-                    .and_then(|v| v.value.as_str())
-                    .is_some_and(|s| s.eq_ignore_ascii_case(expected))
-                {
+                if !filters.iter().all(|(index, expected)| {
+                    entry.fields[*index].as_ref().is_some_and(|field| {
+                        match (&field.value, expected) {
+                            (Value::String(actual), Value::String(want)) => {
+                                actual.eq_ignore_ascii_case(want)
+                            }
+                            (actual, want) => actual == want,
+                        }
+                    })
+                }) {
                     return true;
                 }
                 matched = true;

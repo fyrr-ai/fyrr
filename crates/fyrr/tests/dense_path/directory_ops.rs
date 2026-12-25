@@ -408,6 +408,11 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
         )
         .await;
     let mut body = user("fixture@example.test");
+    body["emails"][0]["display"] = json!("Team [EU]");
+    body["emails"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"value":"second@example.test","primary":false,"type":"work"}));
     // Entra sends roles on creation, even when no role is assigned.
     body["schemas"].as_array_mut().unwrap().push(json!(
         "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User"
@@ -557,9 +562,31 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
             .request(Method::PATCH, &path(&u, true), change, None, 400)
             .await;
     }
-    let invalid=service.request(Method::PATCH,&path(&u,true),patch(json!([{"op":"replace","path":"password","value":"identity-canary"},{"op":"replace","path":"active","value":false},{"op":"replace","path":"notAnAttribute","value":"x"}])),Some(version(&u)),400).await;
-    assert_eq!(invalid["scimType"], "invalidPath");
-    assert!(!invalid.to_string().contains("identity-canary"));
+    for invalid_path in [
+        "notAnAttribute",
+        r#"roles[display eq "bad\N"].value"#,
+        r#"roles[display eq "bad\U0012"].value"#,
+        r#"roles[type eq "work" or primary eq true].display"#,
+        r#"roles[type eq "work" and typo eq "x"].display"#,
+        r#"roles[display eq true].value"#,
+    ] {
+        let change = patch(json!([
+            {"op":"replace","path":"password","value":"identity-canary"},
+            {"op":"replace","path":"active","value":false},
+            {"op":"replace","path":invalid_path,"value":"x"}
+        ]));
+        let invalid = service
+            .request(
+                Method::PATCH,
+                &path(&u, true),
+                change,
+                Some(version(&u)),
+                400,
+            )
+            .await;
+        assert_eq!(invalid["scimType"], "invalidPath");
+        assert!(!invalid.to_string().contains("identity-canary"));
+    }
     assert_eq!(state(&commit).await.identity, before.identity);
     assert_eq!(hit_count(&mut client), 2);
     let noop = service
@@ -599,6 +626,10 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
             &path(&u, true),
             patch(json!([
                 {"op":"Replace","path":format!("{USER}:active"),"value":"False"},
+                {"op":"Replace","path":r#"emails[type eq "work" and primary eq true].value"#,"value":"changed@example.test"},
+                {"op":"Replace","path":format!(r#"{USER}:emails[display eq "Team [EU]"].value"#),"value":"fixture@example.test"},
+                {"op":"Replace","path":r#"roles[type eq "work" and primary eq true].display"#,"value":"Staff"},
+                {"op":"Replace","path":r#"addresses[type eq "work" and primary eq true].region"#,"value":"Québec"},
                 {"op":"Replace","path":"roles[primary eq \"True\"].value","value":"User"},
                 {"op":"Replace","path":"roles[primary eq true].value","value":"User"},
                 {"op":"Replace","path":r#"roles[display eq "Team [EU]"].value"#,"value":"User"},
@@ -612,6 +643,11 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
         )
         .await;
     assert_eq!(u["active"], false);
+    assert_eq!(u["emails"], body["emails"]);
+    let stored = service
+        .request(Method::GET, &path(&u, true), Value::Null, None, 200)
+        .await;
+    assert_eq!(stored, u);
     assert_eq!(
         fixture_hits(&mut client)["structuredContent"]["code"],
         "authorization_unavailable"
