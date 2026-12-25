@@ -7,6 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fake_http import JsonHandler, Serving
+from mail_parts import bodies, check_repair
 
 from fyrr_connectors import runtime, testkit
 from fyrr_connectors.config import ConfigError
@@ -31,9 +32,7 @@ def _quota(reason):
     return {"error": {"code": 403, "errors": [{"domain": "usageLimits", "reason": reason}]}}
 
 
-@pytest.fixture
-def gmail(monkeypatch):
-    monkeypatch.setenv("FYRR_GMAIL_TOKEN", "test-token")
+def _label():
     responses = {
         "profile": {"emailAddress": ACCOUNT},
         f"labels/{LABEL}": {"id": LABEL},
@@ -96,7 +95,14 @@ def gmail(monkeypatch):
                 return self.send_json(400, {})
             self.send_json(*(next(view.get("refusals", iter(())), None) or (200, view[path])))
 
-    with Serving(Handler) as server:
+    return Serving(Handler), responses, views
+
+
+@pytest.fixture
+def gmail(monkeypatch):
+    monkeypatch.setenv("FYRR_GMAIL_TOKEN", "test-token")
+    server, responses, views = _label()
+    with server:
         settings = {"access_token": {"env": "FYRR_GMAIL_TOKEN"}, "api_endpoint": server.endpoint}
         scope = {"account": ACCOUNT.upper(), "label_id": LABEL}
 
@@ -106,6 +112,29 @@ def gmail(monkeypatch):
             )
 
         yield sync, responses, settings, scope, views
+
+
+def _multipart(kind, *parts):
+    return {"mimeType": f"multipart/{kind}", "parts": list(parts)}
+
+
+def _updated(html="<p>東京</p>"):
+    payload = _multipart(
+        "mixed",
+        _multipart("alternative", _part("text/plain", " "), _part("text/html", html)),
+    )
+    payload["headers"] = [{"name": "Subject", "value": "Update"}]
+    return payload
+
+
+def test_message_body(gmail):
+    sync, responses, *_ = gmail
+    damaged = {"mimeType": "text/html", "body": {"size": 1, "data": "!"}}
+    for payload, expected in bodies(_part, _multipart, damaged):
+        payload["headers"] = [{"name": "Subject", "value": "Update"}]
+        responses["messages/ca11"]["payload"] = payload
+        first, _ = sync("content").documents[0]["body"]["changes"]
+        assert first["sections"] == [{"text": "Update" + ("\n\n" + expected if expected else "")}]
 
 
 def test_label_messages(gmail):
@@ -254,7 +283,7 @@ def test_reader_revisions(gmail, monkeypatch):
             source, revision_view=(lambda roots: known, lambda: next(pages, []))
         )
 
-    changed = {**MESSAGE, "payload": _part("text/html", "<p>Updated</p>")}
+    changed = {**MESSAGE, "payload": _updated()}
     states = {
         "original": primary,
         "changed": {**primary, "messages/ca11": changed},
@@ -272,7 +301,7 @@ def test_reader_revisions(gmail, monkeypatch):
             **primary,
             "messages/ca11": {
                 **MESSAGE,
-                "payload": _part("text/html", "<p>Updated</p><script/>private"),
+                "payload": _updated("<p>東京</p><script/>private"),
             },
         },
     }
@@ -289,6 +318,7 @@ def test_reader_revisions(gmail, monkeypatch):
     monkeypatch.setattr("time.sleep", waits.append)
     first, second = [f"gmail:{ACCOUNT}:ca11", f"gmail:{ACCOUNT}:ca12"]
     assert revisions["original"][first] != revisions["changed"][first]
+    check_repair(scan, revisions["changed"], first)
     views["Bearer bob"] = primary
     # Only the first message changes. A broken second page invalidates both.
     for main, alice, indexed in product((*revisions, "unreadable"), states, revisions):
@@ -333,3 +363,15 @@ def test_reader_revisions(gmail, monkeypatch):
     assert all(not g.readers for g in next(scan(known).permissions(None)).documents)
     deleted = next(scan(known).content(None)).changes.to_pylist()
     assert [(r["op"], r["root_id"]) for r in deleted] == [("delete", first), ("delete", second)]
+
+
+if __name__ == "__main__":
+    # Serve the same label to scripts/diff-vs-main.
+    import json
+    import sys
+
+    server, responses, _ = _label()
+    responses["messages/ca11"]["payload"] = _updated()
+    with server:
+        print(json.dumps({"endpoint": server.endpoint}), flush=True)
+        sys.stdin.read()

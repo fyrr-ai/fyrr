@@ -14,6 +14,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from fake_http import Serving
+from mail_parts import bodies, check_repair
 
 from fyrr_connectors import runtime, testkit
 from fyrr_connectors.config import ConfigError
@@ -136,6 +137,34 @@ def mailbox(monkeypatch, tls):
 
 
 SCOPE = {"mailbox": "Ops Team"}
+
+
+def _part(kind, value):
+    message = EmailMessage(policy=policy.SMTP)
+    message.set_type(kind)
+    message.set_param("charset", "utf-8")
+    message.set_payload(value.encode())
+    return message
+
+
+def _multipart(kind, *parts):
+    message = EmailMessage(policy=policy.SMTP)
+    message.set_type(f"multipart/{kind}")
+    for part in parts:
+        message.attach(part)
+    return message
+
+
+def test_message_body(mailbox):
+    settings, _, responses = mailbox
+    damaged = _part("text/html", "broken")
+    damaged.set_payload(b"\xff")
+    for message, expected in bodies(_part, _multipart, damaged):
+        message["Subject"] = "Update"
+        responses[_fetch(7)] = _literal(b"UID 7 FLAGS () ", message.as_bytes())
+        content = testkit.run_sync("imap", "content", settings=settings, scope=SCOPE)
+        first, _ = content.documents[0]["body"]["changes"]
+        assert first["sections"] == [{"text": "Update" + ("\n\n" + expected if expected else "")}]
 
 
 def test_read_only_folder(mailbox, monkeypatch):
@@ -326,9 +355,14 @@ def test_delegated_mailbox(mailbox, monkeypatch):
     select = b'EXAMINE "Ops Team"'
     first = _fetch(7)
     last = _fetch(11)
+    changed = _multipart(
+        "mixed",
+        _multipart("alternative", _part("text/plain", " "), _part("text/html", "<p>東京</p>")),
+    )
+    changed["Subject"] = "Update"
     states = {
         "full": original,
-        "changed": {**original, first: _literal(b"UID 7 FLAGS () ", b"Subject: Update\r\n\r\nNew")},
+        "changed": {**original, first: _literal(b"UID 7 FLAGS () ", changed.as_bytes())},
         "malformed": {**original, first: _literal(b"UID 7 FLAGS () ", b"\r\n\xff")},
         "partial": {**original, last: b""},
         "reset": {**original, select: original[select].replace(b"13", b"14")},
@@ -345,6 +379,7 @@ def test_delegated_mailbox(mailbox, monkeypatch):
     one, two = revisions["full"]
     assert revisions["full"][one] != revisions["changed"][one]
     assert revisions["full"][two] == revisions["changed"][two]
+    check_repair(scan, revisions["changed"], one)
 
     # Only the first message changes. A failed last FETCH invalidates both.
     views[bob] = original
