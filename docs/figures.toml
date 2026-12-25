@@ -1772,15 +1772,15 @@ texts = [
 
 [[limit]]
 doc = "docs/connectors/gmail.md"
-texts = ["header value over 32 KiB"]
+texts = ["header value over 32 KiB", "individual mailbox over 1 KiB"]
 
 [[limit]]
 doc = "docs/connectors/imap.md"
-texts = ["header value over 32 KiB", "A message over 16 MiB with its attachments"]
+texts = ["header value over 32 KiB", "individual mailbox over 1 KiB", "A message over 16 MiB with its attachments"]
 
 [[limit]]
 doc = "docs/connectors/outlook.md"
-texts = ["name or address over 32 KiB"]
+texts = ["name or address over 1 KiB"]
 
 [[limit]]
 doc = "docs/connectors/local-files.md"

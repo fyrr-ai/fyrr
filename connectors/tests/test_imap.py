@@ -14,7 +14,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from fake_http import Serving
-from mail_parts import bodies, check_repair, headers
+from mail_parts import bodies, check_repair, wire_headers
 
 from fyrr_connectors import runtime, testkit
 from fyrr_connectors.config import ConfigError
@@ -162,7 +162,7 @@ def _multipart(kind, *parts):
 
 def test_message_body(mailbox):
     settings, _, responses = mailbox
-    for raw, _, body, expected in headers():
+    for raw, body, expected in wire_headers():
         fields = "".join(f"{name}: {value}\r\n" for name, value in raw)
         raw_body = _part("text/plain", body).as_bytes()
         responses[_fetch(7)] = _literal(b"UID 7 FLAGS () ", fields.encode() + raw_body)
@@ -172,6 +172,12 @@ def test_message_body(mailbox):
             {"text": "(No subject)" + ("\n\n" + expected if expected else "")}
         ]
         assert first["metadata"]["updated_at"] == "2024-01-01T00:00:00Z"
+    raw = b"To: Jos\xe9 <jose@x.org>, Hana <hana@x.org>\r\n\r\nBody"
+    responses[_fetch(7)] = _literal(b"UID 7 FLAGS () ", raw)
+    content = testkit.run_sync("imap", "content", settings=settings, scope=SCOPE)
+    first, _ = content.documents[0]["body"]["changes"]
+    assert first["sections"] == [{"text": "(No subject)\n\nTo: Hana <hana@x.org>\n\nBody"}]
+
     damaged = _part("text/html", "broken")
     damaged.set_payload(b"\xff")
     for message, expected in bodies(_part, _multipart, damaged):
@@ -209,6 +215,9 @@ def test_read_only_folder(mailbox, monkeypatch):
         (b"1-Jan-2024", None),
         (b" 1-Jan-2024 05:30:60 +0530", None),
         (b" 1-Jan-2024 05:30:00 +0060", None),
+        (b" 1-Jan-2024 05:30:00 +0530 (IST)", None),
+        (b" 1-Jan-0000 05:30:00 +0530", None),
+        (b"31-Dec-9999 23:59:59 -0700", None),
     ):
         responses[_fetch(7)] = original.replace(b" 1-Jan-2024 05:30:00 +0530", stamp)
         row, following = sync("content").documents[0]["body"]["changes"]

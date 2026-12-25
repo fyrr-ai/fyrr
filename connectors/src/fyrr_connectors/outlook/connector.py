@@ -5,9 +5,6 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime
-from email import policy
-from email.errors import NonASCIILocalPartDefect
-from email.headerregistry import Address
 from urllib.parse import quote, urlsplit
 
 from .. import _mail
@@ -90,30 +87,17 @@ def _header(item: dict, name: str) -> _mail.Header:
         sent = item.get("sentDateTime")
         return _timestamp(sent) if isinstance(sent, str) else None
     recipients = [item.get("from")] if name == "From" else item.get(name.lower() + "Recipients", [])
-    if not isinstance(recipients, list):
+    if not isinstance(recipients, list) or len(recipients) > _mail.MAX_MAILBOXES:
         return None
     people = []
     for recipient in recipients:
         match recipient:
             case {"emailAddress": {"address": str(address)} as person}:
                 display = person.get("name")
-            case _:
-                continue
-        if not isinstance(display, str | None) or not address or address.splitlines() != [address]:
-            continue
-        try:
-            if _mail.too_complex(address) or _mail.too_complex(display or ""):
-                continue
-            # Address(addr_spec=...) rejects international local parts.
-            field = policy.default.header_fetch_parse("To", address)
-            if any(not isinstance(d, NonASCIILocalPartDefect) for d in field.defects):
-                continue
-            [parsed] = field.addresses
-            people.append(Address(display or "", parsed.username, parsed.domain))
-        except (MemoryError, OSError, ImportError):
-            raise
-        except Exception:
-            continue
+                if isinstance(display, str | None) and (
+                    parsed := _mail.mailbox(address, display or "")
+                ):
+                    people.append(parsed)
     return people
 
 

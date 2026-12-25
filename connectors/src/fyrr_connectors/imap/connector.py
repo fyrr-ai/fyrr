@@ -4,7 +4,7 @@ import imaplib
 import re
 import ssl
 from collections.abc import Iterator
-from datetime import datetime
+from datetime import UTC, datetime
 from email import policy
 from email.message import MIMEPart
 from email.parser import BytesParser
@@ -75,7 +75,7 @@ def _fetch(client, uid: bytes) -> tuple[bytes, datetime | None] | None:
     if not header.upper().endswith((b" " + marker, b"(" + marker)):
         raise ValueError("imap_fetch_invalid")
     fields = header[: -len(marker)].rstrip() + tail
-    stamp = re.search(rb'(?<=[( ])INTERNALDATE "([^"()\r\n]*)"(?=[ )])', fields, re.I)
+    stamp = re.search(rb'(?<=[( ])INTERNALDATE "((?:[^"\\\r\n]|\\.)*)"(?=[ )])', fields, re.I)
     if not stamp:
         raise ValueError("imap_fetch_invalid")
     fields = fields[: stamp.start()].rstrip() + fields[stamp.end() :]
@@ -93,7 +93,8 @@ def _fetch(client, uid: bytes) -> tuple[bytes, datetime | None] | None:
     if not re.fullmatch(date, stamp[1], re.I):
         return raw, None
     try:
-        return raw, _mail.mail_date(stamp[1].decode("ascii"))
+        received = datetime.strptime(stamp[1].decode("ascii"), "%d-%b-%Y %H:%M:%S %z")
+        return raw, received.astimezone(UTC)
     except (ValueError, OverflowError):
         return raw, None
 

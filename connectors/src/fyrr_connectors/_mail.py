@@ -5,7 +5,7 @@ import unicodedata
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from email import policy
-from email.errors import MessageError
+from email.errors import MessageError, NonASCIILocalPartDefect, ObsoleteHeaderDefect
 from email.headerregistry import Address
 from email.message import Message
 from email.utils import parsedate_to_datetime
@@ -58,31 +58,92 @@ def multipart(kind: str, parts: Iterable[Body]) -> Body:
 
 
 Header = Iterable[Address] | datetime | None
+MAX_MAILBOXES = 1024
+_MAX_MAILBOX_BYTES = 1024
 
 
-def mail_date(raw: str) -> datetime:
-    # The standard parser normalizes +0060 and returns a naive time for -0000.
-    zone = re.search(r"(?<=:[0-9]{2})\s*([+-][0-9]+)(?=\s|$)", raw)
-    if zone and not re.fullmatch(r"[+-](?:[01][0-9]|2[0-3])[0-5][0-9]", zone[1]):
-        raise ValueError
-    date = parsedate_to_datetime(raw)
-    return date.replace(tzinfo=UTC) if zone and zone[1] == "-0000" else date
+def _mail_date(raw: str) -> datetime | None:
+    # Validate the zone before the standard parser can normalize an invalid offset.
+    stamp = raw.partition("(")[0].strip()
+    match = re.fullmatch(
+        r"(?:[a-z]{3},?\s*)?[0-9]{1,2}\s+[a-z]{3}\s+[0-9]{2,4}\s+"
+        r"[0-9]{1,2}(?:[:.][0-9]{1,2}){1,2}\s+"
+        r"([+-](?:[01][0-9]|2[0-3])[0-5][0-9]|UTC?|GMT|Z|[ECMP][SD]T)",
+        stamp,
+        re.I | re.ASCII,
+    )
+    if not match:
+        return None
+    date = parsedate_to_datetime(stamp)
+    return date.replace(tzinfo=UTC) if match[1] == "-0000" else date
 
 
-def too_complex(raw: str) -> bool:
-    # The email parser repeatedly slices the remaining input for each token.
+def _split(raw: str) -> list[str]:
+    """Split once, before the email parser starts slicing the remaining input."""
+    pieces = []
+    start = depth = 0
+    quoted = escaped = False
+    for i, char in enumerate(raw):
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == '"' and not depth:
+            quoted = not quoted
+        elif not quoted:
+            if char == "(":
+                depth += 1
+            elif char == ")" and depth:
+                depth -= 1
+            elif char == "," and not depth:
+                pieces.append(raw[start:i])
+                if len(pieces) >= MAX_MAILBOXES:
+                    return []
+                start = i + 1
+    pieces.append(raw[start:])
+    return pieces
+
+
+def _too_long(value: str) -> bool:
     return (
-        len(raw) > 32 * 1024
-        or len(raw.encode("utf-8", "surrogateescape")) > 32 * 1024
-        or bool(re.search(r"(?:[.,;][ \t]*){64}", raw))
+        len(value) > _MAX_MAILBOX_BYTES
+        or len(value.encode("utf-8", "surrogateescape")) > _MAX_MAILBOX_BYTES
+        or bool(re.search(r"(?:[.,;][ \t]*){64}", value))
     )
 
 
-def _usable(person: Address) -> bool:
-    if not person.username or not person.domain:
-        return False
-    value = str(person)
-    return value.splitlines() == [value] and not re.search(r"[\0\ud800-\udfff]", value)
+def mailbox(raw: str, display: str | None = None) -> Address | None:
+    # Graph supplies the name separately. BytesParser preserves original bytes as
+    # surrogates, so decode each mailbox independently of its neighbors.
+    try:
+        raw = raw.strip(" \t")
+        if _too_long(raw) or "@" not in raw or (display and _too_long(display)):
+            return None
+        raw = raw.encode("utf-8", "surrogateescape").decode()
+        if raw.splitlines() != [raw]:
+            return None
+        # Some senders quote an entire encoded display name.
+        raw = re.sub(r'^"(=\?[^"]+\?=)"(?=\s*<)', r"\1 ", raw)
+        field = policy.default.header_fetch_parse("To", raw)
+        if any(
+            not isinstance(d, (NonASCIILocalPartDefect, ObsoleteHeaderDefect))
+            for d in field.defects
+        ):
+            return None
+        [person] = field.addresses
+        if not person.username or not person.domain:
+            return None
+        if display is not None:
+            person = Address(display, person.username, person.domain)
+        value = str(person)
+        if value.splitlines() != [value] or re.search(r"[\0\ud800-\udfff]", value):
+            return None
+        return person
+    except (MemoryError, OSError, ImportError):
+        raise
+    except Exception:
+        # Encoded words, codecs and address parsing can fail independently.
+        return None
 
 
 def render(body: str, read: Callable[[str], Header]) -> str:
@@ -100,7 +161,7 @@ def render(body: str, read: Callable[[str], Header]) -> str:
                 value = field.astimezone(UTC).isoformat().replace("+00:00", "Z")
             elif field:
                 # The same recipients can arrive in a different order for each reader.
-                people = sorted(filter(_usable, field), key=lambda a: (a.addr_spec, a.display_name))
+                people = sorted(field, key=lambda a: (a.addr_spec, a.display_name))
                 value = ", ".join(map(str, people[:50]))
             else:
                 continue
@@ -121,16 +182,14 @@ def content(body: Body, message: Message) -> str:
 
     def read(name: str) -> Header:
         values = [v for k, v in message.raw_items() if k.lower() == name.lower()]
-        if len(values) != 1 or too_complex(values[0]):
+        if len(values) != 1:
             return None
-        # BytesParser preserves raw UTF-8 bytes as surrogates.
-        raw = values[0].encode("utf-8", "surrogateescape").decode()
+        raw = values[0]
+        if len(raw) > 32 * 1024 or len(raw.encode("utf-8", "surrogateescape")) > 32 * 1024:
+            return None
         raw = re.sub(r"\r?\n(?=[ \t])", "", raw)
-        if "\r" in raw or "\n" in raw:
-            return None
         if name == "Date":
-            return mail_date(raw)
-        # Parser defects also flag dotted display names and UTF-8 local parts.
-        return policy.default.header_fetch_parse(name, raw).addresses
+            return _mail_date(raw)
+        return [person for piece in _split(raw) if (person := mailbox(piece))]
 
     return render(value, read)

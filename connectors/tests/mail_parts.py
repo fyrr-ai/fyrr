@@ -113,7 +113,22 @@ def headers():
         "Body",
         "Cc: Hana <hananormal@example.org>\n\nBody",
     )
-    for damaged in ("," * 100_000, "." * 100_000):
+    yield (
+        [("To", ", ".join(["a@x.org"] * 1025))],
+        {"toRecipients": [_person("a@x.org")] * 1025},
+        "Body",
+        "Body",
+    )
+    for damaged in (
+        "," * 100_000,
+        "." * 100_000,
+        "\\" * 32_000,
+        "\r\n ".join(["\\" * 900] * 36),
+        ("," * 63 + "x") * 500,
+        '"' * 32_000,
+        "a " * 16_000,
+        "a," * 16_000,
+    ):
         yield (
             [("To", damaged), ("Cc", "team@example.org")],
             {"toRecipients": [_person(damaged)], "ccRecipients": [_person("team@example.org")]},
@@ -129,6 +144,41 @@ def headers():
             "Body",
             "Body",
         )
+
+    for bad in ("bad..dots@example.org", "bad address@example.org", "a" * 1024 + "@x.org"):
+        yield (
+            [("From", bad), ("To", bad + ", Hana <hananormal@example.org>")],
+            {"from": _person(bad), "toRecipients": [_person(bad), hana]},
+            "Body",
+            "To: Hana <hananormal@example.org>\n\nBody",
+        )
+    yield (
+        [("To", "=?utf-8?Q?Acme=0A?= <acme@x.org>, Hana <hananormal@example.org>")],
+        {"toRecipients": [_person("acme@x.org", "Acme\n"), hana]},
+        "Body",
+        "To: Hana <hananormal@example.org>\n\nBody",
+    )
+    yield (
+        [("To", r'"A \", B" <a@x.org>, h@x.org (ops, (team, two))')],
+        {"toRecipients": [_person("a@x.org", 'A ", B'), _person("h@x.org")]},
+        "Body",
+        'To: "A \\", B" <a@x.org>, h@x.org\n\nBody',
+    )
+
+
+def wire_headers():
+    for stamp, expected in (
+        ("12:34:5 +0060", "Body"),
+        ("1:2:3 +0060", "Body"),
+        ("12.34.56 +0060", "Body"),
+        ("12:34:56 0060", "Body"),
+        ("12:34:56 +\uff10\uff1060", "Body"),
+        ("1:2:3 -0000", "Date: 2024-02-29T01:02:03Z\n\nBody"),
+        ("01:02:03 EST", "Date: 2024-02-29T06:02:03Z\n\nBody"),
+    ):
+        yield [("Date", f"Thu, 29 Feb 2024 {stamp}")], "Body", expected
+    for raw, _, body, expected in headers():
+        yield raw, body, expected
 
 
 def bodies(part, multipart, damaged_html):

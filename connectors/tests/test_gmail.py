@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fake_http import JsonHandler, Serving
-from mail_parts import bodies, check_repair, headers
+from mail_parts import bodies, check_repair, wire_headers
 
 from fyrr_connectors import runtime, testkit
 from fyrr_connectors.config import ConfigError
@@ -130,7 +130,7 @@ def _updated(html="<p>東京</p>"):
 
 def test_message_body(gmail):
     sync, responses, *_ = gmail
-    for raw, _, body, expected in headers():
+    for raw, body, expected in wire_headers():
         fields = [{"name": name, "value": value} for name, value in raw]
         responses["messages/ca11"]["payload"] = _part("text/plain", body, headers=fields)
         first, _ = sync("content").documents[0]["body"]["changes"]
