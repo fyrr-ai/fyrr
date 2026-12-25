@@ -190,6 +190,12 @@ def wire_headers():
         yield [("From", sender)], "Body", f"From: {expected}\n\nBody"
     members = "Eva <eva@example.org>, Hana <hana@x.org>"
     yield [("To", f"Team: {members};")], "Body", f"To: {members}\n\nBody"
+    sender = 'Eva <"a<b"@example.org>'
+    yield [("From", sender)], "Body", f"From: {sender}\n\nBody"
+    broken = "Eva <eva@example.org>, mailto:bad..dots@example.org, Hana <hana@x.org>"
+    yield [("To", broken)], "Body", f"To: {members}\n\nBody"
+    yield [("To", "a@x.org, Re: B <b@x.org>")], "Body", "To: a@x.org, B <b@x.org>\n\nBody"
+    yield [("From", "Sender <bad..dots@example.org> <pat@x.org>")], "Body", "Body"
     for bad in ("bad..dots@example.org", "bad address@example.org", "a@bad..domain"):
         yield [("From", f"Sender <{bad}>")], "Body", "Body"
     for raw, _, body, expected in headers():

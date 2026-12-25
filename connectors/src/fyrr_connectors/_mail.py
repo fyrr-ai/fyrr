@@ -83,12 +83,10 @@ def _mail_date(raw: str) -> datetime | None:
 _TOKENS = re.compile(r'=\?[^?\s]+\?[bBqQ]\?[^?\s]*\?=|\\.|["(),:;@<]')
 
 
-def _split(raw: str) -> list[str]:
-    """Split once, before the email parser starts slicing the remaining input."""
-    pieces = []
-    start = depth = 0
-    quoted = group = address = False
-    end = None
+def _delimiters(raw: str) -> Iterable[re.Match[str]]:
+    """Ignore delimiters inside quoted strings, comments and encoded words."""
+    depth = 0
+    quoted = False
     for token in _TOKENS.finditer(raw):
         char = token[0]
         if char == '"' and not depth:
@@ -99,9 +97,21 @@ def _split(raw: str) -> list[str]:
             depth += 1
         elif char == ")" and depth:
             depth -= 1
-        elif depth:
-            continue
-        elif char in ("@", "<"):
+        elif not depth and len(char) == 1:
+            yield token
+
+
+def _split(raw: str) -> list[str]:
+    """Split once, before the email parser starts slicing the remaining input."""
+    if "@" not in raw:
+        return []
+    pieces = []
+    start = 0
+    group = address = False
+    end = None
+    for token in _delimiters(raw):
+        char = token[0]
+        if char in ("@", "<"):
             address = True
         elif char == ":" and not group and not address:
             # Only the members of a group are mailboxes.
@@ -116,7 +126,7 @@ def _split(raw: str) -> list[str]:
                 return []
             start, end, address = token.end(), None, False
     pieces.append(raw[start:end])
-    return [] if group else pieces
+    return pieces
 
 
 def _too_long(value: str) -> bool:
@@ -140,13 +150,14 @@ def mailbox(raw: str, display: str | None = None) -> Address | None:
         if display is None and raw.endswith(">") and "<" in raw:
             # Decode adjacent encoded words together. A bad display name need not
             # discard a valid address, which still passes the strict parser below.
-            name, _, spec = raw[:-1].rpartition("<")
-            raw = f"<{spec}>"
+            # Require exactly one opening bracket outside quotes and comments.
+            [opening] = [t.start() for t in _delimiters(raw) if t[0] == "<"]
+            name, raw = raw[:opening], raw[opening:]
             try:
                 display = str(make_header(decode_header(unquote(name.strip()))))
             except (LookupError, ValueError, MessageError):
                 display = ""
-            if display == spec:
+            if display == raw[1:-1]:
                 display = ""
         field = policy.default.header_fetch_parse("To", raw)
         if any(
