@@ -417,8 +417,11 @@ def pages(
                     removed = change.get("removed", False)
                     if not isinstance(removed, bool) or (removed and "file" in change):
                         raise ValueError("google_drive_listing_invalid")
-                    if change.get("changeType", "file") != "file":
+                    kind = change.get("changeType", "file")
+                    if kind == "drive" and "file" not in change and "fileId" not in change:
                         continue
+                    if kind != "file":
+                        raise ValueError("google_drive_listing_invalid")
                     if removed:
                         cursor.retry.get(feed.key, {}).pop(change.get("fileId", ""), None)
                         continue

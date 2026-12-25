@@ -76,6 +76,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   [put any file in it](docs/connectors/local-files.md#an-empty-directory).
 - [Google Drive](docs/connectors/google-drive.md#limits) continues past an unreadable
   file or a refused Drive and retries it on the next content sync, even without an edit.
+- Google Drive requires HTTP 200 for JSON reads and validates Directory lists and change types.
 - Google Drive with `sync` reads the members of a domain or group with more than 16,384 people.
   A directory too large to store fails its members run, not every commit.
 - When the namespace holds the directory of another provider, the `409` of a SCIM change

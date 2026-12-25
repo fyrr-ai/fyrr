@@ -174,6 +174,13 @@ def test_json_response_body_is_bounded_and_closed(drive, monkeypatch, status):
     assert opened[0].raw.closed
 
 
+@pytest.mark.parametrize("status", [201, 206])
+def test_json_pages_require_http_200(drive, monkeypatch, status):
+    monkeypatch.setattr(drive, "_answer", lambda *_: (status, {"files": []}))
+    with pytest.raises(ApiError, match="drive_api_0_response_invalid"):
+        list(_client().pages(ALICE, "files"))
+
+
 def test_page_limit_refuses_an_incomplete_listing(drive, monkeypatch):
     for number in range(5):
         drive.put(f"doc-{number}", owner=ALICE)

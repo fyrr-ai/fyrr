@@ -80,6 +80,8 @@ def authorized_session(credentials: Credentials, subject: str, api: str) -> requ
 
 
 def _json(response: requests.Response) -> dict[str, Any]:
+    if response.status_code != 200:
+        raise ApiError(0, "response_invalid")
     body = _http.decode_json(
         _http.read_body(response, _http.MAX_RESPONSE, ApiError(0, "response_limit")),
         ApiError(0, "response_invalid"),

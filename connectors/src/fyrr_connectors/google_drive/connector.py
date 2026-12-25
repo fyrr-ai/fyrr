@@ -144,8 +144,12 @@ class GoogleDrive(Connector[Settings, Scope]):
     def _directory(self, path: str, key: str, **params: Any) -> Iterator[dict[str, Any]]:
         """Every entry of a Directory list, read as the administrator."""
         params["fields"] = f"nextPageToken,{key}({params['fields']})"
-        for page in self._client.pages(self._admin, path, api=DIRECTORY, **params):
-            yield from page.get(key, [])
+        pages = self._client.pages(self._admin, path, api=DIRECTORY, **params)
+        for number, page in enumerate(pages):
+            entries = page.get(key, [])
+            if not isinstance(entries, list) or (key == "users" and number == 0 and not entries):
+                raise ValueError("google_drive_listing_invalid")
+            yield from entries
 
     def _directory_users(self) -> Iterator[dict[str, Any]]:
         return self._directory(
