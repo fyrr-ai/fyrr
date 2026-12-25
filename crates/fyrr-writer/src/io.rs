@@ -148,6 +148,15 @@ pub(crate) async fn identity_in(
     Ok(artifact(config, store, root, &head.incarnation, &head.identity).await?)
 }
 
+pub(crate) fn check_hashing_key(config: &Config, identity: &IdentityArtifact) -> Result<()> {
+    if let Some(published) = &identity.hashing_key_mac
+        && *published != fyrr_storage::hashing_key_mac(config)?
+    {
+        return Err(WriterError::HashingKeyMismatch);
+    }
+    Ok(())
+}
+
 pub(crate) async fn policy(config: &Config, head: &ServingHead) -> Result<Arc<PolicyArtifact>> {
     let (store, root) = namespace_store(config)?;
     policy_in(config, store.as_ref(), &root, head).await
@@ -155,7 +164,9 @@ pub(crate) async fn policy(config: &Config, head: &ServingHead) -> Result<Arc<Po
 
 pub(crate) async fn identity(config: &Config, head: &ServingHead) -> Result<Arc<IdentityArtifact>> {
     let (store, root) = namespace_store(config)?;
-    identity_in(config, store.as_ref(), &root, head).await
+    let identity = identity_in(config, store.as_ref(), &root, head).await?;
+    check_hashing_key(config, &identity)?;
+    Ok(identity)
 }
 
 pub(crate) const CONCURRENCY: usize = 8;

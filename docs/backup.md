@@ -335,7 +335,7 @@ which one it is before you use or delete it.
 | Code | What it means | What to do |
 | --- | --- | --- |
 | `copy_same_storage` | The target is the source's storage, contains it or lies inside it. Removing the outer one would remove both. | Put the copy beside the source. |
-| `hashing_key_mismatch` | The two files have different values of `identity.hashing_key`. Nothing was written. | Use the source's key. |
+| `hashing_key_mismatch` | The two files have different values of `identity.hashing_key`, or the key differs from the published identity (needs v0.3.0). Nothing was written. | Use the source's original key in both files. |
 | `namespace_exists` | The target already holds the namespace, for example from a copy that finished. | Use a new storage, or delete that namespace first. |
 | `namespace_deleting` | A copy to this target was killed, and its claim lives for up to a minute. Or another copy is running. | Wait for a minute, or until the other copy ends. Then run the command again. |
 | `copy_incomplete` | A file of the version is missing, for example because maintenance removed it. A version stays for at least one hour after a newer one serves. | Run the command again. It copies the version that is served then. |

@@ -1120,6 +1120,11 @@ fn semantic_violations_are_refused_without_echoing_values() {
         parse::<IdentityArtifact>(&artifact).is_err(),
         "token index out of range"
     );
+    artifact = base_artifact.clone();
+    artifact["hashing_key_mac"] = json!("raw-key-sentinel");
+    let error = parse::<IdentityArtifact>(&artifact).unwrap_err();
+    assert!(!error.to_string().contains("raw-key-sentinel"));
+
     // Only hashed keys and tokens: raw identities are refused without echo.
     for (field, raw) in [
         ("/tokens/0", "usr:ada.novak"),

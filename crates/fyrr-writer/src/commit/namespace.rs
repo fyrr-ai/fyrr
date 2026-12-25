@@ -3,7 +3,7 @@ use crate::lease::rewritten;
 
 pub(crate) fn configured_identity(config: &Config, generation: u64) -> Result<IdentityArtifact> {
     // Even an empty HTTP-only namespace must have its HMAC key available.
-    hash_principal(config, "key", "")?;
+    let hashing_key_mac = Some(fyrr_storage::hashing_key_mac(config)?);
     let user = fyrr_storage::stdio_principal(config)?;
     let mut tokens: Vec<_> = config
         .identity
@@ -17,6 +17,7 @@ pub(crate) fn configured_identity(config: &Config, generation: u64) -> Result<Id
         schema_version: IDENTITY_CONTRACT_VERSION,
         namespace: config.namespace.name.clone(),
         generation,
+        hashing_key_mac,
         hashing: HashingScheme {
             algorithm: "hmac-sha256".into(),
             key_id: "namespace-v1".into(),
@@ -1196,6 +1197,7 @@ pub(super) async fn next_identity(
     epoch: u64,
 ) -> Result<(std::sync::Arc<IdentityArtifact>, bool)> {
     let current_identity = crate::io::identity_in(config, store, root, head).await?;
+    crate::io::check_hashing_key(config, &current_identity)?;
     let built = unchanged_key(config, head, &fyrr_core::config::ProcessEnvironment)?;
     let unchanged = || {
         UNCHANGED
@@ -1232,7 +1234,10 @@ pub(super) async fn next_identity(
     if !identity_changed {
         next_identity.generation = head.identity.generation;
     }
-    let pointer_changed = identity_changed || next_identity.inputs != current_identity.inputs;
+    // Adding the key check to a 3.0 identity changes no reader's rights.
+    let pointer_changed = identity_changed
+        || next_identity.inputs != current_identity.inputs
+        || current_identity.hashing_key_mac.is_none();
     if !pointer_changed && !closed && keeps_inputs(envelopes) {
         let mut unchanged = unchanged()?;
         unchanged.retain(|held| held.0 != built.0);

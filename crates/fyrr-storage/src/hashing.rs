@@ -123,6 +123,18 @@ fn hash_in_domain(
     Hasher::new(config).in_domain(scope, prefix, domain, value)
 }
 
+/// Bind the namespace to the hashing key without using any principal or token as a probe.
+#[cfg(feature = "writer-support")]
+pub fn hashing_key_mac(config: &Config) -> Result<String, StorageError> {
+    hash_in_domain(
+        config,
+        &config.namespace.name,
+        "mac",
+        "identity-hashing-key",
+        "v1",
+    )
+}
+
 /// The subject key of an API-key secret, as a `key:` hash. Its MAC domain is
 /// not the one of `hash_principal(config, "key", …)` (directory users, the
 /// stdio subject, OIDC subjects), so no value of those can produce it.

@@ -1,0 +1,34 @@
+# A mistaken key must not replace the identity, even with no waiting sync.
+[fixture]
+documents = 4
+
+[[step]]
+name = "idle commit"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "changed hashing key"
+host = "commit"
+env = { FYRR_TEST_SECRET = "changed-key-sentinel" }
+run = ["writer", "commit"]
+
+[[expect]]
+match = '^changed hashing key \| (exit: 0 -> 1|messages\[1\]: .* -> "error: hashing_key_mismatch"|messages\[0\]: .* -> "Restore the original identity\.hashing_key .*storage\.uri\.")$'
+why = "The writer refuses the key and explains how to recover."
+
+[[expect]]
+match = '^changed hashing key \| (messages\[[23]\]: - -> "warning: sources\[[01]\]\.permissions: fixed connection: .*"|report: - -> \[\]|report\[0\]: \{"envelope_ids": \[\], .* -> -)$'
+why = "The sorted warnings move down by two lines. A refusal has no receipt."
+
+[[expect]]
+match = '^changed hashing key \| state\.((head\.content\.sequence|status\.content_sequence): 2 -> 1|status\.directory\.identity_generation: 3 -> 2|history: \[(.*), "#2 v9 rows=8 files=34 deletions=0 "\] -> \[\3\]|objects: \[(.*), "identity/3-\{hex\}.json", ("policy/1-\{hex\}.json"), "policy/2-\{hex\}.json"\] -> \[\4, \5\])$'
+why = "There is no second publication, replacement identity or replacement policy."
+
+[[expect]]
+match = '^changed hashing key \| state\.rows\.(error: "the reader ended before it answered" -> -|allowed/[0-3]\.txt: - -> \["sha256:[0-9a-f]{64} [0-9a-f]{12}"\])$'
+why = "The reader with the original key still sees the four allowed documents."
+
+[[expect]]
+match = '^changed hashing key \| request(s by kind)? ((GET|HEAD|LIST|PUT) .*: [1-9]\d* -> 0|GET (ok )?(head\.json|policy(/1-\{hex\}\.json)?): 3 -> 1)$'
+why = "The idle check stops before acquiring the lease. Only the initial head, policy and identity reads remain."

@@ -67,8 +67,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   and the log now say so (`directory_of_another_provider`).
 - `config check` warns about a `sync` source of public pages when people sign in: its one
   account can be linked to one person only.
-- The documentation says how to undo a change of `identity.hashing_key`, and that a new key
-  needs a new `storage.uri`.
+- `writer commit` and `writer serve` refuse a changed [`identity.hashing_key`](docs/identity.md#the-two-keys) with `hashing_key_mismatch`. [Upgrade all writers together](docs/upgrades.md#upgrade-step-by-step). The first commit upgrading identity 3.0 to 3.1 cannot detect a key changed at the same time.
 - Unknown API keys trigger at most one storage read per second per writer process.
 - A slow upload no longer holds up complete writes. If a later write to the same document goes ahead, the late upload gets `503 busy` with `Retry-After: 1`.
 - A reader whose namespace does not exist reports `namespace_unavailable`

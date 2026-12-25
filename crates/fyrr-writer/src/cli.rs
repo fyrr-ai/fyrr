@@ -436,6 +436,10 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                     return ExitCode::from(exit::FAILURE);
                 }
                 runtime_command(runtime, async {
+                    // Check before starting any worker, directory pull or admin listener.
+                    if let Some(head) = fyrr_storage::optional_head(config).await? {
+                        crate::io::identity(config, &head).await?;
+                    }
                     crate::serve::run(loaded, path, usize::from(*jobs), timeout.as_duration())
                         .await
                         .map(|report| with_keys_left_out(report, &left_out))

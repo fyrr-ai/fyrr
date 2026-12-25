@@ -240,6 +240,10 @@ The command takes the namespace lease and publishes the waiting envelopes in gro
 [bounded size](reader-writer.md#writercommit). If another process holds the lease, it
 exits 75 at once.
 
+With a different [`identity.hashing_key`](identity.md#the-two-keys), `writer commit` and
+`writer serve` stop with `hashing_key_mismatch` before publishing (needs v0.3.0).
+Restore the original key on every host and retry.
+
 It prints the latest publication: its ID, its [Lance](architecture.md#terms) version and
 the envelope IDs. A publication that applied no envelope has no envelope IDs, for example one
 that only finished an interrupted commit.
@@ -603,7 +607,7 @@ The command prints JSON with these fields:
 | `copy_same_storage` | `--to-config` names the storage of the source, or one that contains it or lies inside it. Nothing was written. | Use a directory or S3 prefix beside the source's. A copy under another name is not supported. |
 | `copy_source_changed` | The source was deleted and created again during the copy. Nothing was published. | Run the command again to copy the new namespace. |
 | `copy_source_unsupported` | The copy could not read its synchronized rights again. The error names the source. Nothing was written. | See below. |
-| `hashing_key_mismatch` | The `identity.hashing_key` of `--to-config` is not the source's. Nothing was written. | Use the same key in both files. |
+| `hashing_key_mismatch` | The two configurations disagree on `identity.hashing_key`, or the key differs from the published identity (needs v0.3.0). Nothing was written. | Use the original key in both files. |
 | `namespace_deleting` | Another copy writes to the destination, a copy was killed there, or other objects remain under the prefix. | Wait for a running copy. After a killed one, run the command again a minute later. Otherwise [finish the deletion](#delete-a-namespace) first. |
 | `namespace_exists` | The destination already holds the namespace, also after a copy that finished. | Use a new storage, or delete the namespace there first. |
 | `namespace_not_published` | The source has no content yet. | Commit content first. |

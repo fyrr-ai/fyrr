@@ -38,6 +38,11 @@
 4. Replace the binary or image of **every** writer. Until an older writer is replaced, it
    can fail with `newer_release_required`. A writer of 0.2.0 also
    [drops kept readers](#a-writer-of-020-drops-kept-readers).
+   **For v0.3.0, upgrade all writers together.** Check [`identity.hashing_key`](identity.md#the-two-keys)
+   before starting any new writer. The first commit or directory publication upgrades the
+   identity from 3.0 to 3.1 and cannot detect a key changed at the same time.
+   Readers of 0.2 keep serving, but a 0.2 writer refuses to commit
+   with `newer_release_required`.
 5. Check the result:
 
    ```sh
@@ -325,6 +330,7 @@ rest. The commands of the CLI report these codes:
 | `namespace_layout_old` | A metadata file has an older major. Readers and writer refuse the namespace, or only the writer if the file is a waiting batch. | [Upgrade across a major](#upgrade-across-a-major). |
 | `storage_root_old` | v0.1.x or an earlier build wrote this local storage root. It holds `.fyrr-storage.lock` or `.fyrr-storage.stage`. | Create the namespace again in a new root. |
 | `newer_release_required` | A newer release wrote a metadata file, and this build does not overwrite it. Readers go on serving. | Run the newer release. |
+| `hashing_key_mismatch` (needs v0.3.0) | The key for `writer commit` or `writer serve` differs from the one used for the published identity. Nothing was published. | Restore the original [`identity.hashing_key`](identity.md#the-two-keys) on every host and retry. |
 | `cursor_invalid` | A stored cursor has another major or is damaged. The reads of its source fail, and readers go on serving. | See [blocked sources](blocked-sources.md#blocked-sources). |
 | `publication_invalid` | A serving head or content manifest has a newer major or is damaged. | After an upgrade, look for a process of the older release that still runs. Otherwise check for a [damaged envelope](blocked-sources.md#a-damaged-envelope), or [copy a backup back](backup.md#copy-a-backup-back). |
 | `authorization_unavailable` | A policy or an identity has a newer major or is damaged. | After an upgrade, look for a process of the older release that still runs. Otherwise [copy a backup back](backup.md#copy-a-backup-back). |
