@@ -1,14 +1,17 @@
 """Google Cloud Storage JSON API through the installed provider."""
 
 import hashlib
+import json
+import sys
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from documents import pdf, word
-from fake_http import JsonHandler, Serving
+from fake_http import JsonHandler, Serving, WorldAdapter
+from file_scans import check_content, scan
 
-from fyrr_connectors import testkit
+from fyrr_connectors import _http, _snapshot, testkit
 from fyrr_connectors.config import ConfigError
 from fyrr_connectors.gcs.config import Scope, Settings
 
@@ -46,23 +49,21 @@ def gcs(monkeypatch):
 
     page_headers: dict[str, str] = {}
     with Serving(Handler) as server:
+        settings = {"api_endpoint": server.endpoint, "access_token": {"env": "FYRR_TEST_GCS"}}
 
         def run(kind="content", prefix="docs/", *, documents=False):
             return testkit.run_sync(
                 "gcs",
                 kind,
-                settings={
-                    "api_endpoint": server.endpoint,
-                    "access_token": {"env": "FYRR_TEST_GCS"},
-                },
+                settings=settings,
                 scope={**SCOPE, "prefix": prefix, "include_documents": documents},
             ).documents[-1]["body"]
 
-        yield run, item, page, media, calls, page_headers
+        yield run, item, page, media, calls, page_headers, settings
 
 
 def test_generation_and_subpaths(gcs):
-    run, item, page, media, calls, _ = gcs
+    run, item, page, media, calls, _, _ = gcs
     [change] = run()["changes"]
     assert calls == [
         (LIST, {"prefix": ["docs/"]}),
@@ -127,7 +128,7 @@ def test_generation_and_subpaths(gcs):
     ],
 )
 def test_incomplete_scan(gcs, target, patch, error):
-    run, item, page, media, calls, headers = gcs
+    run, item, page, media, calls, headers, _ = gcs
     {"page": page, "item": item, "media": media, "headers": headers}[target].update(patch)
     with pytest.raises(
         ValueError, match="^http_failure$" if error == "http" else f"^gcs_{error}_invalid$"
@@ -137,7 +138,7 @@ def test_incomplete_scan(gcs, target, patch, error):
 
 
 def test_quarantine(gcs):
-    run, item, _, media, calls, _ = gcs
+    run, item, _, media, calls, _, _ = gcs
     item.update(name="docs/z.txt", size="1")
     media["data"] = b"\xff"
     [invalid] = run()["changes"]
@@ -157,7 +158,7 @@ def test_quarantine(gcs):
 
 
 def test_optional_documents(gcs):
-    run, item, page, media, calls, _ = gcs
+    run, item, page, media, calls, _, settings = gcs
     page["items"] = [item]
     for ext, data, text in (("PDF", pdf(), "Document number 42"), ("docx", word("文書"), "文書")):
         name = f"docs/file.{ext}"
@@ -168,6 +169,11 @@ def test_optional_documents(gcs):
         assert all(path == LIST for path, _ in calls)
         [change] = run(documents=True)["changes"]
         assert change["sections"] == [{"text": name + "\n\n" + text}]
+        known = {change["root_id"]: change["source_revision"]}
+        with patch("fyrr_connectors._files.subprocess.run") as worker:
+            source = scan("gcs", settings, dict(SCOPE, include_documents=True), known)
+            assert not list(source.content(None))
+            worker.assert_not_called()
     for ext in ("xlsx", "PPTX", "docx"):
         item.update(name=f"docs/file.{ext}", size="3")
         media["data"] = b"bad"
@@ -178,7 +184,7 @@ def test_optional_documents(gcs):
     assert run("reconcile", documents=True)["root_ids"] == []
     with patch("fyrr_connectors._files.subprocess.run") as worker:
         worker.return_value.returncode = 127
-        with pytest.raises(ValueError, match="document_worker_failed"):
+        with pytest.raises(RuntimeError, match="document_worker_failed"):
             run(documents=True)
 
 
@@ -194,19 +200,86 @@ def test_explicit_scope():
             Settings.parse({"api_endpoint": origin, "access_token": {"env": "FYRR_TEST_GCS"}})
 
 
-def test_reader_generations(monkeypatch):
-    profiles = []
-    for user in ("primary", "alice", "bob", "partial"):
-        env = "FYRR_GCS_" + user.upper()
-        monkeypatch.setenv(env, user)
-        if user != "primary":
-            profiles.append({"user_id": user, "access_token": {"env": env}})
+def test_changed_objects(gcs, monkeypatch):
+    _, item, _, media, calls, _, settings = gcs
 
+    def edit():
+        item["generation"] = "124"
+        media["headers"]["X-Goog-Generation"] = "124"
+
+    check_content(
+        monkeypatch,
+        "gcs",
+        settings,
+        SCOPE,
+        calls,
+        2,
+        edit,
+        lambda: item.update(name="docs/新 name.md"),
+    )
+
+
+def test_resume_past_request_limit(gcs, monkeypatch):
+    *_, settings = gcs
+    reads = []
+    lists = []
+    count = _http.MAX_PAGES + 1
+
+    def answer(request):
+        url = urlsplit(request.url)
+        if url.path != LIST:
+            reads.append(url.path)
+            return 200, b"x", {}
+        start = int(parse_qs(url.query).get("pageToken", ["0"])[0])
+        lists.append(start)
+        end = min(start + 1000, count)
+        items = [
+            dict(bucket="example", name=f"docs/{n:05}.txt", generation="1", size="1")
+            for n in range(start, end)
+        ]
+        page = {"kind": "storage#objects", "items": items}
+        if end < count:
+            page["nextPageToken"] = str(end)
+        return 200, page, {}
+
+    session = _http.session()
+    session.mount(settings["api_endpoint"], WorldAdapter(answer))
+    monkeypatch.setattr(_http, "session", lambda headers: session)
+    monkeypatch.setattr(_snapshot, "monotonic", lambda: 61 if reads else 0)
+    known = {}
+    cursor = None
+
+    def sync():
+        nonlocal cursor
+        for batch in scan("gcs", settings, SCOPE, known).content(cursor):
+            if cursor is None:
+                assert batch.changes.num_rows == len(reads) == 1
+            cursor = batch.cursor
+            known.update(
+                zip(
+                    batch.changes.column("root_id").to_pylist(),
+                    batch.changes.column("source_revision").to_pylist(),
+                    strict=True,
+                )
+            )
+
+    with pytest.raises(ValueError, match="invalid_page"):
+        sync()
+    assert len(lists) + len(reads) == _http.MAX_PAGES
+    assert len(known) == len(reads)
+    sync()
+    assert len(known) == len(set(reads)) == len(reads) == count
+
+
+def _serve(calls, failures):
     class Handler(JsonHandler):
         def do_GET(self):
             user = self.headers["Authorization"].removeprefix("Bearer ")
+            calls.append(self.path)
             generation = "122" if user == "bob" else "123"
             if self.path.startswith(DOWNLOAD):
+                if user in failures:
+                    return self.send_json(failures[user], {})
                 return self.send_json(200, BODY, {"X-Goog-Generation": generation})
             if "pageToken=" in self.path:
                 return self.send_json(403, {})
@@ -216,32 +289,50 @@ def test_reader_generations(monkeypatch):
                 page["nextPageToken"] = "next"
             self.send_json(200, page)
 
-    with Serving(Handler) as server:
+    return Serving(Handler)
+
+
+def test_reader_generations(monkeypatch):
+    profiles = []
+    for user in ("primary", "alice", "bob", "partial"):
+        env = "FYRR_GCS_" + user.upper()
+        monkeypatch.setenv(env, user)
+        if user != "primary":
+            profiles.append({"user_id": user, "access_token": {"env": env}})
+
+    calls = []
+    failures = {}
+    with _serve(calls, failures) as server:
+        settings = dict(
+            api_endpoint=server.endpoint,
+            access_token={"env": "FYRR_GCS_PRIMARY"},
+            profiles=profiles,
+        )
+        known = {}
 
         def run(kind="permissions"):
-            return testkit.run_sync(
-                "gcs",
-                kind,
-                permissions="sync",
-                readers=[],
-                scope=SCOPE,
-                settings={
-                    "api_endpoint": server.endpoint,
-                    "access_token": {"env": "FYRR_GCS_PRIMARY"},
-                    "profiles": profiles,
-                },
-            ).documents[-1]["body"]
+            connector = scan("gcs", settings, SCOPE, known, readers=[])
+            return next(getattr(connector, kind)(None))
 
-        [change] = run("content")["changes"]
-        assert (
-            not change.get("readers") and change["permission_revision"] == "fyrr:require-proof:v1"
-        )
-        [grant] = run()["documents"]
-        assert grant["readers"] == ["usr:profile:testkit-source:alice"]
-        assert grant["permission_revision"].startswith(
-            f"fyrr:proof:v1:{change['source_revision']}:"
-        )
-        assert [user["id"] for user in run("members")["users"]] == ["profile:testkit-source:alice"]
+        [change] = run("content").changes.to_pylist()
+        known[change["root_id"]] = change["source_revision"]
+        assert not change["readers"] and change["permission_revision"] == "fyrr:require-proof:v1"
+        assert run().documents[0].readers == ("usr:profile:docs:alice",)
+        calls.clear()
+        [grant] = run().documents
+        assert grant.readers == ("usr:profile:docs:alice",)
+        assert grant.permission_revision.startswith(f"fyrr:proof:v1:{change['source_revision']}:")
+        assert len(calls) == 10 + 6
+        assert sum(p.startswith(DOWNLOAD) for p in calls) == 6
+        assert [user.id for user in run("members").users] == ["profile:docs:alice"]
+        legacy = "123-d33e2828bdc94752f3a40da6a8505458d89040236d2727b82c0b2760b292ae94"
+        known[change["root_id"]] = legacy
+        assert run().documents[0].permission_revision.startswith(f"fyrr:proof:v1:{legacy}:")
+        known[change["root_id"]] = change["source_revision"]
+        for code in (401, 403, 423):
+            failures["alice"] = code
+            assert not run().documents[0].readers
+        failures.clear()
         monkeypatch.setenv("FYRR_GCS_ALICE", "primary ")
         with pytest.raises(ConfigError, match="dedicated token"):
             run()
@@ -251,3 +342,9 @@ def test_reader_generations(monkeypatch):
         profiles.append(profiles[0])
         with pytest.raises(ConfigError, match="duplicate user ID"):
             run("content")
+
+
+if __name__ == "__main__":
+    with _serve([], {}) as server:
+        print(json.dumps({"endpoint": server.endpoint}), flush=True)
+        sys.stdin.read()

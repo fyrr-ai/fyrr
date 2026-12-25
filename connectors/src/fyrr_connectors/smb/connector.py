@@ -3,14 +3,13 @@
 import hashlib
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
-from datetime import datetime
+from functools import partial
 from urllib.parse import quote
 from uuid import uuid4
 
 from smbprotocol import MAX_PAYLOAD_SIZE
 from smbprotocol.connection import Connection
-from smbprotocol.exceptions import NoMoreFiles, SMBException
+from smbprotocol.exceptions import InvalidInfoClass, NoMoreFiles, NotSupported, SMBException
 from smbprotocol.file_info import FileAttributes, FileInformationClass
 from smbprotocol.open import (
     CreateDisposition,
@@ -25,13 +24,10 @@ from smbprotocol.session import Session
 from smbprotocol.tree import TreeConnect
 
 from .._delegated import DelegatedSnapshot
-from .._files import FORMATS, file_text, require_documents
+from .._files import FORMATS, require_documents
 from .._profiles import Principal
-from .._snapshot import MAX_ENTRIES, Document
-from ..arrow import Upsert
+from .._snapshot import MAX_ENTRIES, File
 from .config import Scope, Settings, listed_name
-
-MAX_RESPONSE = 16 << 20
 
 
 class _Connection(Connection):
@@ -104,9 +100,15 @@ def _open(tree, path: str, *, directory: bool):
 def _files(directory, scope, listed):
     listed(0)
     seen: set[str] = set()
+    info = FileInformationClass.FILE_ID_FULL_DIRECTORY_INFORMATION
     while True:
         try:
-            page = directory.query_directory("*", FileInformationClass.FILE_DIRECTORY_INFORMATION)
+            page = directory.query_directory("*", info)
+        except (InvalidInfoClass, NotSupported):
+            if seen or info == FileInformationClass.FILE_DIRECTORY_INFORMATION:
+                raise
+            info = FileInformationClass.FILE_DIRECTORY_INFORMATION
+            continue
         except NoMoreFiles:
             return
         if not page:
@@ -128,44 +130,33 @@ def _files(directory, scope, listed):
                 scope.include_documents and name.lower().endswith(FORMATS)
             ):
                 fields = ("end_of_file", "change_time", "last_write_time")
-                yield name, tuple(item[k].get_value() for k in fields)
+                identity = (
+                    item["file_id"].get_value()
+                    if info == FileInformationClass.FILE_ID_FULL_DIRECTORY_INFORMATION
+                    else None
+                )
+                yield name, identity, tuple(item[k].get_value() for k in fields)
 
 
-def _text(handle, version, name: str, limit: int) -> str:
-    if _version(handle) != version:
-        raise ValueError("smb_changed")
-    size = handle.end_of_file
-    if size > min(limit, MAX_RESPONSE):
-        return "\0"
-    body = bytearray()
-    while len(body) < size:
-        length = min(size - len(body), MAX_PAYLOAD_SIZE, handle.connection.max_read_size)
-        chunk = handle.read(len(body), length)
-        if not chunk or len(chunk) != length:
-            raise ValueError("smb_short_read")
-        body.extend(chunk)
-    if name.lower().endswith(FORMATS):
-        try:
-            return file_text(name, body, limit)
-        except (ValueError, OSError) as error:
-            # Parser failure must not look like a denied personal read.
-            raise RuntimeError("document_worker_failed") from error
-    try:
-        return body.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        return "\0"
+def _read(tree, path: str, version) -> bytes:
+    with _open(tree, path, directory=False) as handle:
+        if _version(handle) != version:
+            raise ValueError("smb_changed")
+        size = handle.end_of_file
+        body = bytearray()
+        while len(body) < size:
+            length = min(size - len(body), MAX_PAYLOAD_SIZE, handle.connection.max_read_size)
+            chunk = handle.read(len(body), length)
+            if not chunk or len(chunk) != length:
+                raise ValueError("smb_short_read")
+            body.extend(chunk)
+        return bytes(body)
 
 
-@dataclass(frozen=True)
-class _File(Document):
-    version: tuple[int, datetime, datetime]
-
-    def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
-        # A replacement can render to the same text.
-        change = super().upsert(readers, limit)
-        size, changed, written = self.version
-        revision = f"{change.source_revision}:{size}:{changed.isoformat()}:{written.isoformat()}"
-        return replace(change, source_revision=hashlib.sha256(revision.encode()).hexdigest())
+class _File(File):
+    def legacy_revision(self, digest: str) -> str:
+        # The old revision covered size and both timestamps, without the file ID.
+        return hashlib.sha256((digest + ":" + self.version.split(":", 1)[1]).encode()).hexdigest()
 
 
 class SMB(DelegatedSnapshot[Settings, Scope]):
@@ -178,22 +169,27 @@ class SMB(DelegatedSnapshot[Settings, Scope]):
         except (SMBException, OSError):
             return set()
 
-    def documents(self) -> Iterator[Document]:
+    def documents(self) -> Iterator[File]:
         settings = self.context.settings
         scope = self.context.scope
         if scope.include_documents:
             require_documents()
-        limit = self.context.limits.document_max_bytes
         origin = f"smb://{settings.host}:{settings.port}"
         with (
             _share(settings, scope.share) as tree,
             _open(tree, scope.folder, directory=True) as directory,
         ):
-            for name, version in _files(directory, scope, self._listed):
-                with _open(tree, scope.folder + "\\" + name, directory=False) as handle:
-                    text = _text(handle, version, name, limit)
-                if not text.strip():
-                    continue
+            for name, identity, version in _files(directory, scope, self._listed):
+                size, changed, written = version
                 uri = origin + quote(f"/{scope.share}/{scope.folder}/{name}")
                 root = "smb:" + hashlib.sha256(uri.encode()).hexdigest()
-                yield _File(root, "smb-file", uri, name, text, project=scope.share, version=version)
+                yield _File(
+                    root,
+                    "smb-file",
+                    uri,
+                    name,
+                    project=scope.share,
+                    version=f"{identity}:{size}:{changed.isoformat()}:{written.isoformat()}",
+                    size=size,
+                    read=partial(_read, tree, scope.folder + "\\" + name, version),
+                )

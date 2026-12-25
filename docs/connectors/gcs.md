@@ -56,6 +56,11 @@ the same name again keeps the ID. Renaming an object makes a new one.
 A mistyped prefix that matches nothing fails the sync and deletes nothing: see
 [An empty folder or prefix](README.md#an-empty-folder-or-prefix).
 
+Content sync checks the object generation and size in the listing and skips unchanged
+indexed files (needs v0.3.0).
+The first run after upgrade reads every file once more. With `permissions = "sync"`,
+run permissions sync after the content commit to restore access.
+
 ## PDF and Office files
 
 Set `include_documents = true` under `[sources.scope]` and install the extra
@@ -84,3 +89,7 @@ access_token = { env = "FYRR_GCS_ALICE" }
 [Connect](access.md#connect-accounts-to-people) `usr:profile:gcs-engineering-guides:alice` to
 Alice. One object that she can list but not read costs her the whole source. An object that is
 written again must be confirmed again for each person, even when its text is the same.
+
+Google separates [listing and reading objects](https://docs.cloud.google.com/storage/docs/access-control/iam-permissions).
+Each profile must download the listed generation with `storage.objects.get`.
+The connector compares the bytes with the indexed version in both passes.

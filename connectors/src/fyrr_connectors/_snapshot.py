@@ -100,7 +100,7 @@ class File(_Entry):
     """A listed file. Read the listed version only, while its iterator is open."""
 
     version: str
-    size: int
+    size: int | None  # None when the service cannot deliver the original bytes.
     read: Callable[[], bytes]
 
     def stamp(self, readers: tuple[str, ...], limits: Limits) -> str:
@@ -124,7 +124,9 @@ class File(_Entry):
     def download(self, limit: int) -> bytes | None:
         from ._http import MAX_RESPONSE
 
-        return self.read() if self.size <= min(limit, MAX_RESPONSE) else None
+        return (
+            self.read() if self.size is not None and self.size <= min(limit, MAX_RESPONSE) else None
+        )
 
     def revision(self, data: bytes, readers: tuple[str, ...], limits: Limits) -> str:
         return hashlib.sha256(data).hexdigest() + ":" + self.stamp(readers, limits)
@@ -132,6 +134,9 @@ class File(_Entry):
     @staticmethod
     def legacy(known: str) -> bool:
         return re.fullmatch(r"[a-f0-9]{64}", known) is not None
+
+    def legacy_revision(self, digest: str) -> str:
+        return hashlib.sha256((digest + self.version).encode()).hexdigest()
 
     def render(
         self, readers: tuple[str, ...], limits: Limits, *, legacy: bool = False
@@ -145,7 +150,7 @@ class File(_Entry):
         elif self.title.lower().endswith(FORMATS):
             try:
                 text = file_text(self.title, data, limit)
-            except ValueError as error:
+            except (ValueError, OSError) as error:
                 raise RuntimeError("document_worker_failed") from error
         else:
             try:
@@ -160,9 +165,8 @@ class File(_Entry):
             return replace(change, source_revision="invalid:" + self.stamp(readers, limits))
         if legacy:
             # Until content migrates this root, both accounts must prove the old
-            # digest of the rendered document and its ETag.
-            previous = hashlib.sha256((change.source_revision + self.version).encode())
-            return replace(change, source_revision=previous.hexdigest())
+            # digest of the rendered document and its listed version.
+            return replace(change, source_revision=self.legacy_revision(change.source_revision))
         return replace(change, source_revision=self.revision(data, readers, limits))
 
 
@@ -320,7 +324,7 @@ class Snapshot(Connector[SettingsT, ScopeT]):
                     continue
                 # A zero-byte replacement still needs a conditional read before deletion.
                 if (
-                    not doc.size
+                    doc.size == 0
                     and doc.root_id not in known
                     and doc.title.lower().endswith((".txt", ".md"))
                 ):

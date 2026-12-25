@@ -3,18 +3,17 @@
 import hashlib
 import re
 from collections.abc import Iterator
-from dataclasses import dataclass, replace
 from email.utils import formatdate
+from functools import partial
 from urllib.parse import quote
 from xml.etree import ElementTree as ET
 
 from .. import _http
 from .._delegated import DelegatedSnapshot
-from .._files import FORMATS, file_text, require_documents
-from .._snapshot import Document
+from .._files import FORMATS, require_documents
+from .._snapshot import File
 from .._snapshot_http import client
 from .._xml import parse
-from ..arrow import Upsert
 from ..config import ConfigError
 from .config import Scope, Settings, safe_path
 
@@ -152,9 +151,8 @@ def _files(api, scope: Scope, listed) -> Iterator[tuple[str, str, int | None]]:
         params["marker"] = marker
 
 
-def _text(api, name: str, path: str, etag: str, size: int | None, limit: int) -> str:
-    if size is None or size > min(limit, _http.MAX_RESPONSE):
-        return "\0"
+def _read(api, path: str, etag: str, size: int | None) -> bytes:
+    assert size is not None
     data, headers = _download(api, path, etag=etag)
     if (
         headers.get("ETag") != etag
@@ -162,34 +160,14 @@ def _text(api, name: str, path: str, etag: str, size: int | None, limit: int) ->
         or len(data) != size
     ):
         raise ValueError("azure_blob_changed")
-    if name.lower().endswith(FORMATS):
-        try:
-            return file_text(name, data, limit)
-        except ValueError as error:
-            # A parser process failure must also stop a delegated scan.
-            raise RuntimeError("document_worker_failed") from error
-    try:
-        return data.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        return "\0"
-
-
-@dataclass(frozen=True)
-class _Blob(Document):
-    etag: str
-
-    def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
-        # Even an overwrite with identical text needs a new permission proof.
-        change = super().upsert(readers, limit)
-        revision = hashlib.sha256((change.source_revision + self.etag).encode()).hexdigest()
-        return replace(change, source_revision=revision)
+    return data
 
 
 class AzureBlob(DelegatedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
-    def documents(self) -> Iterator[Document]:
+    def documents(self) -> Iterator[File]:
         scope = self.context.scope
         if scope.include_documents:
             require_documents()
@@ -205,16 +183,14 @@ class AzureBlob(DelegatedSnapshot[Settings, Scope]):
         with client(settings.api_endpoint, headers) as api:
             for name, etag, size in _files(api, scope, self._listed):
                 path = f"/{scope.container}/{quote(name)}"
-                text = _text(api, name, path, etag, size, self.context.limits.document_max_bytes)
-                if not text.strip():
-                    continue
                 uri = api.origin + path
-                yield _Blob(
+                yield File(
                     root_id="azure-blob:" + hashlib.sha256(uri.encode()).hexdigest(),
                     source_type="azure-blob",
                     source_uri=uri,
                     title=name.rsplit("/", 1)[-1],
-                    text=text,
                     project=scope.container,
-                    etag=etag,
+                    version=etag,
+                    size=size,
+                    read=partial(_read, api, path, etag, size),
                 )

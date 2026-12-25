@@ -1,0 +1,52 @@
+# A personal listing can name a different generation from the one in the index.
+[fixture]
+documents = 0
+publish = false
+env = { FYRR_GCS_PRIMARY = "primary", FYRR_GCS_ALICE = "alice", FYRR_GCS_BOB = "bob" }
+
+[fixture.fake]
+script = "test_gcs.py"
+source = """
+[[sources]]
+id = "docs"
+type = "gcs"
+permissions = "sync"
+[sources.intervals]
+permissions = "5m"
+members = "5m"
+[sources.settings]
+api_endpoint = "{endpoint}"
+access_token = { env = "FYRR_GCS_PRIMARY" }
+[[sources.settings.profiles]]
+user_id = "alice"
+access_token = { env = "FYRR_GCS_ALICE" }
+[[sources.settings.profiles]]
+user_id = "bob"
+access_token = { env = "FYRR_GCS_BOB" }
+[sources.scope]
+bucket = "example"
+prefix = "docs/"
+"""
+
+[[step]]
+name = "read the object"
+run = ["writer", "sync", "docs", "--kind", "content"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "publish the object"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "scan unchanged content and verify profiles"
+run = ["writer", "sync", "docs", "--kind", "content", "--kind", "permissions"]
+want = 0
+
+[[step]]
+name = "publish access"
+host = "commit"
+run = ["writer", "commit"]
+want = 0

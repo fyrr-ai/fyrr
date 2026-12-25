@@ -223,14 +223,22 @@ With five profiles, a permissions run and a members run together read the source
 24 times: 2 runs × 2 passes × 6 accounts. For a large source or a strict API
 quota, choose longer intervals or a smaller scope.
 
-On S3 and Nextcloud (needs v0.3.0), content sync skips unchanged indexed files.
-Use `--full` to read the files again if the service reused an ETag after changing the text.
+On S3, Nextcloud, Google Cloud Storage, Azure Blob Storage and SMB (needs v0.3.0),
+content sync skips unchanged indexed files. If a run stops, the next run lists
+the source again and skips files the writer has already recorded. Use `--full`
+to read them again if the service changed the bytes without changing the listed version.
 
 Permissions and members runs still download each current indexed file as each
 reader in both passes to check that the reader gets the indexed bytes. With five profiles,
 the two runs together list the source 24 times and download a file that all
 five can read 20 times. The daily `reconcile` run reads unchanged indexed files once
 to find those that no longer contain text. It checks the listing twice.
+
+On Google Cloud Storage and Azure Blob Storage, each account has 10,000 requests
+per pass, including listing pages and retries. Keep the scope small enough for each
+reader to finish a pass. On these two services and SMB, if a personal scan fails
+in both passes, only that reader loses access. An incomplete listing from the main
+account stops the run and leaves published rights in place.
 
 ## How each connector does it
 

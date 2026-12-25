@@ -61,6 +61,12 @@ renamed one is a new document. Hidden files are read too. A file disappears from
 it leaves the folder or no longer holds any text. If nothing at all is left in the folder, see
 [An empty folder or prefix](README.md#an-empty-folder-or-prefix).
 
+Content sync checks the file size, change time, last write time and, where available,
+the file ID (needs v0.3.0). It skips unchanged indexed files. If the server replaces
+the bytes but keeps all these values, use `--full` to read the files again.
+The first run after upgrade reads every file once more. With `permissions = "sync"`,
+run permissions sync after the content commit to restore access.
+
 ## PDF and Office files
 
 Set `include_documents = true` under `[sources.scope]` and install the extra `documents`.
@@ -89,3 +95,7 @@ password = { env = "FYRR_SMB_ALICE_PASSWORD" }
 The person must be able to list the folder and to read every file that the server lists for
 them. One file that they may not open costs them the whole source. A new version of a file must
 be confirmed again for each person, even when only its time changed.
+
+[Listing a folder and reading a file](https://learn.microsoft.com/en-us/windows/win32/fileio/file-access-rights-constants)
+require rights on different objects. Each profile must open the file with
+`FILE_READ_DATA` and read the indexed bytes in both passes.
