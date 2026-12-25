@@ -237,7 +237,7 @@ The daily `reconcile` run checks the listing twice. S3 and Nextcloud read unchan
 indexed files once to find those that no longer contain text. Google Cloud Storage,
 Azure Blob Storage and SMB use the writer's revisions to skip unchanged files.
 When a personal download fails on one of these three services, the main account
-checks the file once. If it also fails, the run stops and published rights stay
+checks the file once per pass. If it also fails, the run stops and published rights stay
 in place. A failure confined to one profile in both passes excludes only that reader.
 
 For Google Cloud Storage and Azure Blob Storage the connector limits each account

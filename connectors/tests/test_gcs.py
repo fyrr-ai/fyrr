@@ -307,6 +307,11 @@ def _serve(calls, failures):
             calls.append(self.path)
             generation = "122" if user == "bob" else "123"
             if self.path.startswith(DOWNLOAD):
+                if self.server.mode == "lock_before_bob":
+                    if user == "alice":
+                        return self.send_json(403, {})
+                    if user == "bob":
+                        self.server.mode = "locked"
                 if self.server.mode == "locked":
                     return self.send_json(423, {})
                 if user in failures:
@@ -382,7 +387,7 @@ def test_reader_generations(monkeypatch):
         failures.update(alice=403, bob=403)
         calls.clear()
         assert not run().documents[0].readers
-        assert sum(p.startswith(DOWNLOAD) for p in calls) == 6 + 1
+        assert sum(p.startswith(DOWNLOAD) for p in calls) == 6 + 2
         failures.clear()
         monkeypatch.setenv("FYRR_GCS_ALICE", "primary ")
         with pytest.raises(ConfigError, match="dedicated token"):

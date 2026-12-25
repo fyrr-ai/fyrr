@@ -156,10 +156,6 @@ class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
             return nullcontext(self._primary.enter_context(resource))
         return resource
 
-    def _confirmed_access(self) -> tuple[set[str], dict[str, Grant]]:
-        self._verified: set[str] = set()
-        return super()._confirmed_access()
-
     def _personal_download(self, doc: File) -> bytes | None:
         try:
             return super()._personal_download(doc)
@@ -178,6 +174,7 @@ class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
         with ExitStack() as stack:
             self._primary = stack
             self._primary_reads = {}
+            self._verified: set[str] = set()
             try:
                 return super().access()
             finally:

@@ -64,6 +64,12 @@ run = ["writer", "sync", "docs", "--kind", "permissions"]
 want = 1
 
 [[step]]
+name = "shared lock after a personal denial"
+fake = [{ op = "lock_before_bob", args = {} }]
+run = ["writer", "sync", "docs", "--kind", "permissions"]
+want = 1
+
+[[step]]
 name = "incomplete listing"
 fake = [{ op = "incomplete", args = {} }]
 run = ["writer", "sync", "docs", "--kind", "reconcile"]
@@ -88,7 +94,8 @@ run = ["writer", "commit"]
 want = 0
 
 # Read the published stamps once when the first eligible file turns up.
-# Neither a broken page nor a prefix with no eligible files needs that scan.
+# A later page failure still incurs the five GETs. Empty, ineligible-only and
+# Document-only walks and failures before the first eligible file add none.
 [[expect]]
 match = '^reconcile unchanged files \| (request GET ok dataset\.lance/_indices/\{uuid\}/bitmap_page_lookup\.lance: 0 -> 2|request GET ok dataset\.lance/data/\{hex\}\.lance: 0 -> 3|requests by kind GET dataset\.lance: 3 -> 8)$'
 why = "Five Lance reads supply the revisions for both walks and replace two downloads per unchanged file."
@@ -104,3 +111,7 @@ why = "Both walks reuse the indexed version."
 [[expect]]
 match = '^shared read failure \| provider_requests\.(lists|downloads): 1 -> 2$'
 why = "The first profile encounters the failure and the primary account confirms it before the next profile."
+
+[[expect]]
+match = '^shared lock after a personal denial \| provider_requests\.(lists|downloads): 4 -> 5$'
+why = "On the second pass the first profile detects the lock before the primary account checks again."
