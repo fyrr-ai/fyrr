@@ -233,25 +233,24 @@ def _yaml_scalar(raw: str) -> str | None:
     return _fit(stripped)
 
 
-def _frontmatter(lines: list[str]) -> tuple[str | None, int]:
-    """Return `(title, body_start)` if `lines` opens with YAML frontmatter."""
+def _frontmatter(lines: list[str]) -> tuple[str | None, int, bool]:
+    """Return the title, body start and whether the title occurs literally in the YAML."""
     if not lines or lines[0].rstrip(" \t") != "---":
-        return None, 0
+        return None, 0, False
     end: int | None = None
     for index in range(1, len(lines)):
         if lines[index].rstrip(" \t") in ("---", "..."):
             end = index
             break
     if end is None:
-        return None, 0
-    title: str | None = None
+        return None, 0, False
     for line in lines[1:end]:
         match = _FRONTMATTER_TITLE.match(line)
         if match is not None:
             title = _yaml_scalar(match.group(1))
             if title is not None:
-                break
-    return title, end + 1
+                return title, end + 1, title in match.group(1)
+    return None, end + 1, False
 
 
 def _atx_heading(line: str) -> tuple[int, str] | None:
@@ -294,17 +293,25 @@ def _markdown_lines(lines: Iterable[str]) -> Iterator[tuple[str, tuple[int, str]
 
 def _name_words(value: str) -> str:
     """Compare a file name with a heading written with spaces instead of separators."""
-    return re.sub(r"[\s_-]+", " ", value.casefold()).strip()
+    return re.sub(r"[\s_-]+", " ", value.lower()).strip()
+
+
+def _prepend_name(sections: list[Section], name: str, limit: int) -> None:
+    """Keep the original text if adding the name would quarantine the document."""
+    prefix = f"{name}\n\n"
+    if len(prefix.encode()) + sum(len(section.text.encode()) for section in sections) <= limit:
+        first = sections[0]
+        sections[0] = replace(first, text=prefix + first.text)
 
 
 def _markdown(
-    text: str, stem: str | None, *, split_sections: bool
+    text: str, stem: str | None, limit: int, *, split_sections: bool
 ) -> tuple[str | None, list[Section]]:
     """Extract optional title and optional heading-delimited sections from Markdown."""
     all_lines = _LINES.split(text)
     if all_lines and all_lines[0].startswith("\ufeff"):
         all_lines[0] = all_lines[0].removeprefix("\ufeff")
-    fm_title, body_start = _frontmatter(all_lines)
+    fm_title, body_start, literal_title = _frontmatter(all_lines)
     first_h1: str | None = None
     first_line = ""
     has_heading = False
@@ -348,12 +355,14 @@ def _markdown(
 
     if stem is None:
         return None, sections
-    title = fm_title or first_h1
+    indexed_title = fm_title if literal_title else first_h1
     name = _fit(stem)
-    if name and _name_words(name) not in (_name_words(title or ""), _name_words(first_line)):
-        first = sections[0]
-        sections[0] = replace(first, text=f"{name}\n\n{first.text}")
-    return title or name, sections
+    if name and _name_words(name) not in (
+        _name_words(indexed_title or ""),
+        _name_words(first_line),
+    ):
+        _prepend_name(sections, name, limit)
+    return fm_title or first_h1 or name, sections
 
 
 def _personal_root(base: Path, expected: str) -> int:
@@ -568,6 +577,7 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
         assert isinstance(settings, LocalFilesSettings)
         if self.context.scope.include_documents:
             require_documents()
+        limit = self.context.limits.document_max_bytes
         width = min(256, self.context.limits.max_rows)
         batch_number = 0
 
@@ -627,7 +637,7 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                 try:
                     revision, data, updated_at = _local_probe.read(
                         path,
-                        self.context.limits.document_max_bytes,
+                        limit,
                         extract,
                         settings.metadata,
                         settings.markdown_sections,
@@ -648,7 +658,7 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                 if data is None:
                     text = None
                 elif extract:
-                    text = file_text(path.name, data, self.context.limits.document_max_bytes)
+                    text = file_text(path.name, data, limit)
                 else:
                     try:
                         # Normalize extracted text, never the bytes used for source revisions.
@@ -657,7 +667,11 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                         text = data.decode("utf-8").translate(_CONTROLS)
                     except UnicodeDecodeError:
                         text = None
-                if text == "" or (settings.metadata and text is not None and text.isspace()):
+                if text == "" or (
+                    settings.metadata
+                    and text is not None
+                    and not text.removeprefix("\ufeff").strip()
+                ):
                     # Delete any old revision after a complete walk, like a missing file.
                     found.remove(root)
                     continue
@@ -668,13 +682,13 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                     and (settings.metadata or settings.markdown_sections)
                 ):
                     title, sections = _markdown(
-                        text, stem, split_sections=settings.markdown_sections
+                        text, stem, limit, split_sections=settings.markdown_sections
                     )
                 else:
                     title = _fit(stem) if stem else None
-                    if title and text is not None and text != "\0":
-                        text = f"{title}\n\n{text}"
                     sections = [Section(text=text or "\0")]
+                    if title and text is not None and text != "\0":
+                        _prepend_name(sections, title, limit)
                 yield from hand(
                     Upsert(
                         root_id=root,

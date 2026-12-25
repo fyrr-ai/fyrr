@@ -738,6 +738,44 @@ def test_metadata_title_and_updated_at(tmp_path: Path) -> None:
     assert len(re_extracted) == len(changes)
 
 
+@pytest.mark.parametrize("name", ["čaj.txt", "čaj.md"])
+def test_file_name_yields_to_the_document_byte_limit(tmp_path: Path, name: str) -> None:
+    # The prefix needs six bytes. Count the body across all sections in UTF-8.
+    path = tmp_path / name
+    header = "# A\n## B\n" if path.suffix == ".md" else ""
+    size = LIMITS.document_max_bytes - (8 if header else 0)
+    for spare in (5, 6):
+        body = header + "ž" + "x" * (size - spare - 2)
+        path.write_text(body)
+        [plain] = Writer().sync([tmp_path], markdown_sections=True)
+        [named] = Writer().sync([tmp_path], metadata=True, markdown_sections=True)
+        expected = plain["sections"]
+        if spare == 6:
+            expected[0]["text"] = "čaj\n\n" + expected[0]["text"]
+        assert named["sections"] == expected
+
+
+@pytest.mark.parametrize("body", ["\ufeff", "\ufeff \t\n"])
+def test_bom_without_text_has_no_searchable_name(tmp_path: Path, body: str) -> None:
+    (tmp_path / "emptymarker.md").write_text(body)
+    assert not Writer().sync([tmp_path], metadata=True)
+
+
+@pytest.mark.parametrize(
+    ("name", "body"),
+    [
+        ("Füße.md", "# FÜSSE\nBody."),
+        ("Escaped.md", '---\ntitle: "\\u0045scaped"\n---\nBody.'),
+    ],
+)
+def test_markdown_keeps_name_missing_from_indexed_text(
+    tmp_path: Path, name: str, body: str
+) -> None:
+    (tmp_path / name).write_text(body)
+    [change] = Writer().sync([tmp_path], metadata=True)
+    assert change["sections"] == [{"text": f"{Path(name).stem}\n\n{body}"}]
+
+
 def test_metadata_upgrade_republishes_unchanged_files_once(tmp_path: Path) -> None:
     import os
     from hashlib import sha256
