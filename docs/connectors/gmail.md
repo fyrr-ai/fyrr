@@ -3,6 +3,8 @@
 > **In short**
 >
 > - **Reads** the messages with one label in one Gmail account.
+> - **Indexes** the subject and body. You can also search for senders, recipients
+>   and sent dates (needs v0.3.0).
 > - **Leaves out** drafts, spam, trash and attachments.
 > - **Needs** an OAuth access token with `gmail.readonly`. Such a token can read the whole
 >   mailbox; the connector keeps to the label.
@@ -53,13 +55,19 @@ has both plain text and HTML versions, fyrr prefers plain text. If the plain
 text is blank, fyrr reads the text from the HTML (needs v0.3.0).
 
 Of several parts in a row, fyrr reads the first with visible text. If all parts
-are blank, only the subject is indexed. The next content sync corrects messages
-already in the index without `--full`.
+are blank, only the subject is indexed. The next content sync updates existing
+messages without `--full`.
+
+With v0.3.0, fyrr adds `From`, `To`, `Cc` and the sent date (`Date`, in UTC)
+between the subject and the first visible text. It includes names and addresses,
+sorted by address, with up to 50 recipients each for `To` and `Cc`. It skips
+`Bcc` and any missing or damaged header.
+`From` is what the message claims. It does not prove who sent it.
 
 | Field | Value |
 | --- | --- |
 | `source_type` | `gmail-message` |
-| `updated_at` | When Gmail received the message |
+| `updated_at` | When Gmail received the message (`internalDate`) |
 
 [Messages of one thread can have different
 labels](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/list),

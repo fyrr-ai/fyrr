@@ -5,8 +5,10 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime
+from email.headerregistry import Address
 from urllib.parse import quote, urlsplit
 
+from .. import _mail
 from .._graph import pages
 from .._graph_access import GraphSnapshot
 from .._html import text
@@ -24,7 +26,8 @@ _HIDDEN = "Boolean 0x10F4"
 _CLASS = "String 0x001A"
 _PRIVATE = "Boolean {00062008-0000-0000-C000-000000000046} Id 0x8506"
 _PARAMS = {
-    "$select": "id,parentFolderId,isDraft,changeKey,subject,body,webLink,lastModifiedDateTime",
+    "$select": "id,parentFolderId,isDraft,changeKey,subject,body,webLink,"
+    "from,toRecipients,ccRecipients,sentDateTime,receivedDateTime",
     "$expand": "singleValueExtendedProperties($filter="
     f"id eq '{_SENSITIVITY}' or id eq '{_HIDDEN}' or id eq '{_CLASS}' or id eq '{_PRIVATE}')",
     "$top": "25",
@@ -74,6 +77,26 @@ def _visible(item: dict) -> bool:
     return visible
 
 
+def _header(item: dict, name: str) -> _mail.Header:
+    if name == "Date":
+        sent = item.get("sentDateTime")
+        return datetime.fromisoformat(sent) if isinstance(sent, str) else None
+    recipients = [item.get("from")] if name == "From" else item.get(name.lower() + "Recipients", [])
+    if not isinstance(recipients, list):
+        return None
+    people = []
+    for recipient in recipients:
+        match recipient:
+            case {"emailAddress": {"address": str(address)} as person}:
+                display = person.get("name")
+                if not isinstance(display, str | None) or not address:
+                    return None
+                people.append(Address(display or "", addr_spec=address))
+            case _:
+                return None
+    return people
+
+
 def _message(item: dict, mailbox: str) -> Document:
     match item:
         case {
@@ -82,7 +105,7 @@ def _message(item: dict, mailbox: str) -> Document:
             "subject": (str() | None) as subject,
             "body": {"contentType": "text" | "html" as kind, "content": str(content)},
             "webLink": str(link),
-            "lastModifiedDateTime": str(modified),
+            "receivedDateTime": str(received),
         } if re.fullmatch(MAIL_ID, identity) and key.strip():
             url = urlsplit(link)
             if url.scheme != "https" or not url.hostname or url.username is not None:
@@ -90,7 +113,7 @@ def _message(item: dict, mailbox: str) -> Document:
         case _:
             raise ValueError("outlook_message_invalid")
     try:
-        updated = datetime.fromisoformat(modified)
+        updated = datetime.fromisoformat(received)
     except ValueError:
         raise ValueError("outlook_timestamp_invalid") from None
     if updated.tzinfo is None:
@@ -101,7 +124,10 @@ def _message(item: dict, mailbox: str) -> Document:
         source_type="outlook-message",
         source_uri=link,
         title=subject if subject and subject.strip() else "(No subject)",
-        text=text(content) if kind == "html" else content,
+        text=_mail.render(
+            text(content) if kind == "html" else content,
+            lambda name: _header(item, name),
+        ),
         updated_at=updated,
     )
 

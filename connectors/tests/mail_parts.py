@@ -1,7 +1,76 @@
-"""The same multipart messages for the IMAP and Gmail loopback servers."""
+"""Shared messages for the mail loopback servers."""
 
 from dataclasses import replace
 from itertools import product
+
+
+def _person(address, name=""):
+    return {"emailAddress": {"name": name, "address": address}}
+
+
+def headers():
+    """Wire headers, Graph fields, body and expected section for each message."""
+    recipients = [f"r{i:03}@example.org" for i in range(500)]
+    sender = ("From", "=?utf-8?Q?Ren=C3=A9?= <r@example.org>")
+    graph = {"from": _person("r@example.org", "René")}
+    hidden = ("Bcc", "hidden@example.org")
+    private = {"bccRecipients": [_person(hidden[1])]}
+    visible = [
+        sender,
+        ("tO", '東京 <z@example.org>, "Doe, Pat" <a@example.org>'),
+        ("Cc", "team@example.org"),
+        ("Date", "Sun, 31 Dec 2023 23:30:00 +0100"),
+        hidden,
+    ]
+    fields = {
+        **graph,
+        "toRecipients": [_person("z@example.org", "東京"), _person("a@example.org", "Doe, Pat")],
+        "ccRecipients": [_person("team@example.org")],
+        "sentDateTime": "2023-12-31T22:30:00Z",
+        **private,
+    }
+    yield (
+        visible,
+        fields,
+        "Body",
+        (
+            'From: René <r@example.org>\nTo: "Doe, Pat" <a@example.org>, 東京 <z@example.org>\n'
+            "Cc: team@example.org\nDate: 2023-12-31T22:30:00Z\n\nBody"
+        ),
+    )
+    yield visible, fields, "", ""
+    yield visible, fields, "\u200b ", ""
+    yield (
+        [sender, ("Date", "broken"), hidden],
+        {**graph, "sentDateTime": "broken", **private},
+        "Body",
+        "From: René <r@example.org>\n\nBody",
+    )
+    yield (
+        [("From", "=?utf-8?Q?bad=00name?= <r@example.org>"), ("Cc", "team@example.org")],
+        {
+            "from": _person("r@example.org", "bad\0name"),
+            "ccRecipients": [_person("team@example.org")],
+        },
+        "Body",
+        "Cc: team@example.org\n\nBody",
+    )
+    yield (
+        [sender, ("From", "other@example.org"), ("Cc", "broken"), ("To", "team@example.org")],
+        {
+            "from": [graph["from"], _person("other@example.org")],
+            "ccRecipients": [_person("broken")],
+            "toRecipients": [_person("team@example.org")],
+        },
+        "Body",
+        "To: team@example.org\n\nBody",
+    )
+    yield (
+        [("To", ", ".join(reversed(recipients)))],
+        {"toRecipients": [_person(addr) for addr in reversed(recipients)]},
+        "Body",
+        "To: " + ", ".join(recipients[:50]) + "\n\nBody",
+    )
 
 
 def bodies(part, multipart, damaged_html):
@@ -50,5 +119,5 @@ def check_repair(scan, known, root):
     [row] = batch.changes.to_pylist()
     assert row["root_id"] == root
     assert row["source_revision"] == known[root] != old
-    assert row["sections"][0]["text"] == "Update\n\n東京"
+    assert row["sections"][0]["text"] == "Update\n\nFrom: Ops <ops@example.org>\n\n東京"
     assert not list(scan(known).content(batch.cursor))

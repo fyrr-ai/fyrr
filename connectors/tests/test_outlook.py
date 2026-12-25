@@ -4,6 +4,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fake_http import JsonHandler, Serving
+from mail_parts import headers
 
 from fyrr_connectors import testkit
 from fyrr_connectors.config import ConfigError
@@ -23,6 +24,7 @@ MESSAGE = {
     "subject": "Přehled",
     "body": {"contentType": "text", "content": "a < b & 東京"},
     "webLink": "https://outlook.office.com/owa/?ItemID=AAkX",
+    "receivedDateTime": "2024-01-01T00:00:00Z",
     "lastModifiedDateTime": "2026-03-01T10:00:00Z",
 }
 
@@ -30,6 +32,12 @@ MESSAGE = {
 @pytest.fixture
 def outlook(monkeypatch):
     monkeypatch.setenv("FYRR_OUTLOOK_TOKEN", "test-token")
+    profiles = []
+    for n in ("4", "5"):
+        user = f"{n * 8}-{n * 4}-4444-8444-{n * 12}"
+        env = f"FYRR_GRAPH_{n}"
+        monkeypatch.setenv(env, user)
+        profiles.append({"user_id": user, "access_token": {"env": env}})
     folder: dict = {}
     last: dict = {}
     path = ""
@@ -37,8 +45,11 @@ def outlook(monkeypatch):
     class Handler(JsonHandler):
         def do_GET(self):
             url = urlsplit(self.path)
+            token = self.headers["Authorization"].removeprefix("Bearer ")
+            if url.path == "/v1.0/me":
+                return self.send_json(200, {"id": token, "accountEnabled": True})
             if (
-                self.headers.get("Authorization") != "Bearer test-token"
+                token not in {"test-token", *(p["user_id"] for p in profiles)}
                 or self.headers.get("Prefer")
                 != 'IdType="ImmutableId", outlook.body-content-type="text"'
             ):
@@ -48,10 +59,14 @@ def outlook(monkeypatch):
             if url.path != path + "/messages" or folder.get("isHidden"):
                 return self.send_json(400, {})
             if url.query == "$skip=25":
-                return self.send_json(200, {"value": [last]})
+                row = last
+                if token == profiles[0]["user_id"]:
+                    row = {**last, "toRecipients": last["toRecipients"][::-1]}
+                return self.send_json(200, {"value": [row]})
             if parse_qs(url.query) != {
                 "$select": [
-                    "id,parentFolderId,isDraft,changeKey,subject,body,webLink,lastModifiedDateTime"
+                    "id,parentFolderId,isDraft,changeKey,subject,body,webLink,"
+                    "from,toRecipients,ccRecipients,sentDateTime,receivedDateTime"
                 ],
                 "$expand": [
                     "singleValueExtendedProperties($filter=id eq 'Integer 0x0036' or "
@@ -81,9 +96,11 @@ def outlook(monkeypatch):
                 settings={
                     "access_token": {"env": "FYRR_OUTLOOK_TOKEN"},
                     "api_endpoint": server.endpoint,
+                    "profiles": profiles if kind == "permissions" else [],
                 },
+                permissions="sync" if kind == "permissions" else "fixed",
                 scope={"mailbox_id": account.upper(), "folder_id": FOLDER},
-                readers=["grp:ops"],
+                readers=[] if kind == "permissions" else ["grp:ops"],
             )
 
         yield sync
@@ -109,11 +126,19 @@ def test_folder_messages(outlook):
         "source_type": "outlook-message",
         "source_uri": MESSAGE["webLink"],
         "title": "Přehled",
-        "updated_at": MESSAGE["lastModifiedDateTime"],
+        "updated_at": MESSAGE["receivedDateTime"],
         "labels": [],
     }
     assert first["sections"][0]["text"] == "Přehled\n\na < b & 東京"
     assert second["sections"][0]["text"] == "(No subject)\n\nRésumé 🦊\n& 東京"
+    for _, fields, body, expected in headers():
+        result = outlook("content", body={"contentType": "text", "content": body}, **fields)
+        _, row = result.documents[0]["body"]["changes"]
+        assert row["sections"] == [{"text": "Přehled" + ("\n\n" + expected if expected else "")}]
+        assert row["metadata"]["updated_at"] == MESSAGE["receivedDateTime"]
+    _, fields, _, _ = next(headers())
+    grants = outlook("permissions", **fields).documents[0]["body"]["documents"]
+    assert grants[1]["root_id"] == roots[1] and len(grants[1]["readers"]) == 2
     for account in (MAILBOX, PERSONAL):
         listing = outlook("reconcile", account=account).documents[-1]["body"]
         assert listing["complete"]
@@ -159,7 +184,7 @@ def test_visibility(outlook):
         ({"id": "bad:id"}, "message_invalid"),
         ({"changeKey": ""}, "message_invalid"),
         ({"body": {"contentType": "unknown", "content": ""}}, "message_invalid"),
-        ({"lastModifiedDateTime": "2026-03-01"}, "timestamp_invalid"),
+        ({"receivedDateTime": "2026-03-01"}, "timestamp_invalid"),
     ],
 )
 def test_incomplete_listing_fails(outlook, changes, error):

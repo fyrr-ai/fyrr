@@ -2,9 +2,11 @@
 
 > **In short**
 >
-> - **Reads** the messages of one mail folder: subject and body.
+> - **Reads** the messages of one mail folder.
+> - **Indexes** the subject and body. You can also search for senders, recipients
+>   and sent dates (needs v0.3.0).
 > - **Leaves out** drafts, hidden messages, messages marked private, personal or
->   confidential, attachments, senders and recipients, and subfolders.
+>   confidential, attachments and subfolders.
 > - **Needs** a Microsoft Graph token or [automatic renewal](#automatic-renewal-needs-v030).
 > - **Rights with `sync`** come from
 >   [reader profiles with Microsoft accounts](access.md#microsoft-accounts).
@@ -67,10 +69,19 @@ with admin consent and restrict access to the intended mailbox in Exchange.
 Each message is one document with the ID `outlook:<mailbox-id>:<message-id>`. It holds the
 subject, or `(No subject)`, and the body as plain text.
 
+With v0.3.0, fyrr adds `From`, `To`, `Cc` and the sent date (`Date`, in UTC)
+between the subject and the first visible text. It includes names and addresses,
+sorted by address, with up to 50 recipients each for `To` and `Cc`. It skips
+`Bcc` and any missing or damaged header. A blank message keeps only its subject.
+`From` is what the message claims. It does not prove who sent it.
+
 | Field | Value |
 | --- | --- |
 | `source_type` | `outlook-message` |
-| `updated_at` | When the message last changed |
+| `updated_at` | When Outlook received the message (`receivedDateTime`, needs v0.3.0). Earlier versions use the last change, even a read or a flag. |
+
+If you set [`retention_days`](../configuration.md#how-retention_days-works),
+v0.3.0 counts from receipt. Older messages can disappear from search after the upgrade.
 
 The ID stays when the message
 [moves within the mailbox](https://learn.microsoft.com/en-us/graph/outlook-immutable-id).

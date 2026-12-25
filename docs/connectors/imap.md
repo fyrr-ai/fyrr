@@ -3,6 +3,8 @@
 > **In short**
 >
 > - **Reads** the messages of one folder on an IMAP server, without marking them as read.
+> - **Indexes** the subject and body. You can also search for senders, recipients
+>   and sent dates (needs v0.3.0).
 > - **Leaves out** drafts, messages flagged as deleted, attachments and subfolders.
 > - **Needs** a login and a password. OAuth and STARTTLS are not supported.
 > - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles), all for the same login.
@@ -47,12 +49,22 @@ has both plain text and HTML versions, fyrr prefers plain text. If the plain
 text is blank, fyrr reads the text from the HTML (needs v0.3.0).
 
 Of several parts in a row, fyrr reads the first with visible text. If all parts
-are blank, only the subject is indexed. The next content sync corrects messages
-already in the index without `--full`.
+are blank, only the subject is indexed. The next content sync updates existing
+messages without `--full`.
+
+With v0.3.0, fyrr adds `From`, `To`, `Cc` and the sent date (`Date`, in UTC)
+between the subject and the first visible text. It includes names and addresses,
+sorted by address, with up to 50 recipients each for `To` and `Cc`. It skips
+`Bcc` and any missing or damaged header.
+`From` is what the message claims. It does not prove who sent it.
 
 | Field | Value |
 | --- | --- |
 | `source_type` | `imap-message` |
+| `updated_at` | When the server received the message (`INTERNALDATE`, needs v0.3.0) |
+
+If you set [`retention_days`](../configuration.md#how-retention_days-works),
+v0.3.0 counts from receipt. Older messages can disappear from search after the upgrade.
 
 The ID contains the login, the server and the folder, so readers can see them. When the
 server creates the folder anew, its messages get new IDs. A message that cannot be decoded

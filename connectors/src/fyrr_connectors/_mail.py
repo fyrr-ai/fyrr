@@ -1,8 +1,12 @@
-"""Choose inline message text without decoding unused HTML alternatives."""
+"""Choose the inline text before adding searchable mail headers."""
 
 import unicodedata
 from collections.abc import Callable, Iterable
+from datetime import UTC, datetime
+from email import policy
 from email.errors import MessageError
+from email.headerregistry import Address
+from email.message import Message
 
 from ._html import text
 
@@ -51,8 +55,55 @@ def multipart(kind: str, parts: Iterable[Body]) -> Body:
     return html if fallback else ""
 
 
-def content(body: Body) -> str:
+Header = Iterable[Address] | datetime | None
+
+
+def render(body: str, read: Callable[[str], Header]) -> str:
+    if not _visible(body):
+        return ""
+    if body == "\0":
+        return body
+    lines = []
+    for name in ("From", "To", "Cc", "Date"):
+        try:
+            field = read(name)
+            if isinstance(field, datetime):
+                if field.tzinfo is None:
+                    continue
+                value = field.astimezone(UTC).isoformat().replace("+00:00", "Z")
+            elif field:
+                # The same recipients can arrive in a different order for each reader.
+                people = sorted(field, key=lambda a: (a.addr_spec, a.display_name))
+                if any(not a.username or not a.domain for a in people):
+                    continue
+                value = ", ".join(map(str, people[:50]))
+            else:
+                continue
+            if value and "\0" not in value and value.splitlines() == [value]:
+                value.encode("utf-8")
+                lines.append(f"{name}: {value}")
+        except (MemoryError, OSError, ImportError):
+            raise
+        except Exception:
+            # A damaged address, encoded word or date affects only this line.
+            continue
+    return "\n".join([*lines, "", body]) if lines else body
+
+
+def content(body: Body, message: Message) -> str:
     value = body if isinstance(body, str) else body()
     if isinstance(value, Exception):
         raise value
-    return value
+
+    def read(name: str) -> Header:
+        values = [v for k, v in message.raw_items() if k.lower() == name.lower()]
+        if len(values) != 1:
+            return None
+        # BytesParser preserves raw UTF-8 bytes as surrogates.
+        raw = values[0].encode("utf-8", "surrogateescape").decode()
+        header = policy.default.header_fetch_parse(name, raw)
+        if header.defects:
+            return None
+        return header.datetime if name == "Date" else header.addresses
+
+    return render(value, read)
