@@ -41,6 +41,7 @@ from .feeds import (
     PER_CHANNEL_ANCHORS,
     SMALL_SCOPE,
     TARGET,
+    WINDOW_GAP_SECONDS,
     Channel,
     ChannelCursor,
     Cursor,
@@ -319,9 +320,8 @@ class Slack(Connector[Settings, Scope]):
     def _parts(self, channel, low, high, look, news=None):
         """The changes that the messages from `low` to `high` make, in parts in the order of
         time, each with the time of the next: all before it is in this part or an earlier one.
-        A part holds the threads within its windows, as they are and as they were published,
-        then the new windows, then the others: a message never leaves its window before the
-        document that it moves to is there.
+        A part holds the windows and their threads, as they are and as they were published.
+        A message never leaves its window before the document that it moves to is there.
         A published window is within the range as a whole or not at all.
 
         Of the threads, those are read that show a change since `look` and those that must become
@@ -388,6 +388,7 @@ class Slack(Connector[Settings, Scope]):
             return Delete(root_id=identity, source_revision="empty")
 
         spans = []
+        interior = set()
         for start, end in own:
             if end > high:
                 continue
@@ -403,18 +404,21 @@ class Slack(Connector[Settings, Scope]):
             }
             if parents:
                 waiting.update(parents - known_threads)
+                interior.update(parents - known_threads - {start, end})
                 splitting.append((start, end))
             stamps = {thread for _, thread in within}
-            spans.append((start, 3, end, partial(emptied, start, end, stamps)))
+            # Anchor nearby new messages before replacing a split window.
+            # Otherwise a restart can group them with a refused last message.
+            reach = end + WINDOW_GAP_SECONDS * 1_000_000 if parents else end
+            spans.append((start, 4, reach, partial(emptied, start, end, stamps)))
         changed = signs(messages)
         due = {thread for thread, sign in changed.items() if sign >= look}
         due |= {thread for _, thread in shown} - known_threads
         if news and self.large:
             # A quarantined thread has no revision, even inside a published
             # window. Resume only if the same threads precede the checkpoint.
-            # A first reply behind it changes the prefix, so its parent moves
-            # to a thread before the window is rebuilt. Replies to existing
-            # threads leave the order intact.
+            # A first reply behind it changes the prefix. Replies to
+            # existing threads leave the order intact.
             saved = self.state.channels.get(channel.id)
             marker = saved.threads if saved and len(saved.look) == 2 else 0
             self.thread_markers: dict[int, int] = {}
@@ -445,17 +449,28 @@ class Slack(Connector[Settings, Scope]):
             if root(self.identity.workspace, channel.id, "thread", thread) not in self.read
         )
         part: list = []
+        windows_first = False
         reach = 0
         for start, rank, end, make in merge(reads, windows(), spans, key=lambda item: item[:2]):
             if part and start > reach:
-                yield start, self._made(part)
+                yield start, self._made(part, windows_first)
                 part = []
+                windows_first = False
+            if rank == 0 and start in interior:
+                windows_first = True
             part.append((rank, make))
             reach = max(reach, end)
-        yield high, self._made(part)
+        yield high, self._made(part, windows_first)
 
-    def _made(self, part):
-        for _, make in sorted(part, key=lambda item: item[0]):
+    def _made(self, part, windows_first):
+        # After a stop, a published thread inside a window looks like one
+        # that always stood apart. Hand over the separate messages first,
+        # keeping the threads in checkpoint order.
+        def order(item):
+            rank = item[0]
+            return 3 if windows_first and rank == 0 else rank
+
+        for _, make in sorted(part, key=order):
             if (change := make()) is not None:
                 yield change
 

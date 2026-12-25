@@ -136,7 +136,7 @@ the others. An edit can bring it back on a later pass. Before the oldest publish
 conversation, this check covers up to 10,000 messages.
 
 In a conversation that stays together, a refused edit keeps the last good version,
-including the other messages, until you edit that message again (needs v0.3.0).
+including any messages deleted since then, until you edit that message again (needs v0.3.0).
 
 ### The first sync
 

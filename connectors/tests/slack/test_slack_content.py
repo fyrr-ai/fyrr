@@ -685,6 +685,41 @@ def test_a_refused_parent_reusing_a_window_retires_its_old_messages(
     assert bodies(slack_index.published) == ("Updated." if "Old." in stamps else "")
 
 
+@pytest.mark.parametrize(
+    ("messages", "batches_before_stop", "full"),
+    [
+        (("Before.", "Parent.", "Deleted."), 1, False),
+        (("Healthy.", "Before.", "Parent.", "Deleted."), 1, True),
+        (("Healthy.", "Deleted.", "Parent.", "Before."), 3, True),
+    ],
+)
+def test_an_interrupted_split_replaces_a_window_with_a_parent_in_the_middle(
+    slack, slack_index, messages, batches_before_stop, full
+):
+    slack_index.limits = replace(slack_index.limits, max_rows=1)
+    stamps = {text: slack.post(text=text)["ts"] for text in messages}
+    slack_index.sync()
+    slack.edit("C001", stamps["Before."], "Refused.")
+    slack_index.refused.add("Refused.")
+    slack.remove("C001", stamps["Deleted."])
+    slack.post(text="Reply.", thread=stamps["Parent."])
+    expected = ["Parent.", "Reply."]
+    if "Healthy." in stamps:
+        slack.edit("C001", stamps["Healthy."], "Changed.")
+        slack.post(text="Later.", seconds=1 if messages[-1] == "Before." else 600)
+        expected += ["Changed.", "Later."]
+
+    batches = slack_index.run(cursor=slack_index.cursor)
+    for _ in range(batches_before_stop):
+        slack_index.apply(next(batches))
+    batches.close()
+    if full:
+        slack_index.cursor = None
+    for _ in range(3):
+        slack_index.sync()
+    assert sorted(bodies(slack_index.published).split()) == sorted(expected)
+
+
 @pytest.mark.parametrize("restart", ["older split", "checkpoint", "full", "refused reply"])
 @pytest.mark.parametrize("days", [None, 7])
 def test_an_interrupted_split_retries_each_message_independently(
