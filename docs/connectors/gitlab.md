@@ -4,7 +4,8 @@
 >
 > - **Reads** the titles and descriptions of open and closed issues and merge requests in
 >   one project or [a group and its subgroups](#a-whole-group-needs-v030) (needs v0.3.0).
-> - **Leaves out** confidential and internal issues, comments, attachments, diffs and code.
+> - **Can also read** [repository files](#repository-files-needs-v030) (needs v0.3.0).
+> - **Leaves out** confidential and internal issues, comments, attachments and diffs.
 > - **Needs** a token with `read_api` and the Reporter role or higher.
 > - **Rights with `sync`** come from [the members of a private project](#synchronized-access).
 
@@ -63,7 +64,34 @@ Filter on `project` with the full path, for example `group/subgroup/repo`. When 
 moves out or is deleted, fyrr removes its documents after two complete scans miss it and
 the writer commits the change. A failed or incomplete list cannot remove documents.
 
-## Documents
+## Repository files (needs v0.3.0)
+
+To find deployment instructions and other project documentation, add `prose = true`
+under `[sources.scope]` alongside `project_id` or `group_id`. This reads Markdown,
+`.rst`, `.txt`, `.text` and files such as `README`, `LICENSE` and `CHANGELOG`.
+Set `code = true` to read source files such as `.py`, `.rs`, `.ts` and `.yaml`.
+Both options are off by default.
+
+fyrr follows each project's default branch. To follow the same named branch in
+every project, add `branch = "release"`. An empty repository contributes only
+issues and merge requests.
+
+- With `group_id`, fyrr skips a project's files when the complete branch list
+  confirms the named branch is missing. It still reads the other projects.
+- With `project_id`, a missing branch fails the scan. Check the name or remove
+  the setting to use the default branch.
+
+Each file is one `gitlab-file` document. Its title is the path and its link opens
+the file on the branch. Markdown splits at headings outside code fences. Other
+files have one section. Empty files, symbolic links and submodules are skipped.
+
+Each scan lists the files at one commit per project, even after a force push.
+fyrr skips downloads for unchanged files it has indexed. It retries rejected
+files on each content scan, including whitespace-only, invalid UTF-8 and
+oversized files. A rename adds the new path. Two complete scans must miss
+the old path before fyrr removes it.
+
+## Issues and merge requests
 
 Each issue and each merge request is one document with its title and description. The ID is
 `gitlab:project:<project-id>:issue:<id>` or `gitlab:project:<project-id>:merge-request:<id>`.
@@ -79,18 +107,24 @@ An issue that becomes confidential is removed with the next successful sync and 
 
 ## Limits
 
-A source can have up to 100,000 issues and merge requests together. One request reads 100 of
-them.
+A source can have up to 100,000 documents. A page lists up to 100 entries.
+A repository tree can have up to 100,000 entries, including directories.
+Files must be UTF-8 and fit both `writer.document_max_bytes` and the 16 MiB download limit.
 
-A group scan (needs v0.3.0) can make up to 10,000 API requests. This covers about 4,970
+A scan can make up to 10,000 API requests. This covers about 4,970
 projects if each needs one page of issues and one page of merge requests. Extra pages,
-project details and retries reduce that number.
+project details, branch checks, file downloads and retries reduce that number.
+If downloads push a scan over the limit, the run fails but keeps the files already
+indexed. Subsequent runs skip those downloads and can finish the initial import.
+If listing alone exceeds the limit, split the source into smaller groups.
 
 ## Synchronized access
 
-With `sync`, the members of the project read its issues and merge requests. The project must be
+With `sync`, the same project members read issues, merge requests and files. The project must be
 private, and its issues, merge requests and repository must be open to all its members or to
-members only.
+members only. A disabled [repository](https://docs.gitlab.com/api/projects/) rules out
+the whole project. A reader gets a file only while its indexed revision matches
+the blob on the branch.
 
 A member reads the documents when all of this is true:
 

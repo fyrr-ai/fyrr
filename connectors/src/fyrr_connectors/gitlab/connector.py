@@ -1,4 +1,4 @@
-"""GitLab project issues and merge requests for fixed or project readers."""
+"""GitLab project issues, merge requests and files for fixed or project readers."""
 
 import re
 from collections.abc import Iterator
@@ -8,8 +8,10 @@ from urllib.parse import parse_qs, urlsplit
 from .. import _http
 from .._snapshot import Document, Grant, SyncedSnapshot
 from .._snapshot_http import client
+from ..arrow import Upsert
 from ..validate import MAX_METADATA_VALUE_BYTES, check_text
 from .config import Scope, Settings
+from .tree import File, files, tree_path
 
 PER_PAGE = 100
 FEEDS: tuple[str, ...] = ("issues", "merge_requests")
@@ -29,15 +31,14 @@ def _supported(info: dict) -> bool:
     )
 
 
-def _group_supported(client, info: dict) -> bool:
-    # Some group responses omit the project's feature access levels.
-    if "visibility" not in info or (
-        info["visibility"] == "private" and not all(key in info for key in FEATURES)
-    ):
-        info = _project(client, info["id"])
-    if info.get("visibility") in ("public", "internal") or any(
+def _excluded(info: dict) -> bool:
+    return info.get("visibility") in ("public", "internal") or any(
         info.get(key) == "disabled" for key in FEATURES
-    ):
+    )
+
+
+def _syncable(info: dict) -> bool:
+    if _excluded(info):
         return False
     if not _supported(info):
         # An incomplete response cannot prove that a project left the index.
@@ -86,10 +87,13 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
                     grants[root] = Grant(revision, readers)
             return grants
 
-    def _projects(self, client) -> Iterator[tuple[int, str, tuple[str, ...]]]:
+    def _projects(self, client) -> Iterator[tuple[dict, str, tuple[str, ...]]]:
         scope = self.context.scope
         if scope.project_id is not None:
-            yield scope.project_id, str(scope.project_id), FEEDS
+            info = {"id": scope.project_id}
+            if scope.prose or scope.code:
+                info = _project(client, scope.project_id)
+            yield info, str(scope.project_id), FEEDS
             return
 
         self.skipped_projects = 0
@@ -101,28 +105,44 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
             order_by="id",
             sort="asc",
         )
+        sync = self.context.permissions == "sync"
         for info in projects:
             project = info["id"]
             name = info.get("path_with_namespace")
             if not isinstance(name, str) or "/" not in name or not all(name.split("/")):
                 raise ValueError("gitlab_project_path_invalid")
             check_text("path_with_namespace", name, MAX_METADATA_VALUE_BYTES)
-            if self.context.permissions == "sync" and not _group_supported(client, info):
+            # Some group listings omit project details. Check all needed fields in one call.
+            if sync:
+                need_access = "visibility" not in info or (
+                    info["visibility"] == "private" and not all(key in info for key in FEATURES)
+                )
+            else:
+                need_access = any(f"{feed}_access_level" not in info for feed in FEEDS)
+            need_branch = (
+                (scope.prose or scope.code)
+                and not (scope.branch or info.get("default_branch"))
+                and info.get("repository_access_level") != "disabled"
+                and info.get("empty_repo") is not True
+            )
+            if need_access or (need_branch and not (sync and _excluded(info))):
+                info = _project(client, project)
+            if sync and not _syncable(info):
                 self.skipped_projects += 1
                 continue
             feeds = FEEDS
-            if self.context.permissions == "fixed":
+            if not sync:
                 # GitLab can return 403 for a disabled feed. Only skip it on explicit evidence.
-                if any(f"{feed}_access_level" not in info for feed in FEEDS):
-                    info = _project(client, project)
                 feeds = tuple(
                     feed for feed in FEEDS if info.get(f"{feed}_access_level") != "disabled"
                 )
-            yield project, name, feeds
+            yield info, name, feeds
 
     def documents(self) -> Iterator[Document]:
         with self._client() as client:
-            for project, name, feeds in self._projects(client):
+            scope = self.context.scope
+            for info, name, feeds in self._projects(client):
+                project = info["id"]
                 for feed in feeds:
                     path = f"/api/v4/projects/{project}/{feed}"
                     params = {"scope": "all", "order_by": "created_at", "sort": "asc"}
@@ -131,11 +151,25 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
                     for item in self._items(client, path, **params):
                         if doc := self._document(item, feed, project, name):
                             yield doc
+                if (scope.prose or scope.code) and (
+                    self.context.permissions == "fixed" or _syncable(info)
+                ):
+                    yield from files(client, info, name, scope, self._items)
+
+    def _upserts(self, known: dict[str, str], seen: set[str]) -> Iterator[Upsert]:
+        for doc in self._scan(seen):
+            change = self._document_change(doc)
+            if known.get(doc.root_id) != change.source_revision:
+                if isinstance(doc, File):
+                    change = doc.materialize(change, self.context.limits.document_max_bytes)
+                yield change
 
     def _items(self, client, path: str, **params: str) -> Iterator[dict]:
         params["per_page"] = str(PER_PAGE)
         page = 1
-        seen: set[int] = set()
+        seen: set[int | str] = set()
+        tree = path.endswith("/repository/tree")
+        branches = path.endswith("/repository/branches")
         totals: dict[str, int] = {}
         # New issues and merge requests join at the end. Members have no such order.
         grows = params.get("order_by") == "created_at"
@@ -157,13 +191,18 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
                 totals[key] = total
             # Reject overlaps even when one copy was filtered out as confidential.
             for item in items:
-                identity = item.get("id")
-                if (
-                    type(identity) is not int
-                    or not 0 < identity < 1 << 63
-                    or identity in seen
-                    or len(seen) >= _http.MAX_ENTRIES
-                ):
+                # Paths are unique in a tree. Two paths can have the same blob ID.
+                if tree:
+                    identity = tree_path(item)
+                elif branches:
+                    identity = item.get("name")
+                    if not isinstance(identity, str) or not identity.strip():
+                        raise ValueError("gitlab_branch_invalid")
+                else:
+                    identity = item.get("id")
+                    if type(identity) is not int or not 0 < identity < 1 << 63:
+                        raise ValueError("gitlab_identity_invalid")
+                if identity in seen or len(seen) >= _http.MAX_ENTRIES:
                     raise ValueError("gitlab_identity_invalid")
                 seen.add(identity)
                 yield item

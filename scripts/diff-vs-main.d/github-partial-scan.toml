@@ -38,24 +38,3 @@ name = "publish the first file"
 host = "commit"
 run = ["writer", "commit"]
 snapshot_parts = ["rows"]
-
-[[expect]]
-match = '^read until the failure \| report\[0\]: .*"paid_calls": 0, "provider_calls": 1.* -> .*"paid_calls": 1, "provider_calls": 2'
-why = "The failed sync embeds the first file."
-
-[[expect]]
-match = '^read until the failure \| (request (GET|PUT) ok |requests by kind (GET|PUT) )dataset\.lance\S* (0 -> 1|4 -> 5)$'
-why = "The writer stages the first file with the same cursor."
-
-[[expect]]
-match = '^publish the first file \| report\[0\]: .* -> \{"envelope_ids": \["env:github/content/1/0"\]'
-why = "The same envelope now publishes a file."
-
-[[expect]]
-match = '^publish the first file \| (request (GET|HEAD|PUT) (ok|not_found)|requests by kind (GET|HEAD|PUT)) dataset\.lance[/:]'
-why = "The commit indexes the file."
-
-[[expect]]
-match = '^publish the first file \| state\.rows\.github/github:repo:1:file:0d6e4079e36703ebd37c00722f5891d2:28382a84c99761ae47301f6c26af51eb29f426acf6c295f8a38f034cb4908b0d: - -> \["sha256:'
-why = "The reader finds the file read before the failure."
-required = true

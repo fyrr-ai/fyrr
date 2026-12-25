@@ -1754,6 +1754,10 @@ doc = "docs/connectors/gcs.md"
 texts = ["objects over 16 MiB or `writer.document_max_bytes`"]
 
 [[limit]]
+doc = "docs/connectors/gitlab.md"
+texts = ["16 MiB download limit"]
+
+[[limit]]
 doc = "docs/connectors/google-drive.md"
 texts = [
   "each group of rows of a sheet, up to 16 KiB",

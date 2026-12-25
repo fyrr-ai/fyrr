@@ -1,12 +1,13 @@
 """GitLab REST through the installed provider, including complete listings."""
 
+import hashlib
 import json
 import sys
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from itertools import product
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
 from fake_http import JsonHandler, Serving
@@ -28,6 +29,7 @@ MEMBER = {"state": "active", "locked": False, "access_level": 20, "expires_at": 
 @contextmanager
 def server_fixture():
     calls = []
+    heads = {}
     responses: dict[tuple[str, tuple[str, ...]], tuple] = {}
 
     class Handler(JsonHandler):
@@ -54,6 +56,14 @@ def server_fixture():
                     "sort": ["asc"],
                     "per_page": ["100"],
                 }
+            if url.path.endswith("/repository/branches"):
+                expected = {"per_page": ["100"]}
+            if url.path.endswith("/repository/tree"):
+                expected = {
+                    "ref": [heads[url.path.split("/")[4]]],
+                    "recursive": ["true"],
+                    "per_page": ["100"],
+                }
             if not page:
                 expected = {}
             if self.headers.get("PRIVATE-TOKEN") != "test-token" or query != expected:
@@ -72,7 +82,9 @@ def server_fixture():
             path = f"/api/v4/projects/{project}/{feed}".rstrip("/")
             if feed == "projects":
                 path = "/api/v4/groups/9/projects"
-            responses[path, (str(page),) if feed else ()] = (
+            if feed.startswith("repository/branches/") and status == 200:
+                heads[str(project)] = items["commit"]["id"]
+            responses[path, (str(page),) if feed and page else ()] = (
                 status,
                 items,
                 {"X-Page": str(page), "X-Next-Page": "", **headers},
@@ -119,7 +131,7 @@ def api(monkeypatch):
         yield fixture
 
 
-def synced(settings, known, scope=GROUP):
+def synced(settings, known, scope=GROUP, limits=testkit.DEFAULT_LIMITS):
     chunks = iter([list(known.items())])
     source = dict(
         source_id="docs",
@@ -127,7 +139,7 @@ def synced(settings, known, scope=GROUP):
         permissions="sync",
         settings=settings,
         scope=scope,
-        limits=asdict(testkit.DEFAULT_LIMITS),
+        limits=asdict(limits),
     )
     return runtime.open_connector(
         source, revision_view=(lambda roots: known, lambda: next(chunks, []))
@@ -469,3 +481,210 @@ def test_group_or_project_scope(api):
     assert len(calls) == 4
     [grants] = synced(settings, known, project).permissions(None)
     assert len(grants.documents) == 2 and len(calls) == 12
+
+
+def branch(respond, name="main", commit="a", project=42):
+    respond(
+        "repository/branches/" + quote(name, safe=""),
+        {"name": name, "commit": {"id": commit * 40}},
+        page=None,
+        project=project,
+    )
+
+
+def blob(respond, path, text, project=42):
+    data = text.encode()
+    sha = hashlib.sha1(f"blob {len(data)}\0".encode() + data, usedforsecurity=False).hexdigest()
+    respond(f"repository/blobs/{sha}/raw", data, page=None, project=project)
+    return {"path": path, "type": "blob", "mode": "100644", "id": sha}
+
+
+def test_files_follow_branch_by_blob(api):
+    settings, respond, _, _, calls = api
+    scope = {"project_id": 42, "prose": True}
+    respond("", {**PRIVATE, "default_branch": "main"})
+    branch(respond)
+    limits = replace(testkit.DEFAULT_LIMITS, document_max_bytes=64)
+    path = "資料/Čas #1 how to deploy to production.md"
+    guide = blob(respond, path, "# Přehled\n```\n# Example\n```\n## Čas\n東京")
+    plain = blob(respond, "notes.txt", "a\n# b")
+    code = blob(respond, "app.py", "# comment\nprint('hello')")
+    tree = [guide, plain, code, {**guide, "path": "link.md", "mode": "120000"}]
+    respond("repository/tree", tree)
+    [batch] = synced(settings, {}, scope, limits).content(None)
+    rows = batch.changes.to_pylist()
+    known = {row["root_id"]: row["source_revision"] for row in rows}
+    first, second = rows[2:]
+    assert first["source_uri"] == settings["api_endpoint"] + "/group/repo/-/blob/main/" + quote(
+        path
+    )
+    assert first["title"] == path and first["source_type"] == "gitlab-file"
+    assert [s["text"] for s in first["sections"]] == [
+        "# Přehled\n```\n# Example\n```",
+        "## Čas\n東京",
+    ]
+    assert [s["text"] for s in second["sections"]] == ["a\n# b"]
+
+    def downloads():
+        return [path.split("/")[-2] for path in calls if "/blobs/" in path]
+
+    assert downloads() == [guide["id"], plain["id"]]
+    calls.clear()
+    branch(respond, commit="b")
+    assert not list(synced(settings, known, scope).content(batch.cursor))
+    [listing] = synced(settings, known, scope).listing(None)
+    assert set(listing.root_ids) == known.keys()
+    [grants] = synced(settings, known, scope, limits).permissions(None)
+    assert len(grants.documents) == 4 and all(doc.readers for doc in grants.documents)
+    assert not downloads()
+
+    # An unrelated history replaces one blob. Until content catches up its old text loses access.
+    branch(respond, commit="c")
+    tree[0] = blob(respond, path, "# 改訂")
+    [grants] = synced(settings, known, scope, limits).permissions(None)
+    assert [doc.root_id for doc in grants.documents if not doc.readers] == [first["root_id"]]
+    [updated] = synced(settings, known, scope).content(batch.cursor)
+    [change] = updated.changes.to_pylist()
+    assert change["root_id"] == first["root_id"] and change["sections"][0]["text"] == "# 改訂"
+    assert downloads() == [tree[0]["id"]]
+    known[change["root_id"]] = change["source_revision"]
+
+    calls.clear()
+    branch(respond, commit="a")
+    tree[:] = [{**guide, "path": "new.md"}]
+    added, removed = synced(settings, known, scope).content(updated.cursor)
+    [rename] = added.changes.to_pylist()
+    assert rename["title"] == "new.md" and rename["root_id"] not in known
+    assert {row["root_id"] for row in removed.changes.to_pylist() if row["op"] == "delete"} == {
+        first["root_id"],
+        second["root_id"],
+    }
+    assert downloads() == [guide["id"]]
+
+
+def test_named_branch_code_and_bounds(api):
+    settings, respond, _, _, _ = api
+    name = "release/日本"
+    branch(respond, name)
+    respond(
+        "repository/tree",
+        [
+            blob(respond, "empty.md", ""),
+            blob(respond, "large.txt", "Ž" * (4 * 1024 * 1024 + 1)),
+            blob(respond, "main.py", "# one\n# two"),
+        ],
+    )
+    scope = {"project_id": 42, "branch": name, "prose": True, "code": True}
+    result = testkit.run_sync(
+        "gitlab", "content", settings=settings, scope=scope, permissions="fixed"
+    )
+    [batch] = result.record_batches
+    large, code = batch.to_pylist()[2:]
+    assert large["sections"][0]["text"] == "\0"
+    assert large["source_revision"].startswith("bad:")
+    assert code["readers"] == ["grp:testkit"]
+    assert [s["text"] for s in code["sections"]] == ["# one\n# two"]
+    assert code["source_uri"].endswith("/-/blob/" + quote(name) + "/main.py")
+
+
+def test_file_access_by_project(api):
+    settings, respond, _, _, calls = api
+    name = "release.v1+"
+    scope = {**GROUP, "prose": True, "branch": name}
+    projects = [
+        {**PRIVATE, "default_branch": "main"},
+        {**PRIVATE, "id": 43, "visibility": "public"},
+        {**PRIVATE, "id": 44, "repository_access_level": "disabled"},
+        {**PRIVATE, "id": 45, "path_with_namespace": "group/sub/repo", "default_branch": "main"},
+    ]
+    respond("projects", projects)
+    respond("issues", [], project=45)
+    respond("merge_requests", [], project=45)
+    respond(
+        "members/all",
+        [{**MEMBER, "id": 102}, {**MEMBER, "id": 101, "access_level": 10}],
+        project=45,
+    )
+    for project in (42, 45):
+        branch(respond, name, project=project)
+        respond("repository/tree", [blob(respond, "README", "hello", project)], project=project)
+    [content] = synced(settings, {}, scope).content(None)
+    known = {
+        row["root_id"]: row["source_revision"]
+        for row in content.changes.to_pylist()
+        if row["source_type"] == "gitlab-file"
+    }
+    assert len(known) == 2
+    [grants] = synced(settings, known, scope).permissions(None)
+    host = urlsplit(settings["api_endpoint"]).netloc
+    assert {doc.root_id: doc.readers for doc in grants.documents} == {
+        root: (f"usr:gitlab:{host}:{101 if ':42:' in root else 102}",) for root in known
+    }
+    # A branch lookup alone cannot distinguish a missing branch from a failed read.
+    respond("repository/branches/" + quote(name, safe=""), {}, page=None, status=404)
+    branches = [{"name": f"other-{i}"} for i in range(100)]
+    respond("repository/branches", branches, **{"X-Next-Page": "2"})
+    for last in ([{"name": name}], [{}]):
+        respond("repository/branches", last, page=2)
+        with pytest.raises(ValueError):
+            next(synced(settings, known, scope).listing(None))
+    respond("repository/branches", [{"name": "releaseXv11"}], page=2)
+    with pytest.raises(ValueError, match="http_failure"):
+        next(
+            synced(settings, known, {"project_id": 42, "prose": True, "branch": name}).listing(None)
+        )
+
+    # The missing branch only removes that project's file. Another project can still revoke.
+    [listing] = synced(settings, known, scope).listing(None)
+    first, second = known
+    assert set(listing.root_ids) == {
+        "gitlab:project:42:issue:7",
+        "gitlab:project:42:merge-request:7",
+        second,
+    }
+    respond("members/all", [], project=45)
+    [revoked] = synced(settings, known, scope).permissions(None)
+    assert {doc.root_id: doc.readers for doc in revoked.documents} == {first: (), second: ()}
+    branch(respond, name)
+    respond("members/all", [{**MEMBER, "id": 102}], project=45)
+    respond("", {"id": 42, "visibility": "private"})
+    with pytest.raises(ValueError, match="gitlab_visibility_invalid"):
+        list(synced(settings, known, {"project_id": 42, "prose": True}).listing(None))
+    projects[0]["repository_access_level"] = "disabled"
+    [revoked] = synced(settings, known, scope).permissions(None)
+    assert [doc.root_id for doc in revoked.documents if doc.readers] == [list(known)[1]]
+    assert not any(
+        path.startswith(("/api/v4/projects/43/", "/api/v4/projects/44/")) for path in calls
+    )
+
+
+def test_partial_tree_or_blob_never_deletes(api):
+    settings, respond, _, _, _ = api
+    scope = {"project_id": 42, "prose": True}
+    respond("", {**PRIVATE, "default_branch": "main"})
+    branch(respond)
+    file = blob(respond, "guide.md", "hello")
+    other = {**file, "path": "second.md"}
+    directories = [
+        {"path": f"dir{i}", "id": "d" * 40, "mode": "040000", "type": "tree"} for i in range(99)
+    ]
+    respond("repository/tree", [*directories, file], **{"X-Next-Page": "2"})
+    respond("repository/tree", [other], page=2)
+    [batch] = synced(settings, {}, scope).content(None)
+    known = {row["root_id"]: row["source_revision"] for row in batch.changes.to_pylist()}
+    assert len(known) == 4
+    respond("repository/tree", iter([[file], [file, other]]).__next__)
+    assert not list(synced(settings, known, scope).content(batch.cursor))
+    for tree, headers in [
+        ([file], {"X-Total": "2"}),
+        ([file, file], {}),
+        ([{**file, "id": ""}], {}),
+    ]:
+        respond("repository/tree", tree, **headers)
+        with pytest.raises(ValueError, match="gitlab_"):
+            next(synced(settings, known, scope).content(batch.cursor))
+    changed = blob(respond, "guide.md", "revised")
+    respond("repository/tree", [changed])
+    respond(f"repository/blobs/{changed['id']}/raw", b"rev", page=None)
+    with pytest.raises(ValueError, match="gitlab_blob_invalid"):
+        next(synced(settings, known, scope).content(batch.cursor))
