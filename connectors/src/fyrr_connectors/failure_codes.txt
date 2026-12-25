@@ -551,7 +551,13 @@ trello_response_invalid
 unstable_permissions
 web_charset_invalid
 web_content_type_invalid
+web_destination
+web_gzip_invalid
 web_page_invalid
+web_page_limit
+web_run_limit
+web_sitemap_empty
+web_sitemap_invalid
 youtrack_issue_invalid
 youtrack_page_invalid
 youtrack_project_mismatch
