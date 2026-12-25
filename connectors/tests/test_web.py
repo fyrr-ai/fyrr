@@ -8,6 +8,8 @@ from itertools import product
 from urllib.parse import quote
 
 import pytest
+import requests
+import urllib3
 from fake_http import Answer, JsonHandler, Serving, json_response
 
 from fyrr_connectors import SDK_VERSION, ConfigError, runtime, testkit
@@ -210,7 +212,7 @@ def test_sitemap_refresh(site, monkeypatch):
     def sitemap(stamp):
         entries = "".join(
             f"<url><loc>{origin}/docs/{name}</loc>{date}</url>"
-            for name, date in (("dated", f"<lastmod>{stamp}</lastmod>"), ("date", ""), ("tag", ""))
+            for name, date in (("dated", f"<lastmod>{stamp}</lastmod>"), ("tag", ""), ("date", ""))
         )
         replies["/map"] = 200, f"<urlset>{entries}</urlset>".encode(), {}
 
@@ -223,8 +225,26 @@ def test_sitemap_refresh(site, monkeypatch):
     calls.clear()
     downloads.clear()
     assert not list(_source(origin, scope, known).content(cursor))
-    assert [p for p, _, _ in calls] == ["/robots.txt", "/map", "/docs/date", "/docs/tag"]
+    assert [p for p, _, _ in calls] == ["/robots.txt", "/map", "/docs/tag", "/docs/date"]
     assert not downloads
+    # A failed pass publishes two edits. Both revert before the next scan,
+    # restoring the old lastmod and ETag along with the original text.
+    original = replies.copy()
+    sitemap("2026-01-01")
+    replies["/docs/dated"] = 200, b"temporary", html
+    replies["/docs/tag"] = 200, b"temporary", {**html, "ETag": '"v2"'}
+    replies["/docs/date"] = 403, b"", {}
+    interrupted = _source(origin, scope, known).content(cursor)
+    partial = next(interrupted)
+    with pytest.raises(ValueError, match="http_failure"):
+        next(interrupted)
+    edits = {row["root_id"]: row["source_revision"] for row in partial.changes.to_pylist()}
+    assert set(edits) == {"web:/docs/dated", "web:/docs/tag"}
+    replies.update(original)
+    recovery = _source(origin, scope, known | edits).content(partial.cursor)
+    restored = {r["root_id"]: r["source_revision"] for b in recovery for r in b.changes.to_pylist()}
+    assert restored == {root: known[root] for root in edits}
+    downloads.clear()
     # A cached page still needs two fresh anonymous reads before a grant.
     grants = next(_source(origin, scope, known).permissions(None)).documents
     assert len(grants) == 3 and all(g.readers for g in grants)
@@ -257,7 +277,7 @@ def test_sitemap_refresh(site, monkeypatch):
     calls.clear()
     list(_source(origin, scope, known).content(cursor))
     assert "/docs/dated" in [p for p, _, _ in calls]
-    assert downloads == ["If-Modified-Since", "If-None-Match"]
+    assert downloads == ["If-None-Match", "If-Modified-Since"]
 
 
 def test_sitemap_validators_preserve_grants(site):
@@ -558,6 +578,7 @@ def test_sitemap_snapshots(site, monkeypatch):
 
     for xml, code in [
         (b"<urlset>", "web_xml_invalid"),
+        (b"<urlset><url><loc>http://[bad</loc></url></urlset>", "web_sitemap_invalid"),
         (b"<!DOCTYPE urlset><urlset/>", "web_doctype"),
         (b"<urlset>" + b"<url/>" * 100_000 + b"</urlset>", "web_xml_limit"),
     ]:
@@ -589,7 +610,22 @@ def test_public_destination_checked_for_each_request(monkeypatch):
 
     def send(self, request, **kwargs):
         calls.append((request.url, request.headers.get("Host")))
+        if request.url.startswith("https://["):
+            reason = urllib3.exceptions.NewConnectionError(None, "refused")
+            raise requests.ConnectionError(urllib3.exceptions.MaxRetryError(None, "/", reason))
+        if request.url.endswith("/"):
+            response = json_response(request, 200, b"page", {"Content-Type": "text/html"})
+            response.raw = urllib3.HTTPResponse(body=response.raw, preload_content=False)
+            return response
         return json_response(request, 404, b"", {})
+
+    def run():
+        return testkit.run_sync(
+            "web",
+            "content",
+            settings={"api_endpoint": "https://docs.example.org"},
+            scope={"paths": ["/"]},
+        )
 
     monkeypatch.setattr("requests.adapters.HTTPAdapter.send", send)
     for blocked in ("10.0.0.1", "169.254.169.254", "::1", "fe80::1", "::ffff:127.0.0.1"):
@@ -601,13 +637,26 @@ def test_public_destination_checked_for_each_request(monkeypatch):
         )
         calls.clear()
         with pytest.raises(ValueError, match="web_destination"):
-            testkit.run_sync(
-                "web",
-                "content",
-                settings={"api_endpoint": "https://docs.example.org"},
-                scope={"paths": ["/"]},
-            )
+            run()
         assert calls == [("https://93.184.216.34/robots.txt", "docs.example.org")]
+
+    calls.clear()
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    addresses = ["2606:2800:220:1:248:1893:25c8:1946", "93.184.216.34"]
+    monkeypatch.setattr(
+        socket, "getaddrinfo", lambda *a, **k: [(0, 0, 0, "", (ip, 443)) for ip in addresses]
+    )
+    assert run().documents[0]["body"]["changes"][0]["root_id"] == "web:/"
+    assert calls == [
+        (f"https://{host}{path}", "docs.example.org")
+        for path in ("/robots.txt", "/")
+        for host in (f"[{addresses[0]}]", addresses[1])
+    ]
+    calls.clear()
+    addresses.append("10.0.0.1")
+    with pytest.raises(ValueError, match="web_destination"):
+        run()
+    assert not calls
 
 
 if __name__ == "__main__":

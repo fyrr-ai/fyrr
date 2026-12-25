@@ -145,7 +145,8 @@ class Web(PublicSnapshot[Settings, Scope]):
                     self._site.validators[path] = value
         changed = False
         try:
-            for batch in super().content(cursor):
+            # A partial upsert invalidates the previous walk's validators and dates.
+            for batch in super().content(None):
                 changed = True
                 yield batch
             # Only a complete walk can acknowledge a newer lastmod with unchanged text.

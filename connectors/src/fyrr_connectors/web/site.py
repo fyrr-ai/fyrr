@@ -98,11 +98,12 @@ def _lastmod(value: str) -> float | None:
         return None
 
 
-def _destination(origin):
+def _destinations(origin):
     # Only the explicitly configured HTTP test fixture can use loopback.
     if origin.scheme == "http":
-        return origin.netloc
+        return [origin.netloc]
     answers = socket.getaddrinfo(origin.hostname, origin.port or 443, type=socket.SOCK_STREAM)
+    destinations = []
     for *_, address in answers:
         ip = ip_address(address[0])
         if (
@@ -111,8 +112,9 @@ def _destination(origin):
             or (ip.version == 6 and (ip not in _UNICAST or ip.sixtofour or ip.teredo))
         ):
             raise ValueError("web_destination")
-    host = str(answers[0][-1][0])
-    return (f"[{host}]" if ":" in host else host) + (f":{origin.port}" if origin.port else "")
+        host = f"[{ip}]" if ip.version == 6 else str(ip)
+        destinations.append(host + (f":{origin.port}" if origin.port else ""))
+    return destinations
 
 
 class Site:
@@ -130,7 +132,10 @@ class Site:
     def _path(self, url, *, robots=False):
         if re.search(r"[\x00-\x1f\x7f-\x9f]", url):
             return None
-        target = urlsplit(url)
+        try:
+            target = urlsplit(url)
+        except ValueError:
+            raise ValueError("web_sitemap_invalid") from None
         if not target.scheme or not target.netloc:
             raise ValueError("web_sitemap_invalid")
         if (
@@ -153,11 +158,27 @@ class Site:
             return path
         return None
 
+    def _check_budget(self):
+        if self.requests_left <= 0 or time.monotonic() >= self.deadline:
+            raise ValueError("web_run_limit")
+
+    def _send(self, path, headers):
+        # Check the whole answer before connecting. Keep the DNS name for SNI and TLS.
+        self._check_budget()
+        for destination in _destinations(self.origin):
+            self._check_budget()
+            self.requests_left -= 1
+            url = f"{self.origin.scheme}://{destination}{encoded(path)}"
+            request = requests.Request("GET", url, headers=headers).prepare()
+            try:
+                return self.adapter.send(request, stream=True, timeout=(10, 30))
+            except requests.ConnectionError as error:
+                if not _http.unsent(error):
+                    raise
+        raise requests.ConnectionError
+
     @_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
     def _get(self, path, kind, validator, *, _retry):
-        self.requests_left -= 1
-        if self.requests_left < 0 or time.monotonic() >= self.deadline:
-            raise ValueError("web_run_limit")
         origin = self.origin
         headers = {
             "Host": origin.netloc,
@@ -167,11 +188,8 @@ class Site:
         }
         if validator:
             headers["If-None-Match" if validator.endswith('"') else "If-Modified-Since"] = validator
-        # Connect only to a checked literal. Keep the DNS name for SNI and certificate checks.
-        url = f"{origin.scheme}://{_destination(origin)}{encoded(path)}"
-        request = requests.Request("GET", url, headers=headers).prepare()
         # The adapter sends one request, without session cookies, proxies, netrc or redirect reads.
-        with self.adapter.send(request, stream=True, timeout=(10, 30)) as response:
+        with self._send(path, headers) as response:
             status, fields = response.status_code, response.headers
             if kind == "robots" and 400 <= status < 500 and status != 429:
                 return status, fields, b""
