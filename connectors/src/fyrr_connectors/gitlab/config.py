@@ -1,4 +1,4 @@
-"""One GitLab project per source."""
+"""One GitLab project or group per source."""
 
 from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
@@ -17,4 +17,17 @@ class Settings(ConfigModel):
 
 
 class Scope(ConfigModel):
-    project_id: int = setting(description="Numeric GitLab project ID", minimum=1)
+    project_id: int | None = setting(
+        description="Numeric GitLab project ID", minimum=1, default=None
+    )
+    group_id: int | None = setting(
+        description="Numeric GitLab group ID, including subgroups", minimum=1, default=None
+    )
+
+    @classmethod
+    def json_schema(cls) -> dict:
+        return {**super().json_schema(), "minProperties": 1, "maxProperties": 1}
+
+    def __post_init__(self):
+        if (self.project_id is None) == (self.group_id is None):
+            raise ConfigError("scope", "set exactly one of project_id or group_id")

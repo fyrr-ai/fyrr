@@ -2,10 +2,10 @@
 
 > **In short**
 >
-> - **Reads** the titles and descriptions of the issues and merge requests of one project, open
->   and closed.
+> - **Reads** the titles and descriptions of open and closed issues and merge requests in
+>   one project or [a group and its subgroups](#a-whole-group-needs-v030) (needs v0.3.0).
 > - **Leaves out** confidential and internal issues, comments, attachments, diffs and code.
-> - **Needs** a project access token with `read_api`.
+> - **Needs** a token with `read_api` and the Reporter role or higher.
 > - **Rights with `sync`** come from [the members of a private project](#synchronized-access).
 
 ## Setup
@@ -40,6 +40,29 @@ project_id = 42
 front of it must keep GitLab's
 [pagination headers](https://docs.gitlab.com/api/rest/#pagination).
 
+## A whole group (needs v0.3.0)
+
+To follow new projects automatically, replace `project_id = 42` under `[sources.scope]`
+with `group_id = 9`, using your group's numeric ID. Set only one of these fields.
+
+Use a [group access token](https://docs.gitlab.com/user/group/settings/group_access_tokens/)
+with `read_api` and the Reporter role or higher. On GitLab.com, group access tokens require
+a Premium or Ultimate subscription. You can also use a personal access token with
+`read_api` from an account that has at least the Reporter role in the group.
+Prefer a group token when available. If a personal token's owner loses access to a public
+group's private projects, GitLab returns a valid shorter list and fyrr removes those
+projects from the index.
+
+fyrr reads projects in the group and all its subgroups. It excludes projects that other
+groups only share with yours. With `sync`, each project has its own readers. fyrr skips
+public, internal and other [unsupported projects](#synchronized-access) and continues with
+the rest. The Python SDK reports their count in `GitLab.skipped_projects` for the last scan.
+With `fixed`, fyrr still reads issues when merge requests are disabled, and vice versa.
+
+Filter on `project` with the full path, for example `group/subgroup/repo`. When a project
+moves out or is deleted, fyrr removes its documents after two complete scans miss it and
+the writer commits the change. A failed or incomplete list cannot remove documents.
+
 ## Documents
 
 Each issue and each merge request is one document with its title and description. The ID is
@@ -48,7 +71,7 @@ Each issue and each merge request is one document with its title and description
 | Field | Value |
 | --- | --- |
 | `source_type` | `gitlab-issue` or `gitlab-merge-request` |
-| `project` | The project ID |
+| `project` | The project ID for `project_id`, or the full path for `group_id` (needs v0.3.0) |
 | `status` | The state of the issue or merge request |
 | `updated_at` | When it last changed |
 
@@ -58,6 +81,10 @@ An issue that becomes confidential is removed with the next successful sync and 
 
 A source can have up to 100,000 issues and merge requests together. One request reads 100 of
 them.
+
+A group scan (needs v0.3.0) can make up to 10,000 API requests. This covers about 4,970
+projects if each needs one page of issues and one page of merge requests. Extra pages,
+project details and retries reduce that number.
 
 ## Synchronized access
 

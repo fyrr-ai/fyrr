@@ -1,4 +1,4 @@
-"""One private GitLab CE issue shared with a Reporter."""
+"""Two private projects in a GitLab CE group. The Reporter can read only the subgroup issue."""
 
 import secrets
 import subprocess
@@ -77,10 +77,10 @@ def fixture(work: Path, marker: str):
             token = docker("exec", container, "gitlab-rails", "runner", BOOTSTRAP)
             session.headers["PRIVATE-TOKEN"] = token.splitlines()[-1]
 
-            def api(method, path, **body):
+            def api(method, route, **body):
                 response = session.request(
                     method,
-                    url + "/api/v4/" + path,
+                    url + "/api/v4/" + route,
                     json=body or None,
                     timeout=45,
                     allow_redirects=False,
@@ -99,12 +99,31 @@ def fixture(work: Path, marker: str):
                 password=secrets.token_hex(24),
                 skip_confirmation=True,
             )["id"]
-            project = api("POST", "projects", name="Handbook", visibility="private")
+            group = api("POST", "groups", name="Team", path="team", visibility="private")
+            subgroup = api(
+                "POST",
+                "groups",
+                name="Docs",
+                path="docs",
+                parent_id=group["id"],
+                visibility="private",
+            )
+            other = api(
+                "POST", "projects", name="Other", namespace_id=group["id"], visibility="private"
+            )
+            api("POST", f"projects/{other['id']}/issues", title="Other issue", description=marker)
+            project = api(
+                "POST",
+                "projects",
+                name="Handbook",
+                namespace_id=subgroup["id"],
+                visibility="private",
+            )
             path = f"projects/{project['id']}"
             api("POST", path + "/issues", title="Sample issue", description=marker)
             key = api(
                 "POST",
-                path + "/access_tokens",
+                f"groups/{group['id']}/access_tokens",
                 name="index",
                 scopes=["read_api"],
                 access_level=20,
@@ -128,7 +147,7 @@ def fixture(work: Path, marker: str):
             restore()
             yield (
                 {"api_endpoint": url, "token": {"env": "FYRR_GITLAB_TOKEN"}},
-                {"project_id": project["id"]},
+                {"group_id": group["id"]},
                 {"FYRR_GITLAB_TOKEN": key},
                 f"usr:gitlab:{host}:{user}",
                 revoke,

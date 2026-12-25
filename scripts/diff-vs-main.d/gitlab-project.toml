@@ -1,0 +1,38 @@
+# A project_id source created on main resumes without a group lookup or new revisions.
+[fixture]
+documents = 0
+publish = false
+env = { FYRR_TEST_GITLAB = "test-token" }
+
+[fixture.fake]
+script = "test_gitlab.py"
+source = """
+[[sources]]
+id = "gitlab"
+type = "gitlab"
+permissions = "sync"
+intervals = { permissions = "15m", members = "15m" }
+[sources.settings]
+token = { env = "FYRR_TEST_GITLAB" }
+api_endpoint = "{endpoint}"
+[sources.scope]
+project_id = 42
+"""
+
+[[step]]
+name = "index one project on main"
+connector = "base"
+run = ["writer", "sync", "gitlab", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "publish the project"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "resume the same project"
+run = ["writer", "sync", "gitlab", "--kind", "content", "--kind", "permissions", "--kind", "members", "--kind", "reconcile"]
+want = 0

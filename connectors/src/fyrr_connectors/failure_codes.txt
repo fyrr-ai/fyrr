@@ -171,6 +171,7 @@ github_updated_tie_limit
 gitlab_identity_invalid
 gitlab_paging_invalid
 gitlab_project_mismatch
+gitlab_project_path_invalid
 gitlab_response_invalid
 gitlab_timestamp_invalid
 gitlab_visibility_invalid
