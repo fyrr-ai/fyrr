@@ -12,8 +12,8 @@ from urllib.parse import quote
 
 from .._http import MAX_ENTRIES
 from ..consistency import consistent_read
-from .client import Client
-from .config import RepositoryScope
+from .client import ApiError, Client
+from .config import SelectedRepository, valid_branch
 from .feeds import Repository
 
 PROSE = {".md", ".markdown", ".rst", ".txt", ".text"}
@@ -85,19 +85,35 @@ class Tree:
     def __init__(self, client: Client):
         self.client = client
 
-    def head(self, repo: Repository, scope: RepositoryScope) -> str:
+    def head(self, repo: Repository, scope: SelectedRepository) -> str | None:
         """The branch's commit. Two answers in a row must agree on it, as one can come from
         a replica that is behind."""
 
-        def read() -> str:
-            body = self.client.get(repo.path + "/branches/" + quote(scope.branch, safe=""))
+        def read() -> str | None:
+            try:
+                body = self.client.get(repo.path + "/branches/" + quote(scope.branch, safe=""))
+            except ApiError as error:
+                if error.status not in (301, 404) or not scope.by_pattern:
+                    raise
+                # Confirm a missing pin across all pages. A missing default
+                # is safe to skip only if the repository has no branches.
+                for entries in self.client.pages(repo.path + "/branches", repository=repo.id):
+                    for entry in entries:
+                        name = entry.get("name")
+                        if not isinstance(name, str) or not valid_branch(name):
+                            raise ValueError("github_branch_invalid") from None
+                        if scope.default_branch or name == scope.branch:
+                            raise
+                return None
             if body.get("name") != scope.branch or not isinstance(body.get("commit"), dict):
                 raise ValueError("github_branch_invalid")
             return sha(body["commit"].get("sha"))
 
         return consistent_read(read, error="github_branch_unstable")
 
-    def files(self, repo: Repository, scope: RepositoryScope, commit: str):
+    def files(self, repo: Repository, scope: SelectedRepository, commit: str | None):
+        if commit is None:
+            return
         body = self.client.get(repo.path + "/git/commits/" + commit)
         tree_sha = sha(body.get("tree", {}).get("sha"))
         result = self.client.get(repo.path + "/git/trees/" + tree_sha, {"recursive": "1"})

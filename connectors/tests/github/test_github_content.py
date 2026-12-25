@@ -140,6 +140,40 @@ def test_bad_or_oversized_document_does_not_stall(github, index, bad, monkeypatc
     synced(index, [file_root("bad.md")], file_root("good.md"))
 
 
+def test_edit_during_pull_paging_with_issues_disabled(github, index):
+    index.scope = {"repositories": [{"pattern": "*"}]}
+    github.repos[1]["has_issues"] = False
+    github.page_size = 2
+    for number in range(1, 5):
+        github.topic(kind="pr", number=number)
+    github.after(
+        lambda _, path, params: path.endswith("/pulls") and params["page"] == "1",
+        lambda: github.topic(kind="pr", number=1, body="Edited."),
+    )
+    assert len(index.sync()) == 4
+    assert [params["sort"] for _, path, params in github.requests if path.endswith("/pulls")] == [
+        "created",
+        "created",
+    ]
+
+
+def test_quarantined_issue_does_not_restart_the_walk(github, index):
+    index.scope = {"repositories": [{"pattern": "*"}]}
+    github.topic(body="\0")
+    for number in (2, 3):
+        github.topic(kind="pr", number=number)
+    github._tick += 180
+    github.fail("/repos/synthetic/repo-1/pulls/3", 403)
+    with pytest.raises(ApiError, match="403"):
+        index.sync()
+    assert len(index.published) == 1
+    github.requests.clear()
+    index.sync()
+    assert len(index.published) == 2
+    assert index.sync() == {}
+    assert not any(path.endswith("/issues/1") for _, path, _ in github.requests)
+
+
 def test_quarantine_keeps_last_good_revision(github, index):
     github.topic(body="Good.")
     index.sync()

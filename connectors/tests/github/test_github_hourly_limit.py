@@ -5,6 +5,7 @@ import json
 import re
 import time
 from dataclasses import replace
+from random import Random
 from types import SimpleNamespace
 
 import pytest
@@ -148,24 +149,47 @@ def test_a_stopped_sync_goes_on_where_it_was(
     assert not {"walk", "file", "turn"} & {*ended, *ended["repos"]["1"]}
 
 
-def test_a_cursor_of_64_repositories_fits():
-    # GitHub's IDs have ten digits.
-    large = 9_999_999_999
-    walking, files = (large, 2, large, large), 100_000
-    for walk, file in (((), 0), (walking, 0), ((), files), (walking, files)):
-        state = Cursor("f" * 64, observed={large - n for n in range(64)}, turn=large, spent=large)
+def test_a_cursor_of_200_repositories_fits():
+    rng = Random(1)
+    large = (1 << 63) - 1
+    scope = connector.Scope.parse({"repositories": [{"pattern": "*"}]})
+    for walk, file in ((False, 0), (True, 0), (False, 100_000), (True, 100_000)):
+        state = Cursor(
+            Cursor.decode(None, scope).fingerprint,
+            observed=set(rng.sample(range(1, large), 199)) | {large},
+            turn=large,
+            spent=large,
+        )
         for repo in state.observed:
             state.repos[repo] = RepoCursor(
-                "2026-01-01T00:00:00+00:00",
-                "a" * 64,
-                (large, 1),
-                refresh_step=large,
-                rotation_start=large,
-                walk=walk,
+                f"2026-01-{rng.randrange(1, 29):02d}T00:00:00+00:00",
+                rng.randbytes(32).hex(),
+                (rng.randrange(1, large), 1),
+                refresh_step=rng.randrange(1, large),
+                rotation_start=large - rng.randrange(3600),
+                walk=(
+                    rng.randrange(1, 1 << 37),
+                    2,
+                    rng.randrange(1, 1 << 37),
+                    rng.randrange(1, large),
+                )
+                if walk
+                else (),
                 file=file,
+                coverage=15,
             )
-        state.denied = [f"github:repo:{large}:issue:{large}:{large}"] * connector.DENIED
+        state.denied = [
+            f"github:repo:{large}:issue:{rng.randrange(1, large)}:{rng.randrange(1, large)}"
+            for _ in range(connector.DENIED)
+        ]
         assert len(state.encode()) <= MAX_CURSOR_BYTES
+        resumed = Cursor.decode(state.encode(), scope)
+        assert resumed.observed == state.observed and resumed.denied == state.denied
+        assert resumed.turn == state.turn and resumed.spent == state.spent
+        for repo, place in state.repos.items():
+            assert resumed.repos[repo] == replace(
+                place, commit=None, rotation_start=resumed.repos[repo].rotation_start
+            )
 
 
 def test_a_walk_that_goes_on_lists_the_rest_and_then_what_changed_since(github, index):

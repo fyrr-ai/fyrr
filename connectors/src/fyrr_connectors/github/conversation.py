@@ -123,7 +123,12 @@ def conversation(
         before = after
         if steady:
             current = render.conversation(
-                repo, ref, after, parts, connector.context.limits.document_max_bytes
+                repo,
+                ref,
+                after,
+                parts,
+                connector.context.limits.document_max_bytes,
+                by_id=connector.items[repo.id].by_pattern,
             )
             if previous is not None and current.revision == previous.revision:
                 return current

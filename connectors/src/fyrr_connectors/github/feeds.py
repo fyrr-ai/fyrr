@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import re
+import struct
+import zlib
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -12,7 +15,7 @@ from typing import Any
 
 from ..validate import MAX_CURSOR_BYTES
 from .client import Client, instant, number, object_id
-from .config import RepositoryScope, Scope
+from .config import Scope, SelectedRepository, valid_name
 
 
 class FeedKind(StrEnum):
@@ -28,6 +31,7 @@ class Repository:
     owner_id: int
     owner_type: str
     archived: bool
+    issues_disabled: bool = False
 
     @property
     def path(self) -> str:
@@ -41,33 +45,44 @@ class Repository:
     def read(cls, client: Client, repo_id: int) -> Repository:
         body = client.get(f"/repositories/{repo_id}")
         name, owner = body.get("full_name"), body.get("owner")
-        if (
-            object_id(body) != repo_id
-            or not isinstance(name, str)
-            or len(name.encode()) > 256
-            or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", name)
-        ):
+        if object_id(body) != repo_id or not isinstance(name, str) or not valid_name(name):
             raise ValueError("github_repository_invalid")
         if not isinstance(owner, dict) or owner.get("type") not in ("User", "Organization"):
-            raise ValueError("github_repository_invalid")
-        if any(part in (".", "..") for part in name.split("/")):
             raise ValueError("github_repository_invalid")
         visibility = body.get("visibility")
         if visibility not in ("private", "public", "internal") or not isinstance(
             body.get("archived"), bool
         ):
             raise ValueError("github_repository_invalid")
-        return cls(repo_id, name, visibility, object_id(owner), owner["type"], body["archived"])
+        return cls(
+            repo_id,
+            name,
+            visibility,
+            object_id(owner),
+            owner["type"],
+            body["archived"],
+            body.get("has_issues") is False,
+        )
 
 
-def inventory(client: Client) -> set[int]:
-    found: set[int] = set()
+def inventory(client: Client, scope: Scope) -> dict[int, tuple[str, str | None]]:
+    by_name = any(item.id is None for item in scope.repositories)
+    defaults = any(item.branch is None for item in scope.repositories)
+    found: dict[int, tuple[str, str | None]] = {}
+    names: set[str] = set()
     for entries in client.pages("/installation/repositories", key="repositories"):
         for entry in entries:
             repo_id = object_id(entry)
             if repo_id in found:
                 raise ValueError("github_inventory_duplicate")
-            found.add(repo_id)
+            name = entry.get("full_name") if by_name else ""
+            if not isinstance(name, str) or (by_name and not valid_name(name)):
+                raise ValueError("github_repository_invalid")
+            if by_name:
+                if name.lower() in names:
+                    raise ValueError("github_inventory_duplicate")
+                names.add(name.lower())
+            found[repo_id] = (name, entry.get("default_branch") if defaults else None)
     return found
 
 
@@ -110,6 +125,8 @@ class RepoCursor:
     walk: tuple[int, ...] = ()
     #: The index of the next file, while not all are done.
     file: int = 0
+    #: Low two bits: enabled issues and PRs. High two: those with indexed roots.
+    coverage: int = 0
 
     def start(self, feed: int) -> datetime | None:
         """What the walk lists a feed from."""
@@ -129,6 +146,51 @@ def refresh_budget(count: int, elapsed: int) -> int:
     return (count + polls - 1) // polls
 
 
+# The large-scope fallback costs 53 bytes per repository, even for an
+# interrupted walk with 63-bit IDs. At 200 repositories, base85 leaves
+# over 3 KiB for 32 denied roots and the JSON header. The head and
+# rotation_start are diagnostic only. Times used to seek are UTC seconds.
+_RECORD = struct.Struct(">QQQ5s5s5sQIBB")
+
+
+def _pack(key: int, r: RepoCursor, observed: bool) -> bytes:
+    since = instant(r.since)
+    start, feed, stamp, last = r.walk or (0, 0, 0, 0)
+    return _RECORD.pack(
+        key << 1 | observed,
+        r.rotate[0] << 1 | r.rotate[1],
+        (r.refresh_step or 0) + int(r.refresh_step is not None),
+        (int(since.timestamp()) + 1 if since else 0).to_bytes(5),
+        start.to_bytes(5),
+        stamp.to_bytes(5),
+        last,
+        r.file,
+        feed,
+        r.coverage,
+    )
+
+
+def _unpack(body: dict[str, Any]) -> None:
+    records = _RECORD.iter_unpack(base64.b85decode(body["repos"]))
+    body["repos"] = {}
+    for key, rotate, refresh, since, start, stamp, last, file, feed, coverage in records:
+        if key & 1:
+            body["observed"].append(key >> 1)
+        time = int.from_bytes(since)
+        body["repos"][str(key >> 1)] = {
+            "since": datetime.fromtimestamp(time - 1, UTC).isoformat() if time else None,
+            "commit": None,
+            "rotate": [rotate >> 1, rotate & 1],
+            "refresh_step": refresh - 1 if refresh else None,
+            "rotation_start": None,
+            "coverage": coverage,
+            **(
+                {"walk": [int.from_bytes(start), feed, int.from_bytes(stamp), last]} if last else {}
+            ),
+            **({"file": file} if file else {}),
+        }
+
+
 @dataclass
 class Cursor:
     fingerprint: str
@@ -142,13 +204,21 @@ class Cursor:
     #: The roots of the conversations that GitHub denied an unfinished run, until it answers for
     #: them. The next one asks for them again: the delete is handed over, and no feed may list them.
     denied: list[str] = field(default_factory=list)
+    skipped: int | None = None
 
     @classmethod
     def decode(cls, text: str | None, scope: Scope) -> Cursor:
         fingerprint = hashlib.sha256(
             json.dumps(
                 [
-                    [r.id, r.branch, r.issues, r.pull_requests, r.prose, r.code]
+                    [
+                        r.id if r.id else [r.name, r.pattern, r.exclude],
+                        r.branch,
+                        r.issues,
+                        r.pull_requests,
+                        r.prose,
+                        r.code,
+                    ]
                     for r in scope.repositories
                 ],
                 separators=(",", ":"),
@@ -160,7 +230,15 @@ class Cursor:
         try:
             if len(text.encode()) > MAX_CURSOR_BYTES:
                 raise ValueError
-            body = json.loads(text)
+            body = {"z": text[1:]} if text.startswith("Z") else json.loads(text)
+            if "z" in body:
+                stream = zlib.decompressobj()
+                raw = stream.decompress(base64.b85decode(body["z"]), 256 * 1024)
+                if not stream.eof or stream.unused_data:
+                    raise ValueError
+                body = json.loads(raw.decode("ascii"))
+            if isinstance(body["repos"], str):
+                _unpack(body)
             if (
                 body["v"] != 1
                 or not isinstance(body["repos"], dict)
@@ -168,9 +246,8 @@ class Cursor:
             ):
                 raise ValueError
             observed = {number(value) for value in body["observed"]}
-            if len(observed) > 64:
-                raise ValueError
-            fresh.observed = observed & {repo.id for repo in scope.repositories}
+            ids = {repo.id for repo in scope.repositories}
+            fresh.observed = observed if None in ids else observed.intersection(ids)
             if body["scope"] != fingerprint:
                 return fresh
             for key, value in body["repos"].items():
@@ -178,7 +255,7 @@ class Cursor:
                 if (
                     key != str(repo_id)
                     or not isinstance(value, dict)
-                    or set(value) - {"walk", "file"}
+                    or set(value) - {"walk", "file", "coverage"}
                     != {"since", "commit", "rotate", "refresh_step", "rotation_start"}
                 ):
                     raise ValueError
@@ -222,6 +299,9 @@ class Cursor:
                     or max(walk[0], walk[2]) >= 1 << 37
                 ):
                     raise ValueError
+                coverage = value.get("coverage", 0)
+                if type(coverage) is not int or coverage not in range(16):
+                    raise ValueError
                 fresh.repos[repo_id] = RepoCursor(
                     since,
                     commit,
@@ -229,6 +309,7 @@ class Cursor:
                     timestamps[0],
                     timestamps[1],
                     walk=tuple(walk),
+                    coverage=coverage,
                     file=number(value["file"]) if "file" in value else 0,
                 )
             if "turn" in body:
@@ -237,14 +318,21 @@ class Cursor:
                 fresh.spent = number(body["spent"])
             fresh.denied = list(body.get("denied", []))
             refs = [ConversationRef.decode(root) for root in fresh.denied]
-            if len(fresh.repos) > 64 or {
-                *fresh.repos,
-                fresh.turn or 0,
-                *(ref and ref.repo_id for ref in refs),
-            } - {0, *(r.id for r in scope.repositories)}:
+            used = {*fresh.repos, fresh.turn or 0, *(ref and ref.repo_id for ref in refs)}
+            if None in used or (None not in ids and used - {0, *ids}):
                 raise ValueError
             return fresh
-        except (ValueError, TypeError, KeyError, AttributeError):
+        except (
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+            RecursionError,
+            zlib.error,
+            struct.error,
+            OverflowError,
+            OSError,
+        ):
             raise ValueError("github_cursor_invalid") from None
 
     def encode(self) -> str:
@@ -253,17 +341,20 @@ class Cursor:
                 "v": 1,
                 "scope": self.fingerprint,
                 "observed": sorted(self.observed),
+                **({"skipped": self.skipped} if self.skipped is not None else {}),
                 "repos": {
                     str(key): {
                         "since": r.since,
-                        # Of the last run that came to its end. 64 unfinished ones fit without.
-                        "commit": None if r.walk or r.file else r.commit,
+                        # Only legacy scopes record the last head. Resuming uses
+                        # the file position and blob revisions, never that head.
+                        "commit": None if r.walk or r.file or len(self.repos) > 64 else r.commit,
                         "rotate": r.rotate,
                         "refresh_step": r.refresh_step,
                         "rotation_start": r.rotation_start,
                         # Only while unfinished: an older version refuses them.
                         **({"walk": r.walk} if r.walk else {}),
                         **({"file": r.file} if r.file else {}),
+                        **({"coverage": r.coverage} if r.coverage else {}),
                     }
                     for key, r in sorted(self.repos.items())
                 },
@@ -274,16 +365,52 @@ class Cursor:
             separators=(",", ":"),
             sort_keys=True,
         )
-        if len(text.encode()) > MAX_CURSOR_BYTES:
+        if len(text) > MAX_CURSOR_BYTES or (self.skipped is not None and len(self.observed) > 64):
+            data = base64.b85encode(zlib.compress(text.encode())).decode()
+            if self.skipped is not None:
+                # The writer can report skipped repositories without decoding provider state.
+                text = json.dumps({"skipped": self.skipped, "z": data}, separators=(",", ":"))
+            elif len(data) + 1 <= MAX_CURSOR_BYTES:
+                text = "Z" + data
+            else:
+                body = json.loads(text)
+                body["observed"] = sorted(self.observed - self.repos.keys())
+                records = b"".join(
+                    _pack(k, r, k in self.observed) for k, r in sorted(self.repos.items())
+                )
+                body["repos"] = base64.b85encode(records).decode()
+                text = json.dumps(body, separators=(",", ":"))
+        if len(text) > MAX_CURSOR_BYTES:
             raise ValueError("github_cursor_limit")
         return text
 
 
-def listed(client: Client, repo: Repository, scope: RepositoryScope, start: datetime | None):
+def listed(client: Client, repo: Repository, scope: SelectedRepository, start: datetime | None):
     """The issues and pull requests the scope takes, as the feed lists them, oldest update first."""
     if not (scope.issues or scope.pull_requests):
         return
     params: dict[str, Any] = {"state": "all", "sort": "updated", "direction": "asc"}
+    if scope.by_pattern and repo.issues_disabled:
+        # /pulls has no since parameter. Page by creation so edits cannot
+        # move a PR across the offset, then resume in (update second, ID) order.
+        params["sort"] = "created"
+        hints = []
+        for entries in client.pages(repo.path + "/pulls", params, repository=repo.id):
+            repo.verify(client)
+            for entry in entries:
+                updated = instant(entry.get("updated_at"))
+                if updated is None:
+                    raise ValueError("github_updated_order_invalid")
+                if start is None or updated > start:
+                    hints.append((updated, object_id(entry), number(entry.get("number"))))
+        for updated, key, ordinal in sorted(hints):
+            yield {
+                "updated_at": updated.isoformat(),
+                "id": key,
+                "number": ordinal,
+                "pull_request": {},
+            }
+        return
     if start is not None:
         params["since"] = start.isoformat()
     for entries in client.updated(repo.path + "/issues", params, repository=repo.id):
@@ -297,7 +424,7 @@ def _place(feed: int, entry: dict[str, Any]) -> tuple[int, ...]:
     return feed, int(datetime.fromisoformat(entry["updated_at"]).timestamp()), object_id(entry)
 
 
-def conversations(client: Client, repo: Repository, scope: RepositoryScope, place: RepoCursor):
+def conversations(client: Client, repo: Repository, scope: SelectedRepository, place: RepoCursor):
     """The conversations that the walk has not read, each with the walk's place after it."""
     done = place.walk[1:]
     if done > (1,):
@@ -315,13 +442,15 @@ def conversations(client: Client, repo: Repository, scope: RepositoryScope, plac
             yield ConversationRef(repo.id, FeedKind.ISSUE, object_id(entry), ordinal), after
 
 
-def comment_hints(client: Client, repo: Repository, scope: RepositoryScope, place: RepoCursor):
+def comment_hints(client: Client, repo: Repository, scope: SelectedRepository, place: RepoCursor):
     """The same for the conversations of changed comments; `None` for one out of the scope."""
     done = place.walk[1:]
     feeds = ["/issues/comments"] if scope.issues or scope.pull_requests else []
     if scope.pull_requests:
         feeds.append("/pulls/comments")
     for feed, endpoint in enumerate(feeds, 1):
+        if feed == 1 and scope.by_pattern and repo.issues_disabled:
+            continue
         start = place.start(feed)
         # The first walk has none: it reads all comments after it began.
         if start is None or done > (feed + 1,):

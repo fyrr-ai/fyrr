@@ -86,6 +86,7 @@ class FakeGitHub:
             "id": repo_id,
             "full_name": name or f"synthetic/repo-{repo_id}",
             "visibility": visibility,
+            "default_branch": "main",
             "owner": {"id": self.account_id, "type": owner_type},
             "archived": archived,
             "has_issues": True,
@@ -349,9 +350,10 @@ class FakeGitHub:
                 if params.get("since") and topic["updated_at"] <= params["since"]:
                     continue
                 entries.append(topic)
+            order = "created_at" if params.get("sort") == "created" else "updated_at"
             entries.sort(
                 # GitHub names no order within a second.
-                key=lambda entry: (entry["updated_at"], -entry["id"]),
+                key=lambda entry: (entry[order], -entry["id"]),
                 reverse=params.get("direction") == "desc",
             )
             entries, paging = self._page(entries, path, params)
@@ -396,6 +398,10 @@ class FakeGitHub:
                 "review" if tail[2] == "reviews" else "inline" if tail[0] == "pulls" else "comment",
             )
             entries, paging = self._page(entries, path, params)
+            return 200, entries, paging
+        if route == "branches":
+            branches = [{"name": branch} for owner, branch in self.heads if owner == repo_id]
+            entries, paging = self._page(branches, path, params)
             return 200, entries, paging
         if tail[0] == "branches" and len(tail) == 2:
             branch = unquote(tail[1])
@@ -485,6 +491,8 @@ class _Handler(JsonHandler):
                     for collection in (world.topics, world.comments, world.reviews, world.inline):
                         collection.pop(key, None)
                     result = None
+                elif operation == "request_log":
+                    result = world.requests
                 elif operation == "requests":
                     result = [path for _, path, _ in world.requests]
                 else:

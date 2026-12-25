@@ -57,12 +57,23 @@ class Rendered:
     revision: str
 
 
-def finish(metadata: Metadata, sections: list[Section], facts: object, limit: int) -> Rendered:
+def finish(
+    metadata: Metadata, sections: list[Section], facts: object, limit: int, *, by_id: bool = False
+) -> Rendered:
     if sum(len(section.text.encode()) for section in sections) > limit:
         raise InvalidDocument
     # The revision covers what a section was before it could carry a vector.
     parts = [{k: v for k, v in asdict(s).items() if k != "vector"} for s in sections]
-    body = [FORMAT, asdict(metadata), parts, facts]
+    fields = asdict(metadata)
+    if by_id:
+        # Project and comment URLs follow a rename on the next edit. A rename
+        # alone does not change the conversation in an installation sweep.
+        fields.pop("project")
+        uri = fields.pop("source_uri")
+        for part in parts[1:]:
+            location = part["location"]
+            location["label"] = location["label"].removeprefix(uri)
+    body = [FORMAT, fields, parts, facts]
     revision = hashlib.sha256(
         json.dumps(body, sort_keys=True, default=str, separators=(",", ":")).encode()
     ).hexdigest()
@@ -92,6 +103,8 @@ def conversation(
     parent: dict[str, Any],
     parts: list[dict[str, Any]],
     limit: int,
+    *,
+    by_id: bool = False,
 ) -> Rendered:
     uri = f"https://github.com/{repo.name}/{'pull' if ref.kind == 'pr' else 'issues'}/{ref.number}"
     title = text(parent.get("title"), min(limit, 4096))
@@ -168,6 +181,7 @@ def conversation(
             for part in sorted(parts, key=lambda part: (part["kind"], part["id"]))
         ],
         limit,
+        by_id=by_id,
     )
 
 

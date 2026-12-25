@@ -4,6 +4,7 @@ storage = ["local"]
 documents = 1
 
 [fixture.fake]
+request_log = true
 script = "github/fake_github.py"
 env = { FYRR_TEST_GITHUB_KEY = "private_key" }
 source = """

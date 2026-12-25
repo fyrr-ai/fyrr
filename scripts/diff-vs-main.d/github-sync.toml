@@ -1,0 +1,39 @@
+storage = ["local"]
+
+[fixture]
+documents = 1
+
+[fixture.fake]
+request_log = true
+script = "github/fake_github.py"
+env = { FYRR_TEST_GITHUB_KEY = "private_key" }
+source = """
+[[sources]]
+id = "github"
+type = "github"
+permissions = "sync"
+intervals = { permissions = "15m", members = "15m" }
+[sources.settings]
+app_id = 10
+installation_id = 20
+account_id = 30
+private_key = { env = "FYRR_TEST_GITHUB_KEY" }
+api_endpoint = "{endpoint}"
+[[sources.scope.repositories]]
+id = 1
+branch = "main"
+"""
+
+[[step]]
+name = "read the installation by ID and explicit branch"
+fake = [
+  { op = "topic", args = { repo_id = 1, body = "fixture document 0" } },
+  { op = "collaborator", args = { repo_id = 1, user_id = 7 } },
+]
+run = ["writer", "sync", "github", "--kind", "permissions", "--kind", "members", "--kind", "content", "--kind", "reconcile"]
+snapshot = false
+
+[[step]]
+name = "read unchanged content"
+run = ["writer", "sync", "github", "--kind", "content"]
+snapshot = false

@@ -678,6 +678,18 @@ fn status_table(report: &serde_json::Value) -> String {
         }
         table.push_str("Use --sources for document and account counts (extra storage reads).\n");
     }
+    for read in report["source_reads"].as_array().into_iter().flatten() {
+        let id = read["source_id"].as_str().unwrap_or_default();
+        if let Some(count) = read["skipped_repositories"].as_u64() {
+            let _ = writeln!(
+                table,
+                "{id}: {count} public or internal repositories skipped"
+            );
+        }
+        if read["overdue"] == true {
+            let _ = writeln!(table, "{id}: permissions read overdue");
+        }
+    }
     table.push_str("Use --json for all fields.");
     table.replace(|c: char| c != '\n' && c.is_control(), " ")
 }
