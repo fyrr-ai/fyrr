@@ -183,6 +183,7 @@ texts = [
   "at least 43 characters from `[A-Za-z0-9_-]`, at most 16 KiB in all.",
   "The Keycloak realm, required for Keycloak: at most 256 bytes.",
   "fyrr waits 0.25 s, 0.5 s and 1 s before them, or as long as the `Retry-After` of Keycloak says, at most 30 s.",
+  "`reader.version_check_interval` (30 s by default)",
   "an empty one or one over 4,096 bytes.",
   "The body is over 1 MiB, or the directory is over",
   "A change has 30 seconds to read and write what it publishes.",

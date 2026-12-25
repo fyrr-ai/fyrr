@@ -2,7 +2,7 @@
 use super::hosts::{host_command, publication};
 use super::incremental_source::{fixture, publish, publish_initial};
 use super::mcp::Mcp;
-use super::scim::{OP_TOKEN, SCIM_TOKEN, Service, user};
+use super::scim::{OP_TOKEN, SCIM_TOKEN, Service, USER, user};
 use super::*;
 use reqwest::{Client, Method};
 use std::time::Duration;
@@ -408,6 +408,19 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
         )
         .await;
     let mut body = user("fixture@example.test");
+    body["emails"][0]["display"] = json!("Team [EU]");
+    body["emails"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"value":"second@example.test","primary":false,"type":"work"}));
+    // Entra sends roles on creation, even when no role is assigned.
+    body["schemas"].as_array_mut().unwrap().push(json!(
+        "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User"
+    ));
+    body["externalId"] = json!("fixture");
+    body["roles"] = json!([]);
+    body["meta"] = json!({"resourceType":"User"});
+    body["name"] = json!({"formatted":"Test User","givenName":"Test","familyName":"User"});
     body[EXT] = json!({"subjects":[{"issuer":"https://issuer.one","subject":"same-subject"}]});
     body["schemas"].as_array_mut().unwrap().push(json!(EXT));
     // A file that does not load publishes no change of the directory.
@@ -421,6 +434,7 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
         .request(Method::POST, "/scim/v2/Users", body.clone(), None, 201)
         .await;
     let before = state(&commit).await;
+    assert!(u.get("roles").is_none());
     let original_version = version(&u).to_owned();
     let unordered: Value = Value::Object(
         body.as_object()
@@ -448,22 +462,147 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
         .request(
             Method::PATCH,
             &path(&parent, false),
-            patch(json!([{"op":"add","path":"members","value":[{"value":u["id"],"type":"User"}]}])),
-            Some(version(&parent)),
+            patch(json!([{"op":"Add","path":"members","value":[{"value":u["id"],"type":"User"}]}])),
+            None,
             200,
         )
         .await;
+    let group_path = path(&parent, false);
+    let renamed = patch(
+        json!([{"op":"replace","value":{"id":parent["id"],(format!("{GROUP}:displayName")):"Team"}}]),
+    );
+    parent = service
+        .request(Method::PATCH, &group_path, renamed, None, 200)
+        .await;
+    assert_eq!(parent["members"].as_array().unwrap().len(), 2);
+    let mut projected = parent.clone();
+    projected.as_object_mut().unwrap().remove("members");
+    let single = service
+        .request(
+            Method::GET,
+            &format!("{group_path}?excludedAttributes=members"),
+            Value::Null,
+            None,
+            200,
+        )
+        .await;
+    assert_eq!(single, projected);
+    service
+        .request(
+            Method::GET,
+            &format!("{group_path}?excludedAttributes=members,externalId"),
+            Value::Null,
+            None,
+            400,
+        )
+        .await;
+    let list = service
+        .request(
+            Method::GET,
+            "/scim/v2/Groups?excludedAttributes=members&filter=displayName%20eq%20%22Team%22",
+            Value::Null,
+            None,
+            200,
+        )
+        .await;
+    assert_eq!(list["Resources"], json!([projected]));
+    let remove = patch(json!([{"op":"Remove","path":"members","value":[{"value":u["id"]}]}]));
+    parent = service
+        .request(Method::PATCH, &group_path, remove, None, 200)
+        .await;
+    assert_eq!(
+        parent["members"],
+        json!([{"value":child["id"],"type":"Group"}])
+    );
     let before = state(&commit).await;
-    let invalid=service.request(Method::PATCH,&path(&u,true),patch(json!([{"op":"replace","path":"active","value":false},{"op":"replace","path":"notAnAttribute","value":"identity-canary"}])),Some(version(&u)),400).await;
-    assert_eq!(invalid["scimType"], "invalidPath");
-    assert!(!invalid.to_string().contains("identity-canary"));
+    let enterprise = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User";
+    for (field, item) in [
+        ("roles", json!([{"vlaue":"test"}])),
+        ("addresses", json!([{"streetAdress":"test"}])),
+        ("groups", json!([{"dipslay":"test"}])),
+        (enterprise, json!({"manager":{"dsiplayName":"test"}})),
+    ] {
+        let mut invalid = user("new@example.test");
+        invalid[field] = item.clone();
+        service
+            .request(Method::POST, "/scim/v2/Users", invalid.clone(), None, 400)
+            .await;
+        service
+            .request(Method::PUT, &path(&u, true), invalid, None, 400)
+            .await;
+        for op in [
+            json!({"op":"replace","path":field,"value":item}),
+            json!({"op":"replace","value":{(field):item}}),
+        ] {
+            service
+                .request(
+                    Method::PATCH,
+                    &path(&u, true),
+                    patch(json!([op])),
+                    None,
+                    400,
+                )
+                .await;
+        }
+    }
+    for fields in [
+        json!({"id":"another"}),
+        json!({(format!("{GROUP}:displayName")):"wrong schema"}),
+        json!({"roles[primry eq true].value":"bad filter"}),
+        json!({"roles[primary eq yes].value":"bad boolean"}),
+        json!({r#"roles[display eq "x"][type eq "work"].value"#:"bad filter"}),
+        json!({r#"roles[country eq "CZ"].value"#:"wrong field"}),
+        json!({"actvie":false}),
+        json!({"active":"no"}),
+        json!({"name.givnName":"x"}),
+        json!({"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:typo":"x"}),
+    ] {
+        let change = patch(json!([{"op":"replace","value":fields}]));
+        service
+            .request(Method::PATCH, &path(&u, true), change, None, 400)
+            .await;
+    }
+    for invalid_path in [
+        "notAnAttribute",
+        r#"roles[display eq "bad\N"].value"#,
+        r#"roles[display eq "bad\U0012"].value"#,
+        r#"roles[type eq "work" or primary eq true].display"#,
+        r#"roles[type eq "work" and typo eq "x"].display"#,
+        r#"roles[display eq true].value"#,
+    ] {
+        let change = patch(json!([
+            {"op":"replace","path":"password","value":"identity-canary"},
+            {"op":"replace","path":"active","value":false},
+            {"op":"replace","path":invalid_path,"value":"x"}
+        ]));
+        let invalid = service
+            .request(
+                Method::PATCH,
+                &path(&u, true),
+                change,
+                Some(version(&u)),
+                400,
+            )
+            .await;
+        assert_eq!(invalid["scimType"], "invalidPath");
+        assert!(!invalid.to_string().contains("identity-canary"));
+    }
     assert_eq!(state(&commit).await.identity, before.identity);
     assert_eq!(hit_count(&mut client), 2);
     let noop = service
         .request(
             Method::PATCH,
             &path(&u, true),
-            patch(json!([{"op":"replace","path":"active","value":true}])),
+            patch(json!([
+                {"op":"Replace","path":format!("{USER}:nickName"),"value":"Test"},
+                {"op":"Replace","path":format!("{USER}:password"),"value":"identity-canary"},
+                {"op":"replace","value":{(format!("{USER}:password")):"identity-canary",(format!("{USER}:locale")):"en-US"}},
+                {"op":"replace","value":{"roles":[{"type":"work","value":"User","primary":true,"display":"User"}],"addresses":[{"streetAddress":"Main","postalCode":"123"}],(enterprise):{"manager":{"displayName":"Test","value":"1","$ref":"ref"}}}},
+                {"op":"Replace","path":"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:employeeNumber","value":"Eqpj"},
+                {"op":"Replace","path":"phoneNumbers[type eq \"work\"].value","value":"123"},
+                {"op":"Replace","path":"password","value":"identity-canary"},
+                {"op":"replace","value":{"active":"TrUe","locale":"en-US","password":"identity-canary"}}
+            ])),
             Some(version(&u)),
             200,
         )
@@ -485,12 +624,30 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
         .request(
             Method::PATCH,
             &path(&u, true),
-            patch(json!([{"op":"replace","path":"active","value":false}])),
-            Some(version(&u)),
+            patch(json!([
+                {"op":"Replace","path":format!("{USER}:active"),"value":"False"},
+                {"op":"Replace","path":r#"emails[type eq "work" and primary eq true].value"#,"value":"changed@example.test"},
+                {"op":"Replace","path":format!(r#"{USER}:emails[display eq "Team [EU]"].value"#),"value":"fixture@example.test"},
+                {"op":"Replace","path":r#"roles[type eq "work" and primary eq true].display"#,"value":"Staff"},
+                {"op":"Replace","path":r#"addresses[type eq "work" and primary eq true].region"#,"value":"Québec"},
+                {"op":"Replace","path":"roles[primary eq \"True\"].value","value":"User"},
+                {"op":"Replace","path":"roles[primary eq true].value","value":"User"},
+                {"op":"Replace","path":r#"roles[display eq "Team [EU]"].value"#,"value":"User"},
+                {"op":"Replace","path":r#"roles[display eq "Team \"[EU]\""].type"#,"value":"work"},
+                {"op":"Replace","path":r#"addresses[country eq "CZ"].locality"#,"value":"Brno"},
+                {"op":"Replace","path":r#"addresses[region eq "Québec"].postalCode"#,"value":"G1R"},
+                {"op":"Replace","path":"phoneNumbers[primary eq FALSE].value","value":"123"}
+            ])),
+            None,
             200,
         )
         .await;
-    publish(&commit);
+    assert_eq!(u["active"], false);
+    assert_eq!(u["emails"], body["emails"]);
+    let stored = service
+        .request(Method::GET, &path(&u, true), Value::Null, None, 200)
+        .await;
+    assert_eq!(stored, u);
     assert_eq!(
         fixture_hits(&mut client)["structuredContent"]["code"],
         "authorization_unavailable"
@@ -521,7 +678,22 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
         )
         .await;
     assert_eq!(state(&commit).await.identity, before_replay.identity);
+    let names = patch(
+        json!([{"op":"replace","value":{"name.givenName":"Šárka","name.familyName":"Nová","displayName":"Šárka Nová","urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:employeeNumber":"Aklq"}}]),
+    );
+    u = service
+        .request(Method::PATCH, &path(&u, true), names, None, 200)
+        .await;
+    assert_eq!(u["name"]["givenName"], "Šárka");
+    assert_eq!(u["name"]["familyName"], "Nová");
+    // Okta creates a user with a placeholder password and replaces it with PUT.
     let mut other = user("other@example.test");
+    other["name"] = json!({"givenName":"Test","familyName":"User"});
+    other["displayName"] = json!("Test User");
+    other["externalId"] = json!("external");
+    other["groups"] = json!([]);
+    other["locale"] = json!("en-US");
+    other["password"] = json!("identity-canary");
     other["emails"]
         .as_array_mut()
         .unwrap()
@@ -540,6 +712,47 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
         )
         .await;
     assert_eq!(hit_count(&mut client), 2);
+    assert!(!other.to_string().contains("identity-canary"));
+    let mut replacement = user("other@example.test");
+    replacement["userName"] = json!("renamed");
+    replacement["active"] = json!("TRUE");
+    replacement["locale"] = json!("en-US");
+    replacement["password"] = json!("identity-canary");
+    replacement["urn:ietf:params:scim:schemas:extension:enterprise:2.0:User"] =
+        json!({"department":"Sales"});
+    replacement["emails"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"value":"home@example.test","type":"home"}));
+    other = service
+        .request(Method::PUT, &path(&other, true), replacement, None, 200)
+        .await;
+    assert_eq!(other["userName"], "renamed");
+    assert_eq!(other["active"], true);
+    assert!(other.get("locale").is_none());
+    assert!(!other.to_string().contains("identity-canary"));
+    for (field, mail, expected) in [
+        ("emails.value", "HOME", 1),
+        ("emails[type eq \"work\"].value", "other", 1),
+        ("emails[type eq \"work\"].value", "home", 0),
+    ] {
+        let filter = format!(r#"{field} eq "{mail}@example.test""#);
+        let query =
+            reqwest::Url::parse_with_params("http://localhost", [("filter", filter)]).unwrap();
+        let list = service
+            .request(
+                Method::GET,
+                &format!("/scim/v2/Users?{}", query.query().unwrap()),
+                Value::Null,
+                None,
+                200,
+            )
+            .await;
+        assert_eq!(list["totalResults"], expected);
+        if expected == 1 {
+            assert_eq!(list["Resources"][0], other);
+        }
+    }
     // Reconciliation reads (GET/list only) change no resource and write no
     // new identity generation.
     let identity = state(&commit).await.identity;
@@ -605,7 +818,7 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
     let filtered = service
         .request(
             Method::GET,
-            "/scim/v2/Users?filter=userName%20eq%20%22OTHER@example.test%22",
+            "/scim/v2/Users?filter=userName%20eq%20%22RENAMED%22",
             Value::Null,
             None,
             200,
@@ -653,13 +866,7 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
         .unwrap();
     assert_eq!(too_large.status(), 413);
     service
-        .request(
-            Method::DELETE,
-            &path(&u, true),
-            Value::Null,
-            Some(version(&u)),
-            204,
-        )
+        .request(Method::DELETE, &path(&u, true), Value::Null, None, 204)
         .await;
     publish(&commit);
     assert_eq!(
