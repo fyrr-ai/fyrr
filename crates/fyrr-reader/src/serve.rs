@@ -160,6 +160,8 @@ impl Drop for Admitted {
 /// Account a response until the transport sends it or drops the disconnected body.
 #[derive(Default)]
 pub(crate) struct ResponseClaims {
+    /// The answer before the transport drops its structure. A later error wins.
+    pub(crate) outcome: std::sync::Mutex<crate::metrics::ToolOutcome>,
     admission: std::sync::OnceLock<tokio::sync::OwnedSemaphorePermit>,
     scratch: std::sync::Mutex<Option<Arc<tokio::sync::OwnedSemaphorePermit>>>,
 }

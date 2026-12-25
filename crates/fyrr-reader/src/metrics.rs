@@ -295,6 +295,95 @@ fn router() -> Router {
     )
 }
 
+static TOOL_CALLS: Metric = Metric::counter(
+    "fyrr_reader_tool_calls_total",
+    "Reader tool calls by outcome, counting each query of a batch.",
+);
+
+pub(crate) const TOOLS: [&str; 4] = ["search", "fetch", "aggregate", "list_filters"];
+
+/// Give Prometheus a zero sample before the first call of each kind.
+pub(crate) fn init_tool_calls() {
+    for tool in TOOLS {
+        for outcome in [
+            "with_hits",
+            "without_hit",
+            "incomplete",
+            "refused",
+            "failed",
+        ] {
+            add(&TOOL_CALLS, &[("tool", tool), ("outcome", outcome)], 0);
+        }
+    }
+}
+
+/// Only a complete answer can say that a query returned no hits.
+#[derive(Clone, Copy, Default)]
+pub(crate) enum ToolOutcome {
+    /// Number of queries that found at least one match.
+    Complete(u32),
+    Incomplete,
+    #[default]
+    Refused,
+    Failed,
+}
+
+impl ToolOutcome {
+    pub(crate) fn error(code: fyrr_core::mcp::ErrorCode) -> Self {
+        use fyrr_core::mcp::ErrorCode::*;
+        match code {
+            InvalidArgument
+            | AuthorizationUnavailable
+            | RateLimited
+            | StaleCursor
+            | ScanLimitExceeded
+            | Busy => Self::Refused,
+            StorageUnavailable
+            | IncompatibleIndex
+            | DeadlineExceeded
+            | Cancelled
+            | EmbeddingProviderRefused => Self::Failed,
+        }
+    }
+
+    pub(crate) fn search(
+        output: &fyrr_core::mcp::SearchOutput,
+        ranked_hits: Option<u32>,
+        reader_live: bool,
+    ) -> Self {
+        // Empty selections and text-only readers can report dense degradation
+        // on the wire even though no embedding request was needed.
+        let dense_expected = reader_live && ranked_hits.is_some();
+        let degraded = output
+            .metadata
+            .degraded
+            .iter()
+            .any(|lane| *lane != fyrr_core::mcp::Lane::Dense || dense_expected);
+        if output.truncated.is_some() || degraded {
+            return Self::Incomplete;
+        }
+        Self::Complete(ranked_hits.unwrap_or_else(|| u32::from(!output.hits.is_empty())))
+    }
+
+    pub(crate) fn record(self, tool: &'static str, queries: usize) {
+        let count = |outcome, n| {
+            if n > 0 {
+                add(&TOOL_CALLS, &[("tool", tool), ("outcome", outcome)], n);
+            }
+        };
+        let total = queries as i64;
+        match self {
+            Self::Complete(hits) => {
+                count("with_hits", i64::from(hits));
+                count("without_hit", total - i64::from(hits));
+            }
+            Self::Incomplete => count("incomplete", total),
+            Self::Refused => count("refused", total),
+            Self::Failed => count("failed", total),
+        }
+    }
+}
+
 pub(crate) static HTTP_REQUESTS: Metric = Metric::histogram(
     "fyrr_reader_http_request_duration_seconds",
     "HTTP requests by route and status code, with their latency.",

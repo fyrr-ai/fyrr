@@ -242,7 +242,13 @@ impl ServerHandler for McpService {
                             None,
                         ));
                     }
-                    Err(code) => return tool_response(format_error(self.mcp_format, code, None)),
+                    Err(code) => {
+                        if let Some(claims) = prepared::<Arc<ResponseClaims>>(&context.extensions) {
+                            *crate::sync::lock(&claims.outcome) =
+                                crate::metrics::ToolOutcome::error(code.mcp_code());
+                        }
+                        return tool_response(format_error(self.mcp_format, code, None));
+                    }
                 };
                 (admitted, timing)
             }
@@ -254,6 +260,12 @@ impl ServerHandler for McpService {
         };
         let tool = call.name();
         let access = subject.map_or(RequestAccess::Stdio, RequestAccess::Authenticated);
+        // MCP returns tool errors inside HTTP 200, even after a worker built an answer.
+        let failed = |code: &ReaderError| {
+            *crate::sync::lock(&admitted.claims.outcome) =
+                crate::metrics::ToolOutcome::error(code.mcp_code());
+            code.log_if_renamed(tool);
+        };
         let result = match self.mcp_format {
             format @ (fyrr_core::config::McpFormat::Structured
             | fyrr_core::config::McpFormat::Chatgpt) => {
@@ -261,12 +273,18 @@ impl ServerHandler for McpService {
                     .run(call, access, timing, admitted.claims.clone(), false, |tx| {
                         Reply::Mcp(tx, id_bytes)
                     })
-                    .await;
-                if let Err(code) = answer {
-                    code.log_if_renamed(tool);
-                }
+                    .await
+                    .inspect_err(failed);
                 if format == fyrr_core::config::McpFormat::Chatgpt {
-                    chatgpt::tool_result(tool, answer, self.max_response_bytes)
+                    let result = chatgpt::tool_result(tool, answer, self.max_response_bytes);
+                    // ChatGPT refuses an empty fetch as an unknown id.
+                    if tool == "fetch" && result.is_error == Some(true) {
+                        let mut outcome = crate::sync::lock(&admitted.claims.outcome);
+                        if matches!(*outcome, crate::metrics::ToolOutcome::Complete(0)) {
+                            *outcome = crate::metrics::ToolOutcome::Refused;
+                        }
+                    }
+                    result
                 } else {
                     tool_result(answer)
                 }
@@ -276,10 +294,8 @@ impl ServerHandler for McpService {
                     .run(call, access, timing, admitted.claims.clone(), false, |tx| {
                         Reply::McpCompact(tx, id_bytes)
                     })
-                    .await;
-                if let Err(code) = answer {
-                    code.log_if_renamed(tool);
-                }
+                    .await
+                    .inspect_err(failed);
                 compact::tool_result(answer)
             }
         };

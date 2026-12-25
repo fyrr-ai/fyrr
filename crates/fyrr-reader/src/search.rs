@@ -256,6 +256,9 @@ impl PublicationResources {
 pub(crate) struct RequestState {
     pub(crate) public: bool,
     pub(crate) admission_build_us: u64,
+    /// Nonempty rankings before deduplication or fusion. Listings and empty
+    /// selections skip ranking entirely.
+    pub(crate) ranked_hits: Option<u32>,
     pub(crate) filter: Option<FilterSelection>,
     pub(crate) response_claim: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     pub(crate) execution_slot: Option<Arc<crate::sync::ExecutionSlot>>,
