@@ -221,8 +221,9 @@ def test_search_retries_a_page_whose_synced_copy_left_a_child_for_later(
     assert partial == ["done"]
 
 
-def test_a_second_read_of_a_synced_copy_still_leaves_its_child_for_retry(
-    notion: FakeNotion, index: Index
+@pytest.mark.parametrize("remove_copy", [False, True])
+def test_a_second_read_defers_the_parent_only_if_the_synced_copy_remains(
+    notion: FakeNotion, index: Index, remove_copy: bool
 ) -> None:
     notion.page("q", "root", blocks=_note("Q."))
     notion.page("parent", "q", blocks=_copy_above_original())
@@ -233,15 +234,21 @@ def test_a_second_read_of_a_synced_copy_still_leaves_its_child_for_retry(
     notion.hidden.update(map(ident, ("root", "inner")))
     notion.page("q", blocks=_note("Edited Q."))
     # Search finds q first. Edit parent during that walk, before its own search hint.
+    blocks = _copy_above_original()[1:] if remove_copy else None
     notion.after(
-        lambda path, _: path == f"/v1/blocks/{ident('parent')}/children",
-        lambda: notion.page("parent", title="Edited again"),
+        lambda path, _: path == f"/v1/blocks/{ident('parent/original')}/children",
+        lambda: notion.page("parent", title="Edited again", blocks=blocks),
     )
     path = f"/v1/blocks/{ident('x')}/children"
     notion.fail(lambda url, _: url == path, 503, times=RetryPolicy.attempts)
     with pytest.raises(ApiError):
         index.sync()
-    assert sorted(index.sync()) == ["inner", "parent", "x"]
+    if remove_copy:
+        assert sorted(index.batches[-1]) == ["inner", "parent"]
+        assert index.batches[-1]["parent"]["metadata"]["title"] == "Edited again"
+        assert list(index.sync()) == ["x"]
+    else:
+        assert sorted(index.sync()) == ["inner", "parent", "x"]
 
 
 def test_a_failing_child_leaves_search_free_to_find_newer_edits(
