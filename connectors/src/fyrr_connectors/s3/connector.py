@@ -13,7 +13,7 @@ from botocore.credentials import Credentials
 from requests import PreparedRequest
 
 from .. import _http
-from .._delegated import DelegatedSnapshot
+from .._delegated import DelegatedSnapshot, ProfileDeniedError
 from .._files import FORMATS, require_documents
 from .._snapshot import File
 from .._snapshot_http import client
@@ -46,6 +46,8 @@ def _download(api, path, *, _retry, **kwargs):
     with api.session.get(
         api.origin + path, timeout=(10, 30), stream=True, allow_redirects=False, **kwargs
     ) as response:
+        if response.status_code in (401, 403, 404):
+            raise ProfileDeniedError("http_failure", response.status_code)
         if response.status_code != 200:
             return _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE)
         headers = response.headers
@@ -129,6 +131,7 @@ def _read(api, path: str, etag: str, size: int) -> bytes:
 class S3(DelegatedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
+    _denial = ProfileDeniedError
 
     def documents(self) -> Iterator[File]:
         scope = self.context.scope

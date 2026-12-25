@@ -220,8 +220,8 @@ With five profiles, a permissions run and a members run together read the source
 quota, choose longer intervals or a smaller scope.
 
 On S3 and Nextcloud (needs v0.3.0), content sync skips unchanged indexed files.
-Permissions and members runs still download each file as each reader in both
-passes to check that the reader gets the indexed bytes. With five profiles,
+Permissions and members runs still download each current indexed file as each
+reader in both passes to check that the reader gets the indexed bytes. With five profiles,
 the two runs together list the source 24 times and download a file that all
 five can read 20 times. The daily `reconcile` run reads unchanged indexed files once
 to find those that no longer contain text. It checks the listing twice.

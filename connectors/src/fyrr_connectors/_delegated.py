@@ -27,7 +27,19 @@ def anonymous_access(source: SyncedSnapshot) -> dict[str, Grant]:
     return {root: Grant(revision, readers) for root, revision in visible.items()}
 
 
+class ProfileDeniedError(ValueError):
+    """The service explicitly refused a read or hid the resource."""
+
+    def __init__(self, code: str, status: int):
+        super().__init__(code)
+        self.status = status
+
+
 class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
+    # Sources whose primary walk skips downloads must distinguish an explicit
+    # denial from a failed scan. Only a profile may see an outage or hit a cap.
+    _denial: type[ValueError] = ValueError
+
     def _delegate(self, profile: Principal) -> Self:
         primary = self.context.settings
         # Never let a profile inherit the primary account's credentials.
@@ -53,19 +65,19 @@ class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
         visible = set()
         # A failed page or personal download invalidates all results for this profile.
         for doc in delegate._scan(set()):
-            if isinstance(doc, File) and not doc.legacy(current.get(doc.root_id, "")):
+            if doc.root_id not in current:
+                continue
+            if isinstance(doc, File) and not doc.legacy(current[doc.root_id]):
                 data = doc.download(limits.document_max_bytes)
                 if data is None:
                     continue
                 revision = doc.revision(data, (), limits)
-            elif doc.root_id in current:
+            else:
                 change = delegate._document_change(doc, legacy=True)
                 if change is None:
                     continue
                 revision = change.source_revision
-            else:
-                continue
-            if current.get(doc.root_id) == revision:
+            if current[doc.root_id] == revision:
                 visible.add(doc.root_id)
         return visible
 
@@ -100,7 +112,7 @@ class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
         for profile in configured:
             try:
                 visible = self._visible(profile, current)
-            except ValueError:
+            except self._denial:
                 continue
             reader = self._reader(profile)
             for root in visible:

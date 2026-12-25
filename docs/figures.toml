@@ -1779,7 +1779,10 @@ texts = [
 
 [[limit]]
 doc = "docs/connectors/nextcloud.md"
-texts = ["A file over 16 MiB or `writer.document_max_bytes`"]
+texts = [
+  "The listing must fit in 16 MiB",
+  "A file over 16 MiB or `writer.document_max_bytes`",
+]
 
 [[limit]]
 doc = "docs/connectors/onedrive.md"

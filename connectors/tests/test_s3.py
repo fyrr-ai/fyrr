@@ -79,7 +79,7 @@ def s3(monkeypatch):
         yield run, replies, calls, settings
 
 
-def _fixed(settings, known, readers=("grp:testkit",)):
+def _fixed(settings, known, readers=("grp:testkit",), **limits):
     source = dict(
         source_id="docs",
         provider="s3",
@@ -87,7 +87,7 @@ def _fixed(settings, known, readers=("grp:testkit",)):
         scope=SCOPE,
         permissions="fixed",
         readers=readers,
-        limits=asdict(testkit.DEFAULT_LIMITS),
+        limits={**asdict(testkit.DEFAULT_LIMITS), **limits},
     )
     pages = iter([list(known.items())])
     return runtime.open_connector(source, revision_view=(None, lambda: next(pages, [])))
@@ -119,6 +119,20 @@ def test_signed_scan(s3, monkeypatch):
     calls.clear()
     assert not list(_fixed(settings, known).content(None))
     assert [path for path, _ in calls] == [LIST, NEXT]
+    for field in ("document_max_bytes", "max_bytes"):
+        limits = {field: getattr(testkit.DEFAULT_LIMITS, field) - 1}
+        calls.clear()
+        [row] = next(_fixed(settings, known, **limits).content(None)).changes.to_pylist()
+        assert row["source_revision"] != change["source_revision"]
+        assert [path for path, _ in calls] == [LIST, NEXT, GET]
+
+    # A bad size in the listing cannot turn an indexed object into a deletion.
+    empty = LAST.replace(f"<Size>{len(BODY)}", "<Size>0")
+    replies[NEXT] = (200, empty.encode(), {})
+    with pytest.raises(ValueError, match="s3_object_changed"):
+        list(_fixed(settings, known).content(None))
+
+    replies[NEXT] = (200, LAST.encode(), {})
     for readers, version in (
         (("grp:other",), _snapshot.EXTRACTION_VERSION),
         (("grp:testkit",), "next"),
@@ -129,12 +143,6 @@ def test_signed_scan(s3, monkeypatch):
         assert row["source_revision"] != change["source_revision"]
         assert row["readers"] == list(readers)
         assert [path for path, _ in calls] == [LIST, NEXT, GET]
-
-    # A bad size in the listing cannot turn an indexed object into a deletion.
-    empty = LAST.replace(f"<Size>{len(BODY)}", "<Size>0")
-    replies[NEXT] = (200, empty.encode(), {})
-    with pytest.raises(ValueError, match="s3_object_changed"):
-        list(_fixed(settings, known).content(None))
 
     replies[NEXT] = (200, LAST.replace(".MD", ".txt").encode(), {})
     replies[GET.replace(".MD", ".txt")] = replies.pop(GET)
@@ -280,7 +288,7 @@ def test_reader_revisions(s3, monkeypatch):
         scope=SCOPE,
         limits=asdict(testkit.DEFAULT_LIMITS),
     )
-    # A failed second page invalidates the first object for this reader.
+    # Each account lists two pages and can have a different view of the second.
     replies[LIST] = (
         200,
         FIRST.replace("skip.pdf", "skip.txt").replace("Size>0", "Size>1").encode(),
@@ -342,8 +350,24 @@ def test_reader_revisions(s3, monkeypatch):
     assert row["root_id"] == two
     assert [path for path, _ in calls] == [LIST, NEXT, GET]
 
+    view("alice", "new")
+    with monkeypatch.context() as patch:
+        # The primary lists both pages. A profile exhausts the budget on its second GET.
+        patch.setattr(_http, "MAX_PAGES", 3)
+        with pytest.raises(ValueError, match="invalid_page"):
+            next(scan("new").permissions(None))
+    with monkeypatch.context() as patch:
+        patch.setattr(_http.time, "sleep", lambda wait: None)
+        for status, error in ((500, "transient_failure"), (429, "rate_header_invalid")):
+            replies["alice", GET] = (status, b"", {})
+            with pytest.raises(ValueError, match=error):
+                next(scan("new").permissions(None))
+    view("alice", "broken")
+    with pytest.raises(ValueError, match="s3_xml_invalid"):
+        next(scan("new").members(None))
+
     view("bob", "old")
-    for indexed, current, alice in product(revisions, revisions, ("old", "new", "broken")):
+    for indexed, current, alice in product(revisions, revisions, revisions):
         view(primary, current)
         view("alice", alice)
         [batch] = scan(indexed).permissions(None)
@@ -352,11 +376,12 @@ def test_reader_revisions(s3, monkeypatch):
             expected = tuple(
                 f"usr:profile:docs:{user}"
                 for user, version in (("alice", alice), ("bob", "old"))
-                if version != "broken" and (grant.root_id == one or indexed == current == version)
+                if grant.root_id == one or indexed == current == version
             )
             assert grant.readers == expected
             proof = f"fyrr:proof:v1:{revisions[indexed][grant.root_id]}:"
             assert grant.permission_revision.startswith(proof) == bool(expected)
+    replies["alice", NEXT] = (403, b"", {})
     assert [user.id for user in next(scan("new").members(None)).users] == ["profile:docs:bob"]
     for _, headers in calls:
         is_primary = "Credential=synthetic-KEY/" in headers["Authorization"]

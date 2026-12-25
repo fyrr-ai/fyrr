@@ -59,6 +59,11 @@ Set `include_documents = true` under `[sources.scope]` and install the extra
 
 ## Limits
 
+- With `permissions = "sync"`, each account has 10,000 requests per source in each
+  permissions pass. One folder listing leaves room for 9,999 downloads, fewer with
+  retries. The listing must fit in 16 MiB and 200,000 XML elements.
+  If the limit is reached before the pass finishes or the service fails, the run stops
+  and the last published permissions stay in effect.
 - A file that changes while it is read stops the scan, and so does one that the account
   cannot open. The next run tries again.
 - A file over 16 MiB or `writer.document_max_bytes` goes into quarantine and is not downloaded.

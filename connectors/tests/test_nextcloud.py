@@ -9,9 +9,9 @@ from xml.etree import ElementTree as ET
 
 import pytest
 from documents import pdf, word
-from fake_http import JsonHandler, Serving
+from fake_http import JsonHandler, Serving, WorldAdapter
 
-from fyrr_connectors import runtime, testkit
+from fyrr_connectors import _http, runtime, testkit
 from fyrr_connectors.config import ConfigError
 from fyrr_connectors.nextcloud.config import Scope, Settings
 
@@ -346,7 +346,7 @@ def test_shared_file_at_reader_path(dav, monkeypatch):
             dict(listing, entries=listing["entries"].replace("v1", "v2")),
             dict(download, headers={"ETag": '"v2"'}),
         ),
-        "partial": (dict(listing, entries=ROOT + FILE), download),
+        "denied": (dict(listing, status=404), download),
         "renamed": (
             dict(listing, entries=listing["entries"].replace(PATH, BASE + "new.txt")),
             download,
@@ -391,6 +391,15 @@ def test_shared_file_at_reader_path(dav, monkeypatch):
     views["bob"] = (listing, dict(download, status=403))
     assert next(scan("old").permissions(None)).documents[0].readers == ("usr:profile:docs:eve",)
 
+    views["bob"] = states["different"]
+    calls.clear()
+    [grant] = next(scan("old").permissions(None)).documents
+    assert grant.readers == ("usr:profile:docs:eve",)
+    assert [tag for _, tag, _ in calls] == ["1", "1", "1", ETAG] * 2
+    views["bob"] = (listing, dict(download, body=BODY[:-1]))
+    with pytest.raises(ValueError, match="nextcloud_file_changed"):
+        next(scan("old").permissions(None))
+
     for indexed, primary, bob, eve in product(revisions, revisions, states, states):
         views.update(alice=states[primary], bob=states[bob], eve=states[eve])
         [grant] = next(scan(indexed).permissions(None)).documents
@@ -406,9 +415,13 @@ def test_shared_file_at_reader_path(dav, monkeypatch):
         user = path.split("/")[4]
         password = "synthetic" if user == "alice" else user + "-secret"
         assert auth == "Basic " + b64encode(f"{user}:{password}".encode()).decode()
-    views.update(bob=states["new"], eve=states["partial"])
+    views.update(bob=states["new"], eve=states["denied"])
     assert [user.id for user in next(scan("new").members(None)).users] == ["profile:docs:bob"]
-    views["alice"] = states["partial"]
+    partial = (dict(listing, entries=ROOT + FILE), download)
+    views["eve"] = partial
+    with pytest.raises(ValueError, match="nextcloud_listing_incomplete"):
+        next(scan("new").permissions(None))
+    views["alice"] = partial
     with pytest.raises(ValueError, match="nextcloud_listing_incomplete"):
         next(scan("new").permissions(None))
     calls.clear()
@@ -425,3 +438,53 @@ def test_shared_file_at_reader_path(dav, monkeypatch):
     with pytest.raises(ConfigError, match="duplicate user ID"):
         scan("new")
     assert not calls
+
+
+def test_resume_past_request_limit(dav, monkeypatch):
+    *_, settings, _ = dav
+    count = _http.MAX_PAGES + 1
+    listing = (
+        '<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" '
+        'xmlns:nc="http://nextcloud.org/ns">'
+        + response(BASE, 1, (count, 0))
+        + "".join(response(BASE + f"{n}.txt", n + 2) for n in range(count))
+        + "</d:multistatus>"
+    ).encode()
+    reads = []
+
+    def answer(request):
+        if request.method == "PROPFIND":
+            return 207, listing, {}
+        reads.append(request.url)
+        return 200, BODY, {"ETag": ETAG}
+
+    session = _http.session()
+    session.mount(settings["api_endpoint"], WorldAdapter(answer))
+    monkeypatch.setattr(_http, "session", lambda headers: session)
+    source = dict(
+        source_id="docs",
+        provider="nextcloud",
+        settings=settings,
+        scope={"folder": FOLDER},
+        permissions="fixed",
+        readers=["grp:testkit"],
+        limits=asdict(testkit.DEFAULT_LIMITS),
+    )
+    known = {}
+    cursor = None
+
+    def sync():
+        nonlocal cursor
+        pages = iter([list(known.items())])
+        scan = runtime.open_connector(source, revision_view=(None, lambda: next(pages, [])))
+        for batch in scan.content(cursor):
+            cursor = batch.cursor
+            known.update(
+                (row["root_id"], row["source_revision"]) for row in batch.changes.to_pylist()
+            )
+
+    with pytest.raises(ValueError, match="invalid_page"):
+        sync()
+    assert len(known) == len(reads) == _http.MAX_PAGES - 1
+    sync()
+    assert len(known) == len(set(reads)) == len(reads) == count
