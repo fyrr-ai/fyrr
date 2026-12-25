@@ -350,6 +350,10 @@ class Slack(Connector[Settings, Scope]):
 
         def windows():
             for item in build(messages, own, self._rendered, waiting):
+                parent = item.messages[0].ts
+                if parent in waiting and ledger.get(item.start) != [parent, parent]:
+                    # The old window also held messages that have moved or disappeared.
+                    self.split.add(root(self.identity.workspace, channel.id, "window", item.start))
                 built[item.start] = item.end
                 ledger[item.start] = [item.start, item.end]
                 make = partial(self._change, channel, "window", item.start, item.messages)
@@ -662,6 +666,7 @@ class Slack(Connector[Settings, Scope]):
 
     def content(self, cursor):
         self._open(cursor)
+        self.split: set[str] = set()
         self.state.seen = self.note
         # A channel can disappear during the scan. Use one cursor format
         # throughout the run, even if the remaining count falls to 64.
@@ -771,6 +776,11 @@ class Slack(Connector[Settings, Scope]):
             # Keep the window until a later read sees the replacement's revision.
             if targets & bad or targets - acknowledged:
                 return
+            if change.root_id in self.split and change.root_id in self.known:
+                self.split.remove(change.root_id)
+                # Retire the mixed window in a separate batch. The parent can be refused.
+                yield from take(Delete(root_id=change.root_id, source_revision="empty"))
+                yield flush()
             if pending and over():
                 yield flush()
             identity = change.root_id.split(":")[2]

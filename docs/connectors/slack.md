@@ -80,8 +80,8 @@ a document's metadata when the connector reads that document again.
 A single message says little, so fyrr keeps related messages together:
 
 - **A conversation** is a run of messages outside threads, without a gap of more than 5
-  minutes and with up to 16 KiB of text. Once published, it keeps its bounds, unless an edit
-  makes it too long.
+  minutes and with up to 16 KiB of text. Once published, it keeps its bounds unless an edit
+  makes it too long or a message starts a thread.
 - **A thread** is its first message with all the replies.
 
 Every message has its author, its time and a link to it. Messages such as "joined the channel"
@@ -126,8 +126,13 @@ workspace.
 A message is *recent* when it belongs to the newest conversation of its channel, or came
 at most an hour before the last sync.
 
-If the embedding service refuses an edit to a message outside a thread, the conversation
-keeps its last good version until you edit that message again (needs v0.3.0).
+When a published message gets its first reply, fyrr gives it a conversation of its own
+until a sync sees the published thread (needs v0.3.0). If the embedding service refuses
+only the reply, the original message stays searchable. If it refuses the original message,
+the other messages can still change or disappear.
+
+Outside a thread, a refused edit keeps the last good version of the whole conversation,
+including the other messages, until you edit that message again (needs v0.3.0).
 
 ### The first sync
 

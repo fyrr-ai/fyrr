@@ -656,6 +656,35 @@ def test_a_waiting_parent_does_not_quarantine_its_neighbors(slack, slack_index, 
     assert "Removed." not in visible
 
 
+@pytest.mark.parametrize(
+    "messages",
+    [
+        ("Question.", "Removed.", "Old."),
+        ("Removed.", "Question.", "Old."),
+        ("Question.", "Removed."),
+    ],
+)
+@pytest.mark.parametrize("reason", ["refused", "oversized"])
+def test_a_refused_parent_reusing_a_window_retires_its_old_messages(
+    slack, slack_index, messages, reason
+):
+    stamps = {text: slack.post(text=text)["ts"] for text in messages}
+    slack_index.sync()
+    slack.remove("C001", stamps["Removed."])
+    if "Old." in stamps:
+        slack.edit("C001", stamps["Old."], "Updated.")
+    parent = stamps["Question."]
+    if reason == "oversized":
+        slack_index.limits = replace(slack_index.limits, document_max_bytes=16 * 1024)
+        slack.edit("C001", parent, "x" * 20_000)
+    else:
+        slack.edit("C001", parent, "Edited.")
+        slack_index.refused.add("Edited.")
+    slack.post(text="Reply.", thread=parent)
+    slack_index.sync()
+    assert bodies(slack_index.published) == ("Updated." if "Old." in stamps else "")
+
+
 def test_a_thread_with_an_invalid_reply_is_read_until_it_is_valid(slack, slack_index):
     slack.post(text="First.")
     parent = slack.post(text="Question.")["ts"]
