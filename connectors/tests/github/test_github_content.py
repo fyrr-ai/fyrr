@@ -426,11 +426,12 @@ def test_display_values_are_fitted_and_the_sync_continues(github, index, fields,
 
 def test_markdown_headings_are_fitted(github, index):
     distinct = {
+        "κόσμος.md": "# ΚΌΣΜΟΣ",
         "Füße.md": "# FÜSSE",
         "Straßenbahn.md": "# STRASSENBAHN",
         "Über.md": '---\ntitle: "\\u00dcber"\n---\nBody.',
-        "Kočka.md": '---\ntitle: "Ko\\u010dka"\n---\nBody.',
-        "Escaped.md": '---\ntitle: "\\u0045scaped"\n---\nBody.',
+        "Kočka.md": '---\ntitle: "Ko\\u010dka"\ntitle_slug: KočkaTest\n---\nBody.',
+        "Escaped.md": '---\ntitle: "\\u0045scaped" # EscapedExample\n---\nBody.',
     }
     github.branch(
         1,
@@ -447,8 +448,9 @@ def test_markdown_headings_are_fitted(github, index):
         },
     )
     changes = index.sync()
-    for path, body in distinct.items():
-        assert changes[file_root(path)]["sections"][0]["text"] == f"{path}\n\n{body}"
+    assert {path: changes[file_root(path)]["sections"][0]["text"] for path in distinct} == {
+        path: f"{path}\n\n{body}" for path, body in distinct.items()
+    }
     for path, title, body in (("title.md", "Title", "Body"), ("text.markdown", "Přehled", "Text")):
         (section,) = index.published[file_root(path)]["sections"]
         prefix = "" if path == "title.md" else f"{path}\n\n"

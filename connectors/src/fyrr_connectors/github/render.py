@@ -13,7 +13,7 @@ from urllib.parse import quote
 
 from .. import markdown
 from ..arrow import Location, Metadata, Section
-from ..local_files import _frontmatter
+from ..local_files import _FRONTMATTER_TITLE, _frontmatter, _strip_inline_comment
 from ..validate import MAX_LABELS, MAX_METADATA_VALUE_BYTES
 from .client import instant
 from .feeds import ConversationRef, Repository
@@ -187,11 +187,27 @@ def conversation(
     )
 
 
+def _literal_title(lines: list[str], title: str) -> bool:
+    """Compare the raw title scalar, excluding YAML comments and other keys."""
+    for line in lines:
+        if match := _FRONTMATTER_TITLE.match(line):
+            raw = match[1].strip()
+            if raw.startswith(("'", '"')):
+                raw = raw[1:].partition(raw[0])[0].strip()
+            else:
+                raw = _strip_inline_comment(raw)
+            if raw == title:
+                return True
+    return False
+
+
 def _path_prefix(path: PurePosixPath, title: str | None, first_line: str) -> str:
     """Keep the directory searchable when Markdown already names the file."""
 
     def words(value: str) -> str:
-        return re.sub(r"[\s_-]+", " ", value.lower()).strip()
+        # The tokenizer lowercases one character at a time, even for Greek final sigma.
+        lower = "".join(c.lower() for c in value)
+        return re.sub(r"[\s_-]+", " ", lower).strip()
 
     labels = {words(title or ""), words(first_line)} - {""}
     if words(str(path)) in labels or words(str(path).removesuffix(path.suffix)) in labels:
@@ -210,12 +226,7 @@ def file_sections(path: str, source: str, limit: int) -> list[Section]:
     split = name.suffix.lower() in MARKDOWN
     lines = source.removeprefix("\ufeff").splitlines()
     document_title, body_start = _frontmatter(lines)[:2] if split else (None, 0)
-    # Search sees the YAML as written, not the decoded value of an escape.
-    if document_title and not any(
-        document_title in line.partition(":")[2]
-        for line in lines[1:body_start]
-        if line.startswith("title")
-    ):
+    if document_title and not _literal_title(lines[1:body_start], document_title):
         document_title = None
     first_line = ""
 
