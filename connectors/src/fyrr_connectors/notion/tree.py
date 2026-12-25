@@ -113,11 +113,17 @@ class Tree:
         #: The root pages that exist and are not trashed.
         self.roots: frozenset[str] = frozenset()
         self._parents: dict[str, tuple[str, str] | None] = {}
+        #: A cached 403 or 404 differs from a known parent outside the roots.
+        self._missing_parents: set[str] = set()
         self.ancestors: set[str] = set()
         #: The pages and databases beneath a synced original that only a copy of it,
         #: shown before it on the same page, reached: the walk passes them by as
         #: seen. By ID, in the order they were met.
         self.copied: dict[str, Ref] = {}
+        #: Parents with deferred or missing children until a complete render.
+        self.incomplete: set[str] = set()
+        #: A missing lookup can end a branch without yielding another visit.
+        self.on_missing: Callable[[], None] = lambda: None
         #: The pages read for `copied`.
         self.shown: set[str] = set()
         self._nodes = 0
@@ -134,6 +140,7 @@ class Tree:
         except ApiError as error:
             if not error.missing:
                 raise
+            self.on_missing()
             return None
         if page.get("object") != "page" or ident(page.get("id")) != page_id:
             raise ValueError("notion_response_invalid")
@@ -148,6 +155,8 @@ class Tree:
         and the pages and databases beneath the page are returned in document
         order. A nested block list that is gone is left out; the page's own
         list, and any other failure, raises."""
+        # A missing nested list can hide both text and child pages.
+        complete = text is not None
         children: list[Ref] = []
         seen = {page_id}
         #: What a synced copy on this page showed, by the original it shows.
@@ -161,6 +170,8 @@ class Tree:
             except ApiError as error:
                 if len(levels) == 1 or not error.missing:
                     raise
+                complete = False
+                self.incomplete.add(page_id)
                 block = None
             if block is None:
                 levels.pop()
@@ -188,6 +199,8 @@ class Tree:
                 # The original, after a copy showed its blocks: they are seen.
                 for ref in shown.pop(block_id, ()):
                     self.copied.setdefault(ref.id, ref)
+                    self.incomplete.add(page_id)
+                    complete = False
             if text is not None:
                 text.block(indent, block)
             if block.get("has_children") is True:
@@ -203,6 +216,8 @@ class Tree:
                     inner = _original(source) if copy else origin
                     nested = self._blocks(block_id)
                     levels.append((nested, indent + (kind in NESTING), owns, inner))
+        if complete:
+            self.incomplete.discard(page_id)
         return children
 
     def _row(self, row: Mapping[str, Any], at: datetime) -> Ref | None:
@@ -221,6 +236,7 @@ class Tree:
             except ApiError as error:
                 if not error.missing:
                     raise
+                self.on_missing()
                 return None
         if trashed(row):
             return None
@@ -238,6 +254,7 @@ class Tree:
         except ApiError as error:
             if not error.missing:
                 raise
+            self.on_missing()
             return
         if database.get("object") != "database" or ident(database.get("id")) != database_id:
             raise ValueError("notion_response_invalid")
@@ -260,15 +277,19 @@ class Tree:
             except ApiError as error:
                 if not error.missing:
                     raise
+                self.on_missing()
 
     def learn(self, page: Mapping[str, Any]) -> None:
         """Take a page's parent from its current resource: it is newer than
         what an earlier look at that page gave."""
-        self._parents[ident(page.get("id"))] = _parent(page)
+        node = ident(page.get("id"))
+        self._missing_parents.discard(node)
+        self._parents[node] = _parent(page)
 
     def refresh(self) -> None:
         """Catch-up/negative checks must not reuse a pre-move parent chain."""
         self._parents.clear()
+        self._missing_parents.clear()
 
     def scope(self, ref: Ref) -> str | None:
         """Validate the fetched parent against the one that queued the page."""
@@ -294,9 +315,12 @@ class Tree:
                 except ApiError as error:
                     if not error.missing and (error.transient or error.status != 403):
                         raise
+                    self._missing_parents.add(node)
                     self._parents[node] = None
             parent = self._parents[node]
             if parent is None:
+                if node in self._missing_parents:
+                    self.on_missing()
                 return None
             endpoint, node = parent
         return None
@@ -307,6 +331,7 @@ class Tree:
         resume: Sequence[str] = (),
         done: Callable[[Ref, tuple[str, ...]], bool] = lambda _ref, _batch: True,
         visited: set[str] | None = None,
+        unfinished: list[str] | None = None,
     ) -> Iterator[Visit]:
         """Depth-first from `start`, a page before what lies beneath it; a
         database is passed through to its rows. `resume` is the path of the
@@ -321,9 +346,14 @@ class Tree:
         visited = set() if visited is None else visited
         #: Databases walked but for their `done` rows.
         rechecked: set[str] = set()
+        # Keep any search parent across its separate child walks.
+        base = len(unfinished) if unfinished is not None else 0
         levels = [_Level(lambda: iter([[start]]), (), resume[0] if resume else None)]
         while levels:
             level = levels[-1]
+            # A sibling database can fail before the next page is yielded.
+            if unfinished is not None:
+                unfinished[base:] = level.path
             if not level.left:
                 refs = next(level.lists, None)
                 if refs is not None:

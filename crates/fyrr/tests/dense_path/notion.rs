@@ -161,9 +161,8 @@ async fn notion_content_changes_quarantine_and_reconcile_on_storage() {
     let notes = fake.page(&root, "notes", "plan", "fixture document 2");
     let late = fake.page(&root, "late", "root", "fixture document 3");
 
-    // The first sync fails at the last page, with `notes` read but not yet
-    // handed over. What was acknowledged stays, and the next run continues
-    // behind it: the cursor follows the envelopes.
+    // The last page fails. The writer still receives the pending notes
+    // and only the last page needs embedding on retry.
     fake.server.call(
         "fail",
         json!({"match": {"path": format!("/blocks/{late}/children$")},
@@ -177,14 +176,11 @@ async fn notion_content_changes_quarantine_and_reconcile_on_storage() {
     publish(&commit);
     assert_eq!(
         source_roots(&worker, "notion").await,
-        sorted(vec![early.clone(), plan.clone()])
+        sorted(vec![early.clone(), plan.clone(), notes.clone()])
     );
     assert_eq!(fake.reads(&early), 1);
     let report = synced(&worker, &fake, &["--kind", "content"]);
-    assert_eq!(
-        report["paid_calls"], 2,
-        "only the two novel document inputs are embedded"
-    );
+    assert_eq!(report["paid_calls"], 1);
     publish(&commit);
     assert_eq!(
         source_roots(&worker, "notion").await,

@@ -42,7 +42,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - If a scan fails, `writer sync` keeps the documents already read and
   checked, even when they fill only part of a batch. This applies to
   snapshot connectors such as web, S3 and SMB, to local files, GitHub,
-  Google Drive and Slack. The run still reports the error.
+  Google Drive, Notion and Slack. The run still reports the error.
 - The Linux downloads of `fyrr` and `fyrr-reader` now target glibc 2.34 for
   Ubuntu 22.04, Debian 12 and Rocky Linux 9.
 - A `local-files` folder that is suddenly empty, such as the mount point of an

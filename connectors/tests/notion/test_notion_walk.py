@@ -124,6 +124,236 @@ def test_a_deep_walk_keeps_a_bounded_path(
     assert len(index.published()) == 6
 
 
+@pytest.mark.parametrize("first", [True, False])
+def test_a_failed_walk_retries_the_parent_and_its_unlisted_children(
+    notion: FakeNotion, index: Index, first: bool
+) -> None:
+    notion.page("parent", "root" if first else None, blocks=_note("Parent."))
+    notion.page("done", "parent", blocks=_note("Done."))
+    notion.page("child", "parent", blocks=_note("Child."))
+    notion.hidden.update(map(ident, ("child", "done")))
+    if not first:
+        index.sync()
+        notion.move("parent", "root")
+        notion.hidden.add(ident("root"))
+    path = f"/v1/blocks/{ident('child')}/children"
+    notion.fail(lambda url, _: url == path, 503, times=RetryPolicy.attempts)
+    with pytest.raises(ApiError):
+        index.sync()
+    assert index.published() == ["done"]
+    assert list(index.sync()) == ["parent", "child"]
+
+
+@pytest.mark.parametrize(
+    ("missing", "status", "code"),
+    [
+        (f"blocks/{ident('unchanged/toggle')}/children", 404, "object_not_found"),
+        (f"pages/{ident('child')}", 404, "object_not_found"),
+        (f"blocks/{ident('child')}/children", 404, "object_not_found"),
+        (f"blocks/{ident('unchanged/toggle')}", 404, "object_not_found"),
+        (f"databases/{ident('tasks')}", 404, "object_not_found"),
+        (f"data_sources/{ident('tasks#0')}/query", 404, "object_not_found"),
+        (f"blocks/{ident('unchanged/toggle')}", 403, "restricted_resource"),
+        (f"blocks/{ident('unchanged')}/children", 400, "validation_error"),
+    ],
+)
+def test_a_missing_branch_keeps_its_edited_ancestor_for_retry(
+    notion: FakeNotion, index: Index, missing: str, status: int, code: str
+) -> None:
+    notion.page("plan", "root", blocks=_note("Plan."))
+    notion.page("unchanged", "plan", blocks=[block("toggle", "Open", name="toggle")])
+    notion.page("child", "unchanged", under="toggle", blocks=_note("Child."))
+    notion.database("tasks", "child")
+    notion.row("inner", "tasks", title="Old")
+    index.sync()
+    cursor = index.cursor
+    # Only the edit to plan leads to the changed row. The walk skips the
+    # missing branch before an unrelated page fails the run.
+    notion.hidden.update(map(ident, ("root", "unchanged", "child", "inner")))
+    notion.page("later", "root", blocks=_note("Later."))
+    notion.row("inner", "tasks", title="Edited")
+    notion.page("plan", blocks=_note("Edited plan."))
+    notion.page("done", "root", blocks=_note("Done."))
+    notion.fail(lambda url, _: url == f"/v1/{missing}", status, code)
+    path = f"/v1/blocks/{ident('later')}/children"
+    notion.fail(lambda url, _: url == path, 503, times=RetryPolicy.attempts)
+    with pytest.raises(ApiError):
+        index.sync()
+    assert index.cursor == cursor
+    partial = list(index.batches[-1])
+    retry = index.sync()
+    assert sorted(retry) == ["inner", "later", "plan"]
+    assert "Edited" in text(retry["inner"])
+    assert partial == ["done"]
+
+
+def test_a_cached_missing_database_keeps_its_parent_for_retry(
+    notion: FakeNotion, index: Index
+) -> None:
+    notion.page("plan", "root", blocks=_note("Plan."))
+    notion.database("tasks", "plan")
+    notion.row("inner", "tasks", title="Old")
+    index.sync()
+    notion.hidden.update(map(ident, ("root", "inner")))
+    notion.page("later", "root", blocks=_note("Later."))
+    notion.row("inner", "tasks", title="Edited")
+    notion.page("plan", blocks=_note("Edited plan."))
+    # Search checks the new row's parent before the walk from plan uses it.
+    notion.row("probe", "tasks", title="Probe")
+    database = f"/v1/databases/{ident('tasks')}"
+    notion.fail(lambda url, _: url == database, 404, "object_not_found")
+    path = f"/v1/blocks/{ident('later')}/children"
+    notion.fail(lambda url, _: url == path, 503, times=RetryPolicy.attempts)
+    with pytest.raises(ApiError):
+        index.sync()
+    assert sorted(index.sync()) == ["inner", "later", "plan", "probe"]
+
+
+def test_a_failed_database_only_holds_back_its_ancestors(notion: FakeNotion, index: Index) -> None:
+    notion.page("root", blocks=_note("Root."))
+    notion.page("plan", "root", blocks=_note("Plan."))
+    notion.page("notes", "plan", blocks=_note("Notes."))
+    notion.database("tasks", "root")
+    notion.row("task", "tasks", title="Task")
+    path = f"/v1/databases/{ident('tasks')}"
+    notion.fail(lambda url, _: url == path, 503, times=RetryPolicy.attempts)
+    with pytest.raises(ApiError):
+        index.sync()
+    assert index.published() == ["notes", "plan"]
+    assert sorted(index.sync()) == ["root", "task"]
+
+
+def _copy_above_original() -> list[dict]:
+    return [
+        block("synced_block", synced_from="parent/original"),
+        block("synced_block", "", block("toggle", "Open", name="container"), name="original"),
+    ]
+
+
+@pytest.mark.parametrize("copied", [False, True])
+def test_a_failed_row_reordered_before_the_checkpoint_still_leads_to_its_child(
+    notion: FakeNotion, index: Index, copied: bool
+) -> None:
+    notion.database("rows", "root")
+    first = notion.row("first", "rows", title="First")
+    blocks = _copy_above_original() if copied else []
+    parent = notion.row("parent", "rows", title="Parent", blocks=blocks)
+    notion.pages[parent]["created"] = notion.pages[first]["created"]
+    if copied:
+        notion.row("done", "rows", title="Done")
+    else:
+        notion.page("done", "parent", blocks=_note("Done."))
+    notion.page("inner", "parent", under="container" if copied else "", blocks=_note("Inner."))
+    notion.row("later", "rows", title="Later")
+    notion.hidden.update(notion.pages)
+    index.limits["max_rows"] = 1
+    assert _first(index, 1) == ["first"]
+    index.limits["max_rows"] = 100
+    cursor = index.cursor
+    # The copy leaves inner for the end of the run. The ordinary walk reads it now.
+    failing = "later" if copied else "inner"
+    path = f"/v1/blocks/{ident(failing)}/children"
+    notion.fail(lambda url, _: url == path, 503, times=RetryPolicy.attempts)
+    with pytest.raises(ApiError):
+        index.sync()
+    assert index.cursor == cursor
+    partial = index.published()
+    notion.sources[ident("rows#0")]["rows"][:2] = [parent, first]
+    index.sync()
+    assert index.published() == ["done", "first", "inner", "later", "parent"]
+    assert partial == ["done", "first"]
+
+
+@pytest.mark.parametrize("first_read", ["synced copy", "nested 404"])
+def test_search_retries_a_page_whose_first_read_missed_a_child(
+    notion: FakeNotion, index: Index, first_read: str
+) -> None:
+    index.sync()
+    notion.page("later", "root", blocks=_note("Later."))
+    notion.page("done", "root", blocks=_note("Done."))
+    if first_read == "nested 404":
+        blocks = [block("toggle", "Open", block("paragraph", "Nested text."), name="container")]
+        container = f"/v1/blocks/{ident('parent/container')}/children"
+        notion.fail(lambda url, _: url == container, 404, "object_not_found")
+    else:
+        blocks = _copy_above_original()
+    notion.page("parent", "root", blocks=blocks)
+    notion.page("inner", "parent", under="container", blocks=_note("Inner."))
+    notion.hidden.update(map(ident, ("root", "inner")))
+    # Handing over parent flushes the previous batch of newer edits.
+    index.limits["max_rows"] = 3
+    for n in range(3):
+        notion.page(f"new-{n}", "root", blocks=_note("New."))
+    path = f"/v1/blocks/{ident('later')}/children"
+    notion.fail(lambda url, _: url == path, 503, times=RetryPolicy.attempts)
+    with pytest.raises(ApiError):
+        index.sync()
+    partial = list(index.batches[-1])
+    retry = index.sync()
+    assert sorted(retry) == ["inner", "later", "parent"]
+    if first_read == "nested 404":
+        assert "Nested text." in text(retry["parent"])
+    assert partial == ["done"]
+
+
+@pytest.mark.parametrize("second_read", ["copy kept", "copy removed", "nested 404"])
+def test_a_second_read_releases_the_parent_only_when_its_children_are_accounted_for(
+    notion: FakeNotion, index: Index, second_read: str
+) -> None:
+    notion.page("q", "root", blocks=_note("Q."))
+    notion.page("parent", "q", blocks=_copy_above_original())
+    notion.page("x", "root", blocks=_note("X."))
+    index.sync()
+    notion.page("x", blocks=_note("Edited X."))
+    notion.page("inner", "parent", under="container", blocks=_note("Inner."))
+    notion.hidden.update(map(ident, ("root", "inner")))
+    notion.page("q", blocks=_note("Edited Q."))
+
+    def edit_parent() -> None:
+        blocks = _copy_above_original()[1:] if second_read == "copy removed" else None
+        notion.page("parent", title="Edited again", blocks=blocks)
+        if second_read == "nested 404":
+            container = f"/v1/blocks/{ident('parent/container')}/children"
+            notion.fail(lambda url, _: url == container, 404, "object_not_found")
+
+    # Search finds q first. Edit parent during that walk, before its own search hint.
+    notion.after(
+        lambda path, _: path == f"/v1/blocks/{ident('parent/original')}/children", edit_parent
+    )
+    path = f"/v1/blocks/{ident('x')}/children"
+    notion.fail(lambda url, _: url == path, 503, times=RetryPolicy.attempts)
+    with pytest.raises(ApiError):
+        index.sync()
+    if second_read == "copy removed":
+        assert sorted(index.batches[-1]) == ["inner", "parent"]
+        assert index.batches[-1]["parent"]["metadata"]["title"] == "Edited again"
+        assert list(index.sync()) == ["x"]
+    else:
+        assert sorted(index.sync()) == ["inner", "parent", "x"]
+
+
+def test_a_failing_child_leaves_search_free_to_find_newer_edits(
+    notion: FakeNotion, index: Index
+) -> None:
+    notion.page("parent", "root", blocks=_note("Old."))
+    notion.page("child", "parent", blocks=_note("Child."))
+    index.sync()
+    cursor = index.cursor
+    notion.hidden.update(map(ident, ("root", "child")))
+    path = f"/v1/blocks/{ident('child')}/children"
+    notion.fail(lambda url, _: url == path, 503, times=3 * RetryPolicy.attempts)
+    for n in range(3):
+        notion.page("parent", blocks=_note(f"Edit {n}."))
+        name = f"new-{n}"
+        notion.page(name, "root", blocks=_note("New."))
+        notion.page(f"leaf-{n}", name, blocks=_note("Leaf."))
+        with pytest.raises(ApiError):
+            index.sync()
+        assert name in index.published()
+        assert index.cursor == cursor
+    assert list(index.sync()) == ["parent"]
+
+
 def test_a_failed_read_anywhere_in_the_walk_leaves_no_complete_listing(
     notion: FakeNotion, index: Index
 ) -> None:
