@@ -130,16 +130,19 @@ class Slack(Connector[Settings, Scope]):
         #: The channel names that a mention shows, whoever reads the document.
         self.labels = names
         self.note = encode_seen(self.identity.workspace, self.seen)
-        # A listing can remove every document in a quiet channel. Keep its frontier
-        # and normal sweep schedule, but stop reopening its expired last window.
+        # A channel with no live roots may have expired or returned to scope.
+        # Read the retention window again, with the usual overlap in `_news`.
         self.filled = live
-        if self.context.limits.retention_days is not None:
+        days = self.context.limits.retention_days
+        self.cutoff = None if days is None else max(0, self.client.now - days * 86_400_000_000)
+        if self.cutoff is not None:
             for key, value in self.state.channels.items():
                 if key not in live and not value.empty:
+                    if len(value.look) != 2:  # Keep a partial read's resume point.
+                        value.since = min(value.since, self.cutoff)
                     value.anchors.clear()
                     self.filled.add(key)
-        # Without retention, a missing channel may have been out of scope at the
-        # last listing. Read it again from the start.
+        # Without retention, a returning channel needs its entire history.
         self.state.channels = {
             key: value
             for key, value in self.state.channels.items()
@@ -549,6 +552,20 @@ class Slack(Connector[Settings, Scope]):
                 raise
             payloads = {}
         messages = self._messages(payloads, known_threads)
+        # History is ordered by posting time. A recent edit can bring back a
+        # whole expired window before the oldest published one.
+        if self.cutoff is not None:
+            edited = {
+                m.ts
+                for m in messages
+                if m.thread is None and m.shown and m.edited is not None and m.edited >= self.cutoff
+            }
+            if edited:
+                for window in build(messages, [], self._rendered):
+                    if any(m.ts in edited for m in window.messages):
+                        self.unchecked.add(channel.id)
+                        change = self._change(channel, "window", window.start, window.messages)
+                        yield from hand(channel, [change], place)
         unread = {
             thread: sign for thread, sign in signs(messages).items() if thread not in known_threads
         }
