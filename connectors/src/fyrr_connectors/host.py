@@ -41,6 +41,9 @@ The host sends ``ready`` first; the worker then sends one request at a time:
     conversation.
 ``inventory`` / ``discover``
     One ``R`` frame, or ``failed``.
+``check``
+    Zero or more ``progress`` counts, then ``done``, ``limited`` or ``failed``.
+    Counts let the worker report a lower bound if the next request stalls.
 ``run``
     ``started``. The worker then sends ``next`` once per batch and gets a
     batch (``H``, or ``B`` and ``A``), ``done``, ``failed`` or ``oversize``.
@@ -66,14 +69,16 @@ import re
 import socket
 import struct
 import threading
+import time
 from collections.abc import Callable, Generator
 from typing import Any
 
 from . import runtime
 from .arrow import CONTRACT_KEY, VERSION_KEY
+from .config import ConfigError
 
 #: Bumped when the frame layout or the messages change incompatibly.
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 
 JSON, DOCUMENT, HEADER, BATCH, ROWS = b"J", b"R", b"H", b"B", b"A"
 _FRAME = struct.Struct(">cI")
@@ -144,6 +149,46 @@ def _failure(error: BaseException) -> dict[str, str]:
         # A provider exception can itself raise on attribute access.
         return {"t": "failed", "cause": "other"}
     return {"t": "failed", "cause": cause, **({"code": code} if code else {})}
+
+
+# ConfigError paths can contain user input. Only fixed labels leave the host.
+CHECK_CONFIG_CODES = {
+    ("github", "scope.repositories.branch"): "github_branch_invalid",
+    ("linear", "scope.team_ids"): "linear_team_ids_invalid",
+    ("slack", "scope.channel_types"): "slack_channel_types_invalid",
+}
+
+
+def _check(source: dict[str, Any]) -> Generator[dict[str, Any]]:
+    from . import _http
+
+    budget = _http.check_budget.set(_http.CheckBudget(time.monotonic() + _http.CHECK_SECONDS))
+    count = None
+    try:
+        connector = runtime.open_connector(source)
+        for count in connector._check():
+            yield {"t": "progress", "count": count}
+        yield {"t": "done", "count": count or 0}
+    except ConfigError as error:
+        code = CHECK_CONFIG_CODES.get((source["provider"], error.path), "source_config_invalid")
+        yield {"t": "failed", "cause": "other", "code": code}
+    except TimeoutError as error:
+        if count is None:
+            yield _failure(error)
+        else:
+            yield {"t": "limited", "count": count}
+    except _http.CheckLimit:
+        yield {"t": "limited", "count": count or 0}
+    except _http.MissingPermission as error:
+        yield {"t": "failed", "cause": "permission_missing", "permission": error.args[0]}
+    except Exception as error:
+        failure = _failure(error)
+        # A hidden resource and a nonexistent one can give the same answer.
+        if failure["cause"] == "not_found" or failure.get("code") == "notion_root_unreadable":
+            failure = {"t": "failed", "cause": "other"}
+        yield failure
+    finally:
+        _http.check_budget.reset(budget)
 
 
 def _may_set(name: str) -> bool:
@@ -306,6 +351,7 @@ class Host:
             "environment": self._environment,
             "inventory": lambda _: self._document(runtime.inventory),
             "discover": lambda request: self._document(lambda: runtime.discover(request["name"])),
+            "check": self._check,
             "run": self._start,
             "next": lambda _: self._next(),
         }
@@ -349,6 +395,10 @@ class Host:
             self._connection.send_json(_failure(error))
             return
         self._connection.send(DOCUMENT, document)
+
+    def _check(self, request: dict[str, Any]) -> None:
+        for message in _check(json.loads(request["source"])):
+            self._connection.send_json(message)
 
     def _start(self, request: dict[str, Any]) -> None:
         self._close()

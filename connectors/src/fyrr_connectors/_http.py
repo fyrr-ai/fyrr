@@ -8,6 +8,7 @@ import random
 import re
 import time
 from collections.abc import Iterator, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC
 from email.utils import parsedate_to_datetime
@@ -26,6 +27,37 @@ ASCTIME = re.compile(r"[A-Z][a-z]{2} [A-Z][a-z]{2} [ 0-9]\d \d\d:\d\d:\d\d \d{4}
 
 #: Google answers 403, not 429, with one of these reasons when a quota per minute is used up.
 RATE_LIMIT_REASONS = frozenset({"userRateLimitExceeded", "rateLimitExceeded"})
+
+
+# Leave time to send a diagnosis before the worker's ten-second deadline.
+CHECK_SECONDS = 9.5
+
+
+@dataclass
+class CheckBudget:
+    deadline: float
+    remaining: int = 8
+
+
+check_budget: ContextVar[CheckBudget | None] = ContextVar("check_budget", default=None)
+
+
+def request_timeout(default):
+    budget = check_budget.get()
+    if budget is None:
+        return default
+    seconds = budget.deadline - time.monotonic()
+    if seconds <= 0:
+        raise TimeoutError
+    return urllib3.util.Timeout(total=seconds)
+
+
+class CheckLimit(Exception):
+    pass
+
+
+class MissingPermission(Exception):
+    """Only a known permission name may be passed to the host."""
 
 
 class ApiError(Exception):
@@ -141,6 +173,27 @@ def retry(policy: RetryPolicy, transport_error, budget_error=None):
     def decorate(operation):
         @wraps(operation)
         def run(self, *args, _initial_wait=0, _unsent_only=False, **kwargs):
+            budget = check_budget.get()
+            if budget is not None:
+                # A nested installation-token request consumes its own attempt.
+                if not budget.remaining:
+                    raise CheckLimit
+                budget.remaining -= 1
+                try:
+                    result = operation(
+                        self, *args, _retry=Retries(policy, transport_error()), **kwargs
+                    )
+                except (requests.RequestException, OSError) as error:
+                    # requests wraps a read timeout in ConnectionError when streaming.
+                    if isinstance(error, (requests.Timeout, TimeoutError)) or (
+                        error.args
+                        and isinstance(error.args[0], urllib3.exceptions.ReadTimeoutError)
+                    ):
+                        raise TimeoutError("source_check_timeout") from None
+                    raise ValueError("transport_failure") from None
+                if isinstance(result, Retry):
+                    raise result.error
+                return result
             retries = Retries(policy, (budget_error or transport_error)(), _initial_wait)
             failure = transport_error()
             for _ in retries:
@@ -171,7 +224,7 @@ def response(opened, method, url, token=None, *, timeout=(10, 30), **kwargs):
         method,
         url,
         headers={"Authorization": f"Bearer {token}"} if token is not None else {},
-        timeout=timeout,
+        timeout=request_timeout(timeout),
         stream=True,
         allow_redirects=False,
         **kwargs,

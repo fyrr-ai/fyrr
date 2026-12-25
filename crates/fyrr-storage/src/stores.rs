@@ -113,16 +113,28 @@ impl NamespaceListing {
 }
 
 pub fn namespace_store_with_listing(config: &Config) -> Result<NamespaceStore, StorageError> {
-    open_namespace(config, false)
+    open_namespace(config, false, open_local)
 }
 
 /// [`namespace_store_with_listing`] for the reader, which never writes: its S3
 /// client has the options of `StorageConfig::reader_options`.
 pub fn reader_namespace_store(config: &Config) -> Result<NamespaceStore, StorageError> {
-    open_namespace(config, true)
+    open_namespace(config, true, open_local)
 }
 
-fn open_namespace(config: &Config, reader: bool) -> Result<NamespaceStore, StorageError> {
+/// Use the writer's credentials and S3 options without creating a local root.
+#[cfg(feature = "writer-support")]
+pub fn existing_namespace_store(config: &Config) -> Result<NamespaceStore, StorageError> {
+    open_namespace(config, false, |root| {
+        local::LocalStore::open_with(root, false).map_err(|_| StorageError::StorageUnavailable)
+    })
+}
+
+fn open_namespace(
+    config: &Config,
+    reader: bool,
+    open_local: impl FnOnce(&std::path::Path) -> Result<local::LocalStore, StorageError>,
+) -> Result<NamespaceStore, StorageError> {
     match config.storage.backend() {
         Some(StorageBackend::Local { root }) => {
             let store = open_local(&root)?;

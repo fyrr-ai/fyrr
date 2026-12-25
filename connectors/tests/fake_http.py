@@ -26,6 +26,23 @@ CONTROL_PATH = "/fake/"
 Answer = tuple[int, Any, "dict[str, str]"]
 
 
+def check_source(provider, settings, scope, permissions="fixed"):
+    """The final host reply for one installed provider."""
+    from dataclasses import asdict
+
+    from fyrr_connectors import host, testkit
+
+    source = dict(
+        provider=provider,
+        source_id="s",
+        permissions=permissions,
+        limits=asdict(testkit.DEFAULT_LIMITS),
+        settings=settings,
+        scope=scope,
+    )
+    return list(host._check(source))[-1]
+
+
 def json_response(
     request: requests.PreparedRequest, status: int, body: Any, headers: dict[str, str] | None = None
 ) -> requests.Response:

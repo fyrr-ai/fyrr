@@ -294,6 +294,10 @@ impl LocalStore {
     /// a directory owned by this user with no group or other access, not a symlink,
     /// and not on a network file system.
     pub(super) fn open(root: &std::path::Path) -> std::io::Result<Self> {
+        Self::open_with(root, true)
+    }
+
+    pub(super) fn open_with(root: &std::path::Path, create: bool) -> std::io::Result<Self> {
         if !root.is_absolute() {
             return Err(std::io::Error::other("storage root must be absolute"));
         }
@@ -307,10 +311,11 @@ impl LocalStore {
                 Err(error) => return Err(error),
             }
         }
-        #[cfg(feature = "writer-support")]
-        private_directory(root)?;
-        #[cfg(not(feature = "writer-support"))]
-        verify_existing_private_directory(root)?;
+        if cfg!(feature = "writer-support") && create {
+            private_directory(root)?;
+        } else {
+            verify_existing_private_directory(root)?;
+        }
         let kind = (rustix::fs::statfs(root)?.f_type as u64) & 0xffff_ffff;
         if REMOTE_FILE_SYSTEMS.contains(&kind) {
             return Err(std::io::Error::other(

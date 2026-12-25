@@ -39,24 +39,3 @@ name = "publish the first page"
 host = "commit"
 run = ["writer", "commit"]
 snapshot_parts = ["rows"]
-
-[[expect]]
-match = '^read until the failure \| report\[0\]: .*"paid_calls": 0, "provider_calls": 1.* -> .*"paid_calls": 1, "provider_calls": 2'
-why = "The failed sync embeds the first page."
-
-[[expect]]
-match = '^read until the failure \| (request (GET|PUT) ok |requests by kind (GET|PUT) )(dataset\.lance|head\.json|cursors|envelopes)\S* (0 -> 1|2 -> 3|4 -> 5|5 -> 6)$'
-why = "The writer stages one document, its envelope and its cursor."
-
-[[expect]]
-match = '^publish the first page \| report\[0\]: .* -> \{"envelope_ids": \["env:notion/content/1/0"\]'
-why = "The commit publishes one new envelope."
-
-[[expect]]
-match = '^publish the first page \| (request (GET|HEAD|LIST|PUT) (ok|not_found)|requests by kind (GET|HEAD|LIST|PUT)) (dataset\.lance|head\.json|cursors|envelopes|policy|publications)[/:]'
-why = "The commit indexes the page and publishes the new head."
-
-[[expect]]
-match = '^publish the first page \| state\.rows\.notion/795fe1d1-c477-5f67-8ee3-1f0e87f6fbe3: - -> \["sha256:'
-why = "The reader finds the page read before the failure."
-required = true

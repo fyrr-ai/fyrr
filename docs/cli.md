@@ -157,6 +157,7 @@ fyrr reader search "refund policy" --limit 5 --output metadata
 | `writer namespace recovery accept-backup-rights` | On a copy: serves the rights from the backup, because they cannot be read again. [Details](#open-the-recovery-gate-of-a-copy). |
 | `writer namespace delete [--export DIR] [--delete-data NAME]` | Without a flag, prints the plan. With one, deletes the namespace and all its data. [Details](#delete-a-namespace). |
 | `writer namespace list [--prefix P] [--page-size N [--cursor C]]` | Prints the names of the namespaces in the storage root. [Details](#create-freeze-and-list-namespaces). |
+| `writer check SOURCE` | Tests the connection and counts what one source can see before the first sync (needs v0.3.0). [Details](#check-a-source). |
 | `writer sync [SOURCES…] [--kind KIND]… [--full] [--dry-run] [--due] [--jobs N] [--timeout DURATION]` | Reads the sources and prepares what changed. Runs `--jobs` (default `4`, 1–256) sources at once and stops a worker after `--timeout` (default `10m`). [Details](#sync-sources). |
 | `writer sync --directory [--timeout DURATION]` | Reads the users and groups of the configured directory and publishes them. [Details](#sync-the-directory). |
 | `writer commit [--stage-timings]` | Publishes what the syncs prepared. [Details](#commit). |
@@ -172,6 +173,25 @@ fyrr reader search "refund policy" --limit 5 --output metadata
 | `writer source purge SOURCE [--confirm]` | Without `--confirm`, prints the plan. With it, retires the source and deletes its data. [Details](#retire-and-purge-a-source). |
 | `writer keys` | Publishes the configured API keys. [Details](#publish-api-keys). |
 | `writer credential --name NAME --from-env VARIABLE` | Stores the value of a variable as an encrypted credential. [Details](#store-a-credential). |
+
+### Check a source
+
+Run `fyrr writer check handbook` with the ID of a configured source (needs v0.3.0).
+It checks the main credential and counts matching Slack channels, installed GitHub
+repositories in scope, live Notion root pages or accessible Linear teams. It writes
+nothing to storage and makes no embedding calls. It does not check every document or
+each reader's access.
+
+The check makes at most eight metadata requests in ten seconds. The worker has
+fifteen seconds including startup. A count such as `at least 8 root pages` means the
+check stopped early. An exact zero means the scope matched nothing.
+
+If the connection fails, the command exits 1. It names a missing permission when
+the service identifies it. A Notion `404` gives `unknown` because the page may be
+missing or unshared. Check the ID and share the page with the integration.
+
+For providers without a check, use [a dry run](#sync-sources), which can read the
+entire source.
 
 ### Sync sources
 

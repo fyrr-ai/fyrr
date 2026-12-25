@@ -392,19 +392,20 @@ pub(crate) async fn credential_put(
     .await
 }
 
+pub(crate) async fn stored_credential(
+    config: &Config,
+    store: &dyn ObjectStore,
+    root: &Path,
+    name: &str,
+) -> Result<String> {
+    String::from_utf8(read_bytes(config, store, &credential_path(root, name), SEAL_MAX).await?)
+        .map_err(|_| WriterError::CredentialInvalid)
+}
+
 pub(crate) async fn resolve(config: &Config, reference: &SecretRef) -> Result<String> {
     if let Some(name) = config.writer.credentials.get(&reference.env) {
         let (store, root) = fyrr_storage::namespace_store(config)?;
-        String::from_utf8(
-            read_bytes(
-                config,
-                store.as_ref(),
-                &credential_path(&root, name),
-                SEAL_MAX,
-            )
-            .await?,
-        )
-        .map_err(|_| WriterError::CredentialInvalid)
+        stored_credential(config, store.as_ref(), &root, name).await
     } else {
         reference
             .resolve(&ProcessEnvironment)

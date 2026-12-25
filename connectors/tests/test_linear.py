@@ -355,3 +355,31 @@ def test_delegated_issues(linear, monkeypatch):
     with pytest.raises(ConfigError, match="duplicate user ID"):
         scan()
     assert not calls
+
+
+def test_check_reads_only_team_ids_and_refuses_partial_data(linear):
+    from fake_http import check_source
+
+    _, calls, settings, replies = linear
+    assert check_source("linear", settings, {"team_ids": [TEAM[:-1]]}) == {
+        "t": "failed",
+        "cause": "other",
+        "code": "linear_team_ids_invalid",
+    }
+    assert not calls
+    scope = {"team_ids": [TEAM]}
+    replies.append(page())
+    assert check_source("linear", settings, scope) == {"t": "done", "count": 1}
+    assert calls[0][2]["variables"] == {"team": TEAM}
+    assert "issues" not in calls[0][2]["query"]
+    for code, cause in [
+        ("FORBIDDEN", "permission_missing"),
+        ("UNAUTHENTICATED", "credential_refused"),
+        ("private-name", "other"),
+    ]:
+        replies.append({**page(), "errors": [{"extensions": {"code": code}}]})
+        assert check_source("linear", settings, scope) == {
+            "t": "failed",
+            "cause": cause,
+            "code": "linear_graphql_error" if cause == "other" else "http_failure",
+        }

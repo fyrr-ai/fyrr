@@ -4,6 +4,7 @@ Nothing replaces `client.session` here: the connector's own session, token
 and headers go over a socket.
 """
 
+import socket
 import threading
 from collections.abc import Iterator
 from datetime import timedelta
@@ -11,9 +12,11 @@ from typing import Any
 
 import pytest
 import requests
+from fake_http import check_source
 from fake_notion import FakeNotion, FakeServer, block, ident
 from notion_kit import Index, text
 
+from fyrr_connectors import _http
 from fyrr_connectors.config import ConfigError
 from fyrr_connectors.notion import client
 from fyrr_connectors.notion.client import ApiError
@@ -82,6 +85,35 @@ def test_an_injected_fault_reaches_the_connector(server: FakeServer, remote: Ind
     paged = {"path": "/search$", "arguments": {"sort": "descending"}}
     assert len(_call(server, "requests", match=paged)) >= 2
     assert _call(server, "requests", match={"path": "/search$", "arguments": {"no": "x"}}) == []
+
+
+def test_check_refused_connection(remote: Index) -> None:
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        remote.settings["api_endpoint"] = f"http://127.0.0.1:{unused.getsockname()[1]}"
+        assert check_source("notion", remote.settings, {"root_pages": [ident("root")]}) == {
+            "t": "failed",
+            "cause": "other",
+            "code": "transport_failure",
+        }
+
+
+@pytest.mark.parametrize("progress", [False, True])
+def test_check_timeout(server: FakeServer, remote: Index, monkeypatch, progress) -> None:
+    monkeypatch.setattr(_http, "CHECK_SECONDS", 0.5)
+    server.holds.hold(lambda path, _: ident("stalled") in path)
+    roots = [ident("root"), ident("stalled")] if progress else [ident("stalled")]
+    reply = check_source("notion", remote.settings, {"root_pages": roots})
+    assert server.holds.parked() == 1
+    assert reply == (
+        {"t": "limited", "count": 1}
+        if progress
+        else {
+            "t": "failed",
+            "cause": "other",
+            "code": "source_check_timeout",
+        }
+    )
 
 
 def test_a_parked_request_waits_for_its_release(server: FakeServer, remote: Index) -> None:

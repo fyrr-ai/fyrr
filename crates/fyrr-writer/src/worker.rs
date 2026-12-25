@@ -78,6 +78,10 @@ impl std::fmt::Display for Diagnostic {
 
 #[derive(Debug, Clone)]
 pub(crate) enum Job {
+    Check {
+        config: PathBuf,
+        source: String,
+    },
     Discover,
     Metadata {
         provider: String,
@@ -101,6 +105,12 @@ pub const WORKER_MALLOC_CONF: &str = "narenas:4,dirty_decay_ms:0,muzzy_decay_ms:
 pub(crate) fn command(job: &Job) -> io::Result<Command> {
     let mut command = Command::new(std::env::current_exe()?);
     match job {
+        Job::Check { config, source } => {
+            command
+                .arg("--config")
+                .arg(config)
+                .args(["writer", "__worker", "check", source]);
+        }
         Job::Discover => {
             command.args(["writer", "__worker", "discover"]);
         }

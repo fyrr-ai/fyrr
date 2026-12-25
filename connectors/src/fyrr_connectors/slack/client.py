@@ -7,6 +7,14 @@ from .. import _http
 from .._http import session as session
 from .._http import time as time
 
+SCOPES = (
+    "channels:read",
+    "groups:read",
+    "channels:history",
+    "groups:history",
+    "users:read",
+    "users:read.email",
+)
 GONE = frozenset({"channel_not_found", "not_in_channel"})
 
 
@@ -67,6 +75,9 @@ class Client:
                 raise ApiError("response_invalid")
             if not body["ok"]:
                 code = body.get("error")
+                if code == "missing_scope" and _http.check_budget.get() is not None:
+                    needed = body.get("needed")
+                    raise _http.MissingPermission(needed if needed in SCOPES else None)
                 if (
                     code in GONE
                     and method.startswith("conversations.")
@@ -86,6 +97,13 @@ class Client:
                 }:
                     raise ApiError("auth_failure")
                 raise ApiError()
+            if method == "auth.test" and _http.check_budget.get() is not None:
+                granted = response.headers.get("X-OAuth-Scopes")
+                if granted is not None:
+                    scopes = {item.strip() for item in granted.split(",")}
+                    for scope in SCOPES:
+                        if scope not in scopes:
+                            raise _http.MissingPermission(scope)
             return body
 
     def pages(self, method, key, **params):

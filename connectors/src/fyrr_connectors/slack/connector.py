@@ -37,12 +37,14 @@ from .auth import Identity
 from .client import ApiError, Client
 from .config import Scope, Settings
 from .feeds import (
+    MAX_CHANNELS,
     PER_CHANNEL_ANCHORS,
     SMALL_SCOPE,
     TARGET,
     Channel,
     ChannelCursor,
     Cursor,
+    _named,
     catalog,
     decode_seen,
     encode_seen,
@@ -90,6 +92,37 @@ def quarantined(change):
 class Slack(Connector[Settings, Scope]):
     Settings = Settings
     Scope = Scope
+
+    def _check(self):
+        settings, scope = self.context.settings, self.context.scope
+        if scope.include_shared and self.context.permissions != "fixed":
+            raise ValueError("slack_shared_requires_fixed")
+        client = Client(settings.api_endpoint, settings.token.reveal())
+        Identity.read(client, settings)
+        yield 0
+        named = _named(scope)
+        found = set()
+
+        def include(channel):
+            if scope.matches(channel):
+                found.add(channel.id)
+                if len(found) > MAX_CHANNELS:
+                    raise ValueError("slack_scope_exceeds_300_channels_use_several_sources")
+
+        for entries in client.pages(
+            "conversations.list",
+            "channels",
+            types=",".join(scope.channel_types),
+            exclude_archived="false",
+        ):
+            for body in entries:
+                channel = Channel.parse(body)
+                named.discard(channel.id)
+                include(channel)
+            yield len(found)
+        for identity in sorted(named):
+            include(Channel.read(client, identity))
+            yield len(found)
 
     def _open(self, cursor=None, token=None):
         """`cursor` is the content cursor, `token` the last cursor of another kind (`_suffix`)."""

@@ -258,3 +258,110 @@ async fn notion_content_changes_quarantine_and_reconcile_on_storage() {
         sorted(vec![plan, late, task])
     );
 }
+
+#[test]
+#[ignore = "real CLI on local storage; scripts/ci"]
+fn notion_check_reads_only_root_metadata_before_namespace_creation() {
+    let fake = Fake::start();
+    let (worker, root) = setup_sized(Backend::Local, 0);
+    let pages: Vec<_> = (0..9)
+        .map(|i| {
+            fake.server.call(
+                "page",
+                json!({"name": format!("root{i}"), "title": "Soukromý název 🔒"}),
+            )
+        })
+        .collect();
+    let config = root.join("check.toml");
+    let base = std::fs::read_to_string(&worker).unwrap();
+    let source = |roots: serde_json::Value| {
+        format!(
+            "{base}\n[[sources]]\nid='notion'\ntype='notion'\n{FIXED}\n[sources.settings]\n\
+             token={{env='FYRR_TEST_NOTION_TOKEN'}}\napi_endpoint='{}'\n[sources.scope]\nroot_pages={roots}\n",
+            fake.server.endpoint
+        )
+    };
+    let check = |settings: &str, token: Option<&str>, success: bool, expected: &str| {
+        std::fs::write(&config, settings).unwrap();
+        let mut command = worker_command(&config);
+        command.env_remove("FYRR_TEST_NOTION_TOKEN");
+        if let Some(token) = token {
+            command.env("FYRR_TEST_NOTION_TOKEN", token);
+        }
+        let output = command
+            .env("RUST_LOG", "debug")
+            .args(["writer", "check", "notion"])
+            .output()
+            .unwrap();
+        let text = report(&output);
+        assert!(!super::namespaces::storage_of(&config).exists());
+        assert_eq!(root.embedding.calls(), 0);
+        assert_eq!(output.status.success(), success, "{text}");
+        assert!(text.contains(expected), "{text}");
+        assert_eq!(text.contains("(unknown)"), expected == "unknown", "{text}");
+        assert!(
+            !text.contains("Soukromý")
+                && !text.contains("private-marker")
+                && !text.contains(token.unwrap_or(&fake.token))
+                && !text.contains(pages[0].as_str().unwrap())
+        );
+    };
+    let token = Some(fake.token.as_str());
+    let single = source(json!(&pages[..1]));
+    check(
+        &format!("{single}[writer.credentials]\nFYRR_TEST_NOTION_TOKEN='missing'"),
+        token,
+        false,
+        "stored credential",
+    );
+    check(&single, None, false, "environment variable");
+    check(
+        &source(json!(["private-marker"])),
+        token,
+        false,
+        "notion_id_invalid",
+    );
+    let profile = single.replace(
+        "[sources.settings]",
+        "[sources.settings]\n\
+        profiles=[{user_id='11111111-1111-4111-8111-111111111111',token={env='UNUSED_TOKEN'}}]",
+    );
+    check(
+        &format!("{profile}[writer.credentials]\nUNUSED_TOKEN='missing'"),
+        token,
+        true,
+        "1 root page.",
+    );
+    check(
+        &single,
+        Some("refused-credential"),
+        false,
+        "credential_refused",
+    );
+    for (status, code, cause) in [
+        (403, "", "permission_missing"),
+        (404, "", "unknown"),
+        (
+            503,
+            "service_unavailable",
+            "notion_api_503_service_unavailable",
+        ),
+    ] {
+        fake.server.call(
+            "fail",
+            json!({"match":{"path":"/pages/"},"status":status,"code":code}),
+        );
+        check(&single, token, false, cause);
+    }
+    let requests = || {
+        fake.server
+            .call("requests", json!({}))
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    let before = requests();
+    check(&source(json!(pages)), token, true, "at least 8 root pages");
+    assert_eq!(requests() - before, 8);
+    assert_eq!(fake.reads(pages[0].as_str().unwrap()), 0);
+}

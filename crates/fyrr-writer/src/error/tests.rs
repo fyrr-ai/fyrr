@@ -102,6 +102,7 @@ fn writer_error_wire_strings_and_admission_are_unchanged() {
         ("retired_sources_full", false),
         ("scratch_unavailable", false),
         ("secret_input_too_large", false),
+        ("source_check_timeout", false),
         ("source_unknown", false),
         ("stale_cursor", false),
         ("namespace_layout_old", false),
