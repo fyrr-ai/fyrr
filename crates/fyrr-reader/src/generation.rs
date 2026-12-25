@@ -197,6 +197,10 @@ impl NativeSession {
         self.capacity.0 >= needed.0 && self.capacity.1 >= needed.1
     }
 
+    pub(crate) fn index_cache_bytes(&self) -> u64 {
+        self.capacity.0
+    }
+
     pub(crate) fn acquire(
         pool: MemoryPool,
         needed: (u64, u64),

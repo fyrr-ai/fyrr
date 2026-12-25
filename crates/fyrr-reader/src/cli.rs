@@ -45,6 +45,25 @@ fn output_mode() -> impl clap::builder::TypedValueParser<Value = OutputMode> {
         .map(|mode| serde_json::from_value(mode.into()).expect("a listed output mode"))
 }
 
+/// Lance's flat full-text threshold default for `fyrr reader`, unless the
+/// operator already set `LANCE_FLAT_SEARCH_PERCENT_THRESHOLD`.
+///
+/// Up to this percentage of a full-text partition's documents Lance scans
+/// every admitted row ("flat") instead of reading the postings of the query's
+/// terms. At 2.5–5 % selectivity, flat scans on scattered masks (such as
+/// cross-source ACLs) slow down by 2.5–5x relative to posting WAND/MaxScore;
+/// lowering the threshold from 5 to 2 avoids that cliff while keeping tiny
+/// contiguous grants (<= 2 %, such as a single small source) on the faster
+/// flat scan. Contiguous masks between 2 and 5 % trade roughly 1–1.5 ms for
+/// that scattered gain; operators can set `5` (or Lance's `10`) to keep flat
+/// scans up to a higher share.
+pub fn flat_search_threshold(
+    is_set: impl FnOnce(&str) -> bool,
+) -> Option<(&'static str, &'static str)> {
+    const FLAT_SEARCH: (&str, &str) = ("LANCE_FLAT_SEARCH_PERCENT_THRESHOLD", "2");
+    Some(FLAT_SEARCH).filter(|(name, _)| !is_set(name))
+}
+
 /// Runs a reader command.
 #[allow(clippy::print_stdout, clippy::print_stderr)]
 pub fn run(command: &ReaderCommand, config: &Path) -> ExitCode {
@@ -319,5 +338,12 @@ mod tests {
             .filter_map(serde_json::Value::as_str)
             .collect();
         assert_eq!(modes, super::OUTPUT_MODES);
+    }
+
+    #[test]
+    fn flat_search_threshold_defaults_to_two_unless_operator_set() {
+        const NAME: &str = "LANCE_FLAT_SEARCH_PERCENT_THRESHOLD";
+        assert_eq!(super::flat_search_threshold(|_| false), Some((NAME, "2")));
+        assert_eq!(super::flat_search_threshold(|name| name == NAME), None);
     }
 }

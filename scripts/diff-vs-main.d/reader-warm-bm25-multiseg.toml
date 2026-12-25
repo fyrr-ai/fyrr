@@ -1,0 +1,118 @@
+# Multi-segment warm full-text search across OR, AND (`query_match = "all"`),
+# restricted grants, supplied-vector hybrid and `sub_queries`. The reader must
+# return the exact same hits, scores and storage requests as on main.
+[fixture]
+sources = false
+reader_live = false
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_READ_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000051", FYRR_TEST_ALL_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000052", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = false
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write"]
+[[identity.api_keys]]
+name = "reader"
+key = { env = "FYRR_TEST_READ_KEY" }
+readers = ["grp:allow"]
+[[identity.api_keys]]
+name = "all"
+key = { env = "FYRR_TEST_ALL_KEY" }
+readers = ["grp:allow", "grp:deny"]
+[writer]
+threads = 1
+[writer.serve]
+maintenance = false
+[writer.serve.admin]
+listen = "127.0.0.1:{port1}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+[reader.http]
+listen = "127.0.0.1:{port2}"
+public_url = "http://127.0.0.1:{port2}/mcp"
+"""
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "write first segment"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [
+  { id = "s1-a", text = "čaj med voda zázvor", vector = { "$vector" = 0 }, readers = ["grp:allow"] },
+  { id = "s1-b", text = "čaj citron voda", vector = { "$vector" = 1 }, readers = ["grp:allow"] },
+  { id = "s1-denied", text = "čaj med citron voda zázvor", vector = { "$vector" = 2 }, readers = ["grp:deny"] },
+] } }
+# The writer reads auxiliary.idx once or twice during setup; compare every reader request.
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
+snapshot = false
+
+[[step]]
+name = "write second segment"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [
+  { id = "s2-a", text = "čaj med citron", vector = { "$vector" = 3 }, readers = ["grp:allow"] },
+  { id = "s2-b", text = "med skořice", vector = { "$vector" = 4 }, readers = ["grp:allow"] },
+  { id = "s2-denied", text = "čaj čaj med citron", vector = { "$vector" = 5 }, readers = ["grp:deny"] },
+] } }
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
+snapshot = false
+
+[[step]]
+name = "stop the writer"
+stop = "writer"
+
+[[step]]
+name = "start the reader"
+bin = "reader"
+background = "reader"
+port = 2
+run = ["reader", "serve"]
+ready = { path = "/readyz", field = "warm_ready" }
+snapshot = false
+
+[[step]]
+name = "unrestricted three-term OR across two segments"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_ALL_KEY" }, body = { query = "čaj med citron", retrieval = "lexical", limit = 4, fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
+name = "restricted three-term OR across two segments"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "čaj med citron", retrieval = "lexical", limit = 4, fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
+name = "restricted AND across two segments"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "čaj med", query_match = "all", retrieval = "lexical", limit = 4, fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
+name = "restricted AND with an absent term"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "čaj neexistuje", query_match = "all", retrieval = "lexical", limit = 4, fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
+name = "restricted supplied-vector hybrid across two segments"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "čaj med citron", vector = { "$vector" = 0 }, exact = true, limit = 4, fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
+name = "restricted sub-queries across two segments"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { sub_queries = [
+  { retrieval = "lexical", query = "čaj med", limit = 3 },
+  { query = "med skořice", vector = { "$vector" = 4 }, limit = 3 },
+], fusion = { method = "rrf" }, limit = 4, fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
+name = "stop the reader"
+stop = "reader"
+requests = true
+snapshot = false

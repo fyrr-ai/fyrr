@@ -394,6 +394,12 @@ impl PreparedReader {
             if matches!(self.manifest.settings.namespace.attributes.get(name),
                 Some(fyrr_core::attributes::AttributeType::String)))
         };
+        let warm_fts = (self.generation_state == GenerationState::WarmReady
+            && self.generation.reservation.warm()
+            && lexical_predicates.is_none()
+            && text.as_ref().is_some_and(TextMatch::is_direct_fts)
+            && self.has_local_fts_index())
+        .then_some(self.generation.publication.indexes.as_slice());
         let target = if let Some(source) = page_source
             && let Some(text) = &text
             && !dense_requested
@@ -406,20 +412,11 @@ impl PreparedReader {
             let probe = self.generation_state == GenerationState::WarmReady
                 && self.current.filter.is_none()
                 && selected == self.manifest.stats.rows;
-            let warm_indexes = (probe
-                && vector_source == VectorSource::None
-                && batch.is_none()
-                && lexical_predicates.is_none()
-                && text.is_plain()
-                && self.unrestricted()
-                && self.generation.reservation.warm()
-                && self.has_local_fts_index())
-            .then_some(self.generation.publication.indexes.as_slice());
             LexicalTarget::Page {
                 source,
                 limit: k,
                 probe,
-                warm_indexes,
+                warm_indexes: warm_fts,
                 weight: (vector_source != VectorSource::None)
                     .then_some(1.0 - retrieval.dense_weight),
                 defer_keys: self.generation_state == GenerationState::WarmReady
@@ -427,7 +424,9 @@ impl PreparedReader {
                     && uniform_output,
             }
         } else if let Some(source) = dense_page.and_then(|p| p.key_source) {
-            LexicalTarget::Hybrid(source, lexical_k)
+            LexicalTarget::Hybrid(source, lexical_k, warm_fts)
+        } else if let Some(indexes) = warm_fts {
+            LexicalTarget::WarmCandidates(lexical_k, indexes)
         } else {
             LexicalTarget::Candidates(lexical_k)
         };
@@ -732,10 +731,11 @@ impl PreparedReader {
             .iter()
             .any(|arm| arm.sub.lexical_query().is_some())
             && self.lexical_needs_sql(&text);
-        // `WarmCandidates` reuses the speculative WAND floor from #1711 on
-        // unrestricted sub-query arms only when every FTS index file is
-        // locally verified in the mirror, so a partial-floor retry can never
-        // add object-store requests and every hit still runs `check_lexical_hit`.
+        // `WarmCandidates` searches FTS segments directly (and applies the
+        // speculative WAND floor on unrestricted 3+ term OR arms) only when
+        // every FTS index file is locally verified in the mirror, so a
+        // partial-floor retry can never add object-store requests and every
+        // hit still runs `check_lexical_hit`.
         let warm_fts = (self.generation_state == GenerationState::WarmReady
             && self.generation.reservation.warm()
             && self.has_local_fts_index())
@@ -846,9 +846,7 @@ impl PreparedReader {
                         ) => Arc::clone(eligible),
                     };
                     let arm_unrestricted = arm.selection.is_none() && base_unrestricted;
-                    let indexes = (arm_unrestricted && arm.predicate.is_none())
-                        .then(|| warm_fts.clone())
-                        .flatten();
+                    let indexes = arm.predicate.is_none().then(|| warm_fts.clone()).flatten();
                     (
                         arm.index,
                         arm.sub.limit as usize,
@@ -963,8 +961,7 @@ impl PreparedReader {
                 let Some(query) = arm.query else {
                     return Ok(None);
                 };
-                let target = if unrestricted
-                    && arm.predicate.is_none()
+                let target = if arm.predicate.is_none()
                     && let Some(indexes) = warm_fts.as_deref()
                 {
                     LexicalTarget::WarmCandidates(arm.lexical_k, indexes)
@@ -1059,26 +1056,38 @@ impl PreparedReader {
 
     // WarmReady describes the last completed warmup. If a local file has
     // since disappeared or changed, a second pass could pay for it twice.
-    fn has_local_fts_index(&self) -> bool {
-        let Some(index) = self
+    pub(super) fn has_local_fts_index(&self) -> bool {
+        let all_local = |index: &lance_table::format::IndexMetadata| {
+            let Some(files) = &index.files else {
+                return false;
+            };
+            let prefix = format!("_indices/{}/", index.uuid);
+            index.base_id.is_none()
+                && !files.is_empty()
+                && files.iter().all(|file| {
+                    self.mirror
+                        .has_verified_copy(&format!("{prefix}{}", file.path))
+                })
+        };
+        let mut fts = self
             .generation
             .publication
             .indexes
             .iter()
-            .find(|index| index.name == Layout::FTS_INDEX)
-        else {
+            .filter(|index| index.name == Layout::FTS_INDEX)
+            .peekable();
+        if fts.peek().is_none() {
             return false;
-        };
-        let Some(files) = &index.files else {
-            return false;
-        };
-        let prefix = format!("_indices/{}/", index.uuid);
-        index.base_id.is_none()
-            && !files.is_empty()
-            && files.iter().all(|file| {
-                self.mirror
-                    .has_verified_copy(&format!("{prefix}{}", file.path))
-            })
+        }
+        // Opening FTS segments during prewarm also loads `frag_reuse_idx` when present.
+        fts.all(all_local)
+            && self
+                .generation
+                .publication
+                .indexes
+                .iter()
+                .filter(|index| index.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME)
+                .all(all_local)
     }
 
     async fn lexical_batch(
@@ -1106,7 +1115,7 @@ impl PreparedReader {
         });
         let mut results = Vec::with_capacity(queries.len());
         for query in queries {
-            let result = if let LexicalTarget::Hybrid(source, limit) = target
+            let result = if let LexicalTarget::Hybrid(source, limit, warm_indexes) = target
                 && args.search.vector.is_some()
                 && !fuzzy
                 && lexical_predicate.is_none()
@@ -1123,12 +1132,8 @@ impl PreparedReader {
                 let pin = self.generation.publication.mirror_pin.request();
                 let reservation = self.generation.reservation.clone();
                 let slot = self.current.execution_slot.clone();
-                let indexes = (unrestricted
-                    && self.generation_state == GenerationState::WarmReady
-                    && reservation.warm()
-                    && self.current.response_claim.is_none()
-                    && self.has_local_fts_index())
-                .then(|| self.generation.publication.indexes.clone());
+                let indexes = (warm_indexes.is_some() && self.current.response_claim.is_none())
+                    .then(|| self.generation.publication.indexes.clone());
                 let mut scan = tokio::task::JoinSet::new();
                 #[cfg(test)]
                 let hooks = self.test_hooks.clone();

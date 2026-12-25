@@ -569,37 +569,71 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
             &dataset,
             &indexes,
             mask,
-            query,
-            LEXICAL_CANDIDATES + 1,
             true,
+            query,
+            lance_index::scalar::inverted::query::Operator::Or,
+            LEXICAL_CANDIDATES + 1,
         )
         .await
     };
-    // "beacon" alone has too few postings for an estimate. With "flood pad"
-    // only the 200 flood rows beat the estimate. A missing grant for any of
-    // them must fail even though this short window would be discarded.
-    assert!(first("beacon", &eligible).await.unwrap().is_none());
     // A plain page uses the prepared query even when the term has
     // fewer postings than its first window.
-    let short = PreparedReader::warm_matches(&dataset, &indexes, &eligible, "gamma", 11, false)
-        .await
-        .unwrap()
-        .expect("plain BM25 page without a score floor");
+    let short = PreparedReader::warm_matches(
+        &dataset,
+        &indexes,
+        &eligible,
+        true,
+        "gamma",
+        lance_index::scalar::inverted::query::Operator::Or,
+        11,
+    )
+    .await
+    .unwrap()
+    .expect("plain BM25 page without a score floor");
     assert_eq!(short.len(), 10);
     let denied = eligible
         .clone()
         .also_block([3_u64 << 32].into_iter().collect());
+    // Every hit returned by `warm_matches` is validated against `eligible`,
+    // including rows discarded by a short 3+ term floor attempt.
+    let three_terms = "flood pad žluťoučký";
     assert!(matches!(
-        first("flood pad", &denied).await,
+        first(three_terms, &denied).await,
         Err(AuthorizationUnavailable)
     ));
-    // A long plain page also checks rows discarded by the initial score
-    // estimate. The seven absent terms leave the same short first window.
-    let long = "flood pad žluťoučký kůň úpěl běží řeka déšť čaj";
-    assert!(matches!(
-        PreparedReader::warm_matches(&dataset, &indexes, &denied, long, 201, false).await,
-        Err(AuthorizationUnavailable)
-    ));
+    // With `unrestricted = false` (restricted OR or AND), the denied row is
+    // filtered before scoring instead of failing validation, and the
+    // corpus-wide floor estimate is skipped.
+    let restricted = PreparedReader::warm_matches(
+        &dataset,
+        &indexes,
+        &denied,
+        false,
+        three_terms,
+        lance_index::scalar::inverted::query::Operator::Or,
+        201,
+    )
+    .await
+    .unwrap()
+    .expect("restricted warm BM25");
+    assert!(
+        restricted
+            .iter()
+            .all(|(row_id, _)| *row_id != (3_u64 << 32))
+    );
+    let and_empty = PreparedReader::warm_matches(
+        &dataset,
+        &indexes,
+        &denied,
+        false,
+        three_terms,
+        lance_index::scalar::inverted::query::Operator::And,
+        201,
+    )
+    .await
+    .unwrap()
+    .expect("restricted warm AND BM25");
+    assert!(and_empty.is_empty());
     for query in ["pad", "flood pad", "beacon flood pad pad"] {
         // Compare the first window itself. A tie can throw all its rows
         // away before the lane asks the scanner for a larger window.
@@ -661,9 +695,10 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
         &dataset,
         &indexes,
         &eligible,
-        "beacon flood pad pad",
-        51,
         true,
+        "beacon flood pad pad",
+        lance_index::scalar::inverted::query::Operator::Or,
+        51,
     )
     .await
     .unwrap()

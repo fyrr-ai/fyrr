@@ -538,9 +538,85 @@ impl PreparedReader {
         self.authorization()?;
         let needed = PreparationReservation::cache_bytes(&self.manifest);
         if self.generation.publication.native_session.fits(needed) {
+            self.prewarm_fts_index().await?;
             self.generation_state = GenerationState::WarmReady;
         }
         Ok(())
+    }
+
+    /// Best-effort prewarm of locally mirrored FTS segments into Lance's index
+    /// cache when reserved headroom fits, without blocking warm readiness on
+    /// optional cache-fill errors.
+    pub(super) async fn prewarm_fts_index(&self) -> Result<()> {
+        if !self.has_local_fts_index() || !self.fts_prewarm_fits() {
+            return Ok(());
+        }
+        // BM25 never reads token positions; keep positions out of the index
+        // cache even when `fts_positions` is enabled.
+        let options = lance_index::PrewarmOptions::Fts(
+            lance_index::FtsPrewarmOptions::new()
+                .with_position(false)
+                .best_effort(),
+        );
+        let prewarm = self
+            .dataset
+            .prewarm_index_with_options_result(Layout::FTS_INDEX, &options);
+        let prewarmed = tokio::select! {
+            biased;
+            () = self.generation.publication.mirror_pin.expiry.cancelled() => {
+                return Err(StorageUnavailable);
+            }
+            result = prewarm => result,
+        };
+        if prewarmed.is_err() {
+            emit(format_args!(
+                "telemetry fts_prewarm=degraded reason=warming_failed"
+            ));
+        }
+        self.authorization()
+    }
+
+    /// A prewarmed full-text index occupies roughly 2.1–2.6x its on-disk file
+    /// size in Lance's index cache. Only prewarm FTS when the reserved index
+    /// cache holds non-FTS indexes at `cache_bytes`'s 1.08x factor plus 3x the
+    /// FTS index files, so vector index pages are never evicted.
+    pub(super) fn fts_prewarm_fits(&self) -> bool {
+        let fts_prefixes: Vec<String> = self
+            .generation
+            .publication
+            .indexes
+            .iter()
+            .filter(|index| index.name == Layout::FTS_INDEX)
+            .map(|index| format!("_indices/{}/", index.uuid))
+            .collect();
+        if fts_prefixes.is_empty() {
+            return false;
+        }
+        let mut fts_bytes = 0u64;
+        let mut other_index_bytes = 0u64;
+        for file in &self.manifest.files {
+            if !file.path.starts_with("_indices/") {
+                continue;
+            }
+            if fts_prefixes
+                .iter()
+                .any(|prefix| file.path.starts_with(prefix))
+            {
+                fts_bytes = fts_bytes.saturating_add(file.size_bytes);
+            } else {
+                other_index_bytes = other_index_bytes.saturating_add(file.size_bytes);
+            }
+        }
+        let required = other_index_bytes
+            .saturating_mul(108)
+            .div_ceil(100)
+            .saturating_add(fts_bytes.saturating_mul(3));
+        required
+            <= self
+                .generation
+                .publication
+                .native_session
+                .index_cache_bytes()
     }
     /// Report a lost reservation once per worker, even when a sibling
     /// settled the roots and observed the transition first.
