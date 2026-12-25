@@ -152,6 +152,7 @@ doc = "docs/connectors/web.md"
 texts = [
   "508 bytes in UTF-8",
   "512 MiB of response bodies",
+  "64 MiB of uncompressed sitemap XML",
   "at most 16 MiB",
 ]
 

@@ -6,10 +6,12 @@ import socket
 import time
 import zlib
 from contextlib import closing
+from datetime import UTC, datetime
+from email.utils import formatdate
+from fnmatch import fnmatchcase
 from io import BytesIO
 from ipaddress import IPv6Network, ip_address
 from urllib.parse import quote, unquote, urljoin, urlsplit
-from urllib.robotparser import RobotFileParser
 
 import requests
 from urllib3.exceptions import HTTPError
@@ -19,8 +21,6 @@ from ..versions import SDK_VERSION
 from .config import valid_path
 
 _UNICAST = IPv6Network("2000::/3")
-
-
 _BLOCKED = re.compile(r"\b(?:noindex|none|nosnippet|noarchive|max-snippet\s*:\s*0)\b", re.I)
 
 
@@ -35,6 +35,49 @@ def check_type(value: str) -> None:
         r'text/html(?:\s*;\s*charset\s*=\s*(?:"utf-8"|utf-8))?', value.strip(), re.I
     ):
         raise ValueError("web_content_type_invalid")
+
+
+def encoded(path: str) -> str:
+    return quote(path, safe="/:@!$&'()*+,;=")
+
+
+def _robots(data: bytes):
+    # Combine groups for the exact product token, falling back to the wildcard.
+    groups: dict[str, list[tuple[int, bool, str]]] = {}
+    agents: set[str] = set()
+    in_rules = False
+    for line in data.decode("utf-8-sig", "replace").splitlines():
+        field, sep, value = line.partition("#")[0].partition(":")
+        field, value = field.strip().lower(), value.strip()
+        if not sep:
+            continue
+        if field == "user-agent":
+            if in_rules:
+                agents.clear()
+                in_rules = False
+            if value.lower() in ("fyrrbot", "*"):
+                agents.add(value.lower())
+        elif field in ("allow", "disallow"):
+            in_rules = True
+            for agent in agents:
+                rules = groups.setdefault(agent, [])
+                if value.startswith("/"):
+                    # Quote each literal separately so only robots '*' is a glob operator.
+                    parts = [quote(unquote(p)) for p in value.removesuffix("$").split("*")]
+                    pattern = "*".join(parts) + ("" if value.endswith("$") else "*")
+                    rules.append((sum(map(len, parts)), field == "allow", pattern))
+    # Most specific first. Allow wins ties.
+    return sorted(groups.get("fyrrbot", groups.get("*", [])), reverse=True)
+
+
+def _lastmod(value: str) -> float | None:
+    try:
+        date = datetime.fromisoformat(value.strip())
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=UTC)
+        return date.timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 def _destination(origin):
@@ -57,6 +100,8 @@ def _destination(origin):
 class Site:
     remaining = 512 << 20
     requests_left = _http.MAX_PAGES
+    xml_left = 64 << 20
+    earliest_checked = float("inf")
 
     def __init__(self, origin, scope):
         self.origin = urlsplit(origin)
@@ -64,22 +109,29 @@ class Site:
         self.deadline = time.monotonic() + 600
 
     def _path(self, url):
+        if re.search(r"[\x00-\x1f\x7f-\x9f]", url):
+            return None
         target = urlsplit(url)
         if not target.scheme or not target.netloc:
             raise ValueError("web_sitemap_invalid")
-        path = unquote(target.path or "/", errors="strict")
         if (
-            target.scheme == self.origin.scheme
-            and target.netloc.lower() == self.origin.netloc.lower()
-            and not target.query
-            and valid_path(path, spaces=True)
-            and any(path == p or path.startswith(p.rstrip("/") + "/") for p in self.scope.prefixes)
+            target.scheme != self.origin.scheme
+            or target.netloc.lower() != self.origin.netloc.lower()
+            or target.query
+        ):
+            return None
+        path = unquote(target.path or "/", errors="strict")
+        if not valid_path(path, discovered=True):
+            return None
+        # For explicit paths only robots.txt can redirect.
+        if not self.scope.sitemap or any(
+            path == p or path.startswith(p.rstrip("/") + "/") for p in self.scope.prefixes
         ):
             return path
         return None
 
     @_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
-    def _get(self, path, kind, since, *, _retry):
+    def _get(self, path, kind, validator, *, _retry):
         self.requests_left -= 1
         if self.requests_left < 0 or time.monotonic() >= self.deadline:
             raise ValueError("web_run_limit")
@@ -90,10 +142,10 @@ class Site:
             "Accept-Encoding": "identity",
             "Accept": "text/html" if kind == "page" else "*/*",
         }
-        if since:
-            headers["If-Modified-Since"] = since
+        if validator:
+            headers["If-None-Match" if validator.endswith('"') else "If-Modified-Since"] = validator
         # Connect only to a checked literal. Keep the DNS name for SNI and certificate checks.
-        url = f"{origin.scheme}://{_destination(origin)}{quote(path)}"
+        url = f"{origin.scheme}://{_destination(origin)}{encoded(path)}"
         request = requests.Request("GET", url, headers=headers).prepare()
         # The adapter sends one request, without session cookies, proxies, netrc or redirect reads.
         with self.adapter.send(request, stream=True, timeout=(10, 30)) as response:
@@ -101,7 +153,7 @@ class Site:
             missing = kind == "robots" or (kind == "page" and self.scope.sitemap)
             if response.is_redirect or (missing and status in (404, 410)):
                 return status, fields, b""
-            if since and status == 304:
+            if validator and status == 304:
                 return status, fields, None if blocked(fields.get("X-Robots-Tag", "")) else b""
             if status != 200:
                 if status == 403:
@@ -133,7 +185,9 @@ class Site:
             if kind == "map" and (compressed or path.endswith(".gz")):
                 try:
                     with gzip.GzipFile(fileobj=BytesIO(body)) as stream:
-                        data = stream.read(min(_http.MAX_RESPONSE, self.remaining) + 1)
+                        data = stream.read(
+                            min(_http.MAX_RESPONSE, self.remaining, self.xml_left) + 1
+                        )
                 except (EOFError, OSError, zlib.error):
                     raise ValueError("web_gzip_invalid") from None
                 self.remaining -= len(data)
@@ -142,32 +196,47 @@ class Site:
                 return status, fields, data
             return status, fields, bytes(body)
 
-    def fetch(self, path, kind, visited, since):
+    def fetch(self, path, kind, visited, modified=None):
         chain = set()
         for _ in range(6):
             if path in chain:
                 raise ValueError("http_failure")
             chain.add(path)
-            if path in visited or (
-                kind != "robots" and not self.robots.can_fetch("FyrrBot", quote(path))
-            ):
+            name = quote(path)
+            allowed = kind == "robots" or next(
+                (allow for _, allow, pattern in self.rules if fnmatchcase(name, pattern)),
+                True,
+            )
+            if path in visited or not allowed:
                 if kind == "page":
                     return None
                 raise ValueError("web_sitemap_invalid")
-            stamp = since(path) if since else None
-            status, headers, data = self._get(path, kind, stamp)
+            validator = None
+            if kind == "page" and self.since and (revision := self.known.get("web:" + path)):
+                if modified is not None:
+                    if modified < self.since:
+                        visited.update(chain)
+                        return path, 304, {}, b""
+                    self.earliest_checked = min(self.earliest_checked, modified)
+                validator = revision.partition(":")[2] or formatdate(self.since - 1, usegmt=True)
+            status, headers, data = self._get(path, kind, validator)
             if status in (200, 304, 404, 410):
                 visited.update(chain)
                 return path, status, headers, data
-            if not self.scope.sitemap:
+            if kind == "page" and not self.scope.sitemap:
                 raise ValueError("http_failure")
-            path = self._path(urljoin(self.origin.geturl() + quote(path), headers["Location"]))
+            location = headers["Location"].encode("latin1").decode("utf-8")
+            path = self._path(urljoin(self.origin.geturl() + encoded(path), location))
+            modified = None
             if not path:
                 raise ValueError("web_destination")
         raise ValueError("http_failure")
 
     def _map(self, path, pages, *, index=True):
-        _, _, _, data = self.fetch(path, "map", set(), None)
+        _, _, _, data = self.fetch(path, "map", set())
+        self.xml_left -= len(data)
+        if self.xml_left < 0:
+            raise ValueError("web_run_limit")
         tree = _xml.parse(data, "web")
         ns = "{http://www.sitemaps.org/schemas/sitemap/0.9}" if tree.tag.startswith("{") else ""
         children = index and tree.tag == ns + "sitemapindex"
@@ -183,27 +252,28 @@ class Site:
                     raise ValueError("web_destination")
                 self._map(target, pages, index=False)
             elif target:
-                pages[target] = None
+                modified = _lastmod(entry.findtext(ns + "lastmod", ""))
+                # Conflicting duplicate dates cannot justify skipping a page.
+                pages[target] = modified if pages.get(target, modified) == modified else None
                 if len(pages) > 2048:
                     raise ValueError("web_page_limit")
 
-    def pages(self, since):
+    def pages(self, known, since):
+        self.known, self.since = known, since
         with closing(requests.adapters.HTTPAdapter()) as adapter:
             self.adapter = adapter
             if self.origin.scheme == "https":
                 adapter.poolmanager.connection_pool_kw.update(
                     server_hostname=self.origin.hostname, assert_hostname=self.origin.hostname
                 )
-            _, _, _, data = self.fetch("/robots.txt", "robots", set(), None)
-            self.robots = RobotFileParser()
-            self.robots.parse(data.decode("utf-8-sig").splitlines())
-            paths = self.scope.paths
+            _, _, _, data = self.fetch("/robots.txt", "robots", set())
+            self.rules = _robots(data)
+            paths: dict[str, float | None] = dict.fromkeys(self.scope.paths or ())
             if self.scope.sitemap:
-                paths = {}
                 self._map(self.scope.sitemap, paths)
                 if not paths:
                     raise ValueError("web_sitemap_empty")
             visited: set[str] = set()
-            for path in paths:
-                if result := self.fetch(path, "page", visited, since):
+            for path, modified in paths.items():
+                if result := self.fetch(path, "page", visited, modified):
                     yield result

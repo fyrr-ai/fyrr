@@ -52,7 +52,7 @@ COMPOSED = {
     ),
     *(
         f"{provider}_{code}"
-        for provider in ("azure_blob", "nextcloud", "rss", "s3")
+        for provider in ("azure_blob", "nextcloud", "rss", "s3", "web")
         for code in ("doctype", "xml_invalid", "xml_limit")
     ),
     *(

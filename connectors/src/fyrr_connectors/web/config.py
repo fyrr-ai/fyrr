@@ -27,10 +27,10 @@ class Settings(ConfigModel):
             raise ConfigError("settings.api_endpoint", "loopback tests require a port")
 
 
-def valid_path(path: str, *, spaces=False) -> bool:
+def valid_path(path: str, *, discovered=False) -> bool:
     return bool(
-        re.fullmatch(r"/[\w./~ -]*" if spaces else r"/[\w./~-]*", path)
-        and not path.endswith(" ")
+        re.fullmatch(r"/[^\\?#%\x00-\x1f\x7f-\x9f]*" if discovered else r"/[\w./~-]*", path)
+        and path == path.rstrip()
         and "//" not in path
         and not {".", ".."}.intersection(path.split("/"))
         and len(path.encode()) <= MAX_ID_BYTES - len("web:")

@@ -57,9 +57,12 @@ prefixes = ["/guide/", "/reference/"]
   stops the scan without deleting anything. If no pages match, check the prefixes.
 - A page disappears after two complete passes omit it or get `404` or `410` and the
   writer commits. Other page errors stop the scan.
-- Content sync sends `If-Modified-Since` for known pages. A server that replies
-  `304` saves the download. The first run after 24 hours reads every page in full,
-  even if the site's dates are wrong. Access checks always read the full pages.
+- Content sync skips a known page if its sitemap `lastmod` predates the last
+  completed scan. Otherwise it asks the server to check the page's `ETag` or
+  `Last-Modified` value, falling back to the scan date. A `304` saves the download.
+- The first content sync after 24 hours reads every page in full. An incorrect
+  sitemap date can hide an edit or a missing page until then. Reconciliation and
+  access checks always fetch the pages.
 
 ## Documents
 
@@ -78,7 +81,9 @@ rely on styles to keep text private.
 ## Pages that ask not to be indexed
 
 The connector calls itself `FyrrBot/<SDK version>`. In both modes it checks
-`/robots.txt` before each pass (needs v0.3.0). It skips excluded pages. A missing
+`/robots.txt` before each pass (needs v0.3.0). It follows same-origin redirects for
+this file and skips pages excluded by the `FyrrBot` groups, or by `*` if there is
+no matching group. The longest matching rule wins. A tie favors `Allow`. A missing
 file (`404` or `410`) allows the scan. Other errors stop it.
 
 It leaves out a page with `noindex`, `none`, `noarchive`, `nosnippet` or `max-snippet:0` in its [robots
@@ -88,16 +93,21 @@ only `nofollow` is indexed.
 
 ## Limits
 
-With `paths`, a missing page or redirect stops the scan. Update the list and retry.
+With `paths`, a missing page or page redirect stops the scan. Update the list and retry.
 In either mode, each page to index must:
 
 - answer with status 200;
 - be `text/html` in UTF-8, uncompressed, and at most 16 MiB;
 - contain some text, and close every element that the connector [skips](#documents).
 
-With v0.3.0, a run has 10 minutes, 10,000 requests and 512 MiB of response bodies
-across all passes and retries. Each file can be at most 16 MiB. Both compressed and
-expanded bytes count. If a limit stops a run, narrow the scope.
+With v0.3.0, each sync kind for one source has its own limits. For example, content
+and reconciliation each get 10 minutes, 10,000 requests and 512 MiB of response bodies.
+All passes and retries of the same kind share those limits. Both compressed and
+expanded bytes count. Each file can be at most 16 MiB.
+
+A sync kind can read up to 64 MiB of uncompressed sitemap XML in total. Each XML file
+can contain up to 100,000 elements and attributes combined, nested at most 64 levels
+deep. If a limit stops a run, narrow the scope or split the sitemap.
 
 A page that you remove from `paths` stays searchable until the next successful sync and
 commit.

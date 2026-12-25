@@ -5,10 +5,9 @@ import re
 import time
 from collections.abc import Iterator
 from contextlib import closing
-from email.utils import formatdate
+from dataclasses import dataclass, replace
 from functools import cached_property
 from io import StringIO
-from urllib.parse import quote
 
 from .._delegated import PublicSnapshot
 from .._html import _Article
@@ -16,7 +15,7 @@ from .._snapshot import Document
 from ..arrow import document_changes
 from ..connector import ContentBatch
 from .config import Scope, Settings
-from .site import Site, blocked, check_type
+from .site import Site, blocked, check_type, encoded
 
 _VOID = {
     "area",
@@ -97,10 +96,34 @@ class _Page(_Article):
             super().handle_data(data)
 
 
+@dataclass(frozen=True)
+class _WebDocument(Document):
+    validator: str
+
+    def upsert(self, readers, limit):
+        row = super().upsert(readers, limit)
+        if self.validator:
+            return replace(row, source_revision=f"{row.source_revision}:{self.validator}")
+        return row
+
+
+def _validator(headers) -> str:
+    # Leave room for both the content hash and the permission proof.
+    tag = headers.get("ETag", "")
+    if re.fullmatch(r'(?:W/)?"[!#-~]{0,96}"', tag):
+        return tag
+    date = headers.get("Last-Modified", "")
+    return (
+        date
+        if re.fullmatch(r"[A-Za-z]{3}, [0-9]{2} [A-Za-z]{3} [0-9]{4} [0-9:]{8} GMT", date)
+        else ""
+    )
+
+
 class Web(PublicSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
-    _since: str | None = None
+    _since: int | None = None
 
     @cached_property
     def _site(self):
@@ -119,14 +142,14 @@ class Web(PublicSnapshot[Settings, Scope]):
         full = now
         if stamp and now - 86400 < int(stamp[1]) <= int(stamp[2]) <= now:
             full = int(stamp[1])
-            self._since = formatdate(int(stamp[2]) - 1, usegmt=True)
+            self._since = int(stamp[2])
         changed = False
         try:
             for batch in super().content(cursor):
                 changed = True
                 yield batch
-            # A failed or partial scan must never advance the refresh date.
-            if changed or not self._since:
+            # Only a complete walk can acknowledge a newer lastmod with unchanged text.
+            if changed or not self._since or self._site.earliest_checked < now:
                 yield ContentBatch(changes=document_changes([]), cursor=f"{prefix}{full}:{now}")
         finally:
             self._since = None
@@ -140,17 +163,14 @@ class Web(PublicSnapshot[Settings, Scope]):
         yield from super()._scan(seen)
 
     def documents(self) -> Iterator[Document]:
-        def since(path):
-            return self._since if self._since and self._known.get("web:" + path) else None
-
-        with closing(self._site.pages(since)) as pages:
-            for path, status, _, data in pages:
+        with closing(self._site.pages(self._known if self._since else {}, self._since)) as pages:
+            for path, status, headers, data in pages:
                 if data is None or status in (404, 410):
                     continue
                 if status == 304:
                     self._seen.add("web:" + path)
                     continue
-                url = self.context.settings.api_endpoint + quote(path)
+                url = self.context.settings.api_endpoint + encoded(path)
                 if b"\0" in data:
                     raise ValueError("web_page_invalid")
                 try:
@@ -173,7 +193,8 @@ class Web(PublicSnapshot[Settings, Scope]):
                 )
                 if page.hidden or page.in_title or not body:
                     raise ValueError("web_page_invalid")
-                yield Document(
+                yield _WebDocument(
+                    validator=_validator(headers) if self.context.scope.sitemap else "",
                     root_id="web:" + path,
                     source_type="web-page",
                     source_uri=url,
