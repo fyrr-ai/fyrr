@@ -1,0 +1,27 @@
+schema_version: "1.0"
+
+extension:
+  id: fyrr
+  name: "fyrr decisions"
+  version: "0.3.0"
+  description: "Look up earlier decisions before writing a specification or plan."
+  author: fyrr
+  repository: https://github.com/fyrr-ai/fyrr
+  license: Apache-2.0
+
+requires:
+  speckit_version: ">=1.5.1"
+
+provides:
+  commands:
+    - name: speckit.fyrr.decisions
+      file: commands/speckit.fyrr.decisions.md
+      description: "Find earlier decisions with the connected fyrr reader."
+
+hooks:
+  before_specify:
+    command: speckit.fyrr.decisions
+    optional: false
+  before_plan:
+    command: speckit.fyrr.decisions
+    optional: false

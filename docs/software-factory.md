@@ -73,10 +73,42 @@ Three things help agents that work alone:
    fyrr --config /etc/fyrr/fyrr.toml reader search 'a question about your work' --limit 3
    ```
 
+## Look up decisions with Spec Kit
+
+Before you specify a feature or plan its implementation, check what the
+team already decided. The extension runs the same
+[decision lookup](connect.md#look-up-earlier-decisions) at both steps.
+Connect a fyrr reader in your coding agent. The extension includes the skill.
+
+**Check who can read the repository.** A quote in a specification or plan
+lands in a file you commit. Someone who reads that file later may have no
+right to read the source. Review the text and links before committing.
+Remove anything the repository's readers may not see.
+
+The [Spec Kit community catalog](https://github.github.com/spec-kit/extensions/catalogs.html)
+lists extensions for discovery. To install from the release ZIP
+(**needs v0.3.0**), run this command in a project initialized with Spec Kit
+1.5.1 or later. Confirm the source when prompted.
+
+```sh
+specify extension add fyrr --from https://github.com/fyrr-ai/fyrr/releases/download/v0.3.0/fyrr-spec-kit-0.3.0.zip
+```
+
+Restart your agent. Ask Spec Kit to specify an invoice export, then to
+plan it. Look for `speckit.fyrr.decisions` under both `before_specify`
+and `before_plan` in `.specify/extensions.yml`. Check **Earlier decisions**
+in the specification and plan. With no reader, the command records
+“The reader did not answer”. With no match, it records “Nothing found”.
+In both cases Spec Kit continues. A partial answer lists the gaps.
+
+To remove both hooks, run `specify extension remove fyrr` and confirm.
+Earlier specifications and plans keep their text.
+
 ## Start every task with one search
 
-The factory gives the agent its ticket. fyrr adds what nobody linked to it. Let the agent
-begin with one search that has two queries, the ticket's title and its text:
+The decision lookup sends only a short question. For a general search,
+if you can share the ticket with the reader, send the title and text
+as two queries in one call.
 
 ```json
 { "queries": ["<ticket title>", "<start of the ticket body, at most 4,096 bytes>"], "limit": 20 }

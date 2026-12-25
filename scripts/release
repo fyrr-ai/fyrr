@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Assembles versioned release artifacts locally, from the same steps the
 # repository already uses: the pinned release builds of both binaries,
-# the clients and the connector SDK, and the two images as
+# the clients, connector SDK and Spec Kit extension, and the two images as
 # scripts/images builds and tests them. This script uploads, pushes and tags
 # nothing; on a `v*` tag, .github/workflows/release.yml runs CI and then
 # publishes this script's output.
@@ -16,14 +16,14 @@
 # --out DIR          output directory (default: target/release-artifacts)
 # --binaries DIR     assemble from DIR/fyrr and DIR/fyrr-reader instead of
 #                    compiling, for binaries built elsewhere from this commit
-# --no-packages      another platform supplies the clients and SDK to release-combine
+# --no-packages      another platform supplies the clients, SDK and Spec Kit extension
 # --no-images        skip the images (their row in manifest.txt is then n/e)
 #                    and the preflight's Docker checks (scripts/doctor --local,
 #                    which only warns about cargo-deny); compiling the binaries
 #                    on the host still requires the pinned mbx
 #
 # Output: DIR/fyrr-V/ with LICENSE and NOTICE, the full and reader-only
-# binaries, the clients and SDK, the generated schemas and MCP fixtures (with
+# binaries, the clients, SDK and Spec Kit ZIP, schemas and MCP fixtures (with
 # LICENSE and NOTICE), the OpenAPI description (fyrr-openapi-V.json), the image
 # archives, manifest.txt and SHA256SUMS. The new directory is assembled and
 # verified beside the old one and replaces it only when complete, so a failed
@@ -180,7 +180,7 @@ env -i "$DIR/fyrr-$VERSION-$PLATFORM" --version | grep -q 'full build' || die "t
 
 # --- platform-independent packages ------------------------------------------
 if ((PACKAGES)); then
-  log "building the clients and connector SDK"
+  log "building the clients, connector SDK and Spec Kit extension"
   packages="$STAGING/packages"
   uv build --quiet --out-dir "$packages" "$ROOT/connectors"
   uv build --quiet --out-dir "$packages" "$ROOT/clients/python"
@@ -194,6 +194,18 @@ if ((PACKAGES)); then
     npm pack --pack-destination "$packages" --ignore-scripts
   )
   mv "$packages"/fyrr_{connectors,client}-*.{whl,tar.gz} "$packages"/fyrr-client-*.tgz "$DIR/"
+  # Store the shared skill as a regular file, with fixed timestamps and permissions.
+  python3 - "$DIR/fyrr-spec-kit-$VERSION.zip" <<'PYTHON'
+import sys
+from pathlib import Path
+from zipfile import ZipFile, ZipInfo
+
+with ZipFile(sys.argv[1], "w") as archive:
+    for name in ("extension.yml", "commands/speckit.fyrr.decisions.md"):
+        archive.writestr(ZipInfo(name), (Path("extensions/spec-kit") / name).read_bytes())
+    for name in ("LICENSE", "NOTICE"):
+        archive.writestr(ZipInfo(name), Path(name).read_bytes())
+PYTHON
 fi
 
 # --- license and contracts --------------------------------------------------
@@ -234,6 +246,7 @@ fi
   echo "rustc $(rustc --version)"
   if ((PACKAGES)); then
     echo "sdk $(basename "$DIR"/fyrr_connectors-*.whl)"
+    (cd "$DIR" && printf 'sha256 ' && sha256sum "fyrr-spec-kit-$VERSION.zip")
   fi
   echo "$image_row"
   if [[ -n "$image_tag" ]]; then
