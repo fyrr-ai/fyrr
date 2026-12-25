@@ -20,6 +20,7 @@ services:
       ENABLE_SIGNUP: "false"
       ENABLE_ADMIN_CHAT_ACCESS: "false"
       ENABLE_ADMIN_EXPORT: "false"
+      ENABLE_MESSAGE_RATING: "false"
       ENABLE_OLLAMA_API: "false"
       OAUTH_SCOPES: openid email profile fyrr:read
       TOOL_SERVER_CONNECTIONS: >-
@@ -33,6 +34,8 @@ configs:
     content: |
       import /etc/caddy/Caddyfile
       https://${CHAT_HOST:?} {
+          @private path_regexp ^/api/v1/(users/[^/]+/oauth/sessions|evaluations/feedback.*)
+          respond @private 403
           reverse_proxy chat:8080
       }
 

@@ -12,9 +12,12 @@ Open WebUI is a separate product with its [own license](https://github.com/open-
 **The model receives the question and the passages that fyrr returns.**
 With a hosted model those leave your company. Use a local model for private
 data and protect the chat volume, which holds conversation history.
-The overlay turns off administrator access to other people's chats and
-bulk exports. Choose a trusted administrator because they still control
-connections and settings.
+
+**Choose a chat administrator who may read everything in fyrr.** The
+overlay blocks the usual administrator views of other people's chats
+and bulk exports. An administrator can still read every conversation
+and use each signed-in person's fyrr access, for example by installing
+an Open WebUI [Function](https://docs.openwebui.com/getting-started/quick-start/connect-a-provider/starting-with-functions/).
 
 ## Prepare the chat
 

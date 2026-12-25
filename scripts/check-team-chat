@@ -101,7 +101,7 @@ ask() {
     if jq -e '.done' <<< "$message" >/dev/null; then
       if ! docs=$(jq -er '.content | fromjson | [.hits[] | .source_id + "/" + .root_id] |
         sort | join(",")' <<< "$message" 2>/dev/null); then
-        echo "Missing or invalid JSON from fyrr_search for $user. Check the reader and MCP connection." >&2
+        echo "Missing or invalid JSON from fyrr_search for $user. Check the reader, MCP connection, and model." >&2
         return 1
       fi
       return
@@ -164,10 +164,11 @@ echo "Only finance received payroll"
 
 owner=$(api grace "v1/chats/$thread" | jq -er .user_id)
 denied=true
-for path in "list/user/$owner" "$thread" all/db; do
-  status=$(api operator "v1/chats/$path" --no-fail -o /dev/null -w '%{http_code}')
-  echo "Admin GET /api/v1/chats/$path returned HTTP $status"
-  test "$status" = 401 || denied=false
+for path in "chats/list/user/$owner" "chats/$thread" chats/all/db \
+  "users/$owner/oauth/sessions" evaluations/feedbacks/all/export; do
+  status=$(api operator "v1/$path" --no-fail -o /dev/null -w '%{http_code}')
+  echo "Admin GET /api/v1/$path returned HTTP $status"
+  [[ $status == 401 || $status == 403 ]] || denied=false
 done
 test "$denied" = true
 api operator v1/auths/ | jq -e '.role=="admin"'
