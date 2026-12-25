@@ -643,6 +643,9 @@ fn status_table(report: &serde_json::Value) -> String {
                 "{id:<width$}  {at:<20}  {age:>9}  {:>5}  {accounts:>8}  {skipped}{gap}",
                 row["documents"].to_string()
             );
+            if let Some(unread) = row["unread_channels"].as_u64() {
+                let _ = writeln!(table, "  {id}: {unread} unread channels");
+            }
         }
         let _ = writeln!(
             table,
@@ -913,11 +916,13 @@ mod tests {
     fn status_table_shows_recovery_and_the_sources_behind_warnings() {
         let mut report = serde_json::json!({
             "recovery":{"accepted_at":null,"pending":[{"entry":"team:members","reason":"awaiting_read"}]},
+            "sources":{"chat":{"unread_channels":44}},
             "kept_reader_sources":["notes"],
             "unsynced_sources":["archive"],
             "retired_sources_configured":["old"],
         });
         let table = super::status_table(&report);
+        assert!(table.contains("chat: 44 unread channels"));
         assert!(table.contains("recovery closed"));
         assert!(table.contains("team:members") && table.contains("awaiting_read"));
         for field in [

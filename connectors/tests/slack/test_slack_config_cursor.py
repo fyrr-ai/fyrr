@@ -125,3 +125,64 @@ def test_a_cursor_of_an_older_version_says_when_all_was_looked_through(step, sin
     state.channels["C001"] = ChannelCursor(since=NOW, step=step, start=NOW, anchors=[[1, 2]])
     place = Cursor.decode(state.encode(), scope).channels["C001"]
     assert (place.sweeps, place.start) == ([since, since], since)
+
+
+@pytest.mark.parametrize("width", [11, 32])
+def test_300_independent_channel_frontiers_fit_even_without_compression(width):
+    import random
+    import string
+
+    randomizer = random.Random(300)
+    scope = Scope.parse({"include": ["*"]})
+    cursor = Cursor.decode(None, scope, "T001")
+    for n in range(300):
+        key = "CG"[n % 2] + "".join(
+            randomizer.choices(string.ascii_uppercase + string.digits, k=width - 1)
+        )
+        times = sorted(randomizer.randrange(10**18) for _ in range(11))
+        if width == 11:
+            for i in (0, 5, 6, 9):
+                times[i] = NOW + i * DAY + randomizer.randrange(86400) * 1_000_000
+        cursor.channels[key] = ChannelCursor(
+            since=times[10],
+            windows=times[3],
+            threads=times[4],
+            start=times[0],
+            step=times[9] if n % 2 else 0,
+            initial=n % 6 in (0, 2),
+            anchors=[times[1:3]],
+            sweeps=times[5:7],
+            look=times[7:9],
+            empty=bool(n % 2),
+        )
+    cursor.early = cursor.after = key
+    encoded = cursor.encode()
+    assert len(encoded.encode()) <= 16384
+    resumed = Cursor.decode(encoded, scope, "T001")
+    assert encoded.startswith("U100:")
+    assert resumed.after == resumed.early == key
+    assert resumed.channels.keys() == cursor.channels.keys()
+    for key, old in cursor.channels.items():
+        new = resumed.channels[key]
+        assert new.initial == old.initial
+        assert (new.since, new.windows, new.threads, new.empty) == (
+            old.since,
+            old.windows,
+            old.threads,
+            old.empty,
+        )
+        assert (0 < new.step <= old.step) if old.step else new.step == 0
+        assert 0 < new.start <= old.start
+        assert 0 < new.sweeps[0] <= old.sweeps[0]
+        if width == 11:
+            assert (new.step, new.start, new.sweeps) == (old.step, old.start, old.sweeps)
+    with pytest.raises(ValueError, match="slack_cursor_invalid"):
+        Cursor.decode(encoded[:-10], scope, "T001")
+    # Even all 63 IDs beside a glob must fit when none has a live entry.
+    ids = {f"C{n:031}" for n in range(63)}
+    scope = Scope.parse({"include": ["room-*", *sorted(ids)]})
+    cursor.seen = encode_seen("T001", ids)
+    encoded = cursor.encode()
+    assert len(encoded.encode()) <= 16384
+    assert Cursor.decode(encoded, scope, "T001").seen == cursor.seen
+    assert not Cursor.decode(encoded, scope, "T002").seen

@@ -50,11 +50,25 @@ bots = false
 
 | Key | Meaning |
 | --- | --- |
-| `scope.include`, `scope.exclude` | IDs of channels or patterns for their names. `exclude` wins. One source reads at most 64 channels |
+| `scope.include`, `scope.exclude` | IDs of channels or patterns for their names. `exclude` wins. Up to 64 patterns or IDs in each list |
 | `scope.channel_types` | `public_channel`, `private_channel` or both |
 | `scope.bots` | Read messages of bots too. Off by default |
 | `scope.include_shared` | Read channels that you share with other workspaces. Only for `fixed`, off by default |
 | `settings.corporate_domains` | The e-mail domains whose accounts [connect by themselves](#permissions). By default `identity.directory.verified_domains` |
+
+### Every public channel (needs v0.3.0)
+
+Set `include = ["*"]` and `channel_types = ["public_channel"]` in `[sources.scope]`.
+Keep `exclude` for exceptions. A source can match **300 channels** (64 in v0.2.1).
+If more match, the run fails with `slack_scope_exceeds_300_channels_use_several_sources`.
+This also stops permissions and members reads. The last published rights stay in
+force until a successful update. Narrow the patterns or split the workspace across
+sources.
+
+Each listing checks the current names and archive flags. A new match joins the next
+content sync. A channel that stops matching leaves the index at the next complete
+listing. Archived channels still count and stay readable. A rename or archive changes
+a document's metadata when the connector reads that document again.
 
 ## Documents
 
@@ -92,7 +106,7 @@ workspace.
 | A recent message that was edited or deleted | The next content sync |
 | An older message that was edited or deleted | The round |
 | A reply that was edited or deleted | The next content sync for up to 100 of the newest threads that it comes across, the round for the others |
-| The first reply to a message that fyrr leaves out, such as one of a bot | 6 to 12 hours, up to a day with 64 channels. fyrr finds it only up to 10,000 messages before the oldest published conversation |
+| The first reply to a message that fyrr leaves out, such as one of a bot | Usually 6 to 12 hours. Only one more nonempty channel gets this check per run, so 300 can take over three days at 15-minute intervals. fyrr finds it only up to 10,000 messages before the oldest published conversation |
 | A conversation without any message left, or a thread whose first message is gone | The next complete listing, once a day by default |
 | A channel that was archived | Nothing: it stays readable |
 | A channel that the account can no longer open | With `sync`, nobody reads it after the next permissions run. With `fixed`, people read it until the next complete listing, which removes its documents |
@@ -102,9 +116,41 @@ at most an hour before the last sync.
 
 ### The first sync
 
-A sync reads new messages first, then channels that it has never read, then the round. It
-hands over what it has as it goes, and the next run continues where it stopped. So a large
-workspace may take several runs. `--full` does not help: it starts over.
+A sync hands over batches as it goes. Above 64 channels (needs v0.3.0), the next run
+starts with the channel after the last saved batch, then wraps around. A busy channel
+gets another turn where it left off. Allow enough time for the channel list, a history
+read and a batch. Keep the cursor between runs. `--full` starts over.
+
+For more than 64 channels, `fyrr writer status --sources` shows how many still need
+their first read (`unread_channels` in JSON, needs v0.3.0). The count comes from the
+last saved batch and includes partly read channels. At zero, publication and
+permissions can still be pending.
+
+For 300 channels with 15 messages each, no threads and one author, budget **about
+18 minutes** for the first content sync with an internal company app. That allows
+300 [history requests](https://docs.slack.dev/reference/methods/conversations.history/)
+and 600 [channel checks](https://docs.slack.dev/reference/methods/conversations.info/)
+at 50 per minute, in sequence. For a distributed app outside the Slack Marketplace
+under the stricter limit of one history request per minute, allow **just over five
+hours**. More pages, threads, authors, retries and restarts add time.
+
+The default `--timeout 10m` splits even the 18-minute read across runs. **Permissions,
+members and reconciliation start over on timeout.** If the rights reads never finish,
+new documents can stay hidden and old grants stay in force.
+
+For the example above, allow about 18 minutes for permissions and 12 for members.
+Reconciliation reads history twice and can take about 30 minutes internally or
+10½ hours under the stricter limit. One worker can run all four reads in sequence.
+Start with these settings for `writer sync` or `writer serve` and adjust after measuring.
+
+| App | Worker timeout | `[sources.intervals]` for content, permissions and members | Reconcile |
+| --- | --- | --- | --- |
+| Internal | `--timeout 2h` | `2h` each | `1d` |
+| Distributed under the stricter limit | `--timeout 20h` | `20h` each | `1d` |
+
+Long intervals delay revocations. If you need faster updates, use an internal app
+and run permissions and members separately from the long history reads with
+[`--kind`](../cli.md#sync-sources). With `fixed`, omit both rights intervals.
 
 When you change `include` or `exclude`, only the added channels are read in full. A change
 of `bots` reads every channel again.

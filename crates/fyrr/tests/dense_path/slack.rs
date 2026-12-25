@@ -4,11 +4,16 @@ use super::synthetic::{FIXED, SYNC, Server as Fake, connector_fixture, kind_stat
 use super::*;
 
 fn fixture(fake: &Fake, permissions: &str) -> (PathBuf, PathBuf, FixtureRoot) {
+    let scope = if permissions == FIXED {
+        "\nchannel_types=['public_channel']"
+    } else {
+        ""
+    };
     connector_fixture(
         &format!(
             "[[sources]]\nid='slack'\ntype='slack'\n{permissions}\n[sources.settings]\n\
              workspace_id='T001'\ntoken={{ env='FYRR_TEST_SLACK_TOKEN' }}\n\
-             api_endpoint='{}'\n[sources.scope]\ninclude=['*']",
+             api_endpoint='{}'\n[sources.scope]\ninclude=['*']{scope}",
             fake.endpoint
         ),
         2,
@@ -97,6 +102,33 @@ async fn slack_fixed_windows_threads_quarantine_and_reconcile_on_storage() {
     synced(&worker, &["--kind", "reconcile"]);
     publish(&commit);
     assert!(source_roots(&worker, "slack").await.is_empty());
+
+    // A public workspace spans list pages and full-sized envelopes.
+    for path in [&worker, &commit] {
+        let config = std::fs::read_to_string(path).unwrap();
+        std::fs::write(
+            path,
+            config.replace_exactly("# fyrr-test-group-rows = 2", "", 1),
+        )
+        .unwrap();
+    }
+    fake.call("workspace_channels", json!({}));
+    fake.call("channel", json!({"identity":"C002","name":"support"}));
+    let parent = fake.call(
+        "post",
+        json!({"channel":"C002","text":"fixture document 0"}),
+    );
+    fake.call(
+        "post",
+        json!({"channel":"C002","thread":parent["ts"],"text":"fixture document 3"}),
+    );
+    synced(&worker, &["--kind", "content"]);
+    publish(&commit);
+    let roots = source_roots(&worker, "slack").await;
+    assert_eq!(roots.len(), 300);
+    let status = super::hosts::command(&worker, &["writer", "status", "--sources"]);
+    assert_eq!(status["sources"]["slack"]["unread_channels"], 0);
+    assert_eq!(synced(&worker, &["--kind", "content"])["paid_calls"], 0);
 }
 
 #[tokio::test]

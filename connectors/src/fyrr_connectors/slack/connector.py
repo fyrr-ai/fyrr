@@ -38,6 +38,7 @@ from .client import ApiError, Client
 from .config import Scope, Settings
 from .feeds import (
     PER_CHANNEL_ANCHORS,
+    SMALL_SCOPE,
     TARGET,
     Channel,
     ChannelCursor,
@@ -331,8 +332,24 @@ class Slack(Connector[Settings, Scope]):
             }
             spans.append((start, 3, end, partial(emptied, start, end, stamps)))
         changed = signs(messages)
-        due = {thread for _, thread in shown} - known_threads
-        due |= {thread for thread, sign in changed.items() if sign >= look}
+        due = {thread for thread, sign in changed.items() if sign >= look}
+        due |= {thread for _, thread in shown} - known_threads
+        if news and self.large:
+            # A quarantined thread has no revision, even inside a published
+            # window. Resume only if the same threads precede the checkpoint.
+            # A first reply behind it changes the prefix, so its parent moves
+            # to a thread before the window is rebuilt. Replies to existing
+            # threads leave the order intact.
+            saved = self.state.channels.get(channel.id)
+            marker = saved.threads if saved and len(saved.look) == 2 else 0
+            self.thread_markers: dict[int, int] = {}
+            prefix = hashlib.sha256()
+            for thread in sorted(found, key=found.__getitem__):
+                prefix.update(thread.to_bytes(8, "big"))
+                position = int.from_bytes(prefix.digest()[:8], "big") % (10**18 - 1) + 1
+                self.thread_markers[thread] = position
+                if position == marker:
+                    due.difference_update(self.thread_markers)
         rest = changed.keys() - due
         open_ones = {m.ts for m in messages if m.ts in rest - known_threads and self._answered(m)}
         again = rest & known_threads
@@ -370,11 +387,20 @@ class Slack(Connector[Settings, Scope]):
     def _news(self, channel, hand):
         """Hands over what is new since the channel's cursor, oldest first."""
         frontier = self.client.now
-        new = ChannelCursor(start=frontier, sweeps=[frontier, frontier])
-        previous = self.state.channels.get(channel.id, new).until(frontier)
+        large = self.large
+        new = ChannelCursor(start=frontier, sweeps=[frontier, frontier], initial=True)
+        saved = self.state.channels.get(channel.id, new)
+        previous = saved.until(frontier)
         ledger = self.ledger[channel.id]
-        tail = max((pair[0] for pair in previous.anchors), default=previous.since)
-        recent = min(tail, max(0, previous.since - OVERLAP)) if previous.since else 0
+        if large and len(previous.look) == 2:
+            # Even within the overlap, resume at the next unread part. The
+            # following complete pass checks the overlap again.
+            recent = min(frontier, max(0, saved.since - OVERLAP))
+        else:
+            tail = max((pair[0] for pair in previous.anchors), default=previous.since)
+            if large and not previous.anchors:
+                tail = max(ledger, default=tail)
+            recent = min(tail, max(0, previous.since - OVERLAP))
         # A window is read whole: from its start on where the recent messages begin within it,
         # and to its end where the clock, which can be behind that of the last run, is within it.
         spans = merged(ledger.values())
@@ -386,16 +412,23 @@ class Slack(Connector[Settings, Scope]):
         look, *going_on = previous.look or [previous.since]
         first = going_on[0] if going_on else frontier
         begun = replace(previous, look=[look, first])
+        # While news is incomplete, the thread marker tracks progress inside
+        # the current part. A completed part has no thread to resume after.
+        if large:
+            begun.threads = 0
         news = recent, max(0, previous.sweeps[0] - OVERLAP)
         for rest, changes in self._parts(channel, oldest, latest, max(0, look - OVERLAP), news):
             # Stopped here, the next run reads from `rest` on. Without anchors, which would
             # make it begin at the last window again.
-            place = replace(begun, since=min(rest + OVERLAP, frontier), anchors=[])
+            limit = 10**18 - 1 if large else frontier
+            place = replace(begun, since=min(rest + OVERLAP, limit), anchors=[])
             yield from hand(channel, changes, place)
         anchors = [ledger[key] for key in sorted(ledger)[-PER_CHANNEL_ANCHORS:]]
-        place = replace(begun, since=frontier, anchors=anchors, look=[])
+        place = replace(begun, since=frontier, anchors=anchors, look=[], initial=False)
         if going_on:
             place = replace(place, look=[first])
+        elif large:
+            place.threads = previous.threads
         yield from hand(channel, (), place)
 
     def _rotation(self, channel, hand):
@@ -511,13 +544,21 @@ class Slack(Connector[Settings, Scope]):
         due = sorted(
             (sign, thread) for thread, sign in unread.items() if sign >= place.start - OVERLAP
         )
+        # Packed clocks can rewind start. Take turns through a long list
+        # without advancing start past a thread that has yet to be read.
+        if self.state.shared_clocks and len(due) > AGAIN:
+            offset = place.early_offset if place.early_offset < len(due) else 0
+            for index, (_, thread) in enumerate(due[offset : offset + AGAIN], offset + 1):
+                place = replace(place, early_offset=index)
+                yield from self._read(channel, hand, [thread], place)
+            return
         begun = place.sweeps[1]
         # In the order of the changes: a run that is stopped, or has enough, is at the last one.
         for sign, thread in due[:AGAIN]:
             place = replace(place, start=min(sign + OVERLAP, begun))
             yield from self._read(channel, hand, [thread], place)
         if len(due) <= AGAIN:
-            place = replace(place, start=begun)
+            place = replace(place, start=begun, early_offset=0)
             rest = unread.keys() - {thread for _, thread in due}
             quiet = sorted(m.ts for m in messages if m.ts in rest and self._answered(m))
             if channel.id in self.blank:
@@ -534,10 +575,14 @@ class Slack(Connector[Settings, Scope]):
         document, of which it was all there is, and the one of the others that waited longest,
         if a sweep began since. Each sweep that takes some time, so that it is every `TARGET`."""
         places = {item.id: self.state.channels[item.id] for item in channels}
+        # With shared clocks, differently sized sweeps may never finish
+        # together. Use the news frontier and give each due channel a turn.
+        large = self.large
         behind = [
-            (place.start, key)
+            ((key <= self.state.early if large else place.start), key)
             for key, place in places.items()
-            if key not in self.blank and place.sweeps[1] - place.start >= TARGET // 2
+            if key not in self.blank
+            and (place.since if large else place.sweeps[1]) - place.start >= TARGET // 2
         ]
         longest = min(behind, default=(0, None))[1]
         return [item for item in channels if item.id == longest or item.id in self.blank]
@@ -545,12 +590,24 @@ class Slack(Connector[Settings, Scope]):
     def content(self, cursor):
         self._open(cursor)
         self.state.seen = self.note
+        # A channel can disappear during the scan. Use one cursor format
+        # throughout the run, even if the remaining count falls to 64.
+        large = self.large = len(self.channels) > SMALL_SCOPE
+        if large != bool(self.state.after):
+            # In a partial history read, large sources use the rotation
+            # marker for a thread prefix. Never use one as the other.
+            for state in self.state.channels.values():
+                if len(state.look) == 2:
+                    state.threads = 0
+        if not large:
+            self.state.after = self.state.early = ""
+
         pending: dict[str, Upsert | Delete] = {}
         # The `batch_weight` of each pending change; their sum bounds the batch's bytes.
         weights: dict[str, int] = {}
         acknowledged = set(self.known)
         bad = set()
-        kept = self.state.encode()
+        kept = self.state.encode(len(self.channels))
         began = time.monotonic()
         due: float = HAND_OVER
 
@@ -592,7 +649,7 @@ class Slack(Connector[Settings, Scope]):
             self.state.channels = {
                 key: value for key, value in self.state.channels.items() if key in self.channels
             }
-            kept = self.state.encode()
+            kept = self.state.encode(len(self.channels))
             batch = ContentBatch(changes=document_changes(pending.values()), cursor=kept)
             pending.clear()
             weights.clear()
@@ -653,48 +710,89 @@ class Slack(Connector[Settings, Scope]):
                 return
             if pending and over():
                 yield flush()
-            if change.root_id.split(":")[2] not in self.channels:
+            identity = change.root_id.split(":")[2]
+            if identity not in self.channels:
                 return
             pending[change.root_id] = change
             weights[change.root_id] = weight
             if isinstance(change, Upsert):
-                self.filled.add(change.root_id.split(":")[2])
+                # A batch of only quarantines leaves no live roots on reopen.
+                if not large or change.root_id not in bad:
+                    self.filled.add(identity)
                 self.known[change.root_id] = change.source_revision
             else:
                 self.known.pop(change.root_id, None)
 
+        def checkpoint():
+            nonlocal due
+            elapsed = time.monotonic() - began
+            if elapsed >= due and (pending or self.state.encode(len(self.channels)) != kept):
+                due = 2 * elapsed
+                yield flush()
+
         def hand(channel, changes, place):
             """Takes the changes, notes that the channel is read up to `place`, and from time to
             time hands over what there is: a run can be stopped at any moment."""
-            nonlocal due
             for change in changes:
                 yield from take(change)
+                # A window can cover many slow thread reads. Save the batch and
+                # turn, but advance the frontier only after the whole part.
+                if large:
+                    self.state.after = channel.id
+                    if len(place.look) == 2 and ":thread:" in change.root_id:
+                        saved = self.state.channels.get(channel.id)
+                        # The newest window can begin before the usual overlap.
+                        # Keep its edge until we finish the first part.
+                        since = saved.since if saved else 0
+                        if saved and len(saved.look) != 2:
+                            since = min(since, self.edges[channel.id] + OVERLAP)
+                        self.state.channels[channel.id] = replace(
+                            place,
+                            since=since,
+                            empty=channel.id not in self.filled,
+                            threads=self.thread_markers[int(change.root_id.rsplit(":", 1)[1])],
+                        )
+                    yield from checkpoint()
+            if large:
+                self.state.after = channel.id
             empty = channel.id not in self.filled
             self.state.channels[channel.id] = replace(place, empty=empty)
-            elapsed = time.monotonic() - began
-            if elapsed >= due and (pending or self.state.encode() != kept):
-                due = 2 * elapsed
-                yield flush()
+            yield from checkpoint()
 
         def place(channel):
             state = self.state.channels.get(channel.id, ChannelCursor())
             return not state.step, state.since
 
         def scan():
-            # What is new in every channel comes before the rotation of any, and the first read
-            # of a channel, which can take several runs, after what is new in the others. The
-            # channel read longest ago is first, so that no channel waits for the same others in
-            # each run that is stopped.
-            order = sorted(self.channels.values(), key=place)
+            # What is new in every channel comes before the rotation of any.
+            if large:
+                # The catalog is in ID order. Start beyond the last acknowledged
+                # part, even if a busy channel took the entire previous run.
+                order = list(self.channels.values())
+                pivot = bisect_right(list(self.channels), self.state.after)
+                order = order[pivot:] + order[:pivot]
+            else:
+                # Keep the order of smaller sources: updates before first reads.
+                order = sorted(self.channels.values(), key=place)
             for read in (self._news, self._rotation, self._early, self._again):
                 channels = [channel for channel in order if channel.id in self.channels]
+                if large and read == self._rotation:
+                    channels = [
+                        item for item in channels if not self.state.channels[item.id].rotated
+                    ]
                 if read == self._early:
+                    for state in self.state.channels.values():
+                        state.rotated = False
                     channels = self._waiting(channels)
                 for channel in channels:
                     if channel.id not in self.channels:
                         continue
                     try:
                         yield from read(channel, hand)
+                        if large and read == self._rotation:
+                            self.state.channels[channel.id].rotated = True
+                        if large and read == self._early and channel.id not in self.blank:
+                            self.state.early = channel.id
                     except ApiError as error:
                         # Do not start a second retry cycle to check channels
                         # when the connection or rate budget is exhausted.

@@ -64,6 +64,17 @@ class FakeSlack:
         self.messages.setdefault(identity, [])
         self.members.setdefault(identity, ["U001"])
 
+    def workspace_channels(self):
+        self.page_size = 100
+        for n in range(1, 300):
+            key = f"C{n:031}"
+            self.channel(key, f"room-{n}")
+            self.post(key, "fixture document 1")
+        self.channel("G001", "private", private=True)
+        self.channel("C999", "shared", shared=True)
+        for key in ("G001", "C999"):
+            self.post(key)
+
     def set_members(self, channel, members):
         self.members[channel] = members
 
