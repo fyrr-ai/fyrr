@@ -615,6 +615,9 @@ impl PatchArrays {
             }
             return Err(ScimError::new(400, "invalidPath"));
         };
+        if users && field == "active" && op == "remove" {
+            return Err(ScimError::new(400, "invalidValue"));
+        }
         if field == "active" && op != "remove" {
             resource[field] = active(item)?;
             return Ok(());
@@ -1846,13 +1849,24 @@ mod tests {
             &json!({
                 "schemas": [USER_SCHEMA],
                 "userName": "ada@example.test",
-                "active": true
+                "active": false
             }),
             true,
             "u1",
         )
         .unwrap();
         let patch_op = |ops: Value| json!({"schemas": [PATCH_SCHEMA], "Operations": ops});
+
+        for operation in [
+            json!({"op": "remove", "path": "active"}),
+            json!({"op": "remove", "path": "Active", "value": true}),
+            json!({"op": "remove", "path": format!("{USER_SCHEMA}:active")}),
+            json!({"op": "replace", "path": "active", "value": null}),
+            json!({"op": "replace", "value": {"active": null}}),
+        ] {
+            let err = patch(&user, &patch_op(json!([operation])), true).unwrap_err();
+            assert_eq!((err.status, err.kind), (400, "invalidValue"), "{operation}");
+        }
 
         // Add, replace, append via :subjects, and remove the identity extension.
         let added = patch(
