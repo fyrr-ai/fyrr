@@ -1,6 +1,7 @@
 //! Immutable membership/container inputs, referenced by the published identity generation.
 
 mod api_keys;
+pub(crate) mod explain;
 mod gate;
 pub(crate) mod grants;
 mod input;

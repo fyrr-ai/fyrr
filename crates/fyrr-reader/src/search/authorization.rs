@@ -1061,6 +1061,18 @@ fn partition_table_bytes(dataset: &Dataset, indexes: &[lance_table::format::Inde
 }
 
 impl PreparedReader {
+    /// Use the same principal, limits and row predicate for a writer's pinned scan.
+    #[cfg(feature = "writer-support")]
+    pub fn stdio_access(
+        config: &Config,
+        identity: &IndexedIdentity,
+        policy: &PolicyArtifact,
+    ) -> Result<(String, String)> {
+        let (key, _) = Self::resolve_stdio_principal(config, identity)?;
+        let predicate = Self::predicate(config, identity, policy, Some(&key))?;
+        Ok((key, predicate))
+    }
+
     /// Resolves `config.identity.stdio_user` against `identity`.
     ///
     /// For rolling-upgrade compatibility, if the raw `stdio_user` differs from

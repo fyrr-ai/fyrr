@@ -19,6 +19,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 - [Open WebUI](docs/team-chat.md) adds browser chat to the team server with a shared key or each person's Keycloak login.
 - The [offline setup](docs/network.md#run-offline) indexes and searches local notes with preloaded images and a model file.
+- [`writer explain`](docs/cli.md#explain-access) shows why a person cannot see a document and what to check next on the writer host (needs v0.3.0).
 - [SCIM provisioning](docs/identity.md#scim) accepts the documented Microsoft Entra ID and Okta requests, including changes without `If-Match` (needs v0.3.0).
 - HTTP readers can show a public [setup page](docs/connect.md#the-team-setup-page) with the server address, Claude connector links and instructions for each assistant (needs v0.3.0).
 - The [team server](docs/team-login.md) can import a Keycloak realm for Google Workspace or Microsoft Entra ID sign-in.

@@ -1479,7 +1479,13 @@ async fn identity_storage_inputs_credentials_missing_key_and_rotation_are_fail_c
     let (writer_metrics, reader_address, reader_metrics) = (free(), free(), free());
     let input=sandbox.input("members.json",&json!({"epoch":1,"members":[{"last":false,"users":[{"id":source_id,"email":email,"email_verification":"verified_corporate","active":true}]},{"last":true,"groups":[{"id":group_id,"members":[format!("usr:{source_id}")]}]}]}).to_string());
     let mut inputs: Value = serde_json::from_slice(&std::fs::read(&input).unwrap()).unwrap();
-    inputs["content"] = json!([[{"id":"permission-only","revision":"r1","readers":[format!("usr:{source_id}")],"texts":["storage canary document"]}]]);
+    let mut document = Sentinels::new();
+    let private_text = document.mark("document-text");
+    inputs["members"][0]["users"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":sentinels.mark("other-person"),"active":false}));
+    inputs["content"] = json!([[{"id":"permission-only","revision":"r1","readers":[format!("usr:{source_id}")],"texts":[format!("storage canary document {private_text}")]}]]);
     inputs["permissions"] = json!([[{"id":"permission-only","revision":"p1","readers":[format!("usr:{source_id}"),format!("grp:{group_id}")]}]]);
     inputs["container_grants"] = json!([[{"container_id":"container-only","container_kind":"folder","permission_revision":"p1","readers":[format!("usr:{source_id}")]}]]);
     std::fs::write(&input, serde_json::to_vec(&inputs).unwrap()).unwrap();
@@ -1776,6 +1782,45 @@ async fn identity_storage_inputs_credentials_missing_key_and_rotation_are_fail_c
         assert!(!body.contains(private), "{private}\n{body}");
     }
     assert_clean(&sentinels, &result, &sandbox, "reader metrics listener");
+    let explain = Sandbox::new("privacy-explain");
+    let explain_command = || {
+        explain.configured_command(
+            &config,
+            [
+                "writer",
+                "explain",
+                "--person",
+                &email,
+                "--url",
+                "test://permission-only",
+            ],
+        )
+    };
+    let mut result = explain_command().output().unwrap();
+    assert_clean(&sentinels, &result, &explain, "writer explain");
+    assert_clean(&document, &result, &explain, "writer explain");
+    assert!(result.status.success());
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    for field in ["publication_id", "reason", "next"] {
+        document.plant(report[field].as_str().unwrap(), field);
+    }
+    result.stdout.clear();
+    assert_clean(&document, &result, &explain, "answer outside stdout");
+    for result in [
+        explain_command()
+            .env_remove("FYRR_TEST_ENCRYPTION_KEY")
+            .output()
+            .unwrap(),
+        explain_command()
+            .env("FYRR_TEST_ENCRYPTION_KEY", "ff".repeat(32))
+            .output()
+            .unwrap(),
+    ] {
+        assert_clean(&sentinels, &result, &explain, "writer explain key");
+        assert_clean(&document, &result, &explain, "writer explain key");
+        assert!(!result.status.success() && result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("encryption_key"));
+    }
     let loaded = fyrr_core::config::load(&config).unwrap();
     let (store, root) = fyrr_storage::namespace_store(&loaded.config).unwrap();
     let before = fyrr_storage::optional_head(&loaded.config)
