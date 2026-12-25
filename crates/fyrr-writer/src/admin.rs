@@ -645,9 +645,15 @@ async fn read_resources(
 ) -> std::result::Result<Response, ScimError> {
     let query = reqwest::Url::parse(&format!("http://localhost{uri}"))
         .map_err(|_| ScimError::new(400, "invalidSyntax"))?;
-    let exclude_members = query
-        .query_pairs()
-        .any(|(key, value)| key == "excludedAttributes" && value.eq_ignore_ascii_case("members"));
+    let mut exclude_members = false;
+    for (key, value) in query.query_pairs() {
+        if key == "excludedAttributes" {
+            if !value.eq_ignore_ascii_case("members") {
+                return Err(ScimError::new(400, "invalidValue"));
+            }
+            exclude_members = true;
+        }
+    }
     let project = |resource: &Value| {
         // Compute the version from the full resource, even for a projection.
         let mut value = crate::scim::response(resource, users);
@@ -667,7 +673,7 @@ async fn read_resources(
     let mut count = 100usize;
     for (key, value) in query.query_pairs() {
         match key.as_ref() {
-            "excludedAttributes" if value.eq_ignore_ascii_case("members") => {}
+            "excludedAttributes" => {}
             "startIndex" => match value.parse::<usize>() {
                 Ok(v) if v > 0 => start = v,
                 _ => return Err(ScimError::new(400, "invalidValue")),

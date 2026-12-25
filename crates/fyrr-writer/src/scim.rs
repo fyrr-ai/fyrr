@@ -204,38 +204,70 @@ fn canonical_field(value: &str) -> Option<&'static str> {
     .into_iter()
     .find(|v| v.eq_ignore_ascii_case(value))
 }
+// RFC 7644 section 3.10 permits a resource's own core schema prefix.
+// Never interpret an extension URI as a field of the core schema.
+fn patch_path(path: &str, users: bool) -> Result<&str> {
+    if path.len() > 4096 {
+        return Err(ScimError::new(400, "invalidPath"));
+    }
+    let schema = if users { USER_SCHEMA } else { GROUP_SCHEMA };
+    if let Some((prefix, rest)) = path.split_at_checked(schema.len())
+        && prefix.eq_ignore_ascii_case(schema)
+        && let Some(field) = rest.strip_prefix(':')
+        && !field.split('[').next().unwrap_or_default().contains(':')
+    {
+        return Ok(field);
+    }
+    Ok(path)
+}
+
+// RFC 7643 complex attributes have only simple subattributes. Check their
+// names even when the writer discards the whole attribute.
+fn known_subattributes(item: &Value, known: impl Fn(&str) -> bool) -> bool {
+    let entries = item
+        .as_array()
+        .map_or(std::slice::from_ref(item), Vec::as_slice);
+    entries.iter().all(|entry| match entry {
+        Value::Object(fields) => fields.iter().all(|(name, value)| {
+            known(&name.to_ascii_lowercase()) && !value.is_object() && !value.is_array()
+        }),
+        Value::Array(_) => false,
+        _ => true,
+    })
+}
+
 // RFC 7643 sections 4.1 and 4.3. Discard these before building a resource
 // or a replay fingerprint. Unknown attributes must still fail the whole request.
 fn ignored_user_attribute(path: &str, item: &Value) -> bool {
     const ENTERPRISE: &str = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:user";
-    let enterprise_field = |field: &str| {
-        matches!(
-            field,
-            "employeenumber"
-                | "costcenter"
-                | "organization"
-                | "division"
-                | "department"
-                | "manager"
-                | "manager.value"
-                | "manager.$ref"
-                | "manager.displayname"
-        )
+    let enterprise_field = |field: &str, value: &Value| match field {
+        "manager" => {
+            known_subattributes(value, |key| matches!(key, "value" | "$ref" | "displayname"))
+        }
+        "employeenumber"
+        | "costcenter"
+        | "organization"
+        | "division"
+        | "department"
+        | "manager.value"
+        | "manager.$ref"
+        | "manager.displayname" => !value.is_object() && !value.is_array(),
+        _ => false,
     };
     let path = path.to_ascii_lowercase();
     if path == ENTERPRISE {
         return item.is_null()
             || item.as_object().is_some_and(|fields| {
                 fields
-                    .keys()
-                    .all(|key| enterprise_field(&key.to_ascii_lowercase()))
+                    .iter()
+                    .all(|(key, value)| enterprise_field(&key.to_ascii_lowercase(), value))
             });
     }
     if let Some(sub) = path
         .strip_prefix(ENTERPRISE)
         .and_then(|tail| tail.strip_prefix(':'))
     {
-        return enterprise_field(sub);
+        return enterprise_field(sub, item);
     }
     let (field, suffix) = path.split_at(path.find(['[', '.']).unwrap_or(path.len()));
     match field {
@@ -247,26 +279,36 @@ fn ignored_user_attribute(path: &str, item: &Value) -> bool {
                 let Some((filter, tail)) = filter.split_once(']') else {
                     return false;
                 };
-                if !matches!(eq_filter(filter), Some(("type" | "value", _))) {
+                let Some((key, literal)) = filter.split_once(" eq ") else {
+                    return false;
+                };
+                if !matches!(key, "type" | "value" | "primary" | "display")
+                    || !(matches!(literal, "true" | "false") || eq_filter(filter).is_some())
+                {
                     return false;
                 }
                 tail
             } else {
                 suffix
             };
-            matches!(
-                suffix,
-                "" | ".type" | ".primary" | ".display" | ".$ref" | ".value"
-            ) || field == "addresses"
-                && matches!(
-                    suffix,
-                    ".formatted"
-                        | ".streetaddress"
-                        | ".locality"
-                        | ".region"
-                        | ".postalcode"
-                        | ".country"
-                )
+            let known = |key: &str| {
+                matches!(key, "type" | "primary" | "display" | "$ref" | "value")
+                    || field == "addresses"
+                        && matches!(
+                            key,
+                            "formatted"
+                                | "streetaddress"
+                                | "locality"
+                                | "region"
+                                | "postalcode"
+                                | "country"
+                        )
+            };
+            if suffix.is_empty() {
+                known_subattributes(item, known)
+            } else {
+                suffix.strip_prefix('.').is_some_and(known)
+            }
         }
         _ => false,
     }
@@ -377,7 +419,7 @@ fn normalize_with(body: &Value, users: bool, id: &str, strict_email: bool) -> Re
         value["active"] = json!(true);
     }
     for (key, item) in object {
-        if matches!(key.as_str(), "schemas" | "id" | "meta" | "groups") {
+        if matches!(key.as_str(), "schemas" | "id" | "meta") {
             continue;
         }
         let Some(field) = canonical_field(key) else {
@@ -513,9 +555,6 @@ impl PatchArrays {
         item: &Value,
         users: bool,
     ) -> Result<()> {
-        if path.len() > 4096 {
-            return Err(ScimError::new(400, "invalidPath"));
-        }
         if let Some((field, sub)) = path.split_once('.')
             && field.eq_ignore_ascii_case("name")
         {
@@ -632,6 +671,7 @@ fn patch(resource: &Value, body: &Value, users: bool) -> Result<Value> {
                 .as_object()
                 .ok_or(ScimError::new(400, "invalidValue"))?;
             for (field, item) in fields {
+                let field = patch_path(field, users)?;
                 if field.eq_ignore_ascii_case("id") && item == &resource["id"] {
                     continue;
                 }
@@ -639,9 +679,7 @@ fn patch(resource: &Value, body: &Value, users: bool) -> Result<Value> {
             }
             continue;
         };
-        if path.len() > 4096 {
-            return Err(ScimError::new(400, "invalidPath"));
-        }
+        let path = patch_path(path, users)?;
         if path.eq_ignore_ascii_case(IDENTITY_EXTENSION_SUBJECTS) {
             if op == "remove" {
                 apply(&mut value, IDENTITY_EXTENSION, "remove", &Value::Null)?;

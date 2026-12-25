@@ -302,7 +302,10 @@ What the identity provider must do:
   the user extension `urn:fyrr:params:scim:schemas:extension:identity:2.0:User`. The issuer
   must be `identity.directory.issuer`.
 - **Send `active: false` to disable a person.** Without `active`, a `PUT` keeps what the person
-  has, and a new person is active.
+  has, and a new person is active. Disabling a person needs no commit. A new reader process
+  sees the change at once. A running MCP session sees it at the next
+  [version check](reader-writer.md#fresh-results), normally within
+  `reader.version_check_interval` (30 s by default), at most two intervals later.
 - **Send a corporate e-mail address.** fyrr takes the primary address, else the first one,
   else `userName`. A person whose address is not in `verified_domains` gets no access.
 - **Send `If-Match: <meta.version>` when possible.** A stale version gets `412`.
@@ -367,8 +370,10 @@ for users to sign in.
      Add a non-gallery enterprise application. In automatic provisioning, enter
      the Tenant URL and Secret Token. Match `userPrincipalName` to `userName`,
      map `mail` to `emails[type eq "work"].value` and keep the mapping from
-     `IsSoftDeleted` to its inverse, `active`. Match groups by `displayName`
-     and send `members`.
+     `IsSoftDeleted` to its inverse, `active`. Include the work address on creation.
+     Without a work entry in `emails`, that filter finds no match and a `PATCH`
+     to that path returns `400 noTarget`. Send the full `emails` array first.
+     Match groups by `displayName` and send `members`.
    - **[Okta](https://developer.okta.com/docs/api/openapi/okta-scim/guides/scim-20/)**.
      Enable SCIM 2.0 with HTTP Header authentication. Match on `userName`.
      Map the app username to `userName` and the primary email to the work
@@ -376,7 +381,6 @@ for users to sign in.
      for group names and membership.
 3. Test the connection and assign one user in a verified domain. Check that the
    provider can find the user again, update the name and set `active` to false.
-   A missing work address can prevent a match by mail. Prefer `userName`.
 
 The writer accepts booleans and the strings `"true"` and `"false"` in any case
 for `active`. It discards unused standard user attributes such as `roles`, `locale`,

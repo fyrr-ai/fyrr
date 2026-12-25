@@ -2,7 +2,7 @@
 use super::hosts::{host_command, publication};
 use super::incremental_source::{fixture, publish, publish_initial};
 use super::mcp::Mcp;
-use super::scim::{OP_TOKEN, SCIM_TOKEN, Service, user};
+use super::scim::{OP_TOKEN, SCIM_TOKEN, Service, USER, user};
 use super::*;
 use reqwest::{Client, Method};
 use std::time::Duration;
@@ -463,7 +463,9 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
         )
         .await;
     let group_path = path(&parent, false);
-    let renamed = patch(json!([{"op":"replace","value":{"id":parent["id"],"displayName":"Team"}}]));
+    let renamed = patch(
+        json!([{"op":"replace","value":{"id":parent["id"],(format!("{GROUP}:displayName")):"Team"}}]),
+    );
     parent = service
         .request(Method::PATCH, &group_path, renamed, None, 200)
         .await;
@@ -480,6 +482,15 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
         )
         .await;
     assert_eq!(single, projected);
+    service
+        .request(
+            Method::GET,
+            &format!("{group_path}?excludedAttributes=members,externalId"),
+            Value::Null,
+            None,
+            400,
+        )
+        .await;
     let list = service
         .request(
             Method::GET,
@@ -499,8 +510,41 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
         json!([{"value":child["id"],"type":"Group"}])
     );
     let before = state(&commit).await;
+    let enterprise = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User";
+    for (field, item) in [
+        ("roles", json!([{"vlaue":"test"}])),
+        ("addresses", json!([{"streetAdress":"test"}])),
+        ("groups", json!([{"dipslay":"test"}])),
+        (enterprise, json!({"manager":{"dsiplayName":"test"}})),
+    ] {
+        let mut invalid = user("new@example.test");
+        invalid[field] = item.clone();
+        service
+            .request(Method::POST, "/scim/v2/Users", invalid.clone(), None, 400)
+            .await;
+        service
+            .request(Method::PUT, &path(&u, true), invalid, None, 400)
+            .await;
+        for op in [
+            json!({"op":"replace","path":field,"value":item}),
+            json!({"op":"replace","value":{(field):item}}),
+        ] {
+            service
+                .request(
+                    Method::PATCH,
+                    &path(&u, true),
+                    patch(json!([op])),
+                    None,
+                    400,
+                )
+                .await;
+        }
+    }
     for fields in [
         json!({"id":"another"}),
+        json!({(format!("{GROUP}:displayName")):"wrong schema"}),
+        json!({"roles[primry eq true].value":"bad filter"}),
+        json!({"roles[primary eq yes].value":"bad boolean"}),
         json!({"actvie":false}),
         json!({"active":"no"}),
         json!({"name.givnName":"x"}),
@@ -521,7 +565,10 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
             Method::PATCH,
             &path(&u, true),
             patch(json!([
-                {"op":"Replace","path":"nickName","value":"Test"},
+                {"op":"Replace","path":format!("{USER}:nickName"),"value":"Test"},
+                {"op":"Replace","path":format!("{USER}:password"),"value":"identity-canary"},
+                {"op":"replace","value":{(format!("{USER}:password")):"identity-canary",(format!("{USER}:locale")):"en-US"}},
+                {"op":"replace","value":{"roles":[{"type":"work","value":"User","primary":true,"display":"User"}],"addresses":[{"streetAddress":"Main","postalCode":"123"}],(enterprise):{"manager":{"displayName":"Test","value":"1","$ref":"ref"}}}},
                 {"op":"Replace","path":"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:employeeNumber","value":"Eqpj"},
                 {"op":"Replace","path":"phoneNumbers[type eq \"work\"].value","value":"123"},
                 {"op":"Replace","path":"password","value":"identity-canary"},
@@ -548,7 +595,13 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
         .request(
             Method::PATCH,
             &path(&u, true),
-            patch(json!([{"op":"Replace","path":"active","value":"False"}])),
+            patch(json!([
+                {"op":"Replace","path":format!("{USER}:active"),"value":"False"},
+                {"op":"Replace","path":"roles[primary eq \"True\"].value","value":"User"},
+                {"op":"Replace","path":"roles[primary eq true].value","value":"User"},
+                {"op":"Replace","path":"roles[display eq \"x\"].type","value":"work"},
+                {"op":"Replace","path":"phoneNumbers[primary eq FALSE].value","value":"123"}
+            ])),
             None,
             200,
         )
