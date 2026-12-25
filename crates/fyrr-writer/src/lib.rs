@@ -37,6 +37,7 @@ pub use error::{ProviderReason, PullCause, Result, StorageCause, WriterError};
 
 pub mod apply;
 mod batch;
+mod check;
 pub mod chunk;
 pub mod cli;
 pub mod commit;

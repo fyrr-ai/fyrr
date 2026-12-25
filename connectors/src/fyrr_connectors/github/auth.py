@@ -13,6 +13,9 @@ class Installation:
     account_id: int
 
 
+READ_PERMISSIONS = dict.fromkeys(("contents", "issues", "pull_requests", "metadata"), "read")
+
+
 class AppAuth:
     def __init__(self, client: Client, settings: Settings):
         self.client, self.settings = client, settings
@@ -33,6 +36,7 @@ class AppAuth:
         ):
             raise ValueError("github_installation_mismatch")
         self.installation = Installation(settings.installation_id, settings.account_id)
+        self.permissions = body.get("permissions")
         client.token, client.refresh = self.token, self.refresh
 
     def jwt(self) -> str:
@@ -57,14 +61,7 @@ class AppAuth:
             "POST",
             f"/app/installations/{self.settings.installation_id}/access_tokens",
             token=self.jwt(),
-            body={
-                "permissions": {
-                    "contents": "read",
-                    "issues": "read",
-                    "pull_requests": "read",
-                    "metadata": "read",
-                }
-            },
+            body={"permissions": READ_PERMISSIONS},
             once=True,
         )
         if (
@@ -81,6 +78,7 @@ class AppAuth:
             value != "read" for value in permissions.values()
         ):
             raise ValueError("github_token_permissions_invalid")
+        self.token_permissions = permissions
         self._token, self._expires = body["token"], expires
 
     def token(self) -> str:

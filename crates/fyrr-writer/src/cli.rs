@@ -21,6 +21,8 @@ use crate::sync::{self, SyncOptions};
 /// Writing and administration commands.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum WriterCommand {
+    /// Check one source's credentials and scope without syncing or writing.
+    Check { source: String },
     /// Sync all configured sources, or the named ones, into prepared envelopes.
     Sync {
         /// Pull the configured canonical directory instead of connector sources.
@@ -229,6 +231,9 @@ pub enum SourceAction {
 /// What a worker process does.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum WorkerJob {
+    Check {
+        source: String,
+    },
     /// Enumerate installed entry points as JSON without executing metadata.
     Discover,
     /// Internal: execute only one provider metadata callable.
@@ -279,7 +284,8 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
     // checks the policy itself.
     let existing = !matches!(
         command,
-        WriterCommand::Namespace { .. }
+        WriterCommand::Check { .. }
+            | WriterCommand::Namespace { .. }
             | WriterCommand::Sync {
                 directory: false,
                 ..
@@ -296,6 +302,7 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
             WriterCommand::Providers | WriterCommand::Worker(_) => {
                 unreachable!("handled before config")
             }
+            WriterCommand::Check { source } => crate::check::run(config, path, source),
             WriterCommand::Sync {
                 sources,
                 full,
@@ -890,13 +897,7 @@ fn worker(job: &WorkerJob, config: &Path) -> ExitCode {
                 }
             })
         }
-        WorkerJob::Sync {
-            source,
-            kinds,
-            prepare,
-            full,
-            due,
-        } => {
+        WorkerJob::Check { source } | WorkerJob::Sync { source, .. } => {
             let loaded = match load_config(config) {
                 Ok(loaded) => loaded,
                 Err(code) => return code,
@@ -911,6 +912,16 @@ fn worker(job: &WorkerJob, config: &Path) -> ExitCode {
                 return ExitCode::from(exit::FAILURE);
             }
             run_with_loaded(loaded, false, |loaded, runtime| {
+                let WorkerJob::Sync {
+                    kinds,
+                    prepare,
+                    full,
+                    due,
+                    ..
+                } = job
+                else {
+                    return runtime.block_on(crate::check::worker(&loaded.config, source));
+                };
                 let Ok(credentials) =
                     crate::secrets::worker_credentials(&loaded.config, source, runtime)
                 else {

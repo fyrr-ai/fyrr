@@ -103,3 +103,69 @@ def test_slack_one_fake_runs_over_http(slack, monkeypatch):
         assert len(history(client, channel, 0, slack.clock + 1_000_000)) == 1
     finally:
         fake.close()
+
+
+def test_check_counts_only_matches_and_keeps_permission_names_closed(
+    slack, slack_index, monkeypatch
+):
+    from fake_http import check_source
+
+    def check():
+        return check_source("slack", slack_index.settings, {"include": ["eng-*"]})
+
+    bad = {"include": ["private-name"], "channel_types": ["public"]}
+    assert check_source("slack", slack_index.settings, bad) == {
+        "t": "failed",
+        "cause": "other",
+        "code": "slack_channel_types_invalid",
+    }
+    assert not slack.requests
+    assert check() == {"t": "done", "count": 0}
+    slack.channel("C002", "eng-東京")
+    assert check() == {"t": "done", "count": 1}
+    assert {method for method, _ in slack.requests} == {"auth.test", "conversations.list"}
+    slack.fail("auth.test", status=429, headers={"Retry-After": "30"})
+    assert check() == {"t": "failed", "cause": "rate_limited", "code": "slack_rate_limited"}
+    assert not slack.sleeps
+    for name in ("channels:read", "private-name"):
+        monkeypatch.setattr(
+            slack,
+            "_answer",
+            lambda *_, name=name: {"ok": False, "error": "missing_scope", "needed": name},
+        )
+        assert check() == {
+            "t": "failed",
+            "cause": "permission_missing",
+            "permission": name if name == "channels:read" else None,
+        }
+
+
+def test_check_requires_granted_scopes(slack, slack_index, monkeypatch):
+    from fake_http import check_source
+
+    handle = slack.handle
+
+    def incomplete(*args):
+        status, body, headers = handle(*args)
+        headers["X-OAuth-Scopes"] = "channels:read,groups:read"
+        return status, body, headers
+
+    monkeypatch.setattr(slack, "handle", incomplete)
+    assert check_source("slack", slack_index.settings, slack_index.scope) == {
+        "t": "failed",
+        "cause": "permission_missing",
+        "permission": "channels:history",
+    }
+
+
+def test_check_stops_at_the_channel_limit(slack, slack_index):
+    from fake_http import check_source
+
+    slack.page_size = 100
+    for i in range(301):
+        slack.channel(f"C{i:04}", f"eng-{i}")
+    assert check_source("slack", slack_index.settings, {"include": ["eng-*"]}) == {
+        "t": "failed",
+        "cause": "other",
+        "code": "slack_scope_exceeds_300_channels_use_several_sources",
+    }

@@ -57,6 +57,17 @@ class Notion(SyncedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
+    def _check(self) -> Iterator[int]:
+        settings = self.context.settings
+        tree = Tree(Client(settings.token.reveal(), settings.api_endpoint))
+        count = 0
+        for root in dict.fromkeys(ident(value) for value in self.context.scope.root_pages):
+            ref = tree.page(root)
+            if ref is None or ref.page is None:
+                raise ValueError("notion_root_unreadable")
+            count += not trashed(ref.page)
+            yield count
+
     def _open(self, *, access: bool = False, profile: Profile | None = None) -> list[str]:
         """Connect and read every root page: the live roots, in their
         configured order. A missing root fails content and reconcile. An

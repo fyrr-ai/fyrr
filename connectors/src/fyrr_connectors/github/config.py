@@ -87,6 +87,20 @@ class RepositoryScope(ConfigModel):
             fnmatchcase(name, glob.lower()) for glob in self.exclude
         )
 
+    def selected_branch(
+        self, default: str | None, visibility: str | None, permissions: str
+    ) -> str | None:
+        if permissions == "sync" and visibility != "private":
+            if visibility not in ("public", "internal"):
+                raise ValueError("github_repository_invalid")
+            if self.pattern is None:
+                raise ValueError("github_sync_private_only")
+            return None
+        branch = self.branch or default
+        if not isinstance(branch, str) or not valid_branch(branch):
+            raise ValueError("github_branch_invalid")
+        return branch
+
 
 class Scope(ConfigModel):
     repositories: list[RepositoryScope] = setting(

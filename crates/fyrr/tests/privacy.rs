@@ -604,6 +604,10 @@ mod providers {
             assert!(stdout.contains(&format!("  {kind}")), "{kind}: {stdout}");
         }
         assert_clean(&sentinels, &output, &sandbox, "dry run");
+        let output = sandbox.configured(&path, ["writer", "check", "docs"], &[]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(common::text(&output).1.contains("writer sync --dry-run"));
+        assert_clean(&sentinels, &output, &sandbox, "unsupported check");
     }
 
     /// Contract violations whose offending values are markers.

@@ -113,7 +113,7 @@ class Client:
             f"{self._endpoint}/v1/{path}",
             params=params,
             json=body,
-            timeout=TIMEOUT_SECONDS,
+            timeout=_http.request_timeout(TIMEOUT_SECONDS),
             stream=True,
             allow_redirects=False,
         )

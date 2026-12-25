@@ -44,7 +44,7 @@ def say(message):
 def request():
     kind, length = struct.unpack(">cI", exact(5))
     return json.loads(exact(length))
-protocol = 1 if mode in ("other-protocol", "garbled-version") else 2
+protocol = 1 if mode in ("other-protocol", "garbled-version") else 3
 version = "9.9.9 <script>" if mode == "garbled-version" else "9.9.9"
 say({"t": "ready", "protocol": protocol, "sdk_version": version})
 while True:
@@ -145,7 +145,7 @@ async fn the_handshake_refuses_another_protocol_and_names_the_sdk_as_a_closed_co
     assert_eq!(error.code(), "protocol_mismatch");
     let message = error.to_string();
     assert!(
-        message.contains("9.9.9") && message.contains("provider-host protocol 2"),
+        message.contains("9.9.9") && message.contains("provider-host protocol 3"),
         "{message}"
     );
     // A version that does not look like one is never printed.
@@ -171,6 +171,17 @@ async fn the_handshake_refuses_another_protocol_and_names_the_sdk_as_a_closed_co
         })
     );
     assert_eq!(super::host_error_from_result(br#"{"providers":[]}"#), None);
+}
+
+#[tokio::test]
+async fn a_check_deadline_before_the_first_reply_reports_a_timeout() {
+    let mut peer = Scripted::start("silent").await.unwrap();
+    tokio::time::pause();
+    assert!(matches!(
+        peer.host.check("{}").await,
+        Some(crate::check::Report::Failed { code: Some(code), .. })
+            if code.as_str() == "source_check_timeout"
+    ));
 }
 
 #[tokio::test]

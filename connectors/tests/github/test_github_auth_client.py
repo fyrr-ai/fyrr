@@ -288,3 +288,90 @@ def test_a_token_answer_that_ends_the_rate_limit_lets_no_request_leave(
     method, path, _ = github.requests[-1]
     assert (method, path) == ("POST", "/app/installations/20/access_tokens")
     assert github.sleeps == []
+
+
+@pytest.mark.parametrize("missing_at", ["installation", "token"])
+def test_check_counts_only_selected_installation_repositories(
+    github, index, monkeypatch, missing_at
+):
+    from fake_http import check_source
+
+    github.repo(2)
+    assert check_source("github", index.settings, index.scope) == {"t": "done", "count": 1}
+    assert [path for _, path, _ in github.requests] == [
+        "/app/installations/20",
+        "/app/installations/20/access_tokens",
+        "/installation/repositories",
+    ]
+    answer = github._answer
+
+    def missing(*args):
+        status, body, headers = answer(*args)
+        if (missing_at == "token") == ("token" in body):
+            body["permissions"] = {"contents": "read", "metadata": "read"}
+        return status, body, headers
+
+    monkeypatch.setattr(github, "_answer", missing)
+    assert check_source("github", index.settings, index.scope) == {
+        "t": "failed",
+        "cause": "permission_missing",
+        "permission": "issues",
+    }
+
+
+def test_check_requires_private_repositories_for_sync(github, index):
+    from fake_http import check_source
+
+    bad = {"repositories": [{"id": 1, "branch": ""}]}
+    assert check_source("github", index.settings, bad) == {
+        "t": "failed",
+        "cause": "other",
+        "code": "github_branch_invalid",
+    }
+    assert not github.requests
+    github.repo(1, visibility="public")
+    assert check_source("github", index.settings, index.scope, "sync") == {
+        "t": "failed",
+        "cause": "other",
+        "code": "github_sync_private_only",
+    }
+    assert check_source("github", index.settings, index.scope) == {"t": "done", "count": 1}
+
+
+@pytest.mark.parametrize(
+    "rules, mode, expected",
+    [
+        ([{"name": "SYNTHETIC/REPO-4"}], "sync", 1),
+        ([{"pattern": "synthetic/repo-?"}], "fixed", 5),
+        ([{"pattern": "*", "exclude": ["synthetic/repo-4*"]}], "sync", 2),
+        ([{"id": 1}, {"name": "synthetic/repo-5"}], "sync", 2),
+        ([{"pattern": "synthetic/no-match-*"}], "sync", 0),
+        ([{"name": "synthetic/repo-2"}], "sync", "github_sync_private_only"),
+        ([{"id": 1}, {"pattern": "*"}], "fixed", "github_inventory_duplicate"),
+        ([{"pattern": "*", "branch": ""}], "fixed", "github_branch_invalid"),
+        ([{"name": "private-marker"}], "fixed", "source_config_invalid"),
+    ],
+)
+def test_check_installation_selectors(github, index, rules, mode, expected):
+    from fake_http import check_source
+
+    github.repo(2, visibility="public")
+    github.repo(3, visibility="internal")
+    github.repo(4)
+    github.repo(5)
+    reply = check_source("github", index.settings, {"repositories": rules}, mode)
+    if isinstance(expected, str):
+        assert reply == {"t": "failed", "cause": "other", "code": expected}
+    else:
+        assert reply == {"t": "done", "count": expected}
+
+
+def test_check_counts_confirmed_matches_at_the_request_limit(github, index):
+    from fake_http import check_source
+
+    github.page_size = 1
+    for repo in range(2, 8):
+        github.repo(repo)
+    scope = {"repositories": [{"pattern": "*", "exclude": ["synthetic/repo-1"]}]}
+    assert check_source("github", index.settings, scope) == {"t": "limited", "count": 5}
+    assert len(github.requests) == 8

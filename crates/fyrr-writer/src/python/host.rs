@@ -394,6 +394,7 @@ pub(crate) struct Host {
     reaped: bool,
     descendants: BTreeMap<u32, u64>,
     stream: UnixStream,
+    supports_check: bool,
     /// The conversation is out of step or the peer is gone: nothing more is
     /// sent, and the child is killed rather than waited for.
     broken: bool,
@@ -482,6 +483,7 @@ impl Host {
             descendants: BTreeMap::new(),
             stream,
             broken: false,
+            supports_check: false,
         };
         host.handshake().await?;
         Ok(host)
@@ -498,7 +500,12 @@ impl Host {
             Ok(Message::Ready {
                 protocol: PROTOCOL_VERSION,
                 ..
-            }) => Ok(()),
+            }) => {
+                self.supports_check = true;
+                Ok(())
+            }
+            // Protocol 3 only adds check. Existing syncs can still use a v2 host.
+            Ok(Message::Ready { protocol: 2, .. }) => Ok(()),
             Ok(Message::Ready { sdk_version, .. }) => Err(StartError::ProtocolMismatch {
                 sdk_version: Some(crate::providers::version_text(&sdk_version)),
             }),
@@ -567,6 +574,37 @@ impl Host {
                 _ => Err(ProviderReason::Other),
             },
             _ => Err(ProviderReason::Other),
+        }
+    }
+
+    /// Keep the last confirmed count if the next metadata request stalls.
+    pub(crate) async fn check(&mut self, source: &str) -> Option<crate::check::Report> {
+        use crate::check::Report;
+        if !self.supports_check {
+            return Some(Report::Unsupported);
+        }
+        self.send(&serde_json::json!({"t": "check", "source": source}))
+            .await
+            .ok()?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut progress = None;
+        loop {
+            let frame = self.read(|kind| if kind == Kind::Control { 1024 } else { 0 });
+            let Ok(reply) = tokio::time::timeout_at(deadline, frame).await else {
+                self.broken = true;
+                return Some(progress.unwrap_or_else(|| Report::Failed {
+                    cause: ProviderReason::Other,
+                    code: FailureCode::parse("source_check_timeout"),
+                    permission: None,
+                }));
+            };
+            let (Kind::Control, bytes) = reply.ok()? else {
+                return None;
+            };
+            match serde_json::from_slice(&bytes).ok()? {
+                Report::Progress { count } => progress = Some(Report::Limited { count }),
+                report => return Some(report),
+            }
         }
     }
 
@@ -827,7 +865,7 @@ import json, os, socket, struct, subprocess
 sock = socket.socket(fileno=os.dup(0))
 child = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
 open(os.environ["PID_FILE"], "w").write(str(child.pid))
-payload = json.dumps({"t": "ready", "protocol": 2, "sdk_version": "1.0.0"}).encode()
+payload = json.dumps({"t": "ready", "protocol": 3, "sdk_version": "1.0.0"}).encode()
 sock.sendall(struct.pack(">cI", b"J", len(payload)) + payload)
 while sock.recv(1):
     pass

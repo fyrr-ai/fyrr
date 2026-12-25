@@ -187,6 +187,7 @@ writer_errors! {
     RetiredSourcesFull => ("retired_sources_full", false),
     ScratchUnavailable => ("scratch_unavailable", false),
     SecretInputTooLarge => ("secret_input_too_large", false),
+    SourceCheckTimeout => ("source_check_timeout", false),
     SourceUnknown => ("source_unknown", false),
     StaleCursor => ("stale_cursor", false),
     NamespaceLayoutOld => ("namespace_layout_old", false),

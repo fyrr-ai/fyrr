@@ -6,6 +6,7 @@ from importlib.resources import files
 from pathlib import Path
 
 import fyrr_connectors
+from fyrr_connectors import host
 
 CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 SOURCES = Path(fyrr_connectors.__file__).parent
@@ -20,6 +21,8 @@ PREFIXES = {
 SHARED = ("http_failure", "rate_header_invalid", "rate_limited", "response_invalid")
 #: Codes that are put together when they are raised.
 COMPOSED = {
+    *host.CHECK_CONFIG_CODES.values(),
+    "source_config_invalid",
     *(prefix + code for prefix in ("", "jira_", "slack_") for code in SHARED),
     *(prefix + "response_limit" for prefix in ("jira_", "slack_")),
     *("transient_failure", "jira_transient_failure", "jira_auth_failure"),

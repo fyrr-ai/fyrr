@@ -37,7 +37,7 @@ from ..validate import ContractViolation
 from . import conversation, render
 from .auth import AppAuth
 from .client import ApiError, Client, ResponseLimit, number, object_id
-from .config import Scope, SelectedRepository, Settings, valid_branch
+from .config import Scope, SelectedRepository, Settings
 from .feeds import (
     ConversationRef,
     Cursor,
@@ -47,6 +47,7 @@ from .feeds import (
     comment_hints,
     conversations,
     inventory,
+    inventory_identity,
     listed,
     refresh_budget,
 )
@@ -79,6 +80,61 @@ class GitHub(Connector[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
+    def _check(self) -> Iterator[int]:
+        from .._http import MissingPermission
+        from .auth import READ_PERMISSIONS
+
+        settings = self.context.settings
+        client = Client(settings.api_endpoint)
+        auth = AppAuth(client, settings)
+
+        def require_read(grants):
+            for permission in READ_PERMISSIONS:
+                if grants.get(permission) not in ("read", "write", "admin"):
+                    raise MissingPermission(permission)
+
+        if isinstance(auth.permissions, dict):
+            require_read(auth.permissions)
+        auth.token()
+        require_read(auth.token_permissions)
+        client.refresh = None  # Report a refused token immediately.
+        yield 0
+        # The installation pages already carry the selection metadata. A sync
+        # also fetches each repository, which would exhaust the check budget.
+        rules = self.context.scope.repositories
+        missing = {r.id: r for r in rules if r.id is not None}
+        if len(missing) > MAX_REPOSITORIES:
+            raise ValueError("github_repository_limit")
+        named = [r for r in rules if r.id is None]
+        patterns = any(r.pattern is not None for r in named)
+        seen: set[int] = set()
+        names: set[str] | None = set() if named else None
+        count = 0
+        for entries in client.pages("/installation/repositories", key="repositories"):
+            for entry in entries:
+                repo, name = inventory_identity(entry, seen, names)
+                seen.add(repo)
+                rule = missing.pop(repo, None)
+                for candidate in named:
+                    if candidate.matches(name):
+                        if rule is not None:
+                            raise ValueError("github_inventory_duplicate")
+                        rule = candidate
+                if rule is None:
+                    continue
+                branch = rule.selected_branch(
+                    entry.get("default_branch"), entry.get("visibility"), self.context.permissions
+                )
+                if branch is not None:
+                    count += 1
+                    if count + len(missing) > MAX_REPOSITORIES:
+                        raise ValueError("github_repository_limit")
+            yield count
+            if not patterns and count == len(rules):
+                return
+        if missing:
+            raise ValueError("github_repository_not_installed")
+
     def _open(self):
         settings, scope = self.context.settings, self.context.scope
         assert isinstance(settings, Settings) and isinstance(scope, Scope)
@@ -109,18 +165,14 @@ class GitHub(Connector[Settings, Scope]):
                     raise ValueError("github_repository_moved_during_listing")
                 if repo.owner_id != self.auth.installation.account_id:
                     raise ValueError("github_repository_account_mismatch")
-                if self.context.permissions == "sync" and repo.visibility != "private":
-                    if rule.pattern is None:
-                        raise ValueError("github_sync_private_only")
+                branch = rule.selected_branch(default, repo.visibility, self.context.permissions)
+                if branch is None:
                     self.skipped.add(repo_id)
                     continue
                 if rule.id is None:
                     selected += 1
                     if selected > MAX_REPOSITORIES:
                         raise ValueError("github_repository_limit")
-                branch = rule.branch or default
-                if not isinstance(branch, str) or not valid_branch(branch):
-                    raise ValueError("github_branch_invalid")
                 self.items[repo_id] = SelectedRepository(
                     repo_id,
                     branch,

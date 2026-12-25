@@ -335,6 +335,7 @@ linear_issue_invalid
 linear_issue_team_mismatch
 linear_page_invalid
 linear_pagination_invalid
+linear_team_ids_invalid
 local_files_revision_view_unavailable
 local_files_root_empty
 local_permissions_require_linux
@@ -477,6 +478,7 @@ slack_channel_identity_invalid
 slack_channel_invalid
 slack_channel_parent_invalid
 slack_channel_readers_limit
+slack_channel_types_invalid
 slack_cursor_invalid
 slack_cursor_limit
 slack_dm_unsupported
@@ -533,6 +535,8 @@ snowflake_result_invalid
 snowflake_row_invalid
 snowflake_token_invalid
 snowflake_view_invalid
+source_check_timeout
+source_config_invalid
 source_fact_changed
 source_read_unsettled
 source_unavailable

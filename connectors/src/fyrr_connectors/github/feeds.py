@@ -8,6 +8,7 @@ import json
 import re
 import struct
 import zlib
+from collections.abc import Container
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -65,23 +66,30 @@ class Repository:
         )
 
 
+def inventory_identity(
+    entry: dict[str, Any], seen: Container[int], names: set[str] | None
+) -> tuple[int, str]:
+    repo_id = object_id(entry)
+    if repo_id in seen:
+        raise ValueError("github_inventory_duplicate")
+    if names is None:
+        return repo_id, ""
+    name = entry.get("full_name")
+    if not isinstance(name, str) or not valid_name(name):
+        raise ValueError("github_repository_invalid")
+    if name.lower() in names:
+        raise ValueError("github_inventory_duplicate")
+    names.add(name.lower())
+    return repo_id, name
+
+
 def inventory(client: Client, scope: Scope) -> dict[int, tuple[str, str | None]]:
-    by_name = any(item.id is None for item in scope.repositories)
+    names: set[str] | None = set() if any(item.id is None for item in scope.repositories) else None
     defaults = any(item.branch is None for item in scope.repositories)
     found: dict[int, tuple[str, str | None]] = {}
-    names: set[str] = set()
     for entries in client.pages("/installation/repositories", key="repositories"):
         for entry in entries:
-            repo_id = object_id(entry)
-            if repo_id in found:
-                raise ValueError("github_inventory_duplicate")
-            name = entry.get("full_name") if by_name else ""
-            if not isinstance(name, str) or (by_name and not valid_name(name)):
-                raise ValueError("github_repository_invalid")
-            if by_name:
-                if name.lower() in names:
-                    raise ValueError("github_inventory_duplicate")
-                names.add(name.lower())
+            repo_id, name = inventory_identity(entry, found, names)
             found[repo_id] = (name, entry.get("default_branch") if defaults else None)
     return found
 

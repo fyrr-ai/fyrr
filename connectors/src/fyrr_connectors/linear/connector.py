@@ -4,6 +4,7 @@ import re
 from collections.abc import Iterator
 from datetime import datetime
 
+from .. import _http
 from .._delegated import DelegatedSnapshot
 from .._http import entries
 from .._snapshot import Document
@@ -154,6 +155,26 @@ def _page(response, team: str, seen: set[str], first: int):
 class Linear(DelegatedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
+
+    def _check(self) -> Iterator[int]:
+        settings = self.context.settings
+        query = "query($team: String!) { team(id: $team) { id } }"
+        with client(settings.api_endpoint, {"Authorization": settings.api_key.reveal()}) as api:
+            for count, team in enumerate(self.context.scope.team_ids, 1):
+                response = api.post_read(
+                    "/graphql", json={"query": query, "variables": {"team": team}}
+                )
+                match response:
+                    case {"errors": [{"extensions": {"code": "UNAUTHENTICATED"}}, *_]}:
+                        raise _http.ApiError("http_failure", status=401)
+                    case {"errors": [{"extensions": {"code": "FORBIDDEN"}}, *_]}:
+                        raise _http.ApiError("http_failure", status=403)
+                    case {"data": {"team": {"id": actual}}} if (
+                        actual == team and response.get("errors", []) == []
+                    ):
+                        yield count
+                    case _:
+                        raise ValueError("linear_graphql_error")
 
     def documents(self) -> Iterator[Document]:
         settings = self.context.settings
