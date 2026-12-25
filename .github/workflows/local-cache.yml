@@ -31,6 +31,7 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /examples/local-cache/compose.yaml
+            /examples/local-cache/offline.yaml
             /examples/quickstart/handbook/
 
       - name: Copy only the Compose file and sample notes
@@ -108,6 +109,28 @@ jobs:
                       raise SystemExit(f"Degraded search for {query}")
                   if any(ids != expected for ids in hits.values()):
                       raise SystemExit(f"Expected {expected} on both readers")
+
+      - name: Index from scratch and search without an outbound route
+        working-directory: ${{ runner.temp }}/local-cache
+        timeout-minutes: 3
+        run: |
+          mkdir model
+          docker compose cp embeddings:/models/bekko.gguf model/
+          docker image tag "$(docker compose config --format json | jq -r '.services.embeddings.image')" fyrr-bekko:bb30a85b3f19
+          docker compose down -v
+          cp "$GITHUB_WORKSPACE/examples/local-cache/offline.yaml" compose.override.yaml
+          docker compose up --pull never --wait
+          docker compose exec -T fyrr python3 -c '
+          import errno, socket
+          with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+              try:
+                  probe.connect(("192.0.2.1", 443))
+              except OSError as error:
+                  assert error.errno == errno.ENETUNREACH, error
+              else:
+                  raise SystemExit("Unexpected outbound route")'
+          docker compose exec -T fyrr python3 /cache reader search 'Jak obnovím data ze zálohy?' --limit 1 |
+            jq -e '.hits[0].root_id == "backup.md" and .metadata.degraded == []'
 
       - name: Show startup and search diagnostics
         if: failure()

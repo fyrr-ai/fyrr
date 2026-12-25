@@ -1,0 +1,15 @@
+# Use as compose.override.yaml alongside compose.yaml and model/bekko.gguf.
+services:
+  model:
+    image: fyrr-bekko:bb30a85b3f19
+    network_mode: none
+    volumes:
+      - ./model:/models:ro
+  embeddings:
+    image: fyrr-bekko:bb30a85b3f19
+    volumes:
+      - ./model:/models:ro
+
+networks:
+  default:
+    internal: true

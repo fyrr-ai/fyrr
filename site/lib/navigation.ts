@@ -93,6 +93,11 @@ export const navigation = [
         "What fyrr protects, how it decides who may read, and what it leaves to you."
       ],
       [
+        "network.md",
+        "Where data goes",
+        "Check outbound connections, use a company proxy or run offline."
+      ],
+      [
         "operations.md",
         "Operations",
         "Watch a running deployment, alert on trouble and keep its storage tidy."

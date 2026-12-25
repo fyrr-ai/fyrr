@@ -13,6 +13,7 @@
 | You want to know | Read |
 | --- | --- |
 | What you must protect yourself | [Trust boundaries](#trust-boundaries) |
+| Where text goes and how to keep it local | [Outbound connections, proxies and offline setup](network.md) |
 | Who may read a document | [Who may read what](#who-may-read-what) |
 | How fast a removed right stops working | [Revocation](#revocation) |
 | What an API key can do, and when a removed one stops | [API keys](#api-keys) |
