@@ -79,7 +79,7 @@ def test_a_trash_after_a_failed_listing_reaches_the_index(
         drive.put("old", b"")
     drive.put("first", b"First.", owner=ALICE)
     drive.put("second", b"Second.", owner=ALICE)
-    drive.fail(_exported("second"), 503, times=RetryPolicy.attempts)
+    drive.fail(_exported("second"), 429, times=RetryPolicy.attempts)
     with pytest.raises(ApiError):
         index.sync()
     assert set(index.revisions) == ({"old", "first"} if rescan else {"first"})
@@ -98,7 +98,7 @@ def test_another_listing_cannot_replace_the_unfinished_drives_start_token(
     drive.put("first", b"First.", drive="Z")
     drive.put("keep", "Příliš žluťoučký kůň".encode(), drive="Z")
     drive.put("late", b"Late.", drive="Z")
-    drive.fail(_exported("late"), 503, times=RetryPolicy.attempts)
+    drive.fail(_exported("late"), 429, times=RetryPolicy.attempts)
     with pytest.raises(ApiError):
         index.sync(permissions)
     assert set(index.revisions) == {"first", "keep"}
@@ -125,25 +125,32 @@ def test_a_stuck_export_does_not_block_an_earlier_new_drive(drive: FakeDrive, in
     drive.drive("Z", "Reports", [BOB])
     drive.put("z1", b"First.", drive="Z")
     drive.put("z2", b"Stuck.", drive="Z")
-    drive.fail(_exported("z2"), 503, times=4 * RetryPolicy.attempts)
-    with pytest.raises(ApiError):
-        index.sync()
+    drive.fail(_exported("z2"), 503, times=2 * RetryPolicy.attempts)
+    assert index.sync()["z2"]["sections"] == [{"text": "\0"}]
 
     drive.drive("A", "New", [ALICE])
     for number in range(250):
         drive.put(f"a{number}", b"New.", drive="A")
-    for _ in range(3):
-        with pytest.raises(ApiError):
-            index.sync()
-    assert sum(root.startswith("a") for root in index.revisions) >= 200
+    assert index.sync()["z2"]["sections"] == [{"text": "\0"}]
+    assert sum(root.startswith("a") for root in index.revisions) == 250
 
     drive.touch("z1", trashed=True)
     index.sync()
     assert set(index.revisions) == {"z2"} | {f"a{number}" for number in range(250)}
 
 
-def test_a_rate_limit_or_outage_fails_the_sync_instead_of_skipping(
-    drive: FakeDrive, index: Index
+@pytest.mark.parametrize(
+    ("status", "reason"),
+    [
+        (401, "authError"),
+        (403, "userRateLimitExceeded"),
+        (403, "dailyLimitExceeded"),
+        (403, "quotaExceeded"),
+        (429, ""),
+    ],
+)
+def test_a_rate_limit_or_bad_credential_fails_the_sync_instead_of_skipping(
+    drive: FakeDrive, index: Index, status: int, reason: str
 ) -> None:
     drive.put("old", b"Keep until the feed resumes.", owner=ALICE)
     drive.put("doc-plan", PLAN, owner=BOB)
@@ -151,10 +158,15 @@ def test_a_rate_limit_or_outage_fails_the_sync_instead_of_skipping(
     drive.touch("old", trashed=True)
     drive.put("first", b"First.", owner=ALICE)
     drive.put("doc-plan", b"Updated.")
-    drive.fail(_exported("doc-plan"), 403, "userRateLimitExceeded", times=RetryPolicy.attempts)
+    drive.fail(
+        _exported("doc-plan"),
+        status,
+        reason,
+        times=RetryPolicy.attempts if status == 429 or reason == "userRateLimitExceeded" else 1,
+    )
     with pytest.raises(ApiError) as caught:
         index.sync("sync")
-    assert caught.value.transient
+    assert caught.value.status == status
     assert set(index.revisions) == {"old", "first", "doc-plan"}
     assert index.batches[-1]["first"]["readers"] == []
     assert set(index.sync("sync")) == {"old", "doc-plan"}
@@ -266,7 +278,7 @@ def test_the_cursor_moves_only_with_handed_over_batches_and_a_resume_loses_nothi
             lookup=lookup,
             limits={"max_rows": 2, "max_bytes": 1 << 20, "document_max_bytes": 1 << 16},
         )
-        drive.fail(lambda path, _: path.endswith("doc-5/export"), 500, times=99)
+        drive.fail(lambda path, _: path.endswith("doc-5/export"), 401, times=99)
         with pytest.raises(ApiError):
             index.sync(owners=[ALICE])
         assert sorted(index.revisions) == [f"doc-{number}" for number in range(5)]
@@ -293,7 +305,7 @@ def test_an_expired_token_lists_the_feed_again(drive: FakeDrive, index: Index) -
     assert sorted(index.sync()) == ["doc-0"]
     # A list page token that expired between two runs restarts that listing.
     fresh = Index(limits={"max_rows": 2, "max_bytes": 1 << 20, "document_max_bytes": 1 << 16})
-    drive.fail(lambda path, _: path.endswith("doc-3/export"), 500, times=99)
+    drive.fail(lambda path, _: path.endswith("doc-3/export"), 401, times=99)
     with pytest.raises(ApiError):
         fresh.sync(owners=[ALICE], shared_drives=[])
     drive._faults.clear()
@@ -510,14 +522,15 @@ def test_an_oversized_edit_trashed_on_the_next_page_is_deleted(
     drive.put("doc-d", b"D.", owner=ALICE)
     # Trashed while the sync reads it: the next page reports it.
     drive.after(_exported("doc-a"), lambda: drive.touch("doc-a", trashed=True))
-    changes = index.sync()
-    assert changes["doc-a"]["op"] == "delete"
+    assert index.sync()["doc-a"]["op"] == "delete"
 
 
 def test_a_file_too_large_for_a_batch_is_quarantined(drive: FakeDrive, index: Index) -> None:
     drive.put("doc-big", b"x" * 60000, owner=ALICE)
     index.limits = {**LIMITS, "max_bytes": 30000}
-    seen = index.sync()
+    with pytest.raises(ValueError, match="google_drive_no_readable_items"):
+        index.sync()
+    seen = index.batches[-1]
     assert seen["doc-big"]["sections"] == [{"text": "\0"}]
     assert seen["doc-big"]["readers"] == []
 
@@ -579,11 +592,15 @@ def test_upload_limits_quarantine_only_the_affected_document(drive: FakeDrive, i
         changes = index.sync(extensions=["docx", "gdoc"])
         assert changes["slow"]["sections"] == [{"text": "\0"}]
         assert changes["next"]["sections"][0]["text"].endswith("Keep indexing.")
-        assert not index.sync(extensions=["docx", "gdoc"])
+        worker.side_effect = None
+        worker.return_value.returncode = 0
+        worker.return_value.stdout = b"Recovered."
+        assert set(index.sync(extensions=["docx", "gdoc"])) == {"slow"}
         if sys.platform.startswith("linux"):
             drive.put("cpu", word("Slow"), owner=ALICE, mime=MIME_TYPES["docx"])
             worker.side_effect = None
             worker.return_value.returncode = -signal.SIGXCPU
+            drive.put("next", b"Keep going.")
             assert index.sync(extensions=["docx", "gdoc"])["cpu"]["sections"] == [{"text": "\0"}]
 
 
@@ -606,15 +623,222 @@ def test_uploaded_documents_only_when_selected(drive: FakeDrive):
     assert changes["manual"]["metadata"]["source_type"] == "google-drive-pdf"
     assert changes["broken"]["sections"] == [{"text": "\0"}]
     assert not _exports(drive, "sheet")
-    assert not index.sync(extensions=types)
+    drive.exports["broken"] = word("Repaired")
+    assert set(index.sync(extensions=types)) == {"broken"}
     assert index.listing(extensions=types) == sorted(changes)
 
     drive.put("word", word(""), owner=ALICE, mime=MIME_TYPES["docx"], name="Still named")
     assert index.sync(extensions=types)["word"]["op"] == "delete"
 
     drive.after(
-        lambda _, params: params.get("alt") == "media",
+        lambda path, params: path.endswith("/manual") and params.get("alt") == "media",
         lambda: drive.touch("manual", trashed=True),
     )
-    with pytest.raises(ValueError, match="google_drive_file_changed"):
-        Index().sync(extensions=["pdf"])
+    # The change feed sees the trash after the download and supersedes the marker.
+    drive.put("another", pdf(), owner=ALICE, mime=MIME_TYPES["pdf"])
+    assert Index().sync(extensions=["pdf"])["manual"]["op"] == "delete"
+
+
+@pytest.mark.parametrize("permissions", ["fixed", "sync"])
+@pytest.mark.parametrize("status", [400, 403, 404, 503, 206])
+@pytest.mark.parametrize("initial", [True, False])
+def test_one_failed_export_keeps_its_place_and_retries_without_an_edit(
+    drive: FakeDrive, index: Index, permissions: str, status: int, initial: bool
+) -> None:
+    index.limits["max_rows"] = 2
+    if not initial:
+        drive.put("bad", b"Published.", owner=ALICE, shared_with=(BOB,))
+        index.sync(permissions)
+        if permissions == "sync":
+            assert f"usr:{BOB}" in index.permissions()[0]["bad"].readers
+            drive.unshare("bad", f"p-{BOB}")
+    prior = index.revisions.get("bad")
+    for root in ("before", "bad", "after", "last"):
+        drive.put(root, "Žlutý kůň".encode(), owner=ALICE, name="Private name")
+    attempts = RetryPolicy.attempts if status == 503 else 1
+    drive.fail(
+        _exported("bad"), status, "fileNotExportable" if status == 400 else "", times=attempts
+    )
+    changes = index.sync(permissions)
+    assert changes["bad"]["sections"] == [{"text": "\0"}]
+    assert changes["bad"]["readers"] == ([] if permissions == "sync" else index.readers)
+    assert index.revisions.get("bad") == prior
+    assert set(index.revisions) >= {"before", "after", "last"}
+    assert "bad" in index.listing(permissions=permissions)
+    if permissions == "sync":
+        assert list(index.permissions()[0]["bad"].readers) == [f"usr:{ALICE}"]
+    # A persistent failure is retried but writes no new batch, even when
+    # every healthy file is skipped by revision lookup.
+    before, calls = len(index.batches), _exports(drive, "bad")
+    drive.fail(_exported("bad"), 403, "downloadQuotaExceeded")
+    assert not index.sync(permissions)
+    assert len(index.batches) == before and _exports(drive, "bad") == calls + 1
+    retry = index.sync(permissions)
+    assert list(retry) == ["bad"]
+    assert retry["bad"]["sections"][0]["text"].endswith("Žlutý kůň")
+    assert _exports(drive, "before") == _exports(drive, "after") == 1
+    assert not index.sync(permissions)
+
+
+@pytest.mark.parametrize("status", [403, 404, 503, None])
+def test_no_file_read_fails_but_empty_sources_still_sync(drive, index, status):
+    assert not index.sync()
+    for root in ("one", "two"):
+        drive.put(root, b"\xff", owner=ALICE)
+    if status:
+        drive.fail(lambda path, _: path.endswith("/export"), status, times=99)
+    with pytest.raises(ValueError, match="google_drive_no_readable_items"):
+        index.sync()
+    assert set(index.batches[-1]) == {"one", "two"}
+    assert not index.revisions
+    drive._faults.clear()
+    drive.exports["one"] = b"Now readable."
+    assert "one" in index.sync()
+
+
+def test_a_partial_batch_replays_both_a_delete_and_a_quarantine(drive, index):
+    drive.page_size = 1
+    drive.put("old", b"Published", owner=ALICE)
+    index.sync()
+    drive.touch("old", trashed=True)
+    drive.put("bad", b"Retry", owner=ALICE)
+    drive.put("last", b"Last", owner=ALICE)
+    drive.fail(_exported("bad"), 404)
+    drive.fail(_exported("last"), 401)
+    with pytest.raises(ApiError, match="drive_api_401_"):
+        index.sync()
+    assert set(index.batches[-1]) == {"bad"}
+    assert set(index.sync()) == {"old", "bad", "last"}
+    assert set(index.revisions) == {"bad", "last"}
+
+
+def test_idle_quarantine_spans_batches_and_distinguishes_new_revisions(drive, index):
+    index.limits["max_rows"] = 1
+    drive.put("good", b"Keep.", owner=BOB)
+    index.sync()
+    for root in ("a", "b"):
+        drive.put(root, b"\xff", owner=ALICE)
+    assert set(index.sync()) == {"a", "b"}
+    before = len(index.batches)
+    assert not index.sync()
+    assert len(index.batches) == before
+    drive.put("a", b"\xff again")
+    assert "a" in index.sync()
+    drive.exports["a"] = b"Recovered."
+    assert index.sync()["a"]["sections"][0]["text"].endswith("Recovered.")
+
+
+def test_reordered_listing_does_not_repeat_quarantines(drive, index):
+    index.limits["max_rows"] = 1
+    for root in ("z", "a", "good"):
+        drive.put(root, b"Document.", owner=ALICE)
+    for root in ("z", "a"):
+        drive.fail(_exported(root), 403, "exportSizeLimitExceeded", times=2)
+    index.sync()
+    # An expired token forces another listing, this time in reverse order.
+    drive.files = dict(reversed(drive.files.items()))
+    drive.fail(lambda path, _: path.endswith("/changes"), 400, "invalid", "pageToken")
+    before = len(index.batches)
+    assert not index.sync()
+    assert len(index.batches) == before
+    assert set(index.sync()) == {"z", "a"}
+
+
+@pytest.mark.parametrize("initial", [True, False])
+def test_retry_reads_only_the_failed_id_and_follows_new_changes(drive, index, initial):
+    for n in range(5):
+        drive.put(f"doc-{n}", b"Original.", owner=ALICE)
+    if not initial:
+        index.sync(owners=[ALICE])
+    drive.put("bad", b"\xff", owner=ALICE)
+    index.sync(owners=[ALICE])
+    for n in range(3):
+        drive.requests.clear()
+        drive.put(f"doc-{n}", b"Edited.")
+        index.sync(owners=[ALICE])
+        assert drive.paths().count("/drive/v3/files") == 0
+        assert drive.paths().count("/drive/v3/changes") == 1
+        assert _exports(drive, "bad") == 1
+    # The direct metadata read cannot drop a retry or swallow an auth failure.
+    drive.fail(lambda path, _: path.endswith("/files/bad"), 404)
+    assert not index.sync(owners=[ALICE])
+    drive.fail(lambda path, _: path.endswith("/files/bad"), 401)
+    with pytest.raises(ApiError, match="drive_api_401_"):
+        index.sync(owners=[ALICE])
+    drive.touch("bad", trashed=True)
+    index.sync(owners=[ALICE])
+    drive.requests.clear()
+    assert not index.sync(owners=[ALICE])
+    assert not any("/files/" in path for path in drive.paths())
+
+
+def test_later_source_failure_does_not_republish_quarantine(drive, index):
+    drive.put("good", b"Keep.", owner=ALICE)
+    drive.put("bad", b"\xff", owner=ALICE)
+    index.sync()
+    drive.put("later", b"Later.", owner=BOB)
+    drive.fail(_exported("later"), 401, times=2)
+    before = len(index.batches)
+    for _ in range(2):
+        with pytest.raises(ApiError, match="drive_api_401_"):
+            index.sync()
+        assert len(index.batches) == before
+    assert "later" in index.sync()
+
+
+def test_retries_that_outgrow_the_cursor_keep_the_latest_change_token(drive, index, monkeypatch):
+    from fyrr_connectors.google_drive import feeds
+
+    monkeypatch.setattr(feeds, "MAX_CURSOR_BYTES", 240)
+    drive.put("old", b"Keep.", owner=ALICE)
+    for n in range(10):
+        drive.put(str(n), b"\xff", owner=ALICE)
+    index.sync(owners=[ALICE])
+    drive.touch("old", trashed=True)
+    drive.put("new", b"New.", owner=ALICE)
+    index.sync(owners=[ALICE])
+    assert set(index.revisions) == {"new"}
+    assert list(feeds.Cursor.decode(index.cursor).starts.values()) == ["13"]
+    for n in range(10):
+        drive.exports[str(n)] = b"Recovered."
+    assert len(index.sync(owners=[ALICE])) == 10
+    assert not feeds.Cursor.decode(index.cursor).starts
+
+
+def test_partial_batch_preserves_a_delete_from_an_empty_retry(drive, index):
+    drive.put("old", b"Published.", owner=ALICE)
+    index.sync()
+    drive.put("old", b"")
+    drive.fail(_exported("old"), 403, "exportSizeLimitExceeded")
+    assert index.sync()["old"]["sections"] == [{"text": "\0"}]
+
+    drive.put("good", b"Ready.", owner=BOB)
+    drive.put("later", b"Later.", owner=BOB)
+    drive.fail(_exported("later"), 401)
+    with pytest.raises(ApiError, match="drive_api_401_"):
+        index.sync()
+    assert set(index.revisions) == {"old", "good"}
+    assert index.sync()["old"]["op"] == "delete"
+    assert set(index.revisions) == {"good", "later"}
+
+
+def test_direct_retries_export_together_after_new_edits_are_handed_over(drive, index):
+    from threading import Barrier
+
+    for root in ("a", "b", "good"):
+        drive.put(root, b"Document.", owner=ALICE)
+    for root in ("a", "b"):
+        drive.fail(_exported(root), 403)
+    index.sync()
+    drive.put("new", b"New.", owner=ALICE)
+    together = Barrier(2, timeout=5)
+    real = drive.handle
+
+    def handle(subject, path, params):
+        if path.endswith(("/files/a/export", "/files/b/export")):
+            together.wait()
+            assert "new" in index.revisions
+        return real(subject, path, params)
+
+    drive.handle = handle
+    assert set(index.sync()) == {"new", "a", "b"}

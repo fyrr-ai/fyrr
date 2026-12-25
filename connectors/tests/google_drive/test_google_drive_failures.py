@@ -1,5 +1,5 @@
 """Reads per user and per group: a shared drive is read as the first user,
-in address order, who lists it, and one failed read fails the pass."""
+in address order, who lists it. Only content can skip a refused user."""
 
 import pytest
 from conftest import ALICE, BOB, Index
@@ -18,28 +18,44 @@ def test_a_shared_drive_is_read_as_the_first_user_who_lists_it(
     assert reads == {ALICE}
 
 
-@pytest.mark.parametrize("kind", ["content", "listing"])
-def test_one_users_failed_drive_list_fails_the_pass(
-    drive: FakeDrive, index: Index, kind: str
+@pytest.mark.parametrize("permissions", ["fixed", "sync"])
+@pytest.mark.parametrize("path", ["/drives", "/changes", "/files", "/changes/startPageToken"])
+def test_a_refused_user_never_completes_a_partial_listing(
+    drive: FakeDrive, index: Index, permissions: str, path: str
 ) -> None:
-    drive.put("mine", b"Alice writes.", owner=ALICE)
+    drive.drive("shared", "Private drive name", [ALICE])
+    drive.put("mine", b"Original.", owner=ALICE)
+    drive.put("shared-file", b"Shared.", drive="shared")
+    index.sync(permissions)
+    prior = dict(index.revisions)
+    drive.put("mine", b"Edited.")
+    drive.put("shared-file", b"Edited.")
+    drive.put("later", b"Keep reading.", owner=BOB)
+    if path in ("/files", "/changes/startPageToken"):
+        index.cursor = None
     real = drive.handle
 
-    def handle(subject, path, params):
-        if subject == BOB and path.endswith("/drive/v3/drives"):
+    def handle(subject, resource, params):
+        if subject == ALICE and resource.endswith(path) and "driveId" not in params:
             return 403, {"error": {"errors": [{"reason": "forbidden"}]}}, None
-        return real(subject, path, params)
+        return real(subject, resource, params)
 
     drive.handle = handle
-    parts = []
-    with pytest.raises(ApiError, match="drive_api_403_forbidden"):
-        if kind == "content":
-            index.sync()
-        else:
-            for part in index.run("reconcile"):
-                parts.append(part)
-    assert index.cursor is None
-    assert not any(part.complete for part in parts), "no part completes reconciliation"
+    changes = index.sync(permissions)
+    assert "later" in changes
+    markers = [row for row in changes.values() if row["sections"] == [{"text": "\0"}]]
+    assert len(markers) == 1 and ALICE not in str(markers)
+    missed = "shared-file" if path == "/drives" else "mine"
+    assert index.revisions[missed] == prior[missed]
+    for kind in ("reconcile", "permissions"):
+        with pytest.raises(ApiError, match="drive_api_403_forbidden"):
+            for part in index.run(kind, "sync"):
+                assert not getattr(part, "complete", False)
+    drive.handle = real
+    assert missed in index.sync(permissions)
+    drive.fail(lambda path, _: path.endswith("/changes"), 403, "forbidden", times=99)
+    with pytest.raises(ValueError, match="google_drive_no_readable_items"):
+        index.sync(permissions)
 
 
 def test_one_groups_failed_member_list_fails_the_snapshot(drive: FakeDrive, index: Index) -> None:
@@ -48,3 +64,118 @@ def test_one_groups_failed_member_list_fails_the_snapshot(drive: FakeDrive, inde
     drive.fail(lambda path, params: path.endswith("/groups/g3@example.com/members"), 404)
     with pytest.raises(ApiError):
         list(index.run("members", "sync"))
+
+
+@pytest.mark.parametrize("kind", ["content", "reconcile", "permissions"])
+@pytest.mark.parametrize(
+    "fault", ["incomplete", "tokens", "identity", "second_page", "removed", "removed_with_file"]
+)
+def test_partial_or_contradictory_pages_are_not_user_refusals(drive, index, kind, fault):
+    drive.page_size = 1
+    drive.put("a", b"First.", owner=ALICE)
+    drive.put("b", b"Last.", owner=ALICE)
+    real = drive.handle
+
+    def handle(subject, path, params):
+        if fault == "second_page" and path.endswith("/files") and "pageToken" in params:
+            return 403, {}, None
+        status, body, after = real(subject, path, params)
+        if path.endswith("/files") and fault == "incomplete":
+            body["incompleteSearch"] = True
+        if path.endswith("/changes"):
+            if fault == "tokens":
+                body["nextPageToken"] = "next"
+            if fault == "removed":
+                body["changes"] = [{"fileId": "a", "removed": "false", "file": {"id": "a"}}]
+            if fault == "removed_with_file":
+                body["changes"] = [{"fileId": "a", "removed": True, "file": {"id": "a"}}]
+            if fault == "identity":
+                body["changes"] = [{"fileId": "a", "file": {"id": "b"}}]
+        return status, body, after
+
+    drive.handle = handle
+    error = ApiError if fault == "second_page" else ValueError
+    with pytest.raises(
+        error, match="drive_api_403" if error is ApiError else "google_drive_listing_invalid"
+    ):
+        for part in index.run(kind, "sync"):
+            assert not getattr(part, "complete", False)
+
+
+@pytest.mark.parametrize(
+    ("source", "field"),
+    [
+        ("get", "mimeType"),
+        ("get", "ownedByMe"),
+        ("get", "trashed"),
+        ("get", "driveId"),
+        ("files", "mimeType"),
+        ("changes", "mimeType"),
+    ],
+)
+def test_incomplete_retry_metadata_keeps_the_file_for_the_next_sync(drive, index, source, field):
+    drive.drive("shared", "Team", [ALICE])
+    place = {"drive": "shared"} if field == "driveId" else {"owner": ALICE}
+    drive.put("bad", b"Original.", **place)
+    index.sync()
+    prior = index.revisions["bad"]
+    drive.put("bad", b"Recover.")
+    drive.fail(lambda path, _: path.endswith("/files/bad/export"), 403)
+    index.sync()
+    if source == "files":
+        drive.fail(lambda path, _: path.endswith("/changes"), 410)
+    elif source == "changes":
+        drive.touch("bad", name="Renamed")
+    real = drive.handle
+
+    def handle(subject, path, params):
+        status, body, after = real(subject, path, params)
+        if source == "get" and path.endswith("/files/bad"):
+            if field == "driveId":
+                del body["ownedByMe"]  # Neither shared drive nor ownership evidence.
+            del body[field]
+        elif source == "files" and path.endswith("/files"):
+            for file in body["files"]:
+                del file[field]
+        elif source == "changes" and path.endswith("/changes"):
+            for change in body["changes"]:
+                del change["file"][field]
+        return status, body, after
+
+    drive.handle = handle
+    with pytest.raises(ValueError, match="google_drive_listing_invalid"):
+        index.sync()
+    assert index.revisions["bad"] == prior
+    drive.handle = real
+    assert "bad" in index.listing()
+    assert index.sync()["bad"]["sections"][0]["text"].endswith("Recover.")
+
+
+@pytest.mark.parametrize("moved", [False, True], ids=["unorganized", "moved-to-my-drive"])
+def test_a_retry_can_leave_the_folder_or_shared_drive(drive, index, moved):
+    drive.drive("shared", "Team", [ALICE])
+    place = {"drive": "shared"} if moved else {"owner": ALICE}
+    scope = dict(owners=[ALICE], my_drive=not moved, folders=["box"])
+    for root in ("bad", "good"):
+        drive.put(root, b"Document.", parent="box", **place)
+    drive.fail(lambda path, _: path.endswith("/files/bad/export"), 403)
+    index.sync(**scope)
+    if moved:
+        drive.move("bad", drive=None, owner=ALICE, parent="home")
+        drive.fail(lambda path, _: path.endswith("/changes"), 410)
+    else:
+        real = drive.handle
+
+        def handle(subject, path, params):
+            status, body, after = real(subject, path, params)
+            if path.endswith("/files/bad"):
+                del body["parents"]
+            return status, body, after
+
+        drive.handle = handle
+    drive.put("later", b"Later.", parent="box", **place)
+    assert set(index.sync(**scope)) == {"later"}
+    assert "/drive/v3/files/bad" in drive.paths()
+    drive.requests.clear()
+    assert not index.sync(**scope)
+    assert "/drive/v3/files/bad" not in drive.paths()

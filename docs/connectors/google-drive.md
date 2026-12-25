@@ -147,9 +147,36 @@ Drive to read.
 
 ## Limits
 
-- Google exports a document of up to 10 MB. A larger one goes into quarantine, and so does
-  one that Google refuses to export.
+**Needs v0.3.0.** If Google refuses one person's Drive before the first page, the
+content sync sets it aside and continues with the other drives. An unreadable file,
+a download that Google marks as partial, a file over its download quota or an export
+that keeps failing goes into quarantine.
+
+With both `fixed` and `sync`, readers keep the last good version. With `sync`, changes
+to who may read it still come from the permissions run. A complete listing
+(`intervals.reconcile`, daily by default) includes the file while Google lists it.
+
+The next **content sync** retries the file by ID even without an edit. It keeps
+following new changes. If nothing changes, the retry skips duplicate quarantine
+entries even when Google returns the files in a different order.
+
+If the failed IDs do not fit in the cursor, the next content sync lists the
+affected drives again from the latest change token. It skips exports of versions
+already indexed. This fallback can report the same failures again, as can retries
+that exceed the connector's memory budget.
+
+`writer sync` counts these entries in `quarantined`. `writer status` counts them under
+`document_invalid`. A refused drive counts once, since Google gave no file IDs.
+
+- Google exports a document of up to 10 MB. A larger one goes into quarantine.
 - A workbook may have 20 million cells.
+- A refused credential, an account rate limit or an outage stops the run. With
+  `fixed`, Google can refuse the credential for a suspended owner (`invalid_grant`).
+  A connection that keeps breaking during a download also stops the run because
+  the connector cannot tell whether the service is down.
+- A missing or contradictory page stops the run. A partial permissions list could
+  give someone access, and a partial listing could delete files. Both runs must
+  read every drive.
 - The complete listing covers up to 200,000 files for the whole source. Above that it
   fails with `google_drive_aggregate_limit`. Files that were deleted for good or moved out
   of the scope then stay in the index. Split a larger source by `owners` or shared drives.
@@ -165,8 +192,7 @@ A sync [names the error](README.md#when-a-connector-fails) after `provider_failu
 | `google_drive_admin_email_required` | `sync` needs `admin_email`. `fyrr config check` finds it |
 | `google_drive_owners_required` | `fixed` needs `owners`. `fyrr config check` finds it |
 | `google_drive_shared_with_me_requires_fixed_permissions` | `shared_with_me` works only with `fixed`. Google does not show reliably who else may open such a file |
-| `google_drive_file_changed` | A file changed while it was downloaded. The next run reads it again |
+| `google_drive_file_changed` | Google returned a different file ID after a download. The connector cannot tell which file it read |
+| `google_drive_listing_invalid` | Google returned an incomplete or inconsistent list. Retry the run |
+| `google_drive_no_readable_items` | Google refused every drive, or all attempted files failed and none were indexed. Check Drive access and file formats |
 | `google_drive_cursor_too_large` | The source follows too many people and drives. Split it into several with different `owners` |
-
-One active user whose Drive cannot be read stops the whole source. So does a file for
-which Google keeps failing: it is tried again, not skipped.

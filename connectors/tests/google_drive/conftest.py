@@ -67,7 +67,11 @@ class Index:
             "scope": scope,
             "limits": self.limits,
         }
-        view = (lambda roots: {r: self.revisions[r] for r in roots if r in self.revisions}, list)
+        pages = iter([list(self.revisions.items())])
+        view = (
+            lambda roots: {r: self.revisions[r] for r in roots if r in self.revisions},
+            lambda: next(pages, []),
+        )
         connector = runtime.open_connector(
             source, bundled.google_drive(), view if self.lookup else None
         )
@@ -82,7 +86,7 @@ class Index:
             for root, change in changes.items():
                 if change["op"] == "delete":
                     self.revisions.pop(root, None)
-                else:
+                elif change["sections"] != [{"text": "\0"}]:
                     self.revisions[root] = change["source_revision"]
             self.cursor = batch.cursor
             self.batches.append(changes)

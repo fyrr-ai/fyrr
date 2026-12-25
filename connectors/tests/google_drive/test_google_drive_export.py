@@ -12,6 +12,13 @@ from fyrr_connectors.google_drive.export import Unexportable
 LIMIT = 1 << 20
 
 
+def _unsupported_deck() -> bytes:
+    deck = bytearray(pptx([["Slide"]]))
+    # Compression method in the first ZIP central directory entry.
+    deck[deck.index(b"PK\x01\x02") + 10] = 255
+    return bytes(deck)
+
+
 @pytest.mark.parametrize(
     ("parse", "data"),
     [
@@ -20,6 +27,7 @@ LIMIT = 1 << 20
         (export.spreadsheet, b"not a workbook"),
         (export.spreadsheet, xlsx({"S": [["h"], ["x" * 200]]})),
         (export.presentation, b"not a deck"),
+        (export.presentation, _unsupported_deck()),
         (export.presentation, xlsx({"S": [["a workbook is not a deck"]]})),
         (export.presentation, pptx([["x" * 200]])),
     ],
@@ -29,6 +37,7 @@ LIMIT = 1 << 20
         "spreadsheet-invalid",
         "spreadsheet-oversized",
         "presentation-invalid",
+        "presentation-unsupported-compression",
         "presentation-wrong-format",
         "presentation-oversized",
     ],

@@ -6,7 +6,7 @@ exactly one feed. With `scope.shared_with_me` a user's feed also takes the
 files of other owners, unless that owner's own feed reports them; such a file
 can then reach fyrr through several feeds, each time as the same change. A
 feed is listed in full once and then followed through the Drive changes feed;
-its page token is the only state.
+content also remembers failed file IDs for direct retry.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ import zlib
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Any
+from typing import Any, TypeVar
 
 from ..validate import MAX_CURSOR_BYTES
 from .bounds import Budget
@@ -113,9 +113,14 @@ class Cursor:
     starts: dict[str, str] = field(default_factory=dict)
     #: Permission sync only: the grant revision last handed over per shared drive.
     grants: dict[str, str] = field(default_factory=dict)
-    #: Permission sync only: `Feed.asked` of each shared drive with files whose
-    #: readers are not known.
+    #: Permissions: `Feed.asked` of drives with unknown readers.
+    #: Content: a digest of refused feeds.
     unread: dict[str, str] = field(default_factory=dict)
+    #: Content only: failed file IDs and revisions per feed. Sorted JSON
+    #: keeps the cursor stable when Drive lists them in a different order.
+    retry: dict[str, dict[str, str]] = field(default_factory=dict)
+    #: During this run only. Encoded as starts when retry IDs no longer fit.
+    relist: set[str] = field(default_factory=set)
 
     @classmethod
     def decode(cls, text: str | None) -> Cursor:
@@ -132,18 +137,34 @@ class Cursor:
                 starts=dict(state.get("starts", {})),
                 grants=dict(state["grants"]),
                 unread=dict(state.get("unread", {})),
+                retry={key: dict(items) for key, items in dict(state.get("retry", {})).items()},
             )
         except (ValueError, KeyError, TypeError, zlib.error):
             raise ValueError("google_drive_cursor_invalid") from None
 
     def encode(self) -> str:
-        state = {"v": 1, "feeds": self.feeds, "listing": self.listing, "grants": self.grants}
-        if self.starts:
-            state["starts"] = self.starts
+        feeds, starts, listing = self.feeds, self.starts, self.listing
+        if self.relist:
+            # Preserve the latest changes token even for a full retry.
+            starts = starts | {key: feeds[key] for key in self.relist if key in feeds}
+            feeds = {key: value for key, value in feeds.items() if key not in self.relist}
+            if listing and listing[0] in self.relist:
+                listing = (listing[0], listing[1], None)
+        state = {"v": 1, "feeds": feeds, "listing": listing, "grants": self.grants}
+        if starts:
+            state["starts"] = starts
         if self.unread:
             state["unread"] = self.unread
+        retry = {key: items for key, items in self.retry.items() if items}
+        if retry:
+            state["retry"] = retry
         packed = json.dumps(state, separators=(",", ":"), sort_keys=True).encode()
         text = base64.urlsafe_b64encode(zlib.compress(packed, 9)).decode()
+        if len(text) > MAX_CURSOR_BYTES and retry:
+            # Bound the retry map across batches, even on a large broken drive.
+            self.relist.update(retry)
+            self.retry.clear()
+            return self.encode()
         if len(text) > MAX_CURSOR_BYTES:
             # Never a truncated map: a dropped feed would be listed again forever.
             raise ValueError("google_drive_cursor_too_large")
@@ -154,10 +175,18 @@ class Cursor:
         keys = {feed.key for feed in feeds}
         self.feeds = {key: token for key, token in self.feeds.items() if key in keys}
         self.starts = {key: token for key, token in self.starts.items() if key in keys}
+        self.retry = {key: items for key, items in self.retry.items() if key in keys}
         if self.listing is not None and self.listing[0] not in keys:
             self.listing = None
         self.grants = {key: value for key, value in self.grants.items() if f"d:{key}" in keys}
         self.unread = {key: value for key, value in self.unread.items() if f"d:{key}" in keys}
+
+    def remember(self, feed: Feed, state: Cursor) -> None:
+        """Replay from the earliest unfinished page of each feed."""
+        if feed.key in state.feeds:
+            self.feeds.setdefault(feed.key, state.feeds[feed.key])
+        elif state.listing:
+            self.starts[feed.key] = state.listing[1]
 
     def resume(self, replay: Cursor) -> str:
         """Retry omitted changes and restart an incomplete listing. Trash can
@@ -188,7 +217,26 @@ class Cursor:
             self.unread.setdefault(drive_id, asked)
 
 
-def discover(client: Client, scope: Scope, users: Sequence[str], sync: bool) -> list[Feed]:
+T = TypeVar("T")
+
+
+def _available(pages: Iterator[T], key: str, refused: set[str] | None) -> Iterator[T]:
+    """Only content may skip a refused feed, and only before its first page.
+    Losing any later page would let a partial listing appear complete."""
+    try:
+        first = next(pages)
+    except ApiError as error:
+        if refused is None or not error.refused:
+            raise
+        refused.add(key)
+        return
+    yield first
+    yield from pages
+
+
+def discover(
+    client: Client, scope: Scope, users: Sequence[str], sync: bool, refused: set[str] | None
+) -> list[Feed]:
     """The feeds of the scope, in a stable order. A shared drive is read
     through the first user who lists it."""
     users = sorted({user.strip().lower() for user in users})
@@ -210,7 +258,7 @@ def discover(client: Client, scope: Scope, users: Sequence[str], sync: bool) -> 
         pages = client.pages(
             user, "drives", pageSize=PAGE_SIZE, fields=f"nextPageToken,drives({fields})"
         )
-        for page in pages:
+        for page in _available(pages, f"u:{_digest(user)}", refused):
             for drive in page.get("drives", []):
                 if ALL_DRIVES in wanted or drive["id"] in wanted:
                     feed = drives.setdefault(
@@ -245,7 +293,7 @@ def _listing(
     params = feed.corpus() | {
         "q": query,
         "pageSize": PAGE_SIZE,
-        "fields": f"nextPageToken,files({fields})",
+        "fields": f"nextPageToken,incompleteSearch,files({fields})",
     }
     if page is not None:
         params["pageToken"] = page
@@ -360,17 +408,25 @@ def pages(
                 **({"driveId": feed.drive_id} if feed.drive_id else {}),
             ):
                 following = body.get("nextPageToken")
-                files = [
-                    change["file"]
-                    for change in body.get("changes", [])
-                    if change.get("changeType", "file") == "file" and "file" in change
-                ]
-                yield (
-                    files,
-                    partial(
-                        cursor.feeds.__setitem__, feed.key, following or body["newStartPageToken"]
-                    ),
-                )
+                end = body.get("newStartPageToken")
+                token = following or end
+                if (following and end is not None) or not isinstance(token, str) or not token:
+                    raise ValueError("google_drive_listing_invalid")
+                files = []
+                for change in body["changes"]:
+                    removed = change.get("removed", False)
+                    if not isinstance(removed, bool) or (removed and "file" in change):
+                        raise ValueError("google_drive_listing_invalid")
+                    if change.get("changeType", "file") != "file":
+                        continue
+                    if removed:
+                        cursor.retry.get(feed.key, {}).pop(change.get("fileId", ""), None)
+                        continue
+                    file = change["file"]
+                    if file["id"] != change["fileId"]:
+                        raise ValueError("google_drive_listing_invalid")
+                    files.append(file)
+                yield files, partial(cursor.feeds.__setitem__, feed.key, token)
             return
         except ApiError as error:
             if not recover_invalid or relisted or not _invalid_page(error):
@@ -382,14 +438,45 @@ def pages(
 
 
 def content_pages(
-    client: Client, feeds: list[Feed], cursor: Cursor, mime_types: Iterable[str]
-) -> Iterator[tuple[Feed, list[dict[str, Any]]]]:
-    """Advance the cursor only after the caller has processed the whole page."""
+    client: Client,
+    feeds: list[Feed],
+    cursor: Cursor,
+    mime_types: Iterable[str],
+    refused: set[str],
+) -> Iterator[tuple[Feed, list[dict[str, Any]] | None]]:
+    """Advance only after each page. None separates new changes from retries."""
     last = {feed.subject: feed for feed in feeds}
     for feed in feeds:
-        for files, step in pages(client, feed, cursor, mime_types):
+        waiting = set(cursor.retry.get(feed.key, {}))
+        stream = pages(client, feed, cursor, mime_types)
+        resumed = cursor.listing and cursor.listing[0] == feed.key and cursor.listing[2]
+        for files, step in _available(stream, feed.key, None if resumed else refused):
             yield feed, files
+            waiting.difference_update(file["id"] for file in files)
             step()
+        # A failed export is independent of the change token. Recheck
+        # only those files the feed has not already brought up to date.
+        waiting.intersection_update(cursor.retry.get(feed.key, {}))
+        if waiting and feed.key not in refused:
+            yield feed, None
+            again = []
+            for root in sorted(waiting):
+                try:
+                    file = client.get(
+                        feed.subject, f"files/{root}", fields=FILE_FIELDS, supportsAllDrives="true"
+                    )
+                except ApiError as error:
+                    if error.refused or (error.exhausted and 500 <= error.status < 600):
+                        continue
+                    raise
+                if file.get("id") != root:
+                    raise ValueError("google_drive_listing_invalid")
+                again.append(file)
+                if len(again) == PAGE_SIZE:
+                    yield feed, again
+                    again = []
+            if again:
+                yield feed, again
         if last[feed.subject] is feed:
             client.release(feed.subject)
 

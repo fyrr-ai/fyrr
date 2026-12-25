@@ -1,6 +1,6 @@
 """Delegated Drive/Directory REST, complete paging and bounded exports.
 
-Retries fail the sync on exhaustion; other statuses retain Google's reason.
+A failed request keeps its status and reason for the caller.
 """
 
 from __future__ import annotations
@@ -40,6 +40,19 @@ class ApiError(_http.ApiError):
         super().__init__(f"drive_api_{status}_{reason}", status=status, transient=transient)
         self.reason = reason
         self.location = location
+        self.exhausted = False
+
+    @property
+    def refused(self) -> bool:
+        """A missing or inaccessible resource, never a quota or credential."""
+        if self.transient or self.status not in (403, 404):
+            return False
+        return self.reason not in {
+            "insufficientPermissions",
+            "accessNotConfigured",
+            "authError",
+            "domainPolicy",
+        }
 
 
 class Credentials:
@@ -140,9 +153,19 @@ class Client:
                 return read(response)
             reason, location = _http.google_error(response, ApiError(0, "response_limit"))
             after = _http.retry_after(response.headers.get("Retry-After", ""))
+        if status == 403 and reason in {
+            "dailyLimitExceeded",
+            "quotaExceeded",
+            "userQuotaExceeded",
+            "storageQuotaExceeded",
+        }:
+            raise ApiError(status, reason, transient=True)
         if _retry.policy.retryable(status) or reason in _http.RATE_LIMIT_REASONS:
             wait = None if after is None else max(after, _retry.wait)
-            return _http.Retry(ApiError(status, reason, transient=True), wait)
+            error = ApiError(status, reason, transient=True)
+            # A Retry-After beyond the wait budget stops the run before that.
+            error.exhausted = _retry.attempt + 1 == _retry.policy.attempts
+            return _http.Retry(error, wait)
         raise ApiError(status, reason, location)
 
     def get(self, subject: str, path: str, **params: Any) -> dict[str, Any]:
@@ -164,6 +187,10 @@ class Client:
                     raise ApiError(0, "pagination_cycle")
                 seen.add(fingerprint)
             body = self._request(subject, path, params, _json, api=api)
+            if body.get("incompleteSearch", False) is not False or (
+                path in ("drives", "files", "changes") and not isinstance(body.get(path), list)
+            ):
+                raise ValueError("google_drive_listing_invalid")
             following = body.get("nextPageToken")
             if following is not None and (not isinstance(following, str) or not following):
                 raise ApiError(0, "pagination_invalid")
