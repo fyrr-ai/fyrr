@@ -1,5 +1,7 @@
 """Window text rendered once, and what that changes."""
 
+import pytest
+
 from fyrr_connectors.connector import Limits
 
 
@@ -57,3 +59,38 @@ def test_a_thread_is_rendered_once_from_its_raw_messages(slack, slack_index):
         for section in change["sections"]
     ]
     assert texts == ["Parent &lt; p", "Reply &lt; r and @Fixture author"]
+
+
+@pytest.mark.parametrize(
+    "mode,private", [("sync", "#channel"), ("fixed", "#vedení")], ids=["sync", "fixed"]
+)
+def test_a_channel_mention_shows_a_name_that_every_reader_may_see(
+    slack, slack_index, mode, private
+):
+    """A public channel's name comes from the workspace's list, in scope or not. That of a
+    private one shows only with `fixed`, where the readers read every channel of the source."""
+    slack.channel("C002", "nasazení")
+    slack.channel("C003", "vedení", private=True)
+    slack.channel("C004", "rada", private=True)
+    slack_index.mode = mode
+    slack_index.scope = {"include": ["C001", "C003"]}
+    text = "<#C001> <#C002> <#C002|old> <#C003> <#C003|vedení> <#C003|> <#C004|rada> <#C005|x>"
+    shown = f"#platform #nasazení #nasazení {private} {private} {private} #channel #channel"
+    parent = slack.post(text=text, reply_count=1)
+    slack.post(text=text, thread=parent["ts"])
+    slack.post(text=text, seconds=600)
+    slack_index.sync()
+    texts = [s["text"] for change in slack_index.published.values() for s in change["sections"]]
+    assert texts == [shown] * 3
+
+
+def test_a_channel_made_private_since_the_list_was_read_is_not_named(slack, slack_index):
+    slack.channel("C002", "nasazení")
+    slack_index.mode = "sync"
+    slack.after(
+        lambda method, params: method == "conversations.list",
+        lambda: slack.channels["C002"].update(is_private=True),
+    )
+    slack.post(text="<#C002>")
+    slack_index.sync()
+    assert bodies(slack_index.published) == "#channel"

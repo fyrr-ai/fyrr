@@ -122,7 +122,13 @@ class Slack(Connector[Settings, Scope]):
         remembered = (token or "").split(":", 2)[2:] or [self.state.seen]
         #: The channels named by ID that this kind opened, now or in an earlier run.
         self.seen = decode_seen(remembered[0], self.identity.workspace)
-        self.channels, self.gone = catalog(self.client, self.scope, self.known_ids, self.seen)
+        self.channels, self.gone, names = catalog(
+            self.client, self.scope, self.known_ids, self.seen
+        )
+        if self.context.permissions == "fixed":  # Every reader reads all channels of the source.
+            names |= {key: item.name for key, item in self.channels.items()}
+        #: The channel names that a mention shows, whoever reads the document.
+        self.labels = names
         self.note = encode_seen(self.identity.workspace, self.seen)
         #: The channels of which a document is published, waits, or is handed over.
         self.filled = live
@@ -155,7 +161,6 @@ class Slack(Connector[Settings, Scope]):
         self.edges = {}
         self.users = {}
         self.names = {}
-        self.labels = {key: item.name for key, item in self.channels.items()}
 
     def _user(self, user):
         """The user's profile and real name, and whether it is a bot, asked once in a run."""
@@ -830,7 +835,6 @@ class Slack(Connector[Settings, Scope]):
             self.client, self.channels, self.scope, self.settings, self.known_ids
         )
         self.gone.update(self.known_ids - self.channels.keys())
-        self.labels = {key: value.name for key, value in self.channels.items()}
         return snapshot
 
     def permissions(self, cursor):

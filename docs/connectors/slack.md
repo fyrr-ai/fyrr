@@ -79,8 +79,12 @@ A single message says little, so fyrr keeps related messages together:
   makes it too long.
 - **A thread** is its first message with all the replies.
 
-Every message has its author, its time and a link to it. Mentions show names. Messages such as
-"joined the channel" are left out.
+Every message has its author, its time and a link to it. Messages such as "joined the channel"
+are left out.
+
+Mentions of people show names. Mentions of a channel show its name if the channel is public and
+`channel_types` has `public_channel`, or if the source reads the channel with `fixed` rights.
+Otherwise they read `#channel` (needs v0.3.0).
 
 | Field | Value |
 | --- | --- |

@@ -40,7 +40,9 @@ def listing_channel(connector: Slack, channel, published):
 def check_channels(connector: Slack):
     """Reads the channels again, after what was read of them: one that is lost by now is
     out of scope, and one that changed fails the pass."""
-    current, gone = catalog(connector.client, connector.scope, connector.known_ids, connector.seen)
+    current, gone, _ = catalog(
+        connector.client, connector.scope, connector.known_ids, connector.seen
+    )
     connector.gone.update(gone)
     # An authoritative loss during this pass remains out of scope even
     # if conversations.list still returns its stale public metadata.

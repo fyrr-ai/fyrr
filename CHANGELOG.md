@@ -40,6 +40,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - Local storage works in a directory whose path holds an accent or one of
   `%#~*?[]{}`. `writer namespace create` failed there with
   `conditional_put_unsupported`.
+- The [Slack connector](docs/connectors/slack.md#documents) shows the names of public
+  channels in mentions, also of those outside the source. Other channels read `#channel`,
+  unless a source with `fixed` rights includes them. Published messages follow within a
+  round of about 12 hours.
 - If a scan fails, `writer sync` keeps the documents already read and
   checked, even when they fill only part of a batch. This applies to
   snapshot connectors such as web, S3 and SMB, to local files, GitHub,
