@@ -21,10 +21,15 @@ def _headers(part: dict) -> Message:
     headers = Message()
     for header in entries(part.get("headers", []), ValueError("gmail_header_invalid")):
         match header:
-            case {"name": str(name), "value": str(value)} if re.fullmatch(r"[!-9;-~]+", name):
+            case {"name": str(name)} if name.lower() == "bcc":
+                continue
+            case {"name": str(name)} if re.fullmatch(r"[!-9;-~]+", name):
+                value = header.get("value")
                 # The email package wraps surrogate bytes in a non-string Header.
-                if re.search(r"[\ud800-\udfff]", value):
-                    raise ValueError("gmail_header_invalid")
+                if not isinstance(value, str) or re.search(r"[\ud800-\udfff]", value):
+                    if name.lower() not in ("from", "to", "cc", "date"):
+                        raise ValueError("gmail_header_invalid")
+                    value = ""
                 headers[name] = value
             case _:
                 raise ValueError("gmail_header_invalid")
@@ -96,7 +101,7 @@ def _message(item: dict, account: str) -> Document:
     headers = _headers(payload)
     subject = headers.get("Subject", "").strip()
     try:
-        content = _mail.content(_body(payload, headers))
+        content = _mail.content(_body(payload, headers), headers)
     except RecursionError:
         # Keep the root in the scan and quarantine only this deeply nested message.
         content = "\0"

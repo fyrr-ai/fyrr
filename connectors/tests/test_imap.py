@@ -14,7 +14,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from fake_http import Serving
-from mail_parts import bodies, check_repair
+from mail_parts import bodies, check_repair, wire_headers
 
 from fyrr_connectors import runtime, testkit
 from fyrr_connectors.config import ConfigError
@@ -53,11 +53,16 @@ def tls(tmp_path_factory):
 
 def _literal(before, raw, after=b"", seq=1):
     body = b"BODY[]<0> {%d}\r\n" % len(raw) + raw
+    stamp = b'INTERNALDATE " 1-Jan-2024 05:30:00 +0530"'
+    if before:
+        before += stamp + b" "
+    else:
+        after += b" " + stamp
     return b"* %d FETCH (" % seq + before + body + after + b")\r\n"
 
 
 def _fetch(uid):
-    return b"UID FETCH %d (UID FLAGS BODY.PEEK[]<0.16777217>)" % uid
+    return b"UID FETCH %d (UID FLAGS INTERNALDATE BODY.PEEK[]<0.16777217>)" % uid
 
 
 @pytest.fixture
@@ -157,6 +162,22 @@ def _multipart(kind, *parts):
 
 def test_message_body(mailbox):
     settings, _, responses = mailbox
+    for raw, body, expected in wire_headers():
+        fields = "".join(f"{name}: {value}\r\n" for name, value in raw)
+        raw_body = _part("text/plain", body).as_bytes()
+        responses[_fetch(7)] = _literal(b"UID 7 FLAGS () ", fields.encode() + raw_body)
+        content = testkit.run_sync("imap", "content", settings=settings, scope=SCOPE)
+        first, _ = content.documents[0]["body"]["changes"]
+        assert first["sections"] == [
+            {"text": "(No subject)" + ("\n\n" + expected if expected else "")}
+        ]
+        assert first["metadata"]["updated_at"] == "2024-01-01T00:00:00Z"
+    raw = b"To: Jos\xe9 <jose@x.org>, Hana <hana@x.org>\r\n\r\nBody"
+    responses[_fetch(7)] = _literal(b"UID 7 FLAGS () ", raw)
+    content = testkit.run_sync("imap", "content", settings=settings, scope=SCOPE)
+    first, _ = content.documents[0]["body"]["changes"]
+    assert first["sections"] == [{"text": "(No subject)\n\nTo: Hana <hana@x.org>\n\nBody"}]
+
     damaged = _part("text/html", "broken")
     damaged.set_payload(b"\xff")
     for message, expected in bodies(_part, _multipart, damaged):
@@ -182,10 +203,29 @@ def test_read_only_folder(mailbox, monkeypatch):
         "source_type": "imap-message",
         "source_uri": f"imaps://127.0.0.1:{port}/Ops%20Team;UIDVALIDITY=13/;UID=7",
         "title": "Přehled",
+        "updated_at": "2024-01-01T00:00:00Z",
         "labels": [],
     }
     assert first["sections"][0]["text"].strip() == "Přehled\n\na < b & 東京 🦊"
     assert second["sections"][0]["text"] == "(No subject)\n\nB & C"
+    original = responses[_fetch(7)]
+    for stamp, expected in (
+        (b"1-Jan-2024 00:00:00 -0000", first),
+        (b" 1-Jan-2024 00:00:00 -0000", first),
+        (b"1-Jan-2024", None),
+        (b" 1-Jan-2024 05:30:60 +0530", None),
+        (b" 1-Jan-2024 05:30:00 +0060", None),
+        (b" 1-Jan-2024 05:30:00 +0530 (IST)", None),
+        (b" 1-Jan-0000 05:30:00 +0530", None),
+        (b"31-Dec-9999 23:59:59 -0700", None),
+    ):
+        responses[_fetch(7)] = original.replace(b" 1-Jan-2024 05:30:00 +0530", stamp)
+        row, following = sync("content").documents[0]["body"]["changes"]
+        assert following == second
+        if expected:
+            assert row == expected
+        else:
+            assert row["root_id"] == roots[0] and row["sections"] == [{"text": "\0"}]
     listing = sync("reconcile").documents[-1]["body"]
     assert listing["complete"] and listing["root_ids"] == roots
     responses[b'EXAMINE "Ops Team"'] = b"* 0 EXISTS\r\n* OK [UIDVALIDITY 14] epoch\r\n"
@@ -360,6 +400,7 @@ def test_delegated_mailbox(mailbox, monkeypatch):
         _multipart("alternative", _part("text/plain", " "), _part("text/html", "<p>東京</p>")),
     )
     changed["Subject"] = "Update"
+    changed["From"] = "Ops <ops@example.org>"
     states = {
         "full": original,
         "changed": {**original, first: _literal(b"UID 7 FLAGS () ", changed.as_bytes())},
@@ -382,6 +423,8 @@ def test_delegated_mailbox(mailbox, monkeypatch):
     check_repair(scan, revisions["changed"], one)
 
     # Only the first message changes. A failed last FETCH invalidates both.
+    views[alice] = views[bob] = states["changed"]
+    assert len(next(scan(revisions["changed"]).permissions(None)).documents[0].readers) == 2
     views[bob] = original
     for indexed, current, personal in product(revisions, (*revisions, "malformed"), states):
         views[primary], views[alice] = states[current], states[personal]

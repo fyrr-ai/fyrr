@@ -4,6 +4,7 @@ import imaplib
 import re
 import ssl
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from email import policy
 from email.message import MIMEPart
 from email.parser import BytesParser
@@ -51,10 +52,10 @@ def _uids(client, *criteria) -> list[bytes]:
     raise ValueError("imap_search_invalid")
 
 
-def _fetch(client, uid: bytes) -> bytes | None:
+def _fetch(client, uid: bytes) -> tuple[bytes, datetime | None] | None:
     client.expect_body = True
     # One byte over the limit tells a message that is too large.
-    parts = f"(UID FLAGS BODY.PEEK[]<0.{MAX_BYTES + 1}>)"
+    parts = f"(UID FLAGS INTERNALDATE BODY.PEEK[]<0.{MAX_BYTES + 1}>)"
     status, answer = client.checked(client.uid("FETCH", uid, parts))
     # Among the answers can be new flags of any message, without a literal.
     bodies = [pair for pair in pairwise(answer) if isinstance(pair[0], tuple)]
@@ -69,11 +70,15 @@ def _fetch(client, uid: bytes) -> bytes | None:
             pass
         case _:
             raise ValueError("imap_fetch_invalid")
-    # Servers can put UID and FLAGS before or after the body literal.
+    # Servers can put the attributes before or after the body literal.
     marker = b"BODY[]<0> {" + str(len(raw)).encode() + b"}"
     if not header.upper().endswith((b" " + marker, b"(" + marker)):
         raise ValueError("imap_fetch_invalid")
     fields = header[: -len(marker)].rstrip() + tail
+    stamp = re.search(rb'(?<=[( ])INTERNALDATE "((?:[^"\\\r\n]|\\.)*)"(?=[ )])', fields, re.I)
+    if not stamp:
+        raise ValueError("imap_fetch_invalid")
+    fields = fields[: stamp.start()].rstrip() + fields[stamp.end() :]
     identity = b"UID " + uid
     flags = rb"FLAGS \(([^()]*)\)"
     attrs = identity + b" " + flags + b"|" + flags + b" " + identity
@@ -83,7 +88,15 @@ def _fetch(client, uid: bytes) -> bytes | None:
     values = found[1] if found[1] is not None else found[2]
     if {b"\\draft", b"\\deleted"}.intersection(values.lower().split()):
         return None
-    return raw
+    # Only a verified UID and flags let us quarantine an invalid receipt time.
+    date = rb" ?[0-9]{1,2}-[a-z]{3}-[0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} [+-][0-9]{4}"
+    if not re.fullmatch(date, stamp[1], re.I):
+        return raw, None
+    try:
+        received = datetime.strptime(stamp[1].decode("ascii"), "%d-%b-%Y %H:%M:%S %z")
+        return raw, received.astimezone(UTC)
+    except (ValueError, OverflowError):
+        return raw, None
 
 
 def _body(part: MIMEPart) -> _mail.Body:
@@ -109,7 +122,7 @@ def _render(raw: bytes) -> tuple[str, str]:
     try:
         message = BytesParser(policy=policy.strict).parsebytes(raw)
         title = str(message.get("Subject", "")).strip() or "(No subject)"
-        content = _mail.content(_body(message))
+        content = _mail.content(_body(message), message)
         # Some codecs can produce lone surrogates even with strict decoding.
         title.encode("utf-8")
         content.encode("utf-8")
@@ -166,16 +179,18 @@ class IMAP(DelegatedSnapshot[Settings, Scope]):
             if len(ids) + len(client.untagged_responses.get("EXPUNGE", [])) < int(count):
                 raise ValueError("imap_search_invalid")
         for uid in ids:
-            raw = _fetch(client, uid)
-            if raw is None:
+            fetched = _fetch(client, uid)
+            if fetched is None:
                 continue
-            title, content = _render(raw)
+            raw, received = fetched
+            title, content = _render(raw) if received else ("(No subject)", "\0")
             yield Document(
                 root_id=f"imap:{settings.username}@{host}:{folder}:{epoch.decode()}:{uid.decode()}",
                 source_type="imap-message",
                 source_uri=f"imaps://{host}/{folder};UIDVALIDITY={epoch.decode()}/;UID={uid.decode()}",
                 title=title,
                 text=content,
+                updated_at=received,
             )
         if {"UIDVALIDITY", "UIDNOTSTICKY"} & client.untagged_responses.keys():
             raise ValueError("imap_mailbox_changed")

@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fake_http import JsonHandler, Serving
-from mail_parts import bodies, check_repair
+from mail_parts import bodies, check_repair, wire_headers
 
 from fyrr_connectors import runtime, testkit
 from fyrr_connectors.config import ConfigError
@@ -130,6 +130,19 @@ def _updated(html="<p>東京</p>"):
 
 def test_message_body(gmail):
     sync, responses, *_ = gmail
+    for raw, body, expected in wire_headers():
+        fields = [{"name": name, "value": value} for name, value in raw]
+        responses["messages/ca11"]["payload"] = _part("text/plain", body, headers=fields)
+        first, _ = sync("content").documents[0]["body"]["changes"]
+        assert first["sections"] == [
+            {"text": "(No subject)" + ("\n\n" + expected if expected else "")}
+        ]
+        assert first["metadata"]["updated_at"] == "2024-01-01T00:00:00Z"
+    fields = [{"name": "From", "value": "\udcff"}, {"name": "Date"}, {"name": "Bcc", "value": 1}]
+    responses["messages/ca11"]["payload"] = _part("text/plain", "Body", headers=fields)
+    first, _ = sync("content").documents[0]["body"]["changes"]
+    assert first["sections"] == [{"text": "(No subject)\n\nBody"}]
+
     damaged = {"mimeType": "text/html", "body": {"size": 1, "data": "!"}}
     for payload, expected in bodies(_part, _multipart, damaged):
         payload["headers"] = [{"name": "Subject", "value": "Update"}]
@@ -296,6 +309,9 @@ def test_reader_revisions(gmail, monkeypatch):
         )
 
     changed = {**MESSAGE, "payload": _updated()}
+    hidden = _updated("<p>東京</p><script/>private")
+    for payload in (changed["payload"], hidden):
+        payload["headers"].append({"name": "From", "value": "Ops <ops@example.org>"})
     states = {
         "original": primary,
         "changed": {**primary, "messages/ca11": changed},
@@ -309,13 +325,7 @@ def test_reader_revisions(gmail, monkeypatch):
                 "payload": {"mimeType": "text/plain", "body": {"size": 1, "data": "_w"}},
             },
         },
-        "hidden": {
-            **primary,
-            "messages/ca11": {
-                **MESSAGE,
-                "payload": _updated("<p>東京</p><script/>private"),
-            },
-        },
+        "hidden": {**primary, "messages/ca11": {**MESSAGE, "payload": hidden}},
     }
     revisions = {}
     for version in ("original", "changed"):
@@ -331,6 +341,8 @@ def test_reader_revisions(gmail, monkeypatch):
     first, second = [f"gmail:{ACCOUNT}:ca11", f"gmail:{ACCOUNT}:ca12"]
     assert revisions["original"][first] != revisions["changed"][first]
     check_repair(scan, revisions["changed"], first)
+    views["Bearer alice"] = views["Bearer bob"] = states["changed"]
+    assert len(next(scan(revisions["changed"]).permissions(None)).documents[0].readers) == 2
     views["Bearer bob"] = primary
     # Only the first message changes. A broken second page invalidates both.
     for main, alice, indexed in product((*revisions, "unreadable"), states, revisions):
