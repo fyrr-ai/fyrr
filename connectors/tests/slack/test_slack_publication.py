@@ -798,9 +798,14 @@ def test_a_timeout_inside_one_window_still_gives_the_next_channel_a_turn(
     assert sync(slack_index, 330) is None
     if kind != "quarantine" and not bot:
         assert slack_index.published
+    if kind == "first":
+        slack_index.limits = replace(slack_index.limits, retention_days=1)
     slack.requests.clear()
     assert sync(slack_index, 360) is None
     assert next(p["channel"] for m, p in slack.requests if m.endswith("history")) == f"C{2:031}"
+    if kind == "first":
+        scope = slack_index.connector().context.scope
+        assert not connector.Cursor.decode(slack_index.cursor, scope, "T001").channels[busy].empty
     for _ in range(26):
         assert sync(slack_index, 500) is None
         if kind == "published":

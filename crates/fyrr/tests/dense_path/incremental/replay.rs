@@ -345,15 +345,22 @@ fn document(id: &str, revision: &str, days: Option<i64>) -> Value {
 async fn incremental_expired_content_clears_prior_permissions_on_storage() {
     let mut run = Run::new(true);
     retention(&run)(30);
-    let ids = ["absent", ORDERED, "published"];
+    let ids = ["absent", ORDERED, "published", "unseen"];
     run.content(json!([document("published", "r1", Some(0))]));
-    run.permissions(named(ids, "p1", &["usr:fixture"]));
+    run.permissions(named(
+        ["absent", ORDERED, "published"],
+        "p1",
+        &["usr:fixture"],
+    ));
     publish(&run.commit);
     for (revision, age, order) in [("r2", 65, 2), ("r3", 0, 3)] {
         run.content(Value::from_iter(ids.map(|id| {
             let mut change = document(id, revision, Some(age));
             if id == ORDERED {
                 change["revision_order"] = json!(order);
+            }
+            if id == "unseen" && age == 0 {
+                change["readers"] = json!(["usr:fixture"]);
             }
             change
         })));

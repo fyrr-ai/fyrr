@@ -197,15 +197,14 @@ impl Preparation<'_> {
             let missing = check_markers
                 .into_iter()
                 .collect::<std::collections::BTreeSet<_>>();
+            // The first delete records an explicit empty permission statement.
+            // Only a tombstone that still holds it makes the delete redundant.
+            let cleared = Some(crate::apply::PermissionState::default());
             changes.retain(|change| {
                 !missing.contains(&change.root_id)
-                    || markers.get(&change.root_id).is_some_and(|state| {
-                        !state.deleted
-                            || state
-                                .permission
-                                .as_ref()
-                                .is_some_and(|p| p != &crate::apply::PermissionState::default())
-                    })
+                    || markers
+                        .get(&change.root_id)
+                        .is_none_or(|state| !state.deleted || state.permission != cleared)
             });
         }
         if changes.is_empty()
