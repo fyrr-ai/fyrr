@@ -280,13 +280,13 @@ def test_explicit_folder_and_user(monkeypatch):
 
 
 def test_documents(dav, monkeypatch):
-    run, calls, listing, download, settings, views = dav
+    run, calls, listing, download, settings, _ = dav
     for suffix, data, expected in (
         ("PDF", pdf(), "Document number 42"),
-        ("docx", word("Čtení 東京"), "Čtení 東京"),
         ("xlsx", b"invalid", "\0"),
         ("pptx", b"invalid", "\0"),
         ("docx", word(""), None),
+        ("docx", word("Čtení 東京"), "Čtení 東京"),
     ):
         name = "test." + suffix
         entry = response(BASE + name, 2).replace(f"<oc:size>{len(BODY)}", f"<oc:size>{len(data)}")
@@ -302,27 +302,26 @@ def test_documents(dav, monkeypatch):
             [change] = result["changes"]
             text = expected if expected == "\0" else name + "\n\n" + expected
             assert change["sections"] == [{"text": text}]
-    monkeypatch.setattr(sys, "executable", "/bin/false")
-    with pytest.raises(RuntimeError, match="document_worker_failed"):
-        run(documents=True)
-    # A worker failure on a personal read must abort the run, not revoke a grant.
-    views["alice"] = (
-        dict(listing, entries=ROOT + CHILDREN.replace("skip.pdf", "skip.bin")),
-        dict(download, body=BODY),
-    )
+    # A profile proves the indexed bytes without running the document worker again.
     monkeypatch.setenv("FYRR_TEST_BOB", "reader")
     settings["profiles"] = [
         {"user_id": "bob", "username": "bob", "app_password": {"env": "FYRR_TEST_BOB"}}
     ]
+    source = dict(
+        source_id="docs",
+        provider="nextcloud",
+        permissions="sync",
+        settings=settings,
+        scope={"folder": FOLDER, "include_documents": True},
+        limits=asdict(testkit.DEFAULT_LIMITS),
+    )
+    [row] = next(runtime.open_connector(source).content(None)).changes.to_pylist()
+    monkeypatch.setattr(sys, "executable", "/bin/false")
     with pytest.raises(RuntimeError, match="document_worker_failed"):
-        testkit.run_sync(
-            "nextcloud",
-            "permissions",
-            settings=settings,
-            scope={"folder": FOLDER, "include_documents": True},
-            permissions="sync",
-            readers=[],
-        )
+        run(documents=True)
+    pages = iter([[(row["root_id"], row["source_revision"])]])
+    scan = runtime.open_connector(source, revision_view=(None, lambda: next(pages, [])))
+    assert next(scan.permissions(None)).documents[0].readers == ("usr:profile:docs:bob",)
 
 
 def test_shared_file_at_reader_path(dav, monkeypatch):
@@ -369,6 +368,28 @@ def test_shared_file_at_reader_path(dav, monkeypatch):
     def scan(indexed):
         pages = iter([[("nextcloud:00000002demo", revisions[indexed])]])
         return runtime.open_connector(source, revision_view=(None, lambda: next(pages, [])))
+
+    views.update(alice=states["old"], bob=states["old"], eve=states["old"])
+    calls.clear()
+    assert not list(scan("old").content(None))
+    assert calls == [(BASE, "1", AUTH)]
+    calls.clear()
+    [grant] = next(scan("old").permissions(None)).documents
+    assert len(grant.readers) == 2
+    assert [tag for _, tag, _ in calls] == ["1", "1", ETAG, "1", ETAG] * 2
+    # A leading space changes only the URI, as the published title is stripped.
+    moved = dict(listing, entries=listing["entries"].replace(PATH, BASE + "%20" + quote(NAME)))
+    for view in (states["new"], states["renamed"], (moved, download)):
+        views["alice"] = view
+        calls.clear()
+        [row] = next(scan("old").content(None)).changes.to_pylist()
+        assert row["source_revision"] != revisions["old"]
+        assert len(calls) == 2 and calls[1][0] == row["source_uri"].removeprefix(
+            settings["api_endpoint"]
+        )
+    views["alice"] = states["old"]
+    views["bob"] = (listing, dict(download, status=403))
+    assert next(scan("old").permissions(None)).documents[0].readers == ("usr:profile:docs:eve",)
 
     for indexed, primary, bob, eve in product(revisions, revisions, states, states):
         views.update(alice=states[primary], bob=states[bob], eve=states[eve])

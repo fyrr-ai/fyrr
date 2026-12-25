@@ -1,22 +1,20 @@
 """Direct files in one Nextcloud WebDAV collection."""
 
-import hashlib
 import re
 from base64 import b64encode
 from collections.abc import Iterator
-from dataclasses import dataclass, replace
+from functools import partial
 from typing import Self
 from urllib.parse import quote, unquote
 from xml.etree.ElementTree import Element
 
 from .. import _http
 from .._delegated import DelegatedSnapshot
-from .._files import FORMATS, file_text, require_documents
+from .._files import FORMATS, require_documents
 from .._profiles import Principal
-from .._snapshot import Document
+from .._snapshot import File
 from .._snapshot_http import client
 from .._xml import parse
-from ..arrow import Upsert
 from .config import Scope, Settings
 
 _D = "{DAV:}"
@@ -190,32 +188,11 @@ def _files(api, folder: str, scope: Scope, listed) -> list[tuple[str, str, str, 
     return files
 
 
-def _read(api, path: str, name: str, etag: str, size: int, limit: int) -> str:
-    if size > min(limit, _http.MAX_RESPONSE):
-        return "\0"
+def _read(api, path: str, etag: str, size: int) -> bytes:
     data, headers = _request(api, "GET", path, headers={"If-Match": etag})
     if headers.get("ETag") != etag or len(data) != size:
         raise ValueError("nextcloud_file_changed")
-    if name.lower().endswith(FORMATS):
-        try:
-            return file_text(name, data, limit)
-        except ValueError as error:
-            # A failed worker must not be mistaken for a denied reader.
-            raise RuntimeError("document_worker_failed") from error
-    try:
-        return data.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        return "\0"
-
-
-@dataclass(frozen=True)
-class _File(Document):
-    etag: str
-
-    def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
-        change = super().upsert(readers, limit)
-        revision = hashlib.sha256((change.source_revision + self.etag).encode()).hexdigest()
-        return replace(change, source_revision=revision)
+    return data
 
 
 class Nextcloud(DelegatedSnapshot[Settings, Scope]):
@@ -229,7 +206,7 @@ class Nextcloud(DelegatedSnapshot[Settings, Scope]):
         delegate._source_user = self.context.settings.username
         return delegate
 
-    def documents(self) -> Iterator[Document]:
+    def documents(self) -> Iterator[File]:
         settings = self.context.settings
         scope = self.context.scope
         if scope.include_documents:
@@ -240,21 +217,18 @@ class Nextcloud(DelegatedSnapshot[Settings, Scope]):
 
         base = folder(settings.username)
         published = folder(self._source_user or settings.username)
-        limit = self.context.limits.document_max_bytes
         credentials = f"{settings.username}:{settings.app_password.reveal()}"
         auth = "Basic " + b64encode(credentials.encode()).decode("ascii")
         headers = {"Authorization": auth, "Accept-Encoding": "identity"}
         with client(settings.api_endpoint, headers) as api:
             for identity, name, etag, size in _files(api, base, scope, self._listed):
-                text = _read(api, quote(base + name), name, etag, size, limit)
-                if not text.strip():
-                    continue
-                yield _File(
+                yield File(
                     root_id="nextcloud:" + identity,
                     source_type="nextcloud-file",
                     source_uri=api.origin + quote(published + name),
                     title=name.strip(),
-                    text=text,
                     project=scope.folder,
-                    etag=etag,
+                    version=etag,
+                    size=size,
+                    read=partial(_read, api, quote(base + name), etag, size),
                 )

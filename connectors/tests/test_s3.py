@@ -4,12 +4,13 @@ import hashlib
 import sys
 from dataclasses import asdict
 from itertools import product
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from documents import pdf, word
-from fake_http import JsonHandler, Serving
+from fake_http import JsonHandler, Serving, WorldAdapter
 
-from fyrr_connectors import runtime, testkit
+from fyrr_connectors import _http, _snapshot, runtime, testkit
 from fyrr_connectors.config import ConfigError
 from fyrr_connectors.s3.config import Scope, Settings
 
@@ -42,11 +43,7 @@ LAST = (
 )
 
 
-@pytest.fixture
-def s3(monkeypatch):
-    for name in ("KEY", "SECRET", "TOKEN"):
-        monkeypatch.setenv("FYRR_TEST_S3_" + name, "synthetic-" + name)
-    calls = []
+def _serve(calls):
     replies = {
         LIST: (200, FIRST.encode(), {}),
         NEXT: (200, LAST.encode(), {}),
@@ -59,7 +56,16 @@ def s3(monkeypatch):
             key = self.headers["Authorization"].split("Credential=")[1].split("/")[0]
             self.send_json(*replies.get((key, self.path), replies.get(self.path, (404, b"", {}))))
 
-    with Serving(Handler) as server:
+    return Serving(Handler), replies
+
+
+@pytest.fixture
+def s3(monkeypatch):
+    for name in ("KEY", "SECRET", "TOKEN"):
+        monkeypatch.setenv("FYRR_TEST_S3_" + name, "synthetic-" + name)
+    calls = []
+    server, replies = _serve(calls)
+    with server:
         settings = {**SETTINGS, "api_endpoint": server.endpoint}
 
         def run(kind="content", *, documents=False):
@@ -73,8 +79,22 @@ def s3(monkeypatch):
         yield run, replies, calls, settings
 
 
-def test_signed_scan(s3):
-    run, replies, calls, _ = s3
+def _fixed(settings, known, readers=("grp:testkit",)):
+    source = dict(
+        source_id="docs",
+        provider="s3",
+        settings=settings,
+        scope=SCOPE,
+        permissions="fixed",
+        readers=readers,
+        limits=asdict(testkit.DEFAULT_LIMITS),
+    )
+    pages = iter([list(known.items())])
+    return runtime.open_connector(source, revision_view=(None, lambda: next(pages, [])))
+
+
+def test_signed_scan(s3, monkeypatch):
+    run, replies, calls, settings = s3
     [change] = run()["changes"]
     assert [path for path, _ in calls] == [LIST, NEXT, GET]
     for path, headers in calls:
@@ -90,8 +110,31 @@ def test_signed_scan(s3):
     assert change["readers"] == ["grp:testkit"]
     assert change["metadata"]["source_uri"] == uri
     assert change["sections"] == [{"text": "Úvod #?%.MD\n\nŽluťoučký 🦊"}]
+    calls.clear()
     listing = run("reconcile")
+    assert [path for path, _ in calls] == [LIST, NEXT, GET, LIST, NEXT]
     assert listing["complete"] and listing["root_ids"] == [change["root_id"]]
+
+    known = {change["root_id"]: change["source_revision"]}
+    calls.clear()
+    assert not list(_fixed(settings, known).content(None))
+    assert [path for path, _ in calls] == [LIST, NEXT]
+    for readers, version in (
+        (("grp:other",), _snapshot.EXTRACTION_VERSION),
+        (("grp:testkit",), "next"),
+    ):
+        monkeypatch.setattr(_snapshot, "EXTRACTION_VERSION", version)
+        calls.clear()
+        [row] = next(_fixed(settings, known, readers).content(None)).changes.to_pylist()
+        assert row["source_revision"] != change["source_revision"]
+        assert row["readers"] == list(readers)
+        assert [path for path, _ in calls] == [LIST, NEXT, GET]
+
+    # A bad size in the listing cannot turn an indexed object into a deletion.
+    empty = LAST.replace(f"<Size>{len(BODY)}", "<Size>0")
+    replies[NEXT] = (200, empty.encode(), {})
+    with pytest.raises(ValueError, match="s3_object_changed"):
+        list(_fixed(settings, known).content(None))
 
     replies[NEXT] = (200, LAST.replace(".MD", ".txt").encode(), {})
     replies[GET.replace(".MD", ".txt")] = replies.pop(GET)
@@ -270,6 +313,35 @@ def test_reader_revisions(s3, monkeypatch):
             source, revision_view=(lambda roots: known, lambda: next(pages, []))
         )
 
+    # Permissions can run before the first content sync after an upgrade.
+    legacy = "da9f4fecabb5ed29407ac87152fbf5f321d13342638f55f300b81156d45800b5"
+    revisions["legacy"] = {two: legacy}
+    view(primary, "abc-2")
+    [grant] = next(scan("legacy").permissions(None)).documents
+    assert len(grant.readers) == 2 and grant.permission_revision.startswith(
+        f"fyrr:proof:v1:{legacy}:"
+    )
+    view(primary, "new")
+    assert not next(scan("legacy").permissions(None)).documents[0].readers
+    del revisions["legacy"]
+
+    view("alice", "new")
+    view("bob", "new")
+    calls.clear()
+    [batch] = scan("new").permissions(None)
+    assert len(batch.documents) == 2
+    assert sum(path in (LIST, NEXT) for path, _ in calls) == 12
+    assert len(calls) == 12 + 8  # Two passes, only the two profiles download.
+    replies["alice", GET] = (403, b"", {})
+    assert all(
+        grant.readers == ("usr:profile:docs:bob",)
+        for grant in next(scan("new").permissions(None)).documents
+    )
+    calls.clear()
+    [row] = next(scan("old").content(None)).changes.to_pylist()
+    assert row["root_id"] == two
+    assert [path for path, _ in calls] == [LIST, NEXT, GET]
+
     view("bob", "old")
     for indexed, current, alice in product(revisions, revisions, ("old", "new", "broken")):
         view(primary, current)
@@ -303,3 +375,70 @@ def test_reader_revisions(s3, monkeypatch):
     with pytest.raises(ConfigError, match="duplicate user ID"):
         scan("new")
     assert not calls
+
+
+def test_resume_past_request_limit(s3, monkeypatch):
+    *_, settings = s3
+    count = _http.MAX_PAGES + 1
+    reads = []
+    lists = []
+
+    def answer(request):
+        url = urlsplit(request.url)
+        if not url.query:
+            reads.append(url.path)
+            return 200, b"x", {"ETag": '"v"'}
+        start = int(parse_qs(url.query).get("continuation-token", ["0"])[0])
+        lists.append(start)
+        end = min(start + 1000, count)
+        page = START.replace("KeyCount>1", f"KeyCount>{end - start}")
+        if start:
+            page += f"<ContinuationToken>{start}</ContinuationToken>"
+        if end < count:
+            page += "<IsTruncated>true</IsTruncated>"
+            page += f"<NextContinuationToken>{end}</NextContinuationToken>"
+        else:
+            page += "<IsTruncated>false</IsTruncated>"
+        page += "".join(
+            f'<Contents><Key>Team +/{n:05}.txt</Key><Size>1</Size><ETag>"v"</ETag></Contents>'
+            for n in range(start, end)
+        )
+        return 200, (page + "</ListBucketResult>").encode(), {}
+
+    session = _http.session()
+    session.mount(settings["api_endpoint"], WorldAdapter(answer))
+    monkeypatch.setattr(_http, "session", lambda headers: session)
+    # One slow download must reach the writer even before the batch fills.
+    monkeypatch.setattr(_snapshot, "monotonic", lambda: 61 if reads else 0)
+    known = {}
+    cursor = None
+
+    def sync():
+        nonlocal cursor
+        for batch in _fixed(settings, known).content(cursor):
+            if cursor is None:
+                assert batch.changes.num_rows == len(reads) == 1
+            cursor = batch.cursor
+            known.update(
+                zip(
+                    batch.changes.column("root_id").to_pylist(),
+                    batch.changes.column("source_revision").to_pylist(),
+                    strict=True,
+                )
+            )
+
+    with pytest.raises(ValueError, match="invalid_page"):
+        sync()
+    assert len(lists) + len(reads) == _http.MAX_PAGES
+    assert len(known) == len(reads)
+    sync()
+    assert len(known) == len(set(reads)) == len(reads) == count
+
+
+if __name__ == "__main__":
+    # A two-page bucket for scripts/diff-vs-main.
+    import json
+
+    with _serve([])[0] as server:
+        print(json.dumps({"endpoint": server.endpoint}), flush=True)
+        sys.stdin.read()

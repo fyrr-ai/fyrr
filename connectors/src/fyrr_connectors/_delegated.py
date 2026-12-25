@@ -5,7 +5,7 @@ from dataclasses import replace
 from typing import Self
 
 from ._profiles import Principal
-from ._snapshot import Grant, SyncedSnapshot
+from ._snapshot import File, Grant, SyncedSnapshot
 from .config import ConfigError, Secret
 from .connector import ScopeT, SettingsT
 
@@ -49,14 +49,25 @@ class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
 
     def _visible(self, profile: Principal, current: dict[str, str]) -> set[str]:
         delegate = self._delegate(profile)
-        limit = self.context.limits.document_max_bytes
-        # A failed page invalidates all results for this profile.
-        return {
-            doc.root_id
-            for doc in delegate._scan(set())
-            if doc.root_id in current
-            and doc.upsert((), limit).source_revision == current[doc.root_id]
-        }
+        limits = self.context.limits
+        visible = set()
+        # A failed page or personal download invalidates all results for this profile.
+        for doc in delegate._scan(set()):
+            if isinstance(doc, File) and not doc.legacy(current.get(doc.root_id, "")):
+                data = doc.download(limits.document_max_bytes)
+                if data is None:
+                    continue
+                revision = doc.revision(data, (), limits)
+            elif doc.root_id in current:
+                change = delegate._document_change(doc, legacy=True)
+                if change is None:
+                    continue
+                revision = change.source_revision
+            else:
+                continue
+            if current.get(doc.root_id) == revision:
+                visible.add(doc.root_id)
+        return visible
 
     def _reader(self, profile: Principal) -> str:
         return f"usr:profile:{self.context.source_id}:{profile.user_id}"
