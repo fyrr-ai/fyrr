@@ -221,9 +221,9 @@ def test_search_retries_a_page_whose_synced_copy_left_a_child_for_later(
     assert partial == ["done"]
 
 
-@pytest.mark.parametrize("remove_copy", [False, True])
-def test_a_second_read_defers_the_parent_only_if_the_synced_copy_remains(
-    notion: FakeNotion, index: Index, remove_copy: bool
+@pytest.mark.parametrize("second_read", ["copy kept", "copy removed", "nested 404"])
+def test_a_second_read_releases_the_parent_only_when_its_children_are_accounted_for(
+    notion: FakeNotion, index: Index, second_read: str
 ) -> None:
     notion.page("q", "root", blocks=_note("Q."))
     notion.page("parent", "q", blocks=_copy_above_original())
@@ -233,17 +233,23 @@ def test_a_second_read_defers_the_parent_only_if_the_synced_copy_remains(
     notion.page("inner", "parent", under="container", blocks=_note("Inner."))
     notion.hidden.update(map(ident, ("root", "inner")))
     notion.page("q", blocks=_note("Edited Q."))
+
+    def edit_parent() -> None:
+        blocks = _copy_above_original()[1:] if second_read == "copy removed" else None
+        notion.page("parent", title="Edited again", blocks=blocks)
+        if second_read == "nested 404":
+            container = f"/v1/blocks/{ident('parent/container')}/children"
+            notion.fail(lambda url, _: url == container, 404, "object_not_found")
+
     # Search finds q first. Edit parent during that walk, before its own search hint.
-    blocks = _copy_above_original()[1:] if remove_copy else None
     notion.after(
-        lambda path, _: path == f"/v1/blocks/{ident('parent/original')}/children",
-        lambda: notion.page("parent", title="Edited again", blocks=blocks),
+        lambda path, _: path == f"/v1/blocks/{ident('parent/original')}/children", edit_parent
     )
     path = f"/v1/blocks/{ident('x')}/children"
     notion.fail(lambda url, _: url == path, 503, times=RetryPolicy.attempts)
     with pytest.raises(ApiError):
         index.sync()
-    if remove_copy:
+    if second_read == "copy removed":
         assert sorted(index.batches[-1]) == ["inner", "parent"]
         assert index.batches[-1]["parent"]["metadata"]["title"] == "Edited again"
         assert list(index.sync()) == ["x"]

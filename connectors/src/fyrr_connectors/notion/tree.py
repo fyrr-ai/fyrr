@@ -118,7 +118,7 @@ class Tree:
         #: shown before it on the same page, reached: the walk passes them by as
         #: seen. By ID, in the order they were met.
         self.copied: dict[str, Ref] = {}
-        #: Parents whose latest render left work in `copied`.
+        #: Parents with children in `copied` until a complete render resolves them.
         self.copying: set[str] = set()
         #: The pages read for `copied`.
         self.shown: set[str] = set()
@@ -150,8 +150,8 @@ class Tree:
         and the pages and databases beneath the page are returned in document
         order. A nested block list that is gone is left out; the page's own
         list, and any other failure, raises."""
-        if text is not None:
-            self.copying.discard(page_id)
+        # A missing nested list can hide children found on an earlier read.
+        can_clear_copy = text is not None
         children: list[Ref] = []
         seen = {page_id}
         #: What a synced copy on this page showed, by the original it shows.
@@ -165,6 +165,7 @@ class Tree:
             except ApiError as error:
                 if len(levels) == 1 or not error.missing:
                     raise
+                can_clear_copy = False
                 block = None
             if block is None:
                 levels.pop()
@@ -193,6 +194,7 @@ class Tree:
                 for ref in shown.pop(block_id, ()):
                     self.copied.setdefault(ref.id, ref)
                     self.copying.add(page_id)
+                    can_clear_copy = False
             if text is not None:
                 text.block(indent, block)
             if block.get("has_children") is True:
@@ -208,6 +210,8 @@ class Tree:
                     inner = _original(source) if copy else origin
                     nested = self._blocks(block_id)
                     levels.append((nested, indent + (kind in NESTING), owns, inner))
+        if can_clear_copy:
+            self.copying.discard(page_id)
         return children
 
     def _row(self, row: Mapping[str, Any], at: datetime) -> Ref | None:
