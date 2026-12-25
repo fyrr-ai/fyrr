@@ -44,7 +44,7 @@ def _open(path: str, flags: int, *, root: tuple[Path, int] | None = None) -> int
 
 def read(
     path: Path,
-    limits: tuple[int, int, int, int],
+    limit: int,
     extract: bool,
     metadata: bool,
     markdown: bool,
@@ -53,7 +53,6 @@ def read(
     sync: bool = True,
     root: tuple[Path, int] | None = None,
 ) -> tuple[str, bytearray | None, datetime | None]:
-    limit, batch, change, record = limits
     fingerprint = hashlib.sha256(b"documents-v1\0" if extract else b"")
     # Moving an ID to another URI republishes it.
     for token in [*sorted(readers), path.absolute().as_uri()]:
@@ -72,16 +71,14 @@ def read(
         updated_at = _mtime(stream.fileno()) if metadata else None
     if metadata or markdown:
         timestamp = updated_at.isoformat(timespec="microseconds") if updated_at else "none"
-        # A larger budget can make room for a previously omitted file name.
-        version = f"v2:{limit}:{batch}:{change}:{record}" if metadata else "v1"
-        tag = f"{version}:meta={int(metadata)}:md={int(markdown)}:mtime={timestamp}".encode()
+        tag = f"v1:meta={int(metadata)}:md={int(markdown)}:mtime={timestamp}".encode()
         fingerprint.update(len(tag).to_bytes(8, "big"))
         fingerprint.update(tag)
     return fingerprint.hexdigest(), data, updated_at
 
 
 if __name__ == "__main__":
-    uid, gid, groups, limits, metadata, markdown, files = json.load(sys.stdin)
+    uid, gid, groups, limit, metadata, markdown, files = json.load(sys.stdin)
     if (
         uid <= 0
         or os.getresuid() != (uid, uid, uid)
@@ -95,7 +92,7 @@ if __name__ == "__main__":
         sys.exit(1)
     for name, extract in files:
         try:
-            revision, body, _ = read(Path(name), limits, extract, metadata, markdown)
+            revision, body, _ = read(Path(name), limit, extract, metadata, markdown)
             print(revision if body is not None else "-")
         except OSError:
             print("-")

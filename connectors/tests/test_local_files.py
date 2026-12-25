@@ -32,6 +32,7 @@ class Writer:
         markdown_sections: bool = False,
         include_documents: bool = False,
         limits: Limits = LIMITS,
+        permissions: str = "fixed",
     ) -> LocalFiles:
         view = self.view()
         pages = iter([list(view.items())])
@@ -44,8 +45,8 @@ class Writer:
         return LocalFiles(
             SourceContext(
                 source_id="files",
-                permissions="fixed",
-                readers=("grp:a",),
+                permissions=permissions,
+                readers=("grp:a",) if permissions == "fixed" else (),
                 settings=LocalFilesSettings.parse(
                     {"metadata": metadata, "markdown_sections": markdown_sections}
                 ),
@@ -805,26 +806,77 @@ def test_markdown_keeps_name_missing_from_indexed_text(
     assert change["sections"] == [{"text": f"{Path(name).stem}\n\n{body}"}]
 
 
-def test_metadata_upgrade_republishes_unchanged_files_once(tmp_path: Path) -> None:
+def _publish_v1(writer: Writer, path: Path, permissions: str = "fixed") -> None:
     import os
     from hashlib import sha256
 
-    path = tmp_path / "acme-framework-agreement.txt"
-    path.write_text("Terms")
     os.utime(path, (1_700_000_000, 1_700_000_000))
-    # The published v1 revision includes the reader, URI, raw bytes and metadata tag.
+    # The published v1 revision includes the readers, URI, raw bytes and metadata tag.
     digest = sha256()
-    for token in (b"grp:a", path.as_uri().encode()):
+    readers = [b"grp:a"] if permissions == "fixed" else []
+    for token in [*readers, path.as_uri().encode()]:
         digest.update(len(token).to_bytes(8, "big") + token)
     tag = b"v1:meta=1:md=0:mtime=2023-11-14T22:13:20.000000+00:00"
-    digest.update(b"Terms" + len(tag).to_bytes(8, "big") + tag)
-    writer = Writer()
+    digest.update(path.read_bytes() + len(tag).to_bytes(8, "big") + tag)
     writer.published[path.name] = (digest.hexdigest(), path.as_uri())
+
+
+def test_metadata_upgrade_republishes_only_files_that_gain_a_name(tmp_path: Path) -> None:
+    writer = Writer()
+    for name, body in (
+        ("acme-framework-agreement.txt", "Terms"),
+        ("same-title.md", "# Same title\nBody"),
+        ("full.txt", "x" * LIMITS.document_max_bytes),
+    ):
+        path = tmp_path / name
+        path.write_text(body)
+        _publish_v1(writer, path)
 
     [change] = writer.sync([tmp_path], metadata=True)
     assert change["sections"] == [{"text": "acme-framework-agreement\n\nTerms"}]
     writer.commit()
     assert not writer.sync([tmp_path], metadata=True)
+
+
+@pytest.mark.parametrize("permissions", ["fixed", "sync"])
+@pytest.mark.parametrize("group", [253 << 10, 200_000])
+def test_upgrade_keeps_a_file_without_room_for_a_replacement(permissions, group) -> None:
+    from dataclasses import replace
+    from tempfile import TemporaryDirectory
+
+    # A replacement adds 93 bytes for the prior revision even without the name.
+    if group == 200_000:
+        size = 162_668 if permissions == "fixed" else 162_600
+        document, uri = 199_999, 78
+    else:
+        size, document, uri = 213_466, 220 << 10, 127
+    limits = Limits(
+        max_rows=256,
+        document_max_bytes=document,
+        max_bytes=group,
+        change_max_bytes=group - (16 << 10),
+        record_bytes=2048,
+    )
+    raised = replace(limits, max_bytes=256 << 10, change_max_bytes=240 << 10)
+    with TemporaryDirectory(dir="/tmp") as work:
+        name = "acme-framework-agreement.txt"
+        base = Path(work) / ("d" * (uri - len((Path(work) / name).as_uri()) - 1))
+        base.mkdir()
+        path = base / name
+        body = "bordercases " + "a " * ((size - 12) // 2)
+        path.write_text(body)
+        writer = Writer()
+        _publish_v1(writer, path, permissions)
+
+        def sync(budget):
+            return writer.sync([base], metadata=True, limits=budget, permissions=permissions)
+
+        assert not sync(limits)
+        assert not sync(limits)
+        [change] = sync(raised)
+        assert change["sections"] == [{"text": f"{path.stem}\n\n{body}"}]
+        writer.commit()
+        assert not sync(raised)
 
 
 def test_include_keeps_path_match_semantics(tmp_path: Path) -> None:
@@ -1094,8 +1146,8 @@ def test_kernel_read_requires_the_published_file_and_configured_uid(monkeypatch,
         assert first_grants[file.name][0] == ("usr:" + user,)
         assert first_grants[file.name][1].startswith(f"fyrr:proof:v1:{file_rev}:")
         assert first_grants["invalid.txt"][0] == ()
-        # A change in the space available for the name needs a new revision and proof.
-        assert not grants(testkit.DEFAULT_LIMITS)[file.name][0]
+        # A larger budget alone does not change the published file or its proof.
+        assert grants(testkit.DEFAULT_LIMITS) == first_grants
         none = {file.name: (), "invalid.txt": ()}
         # Account probes start at / and require read permission on every ancestor.
         parent.chmod(0o311)

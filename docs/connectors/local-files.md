@@ -72,8 +72,8 @@ gets the name. If adding it would exceed `writer.document_max_bytes` or
 `writer.commit.group_max_bytes`, the connector keeps the full text and leaves out the
 name. Empty files stay out of the index.
 
-After the upgrade or a change to either limit, the next sync publishes each file with
-`metadata = true` once more so that names that now fit become searchable.
+After the upgrade, the next sync republishes only the files that gain a name in the
+text. If you raise either limit later, the next sync adds any names that now fit.
 You do not need `--full`. With `permissions = "sync"`, run a permissions sync and commit
 to make the new revisions visible.
 

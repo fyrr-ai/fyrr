@@ -34,6 +34,8 @@ _YAML_BLOCK_SCALARS = frozenset({"|", ">", "|-", ">-", "|+", ">+"})
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _ATX_HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*))?$")
 _HEX = frozenset("0123456789abcdefABCDEF")
+# The underlying file digest is the same one an account proves by opening the file.
+_NAMED = "v2:"
 
 
 class LocalProfile(ConfigModel):
@@ -302,7 +304,9 @@ def _prepend_name(change: Upsert, name: str, limit: int) -> Upsert:
     sections = change.sections
     if len(prefix.encode()) + sum(len(section.text.encode()) for section in sections) <= limit:
         first = replace(sections[0], text=prefix + sections[0].text)
-        return replace(change, sections=[first, *sections[1:]])
+        return replace(
+            change, source_revision=_NAMED + change.source_revision, sections=[first, *sections[1:]]
+        )
     return change
 
 
@@ -559,15 +563,6 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
         if held:
             raise ValueError("local_files_root_empty")
 
-    def _probe_limits(self) -> tuple[int, int, int, int]:
-        limits = self.context.limits
-        return (
-            limits.document_max_bytes,
-            limits.max_bytes,
-            limits.change_max_bytes,
-            limits.record_bytes,
-        )
-
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
         batcher = ContentBatcher(self.context.limits, max_rows=256)
         with self._scan_root() as anchor:
@@ -613,10 +608,15 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                 if name and isinstance(change, Upsert)
                 else change
             )
-            encoded = batcher.encode(candidate)
-            if candidate is not change and (
-                batcher.oversized(encoded) or not self._fits_preparation(encoded, known)
+            encoded = batcher.encode(candidate) if candidate is not change else None
+            if (
+                encoded is None
+                or batcher.oversized(encoded)
+                or not self._fits_preparation(encoded, known)
             ):
+                # Even an identical replacement costs the bytes of its prior revision.
+                if known and known.get(change.root_id) == change.source_revision:
+                    return
                 encoded = batcher.encode(change)
             if batcher.oversized(encoded) and isinstance(change, Upsert):
                 # Its own row is over a batch: quarantined, as a file over the text limit is.
@@ -660,7 +660,7 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                 try:
                     revision, data, updated_at = _local_probe.read(
                         path,
-                        self._probe_limits(),
+                        limit,
                         extract,
                         settings.metadata,
                         settings.markdown_sections,
@@ -675,7 +675,8 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                         continue
                     raise
                 found.add(root)
-                if known.get(root) == revision:
+                # Reconsider a v1 file on each scan: the name may now fit.
+                if known.get(root) == (_NAMED + revision if settings.metadata else revision):
                     continue
                 text: str | None
                 if data is None:
@@ -778,8 +779,14 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
             for batch in scan._content(None, batcher, skip_denied=True):
                 for row in rows_to_json(batch.changes):
                     root, revision = row["root_id"], row["source_revision"]
-                    if self.context.next_revisions and self._known.get(root) != revision:
-                        continue
+                    if self.context.next_revisions:
+                        # Preparation may have omitted the name to fit a replacement.
+                        # Prove the same bytes and bind the grant to the published form.
+                        published = self._known.get(root)
+                        digest = revision.removeprefix(_NAMED)
+                        if published not in (digest, _NAMED + digest):
+                            continue
+                        revision = published
                     if any("\0" in section["text"] for section in row["sections"]):
                         continue
                     uri = urlsplit(row["metadata"]["source_uri"])
@@ -845,7 +852,7 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                                 profile.uid,
                                 account.pw_gid,
                                 groups,
-                                self._probe_limits(),
+                                self.context.limits.document_max_bytes,
                                 settings.metadata,
                                 settings.markdown_sections,
                                 files,
@@ -863,7 +870,7 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
             ):
                 continue
             for (root, revision), observed in zip(current.items(), revisions, strict=True):
-                if observed == revision:
+                if observed == revision.removeprefix(_NAMED):
                     grants.setdefault(root, []).append(
                         f"usr:local-files:{self.context.source_id}:{profile.uid}:{profile.username}"
                     )

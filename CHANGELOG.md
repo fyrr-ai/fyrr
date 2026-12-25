@@ -44,7 +44,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 ### Changed
 
 - The reader now defaults `LANCE_FLAT_SEARCH_PERCENT_THRESHOLD` to `2` (was `5`) unless set by the operator (`5` or Lance's `10` restores higher flat-scan cutoffs for contiguous masks), prewarms the full-text index into Lance's index cache when reserved headroom fits, and runs direct BM25 search across multi-partition, multi-segment, filtered and `query_match = "all"` queries with speculative WAND score floors starting at 3 terms.
-- [Local files](docs/connectors/local-files.md#documents) with `metadata = true` are searchable by file name. The first sync after the upgrade publishes each such file once more.
+- [Local files](docs/connectors/local-files.md#documents) with `metadata = true` are searchable by file name. The first sync after the upgrade republishes only files whose text gains the name.
 - [S3](docs/connectors/s3.md) and [Nextcloud](docs/connectors/nextcloud.md) skip unchanged indexed files during content sync. The first run after the update reads every file again to record its version. With `permissions = "sync"`, updated files are hidden from the first content commit until the next successful permissions sync. Permission checks still download files as each reader.
 - HTTP readers now allow 120 requests per minute per user or key and 1,200 per reader by default. [Group limits](docs/reader-writer.md#request-limits) apply only when configured. The log names the limit behind a `429`.
 - `reader search` lists hits on a terminal and keeps JSON for pipes and `--json`. Set `RUST_LOG=debug` to see `authorization_cache` counts.
