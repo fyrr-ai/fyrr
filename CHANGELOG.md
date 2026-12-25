@@ -17,6 +17,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - The [team server](docs/team-login.md) can import a Keycloak realm for Google Workspace or Microsoft Entra ID sign-in.
 - [GitLab repository files](docs/connectors/gitlab.md#repository-files-needs-v030) can be searched by heading, with source code available on request.
 - The [GitLab connector](docs/connectors/gitlab.md) can follow a group and its subgroups, with separate readers for each project.
+- Search the 30 newest comments and replies on each [Linear issue](docs/connectors/linear.md#documents) and follow a result to the comment (needs v0.3.0).
 - [Claude Code and Codex](docs/connect.md#look-up-earlier-decisions) can look up earlier decisions with sources and dates. [Spec Kit](docs/software-factory.md#look-up-decisions-with-spec-kit) runs the same lookup before specifications and plans.
 - One [Slack source](docs/connectors/slack.md) can read 300 channels. `writer status --sources` shows how many still need their first read.
 - Release downloads include both HTTP clients and the connector SDK with SHA-256 checksums. See [client and SDK versions](docs/upgrades.md#client-and-sdk-versions).

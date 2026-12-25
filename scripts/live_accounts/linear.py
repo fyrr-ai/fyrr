@@ -1,4 +1,4 @@
-"""One Linear issue read by a second member of the test workspace."""
+"""One temporary comment read by a second member of the test workspace."""
 
 import time
 from contextlib import ExitStack, contextmanager
@@ -43,6 +43,24 @@ def account(case, credentials):
         # Never suspend the account that has to restore access.
         if original["viewer"]["id"] == member:
             raise ValueError("The reader must be a separate member")
+
+        created = admin(
+            "mutation($input: CommentCreateInput!) {"
+            " commentCreate(input: $input) { comment { id } } }",
+            input={"issueId": issue, "body": case["comment"], "doNotSubscribeToIssue": True},
+        )
+
+        def remove_comment():
+            result = admin(
+                "mutation($id: String!) { commentDelete(id: $id) { success } }",
+                id=created["commentCreate"]["comment"]["id"],
+            )
+            if not result["commentDelete"]["success"]:
+                raise RuntimeError("Linear comment cleanup failed")
+
+        cleanup.callback(remove_comment)
+        # Creating a comment can change the issue's timestamp. Hold it fixed across revocation.
+        original = admin(read, id=issue)
 
         def reader_allowed():
             response = post("FYRR_LINEAR_READER", read, id=issue)

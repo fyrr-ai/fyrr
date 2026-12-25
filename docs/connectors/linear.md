@@ -2,8 +2,9 @@
 
 > **In short**
 >
-> - **Reads** the issues of the Linear teams you select.
-> - **Leaves out** archived issues, comments, attachments and project documents.
+> - **Reads** the issues of the Linear teams you select and their 30 newest comments
+>   and replies per issue (comments need v0.3.0).
+> - **Leaves out** archived issues and comments, attachments and project documents.
 > - **Needs** a personal API key with read access to the teams.
 > - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
 
@@ -37,6 +38,14 @@ team_ids = ["11111111-1111-4111-8111-111111111111"]
 Each issue is one document with the ID `linear:issue:<uuid>`. It holds the issue's key,
 title and Markdown description. The ID stays when the key changes.
 
+With v0.3.0 you can also search the discussion. Each comment starts with the author's
+name, the date it was posted and a link to the comment in Linear. If Linear has no
+author name, the comment says `unknown`.
+
+The issue's readers can read its comments. With `sync`, a reader must see the same
+issue and discussion as the source account. The next content sync picks up new,
+edited and deleted comments even when the issue's `updated_at` stays the same.
+
 | Field | Value |
 | --- | --- |
 | `source_type` | `linear-issue` |
@@ -46,9 +55,20 @@ title and Markdown description. The ID stays when the key changes.
 
 ## Limits
 
-One request reads 50 issues. Linear counts its [rate
-limits](https://linear.app/developers/rate-limiting) for each user, across all of the
-user's keys. When it refuses a request without saying how long to wait, the run fails.
+One request reads up to 50 issues. To stay within Linear's query limit, fyrr reads
+the 30 newest comments per issue by creation time, including replies and comments
+on the description. Older comments fall out of the index as new ones arrive.
+Editing an older comment does not bring it back.
+
+If a response exceeds 16 MiB, fyrr retries the same page with half as many issues.
+It keeps the smaller page size for the rest of that team. If one issue still exceeds
+the limit, the run fails with `response_limit`.
+
+Under [Linear's rate limits](https://linear.app/developers/rate-limiting), a request
+for 50 issues costs about 7,353 complexity points with comments, up from 248 without
+them. On Free and Basic plans, that allows about 407 such requests per hour across
+all of a user's keys. When Linear refuses a request without saying how long to wait,
+the run fails.
 With the key of a person, only that person loses access until a later run succeeds.
 
 ## Synchronized access

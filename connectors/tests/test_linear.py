@@ -1,18 +1,42 @@
 """Linear over loopback HTTP through the installed provider and Arrow contract."""
 
 import json
+import sys
 from dataclasses import asdict
 from itertools import product
 
 import pytest
 from fake_http import JsonHandler, Serving
 
-from fyrr_connectors import runtime, testkit
+from fyrr_connectors import _http, runtime, testkit
 from fyrr_connectors.config import ConfigError
 from fyrr_connectors.linear.config import Scope
 
 TEAM = "11111111-1111-4111-8111-111111111111"
 OTHER = "22222222-2222-4222-8222-222222222222"
+COMMENT = {
+    "issueId": "33333333-3333-4333-8333-333333333333",
+    "url": "https://linear.app/acme/issue/ENG-7#comment-123abc",
+    "createdAt": "2026-01-04T10:00:00Z",
+    "body": "Řešení 🦊",
+    "user": {"displayName": "Zoë\nŠ."},
+    "externalUser": None,
+    "botActor": None,
+}
+REPLY = {
+    **COMMENT,
+    "url": "https://linear.app/acme/issue/ENG-7#comment-456def",
+    "createdAt": "2026-01-05T10:00:00Z",
+    "body": "確認",
+    "user": None,
+    "botActor": {"name": "Build"},
+}
+
+
+def comments(*nodes, more=False):
+    return {"nodes": nodes, "pageInfo": {"hasNextPage": more}}
+
+
 ISSUE: dict = {
     "id": "33333333-3333-4333-8333-333333333333",
     "identifier": "ENG-7",
@@ -23,6 +47,7 @@ ISSUE: dict = {
     "team": {"id": TEAM},
     "project": {"name": "Search"},
     "state": {"name": "Started"},
+    "comments": comments(REPLY, COMMENT),
 }
 SECOND = {
     **ISSUE,
@@ -31,12 +56,25 @@ SECOND = {
     "url": "https://linear.app/acme/issue/ENG-8",
     "description": None,
     "project": None,
+    "comments": comments(),
 }
 
 
 def page(*nodes, team=TEAM, more=False, cursor=None):
     info = {"hasNextPage": more, "endCursor": cursor}
     return {"data": {"team": {"id": team, "issues": {"nodes": nodes, "pageInfo": info}}}}
+
+
+if __name__ == "__main__":
+    # scripts/diff-vs-main compares the published issue and its unchanged rescan.
+    class Handler(JsonHandler):
+        def do_POST(self):
+            self.read_body()
+            self.send_json(200, page(ISSUE, SECOND))
+
+    with Serving(Handler) as server:
+        print(json.dumps({"endpoint": server.endpoint}), flush=True)
+        sys.stdin.read()
 
 
 @pytest.fixture
@@ -72,7 +110,9 @@ def linear(monkeypatch):
 
 def test_team_issues(linear):
     run, calls, _, _ = linear
-    pages = [page(ISSUE, more=True, cursor="opaque+/="), page(SECOND), page(team=OTHER)]
+    inline = {**COMMENT, "issueId": None}
+    issue = {**ISSUE, "comments": comments(REPLY, inline)}
+    pages = [page(issue, more=True, cursor="opaque+/="), page(SECOND), page(team=OTHER)]
     content = run("content", *pages, teams=(TEAM, OTHER))
     first, second = content.documents[0]["body"]["changes"]
     assert first["root_id"] == "linear:issue:" + ISSUE["id"]
@@ -86,23 +126,73 @@ def test_team_issues(linear):
         "status": "Started",
         "labels": [],
     }
-    assert first["sections"][0]["text"] == "ENG-7 Hledání\n\n修正 🦊"
+    [section] = first["sections"]
+    assert section["text"] == (
+        "ENG-7 Hledání\n\n修正 🦊\n\n"
+        f"Zoë Š. (2026-01-04): <{COMMENT['url']}>\nŘešení 🦊\n\n"
+        f"Build (2026-01-05): <{REPLY['url']}>\n確認"
+    )
     assert second["sections"][0]["text"] == "ENG-8 Hledání"
     assert "project" not in second["metadata"]
     assert [(path, auth, req["variables"]) for path, auth, req in calls] == [
-        ("/graphql", "synthetic-personal-key", {"team": team, "after": after})
+        ("/graphql", "synthetic-personal-key", {"team": team, "after": after, "first": 50})
         for team, after in [(TEAM, None), (TEAM, "opaque+/="), (OTHER, None)]
     ]
     assert all(
         req["query"].lstrip().startswith("query ")
         and "team(id: $team)" in req["query"]
-        and "first: 50, after: $after, includeArchived: false, includeSubTeams: false"
+        and "comments(first: 30, orderBy: createdAt, includeArchived: false)" in req["query"]
+        and "first: $first, after: $after, includeArchived: false, includeSubTeams: false"
         in req["query"]
         for _, _, req in calls
     )
     listing = run("reconcile", *pages, *pages, teams=(TEAM, OTHER))
     body = listing.documents[-1]["body"]
     assert body["complete"] and body["root_ids"] == [first["root_id"], second["root_id"]]
+
+
+def test_large_response_retries_the_same_cursor(linear, monkeypatch):
+    run, calls, *_ = linear
+    monkeypatch.setattr(_http, "MAX_RESPONSE", 2048)
+    second = {**SECOND, "description": "x" * 1400}
+    third = {**SECOND, "id": "55555555-5555-4555-8555-555555555555"}
+    result = run(
+        "content",
+        page(ISSUE, more=True, cursor="a"),
+        page(second, third),
+        page(second, more=True, cursor="b"),
+        page(third),
+    )
+    assert [row["root_id"] for row in result.documents[0]["body"]["changes"]] == [
+        "linear:issue:" + issue["id"] for issue in (ISSUE, second, third)
+    ]
+    assert [(req["variables"]["after"], req["variables"]["first"]) for _, _, req in calls] == [
+        (None, 50),
+        ("a", 50),
+        ("a", 25),
+        ("b", 25),
+    ]
+
+    calls.clear()
+    monkeypatch.setattr(_http, "MAX_RESPONSE", 1)
+    with pytest.raises(ValueError, match=r"^response_limit$"):
+        run("reconcile", *[page(ISSUE)] * 6)
+    assert [req["variables"]["first"] for _, _, req in calls] == [50, 25, 12, 6, 3, 1]
+
+
+def test_comment_window(linear):
+    run, *_ = linear
+    nodes = [{**COMMENT, "url": f"{ISSUE['url']}#comment-{i}", "user": None} for i in range(30)]
+    nodes[0]["externalUser"] = {"displayName": "外部"}
+    nodes[1]["user"] = {"displayName": "  "}
+    nodes[2]["botActor"] = {"name": ""}
+    result = run("content", page({**ISSUE, "comments": comments(*nodes, more=True)}))
+    [row] = result.documents[0]["body"]["changes"]
+    text = row["sections"][0]["text"]
+    assert text.count("#comment-") == 30
+    assert text.count("unknown (") == 29
+    assert text.index("unknown (") < text.index("外部 (")
+    assert nodes[0]["url"] in text
 
 
 @pytest.mark.parametrize(
@@ -118,6 +208,14 @@ def test_team_issues(linear):
         ([page({k: v for k, v in ISSUE.items() if k != "state"})], "issue_invalid"),
         ([page({**ISSUE, "description": False})], "issue_invalid"),
         ([page({**ISSUE, "updatedAt": "2026-01-03T02:01:00"})], "issue_invalid"),
+        ([page({k: v for k, v in ISSUE.items() if k != "comments"})], "issue_invalid"),
+        ([page({**ISSUE, "comments": comments({**COMMENT, "issueId": OTHER})})], "issue_invalid"),
+        (
+            [page({**ISSUE, "comments": comments({**COMMENT, "url": ISSUE["url"]})})],
+            "issue_invalid",
+        ),
+        ([page({**ISSUE, "comments": comments(COMMENT, COMMENT)})], "issue_invalid"),
+        ([page({**ISSUE, "comments": comments(COMMENT, more=True)})], "pagination_invalid"),
         ([page(*([ISSUE] * 51))], "pagination_invalid"),
         ([page(more=True, cursor="a")], "pagination_invalid"),
         ([page(ISSUE, more=True, cursor="a"), page()], "pagination_invalid"),
@@ -172,9 +270,39 @@ def test_delegated_issues(linear, monkeypatch):
         pages = iter([[(row["root_id"], published)]])
         return runtime.open_connector(source, revision_view=(None, lambda: next(pages, [])))
 
+    previous = revision
+    cursor = content.cursor
+    for nodes in (
+        [REPLY, {**COMMENT, "body": "Oprava"}],
+        [],
+        [REPLY, COMMENT],
+    ):
+        changed = page({**ISSUE, "comments": comments(*nodes)})
+        calls.clear()
+        replies.extend([changed, changed])
+        [batch] = scan(previous).content(cursor)
+        [change] = batch.changes.to_pylist()
+        assert change["source_revision"] != previous
+        assert change["permission_revision"] == "fyrr:require-proof:v1"
+        text = change["sections"][0]["text"]
+        assert text.count("#comment-") == len(nodes)
+        assert all(node["body"] in text for node in nodes)
+        previous, cursor = change["source_revision"], batch.cursor
+        assert not list(scan(previous).content(cursor))
+        assert len(calls) == 2
+    assert previous == revision
+
+    with monkeypatch.context() as patch:
+        patch.setitem(source["limits"], "document_max_bytes", 64)
+        replies.append(page(ISSUE))
+        [oversized] = scan("older").content(cursor)
+        [held] = oversized.changes.to_pylist()
+        assert held["sections"][0]["text"] == "\0"
+
     views = {
         "same": [page(ISSUE)],
         "absent": [page()],
+        "hidden_reply": [page({**ISSUE, "comments": comments(COMMENT)})],
         "changed": [page({**ISSUE, "description": "redacted"})],
         "partial": [
             page(ISSUE, more=True, cursor="next"),

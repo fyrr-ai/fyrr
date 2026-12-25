@@ -124,6 +124,9 @@ def check(binary, name, case, credentials, work, endpoint):
     if name in SYNCED:
         module = importlib.import_module("live_accounts." + name.replace("-", "_"))
         query, root = case["expected"]["query"], case["expected"]["root_id"]
+        if name == "linear":
+            query = "fyrrnightly" + secrets.token_hex(8)
+            case = {**case, "comment": query}
         with module.account(case, credentials) as (settings, scope, env, reader, revoke, restore):
             return exercise(
                 binary,
@@ -252,7 +255,9 @@ def exercise(
             or {hit["source_type"] for hit in found} != {"gitlab-issue", "gitlab-file"}
         ):
             raise AssertionError("expected only the Reporter's issue and file")
-        if root_id is not None:
+        if name == "linear":
+            ok = any(hit["root_id"] == root_id and query in (hit["content"] or "") for hit in found)
+        elif root_id is not None:
             ok = any(hit["root_id"] == root_id for hit in found)
         else:
             ok = any(query in (hit["content"] or "") for hit in found)
