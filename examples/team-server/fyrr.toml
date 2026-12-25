@@ -4,9 +4,9 @@ name = "team"
 fts_positions = true
 
 # Across languages, matching common words can outrank the translated passage.
-# Set 0.5 if people ask in the language of the files. Fixed after the first start.
+# 0.6 serves one language and several. Fixed after the first start (docs/tuning.md).
 [namespace.retrieval]
-dense_weight = 0.8
+dense_weight = 0.6
 
 [storage]
 uri = "file:///home/fyrr/index"
