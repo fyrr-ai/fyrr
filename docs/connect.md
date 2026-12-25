@@ -359,6 +359,11 @@ address.
 the [table for HTTP readers](#if-an-http-reader-does-not-work). If ChatGPT finds no usable
 tools, check that this reader has `mcp_format = "chatgpt"`.
 
+## Open WebUI
+
+[Add browser chat to the team server](team-chat.md) with one shared key or
+each person's Keycloak login. In a chat, enable **fyrr** under **+ → Tools**.
+
 ## Another MCP client
 
 - **Over HTTP:** give the client the URL `https://fyrr.example.com/mcp`. A client that

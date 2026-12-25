@@ -78,6 +78,11 @@ export const navigation = [
         "Connect the team server to Google Workspace or Microsoft Entra ID and remove access when a person leaves."
       ],
       [
+        "team-chat.md",
+        "Team chat with Open WebUI",
+        "Search from a browser with one shared API key or each person's Keycloak login."
+      ],
+      [
         "http-users.md",
         "HTTP login and users",
         "Serve many people over HTTP, with a company login or API keys."

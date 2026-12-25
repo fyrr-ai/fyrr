@@ -236,6 +236,20 @@ texts = [
 doc = "docs/team-login.md"
 texts = ["every `30s`", "another `5s` for batching", "two `5s` reader checks"]
 
+[results."docs/assets/team-chat-run.json"]
+date = "date"
+commit = "commit"
+hardware = "hardware"
+storage = "storage"
+corpus = "documents"
+values = { removal = "removal_seconds.value" }
+
+[[figure]]
+doc = "docs/team-chat.md"
+results = "docs/assets/team-chat-run.json"
+text = "new results {} seconds after group removal"
+values = ["removal"]
+
 [results."docs/assets/team-login-run.json"]
 date = "date"
 commit = "commit"

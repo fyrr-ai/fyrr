@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Common setup for the two disposable team-server tests.
+prepare_login() {
+  FYRR_HOST=$1 SSO_HOST=sso.localhost COMPANY_DOMAIN=example.test IDP=google ./setup-keycloak
+
+  # The released binaries use public roots. Only in this test, share Keycloak's
+  # loopback for the directory and JWKS. Sign in and search through Caddy.
+  sed -i 's/^IDP_CLIENT_ID=$/IDP_CLIENT_ID=local/;s/^IDP_CLIENT_SECRET=$/IDP_CLIENT_SECRET=local/;s/keycloak.yaml$/keycloak.yaml:local.yaml/' .env
+  # Bind only to loopback without relying on Compose 2.24.4's !override.
+  echo FYRR_PORT=127.0.0.1:19443 >> .env
+  cat > local.yaml <<'YAML'
+services:
+  keycloak:
+    networks:
+      default:
+      local:
+      proxy:
+        aliases: [reader]
+  # Compose v2 ignores !reset inherited through a YAML alias.
+  writer:
+    networks: !reset []
+    network_mode: service:keycloak
+  reader:
+    networks: !reset []
+    network_mode: service:keycloak
+    environment:
+      PUBLIC_URL: https://localhost:19443/mcp
+YAML
+  sed -i '/^endpoint = "https:/c endpoint = "http://127.0.0.1:8180"\nissuer = "https://sso.localhost/realms/team"' fyrr.toml
+  echo 'jwks_url = "http://127.0.0.1:8180/realms/team/protocol/openid-connect/certs"' >> fyrr.toml
+}
+
+kc=https://sso.localhost
+req() { curl --connect-to ::127.0.0.1:19443 --cacert root.crt -sS --max-time 10 "$@"; }
+admin() {
+  sed -n 's/^KC_BOOTSTRAP_ADMIN_PASSWORD=/password=/p' .env |
+    req -f -d @- -d 'username=bootstrap&grant_type=password&client_id=admin-cli' \
+        "$kc/realms/master/protocol/openid-connect/token" |
+    jq -er '"Authorization: Bearer " + .access_token' |
+    req -f -H @- -H 'Content-Type: application/json' "$kc/admin/realms/team/$1" "${@:2}"
+}
+create_user() {
+  local user=$1 password=$3
+  admin users -d "{
+    \"username\":\"$user\",\"firstName\":\"$user\",\"lastName\":\"Test\",
+    \"email\":\"$user@example.test\",\"emailVerified\":true,\"enabled\":true,
+    \"groups\":$2,\"credentials\":[{\"type\":\"password\",\"value\":\"$password\"}]
+  }"
+}
