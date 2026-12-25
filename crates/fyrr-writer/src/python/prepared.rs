@@ -372,7 +372,8 @@ impl Preparation<'_> {
                 revisions: &revisions,
                 cache,
                 budget,
-                staged: (!self.revision_orders).then(content::Staged::default),
+                staged: (!self.revision_orders || self.source.retention_days.is_some())
+                    .then(content::Staged::default),
             })
         } else {
             None

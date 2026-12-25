@@ -130,14 +130,20 @@ class Slack(Connector[Settings, Scope]):
         #: The channel names that a mention shows, whoever reads the document.
         self.labels = names
         self.note = encode_seen(self.identity.workspace, self.seen)
-        #: The channels of which a document is published, waits, or is handed over.
+        # A listing can remove every document in a quiet channel. Keep its frontier
+        # and normal sweep schedule, but stop reopening its expired last window.
         self.filled = live
-        # A frontier can skip history only while this channel has live roots, or never had
-        # any: a listing may have removed them while the channel was out of scope.
+        if self.context.limits.retention_days is not None:
+            for key, value in self.state.channels.items():
+                if key not in live and not value.empty:
+                    value.anchors.clear()
+                    self.filled.add(key)
+        # Without retention, a missing channel may have been out of scope at the
+        # last listing. Read it again from the start.
         self.state.channels = {
             key: value
             for key, value in self.state.channels.items()
-            if key in self.channels and (key in live or value.empty)
+            if key in self.channels and (key in self.filled or value.empty)
         }
         #: The channels read before that had no document when the run began. `_early` reads
         #: all of them in each run, also when they get one.

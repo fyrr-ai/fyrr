@@ -215,4 +215,24 @@ async fn slack_sync_silent_content_and_revoke_on_storage() {
                 .is_empty()
         );
     }
+
+    // After the last window expires, a quiet channel only advances its cursor.
+    for path in [&worker, &commit] {
+        let config = std::fs::read_to_string(path).unwrap();
+        std::fs::write(
+            path,
+            config.replace_exactly("id='slack'", "id='slack'\nretention_days=1", 1),
+        )
+        .unwrap();
+    }
+    fake.call("advance", json!({"seconds":172800}));
+    fyrr_core::clock::advance(std::time::Duration::from_secs(172800)).unwrap();
+    synced(&worker, &["--kind", "reconcile"]);
+    let expired = publish(&commit);
+    assert!(source_roots(&worker, "slack").await.is_empty());
+    for _ in 0..2 {
+        fake.call("advance", json!({"seconds":900}));
+        synced(&worker, &["--kind", "content"]);
+        assert_eq!(publish(&commit), expired);
+    }
 }

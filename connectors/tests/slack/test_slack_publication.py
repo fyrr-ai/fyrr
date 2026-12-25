@@ -91,6 +91,25 @@ def talk(slack, channel, threads, windows=True):
         slack.post(channel, f"Answer {number}.", thread=parent["ts"])
 
 
+def test_quiet_channel_after_retention(slack, slack_index):
+    slack_index.limits = replace(slack_index.limits, retention_days=1)
+    talk(slack, "C001", 40, windows=False)
+    slack_index.sync()
+    slack.clock += 48 * HOUR
+    slack_index.sync()
+    # A complete listing expires the whole channel, including its last window.
+    slack_index.revisions.clear()
+    slack_index.published.clear()
+    for _ in range(2):
+        slack.requests.clear()
+        slack.clock += HOUR // 4
+        changes = slack_index.sync()
+        assert len(slack.requests) <= 11
+        assert not changes
+    slack.post(text="Back again.")
+    assert len(slack_index.sync()) == 1
+
+
 def test_a_first_sync_that_is_stopped_goes_on(slack, slack_index, sync):
     """Two channels that take 100 requests, in runs of 40: each goes on where the last one
     stopped, also in the rotation of a window with 11 threads behind it, and what they publish

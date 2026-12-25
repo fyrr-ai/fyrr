@@ -359,6 +359,8 @@ A document delivered since the listing began is safe from that listing.
   the reader has access. A change in the source triggers a new delivery.
   Some connectors, such as `local-files`, also send missing documents on the
   next content scan. Others may skip unchanged documents even with `--full`.
+  For connectors that send `revision_order`, such as Google Drive, the
+  document needs a newer revision. A commit skips the same or a lower order.
   To read the whole source again, [purge it](blocked-sources.md#retiring-and-purging-sources)
   and add it under a new `id`.
 

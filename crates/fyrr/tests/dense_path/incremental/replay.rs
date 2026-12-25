@@ -376,8 +376,16 @@ async fn incremental_a_listing_expires_unchanged_documents_on_storage() {
     run.listing(&all);
     // This delivery of the served revision leaves the old timestamp in storage.
     run.content(json!([document("delivered", "r1", None)]));
-    publish(&run.commit);
+    let expired = publish(&run.commit);
     assert_eq!(search(&run.worker), ["delivered", "new", "undated"]);
+
+    // A snapshot provider offers the missing document again on every scan.
+    let (commit, requests, _guard) = observed(&run.commit);
+    for _ in 0..2 {
+        run.content(json!([document("old", "r1", Some(60))]));
+        assert_eq!(publish(&commit), expired);
+        assert!(!requests.lock().unwrap().iter().any(|r| writes_storage(r)));
+    }
 
     run.content(json!([document("old", "r2", Some(0))]));
     run.permissions(named(["old"], "p2", &["usr:fixture"]));
