@@ -204,27 +204,51 @@ def test_truncated_nonrecursive_tree_fails(github, index, monkeypatch):
 def test_installation_selection_tracks_numeric_roots_across_pages(github, index):
     github.page_size = 100
     index.scope = {"repositories": [{"pattern": "*", "exclude": ["synthetic/repo-2"]}]}
+    index.mode = "sync"
     for repo in range(2, 202):
         github.repo(repo)
-        github.branch(repo, {})
+        if repo != 3:
+            github.branch(repo, {})
+    github.repos[4]["has_issues"] = False
+    github.fail("/repos/synthetic/repo-4/issues", 410, times=100)
+    github.topic(4, kind="pr")
+    github.collaborator(201, 7)
     github.topic(2)
     github.topic(201)
     github.comment(201)
     github.repos[1]["default_branch"] = "větve/hlavní"
     github.branch(1, {"Café notes.md": "Přehled."}, branch="větve/hlavní")
     before = index.sync()
-    assert len(before) == 2 and set(before) == index.listing()
+    assert len(before) == 3 and set(before) == index.listing()
+
+    def readers(cursor=None):
+        batches = list(index.run("permissions", cursor))
+        grant = next(
+            g for b in batches for g in b.container_grants if g.container_id == "github:repo:201"
+        )
+        return grant.readers, batches[-1].cursor
+
+    users, cursor = readers()
+    assert users == ("usr:github.com:7",)
+    github.acls[201].clear()
+    assert readers(cursor)[0] == ()
+    github.fail("/repos/synthetic/repo-4/branches/main", 404)
+    with pytest.raises(ApiError, match="404"):
+        next(index.run("reconcile"))
     github.repos[1]["full_name"] = "synthetic/renamed"
     github.repos[201]["full_name"] = "synthetic/new"
     github.requests.clear()
     assert index.sync() == {}
     assert not any("/git/blobs/" in path for _, path, _ in github.requests)
+    assert any(
+        path.endswith("/new/issues") and "since" in params for _, path, params in github.requests
+    )
     github.repos[201]["installed"] = False
     github.repo(202)
     github.branch(202, {})
     github.topic(202)
     assert list(index.sync()) == ["github:repo:202:issue:101:1"]
-    assert {root.split(":")[2] for root in index.listing()} == {"1", "202"}
+    assert {root.split(":")[2] for root in index.listing()} == {"1", "4", "202"}
     github.after(
         lambda _, path, __: path == "/installation/repositories",
         lambda: github.repos[1].update(full_name="synthetic/replaced"),
@@ -235,3 +259,36 @@ def test_installation_selection_tracks_numeric_roots_across_pages(github, index)
     assert index.listing() == {"github:repo:202:issue:101:1"}
     index.scope = {"repositories": [{"id": 1}]}
     assert index.listing() == {root for root in before if ":file:" in root}
+
+    github.repo(203)
+    index.scope = {"repositories": [{"pattern": "*", "exclude": ["synthetic/repo-2"]}]}
+    github.requests.clear()
+    with pytest.raises(ValueError, match="github_repository_limit"):
+        index.sync()
+    assert not any(path.startswith("/repos/") for _, path, _ in github.requests)
+
+
+@pytest.mark.parametrize("previous", ["outside", "files", "issues"])
+def test_old_conversations_return_with_the_repository_or_feed(github, index, previous):
+    index.scope = {
+        "repositories": [
+            {"pattern": "synthetic/repo-*"},
+            {"pattern": "synthetic/files", "issues": False, "pull_requests": False},
+            {"pattern": "synthetic/issues", "pull_requests": False},
+        ]
+    }
+    github.topic()
+    github.topic(kind="pr", number=2)
+    github._tick += 180
+    name = github.repos[1]["full_name"]
+    if previous != "outside":
+        github.repos[1]["full_name"] = "synthetic/" + previous
+    index.sync()
+    if previous == "outside":
+        github.repos[1]["full_name"] = "synthetic/outside"
+        assert not index.listing()
+        index.revisions.clear()
+        index.published.clear()
+    github.repos[1]["full_name"] = name
+    index.sync()
+    assert set(index.published) == {"github:repo:1:issue:101:1", "github:repo:1:pr:1002:2"}

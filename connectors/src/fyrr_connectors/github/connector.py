@@ -59,7 +59,9 @@ HAND_OVER = 60
 #: The share of an hour's requests that content leaves to the permission and member reads, and
 #: its rotation to the feeds and the files, for the rest of the hour.
 SPARE = 0.1
-#: The conversations that the cursor names at most as denied. One of 64 repositories fits.
+#: Bound the cursor even if every repository has an unfinished walk (see feeds._RECORD).
+MAX_REPOSITORIES = 200
+#: The conversations that the cursor names at most as denied.
 DENIED = 32
 _RENDERED = re.compile(r"[0-9a-f]{64}")
 
@@ -89,6 +91,9 @@ class GitHub(Connector[Settings, Scope]):
         self.repos: dict[int, Repository] = {}
         self.skipped: set[int] = set()
         self.explicit = {r.id for r in scope.repositories if r.id is not None}
+        selected = len(self.explicit)
+        if selected > MAX_REPOSITORIES:
+            raise ValueError("github_repository_limit")
         for rule in scope.repositories:
             candidates = (rule.id,) if rule.id is not None else self.installed.keys()
             for repo_id in candidates:
@@ -109,17 +114,22 @@ class GitHub(Connector[Settings, Scope]):
                         raise ValueError("github_sync_private_only")
                     self.skipped.add(repo_id)
                     continue
+                if rule.id is None:
+                    selected += 1
+                    if selected > MAX_REPOSITORIES:
+                        raise ValueError("github_repository_limit")
                 branch = rule.branch or default
                 if not isinstance(branch, str) or not valid_branch(branch):
                     raise ValueError("github_branch_invalid")
                 self.items[repo_id] = SelectedRepository(
                     repo_id,
                     branch,
-                    rule.issues,
+                    rule.issues and not (rule.pattern is not None and repo.issues_disabled),
                     rule.pull_requests,
                     rule.prose,
                     rule.code,
                     rule.pattern is not None,
+                    rule.branch is None,
                 )
                 self.repos[repo_id] = repo
         self.known: dict[str, str] = {}
@@ -182,10 +192,33 @@ class GitHub(Connector[Settings, Scope]):
         state = Cursor.decode(cursor, self.scope)
         self._missing_roots(state.observed)
         state.observed.intersection_update(self.items.keys() | self.explicit)
-        state.denied = [root for root in state.denied if int(root.split(":")[2]) in self.items]
+        state.denied = [
+            root
+            for root in state.denied
+            if (ref := ConversationRef.decode(root))
+            and (item := self.items.get(ref.repo_id))
+            and (item.issues if ref.kind == FeedKind.ISSUE else item.pull_requests)
+        ]
         if state.turn not in self.items:
             state.turn = None
         state.repos = {key: state.repos.get(key, RepoCursor()) for key in self.repos}
+        # Reconcile can remove conversations without advancing content. A rename
+        # can also select a different rule for the same numeric repository.
+        indexed: dict[int, int] = {}
+        for root in self.known:
+            if ref := ConversationRef.decode(root):
+                indexed[ref.repo_id] = indexed.get(ref.repo_id, 0) | (
+                    1 if ref.kind == FeedKind.ISSUE else 2
+                )
+        for key, place in state.repos.items():
+            if key in self.explicit:
+                continue
+            item = self.items[key]
+            enabled = int(item.issues) | (int(item.pull_requests) << 1)
+            present = indexed.get(key, 0) & enabled
+            if enabled != place.coverage & 3 or (place.coverage >> 2) & ~present:
+                place.since, place.walk = None, ()
+            place.coverage = enabled | (present << 2)
         kept = state.encode()
         pending: dict[str, Upsert | Delete] = {}
         limits = self.context.limits
@@ -288,6 +321,8 @@ class GitHub(Connector[Settings, Scope]):
                 # Those of former runs stay: they are asked for again.
                 state.denied = [*state.denied, ref.root][:DENIED]
             yield from hand(change)
+            if isinstance(change, Upsert) and repo.id not in self.explicit:
+                state.repos[repo.id].coverage |= 4 if ref.kind == FeedKind.ISSUE else 8
 
         def repository(item: SelectedRepository) -> Iterator[ContentBatch]:
             repo, place = self.repos[item.id], state.repos[item.id]
@@ -417,7 +452,7 @@ class GitHub(Connector[Settings, Scope]):
                     repo.verify(self.client)
                     for root in list(self.known):
                         if root.startswith(f"github:repo:{item.id}:file:") and root not in current:
-                            yield from hand(Delete(root_id=root, source_revision=commit))
+                            yield from hand(Delete(root_id=root, source_revision=commit or "empty"))
                     place.file = 0
             place.commit = commit
             state.observed.add(item.id)

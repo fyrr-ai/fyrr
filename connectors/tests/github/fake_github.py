@@ -398,6 +398,10 @@ class FakeGitHub:
             )
             entries, paging = self._page(entries, path, params)
             return 200, entries, paging
+        if route == "branches":
+            branches = [{"name": branch} for owner, branch in self.heads if owner == repo_id]
+            entries, paging = self._page(branches, path, params)
+            return 200, entries, paging
         if tail[0] == "branches" and len(tail) == 2:
             branch = unquote(tail[1])
             commit = self.heads.get((repo_id, branch))

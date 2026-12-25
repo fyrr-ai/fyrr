@@ -83,9 +83,10 @@ exclude = ["acme/sandbox", "acme/archive-*"]
   Names ignore case. In patterns and exclusions, `*` matches any number of characters
   and `?` matches one. Only a pattern takes `exclude`. Keep tables disjoint.
 - Leave out `branch` to follow the default branch, or set it to pin one branch.
-  The four content switches above apply to every match. One source can cover more
-  than 64 repositories.
+  The four content switches above apply to every match. A pattern follows an empty
+  repository from its first commit. If Issues are off, it still reads pull requests.
 - A name follows that exact name. Use an ID to follow one repository through a rename.
+  Switching an existing source from `id` to `pattern` republishes its documents once.
   A rename within a pattern keeps the numeric ID and does not re-index unchanged text.
   The project name and links on existing documents change with their next edit.
 - A repository that leaves the installation or stops matching disappears on the next
@@ -143,7 +144,11 @@ starts at 5,000 per hour and grows to 12,500, or 15,000 on GitHub Enterprise Clo
 Content, listings and members share that budget.
 
 fyrr checks GitHub's remaining requests and reset time. With `sync`, content can stop
-early to leave about a tenth of the budget for rights. When the wait is too long,
+early to leave about a tenth of the budget for rights. At 200 repositories a single
+permissions read needs about 2,600 requests before issues and pull requests. Even
+the 1,500 requests reserved at the highest limit cannot cover one read per hour
+if content uses the rest. Schedule a permissions read before a large content run
+or split the scope and stagger reads. When the wait is too long,
 `github_rate_wait_budget` ends the run. A partial permissions read never replaces
 published rights. Leave room for complete reads by narrowing the scope or increasing
 the intervals. Longer permissions intervals delay revocations.
@@ -182,6 +187,7 @@ With `fixed`, the connector asks GitHub about no person.
 
 | What | At most |
 | --- | --- |
+| Selected repositories per source (needs v0.3.0), after exclusions and visibility skips | 200 |
 | Documents of one source | 100,000 |
 | Files and directories in the branch of one repository, also those that are not read | 100,000 |
 | People who can read one repository, with `sync` | 16,384 |
@@ -195,9 +201,11 @@ A sync [names the error](README.md#when-a-connector-fails) after `provider_failu
 | --- | --- |
 | `github_installation_mismatch`, `github_repository_account_mismatch` | The numbers in `settings` do not belong together, or a repository belongs to another account. Check them |
 | `github_inventory_duplicate` | Check for overlapping repository selections. If GitHub repeated a repository during paging, retry the read |
+| `github_repository_limit` | More than 200 repositories selected. Narrow the patterns or split the source. The run stops before reading content |
+| `github_cursor_limit` | Saved progress would exceed the [cursor size limit](../limits.md). Narrow the scope before retrying |
 | `github_repository_not_installed` | The App cannot see a repository from the scope. Select it in the installation |
 | `github_sync_private_only` | A repository is public or internal. Move it to a source with `fixed` |
 | `github_rate_wait_budget` | The requests for this hour are used up, or the rest is kept for rights. The next run continues |
 | `github_acl_snapshot_unstable` | The list of people kept changing. The next run tries again |
 | `github_updated_tie_limit` | Too many issues have exactly the same time of change, so GitHub cannot list them all |
-| `github_http_410` | Issues are switched off in the repository. Switch them on, or set both `issues` and `pull_requests` to `false`: GitHub lists pull requests among the issues |
+| `github_http_410` | Issues are switched off in a repository selected by ID or name. Switch them on, or set both `issues` and `pull_requests` to `false`: GitHub lists pull requests among the issues |

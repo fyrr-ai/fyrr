@@ -285,6 +285,16 @@ async fn github_sync_silent_content_and_revoke_on_storage() {
     synced(&worker, &fake, &["--kind", "permissions"]);
     publish(&commit);
     assert_eq!(fetch(), 0);
+    let loaded = fyrr_core::config::load(&worker).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
+    let state: fyrr_core::connector::CursorState = fyrr_storage::read_contract(
+        store.as_ref(),
+        &ns.join("cursors").join("github-permissions.json"),
+    )
+    .await
+    .unwrap();
+    let cursor: Value = serde_json::from_str(&state.cursor.unwrap()).unwrap();
+    assert!(cursor["z"].is_string());
     let status = super::hosts::command(&worker, &["writer", "status"]);
     let read = status["source_reads"]
         .as_array()

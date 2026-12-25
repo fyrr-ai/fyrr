@@ -12,7 +12,7 @@ from urllib.parse import quote
 
 from .._http import MAX_ENTRIES
 from ..consistency import consistent_read
-from .client import Client
+from .client import ApiError, Client
 from .config import SelectedRepository
 from .feeds import Repository
 
@@ -85,19 +85,30 @@ class Tree:
     def __init__(self, client: Client):
         self.client = client
 
-    def head(self, repo: Repository, scope: SelectedRepository) -> str:
+    def head(self, repo: Repository, scope: SelectedRepository) -> str | None:
         """The branch's commit. Two answers in a row must agree on it, as one can come from
         a replica that is behind."""
 
-        def read() -> str:
-            body = self.client.get(repo.path + "/branches/" + quote(scope.branch, safe=""))
+        def read() -> str | None:
+            try:
+                body = self.client.get(repo.path + "/branches/" + quote(scope.branch, safe=""))
+            except ApiError as error:
+                # A new empty repository names a default branch it does not yet have.
+                # A missing branch alone is never evidence of an empty tree.
+                if error.status != 404 or not (scope.by_pattern and scope.default_branch):
+                    raise
+                if any(self.client.pages(repo.path + "/branches", repository=repo.id)):
+                    raise
+                return None
             if body.get("name") != scope.branch or not isinstance(body.get("commit"), dict):
                 raise ValueError("github_branch_invalid")
             return sha(body["commit"].get("sha"))
 
         return consistent_read(read, error="github_branch_unstable")
 
-    def files(self, repo: Repository, scope: SelectedRepository, commit: str):
+    def files(self, repo: Repository, scope: SelectedRepository, commit: str | None):
+        if commit is None:
+            return
         body = self.client.get(repo.path + "/git/commits/" + commit)
         tree_sha = sha(body.get("tree", {}).get("sha"))
         result = self.client.get(repo.path + "/git/trees/" + tree_sha, {"recursive": "1"})

@@ -40,6 +40,7 @@ class SelectedRepository:
     prose: bool
     code: bool
     by_pattern: bool
+    default_branch: bool
 
 
 class RepositoryScope(ConfigModel):
