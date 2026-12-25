@@ -180,11 +180,13 @@ def test_revoked_collaborator_and_removed_repo_get_empty_grant(github, index):
         {"name": "synthetic/issues", "prose": False, "code": False},
         {"pattern": "synthetic/iss*", "prose": False, "code": False},
         {"pattern": "synthetic/iss*", "prose": True, "code": False},
+        {"id": 1, "branch": "main", "prose": True},
     ],
 )
 def test_rename_unbinds_and_deletes_files_outside_the_new_rule(github, index, target):
     index.mode = "sync"
-    index.scope = {"repositories": [{"pattern": "synthetic/repo-*"}, target]}
+    rules = [target] if "id" in target else [{"pattern": "synthetic/repo-*"}, target]
+    index.scope = {"repositories": rules}
     github.collaborator(1, 41)
     github.topic()
     github.topic(kind="pr", number=2)
@@ -215,9 +217,8 @@ def test_rename_unbinds_and_deletes_files_outside_the_new_rule(github, index, ta
 
 @pytest.mark.parametrize("status", [404, 410])
 def test_an_issue_found_gone_is_bound_to_nobody(github, index, status):
-    """The issue is deleted before its document is. A collaborator who joins
-    now reads the others, also one the pass did not look at. The number of the
-    issue is a pull request's in the other repository."""
+    """The issue is deleted before its document is. Its number is a pull
+    request's in the other repository."""
     github.repo(2)
     github.collaborator(2, 43)
     index.scope = {"repositories": [{"id": 2, "branch": "main"}, {"id": 1, "branch": "main"}]}
@@ -248,10 +249,18 @@ def test_an_issue_found_gone_is_bound_to_nobody(github, index, status):
     } == {
         kept: ["usr:github.com:41", "usr:github.com:42"],
         gone: [],
-        unread: ["usr:github.com:41", "usr:github.com:42"],
+        unread: [],
         other: ["usr:github.com:43"],
     }
     assert documents[gone].permission_revision != before.permission_revision
+
+    index.scope["repositories"][1].update(issues=False, pull_requests=True)
+    assert {
+        d.root_id: d.containers
+        for batch in index.run("permissions")
+        for d in batch.documents
+        if d.root_id in (kept, gone, unread)
+    } == {kept: (), gone: (), unread: ("github:repo:1",)}
 
     index.scope = {
         "repositories": [
