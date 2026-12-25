@@ -56,7 +56,7 @@ def server_fixture():
                     "sort": ["asc"],
                     "per_page": ["100"],
                 }
-            if url.path.endswith("/repository/branches"):
+            if url.path.endswith(("/repository/branches", "/discussions")):
                 expected = {"per_page": ["100"]}
             if url.path.endswith("/repository/tree"):
                 expected = {
@@ -92,6 +92,8 @@ def server_fixture():
 
         issue = {
             "id": 7,
+            "iid": 1,
+            "user_notes_count": 0,
             "project_id": 42,
             "title": "Čas",
             "description": "修正",
@@ -115,13 +117,6 @@ def server_fixture():
         respond("", PRIVATE)
         respond("members/all", [{**MEMBER, "id": 101}])
         yield settings, respond, issue, mr, calls
-
-
-if __name__ == "__main__":
-    # scripts/diff-vs-main runs the same project through the writer.
-    with server_fixture() as (settings, *_):
-        print(json.dumps({"endpoint": settings["api_endpoint"]}), flush=True)
-        sys.stdin.read()
 
 
 @pytest.fixture
@@ -219,6 +214,162 @@ def test_incomplete_listing_fails(gitlab, feed, change, headers, reason):
     respond(feed, [{**item, **change}], **headers)
     with pytest.raises(ValueError, match=f"gitlab_{reason}"):
         sync("reconcile")
+
+
+def note(identity, **fields):
+    return {
+        "id": identity,
+        "project_id": 42,
+        "noteable_type": "Issue",
+        "noteable_id": 7,
+        "noteable_iid": 1,
+        "author": {"name": "Jiří 東京"},
+        "created_at": "2026-03-02T10:00:00Z",
+        "body": "Řešení 🦊",
+        "internal": False,
+        "confidential": False,
+        "system": False,
+        **fields,
+    }
+
+
+def discussion(*notes):
+    return {"id": f"{notes[0]['id']:040x}", "notes": notes}
+
+
+def test_discussions_and_replies(gitlab, api):
+    sync, respond, issue, mr = gitlab
+    issue["user_notes_count"] = 102
+    mr["user_notes_count"] = 4
+    path = "issues/1/discussions"
+    # One unreadable thread is filtered out after GitLab paginates the IDs.
+    first = [discussion(note(i)) for i in range(1, 100)]
+    respond(path, first, **{"X-Next-Page": "2", "X-Total": "102"})
+    thread = discussion(note(101, type="DiscussionNote"), note(102, body="Souhlasím"))
+    respond(path, [discussion(note(100)), thread], page=2)
+    review = note(103, noteable_type="MergeRequest", type="DiffNote")
+    respond(
+        "merge_requests/1/discussions",
+        [
+            discussion(review, {**review, "id": 104}, {**review, "id": 105, "internal": True}),
+            discussion({**review, "id": 106, "confidential": True}),
+        ],
+    )
+    [batch] = sync("content").record_batches
+    left, right = batch.to_pylist()
+    for row, parent, ids in ((left, issue, range(1, 103)), (right, mr, (103, 104))):
+        opening = "Čas\n\n修正" if row is left else "Fix"
+        expected = [opening]
+        for i in ids:
+            body = "Souhlasím" if i == 102 else "Řešení 🦊"
+            expected.append(f"Jiří 東京 (2026-03-02): <{parent['web_url']}#note_{i}>\n{body}")
+        assert row["sections"][0]["text"] == "\n\n".join(expected)
+        assert row["readers"] == ["grp:dev"]
+
+    # Fit whole replies by UTF-8 bytes, including the byline and link.
+    text = left["sections"][0]["text"]
+    for difference in (0, 1):
+        limits = replace(testkit.DEFAULT_LIMITS, document_max_bytes=len(text.encode()) - difference)
+        [batch] = synced(api[0], {}, {"project_id": 42}, limits).content(None)
+        actual = batch.changes.to_pylist()[0]["sections"][0]["text"]
+        assert actual == (text.rsplit("\n\n", 1)[0] if difference else text)
+
+    # A broken final page cannot replace a complete document or confirm a delete.
+    respond(path, [first[0]], page=2)
+    with pytest.raises(ValueError, match="gitlab_identity_invalid"):
+        next(sync("content", {"old": "revision"}))
+    respond(path, [], page=2, status=403)
+    with pytest.raises(ValueError, match="http_failure"):
+        next(sync("content", {"old": "revision"}))
+
+
+def test_comment_changes_and_revocation(api):
+    settings, respond, issue, mr, calls = api
+    scope = {"project_id": 42}
+    known = {}
+    cursor = None
+
+    def change():
+        nonlocal cursor
+        [batch] = synced(settings, known, scope).content(cursor)
+        cursor = batch.cursor
+        rows = batch.changes.to_pylist()
+        known.update({row["root_id"]: row["source_revision"] for row in rows})
+        return rows
+
+    def readers():
+        [batch] = synced(settings, known, scope).permissions(None)
+        return {doc.root_id for doc in batch.documents if doc.readers}
+
+    change()
+    original = known.copy()
+    for feed, parent, kind in (("issues", issue, "Issue"), ("merge_requests", mr, "MergeRequest")):
+        path = f"{feed}/1/discussions"
+        parent["user_notes_count"] = 1
+        comment = note(1, noteable_type=kind)
+        respond(path, [discussion(comment)])
+        [added] = change()
+        root = added["root_id"]
+        assert "#note_1" in added["sections"][0]["text"]
+        assert readers() == known.keys()
+        calls.clear()
+        assert not list(synced(settings, known, scope).content(cursor))
+        assert len(calls) == 3
+        assert readers() == known.keys() and len(calls) == 13
+        comment["body"] = "Revised"
+        assert readers() == known.keys() - {root}
+        [edited] = change()
+        assert edited["sections"][0]["text"].endswith("Revised")
+        assert readers() == known.keys()
+        respond("members/all", [])
+        assert not readers()
+        respond("members/all", [{**MEMBER, "id": 101}])
+        # Deleting one of two comments can leave a nonzero count.
+        parent["user_notes_count"] = 2
+        respond(path, [discussion(comment, {**comment, "id": 2, "body": "Reply"})])
+        [reply] = change()
+        assert reply["sections"][0]["text"].endswith("Reply")
+        parent["user_notes_count"] = 1
+        respond(path, [discussion(comment)])
+        [removed_reply] = change()
+        assert removed_reply["source_revision"] == edited["source_revision"]
+        parent["user_notes_count"] = 0
+        respond(path, [])
+        assert readers() == known.keys() - {root}
+        [removed] = change()
+        assert removed["root_id"] == root and known == original
+
+
+def test_restricted_notes_and_parent_checks(gitlab):
+    sync, respond, issue, _ = gitlab
+    del issue["user_notes_count"]
+    path = "issues/1/discussions"
+    public = note(1)
+    hidden = [
+        discussion(note(2, internal=True), note(3)),
+        discussion(note(4, confidential=True)),
+        discussion(note(5, system=True)),
+        discussion(note(6, internal=None)),
+        discussion({k: v for k, v in note(7).items() if k not in ("internal", "confidential")}),
+    ]
+    respond(path, [discussion(public), *hidden])
+    for result in (sync("content").record_batches, [next(sync("content", {})).changes]):
+        text = result[0].to_pylist()[0]["sections"][0]["text"]
+        assert (
+            text == f"Čas\n\n修正\n\nJiří 東京 (2026-03-02): <{issue['web_url']}#note_1>\nŘešení 🦊"
+        )
+    for fields in (
+        {"project_id": 43},
+        {"noteable_id": 8},
+        {"noteable_type": "MergeRequest"},
+        {"noteable_iid": 2},
+        {"id": True},
+        {"created_at": None},
+        {"body": None},
+    ):
+        respond(path, [discussion({**public, **fields})])
+        with pytest.raises(ValueError, match="gitlab_"):
+            sync("content")
 
 
 def test_project_roles_and_feature_gates(gitlab):
@@ -688,3 +839,12 @@ def test_partial_tree_or_blob_never_deletes(api):
     respond(f"repository/blobs/{changed['id']}/raw", b"rev", page=None)
     with pytest.raises(ValueError, match="gitlab_blob_invalid"):
         next(synced(settings, known, scope).content(batch.cursor))
+
+
+if __name__ == "__main__":
+    # scripts/diff-vs-main resumes a project whose only comment is internal.
+    with server_fixture() as (settings, respond, issue, _, _):
+        issue["user_notes_count"] = 1
+        respond("issues/1/discussions", [discussion(note(1, internal=True))])
+        print(json.dumps({"endpoint": settings["api_endpoint"]}), flush=True)
+        sys.stdin.read()

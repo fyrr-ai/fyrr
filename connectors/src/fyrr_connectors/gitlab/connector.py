@@ -1,7 +1,8 @@
 """GitLab project issues, merge requests and files for fixed or project readers."""
 
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from urllib.parse import parse_qs, urlsplit
 
@@ -149,7 +150,7 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
                     if feed == "issues":
                         params["confidential"] = "false"
                     for item in self._items(client, path, **params):
-                        if doc := self._document(item, feed, project, name):
+                        if doc := self._document(client, item, feed, project, name):
                             yield doc
                 if (scope.prose or scope.code) and (
                     self.context.permissions == "fixed" or _syncable(info)
@@ -170,6 +171,7 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
         seen: set[int | str] = set()
         tree = path.endswith("/repository/tree")
         branches = path.endswith("/repository/branches")
+        discussions = path.endswith("/discussions")
         totals: dict[str, int] = {}
         # New issues and merge requests join at the end. Members have no such order.
         grows = params.get("order_by") == "created_at"
@@ -191,17 +193,20 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
                 totals[key] = total
             # Reject overlaps even when one copy was filtered out as confidential.
             for item in items:
+                identity: str | int
                 # Paths are unique in a tree. Two paths can have the same blob ID.
                 if tree:
                     identity = tree_path(item)
+                elif discussions:
+                    identity = item.get("id")
+                    if not isinstance(identity, str) or not identity.strip():
+                        raise ValueError("gitlab_identity_invalid")
                 elif branches:
                     identity = item.get("name")
                     if not isinstance(identity, str) or not identity.strip():
                         raise ValueError("gitlab_branch_invalid")
                 else:
-                    identity = item.get("id")
-                    if type(identity) is not int or not 0 < identity < 1 << 63:
-                        raise ValueError("gitlab_identity_invalid")
+                    identity = _id(item.get("id"))
                 if identity in seen or len(seen) >= _http.MAX_ENTRIES:
                     raise ValueError("gitlab_identity_invalid")
                 seen.add(identity)
@@ -210,11 +215,19 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
                 break
             page += 1
         count = len(seen)
-        pages = (page,) if count else (0, 1)
+        # GitLab paginates discussion IDs before filtering unreadable threads.
+        # A short page still covers all its slots, including the hidden ones.
+        if discussions and "X-Total" in totals:
+            offset = (page - 1) * PER_PAGE
+            minimum = offset + max(len(items), int(page > 1))
+            if not minimum <= totals["X-Total"] <= offset + PER_PAGE:
+                raise ValueError("gitlab_paging_invalid")
+            count = totals["X-Total"]
+        pages = (page,) if count or page > 1 else (0, 1)
         if totals.get("X-Total", count) != count or totals.get("X-Total-Pages", page) not in pages:
             raise ValueError("gitlab_paging_invalid")
 
-    def _document(self, item, feed: str, project: int, name: str) -> Document | None:
+    def _document(self, client, item, feed: str, project: int, name: str) -> Document | None:
         issue = feed == "issues"
         for key in ("project_id",) if issue else ("project_id", "target_project_id"):
             if type(item.get(key)) is not int or item[key] != project:
@@ -241,14 +254,8 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
             or not state
         ):
             raise ValueError("gitlab_response_invalid")
-        try:
-            updated = datetime.fromisoformat(item.get("updated_at"))
-        except (TypeError, ValueError):
-            raise ValueError("gitlab_timestamp_invalid") from None
-        if updated.tzinfo is None:
-            raise ValueError("gitlab_timestamp_invalid")
         kind = "issue" if issue else "merge-request"
-        return Document(
+        return _Conversation(
             f"gitlab:project:{project}:{kind}:{identity}",
             f"gitlab-{kind}",
             url,
@@ -256,8 +263,95 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
             description or "",
             project=name,
             status=state,
-            updated_at=updated,
+            updated_at=_timestamp(item.get("updated_at")),
+            comments=lambda: self._comments(client, item, feed),
         )
+
+    def _comments(self, client, item: dict, feed: str) -> Iterator[str]:
+        # Only an explicit zero rules out comments. Edits need not change the
+        # count or the parent's updated_at. /notes alone misses thread replies.
+        count = item.get("user_notes_count")
+        if type(count) is int and count == 0:
+            return
+        iid = _id(item.get("iid"))
+        project = item["project_id"]
+        path = f"/api/v4/projects/{project}/{feed}/{iid}/discussions"
+        kind = "Issue" if feed == "issues" else "MergeRequest"
+        seen: set[int] = set()
+        for thread in self._items(client, path):
+            notes = _http.entries(thread.get("notes"), ValueError("gitlab_response_invalid"))
+            if not notes:
+                raise ValueError("gitlab_response_invalid")
+            # Replies inherit the opening note's visibility.
+            if not _public(notes[0]):
+                continue
+            for note in notes:
+                if not _public(note):
+                    continue
+                identity = _id(note.get("id"))
+                if identity in seen or len(seen) >= _http.MAX_ENTRIES:
+                    raise ValueError("gitlab_identity_invalid")
+                seen.add(identity)
+                if (
+                    _id(note.get("project_id")) != project
+                    or note.get("noteable_type") != kind
+                    or _id(note.get("noteable_id")) != item["id"]
+                    or (note.get("noteable_iid") is not None and _id(note["noteable_iid"]) != iid)
+                ):
+                    raise ValueError("gitlab_project_mismatch")
+                author = note.get("author")
+                name = author.get("name") if isinstance(author, dict) else None
+                body = note.get("body")
+                if not isinstance(name, str) or not name.strip() or not isinstance(body, str):
+                    raise ValueError("gitlab_response_invalid")
+                created = _timestamp(note.get("created_at")).date()
+                url = f"{item['web_url']}#note_{identity}"
+                yield f"{' '.join(name.split())} ({created}): <{url}>\n{body}"
+
+
+def _id(value) -> int:
+    if type(value) is not int or not 0 < value < 1 << 63:
+        raise ValueError("gitlab_identity_invalid")
+    return value
+
+
+def _timestamp(value) -> datetime:
+    try:
+        stamp = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        raise ValueError("gitlab_timestamp_invalid") from None
+    if stamp.tzinfo is None:
+        raise ValueError("gitlab_timestamp_invalid")
+    return stamp
+
+
+def _public(note: dict) -> bool:
+    # GitLab renamed confidential to internal. Require an explicit false
+    # and reject conflicting or malformed flags, even on a privileged token.
+    return (
+        note.get("system") is False
+        and note.get("internal", note.get("confidential")) is False
+        and note.get("confidential", False) is False
+    )
+
+
+@dataclass(frozen=True)
+class _Conversation(Document):
+    comments: Callable[[], Iterator[str]]
+
+    def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
+        # Content and permission proofs hash the same text. Reconciliation
+        # and the second walk for deletes need only the parent IDs.
+        parts = [self.text] if self.text else []
+        size = len(self.title.encode("utf-8", "replace"))
+        if self.text:
+            size += 2 + len(self.text.encode("utf-8", "replace"))
+        for comment in self.comments():
+            size += 2 + len(comment.encode("utf-8", "replace"))
+            if size > limit:
+                break
+            parts.append(comment)
+        return Document.upsert(replace(self, text="\n\n".join(parts)), readers, limit)
 
 
 def _eligible(member: dict) -> bool:
@@ -292,8 +386,10 @@ def _has_next(headers, origin: str, path: str, page: int, count: int) -> bool:
         or headers.get("X-Per-Page", str(PER_PAGE)) != str(PER_PAGE)
         or following not in ("", str(page + 1))
         or count > PER_PAGE
-        or (following and count != PER_PAGE)
-        or (page > 1 and not count)
+        or (
+            not path.endswith("/discussions")
+            and ((following and count != PER_PAGE) or (page > 1 and not count))
+        )
         or (link and parse_qs(link.query, keep_blank_values=True).get("page") != [following])
         or ("Link" in headers and bool(link) != bool(following))
     ):

@@ -121,7 +121,8 @@ def fixture(work: Path, marker: str):
                 visibility="private",
             )
             path = f"projects/{project['id']}"
-            api("POST", path + "/issues", title="Sample issue", description=marker)
+            issue = api("POST", path + "/issues", title="Sample issue")
+            api("POST", f"{path}/issues/{issue['iid']}/notes", body=marker)
             for repo in (project, other):
                 api(
                     "POST",
