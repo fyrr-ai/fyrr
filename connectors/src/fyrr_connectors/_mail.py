@@ -6,9 +6,10 @@ from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from email import policy
 from email.errors import MessageError, NonASCIILocalPartDefect, ObsoleteHeaderDefect
+from email.header import decode_header, make_header
 from email.headerregistry import Address
 from email.message import Message
-from email.utils import parsedate_to_datetime
+from email.utils import parsedate_to_datetime, unquote
 
 from ._html import text
 
@@ -63,10 +64,10 @@ _MAX_MAILBOX_BYTES = 1024
 
 
 def _mail_date(raw: str) -> datetime | None:
-    # Validate the zone before the standard parser can normalize an invalid offset.
+    # The standard parser can turn year 0000 into 2000 and normalize invalid offsets.
     stamp = raw.partition("(")[0].strip()
     match = re.fullmatch(
-        r"(?:[a-z]{3},?\s*)?[0-9]{1,2}\s+[a-z]{3}\s+[0-9]{2,4}\s+"
+        r"(?:[a-z]{3},?\s*)?[0-9]{1,2}\s+[a-z]{3}\s+(?:19|[2-9][0-9])?[0-9]{2}\s+"
         r"[0-9]{1,2}(?:[:.][0-9]{1,2}){1,2}\s+"
         r"([+-](?:[01][0-9]|2[0-3])[0-5][0-9]|UTC?|GMT|Z|[ECMP][SD]T)",
         stamp,
@@ -78,30 +79,44 @@ def _mail_date(raw: str) -> datetime | None:
     return date.replace(tzinfo=UTC) if match[1] == "-0000" else date
 
 
+# An encoded word or escaped character can contain a delimiter.
+_TOKENS = re.compile(r'=\?[^?\s]+\?[bBqQ]\?[^?\s]*\?=|\\.|["(),:;@<]')
+
+
 def _split(raw: str) -> list[str]:
     """Split once, before the email parser starts slicing the remaining input."""
     pieces = []
     start = depth = 0
-    quoted = escaped = False
-    for i, char in enumerate(raw):
-        if escaped:
-            escaped = False
-        elif char == "\\":
-            escaped = True
-        elif char == '"' and not depth:
+    quoted = group = address = False
+    end = None
+    for token in _TOKENS.finditer(raw):
+        char = token[0]
+        if char == '"' and not depth:
             quoted = not quoted
-        elif not quoted:
-            if char == "(":
-                depth += 1
-            elif char == ")" and depth:
-                depth -= 1
-            elif char == "," and not depth:
-                pieces.append(raw[start:i])
-                if len(pieces) >= MAX_MAILBOXES:
-                    return []
-                start = i + 1
-    pieces.append(raw[start:])
-    return pieces
+        elif quoted:
+            continue
+        elif char == "(":
+            depth += 1
+        elif char == ")" and depth:
+            depth -= 1
+        elif depth:
+            continue
+        elif char in ("@", "<"):
+            address = True
+        elif char == ":" and not group and not address:
+            # Only the members of a group are mailboxes.
+            group = True
+            start = token.end()
+        elif char == ";" and group:
+            group = False
+            end = token.start()
+        elif char == ",":
+            pieces.append(raw[start : end if end is not None else token.start()])
+            if len(pieces) >= MAX_MAILBOXES:
+                return []
+            start, end, address = token.end(), None, False
+    pieces.append(raw[start:end])
+    return [] if group else pieces
 
 
 def _too_long(value: str) -> bool:
@@ -120,10 +135,19 @@ def mailbox(raw: str, display: str | None = None) -> Address | None:
         if _too_long(raw) or "@" not in raw or (display and _too_long(display)):
             return None
         raw = raw.encode("utf-8", "surrogateescape").decode()
-        if raw.splitlines() != [raw]:
+        if "\0" in raw or raw.splitlines() != [raw]:
             return None
-        # Some senders quote an entire encoded display name.
-        raw = re.sub(r'^"(=\?[^"]+\?=)"(?=\s*<)', r"\1 ", raw)
+        if display is None and raw.endswith(">") and "<" in raw:
+            # Decode adjacent encoded words together. A bad display name need not
+            # discard a valid address, which still passes the strict parser below.
+            name, _, spec = raw[:-1].rpartition("<")
+            raw = f"<{spec}>"
+            try:
+                display = str(make_header(decode_header(unquote(name.strip()))))
+            except (LookupError, ValueError, MessageError):
+                display = ""
+            if display == spec:
+                display = ""
         field = policy.default.header_fetch_parse("To", raw)
         if any(
             not isinstance(d, (NonASCIILocalPartDefect, ObsoleteHeaderDefect))

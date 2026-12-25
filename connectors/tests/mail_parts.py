@@ -177,6 +177,21 @@ def wire_headers():
         ("01:02:03 EST", "Date: 2024-02-29T06:02:03Z\n\nBody"),
     ):
         yield [("Date", f"Thu, 29 Feb 2024 {stamp}")], "Body", expected
+    yield [("Date", "Thu, 29 Feb 0000 12:34:56 +0000")], "Body", "Body"
+    for sender, expected in (
+        ("=?utf-8?Q?Ren=C3=A9?=<rene@x.org>", "René <rene@x.org>"),
+        ("=?GB2312?B?1cXI/Q==?=<zhang@x.org>", "张三 <zhang@x.org>"),
+        ("pat@x.org <pat@x.org>", "pat@x.org"),
+        ("=?utf-8?B?UmVuw6k?= <rene@x.org>", "René <rene@x.org>"),
+        ("=?utf-8?Q?Caf=C3?= =?utf-8?Q?=A9?= <cafe@x.org>", "Café <cafe@x.org>"),
+        ("=?utf-8?Q?Doe,_Pat?= <pat@x.org>", '"Doe, Pat" <pat@x.org>'),
+        ("=?unknown?Q?Name?= <pat@x.org>", "pat@x.org"),
+    ):
+        yield [("From", sender)], "Body", f"From: {expected}\n\nBody"
+    members = "Eva <eva@example.org>, Hana <hana@x.org>"
+    yield [("To", f"Team: {members};")], "Body", f"To: {members}\n\nBody"
+    for bad in ("bad..dots@example.org", "bad address@example.org", "a@bad..domain"):
+        yield [("From", f"Sender <{bad}>")], "Body", "Body"
     for raw, _, body, expected in headers():
         yield raw, body, expected
 

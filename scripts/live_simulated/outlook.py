@@ -30,7 +30,11 @@ def fixture(work, marker):
         "subject": "Planning",
         "body": {"contentType": "text", "content": f"Notes {marker}\r\n"},
         "webLink": "https://outlook.office365.com/owa/?ItemID=" + quote(MESSAGE),
-        "lastModifiedDateTime": "2026-03-01T10:00:00Z",
+        "from": {"emailAddress": {"name": "Planning", "address": "planning@example.org"}},
+        "toRecipients": [{"emailAddress": {"address": "team@example.org"}}],
+        "ccRecipients": [],
+        "sentDateTime": "2026-03-01T09:59:00Z",
+        "receivedDateTime": "2026-03-01T10:00:00Z",
     }
     fields = {
         "$select": ",".join(message),
