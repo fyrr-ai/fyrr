@@ -473,6 +473,8 @@ the one in `fetch`. The identity and policy generations can change while the
 content stays the same. `unknown` means the stored evidence cannot distinguish
 the cause, for example after cleanup. An empty source grant means nobody
 can read now. It does not show whether anyone previously had access.
+For a [write API](http-write.md) document, `no_readers` means the row names
+nobody. Write the document again with `readers`.
 
 Keep the result private. It distinguishes missing documents from hidden ones.
 The command writes nothing to storage and has no HTTP or MCP endpoint. It needs

@@ -156,6 +156,44 @@ async fn identity_explain_agrees_with_fetch_on_storage() {
     publish(&commit);
     check("a", "no_source_readers").await;
     check("b", "not_in_group").await;
+
+    // A closed write API has no permissions sync to fill in omitted readers.
+    let (api, root, writer) = super::write_service::started("").await;
+    super::write_service::embed(&root, &["private note"]);
+    let write = json!({"upserts":[{"id":"note","text":"private note"}]});
+    let (status, body) = writer
+        .post(super::write_service::WRITE_KEY, "dense-fixture", &write)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    drop(writer);
+    let config = fyrr_core::config::load(&api).unwrap().config;
+    let person = config.identity.stdio_user.as_deref().unwrap();
+    let mut directory = snapshot(&config, "scim");
+    directory.users.push(user(&config, person));
+    pulled(&api, &directory);
+    let report = super::hosts::command(
+        &api,
+        &[
+            "writer",
+            "explain",
+            "--person",
+            person,
+            "--source",
+            "_api",
+            "--root-id",
+            "note",
+        ],
+    );
+    let fetched = super::mcp::body(
+        Mcp::open(&api).call("fetch", json!({"source_id":"_api","root_id":"note"})),
+    );
+    assert_eq!(
+        report["publication_id"],
+        fetched["metadata"]["publication_id"]
+    );
+    assert_eq!(fetched["documents"], json!([]));
+    assert_eq!(report["reason"], "no_readers", "{report}");
+    assert!(report["next"].as_str().unwrap().contains("readers"));
 }
 
 #[tokio::test]

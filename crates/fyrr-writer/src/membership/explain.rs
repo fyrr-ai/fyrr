@@ -3,7 +3,7 @@ use super::{grants, input};
 use crate::{Result, WriterError, apply, commit, io};
 use arrow_array::BooleanArray;
 use futures::TryStreamExt;
-use fyrr_core::config::Config;
+use fyrr_core::config::{Config, PermissionsMode};
 use fyrr_core::connector::SyncKind;
 use fyrr_core::directory::DirectorySnapshot;
 use fyrr_core::envelope::{DocumentIntent, EnvelopePayload};
@@ -193,6 +193,10 @@ async fn published(
             "Check directory sync and recovery with writer status.",
         )
     } else if let Ok((key, _)) = access {
+        let synced = config
+            .sources
+            .iter()
+            .any(|s| s.id == source && s.permissions == PermissionsMode::Sync);
         if visible {
             (
                 "visible",
@@ -200,12 +204,17 @@ async fn published(
             )
         } else if policy.fixed_grants.contains_key(&source) {
             ("fixed_grants", "Check the configured readers and commit.")
-        } else if state.awaits_permissions() {
+        } else if !synced && readers.is_empty() {
+            (
+                "no_readers",
+                "The document names no readers. Write it again with readers.",
+            )
+        } else if synced && state.awaits_permissions() {
             (
                 "awaiting_permissions",
                 "Sync permissions for this revision and commit.",
             )
-        } else if state.permission.is_some_and(|p| p.readers.is_empty()) {
+        } else if synced && state.permission.is_some_and(|p| p.readers.is_empty()) {
             (
                 "no_source_readers",
                 "Check withdrawn access at the source and sync permissions.",
