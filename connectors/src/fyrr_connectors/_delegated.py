@@ -5,7 +5,7 @@ from dataclasses import replace
 from typing import Self
 
 from ._profiles import Principal
-from ._snapshot import Grant, SyncedSnapshot
+from ._snapshot import File, Grant, SyncedSnapshot
 from .config import ConfigError, Secret
 from .connector import ScopeT, SettingsT
 
@@ -27,7 +27,24 @@ def anonymous_access(source: SyncedSnapshot) -> dict[str, Grant]:
     return {root: Grant(revision, readers) for root, revision in visible.items()}
 
 
+# A profile can exhaust the download budget or hit an outage even when the
+# primary account only needs the listing. Neither result proves a revocation.
+FILE_SCAN_FAILURES = frozenset(
+    {
+        "invalid_page",
+        "invalid_snapshot",
+        "response_limit",
+        "transport_failure",
+        "transient_failure",
+        "rate_header_invalid",
+        "rate_limited",
+    }
+)
+
+
 class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
+    _scan_failures: frozenset[str] = frozenset()
+
     def _delegate(self, profile: Principal) -> Self:
         primary = self.context.settings
         # Never let a profile inherit the primary account's credentials.
@@ -49,14 +66,25 @@ class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
 
     def _visible(self, profile: Principal, current: dict[str, str]) -> set[str]:
         delegate = self._delegate(profile)
-        limit = self.context.limits.document_max_bytes
-        # A failed page invalidates all results for this profile.
-        return {
-            doc.root_id
-            for doc in delegate._scan(set())
-            if doc.root_id in current
-            and doc.upsert((), limit).source_revision == current[doc.root_id]
-        }
+        limits = self.context.limits
+        visible = set()
+        # A failed page or personal download invalidates all results for this profile.
+        for doc in delegate._scan(set()):
+            if doc.root_id not in current:
+                continue
+            if isinstance(doc, File) and not doc.legacy(current[doc.root_id]):
+                data = doc.download(limits.document_max_bytes)
+                if data is None:
+                    continue
+                revision = doc.revision(data, (), limits)
+            else:
+                change = delegate._document_change(doc, legacy=True)
+                if change is None:
+                    continue
+                revision = change.source_revision
+            if current[doc.root_id] == revision:
+                visible.add(doc.root_id)
+        return visible
 
     def _reader(self, profile: Principal) -> str:
         return f"usr:profile:{self.context.source_id}:{profile.user_id}"
@@ -89,7 +117,10 @@ class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
         for profile in configured:
             try:
                 visible = self._visible(profile, current)
-            except ValueError:
+            except ValueError as error:
+                if str(error) in self._scan_failures:
+                    raise
+                # Bad credentials or an unusable personal path exclude only this reader.
                 continue
             reader = self._reader(profile)
             for root in visible:

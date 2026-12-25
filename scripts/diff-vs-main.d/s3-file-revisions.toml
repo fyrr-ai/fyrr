@@ -1,0 +1,45 @@
+# The second scan sees the same two pages and the same readable object.
+[fixture]
+documents = 0
+publish = false
+env = { FYRR_TEST_S3_INDEX = "index", FYRR_TEST_S3_SIGN = "synthetic" }
+
+[fixture.fake]
+script = "test_s3.py"
+source = """
+[[sources]]
+id = "bucket"
+type = "s3"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+api_endpoint = "{endpoint}"
+access_key_id = { env = "FYRR_TEST_S3_INDEX" }
+secret_access_key = { env = "FYRR_TEST_S3_SIGN" }
+[sources.scope]
+bucket = "example"
+prefix = "Team +/"
+"""
+
+[[step]]
+name = "read the bucket"
+run = ["writer", "sync", "bucket", "--kind", "content"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "publish the object"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "scan unchanged objects"
+run = ["writer", "sync", "bucket", "--kind", "content", "--kind", "reconcile"]
+want = 0
+
+[[step]]
+name = "force a read after a same-size replacement with the same ETag"
+fake = [{ op = "replace", args = {} }]
+run = ["writer", "sync", "bucket", "--kind", "content", "--full"]
+want = 0

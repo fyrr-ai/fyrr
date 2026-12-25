@@ -3,7 +3,7 @@
 import hashlib
 import re
 from collections.abc import Iterator
-from dataclasses import dataclass, replace
+from functools import partial
 from urllib.parse import quote, urlencode
 from xml.etree.ElementTree import Element
 
@@ -13,12 +13,11 @@ from botocore.credentials import Credentials
 from requests import PreparedRequest
 
 from .. import _http
-from .._delegated import DelegatedSnapshot
-from .._files import FORMATS, file_text, require_documents
-from .._snapshot import Document
+from .._delegated import FILE_SCAN_FAILURES, DelegatedSnapshot
+from .._files import FORMATS, require_documents
+from .._snapshot import File
 from .._snapshot_http import client
 from .._xml import parse
-from ..arrow import Upsert
 from .config import Scope, Settings, valid_key
 
 
@@ -39,6 +38,10 @@ def _auth(settings: Settings):
     return sign
 
 
+class _ForbiddenError(ValueError):
+    status = 403
+
+
 @_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
 def _download(api, path, *, _retry, **kwargs):
     api.pages += 1
@@ -47,6 +50,23 @@ def _download(api, path, *, _retry, **kwargs):
     with api.session.get(
         api.origin + path, timeout=(10, 30), stream=True, allow_redirects=False, **kwargs
     ) as response:
+        if response.status_code == 403:
+            # S3 also uses 403 for objects that need to be restored from archive.
+            data = _http.read_body(response, _http.MAX_RESPONSE, ValueError("response_limit"))
+            try:
+                code = parse(data, "s3").findtext("{*}Code")
+            except ValueError:
+                # A gateway can deny access without an S3 XML error body.
+                code = None
+            if code == "InvalidObjectState":
+                raise ValueError("s3_object_changed")
+            raise _ForbiddenError("http_failure")
+        if response.status_code in (409, 412, 423):
+            raise ValueError("s3_object_changed")
+        if response.status_code == 408:
+            raise ValueError("transport_failure")
+        if response.status_code == 206:
+            raise ValueError("s3_partial_response")
         if response.status_code != 200:
             return _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE)
         headers = response.headers
@@ -103,11 +123,12 @@ def _objects(api, scope: Scope, listed) -> Iterator[tuple[str, str, int]]:
             size = _field(item, ns + "Size")
             if (
                 not key.startswith(scope.prefix)
-                or not valid_key(key)
                 or key <= previous
                 or not re.fullmatch(r'"[!#-~]{1,1024}"', etag)
                 or not re.fullmatch(r"[0-9]{1,20}", size)
             ):
+                raise ValueError("s3_page_invalid")
+            if not valid_key(key):
                 raise ValueError("s3_object_invalid")
             previous = key
             if key.lower().endswith((".txt", ".md")) or (
@@ -120,40 +141,26 @@ def _objects(api, scope: Scope, listed) -> Iterator[tuple[str, str, int]]:
         params["continuation-token"] = token
 
 
-def _text(api, key: str, path: str, etag: str, size: int, limit: int) -> str:
-    if size > min(limit, _http.MAX_RESPONSE):
-        return "\0"
+def _read(api, path: str, etag: str, size: int) -> bytes:
     body, headers = _download(api, path, headers={"If-Match": etag})
     if headers.get("ETag") != etag or len(body) != size:
         raise ValueError("s3_object_changed")
-    if key.lower().endswith(FORMATS):
-        try:
-            return file_text(key, body, limit)
-        except ValueError as error:
-            # A broken parser process is not a denied personal read.
-            raise RuntimeError("document_worker_failed") from error
-    try:
-        return body.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        return "\0"
-
-
-@dataclass(frozen=True)
-class _Object(Document):
-    etag: str
-
-    def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
-        # Distinguish replacements even when both files render to identical text.
-        change = super().upsert(readers, limit)
-        revision = hashlib.sha256((change.source_revision + self.etag).encode()).hexdigest()
-        return replace(change, source_revision=revision)
+    return body
 
 
 class S3(DelegatedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
+    _scan_failures = FILE_SCAN_FAILURES | {
+        "s3_doctype",
+        "s3_xml_invalid",
+        "s3_xml_limit",
+        "s3_page_invalid",
+        "s3_partial_response",
+        "s3_object_changed",
+    }
 
-    def documents(self) -> Iterator[Document]:
+    def documents(self) -> Iterator[File]:
         scope = self.context.scope
         if scope.include_documents:
             require_documents()
@@ -161,17 +168,15 @@ class S3(DelegatedSnapshot[Settings, Scope]):
             api.session.auth = _auth(self.context.settings)
             for key, etag, size in _objects(api, scope, self._listed):
                 path = f"/{scope.bucket}/{quote(key)}"
-                text = _text(api, key, path, etag, size, self.context.limits.document_max_bytes)
-                if not text.strip():
-                    continue
                 uri = "s3:/" + path
                 root = "s3:" + hashlib.sha256(uri.encode()).hexdigest()
-                yield _Object(
+                yield File(
                     root,
                     "s3-object",
                     uri,
                     key.rsplit("/", 1)[-1],
-                    text,
                     project=scope.bucket,
-                    etag=etag,
+                    version=etag,
+                    size=size,
+                    read=partial(_read, api, path, etag, size),
                 )

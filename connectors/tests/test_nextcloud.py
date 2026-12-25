@@ -2,6 +2,7 @@
 
 import sys
 from base64 import b64encode
+from contextlib import contextmanager
 from dataclasses import asdict
 from itertools import product
 from urllib.parse import quote
@@ -9,9 +10,9 @@ from xml.etree import ElementTree as ET
 
 import pytest
 from documents import pdf, word
-from fake_http import JsonHandler, Serving
+from fake_http import JsonHandler, Serving, WorldAdapter
 
-from fyrr_connectors import runtime, testkit
+from fyrr_connectors import _http, runtime, testkit
 from fyrr_connectors.config import ConfigError
 from fyrr_connectors.nextcloud.config import Scope, Settings
 
@@ -53,9 +54,19 @@ FILE = response(PATH, 2)
 CHILDREN = FILE + response(BASE + "skip.pdf", 3) + response(BASE + "sub.txt/", 4, (1, 0))
 
 
+def bad_path(listing):
+    return dict(listing, entries=listing["entries"].replace(PATH, BASE + "bad%5Cname.md"))
+
+
 @pytest.fixture
 def dav(monkeypatch):
     monkeypatch.setenv("FYRR_TEST_NEXTCLOUD", "synthetic")
+    with _dav() as fixture:
+        yield fixture
+
+
+@contextmanager
+def _dav():
     calls = []
     listing: dict = {"status": 207, "entries": ROOT + CHILDREN, "headers": {}}
     download: dict = {"status": 200, "body": BODY, "headers": {"ETag": ETAG}}
@@ -95,6 +106,12 @@ def dav(monkeypatch):
                 xml.encode(),
                 {"Content-Type": "application/xml", **page["headers"]},
             )
+
+        def do_POST(self):
+            assert self.path == "/fake/replace"
+            self.read_body()
+            download["body"] = b"x" * len(BODY)
+            self.send_json(200, {"result": True})
 
         def do_GET(self):
             calls.append(
@@ -280,13 +297,13 @@ def test_explicit_folder_and_user(monkeypatch):
 
 
 def test_documents(dav, monkeypatch):
-    run, calls, listing, download, settings, views = dav
+    run, calls, listing, download, settings, _ = dav
     for suffix, data, expected in (
         ("PDF", pdf(), "Document number 42"),
-        ("docx", word("Čtení 東京"), "Čtení 東京"),
         ("xlsx", b"invalid", "\0"),
         ("pptx", b"invalid", "\0"),
         ("docx", word(""), None),
+        ("docx", word("Čtení 東京"), "Čtení 東京"),
     ):
         name = "test." + suffix
         entry = response(BASE + name, 2).replace(f"<oc:size>{len(BODY)}", f"<oc:size>{len(data)}")
@@ -302,27 +319,26 @@ def test_documents(dav, monkeypatch):
             [change] = result["changes"]
             text = expected if expected == "\0" else name + "\n\n" + expected
             assert change["sections"] == [{"text": text}]
-    monkeypatch.setattr(sys, "executable", "/bin/false")
-    with pytest.raises(RuntimeError, match="document_worker_failed"):
-        run(documents=True)
-    # A worker failure on a personal read must abort the run, not revoke a grant.
-    views["alice"] = (
-        dict(listing, entries=ROOT + CHILDREN.replace("skip.pdf", "skip.bin")),
-        dict(download, body=BODY),
-    )
+    # A profile proves the indexed bytes without running the document worker again.
     monkeypatch.setenv("FYRR_TEST_BOB", "reader")
     settings["profiles"] = [
         {"user_id": "bob", "username": "bob", "app_password": {"env": "FYRR_TEST_BOB"}}
     ]
+    source = dict(
+        source_id="docs",
+        provider="nextcloud",
+        permissions="sync",
+        settings=settings,
+        scope={"folder": FOLDER, "include_documents": True},
+        limits=asdict(testkit.DEFAULT_LIMITS),
+    )
+    [row] = next(runtime.open_connector(source).content(None)).changes.to_pylist()
+    monkeypatch.setattr(sys, "executable", "/bin/false")
     with pytest.raises(RuntimeError, match="document_worker_failed"):
-        testkit.run_sync(
-            "nextcloud",
-            "permissions",
-            settings=settings,
-            scope={"folder": FOLDER, "include_documents": True},
-            permissions="sync",
-            readers=[],
-        )
+        run(documents=True)
+    pages = iter([[(row["root_id"], row["source_revision"])]])
+    scan = runtime.open_connector(source, revision_view=(None, lambda: next(pages, [])))
+    assert next(scan.permissions(None)).documents[0].readers == ("usr:profile:docs:bob",)
 
 
 def test_shared_file_at_reader_path(dav, monkeypatch):
@@ -347,7 +363,7 @@ def test_shared_file_at_reader_path(dav, monkeypatch):
             dict(listing, entries=listing["entries"].replace("v1", "v2")),
             dict(download, headers={"ETag": '"v2"'}),
         ),
-        "partial": (dict(listing, entries=ROOT + FILE), download),
+        "denied": (dict(listing, status=404), download),
         "renamed": (
             dict(listing, entries=listing["entries"].replace(PATH, BASE + "new.txt")),
             download,
@@ -370,6 +386,69 @@ def test_shared_file_at_reader_path(dav, monkeypatch):
         pages = iter([[("nextcloud:00000002demo", revisions[indexed])]])
         return runtime.open_connector(source, revision_view=(None, lambda: next(pages, [])))
 
+    views.update(alice=states["old"], bob=states["old"], eve=states["old"])
+    calls.clear()
+    assert not list(scan("old").content(None))
+    assert calls == [(BASE, "1", AUTH)]
+    calls.clear()
+    [grant] = next(scan("old").permissions(None)).documents
+    assert len(grant.readers) == 2
+    assert [tag for _, tag, _ in calls] == ["1", "1", ETAG, "1", ETAG] * 2
+    # Force a fresh read even if the server reused both ETag and size.
+    views["alice"] = states["redacted"]
+    source["full"] = True
+    [row] = next(scan("old").content(None)).changes.to_pylist()
+    assert row["source_revision"] != revisions["old"]
+    del source["full"]
+    # A leading space changes only the URI, as the published title is stripped.
+    moved = dict(listing, entries=listing["entries"].replace(PATH, BASE + "%20" + quote(NAME)))
+    for view in (states["new"], states["renamed"], (moved, download)):
+        views["alice"] = view
+        calls.clear()
+        [row] = next(scan("old").content(None)).changes.to_pylist()
+        assert row["source_revision"] != revisions["old"]
+        assert len(calls) == 2 and calls[1][0] == row["source_uri"].removeprefix(
+            settings["api_endpoint"]
+        )
+    views["alice"] = states["old"]
+    views["bob"] = (listing, dict(download, status=403))
+    assert next(scan("old").permissions(None)).documents[0].readers == ("usr:profile:docs:eve",)
+
+    # A bad path in Bob's folder must not prevent revoking Eve's share.
+    views["bob"] = (bad_path(listing), download)
+    [grant] = next(scan("old").permissions(None)).documents
+    assert grant.readers == ("usr:profile:docs:eve",)
+    views["eve"] = states["denied"]
+    [grant] = next(scan("old").permissions(None)).documents
+    assert not grant.readers
+
+    views["eve"] = states["old"]
+    views["bob"] = states["different"]
+    calls.clear()
+    [grant] = next(scan("old").permissions(None)).documents
+    assert grant.readers == ("usr:profile:docs:eve",)
+    assert [tag for _, tag, _ in calls] == ["1", "1", "1", ETAG] * 2
+    for change in ({"body": BODY[:-1]}, {"status": 409}, {"status": 412}, {"status": 423}):
+        views["bob"] = (listing, dict(download, **change))
+        with pytest.raises(ValueError, match="nextcloud_file_changed"):
+            next(scan("old").permissions(None))
+    missing_size = listing["entries"].replace(f"<oc:size>{len(BODY)}</oc:size>", "")
+    views["bob"] = (dict(listing, entries=missing_size), download)
+    with pytest.raises(ValueError, match="nextcloud_properties_invalid"):
+        next(scan("old").permissions(None))
+
+    # After unsharing, a large personal folder can occupy the same path.
+    for entries in ("<d:response/>" * 200_001, " " * _http.MAX_RESPONSE + listing["entries"]):
+        huge = (dict(listing, entries=entries), download)
+        views.update(alice=states["old"], bob=huge, eve=states["old"])
+        [grant] = next(scan("old").permissions(None)).documents
+        assert grant.readers == ("usr:profile:docs:eve",)
+        views["eve"] = states["denied"]
+        assert not next(scan("old").permissions(None)).documents[0].readers
+        views["alice"] = huge
+        with pytest.raises(ValueError, match="nextcloud_xml_limit"):
+            next(scan("old").permissions(None))
+
     for indexed, primary, bob, eve in product(revisions, revisions, states, states):
         views.update(alice=states[primary], bob=states[bob], eve=states[eve])
         [grant] = next(scan(indexed).permissions(None)).documents
@@ -385,9 +464,17 @@ def test_shared_file_at_reader_path(dav, monkeypatch):
         user = path.split("/")[4]
         password = "synthetic" if user == "alice" else user + "-secret"
         assert auth == "Basic " + b64encode(f"{user}:{password}".encode()).decode()
-    views.update(bob=states["new"], eve=states["partial"])
+    views.update(bob=states["new"], eve=states["denied"])
     assert [user.id for user in next(scan("new").members(None)).users] == ["profile:docs:bob"]
-    views["alice"] = states["partial"]
+    for entries in (
+        ROOT + FILE,
+        listing["entries"].replace("00000002demo", "00000003demo"),
+        listing["entries"].replace("404 Not Found", "500 Server Error"),
+    ):
+        views["eve"] = (dict(listing, entries=entries), download)
+        with pytest.raises(ValueError, match="nextcloud_listing_incomplete"):
+            next(scan("new").permissions(None))
+    views["alice"] = (dict(listing, entries=ROOT + FILE), download)
     with pytest.raises(ValueError, match="nextcloud_listing_incomplete"):
         next(scan("new").permissions(None))
     calls.clear()
@@ -404,3 +491,64 @@ def test_shared_file_at_reader_path(dav, monkeypatch):
     with pytest.raises(ConfigError, match="duplicate user ID"):
         scan("new")
     assert not calls
+
+
+def test_resume_past_request_limit(dav, monkeypatch):
+    *_, settings, _ = dav
+    count = _http.MAX_PAGES + 1
+    listing = (
+        '<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" '
+        'xmlns:nc="http://nextcloud.org/ns">'
+        + response(BASE, 1, (count, 0))
+        + "".join(response(BASE + f"{n}.txt", n + 2) for n in range(count))
+        + "</d:multistatus>"
+    ).encode()
+    reads = []
+
+    def answer(request):
+        if request.method == "PROPFIND":
+            return 207, listing, {}
+        reads.append(request.url)
+        return 200, BODY, {"ETag": ETAG}
+
+    session = _http.session()
+    session.mount(settings["api_endpoint"], WorldAdapter(answer))
+    monkeypatch.setattr(_http, "session", lambda headers: session)
+    source = dict(
+        source_id="docs",
+        provider="nextcloud",
+        settings=settings,
+        scope={"folder": FOLDER},
+        permissions="fixed",
+        readers=["grp:testkit"],
+        limits=asdict(testkit.DEFAULT_LIMITS),
+    )
+    known = {}
+    cursor = None
+
+    def sync():
+        nonlocal cursor
+        pages = iter([list(known.items())])
+        scan = runtime.open_connector(source, revision_view=(None, lambda: next(pages, [])))
+        for batch in scan.content(cursor):
+            cursor = batch.cursor
+            known.update(
+                (row["root_id"], row["source_revision"]) for row in batch.changes.to_pylist()
+            )
+
+    with pytest.raises(ValueError, match="invalid_page"):
+        sync()
+    assert len(known) == len(reads) == _http.MAX_PAGES - 1
+    sync()
+    assert len(known) == len(set(reads)) == len(reads) == count
+
+
+if __name__ == "__main__":
+    # A bad personal path and an independent share removal for scripts/diff-vs-main.
+    import json
+
+    with _dav() as (_, _, listing, download, settings, views):
+        views["bob"] = (bad_path(listing), download)
+        views["eve"] = (dict(listing, status=404), download)
+        print(json.dumps({"endpoint": settings["api_endpoint"]}), flush=True)
+        sys.stdin.read()

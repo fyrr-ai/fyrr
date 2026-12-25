@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterable, Iterator
-from dataclasses import KW_ONLY, asdict, dataclass, replace
+import re
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import KW_ONLY, asdict, dataclass, fields, replace
 from datetime import datetime
+from time import monotonic
+from typing import Protocol, overload
 from uuid import uuid4
 
 from .arrow import Delete, Metadata, Section, Upsert, _instant
@@ -15,6 +18,7 @@ from .connector import (
     ContentBatch,
     ContentBatcher,
     DocumentPermission,
+    Limits,
     ListingBatch,
     PermissionBatch,
     PrincipalBatch,
@@ -38,18 +42,17 @@ MAX_KNOWN = 2 * MAX_ENTRIES
 
 
 @dataclass(frozen=True)
-class Document:
+class _Entry:
     root_id: str
     source_type: str
     source_uri: str
     title: str
-    text: str
     _: KW_ONLY
     project: str | None = None
     status: str | None = None
     updated_at: datetime | None = None
 
-    def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
+    def _upsert(self, text: str, readers: tuple[str, ...], limit: int) -> Upsert:
         from .local_files import _fit
 
         metadata = Metadata(
@@ -61,7 +64,7 @@ class Document:
             # Hash the instant Arrow publishes, independent of the reading account's zone.
             updated_at=_instant("metadata.updated_at", self.updated_at),
         )
-        text = self.title + "\n\n" + self.text if self.text else self.title
+        text = self.title + "\n\n" + text if text else self.title
         digest = hashlib.sha256(
             json.dumps([asdict(metadata), sorted(readers)], default=str).encode()
         )
@@ -78,6 +81,93 @@ class Document:
             sections=[Section(text=text)],
             readers=readers,
         )
+
+
+@dataclass(frozen=True)
+class Document(_Entry):
+    text: str
+
+    def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
+        return self._upsert(self.text, readers, limit)
+
+
+# Bump when decoding or document extraction changes.
+EXTRACTION_VERSION = "1"
+
+
+@dataclass(frozen=True)
+class File(_Entry):
+    """A listed file. Read the listed version only, while its iterator is open."""
+
+    version: str
+    size: int
+    read: Callable[[], bytes]
+
+    def stamp(self, readers: tuple[str, ...], limits: Limits) -> str:
+        inputs = [
+            EXTRACTION_VERSION,
+            self.version,
+            self.size,
+            [getattr(self, field.name) for field in fields(_Entry)],
+            sorted(readers),
+            limits.document_max_bytes,
+            limits.max_bytes,
+        ]
+        return hashlib.sha256(json.dumps(inputs, default=str).encode()).hexdigest()
+
+    def matches(self, known: str, readers: tuple[str, ...], limits: Limits) -> bool:
+        digest, _, stamp = known.partition(":")
+        return re.fullmatch(r"[a-f0-9]{64}", digest) is not None and stamp == self.stamp(
+            readers, limits
+        )
+
+    def download(self, limit: int) -> bytes | None:
+        from ._http import MAX_RESPONSE
+
+        return self.read() if self.size <= min(limit, MAX_RESPONSE) else None
+
+    def revision(self, data: bytes, readers: tuple[str, ...], limits: Limits) -> str:
+        return hashlib.sha256(data).hexdigest() + ":" + self.stamp(readers, limits)
+
+    @staticmethod
+    def legacy(known: str) -> bool:
+        return re.fullmatch(r"[a-f0-9]{64}", known) is not None
+
+    def render(
+        self, readers: tuple[str, ...], limits: Limits, *, legacy: bool = False
+    ) -> Upsert | None:
+        from ._files import FORMATS, file_text
+
+        limit = limits.document_max_bytes
+        data = self.download(limit)
+        if data is None:
+            text = "\0"
+        elif self.title.lower().endswith(FORMATS):
+            try:
+                text = file_text(self.title, data, limit)
+            except ValueError as error:
+                raise RuntimeError("document_worker_failed") from error
+        else:
+            try:
+                text = data.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                text = "\0"
+        if not text.strip():
+            return None
+        change = self._upsert(text, readers, limit)
+        # A quarantine marker must never be usable as proof of readable content.
+        if data is None or change.sections[0].text == "\0":
+            return replace(change, source_revision="invalid:" + self.stamp(readers, limits))
+        if legacy:
+            # Until content migrates this root, both accounts must prove the old
+            # digest of the rendered document and its ETag.
+            previous = hashlib.sha256((change.source_revision + self.version).encode())
+            return replace(change, source_revision=previous.hexdigest())
+        return replace(change, source_revision=self.revision(data, readers, limits))
+
+
+class _DocumentSource(Protocol):
+    def documents(self) -> Iterator[Document]: ...
 
 
 class Snapshot(Connector[SettingsT, ScopeT]):
@@ -97,10 +187,20 @@ class Snapshot(Connector[SettingsT, ScopeT]):
         """Whether `root` comes from the folder or prefix that `_listed` counts."""
         return True
 
-    def documents(self) -> Iterator[Document]:
+    @property
+    def _fixed_readers(self) -> tuple[str, ...]:
+        return self.context.readers if self.context.permissions == "fixed" else ()
+
+    def documents(self) -> Iterator[Document | File]:
         raise NotImplementedError
 
-    def _scan(self, seen: set[str]) -> Iterator[Document]:
+    @overload
+    def _scan(self: _DocumentSource, seen: set[str]) -> Iterator[Document]: ...
+
+    @overload
+    def _scan(self, seen: set[str]) -> Iterator[Document | File]: ...
+
+    def _scan(self, seen: set[str]) -> Iterator[Document | File]:
         if self.context.permissions != "fixed" and not (
             self.context.permissions == "sync" and isinstance(self, SyncedSnapshot)
         ):
@@ -116,15 +216,23 @@ class Snapshot(Connector[SettingsT, ScopeT]):
             yield doc
         self._emptied |= self._entries == 0
 
-    def _roots(self) -> set[str]:
+    def _roots(self, known: dict[str, str]) -> set[str]:
         roots: set[str] = set()
-        for _ in self._scan(roots):
-            pass
+        for doc in self._scan(roots):
+            if isinstance(doc, File) and not self._unchanged(doc, known):
+                change = self._document_change(doc)
+                if change is None:
+                    roots.remove(doc.root_id)
+                else:
+                    known[doc.root_id] = change.source_revision
         return roots
 
     def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
         # As in `_deletes`, only the documents that two walks miss are gone.
-        roots = self._roots() | self._roots()
+        # Reuse the first walk's file stamps for the second. Fetching the
+        # content revision view here would add a full index scan.
+        walked: dict[str, str] = {}
+        roots = self._roots(walked) | self._roots(walked)
         if self._emptied:
             # A complete listing deletes what it does not name.
             known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
@@ -132,9 +240,22 @@ class Snapshot(Connector[SettingsT, ScopeT]):
                 pass
         yield from self.listing_batches(cursor, sorted(roots), lambda: True)
 
-    def _document_change(self, doc: Document) -> Upsert:
-        readers = self.context.readers if self.context.permissions == "fixed" else ()
-        change = doc.upsert(readers, self.context.limits.document_max_bytes)
+    def _unchanged(self, doc: File, known: dict[str, str]) -> bool:
+        return doc.matches(known.get(doc.root_id, ""), self._fixed_readers, self.context.limits)
+
+    @overload
+    def _document_change(self, doc: Document, *, legacy: bool = False) -> Upsert: ...
+
+    @overload
+    def _document_change(self, doc: File, *, legacy: bool = False) -> Upsert | None: ...
+
+    def _document_change(self, doc: Document | File, *, legacy: bool = False) -> Upsert | None:
+        if isinstance(doc, File):
+            change = doc.render(self._fixed_readers, self.context.limits, legacy=legacy)
+            if change is None:
+                return None
+        else:
+            change = doc.upsert(self._fixed_readers, self.context.limits.document_max_bytes)
         # A replacement must not inherit grants proved against the old text.
         if self.context.permissions == "sync":
             return replace(change, permission_revision="fyrr:require-proof:v1")
@@ -142,15 +263,30 @@ class Snapshot(Connector[SettingsT, ScopeT]):
 
     def _upserts(self, known: dict[str, str], seen: set[str]) -> Iterator[Upsert]:
         for doc in self._scan(seen):
+            if isinstance(doc, File) and not self.context.full:
+                if self._unchanged(doc, known):
+                    continue
+                # A zero-byte replacement still needs a conditional read before deletion.
+                if (
+                    not doc.size
+                    and doc.root_id not in known
+                    and doc.title.lower().endswith((".txt", ".md"))
+                ):
+                    seen.remove(doc.root_id)
+                    continue
             change = self._document_change(doc)
-            if known.get(doc.root_id) != change.source_revision:
+            if change is None:
+                seen.remove(doc.root_id)
+            elif known.get(doc.root_id) != change.source_revision:
                 yield change
 
-    def _deletes(self, missing: set[str]) -> Iterator[Delete]:
+    def _deletes(self, known: dict[str, str], seen: set[str]) -> Iterator[Delete]:
         # A walk can miss a document, as when a page boundary shifts under it, and the source
         # can change between two walks. Only the documents that both miss are gone.
-        if missing:
-            for root in self._deletable(missing - self._roots()):
+        if missing := known.keys() - seen:
+            # A full read can discover blank text even under the same stamp.
+            confirmed = self._roots({} if self.context.full else known)
+            for root in self._deletable(missing - confirmed):
                 yield Delete(root_id=root)
 
     def _deletable(self, missing: set[str]) -> Iterator[str]:
@@ -178,6 +314,8 @@ class Snapshot(Connector[SettingsT, ScopeT]):
     def _batches(
         self, changes: Iterable[Upsert | Delete], batcher: ContentBatcher
     ) -> Iterator[ContentBatch]:
+        # Hand over slow downloads before the worker deadline, even below max_rows.
+        due = monotonic() + 60
         for change in changes:
             row = batcher.encode(change)
             if batcher.oversized(row) and isinstance(change, Upsert):
@@ -185,7 +323,8 @@ class Snapshot(Connector[SettingsT, ScopeT]):
             if not batcher.fits(row):
                 yield ContentBatch(changes=batcher.take()[1], cursor=uuid4().hex)
             batcher.add(row)
-            if batcher.full:
+            if batcher.full or monotonic() >= due:
+                due = monotonic() + 60
                 yield ContentBatch(changes=batcher.take()[1], cursor=uuid4().hex)
         if batcher:
             yield ContentBatch(changes=batcher.take()[1], cursor=uuid4().hex)
@@ -198,7 +337,7 @@ class Snapshot(Connector[SettingsT, ScopeT]):
         yield from _scan_batches(
             self._batches(self._upserts(known, seen), batcher), batcher, cursor
         )
-        yield from self._batches(self._deletes(known.keys() - seen), batcher)
+        yield from self._batches(self._deletes(known, seen), batcher)
 
 
 @dataclass(frozen=True)
@@ -228,8 +367,19 @@ class SyncedSnapshot(Snapshot[SettingsT, ScopeT]):
         current = {}
         batcher = ContentBatcher(self.context.limits)
         for doc in self._scan(set()):
-            change = self._document_change(doc)
-            if change.sections[0].text == "\0":
+            legacy = False
+            if isinstance(doc, File) and self.context.next_revisions is not None:
+                # The primary list must still name the indexed version. Each profile
+                # proves the bytes independently, even on a stamp hit.
+                known = self._known.get(doc.root_id, "")
+                if doc.matches(known, (), self.context.limits):
+                    current[doc.root_id] = known
+                    continue
+                if not doc.legacy(known):
+                    continue
+                legacy = True
+            change = self._document_change(doc, legacy=legacy)
+            if change is None or change.sections[0].text == "\0":
                 continue
             if not batcher.oversized(batcher.encode(change)):
                 current[doc.root_id] = change.source_revision

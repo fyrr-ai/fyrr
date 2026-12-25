@@ -8,12 +8,12 @@ from ._http import MAX_ENTRIES
 class _Tree(ET.TreeBuilder):
     """Bound the tree during parsing, before allocating all the elements."""
 
-    def __init__(self, provider: str):
+    def __init__(self, provider: str, max_entries: int):
         super().__init__()
         self.provider = provider
+        self.remaining = max_entries
 
     depth = 0
-    remaining = MAX_ENTRIES
 
     def doctype(self, name, pubid, system):
         # Expat reports the declaration before processing the internal subset.
@@ -36,8 +36,8 @@ class _Tree(ET.TreeBuilder):
         return super().end(tag)
 
 
-def parse(data: bytes, provider: str) -> ET.Element:
+def parse(data: bytes, provider: str, *, max_entries: int = MAX_ENTRIES) -> ET.Element:
     try:
-        return ET.fromstring(data, parser=ET.XMLParser(target=_Tree(provider)))
+        return ET.fromstring(data, parser=ET.XMLParser(target=_Tree(provider, max_entries)))
     except (ET.ParseError, LookupError, UnicodeError):
         raise ValueError(f"{provider}_xml_invalid") from None

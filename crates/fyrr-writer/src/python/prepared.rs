@@ -268,6 +268,7 @@ impl Preparation<'_> {
             .read(
                 &mut state,
                 ReadContext {
+                    full,
                     base: &base,
                     pending: &pending,
                     permission_stream,
@@ -328,6 +329,7 @@ fn not_due(
 /// recovery gate.
 #[derive(Clone, Copy)]
 struct ReadContext<'a> {
+    full: bool,
     base: &'a Option<BaseHead>,
     pending: &'a state::Pending,
     permission_stream: bool,
@@ -385,7 +387,7 @@ impl Preparation<'_> {
             WriterError::ProviderFailureCause(Some(error.code()), crate::ProviderReason::Other)
         })?;
         let limits = crate::batch::Limits::for_source(self.config, self.source);
-        let source_json = crate::sync::source_json(self.source, limits);
+        let source_json = crate::sync::source_json(self.source, limits, context.full);
         // shortcut: a members snapshot is held whole until the provider read
         // ends, as the commit holds it whole too.
         let mut held: Vec<ConnectorBatch> = Vec::new();

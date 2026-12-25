@@ -46,7 +46,7 @@ pub(crate) struct KindReport {
     pub error: Option<Diagnostic>,
 }
 
-pub(crate) fn source_json(source: &SourceConfig, limits: Limits) -> String {
+pub(crate) fn source_json(source: &SourceConfig, limits: Limits, full: bool) -> String {
     serde_json::json!({
         "source_id": source.id,
         "provider": source.provider,
@@ -55,6 +55,7 @@ pub(crate) fn source_json(source: &SourceConfig, limits: Limits) -> String {
         "settings": source.settings,
         "scope": source.scope,
         "limits": limits,
+        "full": full,
     })
     .to_string()
 }
@@ -868,7 +869,7 @@ async fn sync_source(
         };
     };
     let mut spare = Some(host);
-    let source_json = source_json(source, limits);
+    let source_json = source_json(source, limits, false);
     let mut reports = Vec::with_capacity(kinds.len());
     for &kind in kinds {
         let mut checker = BatchChecker::new(&source.id, kind, limits, None);

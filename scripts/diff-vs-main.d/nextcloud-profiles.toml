@@ -1,0 +1,60 @@
+# A broken path in one account must not block checking the other account.
+[fixture]
+documents = 0
+publish = false
+env = { FYRR_TEST_NEXTCLOUD = "primary", FYRR_TEST_BOB = "bob", FYRR_TEST_EVE = "eve" }
+
+[fixture.fake]
+script = "test_nextcloud.py"
+source = """
+[[sources]]
+id = "docs"
+type = "nextcloud"
+permissions = "sync"
+[sources.intervals]
+permissions = "5m"
+members = "5m"
+[sources.settings]
+api_endpoint = "{endpoint}"
+username = "alice"
+app_password = { env = "FYRR_TEST_NEXTCLOUD" }
+[[sources.settings.profiles]]
+username = "bob"
+user_id = "bob"
+app_password = { env = "FYRR_TEST_BOB" }
+[[sources.settings.profiles]]
+username = "eve"
+user_id = "eve"
+app_password = { env = "FYRR_TEST_EVE" }
+[sources.scope]
+folder = "Tým/Notes & plans"
+"""
+
+[[step]]
+name = "read the shared file"
+run = ["writer", "sync", "docs", "--kind", "content"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "publish the file"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "check both profiles"
+run = ["writer", "sync", "docs", "--kind", "permissions"]
+want = 0
+
+[[step]]
+name = "publish the permissions"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "force a read after a same-size replacement with the same ETag"
+fake = [{ op = "replace", args = {} }]
+run = ["writer", "sync", "docs", "--full"]
+want = 0

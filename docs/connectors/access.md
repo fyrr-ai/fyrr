@@ -205,6 +205,10 @@ connector that stays broken keeps showing documents to people who have lost them
 at the source. [Alert on old permission reads](../operations.md#alert-on-source-reads).
 To stop serving a source for good, run `fyrr writer source retire SOURCE`.
 
+On S3 and Nextcloud (needs v0.3.0), a locked file or an incomplete listing stops the
+permissions run. If a folder exceeds the Nextcloud XML limit in one person's account,
+only that person loses access. The same limit in the main account stops the run.
+
 A change at the source reaches readers in three steps: the next permissions or members run,
 the commit after it, and the reader's next version check. The
 [security model](../security.md#revocation) gives the bounds.
@@ -218,6 +222,15 @@ person. A members run does the same again.
 With five profiles, a permissions run and a members run together read the source
 24 times: 2 runs × 2 passes × 6 accounts. For a large source or a strict API
 quota, choose longer intervals or a smaller scope.
+
+On S3 and Nextcloud (needs v0.3.0), content sync skips unchanged indexed files.
+Use `--full` to read the files again if the service reused an ETag after changing the text.
+
+Permissions and members runs still download each current indexed file as each
+reader in both passes to check that the reader gets the indexed bytes. With five profiles,
+the two runs together list the source 24 times and download a file that all
+five can read 20 times. The daily `reconcile` run reads unchanged indexed files once
+to find those that no longer contain text. It checks the listing twice.
 
 ## How each connector does it
 

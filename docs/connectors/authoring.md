@@ -224,6 +224,7 @@ class TicketsConnector(Connector):
 | `readers` | The configured reader tokens of a `fixed` source |
 | `settings`, `scope` | Your parsed models |
 | `limits` | `max_rows`, `max_bytes`, `document_max_bytes`, and the source's [`row_error` and `retention_days`](../configuration.md#sources) if set |
+| `full` (needs v0.3.0) | `True` when the writer requested `--full`. Read the source again and compare the results with the stored revisions |
 | `lookup_revisions(root_ids)` | A dict with the revision of each of these documents that fyrr has, published or waiting for a commit |
 | `next_revisions()` | The next page of all `(root_id, revision)` pairs that fyrr has, `[]` at the end |
 | `all_revisions(limit, error)` | All pages in one dict. Above `limit` documents it raises `error`, an exception such as `ValueError("too_many")` |
