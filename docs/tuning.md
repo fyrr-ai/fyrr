@@ -4,8 +4,8 @@
 >
 > - Most deployments set only `namespace.name` and the
 >   [language](#the-analyzer-of-the-text) of their texts.
-> - These settings are **fixed when the namespace is created**. Choose the language, the
->   vectors and the vector index before the first sync.
+> - These settings are **fixed when the namespace is created**. Choose the language,
+>   accent handling, vectors and vector index before you create it.
 > - You can add attributes and change their indexes later, with a
 >   [write request](http-write.md#changing-the-schema). For any other change,
 >   [create a new namespace](upgrades.md#switch-to-a-fresh-namespace).
@@ -88,8 +88,23 @@ The four keys of the vector index are under
 language = "german"
 ```
 
-The analyzer decides which words find a document. With a `language`, `haus` finds a text
-that says `Häuser`. Without one, only the same word matches, in any case.
+Choose a [language](#languages) to match word forms. With the German setting above,
+`haus` finds `Häuser`. Leave `language` out for mixed texts. fyrr has no stemming for
+Czech, Polish or Slovak. Search for the form in the text, for example `mlčenlivosti`
+instead of `mlčenlivost`.
+
+Set `ascii_folding = true` to let `reklamacni rad` find `reklamační řád`. The quickstart,
+local cache, team server and Helm chart turn it on for new namespaces. So does
+`fyrr mcp FOLDER` (needs v0.3.0).
+
+Folding also makes different words match, such as Czech `být` and `byt`, German
+`schon` and `schön`, or Swedish `får` and `far`. If those differences matter, set
+`ascii_folding = false` before you create the namespace.
+
+If you reuse a Compose volume with a newer example, keep the original setting.
+For a namespace created without `ascii_folding`, set it to `false` in the example
+before restarting. Otherwise [namespace creation](#what-is-fixed) fails with
+`namespace_settings_fixed`.
 
 - **Default:** the `simple` tokenizer, lowercase, tokens under 40 bytes, no stemming, no
   stop words and no folding of accents.

@@ -224,6 +224,11 @@ configs:
       # Let an MCP client require a phrase, for example a known error message.
       fts_positions = true
 
+      # Language and accent folding are fixed when you create the namespace.
+      [namespace.analyzer]
+      # language = "english"  # Match English word forms. Omit for mixed languages.
+      ascii_folding = true    # Find words typed without accents.
+
       # Across languages, matching common words can outrank the translated passage.
       # Set 0.5 if you ask in the language of your notes. Fixed after the first start.
       [namespace.retrieval]

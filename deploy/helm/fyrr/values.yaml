@@ -13,6 +13,11 @@ config: |
   [namespace]
   name = "example"
 
+  # Language and accent folding are fixed when you create the namespace.
+  [namespace.analyzer]
+  # language = "english"  # Match English word forms. Omit for mixed languages.
+  ascii_folding = true    # Find words typed without accents.
+
   [storage]
   uri = "s3://example-bucket/prod"
   region = "eu-central-1"

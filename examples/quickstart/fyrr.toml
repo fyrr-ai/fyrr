@@ -8,6 +8,11 @@
 [namespace]
 name = "notes"
 
+# Language and accent folding are fixed when you create the namespace.
+[namespace.analyzer]
+# language = "english"  # Match English word forms. Omit for mixed languages.
+ascii_folding = true    # Find words typed without accents.
+
 [storage]
 uri = "file:///home/you/.local/share/fyrr/notes"
 
