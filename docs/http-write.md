@@ -610,7 +610,8 @@ that it [inferred](tuning.md#inferred-attributes).
 | `hashing_key_mismatch` (needs v0.3.0) | `503` | The writer has a different key from the target namespace. No `Retry-After`. | Restore the original [hashing key](identity.md#the-two-keys) before retrying. |
 | `newer_release_required` | `503` | A newer release wrote the namespace. No `Retry-After`. | [Upgrade the writer](upgrades.md#compatibility). |
 | `embedding_spend_limit_exceeded` | `503` | The process has used its `limit_microusd` for embedding. No `Retry-After`. | Raise the [limit](configuration.md#embedding), restart, or send the vectors yourself. |
-| `embedding_provider_refused` | `424` | The provider answered `400`, `401`, `403`, `404` or `422`. | Correct the endpoint, model or key in the writer's `[embedding]`. |
+| `embedding_provider_refused` | `424` | The provider refused the model check or answered `401`, `403` or `404` on an embedding request. | Correct the endpoint, model or key in the writer's `[embedding]`. |
+| `embedding_text_refused` (needs v0.3.0) | `424` | The provider accepted a short test but refused the text even in [smaller pieces](architecture.md#when-a-model-refuses-a-text-needs-v030). The whole write failed. | Shorten the text, supply a vector or resend the write after the service changes. |
 
 `busy` also comes when a prepared write has waited 10 minutes and its publication has not
 begun. If it has begun by then, the answer is `outcome_unknown`. That code also comes when

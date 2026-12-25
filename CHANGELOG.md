@@ -60,6 +60,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- A [text the embedding service refuses](docs/architecture.md#when-a-model-refuses-a-text-needs-v030) is tried in smaller pieces. If it still fails, the writer quarantines the document and syncs the rest.
 - The documentation says that temporary files can outlast `writer.purge_window`.
 - The `search` tool description and the API schema say that `order: "updated_at"`
   with a query sorts only the `limit` most relevant hits.

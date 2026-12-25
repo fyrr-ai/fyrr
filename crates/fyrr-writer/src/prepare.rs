@@ -215,6 +215,7 @@ pub(crate) async fn content(
     base_head: Option<BaseHead>,
     cache: &mut WriterEmbedding,
     permission_stream: bool,
+    mut check_page: impl FnMut(&ContentPayload) -> Result<()>,
 ) -> Result<u64> {
     let pages = pages(config, source, changes)?;
     let count = pages.len();
@@ -237,6 +238,7 @@ pub(crate) async fn content(
             cache,
             last,
             permission_stream,
+            &mut check_page,
         )
         .await?;
     }

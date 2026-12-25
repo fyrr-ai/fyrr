@@ -164,6 +164,7 @@ fn writer_error_wire_strings_and_admission_are_unchanged() {
         ("embedding_timeout", false),
         ("embedding_provider_unavailable", false),
         ("embedding_provider_refused", false),
+        ("embedding_text_refused", false),
         ("embedding_response_invalid", false),
         ("embedding_model_mismatch", false),
         ("embedding_batch_invalid", false),

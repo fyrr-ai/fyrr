@@ -112,6 +112,24 @@ Every stored file states the version of its format. A build refuses a format it 
 know instead of guessing. [Compatibility](upgrades.md#compatibility) lists the promises
 and the refusals.
 
+### When a model refuses a text (needs v0.3.0)
+
+A dense CSV, an embedded image or a long passage in Hebrew or Georgian can exceed
+the model's token limit. After a `400`, `413` or `422`, the writer checks a short fixed
+text. If that works, it tries the inputs separately. It halves a refused piece up
+to three times, on UTF-8 boundaries, and averages the vectors of the parts. For
+cosine search it scales the result to unit length. Record IDs and text stay the
+same. Every call counts against `[embedding.spend]`.
+
+A refusal of the check, or a `401`, `403` or `404` on an embedding request, stops the
+sync. A document that still has a refused piece goes into quarantine.
+`writer sync` and `writer status` count it as `embedding_text_refused`.
+
+The next scan reads the file again. The writer remembers refused inputs in its
+[local vector cache](configuration.md#the-vector-cache) until eviction. To try the
+same text again after the service changes, point `embedding.local_cache` at a fresh
+private directory and scan again. Other vectors missing there cost calls too.
+
 ## Authorization
 
 First the reader learns who is asking: the configured user over stdio, or the owner of

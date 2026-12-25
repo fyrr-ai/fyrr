@@ -174,17 +174,22 @@ Embedding on a CPU is slow, but it happens once for each text.
 `docker compose logs -f fyrr` shows the progress. The model uses all physical cores by
 default (`--threads -1`). To limit it, add `FYRR_EMBED_THREADS=4` to `.env`.
 
-### A file is not found or breaks the sync
+### A file is missing
 
-| File | What happens |
-| --- | --- |
-| Not UTF-8, or over `writer.document_max_bytes` | It goes into quarantine. Everything else works |
-| Very dense text, such as encoded binary data | The sync fails |
+Files over `writer.document_max_bytes` and files that are not UTF-8 go into
+[quarantine](architecture.md#terms). Other files keep syncing.
 
-The second case comes from the model. fyrr splits long files into chunks of up to 16 KiB,
-and Bekko accepts 8,192 tokens per chunk. Dense text can exceed that. Move such files out
-of the folder, split them, or add their directory to `sources.scope.exclude`.
-After changing the configuration, run `docker compose up --wait --force-recreate`.
+fyrr splits long files into chunks of up to 16 KiB. Bekko accepts 8,192 tokens. A Markdown
+image encoded in base64 can exceed that. In 0.2, split the file or move it
+out of the folder to let the sync finish.
+
+**Automatic retries need v0.3.0.** The writer [tries smaller
+pieces](architecture.md#when-a-model-refuses-a-text-needs-v030). If that fails,
+`writer status` counts the file under `embedding_text_refused`. The last good
+version stays searchable. Edit the refused text to try it again. To retry unchanged
+text after a service update, set `local_cache` in the Compose file's `[embedding]`
+table to a fresh directory under `/home/fyrr` and recreate the containers as
+[above](#change-what-is-indexed).
 
 ## The embedding model
 

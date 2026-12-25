@@ -13,6 +13,7 @@ pub struct State {
     pub models: AtomicUsize,
     pub requests: Mutex<Vec<Value>>,
     pub mode: AtomicUsize,
+    pub max_input_bytes: AtomicUsize,
     pub fail_after: AtomicUsize,
     /// While set, every embedding call waits for [`Provider::release`].
     holding: std::sync::atomic::AtomicBool,
@@ -234,6 +235,14 @@ async fn embeddings(
                 Result<String, std::io::Error>,
             >()))
             .unwrap();
+    }
+    let limit = service.state.max_input_bytes.load(Ordering::SeqCst);
+    if limit > 0
+        && inputs
+            .iter()
+            .any(|text| text.as_str().unwrap().len() > limit)
+    {
+        return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
     let dimension = if mode == 2 { 512 } else { requested_dimension };
     let refused = service.state.refused.lock().unwrap().clone();

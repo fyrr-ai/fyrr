@@ -606,7 +606,10 @@ async fn incremental_a_quarantined_change_stages_nothing_for_the_next_batch_on_s
         assert!(text.contains("type='incremental-test'"));
         std::fs::write(
             config,
-            text.replace("type='incremental-test'", "type='incremental-unordered'"),
+            text.replace(
+                "type='incremental-test'",
+                "type='incremental-unordered'\nrow_error=3",
+            ),
         )
         .unwrap();
     }
@@ -618,16 +621,31 @@ async fn incremental_a_quarantined_change_stages_nothing_for_the_next_batch_on_s
     std::fs::write(&worker, text).unwrap();
     publish_initial(&worker, &commit, &root);
     assert_eq!(revisions(&rows(&worker).await, "a"), ["r1"]);
+    // b's refused two-row revision leaves both the previous revision
+    // and the spare row for c intact.
+    root.embedding.insert_both(
+        "fyrr model verification",
+        root.embedding.vector("fixture query"),
+    );
+    root.embedding
+        .state
+        .max_input_bytes
+        .store(32, std::sync::atomic::Ordering::SeqCst);
     input(
         &root,
         json!({"epoch":2,"content":[
-            [doc("a","r2",&"x".repeat(70 * 1024))],
-            [doc("a","r3","fixture document 0")],
+            [doc("a","r2",&"x".repeat(70 * 1024)),doc("b","r2",&"y".repeat(32 * 1024))],
+            [doc("c","r1","fixture document 1")],
+            [doc("a","r3","fixture document 0"),doc("b","r3","fixture document 1")],
         ]}),
     );
     worker_sync(&worker, &["incremental", "--kind", "content"]);
     publish(&commit);
-    assert_eq!(revisions(&rows(&worker).await, "a"), ["r3"]);
+    let published = rows(&worker).await;
+    for id in ["a", "b"] {
+        assert_eq!(revisions(&published, id), ["r3"]);
+    }
+    assert_eq!(revisions(&published, "c"), ["r1"]);
 }
 
 /// A source of `a` and `b`, one row of `chars` characters each, read by

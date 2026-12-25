@@ -12,6 +12,7 @@ pub(super) async fn content_page(
     cache: &mut WriterEmbedding,
     advances_cursor: bool,
     permission_stream: bool,
+    check_page: impl FnOnce(&ContentPayload) -> Result<()>,
 ) -> Result<u64> {
     let (store, root) = namespace_store(config)?;
     // The next sequence is checked before its rows are written: a cursor at
@@ -31,6 +32,7 @@ pub(super) async fn content_page(
         &[],
     )
     .await?;
+    check_page(&payload)?;
     if let Some(rows) = rows {
         payload
             .fragments
@@ -98,10 +100,11 @@ pub(super) async fn stage(
             return Err(WriterError::LocalFilesReadersInvalid);
         }
     }
-    // Each change was judged once, when it was made: the texts it sends to embed
-    // and the rows it writes follow that verdict.
+    // Embed only changes that passed the document checks. A refusal
+    // below can still quarantine the whole document.
     let embedding_texts = section_texts(config, &changes);
     let mut embedded = cache.embed(&embedding_texts).await?.into_iter();
+    let refusals = embedded.as_slice().iter().any(Vec::is_empty);
     let filled;
     let attributes = if config
         .namespace
@@ -125,7 +128,22 @@ pub(super) async fn stage(
         attributes,
     };
     let mut rows = PageRows::default();
-    for change in changes {
+    for mut change in changes {
+        if refusals {
+            // Skip every vector of a refused document, including the good
+            // chunks, so the next document still takes its own vectors.
+            let count = section_texts(config, std::slice::from_ref(&change)).len();
+            let vectors = embedded
+                .as_slice()
+                .get(..count)
+                .ok_or(WriterError::EmbeddingBatchInvalid)?;
+            if vectors.iter().any(Vec::is_empty)
+                && let ContentChange::Write(judged, _) = &mut change
+            {
+                judged.verdict = Some(WriterError::EmbeddingTextRefused.as_str());
+                embedded.nth(count - 1);
+            }
+        }
         rows.append(&page, change, &mut embedded)?;
     }
     let batch = rows.columns.batch(&page)?;
@@ -1007,6 +1025,7 @@ mod tests {
             &mut cache,
             true,
             false,
+            |_| Ok(()),
         )
         .await;
         assert_eq!(written.unwrap(), 0);
@@ -1028,6 +1047,7 @@ mod tests {
             &mut cache,
             true,
             false,
+            |_| Ok(()),
         )
         .await;
         assert_eq!(refused.err(), Some(WriterError::CursorSequenceOverflow));

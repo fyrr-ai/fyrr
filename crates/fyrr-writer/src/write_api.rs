@@ -306,7 +306,7 @@ impl From<WriterError> for ApiError {
             | W::NamespaceNotPublished
             | W::NamespaceLayoutOld
             | W::StorageRootOld => 409,
-            W::EmbeddingProviderRefused => 424,
+            W::EmbeddingProviderRefused | W::EmbeddingTextRefused => 424,
             // Until the limit is raised or the process starts again.
             W::HashingKeyMismatch | W::NewerReleaseRequired | W::EmbeddingSpendLimitExceeded => 503,
             W::EnvelopeBoundsInvalid => return Self::REQUEST_TOO_LARGE,
@@ -404,6 +404,7 @@ mod api_error_tests {
             (W::StorageRootOld, 409, "storage_root_old"),
             (W::HashingKeyMismatch, 503, "hashing_key_mismatch"),
             (W::NewerReleaseRequired, 503, "newer_release_required"),
+            (W::EmbeddingTextRefused, 424, "embedding_text_refused"),
             (
                 W::EmbeddingProviderRefused,
                 424,

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use futures::StreamExt;
 use ring::rand::{SecureRandom, SystemRandom};
 
-use fyrr_core::config::{Config, DenseElement, EmbeddingConfig};
+use fyrr_core::config::{Config, DenseElement, DenseMetric, EmbeddingConfig};
 use fyrr_core::limits::{Json, digest_json};
 use fyrr_reader::embedding::{EmbeddingClient, ProviderStats, Role, cache_key, validate};
 
@@ -56,6 +56,8 @@ enum ScopeState {
 pub(crate) struct WriterEmbedding {
     config: EmbeddingConfig,
     element: DenseElement,
+    metric: DenseMetric,
+    quarantine: bool,
     /// What the calls of the scope reserve, when other requests share its limit.
     spent: Option<Arc<std::sync::atomic::AtomicU64>>,
     /// The cache directory and spend cap of the scope (deferred for `open_shared`).
@@ -326,6 +328,8 @@ impl WriterEmbedding {
         Self {
             config: config.embedding.clone(),
             element: config.namespace.settings.dense_element,
+            metric: config.namespace.settings.dense_metric,
+            quarantine: config.namespace.settings.write_api.is_none(),
             spent: None,
             scope,
             shared,
@@ -476,8 +480,12 @@ async fn write_cached_batch(
         for (key, vector) in &pairs {
             // Before it is kept: a vector the namespace cannot store would
             // fail every retry from the cache, after the provider is fixed.
-            validate(vector, dimensions, element)
-                .map_err(|_| WriterError::EmbeddingBatchInvalid)?;
+            // Only a refused text has no vector. Keep its checksummed, zero-
+            // dimension entry under the same profile and input key.
+            if !vector.is_empty() {
+                validate(vector, dimensions, element)
+                    .map_err(|_| WriterError::EmbeddingBatchInvalid)?;
+            }
             guard.write(&key[7..], vector)?;
         }
         Ok(pairs)
@@ -551,8 +559,7 @@ impl WriterEmbedding {
             &batches,
             &mut stats,
             &local,
-            self.config.dimensions,
-            self.element,
+            self,
             &mut vectors,
         )
         .await;
@@ -620,8 +627,7 @@ async fn embed_batches(
     batches: &[&[(String, &str)]],
     stats: &mut [ProviderStats],
     local: &Arc<std::sync::Mutex<LocalCache>>,
-    dimensions: u32,
-    element: DenseElement,
+    writer: &WriterEmbedding,
     vectors: &mut HashMap<String, Vec<f32>>,
 ) -> Result<()> {
     let retried = client.retried();
@@ -641,13 +647,14 @@ async fn embed_batches(
     let mut waiting = batches.iter().zip(stats.iter_mut());
     let mut sent = futures::stream::FuturesUnordered::new();
     let mut failed = None;
+    let mut refused = VecDeque::new();
     loop {
         let at_once = if client.retried() == retried {
             BATCHES_AT_ONCE
         } else {
             1
         };
-        while failed.is_none() && sent.len() < at_once && waiting.len() > 0 {
+        while failed.is_none() && refused.is_empty() && sent.len() < at_once && waiting.len() > 0 {
             // Poll outstanding calls before waiting for capacity. A failed
             // call must stop admission of batches that have not started.
             let permit = if sent.is_empty() {
@@ -665,17 +672,47 @@ async fn embed_batches(
             };
             sent.push(async move {
                 let _permit = permit;
-                embed_batch(client, batch, stats).await
+                let input = batch.iter().map(|(_, text)| *text).collect::<Vec<_>>();
+                let result = client.try_embed(&input, Role::Document, stats).await;
+                (batch, stats, result)
             });
         }
-        let Some((batch, embedded)) = sent.next().await else {
-            break;
+        // Drain calls already sent before trying a smaller input. No new
+        // batch starts until we know the service accepts the model probe.
+        let (batch, embedded) = match sent.next().await {
+            Some((batch, stats, Ok(None))) => {
+                refused.push_back((batch, stats));
+                continue;
+            }
+            Some((batch, _, Ok(Some(vectors)))) => (batch, Ok(vectors)),
+            Some((_, _, Err(error))) => {
+                failed.get_or_insert(WriterError::from(error));
+                continue;
+            }
+            None if failed.is_none() => {
+                let Some((batch, stats)) = refused.pop_front() else {
+                    break;
+                };
+                let _permit = calls
+                    .acquire()
+                    .await
+                    .map_err(|_| WriterError::EmbeddingUnavailable)?;
+                (batch, recover_batch(client, batch, stats, writer).await)
+            }
+            None => break,
         };
         let kept = match embedded {
             Ok(embedded) => {
-                write_cached_batch(Arc::clone(local), batch, embedded, dimensions, element).await
+                write_cached_batch(
+                    Arc::clone(local),
+                    batch,
+                    embedded,
+                    writer.config.dimensions,
+                    writer.element,
+                )
+                .await
             }
-            Err(error) => Err(WriterError::from(error)),
+            Err(error) => Err(error),
         };
         match kept {
             Ok(pairs) => {
@@ -691,17 +728,89 @@ async fn embed_batches(
     failed.map_or(Ok(()), Err)
 }
 
-/// One call for the texts of `batch`, counted into `stats`.
-async fn embed_batch<'a, 'b>(
+/// Keep the batch's spend counter throughout recovery. The model
+/// catalog can still look healthy when the embeddings endpoint stops working.
+async fn recover_batch(
     client: &EmbeddingClient,
-    batch: &'a [(String, &'b str)],
+    input: &[(String, &str)],
     stats: &mut ProviderStats,
-) -> (
-    &'a [(String, &'b str)],
-    std::result::Result<Vec<Vec<f32>>, fyrr_reader::embedding::EmbeddingError>,
-) {
-    let input = batch.iter().map(|(_, text)| *text).collect::<Vec<_>>();
-    (batch, client.embed(&input, Role::Document, stats).await)
+    writer: &WriterEmbedding,
+) -> Result<Vec<Vec<f32>>> {
+    client
+        .embed(&[EmbeddingClient::MODEL_PROBE], Role::Document, stats)
+        .await?;
+    let mut vectors = Vec::with_capacity(input.len());
+    for (_, text) in input {
+        let vector = embed_text(client, text, stats, writer.metric, input.len() == 1).await?;
+        if vector.is_empty() {
+            // The service may have stopped accepting inputs during recovery.
+            client
+                .embed(&[EmbeddingClient::MODEL_PROBE], Role::Document, stats)
+                .await?;
+            if !writer.quarantine {
+                return Err(WriterError::EmbeddingTextRefused);
+            }
+        }
+        vectors.push(vector);
+    }
+    Ok(vectors)
+}
+
+/// Split only refused pieces, at most three levels deep. Average the accepted
+/// leaves equally even when only one half needed another split.
+async fn embed_text(
+    client: &EmbeddingClient,
+    text: &str,
+    stats: &mut ProviderStats,
+    metric: DenseMetric,
+    already_refused: bool,
+) -> Result<Vec<f32>> {
+    let mut pending = vec![(text, 0)];
+    let mut sum = Vec::<f32>::new();
+    let mut count = 0;
+    while let Some((part, depth)) = pending.pop() {
+        if !(depth == 0 && already_refused)
+            && let Some(mut answer) = client.try_embed(&[part], Role::Document, stats).await?
+        {
+            let vector = answer.pop().ok_or(WriterError::EmbeddingBatchInvalid)?;
+            if depth == 0 {
+                return Ok(vector);
+            }
+            if count == 0 {
+                sum = vector;
+            } else {
+                for (value, add) in sum.iter_mut().zip(vector) {
+                    *value += add;
+                }
+            }
+            count += 1;
+            continue;
+        }
+        let middle = part.floor_char_boundary(part.len() / 2);
+        let middle = if middle == 0 {
+            part.ceil_char_boundary(part.len().div_ceil(2))
+        } else {
+            middle
+        };
+        if depth == 3 || middle == 0 || middle == part.len() {
+            return Ok(Vec::new());
+        }
+        let (left, right) = part.split_at(middle);
+        pending.push((right, depth + 1));
+        pending.push((left, depth + 1));
+    }
+    let divisor = if metric == DenseMetric::Cosine {
+        sum.iter().map(|x| x * x).sum::<f32>().sqrt()
+    } else {
+        count as f32
+    };
+    if divisor == 0.0 {
+        return Ok(Vec::new());
+    }
+    for value in &mut sum {
+        *value /= divisor;
+    }
+    Ok(sum)
 }
 
 /// The vectors of `keys`, in their order, moving each vector out on its last
@@ -766,13 +875,17 @@ fn read_vector(path: &Path, dimensions: u32, element: DenseElement) -> Result<Op
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(WriterError::EmbeddingLocalCacheUnavailable),
     };
-    let expected = HEADER_BYTES as u64 + u64::from(dimensions) * 4;
-    if file
+    let length = file
         .metadata()
         .map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?
-        .len()
-        != expected
-    {
+        .len();
+    let dimensions = if length == HEADER_BYTES as u64 {
+        0
+    } else {
+        dimensions
+    };
+    let expected = HEADER_BYTES as u64 + u64::from(dimensions) * 4;
+    if length != expected {
         return Ok(None);
     }
     let mut bytes = vec![0; crate::narrow_usize(expected)];
@@ -792,6 +905,9 @@ fn read_vector(path: &Path, dimensions: u32, element: DenseElement) -> Result<Op
         || bytes[12..HEADER_BYTES] != checksum(key, dimensions, payload)
     {
         return Ok(None);
+    }
+    if dimensions == 0 {
+        return Ok(Some(Vec::new()));
     }
     let (values, _) = payload.as_chunks::<4>();
     let vector = values
@@ -1352,6 +1468,10 @@ mod tests {
                 post(move |axum::Json(body): axum::Json<serde_json::Value>| {
                     let (seen, plan) = (state.clone(), plan.clone());
                     async move {
+                        if body["input"][0] == "fyrr model verification" {
+                            seen.requests.fetch_add(1, Ordering::SeqCst);
+                            return axum::http::StatusCode::UNPROCESSABLE_ENTITY.into_response();
+                        }
                         let numbers = body["input"]
                             .as_array()
                             .unwrap()
@@ -1586,8 +1706,8 @@ mod tests {
         assert!(embedding.embed(&texts).await.is_err());
         let requests = seen.requests.load(Ordering::SeqCst) as u64;
         assert_eq!(
-            requests, 5,
-            "the model check and the four batches sent at once"
+            requests, 6,
+            "the catalog, the four batches sent at once and one refused probe"
         );
         let stats = embedding.stats;
         assert_eq!(
