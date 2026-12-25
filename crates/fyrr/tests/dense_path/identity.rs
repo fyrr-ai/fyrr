@@ -68,7 +68,7 @@ async fn identity_explain_agrees_with_fetch_on_storage() {
         "someone-else@example.test",
         1,
     );
-    std::fs::write(&observed, writer).unwrap();
+    std::fs::write(&observed, &writer).unwrap();
     let check = async |id: &str, reason: &str| {
         let (head, _) = artifact(&commit).await;
         let mut args = vec!["writer", "explain", "--person", person];
@@ -156,6 +156,9 @@ async fn identity_explain_agrees_with_fetch_on_storage() {
     publish(&commit);
     check("a", "no_source_readers").await;
     check("b", "not_in_group").await;
+    let (without_source, _) = writer.split_once("[[sources]]\nid='incremental'").unwrap();
+    std::fs::write(&observed, without_source).unwrap();
+    check("a", "unknown").await;
 
     // A closed write API has no permissions sync to fill in omitted readers.
     let (api, root, writer) = super::write_service::started("").await;
