@@ -567,7 +567,7 @@ class GitHub(Connector[Settings, Scope]):
             for root in self.known:
                 if root in roots:
                     continue
-                if repo_id not in self.explicit and root.startswith(file_prefix):
+                if root.startswith(file_prefix):
                     self._gone.add(root)
                     continue
                 # A missing conversation still needs confirmation from GitHub.
@@ -578,10 +578,7 @@ class GitHub(Connector[Settings, Scope]):
                     (ref.kind == FeedKind.ISSUE and item.issues)
                     or (ref.kind == FeedKind.PR and item.pull_requests)
                 ):
-                    if item.id not in self.explicit or (
-                        ref.kind == FeedKind.ISSUE and repo.issues_disabled
-                    ):
-                        self._gone.add(root)
+                    self._gone.add(root)
                     continue
                 if ref.number in pulls or conversation.find(self, repo, ref):
                     roots.add(root)
