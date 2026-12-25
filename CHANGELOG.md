@@ -42,8 +42,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `conditional_put_unsupported`.
 - The [Slack connector](docs/connectors/slack.md#documents) shows the names of public
   channels in mentions, also of those outside the source. Other channels read `#channel`,
-  unless a source with `fixed` rights includes them. Published messages follow within a
-  round of about 12 hours.
+  unless a source with `fixed` rights includes them. Published messages follow within one
+  round, which takes about 12 hours and longer in a large workspace. A document in
+  quarantine keeps its published text.
 - If a scan fails, `writer sync` keeps the documents already read and
   checked, even when they fill only part of a batch. This applies to
   snapshot connectors such as web, S3 and SMB, to local files, GitHub,

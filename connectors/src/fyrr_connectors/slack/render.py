@@ -52,14 +52,16 @@ def date(value):
 
 
 def mentions(body, users, channels):
-    body = text(body, UNIT)
+    raw = body = text(body, UNIT)
     body = re.sub(r"<@([UW][A-Z0-9]+)(?:\|[^>]+)?>", lambda m: "@" + (users(m[1]) or m[1]), body)
     # The name comes from `channels` only, never from the label in the text.
     body = re.sub(
         r"<#([CG][A-Z0-9]+)(?:\|[^>]*)?>", lambda m: "#" + channels.get(m[1], "channel"), body
     )
-    body = re.sub(r"<([^<>]+)\|([^<>]+)>", r"\2 (\1)", body)
-    return text(html.unescape(body), UNIT)
+    body = html.unescape(re.sub(r"<([^<>]+)\|([^<>]+)>", r"\2 (\1)", body))
+    if channels and len(body.encode()) > UNIT:
+        return mentions(raw, users, {})  # Channel names must not make a message too long.
+    return text(body, UNIT)
 
 
 @dataclass(frozen=True)
