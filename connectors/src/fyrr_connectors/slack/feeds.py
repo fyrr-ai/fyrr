@@ -145,6 +145,8 @@ class ChannelCursor:
     empty: bool = False
     #: Already finished this rotation, even if another channel times out.
     rotated: bool = False
+    #: Next thread in the bounded check before the first window.
+    early_offset: int = 0
 
     def until(self, clock):
         """The same with no time of a run after `clock`, as Slack's can be behind that of the last
@@ -169,6 +171,8 @@ class Cursor:
     after: str = ""
     #: Last nonempty channel checked before its earliest published window.
     early: str = ""
+    #: The last checkpoint used one lower bound for all early checks.
+    shared_clocks: bool = False
 
     @classmethod
     def decode(cls, text, scope, workspace=""):
@@ -205,7 +209,7 @@ class Cursor:
             if "packed" in body:
                 if "channels" in body:
                     raise ValueError
-                body["channels"] = _unpack(body.pop("packed"))
+                body["channels"], result.shared_clocks = _unpack(body.pop("packed"))
             if (
                 set(body) | {"seen"} != {"v", "scope", "channels", "seen"}
                 or not isinstance(body.get("seen", ""), str)
@@ -229,6 +233,9 @@ class Cursor:
                     ):
                         raise ValueError
                 if any(type(value.get(k, False)) is not bool for k in ("empty", "rotated")):
+                    raise ValueError
+                offset = value.get("early_offset", 0)
+                if type(offset) is not int or not 0 <= offset < 1_000_000:
                     raise ValueError
                 anchors = value.get("anchors", [])
                 if not isinstance(anchors, list) or len(anchors) > PER_CHANNEL_ANCHORS:
@@ -299,7 +306,8 @@ class Cursor:
             channels[key] = {
                 name: held
                 for name, held in part.items()
-                if held or name not in ("anchors", "look", "sweeps", "empty", "rotated")
+                if held
+                or name not in ("anchors", "look", "sweeps", "empty", "rotated", "early_offset")
             }
         body = {"v": 1, "scope": self.scope, "channels": channels}
         if self.early:
@@ -343,7 +351,13 @@ def _pack(channels):
         channels.items(), key=lambda item: (item[1].rotated, bool(item[1].step), item[0])
     ):
         n = int(("1" if key[0] == "C" else "2") + key[1:], 36)
-        for stamp in (place.since, place.windows, place.threads):
+        # A completed read ends at Slack's Date header (whole seconds).
+        # Use the six free digits for the early check. A partial read needs
+        # the full message timestamp to resume inside a window.
+        since = place.since
+        if not short and len(place.look) != 2:
+            since = since // 1_000_000 * 1_000_000 + place.early_offset
+        for stamp in (since, place.windows, place.threads):
             n = n * 10**18 + stamp
         raw.extend((n * 6 + len(place.look) * 2 + place.empty).to_bytes(30 if short else 43, "big"))
         if short:
@@ -378,6 +392,7 @@ def _unpack(text):
         n, threads = divmod(n, 10**18)
         n, windows = divmod(n, 10**18)
         n, since = divmod(n, 10**18)
+        early_offset = since % 1_000_000 if not short and flags // 2 != 2 else 0
         suffix = ""
         while n >= 36:
             n, digit = divmod(n, 36)
@@ -389,7 +404,8 @@ def _unpack(text):
             raise ValueError
         channels[key] = asdict(
             ChannelCursor(
-                since=since,
+                since=since - early_offset,
+                early_offset=early_offset,
                 windows=windows,
                 threads=threads,
                 empty=bool(flags % 2),
@@ -400,7 +416,7 @@ def _unpack(text):
                 sweeps=[min(clocks[2:]), clocks[3]],
             )
         )
-    return channels
+    return channels, not short
 
 
 def rotation(values, marker, elapsed):

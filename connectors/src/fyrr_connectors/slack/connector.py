@@ -332,8 +332,7 @@ class Slack(Connector[Settings, Scope]):
             }
             spans.append((start, 3, end, partial(emptied, start, end, stamps)))
         changed = signs(messages)
-        due = {thread for _, thread in shown} - known_threads
-        due |= {thread for thread, sign in changed.items() if sign >= look}
+        due = {thread for thread, sign in changed.items() if sign >= look}
         saved = self.state.channels.get(channel.id)
         if (
             news
@@ -346,6 +345,9 @@ class Slack(Connector[Settings, Scope]):
             # Its position is durable even without a published revision.
             marker = (found.get(saved.threads, saved.threads), saved.threads)
             due = {stamp for stamp in due if (found[stamp], stamp) > marker}
+        # A first reply can move a message out of its window behind the
+        # saved marker. Publish the thread before rebuilding that window.
+        due |= {thread for _, thread in shown} - known_threads
         rest = changed.keys() - due
         open_ones = {m.ts for m in messages if m.ts in rest - known_threads and self._answered(m)}
         again = rest & known_threads
@@ -540,13 +542,21 @@ class Slack(Connector[Settings, Scope]):
         due = sorted(
             (sign, thread) for thread, sign in unread.items() if sign >= place.start - OVERLAP
         )
+        # Packed clocks can rewind start. Take turns through a long list
+        # without advancing start past a thread that has yet to be read.
+        if self.state.shared_clocks and len(due) > AGAIN:
+            offset = place.early_offset if place.early_offset < len(due) else 0
+            for index, (_, thread) in enumerate(due[offset : offset + AGAIN], offset + 1):
+                place = replace(place, early_offset=index)
+                yield from self._read(channel, hand, [thread], place)
+            return
         begun = place.sweeps[1]
         # In the order of the changes: a run that is stopped, or has enough, is at the last one.
         for sign, thread in due[:AGAIN]:
             place = replace(place, start=min(sign + OVERLAP, begun))
             yield from self._read(channel, hand, [thread], place)
         if len(due) <= AGAIN:
-            place = replace(place, start=begun)
+            place = replace(place, start=begun, early_offset=0)
             rest = unread.keys() - {thread for _, thread in due}
             quiet = sorted(m.ts for m in messages if m.ts in rest and self._answered(m))
             if channel.id in self.blank:
@@ -724,9 +734,14 @@ class Slack(Connector[Settings, Scope]):
                     self.state.after = channel.id
                     if len(place.look) == 2 and ":thread:" in change.root_id:
                         saved = self.state.channels.get(channel.id)
+                        # The newest window can begin before the usual overlap.
+                        # Keep its edge until we finish the first part.
+                        since = saved.since if saved else 0
+                        if saved and len(saved.look) != 2:
+                            since = min(since, self.edges[channel.id] + OVERLAP)
                         self.state.channels[channel.id] = replace(
                             place,
-                            since=saved.since if saved else 0,
+                            since=since,
                             empty=channel.id not in self.filled,
                             threads=int(change.root_id.rsplit(":", 1)[1]),
                         )

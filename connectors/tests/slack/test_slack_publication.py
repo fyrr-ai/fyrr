@@ -711,6 +711,36 @@ def test_a_timeout_inside_one_window_still_gives_the_next_channel_a_turn(
         assert len(slack_index.published) == 361
 
 
+@pytest.mark.parametrize("age", [0, 10])
+def test_resuming_the_newest_window_keeps_messages_and_reads_all_replies(
+    slack, slack_index, sync, age
+):
+    for n in range(2, 66):
+        slack.channel(f"C{n:03}", f"room-{n}")
+    slack.post(text="Earlier conversation")
+    slack.post(text="Beginning of window", seconds=400)
+    first = slack.post(text="Keep me visible")["ts"]
+    parents = []
+    for _ in range(60):
+        parent = slack.post()["ts"]
+        parents.append(parent)
+        slack.post(thread=parent)
+    slack.post(text="End of window")
+    slack.clock += age * HOUR
+    slack_index.sync()
+    for parent in parents:
+        slack.post(thread=parent, text="New reply")
+    assert sync(slack_index, 97) is None
+    if not age:
+        # The new thread sorts before the last one saved in the interrupted batch.
+        slack.post(thread=first)
+    slack_index.limits = replace(slack_index.limits, max_rows=1)
+    for batch in slack_index.run(cursor=slack_index.cursor):
+        slack_index.apply(batch)
+        assert "Keep me visible" in str(slack_index.published)
+    assert sum("New reply" in str(doc) for doc in slack_index.published.values()) == 60
+
+
 @pytest.mark.parametrize("width", [11, 32])
 def test_an_interrupted_packed_rotation_finishes_after_an_outage(
     slack, slack_index, sync, monkeypatch, width
@@ -760,7 +790,9 @@ def test_packed_channels_rotate_early_replies_and_only_reread_due_threads(
     slack, slack_index, monkeypatch
 ):
     parents = {}
-    for n, key in enumerate(rooms(slack, 32)):
+    *channels, alerts = rooms(slack, 32)
+    bots = [slack.post(alerts, bot=True)["ts"] for _ in range(101)]
+    for n, key in enumerate(channels):
         parents[key] = slack.post(key, bot=True)["ts"]
         talk(slack, key, 8 if n < 30 else 1)
     slack.clock += 24 * HOUR
@@ -775,6 +807,9 @@ def test_packed_channels_rotate_early_replies_and_only_reread_due_threads(
     slack.clock += 4 * HOUR
     slack_index.sync()
     slack.clock += 2 * HOUR
+    for parent in bots[:-1]:
+        slack.post(alerts, thread=parent, bot=True)
+    slack.post(alerts, thread=bots[-1], text="Human after 100 bots")
     for key in sorted(parents)[:4]:
         slack.post(key, thread=parents[key])
     for turn, key in enumerate(sorted(parents)[:4]):
@@ -784,5 +819,8 @@ def test_packed_channels_rotate_early_replies_and_only_reread_due_threads(
         assert len(slack_index.cursor.encode()) <= 16384
         assert '"packed"' in slack_index.cursor
         if turn:
+            assert (
+                f"slack:T001:{alerts}:thread:{bots[-1].replace('.', '')}" in slack_index.published
+            )
             assert len(slack.requests) < 2600
         assert f"slack:T001:{key}:thread:{parents[key].replace('.', '')}" in slack_index.published
