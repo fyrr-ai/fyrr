@@ -53,16 +53,15 @@ class File(Document):
         change = self._upsert(f"{FILE_FORMAT}:{self.text}", readers, limit)
         return replace(change, sections=[Section(text="")])
 
-    def materialize(self, change: Upsert, limit: int) -> Upsert:
+    def materialize(self, change: Upsert, limit: int) -> Upsert | None:
         try:
             data = _raw(self.api, f"{self.repository}/blobs/{self.text}/raw", limit)
             if _blob_id(data, len(self.text)) != self.text:
                 raise ValueError("gitlab_blob_invalid")
             source = data.decode()
             if "\0" not in source:
-                sections = file_sections(self.title, source)
-                if sections and sum(len(section.text.encode()) for section in sections) <= limit:
-                    return replace(change, sections=sections)
+                sections = file_sections(self.title, source, limit)
+                return replace(change, sections=sections) if sections else None
         except (OverflowError, UnicodeDecodeError):
             pass
         return replace(

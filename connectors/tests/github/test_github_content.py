@@ -82,9 +82,12 @@ def test_comments_name_their_author_and_association(github, index):
 def test_force_push_old_commit_and_file_delete(github, index):
     old = github.branch(1, {"old.md": "Old prose."})
     before = index.sync()
-    github.branch(1, {"new.md": "New prose."})
+    files = {"..md": "Root.", "dir/..md": "Nested.", "new.md": "New prose."}
+    github.branch(1, files)
     changed = index.sync()
-    assert any(change["op"] == "delete" for change in changed.values())
+    assert changed[file_root("old.md")]["op"] == "delete"
+    for path, body in files.items():
+        assert changed[file_root(path)]["sections"][0]["text"] == f"{path}\n\n{body}"
     github.heads[1, "main"] = old
     reverted = index.sync()
     assert set(index.published) == set(before)
@@ -347,12 +350,17 @@ def test_title_counts_toward_the_document_limit(github, index):
     index.limits = replace(index.limits, document_max_bytes=64)
     github.topic(number=1, title="t" * 31, body="b" * 31)
     github.topic(number=2, title="t" * 30, body="b" * 40)
+    github.branch(1, {"near.md": "Ž" * 26 + "\n## Detail"})
     changes = index.sync()
     # 31 + 2 + 31 bytes is exactly the limit and is kept.
     assert (
         changes["github:repo:1:issue:101:1"]["sections"][0]["text"] == "t" * 31 + "\n\n" + "b" * 31
     )
     assert changes["github:repo:1:issue:102:2"]["sections"] == [{"text": "\0"}]
+    # The optional path must fit alongside every section.
+    sections = changes[file_root("near.md")]["sections"]
+    assert [s["text"] for s in sections] == ["Ž" * 26, "## Detail"]
+    assert file_root("near.md") not in index.sync()
 
 
 def test_title_counts_while_comment_pages_are_read(github, index):
@@ -417,9 +425,17 @@ def test_display_values_are_fitted_and_the_sync_continues(github, index, fields,
 
 
 def test_markdown_headings_are_fitted(github, index):
+    distinct = {
+        "Füße.md": "# FÜSSE",
+        "Straßenbahn.md": "# STRASSENBAHN",
+        "Über.md": '---\ntitle: "\\u00dcber"\n---\nBody.',
+        "Kočka.md": '---\ntitle: "Ko\\u010dka"\n---\nBody.',
+        "Escaped.md": '---\ntitle: "\\u0045scaped"\n---\nBody.',
+    }
     github.branch(
         1,
         {
+            **distinct,
             "a.md": "Intro.\n#\n# Ta\tb\x01c\n# Title\nEnd.",
             "title.md": "\n# Title\n\nBody\n",
             "text.markdown": "\n# Přehled\n\nText\n",
@@ -431,6 +447,8 @@ def test_markdown_headings_are_fitted(github, index):
         },
     )
     changes = index.sync()
+    for path, body in distinct.items():
+        assert changes[file_root(path)]["sections"][0]["text"] == f"{path}\n\n{body}"
     for path, title, body in (("title.md", "Title", "Body"), ("text.markdown", "Přehled", "Text")):
         (section,) = index.published[file_root(path)]["sections"]
         prefix = "" if path == "title.md" else f"{path}\n\n"

@@ -116,7 +116,8 @@ exclude = ["acme/sandbox", "acme/archive-*"]
 - **Find a file by its path (needs v0.3.0).** A search for `acme framework agreement`
   finds `docs/acme-framework-agreement.md` even if those words appear nowhere in
   the file. The path starts the first section. If a Markdown title or first line
-  already gives the file name, fyrr adds only the missing directory.
+  already gives the file name, fyrr adds only the missing directory. If the path
+  would exceed `writer.document_max_bytes`, fyrr keeps the file text without it.
 - **A file links to the commit** at which it was read.
 - **Archived repositories** are read like any other.
 

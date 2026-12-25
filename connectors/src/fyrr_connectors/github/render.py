@@ -191,17 +191,17 @@ def _path_prefix(path: PurePosixPath, title: str | None, first_line: str) -> str
     """Keep the directory searchable when Markdown already names the file."""
 
     def words(value: str) -> str:
-        return re.sub(r"[\s_-]+", " ", value.casefold()).strip()
+        return re.sub(r"[\s_-]+", " ", value.lower()).strip()
 
     labels = {words(title or ""), words(first_line)} - {""}
-    if words(str(path)) in labels or words(str(path.with_suffix(""))) in labels:
+    if words(str(path)) in labels or words(str(path).removesuffix(path.suffix)) in labels:
         return ""
     if words(path.name) in labels or words(path.stem) in labels:
         return str(path.parent)
     return str(path)
 
 
-def file_sections(path: str, source: str) -> list[Section]:
+def file_sections(path: str, source: str, limit: int) -> list[Section]:
     sections: list[Section] = []
     buffer: list[str] = []
     start = 1
@@ -209,7 +209,14 @@ def file_sections(path: str, source: str) -> list[Section]:
     name = PurePosixPath(path)
     split = name.suffix.lower() in MARKDOWN
     lines = source.removeprefix("\ufeff").splitlines()
-    document_title, body_start = _frontmatter(lines) if split else (None, 0)
+    document_title, body_start = _frontmatter(lines)[:2] if split else (None, 0)
+    # Search sees the YAML as written, not the decoded value of an escape.
+    if document_title and not any(
+        document_title in line.partition(":")[2]
+        for line in lines[1:body_start]
+        if line.startswith("title")
+    ):
+        document_title = None
     first_line = ""
 
     def flush() -> None:
@@ -236,11 +243,12 @@ def file_sections(path: str, source: str) -> list[Section]:
             start, heading = ordinal, line.lstrip("# ")[:512]
         buffer.append(line)
     flush()
-    if sections:
-        prefix = _path_prefix(name, document_title, first_line) if split else path
-        if prefix:
-            first = sections[0]
-            sections[0] = replace(first, text=f"{prefix}\n\n{first.text}")
+    if not sections:
+        return []
+    prefix = _path_prefix(name, document_title, first_line) if split else path
+    if prefix and len(prefix.encode()) + 2 + sum(len(s.text.encode()) for s in sections) <= limit:
+        first = sections[0]
+        sections[0] = replace(first, text=f"{prefix}\n\n{first.text}")
     return sections
 
 
@@ -251,7 +259,7 @@ def file(
         source = text(data.decode("utf-8"), limit)
     except UnicodeError:
         raise InvalidDocument from None
-    sections = file_sections(ref.path, source)
+    sections = file_sections(ref.path, source, limit)
     facts = commit.get("commit") if isinstance(commit, dict) else None
     author = facts.get("author") if isinstance(facts, dict) else None
     committer = facts.get("committer") if isinstance(facts, dict) else None

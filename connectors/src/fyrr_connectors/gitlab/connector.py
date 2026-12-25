@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 from .. import _http
 from .._snapshot import Document, Grant, SyncedSnapshot
 from .._snapshot_http import client
-from ..arrow import Upsert
+from ..arrow import Delete, Upsert
 from ..validate import MAX_METADATA_VALUE_BYTES, check_text
 from .config import Scope, Settings
 from .tree import File, files, tree_path
@@ -158,12 +158,25 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
                     yield from files(client, info, name, scope, self._items)
 
     def _upserts(self, known: dict[str, str], seen: set[str]) -> Iterator[Upsert]:
+        self._blank: set[str] = set()
         for doc in self._scan(seen):
             change = self._document_change(doc)
-            if known.get(doc.root_id) != change.source_revision:
-                if isinstance(doc, File):
-                    change = doc.materialize(change, self.context.limits.document_max_bytes)
-                yield change
+            if known.get(doc.root_id) == change.source_revision:
+                continue
+            if isinstance(doc, File):
+                rendered = doc.materialize(change, self.context.limits.document_max_bytes)
+                if rendered is None:
+                    if doc.root_id in known:
+                        self._blank.add(doc.root_id)
+                    continue
+                change = rendered
+            yield change
+
+    def _deletes(self, known: dict[str, str], seen: set[str]) -> Iterator[Delete]:
+        # A verified blank blob is a replacement, not a missing path. Wait for a complete scan.
+        for root in self._deletable(self._blank):
+            yield Delete(root_id=root)
+        yield from super()._deletes(known, seen)
 
     def _items(self, client, path: str, **params: str) -> Iterator[dict]:
         params["per_page"] = str(PER_PAGE)

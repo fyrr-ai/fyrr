@@ -782,10 +782,11 @@ def test_named_branch_code_and_bounds(api):
         limits=replace(testkit.DEFAULT_LIMITS, document_max_bytes=64),
     )
     [batch] = result.record_batches
-    blank, at_limit, large, code = batch.to_pylist()[2:]
-    for rejected in (blank, at_limit, large):
-        assert rejected["sections"][0]["text"] == "\0"
-        assert rejected["source_revision"].startswith("bad:")
+    at_limit, large, code = batch.to_pylist()[2:]
+    assert at_limit["sections"][0]["text"] == "Ž" * 32
+    assert not at_limit["source_revision"].startswith("bad:")
+    assert large["sections"][0]["text"] == "\0"
+    assert large["source_revision"].startswith("bad:")
     assert code["readers"] == ["grp:testkit"]
     assert [s["text"] for s in code["sections"]] == ["main.py\n\n# one\n# two"]
     assert code["source_uri"].endswith("/-/blob/" + quote(name) + "/main.py")
@@ -888,10 +889,18 @@ def test_partial_tree_or_blob_never_deletes(api):
         with pytest.raises(ValueError, match="gitlab_"):
             next(synced(settings, known, scope).content(batch.cursor))
     changed = blob(respond, "guide.md", "revised")
-    respond("repository/tree", [changed])
+    blank = blob(respond, "second.md", "\ufeff")
+    respond("repository/tree", [blank, changed])
     respond(f"repository/blobs/{changed['id']}/raw", b"rev", page=None)
     with pytest.raises(ValueError, match="gitlab_blob_invalid"):
-        next(synced(settings, known, scope).content(batch.cursor))
+        for partial in synced(settings, known, scope).content(batch.cursor):
+            assert all(row["op"] == "upsert" for row in partial.changes.to_pylist())
+
+    respond("repository/tree", [blank, blob(respond, "guide.md", "\ufeff \n\t")])
+    [removed] = synced(settings, known, scope).content(batch.cursor)
+    assert {row["root_id"]: row["op"] for row in removed.changes.to_pylist()} == {
+        root: "delete" for root in known if ":file:" in root
+    }
 
 
 if __name__ == "__main__":
