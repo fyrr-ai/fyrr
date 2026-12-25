@@ -9,7 +9,7 @@ from urllib.parse import quote, unquote
 from xml.etree.ElementTree import Element
 
 from .. import _http
-from .._delegated import DelegatedSnapshot, ProfileDeniedError
+from .._delegated import FILE_SCAN_FAILURES, DelegatedSnapshot
 from .._files import FORMATS, require_documents
 from .._profiles import Principal
 from .._snapshot import File
@@ -58,8 +58,8 @@ def _properties(response: Element) -> dict[str, Element]:
             raise ValueError("nextcloud_propstat_invalid")
         status = _text(fields[_D + "status"])
         props = _children(fields[_D + "prop"])
-        if status == "HTTP/1.1 403 Forbidden":
-            raise ProfileDeniedError("nextcloud_propstat_failed", 403)
+        if status.startswith(("HTTP/1.1 5", "HTTP/1.1 429 ", "HTTP/1.1 408 ")):
+            raise ValueError("nextcloud_listing_incomplete")
         if status == "HTTP/1.1 200 OK" and props and not good:
             good = props
         elif (
@@ -95,8 +95,10 @@ def _request(api, method, path, *, _retry, **kwargs):
     with api.session.request(
         method, api.origin + path, timeout=(10, 30), stream=True, allow_redirects=False, **kwargs
     ) as response:
-        if response.status_code in (401, 403, 404):
-            raise ProfileDeniedError("http_failure", response.status_code)
+        if response.status_code == 408:
+            raise ValueError("transport_failure")
+        if response.status_code == 206:
+            raise ValueError("nextcloud_partial_response")
         if _retry.policy.retryable(response.status_code):
             return _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE)
         if response.status_code != (207 if method == "PROPFIND" else 200):
@@ -150,12 +152,11 @@ def _files(api, folder: str, scope: Scope, listed) -> list[tuple[str, str, str, 
             not re.fullmatch(r"[0-9]{8}[a-zA-Z0-9_-]{1,120}", identity)
             or not re.fullmatch(r'"[a-zA-Z0-9._-]{1,128}"', etag)
             or not re.fullmatch(r"[SRMGDNVWCK]+", permissions)
-            or identity in ids
-            or path.removesuffix("/") in paths
+            or "G" not in permissions
         ):
             raise ValueError("nextcloud_entry_invalid")
-        if "G" not in permissions:
-            raise ProfileDeniedError("nextcloud_entry_invalid", 403)
+        if identity in ids or path.removesuffix("/") in paths:
+            raise ValueError("nextcloud_listing_incomplete")
         ids.add(identity)
         paths.add(path.removesuffix("/"))
         if (
@@ -204,7 +205,16 @@ def _read(api, path: str, etag: str, size: int) -> bytes:
 class Nextcloud(DelegatedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
-    _denial = ProfileDeniedError
+    _scan_failures = FILE_SCAN_FAILURES | {
+        "nextcloud_doctype",
+        "nextcloud_xml_invalid",
+        "nextcloud_xml_limit",
+        "nextcloud_listing_invalid",
+        "nextcloud_listing_incomplete",
+        "nextcloud_response_invalid",
+        "nextcloud_partial_response",
+        "nextcloud_file_changed",
+    }
     _source_user: str | None = None
 
     def _delegate(self, profile: Principal) -> Self:

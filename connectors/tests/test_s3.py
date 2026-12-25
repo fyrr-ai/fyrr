@@ -271,7 +271,8 @@ def test_documents(s3, monkeypatch):
 def test_reader_revisions(s3, monkeypatch):
     _, replies, calls, settings = s3
     profiles = []
-    for user in ("alice", "bob"):
+
+    def add_profile(user):
         env = "TEST_S3_" + user.upper()
         monkeypatch.setenv(env, user)
         monkeypatch.setenv(env + "_SECRET", user + "-secret")
@@ -280,6 +281,9 @@ def test_reader_revisions(s3, monkeypatch):
                 user_id=user, access_key_id={"env": env}, secret_access_key={"env": env + "_SECRET"}
             )
         )
+
+    add_profile("alice")
+    add_profile("bob")
     source = dict(
         source_id="docs",
         provider="s3",
@@ -358,8 +362,13 @@ def test_reader_revisions(s3, monkeypatch):
             next(scan("new").permissions(None))
     with monkeypatch.context() as patch:
         patch.setattr(_http.time, "sleep", lambda wait: None)
-        for status, error in ((500, "transient_failure"), (429, "rate_header_invalid")):
-            replies["alice", GET] = (status, b"", {})
+        for status, headers, error in (
+            (500, {}, "transient_failure"),
+            (408, {}, "transport_failure"),
+            (429, {}, "rate_header_invalid"),
+            (429, {"Retry-After": "0"}, "rate_limited"),
+        ):
+            replies["alice", GET] = (status, b"", headers)
             with pytest.raises(ValueError, match=error):
                 next(scan("new").permissions(None))
     view("alice", "broken")
@@ -386,6 +395,18 @@ def test_reader_revisions(s3, monkeypatch):
     for _, headers in calls:
         is_primary = "Credential=synthetic-KEY/" in headers["Authorization"]
         assert ("X-Amz-Security-Token" in headers) == is_primary
+    # An expired session must not block another profile's revocation.
+    monkeypatch.setenv("TEST_S3_BOB_SESSION", "expired")
+    profiles[1]["session_token"] = {"env": "TEST_S3_BOB_SESSION"}
+    add_profile("carol")
+    for account in ("alice", "bob", "carol"):
+        view(account, "new")
+    assert all(len(grant.readers) == 3 for grant in next(scan("new").permissions(None)).documents)
+    replies["bob", LIST] = (400, b"<Error><Code>ExpiredToken</Code></Error>", {})
+    replies["carol", GET] = (403, b"", {})
+    [batch] = scan("new").permissions(None)
+    assert [grant.readers for grant in batch.documents] == [("usr:profile:docs:alice",)] * 2
+
     view(primary, "broken")
     with pytest.raises(ValueError, match="s3_xml_invalid"):
         next(scan("new").permissions(None))

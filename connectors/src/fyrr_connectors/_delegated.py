@@ -27,18 +27,23 @@ def anonymous_access(source: SyncedSnapshot) -> dict[str, Grant]:
     return {root: Grant(revision, readers) for root, revision in visible.items()}
 
 
-class ProfileDeniedError(ValueError):
-    """The service explicitly refused a read or hid the resource."""
-
-    def __init__(self, code: str, status: int):
-        super().__init__(code)
-        self.status = status
+# A profile can exhaust the download budget or hit an outage even when the
+# primary account only needs the listing. Neither result proves a revocation.
+FILE_SCAN_FAILURES = frozenset(
+    {
+        "invalid_page",
+        "invalid_snapshot",
+        "response_limit",
+        "transport_failure",
+        "transient_failure",
+        "rate_header_invalid",
+        "rate_limited",
+    }
+)
 
 
 class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
-    # Sources whose primary walk skips downloads must distinguish an explicit
-    # denial from a failed scan. Only a profile may see an outage or hit a cap.
-    _denial: type[ValueError] = ValueError
+    _scan_failures: frozenset[str] = frozenset()
 
     def _delegate(self, profile: Principal) -> Self:
         primary = self.context.settings
@@ -112,7 +117,10 @@ class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
         for profile in configured:
             try:
                 visible = self._visible(profile, current)
-            except self._denial:
+            except ValueError as error:
+                if str(error) in self._scan_failures:
+                    raise
+                # Bad credentials or an unusable personal path exclude only this reader.
                 continue
             reader = self._reader(profile)
             for root in visible:

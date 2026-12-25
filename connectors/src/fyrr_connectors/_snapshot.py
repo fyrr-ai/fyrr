@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import KW_ONLY, asdict, dataclass, fields, replace
 from datetime import datetime
 from time import monotonic
+from typing import Protocol, overload
 from uuid import uuid4
 
 from .arrow import Delete, Metadata, Section, Upsert, _instant
@@ -165,6 +166,10 @@ class File(_Entry):
         return replace(change, source_revision=self.revision(data, readers, limits))
 
 
+class _DocumentSource(Protocol):
+    def documents(self) -> Iterator[Document]: ...
+
+
 class Snapshot(Connector[SettingsT, ScopeT]):
     """Every retry scans from the start against the writer's durable revisions."""
 
@@ -188,6 +193,12 @@ class Snapshot(Connector[SettingsT, ScopeT]):
 
     def documents(self) -> Iterator[Document | File]:
         raise NotImplementedError
+
+    @overload
+    def _scan(self: _DocumentSource, seen: set[str]) -> Iterator[Document]: ...
+
+    @overload
+    def _scan(self, seen: set[str]) -> Iterator[Document | File]: ...
 
     def _scan(self, seen: set[str]) -> Iterator[Document | File]:
         if self.context.permissions != "fixed" and not (
@@ -231,6 +242,12 @@ class Snapshot(Connector[SettingsT, ScopeT]):
 
     def _unchanged(self, doc: File, known: dict[str, str]) -> bool:
         return doc.matches(known.get(doc.root_id, ""), self._fixed_readers, self.context.limits)
+
+    @overload
+    def _document_change(self, doc: Document, *, legacy: bool = False) -> Upsert: ...
+
+    @overload
+    def _document_change(self, doc: File, *, legacy: bool = False) -> Upsert | None: ...
 
     def _document_change(self, doc: Document | File, *, legacy: bool = False) -> Upsert | None:
         if isinstance(doc, File):

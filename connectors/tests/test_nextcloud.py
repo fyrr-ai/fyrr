@@ -2,6 +2,7 @@
 
 import sys
 from base64 import b64encode
+from contextlib import contextmanager
 from dataclasses import asdict
 from itertools import product
 from urllib.parse import quote
@@ -53,9 +54,19 @@ FILE = response(PATH, 2)
 CHILDREN = FILE + response(BASE + "skip.pdf", 3) + response(BASE + "sub.txt/", 4, (1, 0))
 
 
+def bad_path(listing):
+    return dict(listing, entries=listing["entries"].replace(PATH, BASE + "bad%5Cname.md"))
+
+
 @pytest.fixture
 def dav(monkeypatch):
     monkeypatch.setenv("FYRR_TEST_NEXTCLOUD", "synthetic")
+    with _dav() as fixture:
+        yield fixture
+
+
+@contextmanager
+def _dav():
     calls = []
     listing: dict = {"status": 207, "entries": ROOT + CHILDREN, "headers": {}}
     download: dict = {"status": 200, "body": BODY, "headers": {"ETag": ETAG}}
@@ -391,6 +402,15 @@ def test_shared_file_at_reader_path(dav, monkeypatch):
     views["bob"] = (listing, dict(download, status=403))
     assert next(scan("old").permissions(None)).documents[0].readers == ("usr:profile:docs:eve",)
 
+    # A bad path in Bob's folder must not prevent revoking Eve's share.
+    views["bob"] = (bad_path(listing), download)
+    [grant] = next(scan("old").permissions(None)).documents
+    assert grant.readers == ("usr:profile:docs:eve",)
+    views["eve"] = states["denied"]
+    [grant] = next(scan("old").permissions(None)).documents
+    assert not grant.readers
+
+    views["eve"] = states["old"]
     views["bob"] = states["different"]
     calls.clear()
     [grant] = next(scan("old").permissions(None)).documents
@@ -417,11 +437,15 @@ def test_shared_file_at_reader_path(dav, monkeypatch):
         assert auth == "Basic " + b64encode(f"{user}:{password}".encode()).decode()
     views.update(bob=states["new"], eve=states["denied"])
     assert [user.id for user in next(scan("new").members(None)).users] == ["profile:docs:bob"]
-    partial = (dict(listing, entries=ROOT + FILE), download)
-    views["eve"] = partial
-    with pytest.raises(ValueError, match="nextcloud_listing_incomplete"):
-        next(scan("new").permissions(None))
-    views["alice"] = partial
+    for entries in (
+        ROOT + FILE,
+        listing["entries"].replace("00000002demo", "00000003demo"),
+        listing["entries"].replace("404 Not Found", "500 Server Error"),
+    ):
+        views["eve"] = (dict(listing, entries=entries), download)
+        with pytest.raises(ValueError, match="nextcloud_listing_incomplete"):
+            next(scan("new").permissions(None))
+    views["alice"] = (dict(listing, entries=ROOT + FILE), download)
     with pytest.raises(ValueError, match="nextcloud_listing_incomplete"):
         next(scan("new").permissions(None))
     calls.clear()
@@ -488,3 +512,14 @@ def test_resume_past_request_limit(dav, monkeypatch):
     assert len(known) == len(reads) == _http.MAX_PAGES - 1
     sync()
     assert len(known) == len(set(reads)) == len(reads) == count
+
+
+if __name__ == "__main__":
+    # A bad personal path and an independent share removal for scripts/diff-vs-main.
+    import json
+
+    with _dav() as (_, _, listing, download, settings, views):
+        views["bob"] = (bad_path(listing), download)
+        views["eve"] = (dict(listing, status=404), download)
+        print(json.dumps({"endpoint": settings["api_endpoint"]}), flush=True)
+        sys.stdin.read()
