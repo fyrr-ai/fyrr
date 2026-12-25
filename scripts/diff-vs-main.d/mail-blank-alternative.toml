@@ -1,0 +1,48 @@
+# One nested alternative has a blank plain part. Only that document changes.
+storage = ["local"]
+
+[fixture]
+documents = 2
+env = { FYRR_GMAIL_TOKEN = "test-token" }
+
+[fixture.fake]
+script = "test_gmail.py"
+source = """
+[[sources]]
+id = "mail"
+type = "gmail"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+access_token = { env = "FYRR_GMAIL_TOKEN" }
+api_endpoint = "{endpoint}"
+[sources.scope]
+account = "ops@example.org"
+label_id = "Label_123"
+"""
+
+[[step]]
+name = "read the label"
+run = ["writer", "sync", "mail", "--kind", "content"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "publish the messages"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "read the same label again"
+run = ["writer", "sync", "mail", "--kind", "content"]
+want = 0
+snapshot = false
+
+[[expect]]
+match = '^read the label \| report\[0\]: (.*"text_bytes": )42(.*"text_bytes": )42(.*) -> (?:\1)47(?:\2)47\3$'
+why = "The six UTF-8 bytes of the HTML text replace one space."
+
+[[expect]]
+match = '^publish the messages \| state\.rows\.mail/gmail:ops@example\.org:ca11: .* 018ba294d1ba"\] -> .* 423163e7e1fb"\]$'
+why = "Only the message with the blank plain alternative gets new text and a new revision."

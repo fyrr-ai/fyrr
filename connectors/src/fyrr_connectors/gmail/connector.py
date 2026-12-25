@@ -7,8 +7,8 @@ from datetime import UTC, datetime, timedelta
 from email.message import Message
 from urllib.parse import quote
 
+from .. import _mail
 from .._delegated import DelegatedSnapshot
-from .._html import text
 from .._http import entries
 from .._snapshot import Document
 from .._snapshot_http import client
@@ -31,7 +31,7 @@ def _headers(part: dict) -> Message:
     return headers
 
 
-def _body(part: dict, headers: Message) -> tuple[str, dict] | None:
+def _body(part: dict, headers: Message) -> _mail.Body:
     """Choose one inline representation. Never descend into attached messages."""
     body = part.get("body", {})
     if not isinstance(body, dict) or not isinstance(part.get("filename", ""), str):
@@ -45,27 +45,21 @@ def _body(part: dict, headers: Message) -> tuple[str, dict] | None:
             for value in headers.get_all("Content-Disposition", [])
         )
     ):
-        return None
+        return ""
     kind = part.get("mimeType")
     if not isinstance(kind, str):
         raise ValueError("gmail_part_invalid")
     kind = kind.lower()
     if kind.startswith("multipart/"):
-        fallback = None
-        for child in entries(part.get("parts"), ValueError("gmail_part_invalid")):
-            candidate = _body(child, _headers(child))
-            if candidate:
-                if kind != "multipart/alternative" or candidate[0] == "text/plain":
-                    return candidate
-                fallback = candidate
-        return fallback
+        children = entries(part.get("parts"), ValueError("gmail_part_invalid"))
+        return _mail.multipart(kind, (_body(child, _headers(child)) for child in children))
     if kind not in ("text/plain", "text/html"):
-        return None
+        return ""
     if type(body.get("size")) is not int:
         raise ValueError("gmail_body_invalid")
     if body["size"] == 0 and body.get("data", "") == "":
-        return None
-    return kind, body
+        return ""
+    return _mail.inline(kind, lambda: _decode(body))
 
 
 def _decode(body: dict) -> str:
@@ -101,13 +95,17 @@ def _message(item: dict, account: str) -> Document:
         raise ValueError("gmail_timestamp_invalid") from None
     headers = _headers(payload)
     subject = headers.get("Subject", "").strip()
-    selected = _body(payload, headers)
-    content = ""
-    if selected:
-        kind, body = selected
-        content = _decode(body)
-        if kind == "text/html":
-            content = text(content)
+    try:
+        content = _mail.content(_body(payload, headers))
+    except RecursionError:
+        # Keep the root in the scan and quarantine only this deeply nested message.
+        content = "\0"
+    return _document(account, identity, subject, content, updated)
+
+
+def _document(
+    account: str, identity: str, subject: str, content: str, updated: datetime | None
+) -> Document:
     return Document(
         root_id=f"gmail:{account}:{identity}",
         source_type="gmail-message",
@@ -176,7 +174,12 @@ class Gmail(DelegatedSnapshot[Settings, Scope]):
             if not _valid(info) or info.get("id") != label:
                 raise ValueError("gmail_label_mismatch")
             for identity in _ids(api, label):
-                item = api.get(f"{_USER}/messages/{identity}", params={"format": "full"})
+                try:
+                    item = api.get(f"{_USER}/messages/{identity}", params={"format": "full"})
+                except RecursionError:
+                    # The JSON decoder can reach its limit before we have MIME headers.
+                    yield _document(account, identity, "", "\0", None)
+                    continue
                 if not _valid(item) or item.get("id") != identity:
                     raise ValueError("gmail_message_mismatch")
                 labels = entries(item.get("labelIds"), ValueError("gmail_labels_invalid"), str)

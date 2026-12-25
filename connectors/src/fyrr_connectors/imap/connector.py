@@ -10,8 +10,8 @@ from email.parser import BytesParser
 from itertools import pairwise
 from urllib.parse import quote
 
+from .. import _mail
 from .._delegated import DelegatedSnapshot
-from .._html import text
 from .._snapshot import MAX_ENTRIES, Document
 from .config import Scope, Settings
 
@@ -86,28 +86,20 @@ def _fetch(client, uid: bytes) -> bytes | None:
     return raw
 
 
-def _body(part: MIMEPart) -> tuple[str, str] | None:
+def _body(part: MIMEPart) -> _mail.Body:
     if (
         len(part.get_all("Content-Type", [])) > 1
         or part.get_filename() is not None
         or len(part.get_all("Content-Disposition", [])) > 1
         or part.get_content_disposition() not in (None, "inline")
     ):
-        return None
+        return ""
     kind = part.get_content_type()
     if kind.startswith("multipart/"):
-        fallback = None
-        for child in part.iter_parts():
-            body = _body(child)
-            if body:
-                if kind != "multipart/alternative" or body[0] == "text/plain":
-                    return body
-                fallback = body
-        return fallback
+        return _mail.multipart(kind, (_body(child) for child in part.iter_parts()))
     if kind in ("text/plain", "text/html"):
-        value = part.get_content(errors="strict")
-        return kind, text(value) if kind == "text/html" else value
-    return None
+        return _mail.inline(kind, lambda: part.get_content(errors="strict"))
+    return ""
 
 
 def _render(raw: bytes) -> tuple[str, str]:
@@ -117,8 +109,7 @@ def _render(raw: bytes) -> tuple[str, str]:
     try:
         message = BytesParser(policy=policy.strict).parsebytes(raw)
         title = str(message.get("Subject", "")).strip() or "(No subject)"
-        body = _body(message)
-        content = body[1] if body else ""
+        content = _mail.content(_body(message))
         # Some codecs can produce lone surrogates even with strict decoding.
         title.encode("utf-8")
         content.encode("utf-8")

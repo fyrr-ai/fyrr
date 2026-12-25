@@ -41,9 +41,14 @@ Readers also get the replies and forwarded mail quoted in a message.
 
 ## Documents
 
-Each message is one document. It holds the subject, or `(No subject)`, and the text of the
-message. A message may have a plain and an HTML version: the plain one is read. Of several
-texts in a row, such as one before and one after an attachment, only the first is read.
+Each message is one document.
+It holds the subject, or `(No subject)`, and the message text. When the message
+has both plain text and HTML versions, fyrr prefers plain text. If the plain
+text is blank, fyrr reads the text from the HTML (needs v0.3.0).
+
+Of several parts in a row, fyrr reads the first with visible text. If all parts
+are blank, only the subject is indexed. The next content sync corrects messages
+already in the index without `--full`.
 
 | Field | Value |
 | --- | --- |
