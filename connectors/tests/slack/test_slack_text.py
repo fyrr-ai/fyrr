@@ -1,5 +1,7 @@
 """Window text rendered once, and what that changes."""
 
+import pytest
+
 from fyrr_connectors.connector import Limits
 
 
@@ -57,3 +59,67 @@ def test_a_thread_is_rendered_once_from_its_raw_messages(slack, slack_index):
         for section in change["sections"]
     ]
     assert texts == ["Parent &lt; p", "Reply &lt; r and @Fixture author"]
+
+
+@pytest.mark.parametrize(
+    "mode,types,home,public,private",
+    [
+        ("sync", ["public_channel", "private_channel"], "C001", "#nasazení", "#channel"),
+        ("fixed", ["public_channel", "private_channel"], "C001", "#nasazení", "#vedení"),
+        ("fixed", ["private_channel"], "C003", "#channel", "#vedení"),
+    ],
+    ids=["sync", "fixed", "private only"],
+)
+def test_a_channel_mention_shows_a_name_that_every_reader_may_see(
+    slack, slack_index, mode, types, home, public, private
+):
+    """A public channel's name comes from the workspace's list, in scope or not, or from the
+    channel itself if `include` has its ID. That of a private one shows only with `fixed`,
+    where the readers read every channel of the source."""
+    slack.channel("C002", "nasazení")
+    slack.channel("C003", "vedení", private=True)
+    slack.channel("C004", "rada", private=True)
+    slack_index.mode = mode
+    slack_index.scope = {"include": ["C001", "C003"], "channel_types": types}
+    text = "<#C001> <#C002> <#C002|old> <#C003> <#C003|vedení> <#C003|> <#C004|rada> <#C005|x>"
+    shown = f"#platform {public} {public} {private} {private} {private} #channel #channel"
+    parent = slack.post(home, text=text, reply_count=1)
+    slack.post(home, text=text, thread=parent["ts"])
+    slack.post(home, text=text, seconds=600)
+    slack_index.sync()
+    texts = [s["text"] for change in slack_index.published.values() for s in change["sections"]]
+    assert texts == [shown] * 3
+
+
+@pytest.mark.parametrize("change", ["private", "gone"])
+def test_a_channel_that_changed_since_the_list_was_read_is_not_named(slack, slack_index, change):
+    slack.channel("C002", "nasazení")
+    slack_index.mode = "sync"
+    slack.post("C002", text="Ahoj")
+    slack_index.sync()
+    slack.after(
+        lambda method, params: method == "conversations.list",
+        (lambda: slack.channels["C002"].update(is_private=True))
+        if change == "private"
+        else (lambda: slack.channels.pop("C002")),
+    )
+    slack.post(text="<#C002>")
+    slack_index.sync()
+    assert sorted(bodies(slack_index.published).split("\n")) == ["#channel", "Ahoj"]
+
+
+@pytest.mark.parametrize(
+    "person,channel", [("ž" * 14, "ř"), ("ž", "ř" * 60)], ids=["person", "channel"]
+)
+def test_names_do_not_make_a_message_too_long(slack, slack_index, person, channel):
+    """A message has at most 16 KiB. One that only the name of a person or of a channel would
+    make longer shows none, instead of going to quarantine."""
+    slack.user("U002", profile={"display_name": person})
+    slack.channel("C002", channel)
+    text = "<@U002> <#C002|x> ".ljust(16_384, "x")
+    parent = slack.post(text=text, reply_count=1)
+    slack.post(text=text, thread=parent["ts"])
+    slack.post(text=text, seconds=600)
+    slack_index.sync()
+    texts = [s["text"] for change in slack_index.published.values() for s in change["sections"]]
+    assert texts == ["@U002 #channel " + text.split()[2]] * 3

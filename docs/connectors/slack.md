@@ -79,8 +79,14 @@ A single message says little, so fyrr keeps related messages together:
   makes it too long.
 - **A thread** is its first message with all the replies.
 
-Every message has its author, its time and a link to it. Mentions show names. Messages such as
-"joined the channel" are left out.
+Every message has its author, its time and a link to it. Messages such as "joined the channel"
+are left out.
+
+Mentions of people show names. A mention of a channel shows its name if the channel is public and
+the connector lists or opens it, or if the source reads it with `fixed` rights. Every other mention
+of a channel reads `#channel` (needs v0.3.0). With `channel_types = ["private_channel"]` the
+connector does not list public channels. Each run reads the names again. If the names would make
+a message too long to index, it shows the IDs of people and `#channel` instead.
 
 | Field | Value |
 | --- | --- |
@@ -105,6 +111,7 @@ workspace.
 | A new reply to an older message | The round |
 | A recent message that was edited or deleted | The next content sync |
 | An older message that was edited or deleted | The round |
+| A mentioned channel that was renamed or made private | The round at the latest |
 | A reply that was edited or deleted | The next content sync for up to 100 of the newest threads that it comes across, the round for the others |
 | The first reply to a message that fyrr leaves out, such as one of a bot | Usually 6 to 12 hours. Only one more nonempty channel gets this check per run, so 300 can take over three days at 15-minute intervals. fyrr finds it only up to 10,000 messages before the oldest published conversation |
 | A conversation without any message left, or a thread whose first message is gone | The next complete listing, once a day by default |

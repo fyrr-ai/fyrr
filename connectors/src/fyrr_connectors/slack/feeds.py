@@ -82,9 +82,10 @@ def _named(scope):
 
 
 def catalog(client, scope, known_ids, seen):
-    """The channels in scope, and those that left it. `seen` holds the channels named by
-    ID that earlier runs opened, and gets those this one opens. Slack answers alike for a
-    deleted channel and for one the token never could open: only the first is skipped."""
+    """The channels in scope, those that left it, and the names of all public ones. `seen`
+    holds the channels named by ID that earlier runs opened, and gets those this one opens.
+    Slack answers alike for a deleted channel and for one the token never could open: only
+    the first is skipped."""
     listed = {}
     for entries in client.pages(
         "conversations.list",
@@ -102,12 +103,14 @@ def catalog(client, scope, known_ids, seen):
     found, gone = {}, set()
     for identity in sorted(candidates):
         try:
-            item = Channel.read(client, identity)
+            # The list can be older than the channel itself.
+            item = listed[identity] = Channel.read(client, identity)
         except ApiError as error:
             known = error.gone and identity in known_ids
             if not known and not (error.unknown and identity in seen):
                 raise
             item = None
+            listed.pop(identity, None)
             gone.add(identity)
         if identity in named:
             seen.add(identity)
@@ -115,7 +118,7 @@ def catalog(client, scope, known_ids, seen):
             found[identity] = item
     if len(found) > MAX_CHANNELS:
         raise ValueError("slack_scope_exceeds_300_channels_use_several_sources")
-    return found, gone
+    return found, gone, {key: item.name for key, item in listed.items() if not item.private}
 
 
 def encode_seen(workspace, seen):

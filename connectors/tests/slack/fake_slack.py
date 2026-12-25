@@ -180,7 +180,10 @@ class FakeSlack:
             hidden = "user_not_visible" if params.get("user") in self.users else "user_not_found"
             return {"ok": True, "user": user} if user else {"ok": False, "error": hidden}
         if method == "conversations.list":
-            return self._page(list(self.channels.values()), params, "channels")
+            types = params.get("types", "public_channel").split(",")
+            kinds = ("public_channel", "private_channel")
+            listed = [c for c in self.channels.values() if kinds[c["is_private"]] in types]
+            return self._page(listed, params, "channels")
         channel = params.get("channel")
         if channel not in self.channels:
             return {"ok": False, "error": "channel_not_found"}
