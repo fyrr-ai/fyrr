@@ -264,7 +264,9 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
             project=name,
             status=state,
             updated_at=_timestamp(item.get("updated_at")),
-            comments=lambda: self._comments(client, item, feed),
+            comments=(lambda: self._comments(client, item, feed))
+            if self.context.scope.comments
+            else None,
         )
 
     def _comments(self, client, item: dict, feed: str) -> Iterator[str]:
@@ -299,14 +301,19 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
                     or (note.get("noteable_iid") is not None and _id(note["noteable_iid"]) != iid)
                 ):
                     raise ValueError("gitlab_project_mismatch")
-                author = note.get("author")
-                name = author.get("name") if isinstance(author, dict) else None
+                match note:
+                    case {"author": None}:
+                        name = "unknown"
+                    case {"author": {"name": str(name)}} if name.strip():
+                        name = " ".join(name.split())
+                    case _:
+                        raise ValueError("gitlab_response_invalid")
                 body = note.get("body")
-                if not isinstance(name, str) or not name.strip() or not isinstance(body, str):
+                if not isinstance(body, str):
                     raise ValueError("gitlab_response_invalid")
                 created = _timestamp(note.get("created_at")).date()
                 url = f"{item['web_url']}#note_{identity}"
-                yield f"{' '.join(name.split())} ({created}): <{url}>\n{body}"
+                yield f"{name} ({created}): <{url}>\n{body}"
 
 
 def _id(value) -> int:
@@ -337,11 +344,13 @@ def _public(note: dict) -> bool:
 
 @dataclass(frozen=True)
 class _Conversation(Document):
-    comments: Callable[[], Iterator[str]]
+    comments: Callable[[], Iterator[str]] | None
 
     def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
         # Content and permission proofs hash the same text. Reconciliation
         # and the second walk for deletes need only the parent IDs.
+        if self.comments is None:
+            return super().upsert(readers, limit)
         parts = [self.text] if self.text else []
         size = len(self.title.encode("utf-8", "replace"))
         if self.text:

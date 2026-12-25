@@ -157,7 +157,7 @@ def fixture(work: Path, marker: str):
             restore()
             yield (
                 {"api_endpoint": url, "token": {"env": "FYRR_GITLAB_TOKEN"}},
-                {"group_id": group["id"], "prose": True},
+                {"group_id": group["id"], "prose": True, "comments": True},
                 {"FYRR_GITLAB_TOKEN": key},
                 f"usr:gitlab:{host}:{user}",
                 revoke,

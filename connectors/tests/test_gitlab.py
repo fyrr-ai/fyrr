@@ -15,6 +15,7 @@ from fake_http import JsonHandler, Serving
 from fyrr_connectors import runtime, testkit
 
 GROUP = {"group_id": 9}
+WITH_COMMENTS = {"project_id": 42, "comments": True}
 PRIVATE = {
     "id": 42,
     "path_with_namespace": "group/repo",
@@ -146,7 +147,7 @@ def gitlab(api):
     settings, respond, issue, mr, _ = api
 
     def sync(kind, known=None):
-        scope = {"project_id": 42}
+        scope = WITH_COMMENTS
         if known is not None:
             return synced(settings, known, scope).run(kind, None)
         return testkit.run_sync(
@@ -270,11 +271,18 @@ def test_discussions_and_replies(gitlab, api):
     text = left["sections"][0]["text"]
     for difference in (0, 1):
         limits = replace(testkit.DEFAULT_LIMITS, document_max_bytes=len(text.encode()) - difference)
-        [batch] = synced(api[0], {}, {"project_id": 42}, limits).content(None)
+        [batch] = synced(api[0], {}, WITH_COMMENTS, limits).content(None)
         actual = batch.changes.to_pylist()[0]["sections"][0]["text"]
         assert actual == (text.rsplit("\n\n", 1)[0] if difference else text)
 
+    # The last page has two visible threads. Its total must be in [102, 200].
+    for total in ("101", "201"):
+        respond(path, first, **{"X-Next-Page": "2", "X-Total": total})
+        with pytest.raises(ValueError, match="gitlab_paging_invalid"):
+            sync("content")
+
     # A broken final page cannot replace a complete document or confirm a delete.
+    respond(path, first, **{"X-Next-Page": "2", "X-Total": "102"})
     respond(path, [first[0]], page=2)
     with pytest.raises(ValueError, match="gitlab_identity_invalid"):
         next(sync("content", {"old": "revision"}))
@@ -285,7 +293,7 @@ def test_discussions_and_replies(gitlab, api):
 
 def test_comment_changes_and_revocation(api):
     settings, respond, issue, mr, calls = api
-    scope = {"project_id": 42}
+    scope = WITH_COMMENTS
     known = {}
     cursor = None
 
@@ -352,11 +360,12 @@ def test_restricted_notes_and_parent_checks(gitlab):
         discussion(note(6, internal=None)),
         discussion({k: v for k, v in note(7).items() if k not in ("internal", "confidential")}),
     ]
-    respond(path, [discussion(public), *hidden])
+    respond(path, [discussion(public, note(8, author=None)), *hidden])
     for result in (sync("content").record_batches, [next(sync("content", {})).changes]):
         text = result[0].to_pylist()[0]["sections"][0]["text"]
         assert (
             text == f"Čas\n\n修正\n\nJiří 東京 (2026-03-02): <{issue['web_url']}#note_1>\nŘešení 🦊"
+            f"\n\nunknown (2026-03-02): <{issue['web_url']}#note_8>\nŘešení 🦊"
         )
     for fields in (
         {"project_id": 43},
@@ -608,13 +617,18 @@ def test_fixed_group_skips_only_disabled_feeds(api):
 
 
 def test_group_or_project_scope(api):
-    settings, respond, _, _, calls = api
+    settings, respond, issue, mr, calls = api
     respond("projects", [{**PRIVATE, "visibility": "public"}])
     fixed = testkit.run_sync(
         "gitlab", "content", settings=settings, scope=GROUP, permissions="fixed"
     )
     assert fixed.record_batches[0].to_pylist()[0]["project"] == "group/repo"
-    for scope in ({}, {"group_id": 9, "project_id": 42}, {"group_id": 0}):
+    for scope in (
+        {},
+        {"group_id": 9, "project_id": 42},
+        {"group_id": 0},
+        {"project_id": 42, "comments": "false"},
+    ):
         with pytest.raises(ValueError):
             synced(settings, {}, scope)
         with pytest.raises(AssertionError, match="scope"):
@@ -627,11 +641,20 @@ def test_group_or_project_scope(api):
     assert [row["project"] for row in rows] == ["42", "42"]
     known = {row["root_id"]: row["source_revision"] for row in rows}
     assert list(known) == ["gitlab:project:42:issue:7", "gitlab:project:42:merge-request:7"]
-    assert len(initial.cursor) == 32
-    assert not list(synced(settings, known, project).content(initial.cursor))
-    assert len(calls) == 4
-    [grants] = synced(settings, known, project).permissions(None)
-    assert len(grants.documents) == 2 and len(calls) == 12
+    assert len(initial.cursor) == 32 and len(calls) == 2
+    # Comments must not change existing sources or consume their scan budget.
+    issue["user_notes_count"] = mr["user_notes_count"] = 1
+    respond("issues/1/discussions", [discussion(note(1))])
+    respond("merge_requests/1/discussions", [discussion(note(2, noteable_type="MergeRequest"))])
+    for scope in (project, {**project, "comments": False}):
+        calls.clear()
+        assert not list(synced(settings, known, scope).content(initial.cursor))
+        assert len(calls) == 2
+        [grants] = synced(settings, known, scope).permissions(None)
+        assert len(grants.documents) == 2 and len(calls) == 10
+        [members] = synced(settings, known, scope).members(None)
+        assert len(members.users) == 1 and len(calls) == 18
+        assert not any(path.endswith("/discussions") for path in calls)
 
 
 def branch(respond, name="main", commit="a", project=42):

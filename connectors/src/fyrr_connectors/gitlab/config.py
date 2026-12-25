@@ -24,6 +24,7 @@ class Scope(ConfigModel):
         description="Numeric GitLab group ID, including subgroups", minimum=1, default=None
     )
 
+    comments: bool = setting(description="Read issue and merge request comments", default=False)
     prose: bool = setting(description="Read Markdown and text files", default=False)
     code: bool = setting(description="Read source code files", default=False)
     branch: str | None = setting(

@@ -4,8 +4,8 @@
 >
 > - **Reads** the titles and descriptions of open and closed issues and merge requests in
 >   one project or [a group and its subgroups](#a-whole-group-needs-v030) (needs v0.3.0).
-> - **Can also read** [repository files](#repository-files-needs-v030) (needs v0.3.0).
-> - **Includes** [comments and replies](#issues-and-merge-requests) (needs v0.3.0).
+> - **Can also read** [comments and replies](#issues-and-merge-requests) and
+>   [repository files](#repository-files-needs-v030) (needs v0.3.0).
 > - **Leaves out** internal and confidential issues and notes, system activity, attachments and diffs.
 > - **Needs** a token with `read_api` and the Reporter role or higher.
 > - **Rights with `sync`** come from [the members of a private project](#synchronized-access).
@@ -104,13 +104,15 @@ Each issue and each merge request is one document with its title and description
 | `status` | The state of the issue or merge request |
 | `updated_at` | When GitLab last updated the issue or merge request |
 
-**Comments and replies (needs v0.3.0).** Search for a decision in a discussion and
-follow the link beside the author's name and date to open the comment in GitLab.
+**Comments and replies (needs v0.3.0).** To search for decisions in discussions,
+add `comments = true` under `[sources.scope]` for a project or group. It is off by
+default. Follow the link beside the author's name and date to open the comment
+in GitLab. A comment without an author shows `unknown`.
 The same readers see the description and the comments, including replies on merge
 request diffs. fyrr skips internal, confidential and system notes, even if the token
 can read them.
 
-Each content sync checks the [discussions](https://docs.gitlab.com/api/discussions/)
+With comments on, each content sync checks the [discussions](https://docs.gitlab.com/api/discussions/)
 again, even when `updated_at` stays the same. Additions, edits and deletions appear
 after the next successful content sync and commit. With `sync`, a change to the
 indexed comments also requires a fresh permissions check before anyone can read
@@ -129,12 +131,22 @@ A repository tree can have up to 100,000 entries, including directories.
 Files must be UTF-8 and fit `writer.document_max_bytes`. The 16 MiB download limit
 applies to each file and each page of discussions.
 
-A scan can make up to 10,000 API requests. This covers about 4,970
-projects if each needs one page of issues and one page of merge requests and
-none has comments. Each content or access scan adds one request per page of
-up to 100 discussions for each item unless GitLab reports zero user comments.
-Checking which documents still exist needs no discussion requests. Extra pages,
-project details, branch checks, file downloads and retries reduce that number.
+A scan can make up to 10,000 API requests. With comments off, this covers about
+4,970 projects if each needs one page of issues and one page of merge requests.
+Extra pages, project details, branch checks, file downloads and retries reduce
+that number.
+
+With `comments = true`, a source can cover about 9,900 commented issues and
+merge requests if each has one page of discussions and you skip repository files.
+Each content or access scan adds one request per page of up to 100 discussions
+unless GitLab reports zero user comments. Reconciliation makes no discussion
+requests.
+
+For large sources with `permissions = "sync"`, allow enough time for two
+access scans per permissions or members run. Increase `--timeout` on
+`fyrr writer sync` if needed. A longer timeout cannot raise the request limit.
+If you exceed it, turn off comments or split a group into smaller sources.
+
 If downloads push a scan over the limit, the run fails but keeps the files already
 indexed. Subsequent runs skip those downloads and can finish the initial import.
 If listing alone exceeds the limit, split the source into smaller groups.
