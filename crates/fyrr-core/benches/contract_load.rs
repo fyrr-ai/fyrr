@@ -98,6 +98,7 @@ fn artifact(users: usize) -> IdentityArtifact {
         schema_version: IDENTITY_CONTRACT_VERSION,
         namespace: "bench".into(),
         generation: 1,
+        hashing_key_mac: None,
         hashing: HashingScheme {
             algorithm: "hmac-sha256".into(),
             key_id: "bench-key".into(),

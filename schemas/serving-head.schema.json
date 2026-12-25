@@ -54,6 +54,13 @@
       "type": "boolean",
       "description": "Whether the identity it names has a recovery gate that is not\naccepted, so a worker learns it without reading the identity."
     },
+    "hashing_key_mac": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "The identity's check value, so a sync worker can verify its key without\nfetching the identity. Absent before head 4.4."
+    },
     "writes": {
       "anyOf": [
         {
@@ -263,5 +270,5 @@
     }
   },
   "x-fyrr-contract": "serving-head",
-  "x-fyrr-schema-version": "4.3"
+  "x-fyrr-schema-version": "4.4"
 }

@@ -436,6 +436,20 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                     return ExitCode::from(exit::FAILURE);
                 }
                 runtime_command(runtime, async {
+                    // Storage can recover after startup. Every publication still
+                    // checks the identity under its lease.
+                    if let Ok(Ok(Some(head))) = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        fyrr_storage::optional_head(config),
+                    )
+                    .await
+                        && let Err(error) =
+                            crate::io::check_hashing_key(config, head.hashing_key_mac.as_deref())
+                        && (error == WriterError::HashingKeyMismatch
+                            || config.writer.serve.committer)
+                    {
+                        return Err(error);
+                    }
                     crate::serve::run(loaded, path, usize::from(*jobs), timeout.as_duration())
                         .await
                         .map(|report| with_keys_left_out(report, &left_out))

@@ -35,3 +35,11 @@ name = "changed pull"
 files = { "directory.json" = '{"schema_version":"1.1","namespace":"diff-fixture","provider":"file","built_at":"2026-10-04T00:00:00Z","hashing":{"algorithm":"hmac-sha256","key_id":"namespace-v1"},"users":[{"key":"key:1111111111111111111111111111111111111111111111111111111111111111","token":"tok:2222222222222222222222222222222222222222222222222222222222222222","active":false,"aliases":[],"subjects":[]}],"groups":[],"links":[]}' }
 run = ["writer", "sync", "--directory"]
 snapshot_parts = ["history", "objects", "status"]
+
+[[expect]]
+match = '^first pull \| report\[0\]: \{"artifact_bytes": 752, (.*) -> \{"artifact_bytes": 845, \1$'
+why = "Identity 3.1 adds 93 bytes for the key check."
+
+[[expect]]
+match = '^changed pull \| report\[0\]: \{"artifact_bytes": 538, (.*) -> \{"artifact_bytes": 631, \1$'
+why = "The next identity includes the same fixed-size key check."

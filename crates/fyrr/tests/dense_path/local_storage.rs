@@ -496,3 +496,120 @@ async fn lifetime_history_keeps_maintenance_and_receipts_available() {
     std::fs::remove_dir_all(storage).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A 0.2 identity has no key check. Even an otherwise idle commit adds it.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_commit_binds_the_hashing_key_of_a_legacy_identity() {
+    let (worker, commit, root) = incremental_source::fixture_host_at(
+        4,
+        false,
+        "dense-fixture",
+        setup_sized(Backend::Local, 4),
+    );
+    incremental_source::publish_initial(&worker, &commit, &root);
+    let config = fyrr_core::config::load(&commit).unwrap().config;
+    let (store, namespace) = fyrr_storage::namespace_store(&config).unwrap();
+    let (mut head, mut legacy) = directory::artifact(&commit).await;
+    legacy.schema_version = fyrr_core::SchemaVersion::new(3, 0);
+    legacy.hashing_key_mac = None;
+    head.hashing_key_mac = None;
+    head.writes = None;
+    head.schema_version = fyrr_core::SchemaVersion::new(4, 2);
+    let bytes = write_contract(&legacy);
+    head.identity.object = "identity/legacy.json".into();
+    head.identity.digest = digest(&bytes);
+    store
+        .put(
+            &fyrr_storage::object_path(&namespace, &head.identity.object),
+            bytes.into(),
+        )
+        .await
+        .unwrap();
+    write_head(store.as_ref(), &namespace, &head).await;
+
+    let visible = |updated: bool| {
+        let mut reader = mcp::Mcp::open(&worker);
+        for (source, id) in [("incremental", "a"), ("allowed", "0.txt")] {
+            let result = reader.call("fetch", json!({"source_id":source, "root_id":id}));
+            let expected = if updated && source == "incremental" {
+                "fixture document 2"
+            } else {
+                "fixture document 0"
+            };
+            assert_eq!(
+                result["structuredContent"]["documents"][0]["records"][0]["text"], expected,
+                "{result}"
+            );
+        }
+    };
+    visible(false);
+    success(&commit, &["writer", "commit"]);
+    let (published, upgraded) = directory::artifact(&commit).await;
+    assert_eq!(upgraded.schema_version, fyrr_core::SchemaVersion::new(3, 1));
+    let mac = principal_hash(&config, "identity-hashing-key", "v1");
+    assert_eq!(
+        upgraded.hashing_key_mac.as_deref(),
+        Some(mac.replacen("identity-hashing-key:", "mac:", 1).as_str())
+    );
+    let mut sentinels = crate::common::Sentinels::new();
+    sentinels.plant(&std::env::var("FYRR_TEST_SECRET").unwrap(), "original-key");
+    let other = sentinels.mark("changed-key");
+    assert!(
+        sentinels
+            .found_in(&String::from_utf8(write_contract(&upgraded)).unwrap())
+            .is_empty()
+    );
+    assert_eq!(published.content, head.content);
+    incremental_source::input(
+        &root,
+        json!({"epoch":2,
+            "content":[[{"id":"a","revision":"r2","texts":["fixture document 2"],"readers":["grp:group"]}]],
+            "permissions":[[{"id":"a","revision":"p2","readers":["grp:group"]}]]
+        }),
+    );
+    let args = ["incremental", "--kind", "content", "--kind", "permissions"];
+    let before = incremental_source::envelopes(&worker).await.len();
+    // Keep the embedding provider credential intact when only the hashing key changes.
+    let wrong = root.join("wrong.toml");
+    let text = std::fs::read_to_string(&worker).unwrap().replace_exactly(
+        "hashing_key = { env = \"FYRR_TEST_SECRET\" }",
+        "hashing_key = { env = \"FYRR_TEST_OTHER_KEY\" }",
+        1,
+    );
+    std::fs::write(&wrong, text).unwrap();
+    let refused = hosts::worker_command(&wrong)
+        .args(["writer", "sync"])
+        .args(args)
+        .env("FYRR_TEST_OTHER_KEY", &other)
+        .output()
+        .unwrap();
+    assert!(
+        !refused.status.success() && report(&refused).contains("hashing_key_mismatch"),
+        "{}",
+        report(&refused)
+    );
+    assert_eq!(incremental_source::envelopes(&worker).await.len(), before);
+    for action in ["commit", "serve"] {
+        let mut command = hosts::worker_command(&commit);
+        command
+            .args(["writer", action])
+            .env("FYRR_TEST_SECRET", &other);
+        let output =
+            hosts::CommitProcess::from_command(command, Default::default()).finish_bounded();
+        let message = report(&output);
+        assert!(!output.status.success(), "{message}");
+        assert!(message.contains("hashing_key_mismatch"), "{message}");
+        assert!(message.contains("identity.hashing_key"), "{message}");
+        assert!(sentinels.found_in(&message).is_empty());
+        assert_eq!(hosts::publication(&commit).await.0, published);
+    }
+    visible(false);
+    success(&commit, &["writer", "commit"]);
+    visible(false);
+    hosts::worker_sync(&worker, &args);
+    success(&commit, &["writer", "commit"]);
+    visible(true);
+    std::fs::remove_dir_all(namespaces::storage_of(&commit)).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}

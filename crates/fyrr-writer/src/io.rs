@@ -148,6 +148,23 @@ pub(crate) async fn identity_in(
     Ok(artifact(config, store, root, &head.incarnation, &head.identity).await?)
 }
 
+/// Keep the worker's view in the same publication as the identity it describes.
+pub(crate) fn bind_identity(head: &mut ServingHead, identity: &IdentityArtifact) {
+    head.schema_version = <ServingHead as fyrr_core::Contract>::VERSION;
+    head.writes.get_or_insert_default();
+    head.hashing_key_mac.clone_from(&identity.hashing_key_mac);
+    head.recovering = identity.closed().is_some();
+}
+
+pub(crate) fn check_hashing_key(config: &Config, mac: Option<&str>) -> Result<()> {
+    if let Some(published) = mac
+        && !fyrr_storage::hashing_key_matches(config, published)?
+    {
+        return Err(WriterError::HashingKeyMismatch);
+    }
+    Ok(())
+}
+
 pub(crate) async fn policy(config: &Config, head: &ServingHead) -> Result<Arc<PolicyArtifact>> {
     let (store, root) = namespace_store(config)?;
     policy_in(config, store.as_ref(), &root, head).await
@@ -155,7 +172,9 @@ pub(crate) async fn policy(config: &Config, head: &ServingHead) -> Result<Arc<Po
 
 pub(crate) async fn identity(config: &Config, head: &ServingHead) -> Result<Arc<IdentityArtifact>> {
     let (store, root) = namespace_store(config)?;
-    identity_in(config, store.as_ref(), &root, head).await
+    let identity = identity_in(config, store.as_ref(), &root, head).await?;
+    check_hashing_key(config, identity.hashing_key_mac.as_deref())?;
+    Ok(identity)
 }
 
 pub(crate) const CONCURRENCY: usize = 8;

@@ -13,7 +13,7 @@ use fyrr_core::identity::Recovery;
 use fyrr_core::identity::{IdentityArtifact, IdentityInput, IdentityInputKind};
 use fyrr_core::publication::{CommitLineage, ContentManifest, Lease, PolicyArtifact, ServingHead};
 use fyrr_core::write_contract;
-use fyrr_storage::{dataset_uri, hash_principal, namespace_store};
+use fyrr_storage::{dataset_uri, hashing_key_mac, namespace_store};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use std::collections::{BTreeMap, BTreeSet};
@@ -747,7 +747,8 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
     destination.identity = to.identity.clone();
     destination.sources = to.sources.clone();
     // The rows hold keyed hashes: another key could not match any of them.
-    if hash_principal(&source, "key", "")? != hash_principal(&destination, "key", "")? {
+    crate::io::check_hashing_key(&source, identity.hashing_key_mac.as_deref())?;
+    if !fyrr_storage::hashing_key_matches(&destination, &hashing_key_mac(&source)?)? {
         return Err(WriterError::HashingKeyMismatch);
     }
 

@@ -382,6 +382,9 @@ pub(super) async fn execute(
     } else {
         None
     };
+    if let Some((head, _)) = &existing {
+        crate::io::check_hashing_key(config, head.hashing_key_mac.as_deref())?;
+    }
     let (changes_schema, added, settings) = match &existing {
         // A stored answer is readable while frozen. Refuse all new writes
         // before embedding, and check again under the lease.

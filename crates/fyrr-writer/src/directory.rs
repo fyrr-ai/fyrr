@@ -366,7 +366,7 @@ pub(crate) async fn prepare(
     head.identity =
         crate::prepare::put_generation(store.as_ref(), &root, "identity", generation, &next)
             .await?;
-    head.recovering = next.closed().is_some();
+    crate::io::bind_identity(&mut head, &next);
     head.updated_at = fyrr_core::clock::now();
     let identity = Box::new(next);
     Ok((

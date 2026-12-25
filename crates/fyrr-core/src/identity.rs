@@ -15,7 +15,7 @@ use crate::limits::check_id;
 use crate::version::{Contract, SchemaVersion};
 
 /// The identity artifact contract version written by this build.
-pub const IDENTITY_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(3, 0);
+pub const IDENTITY_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(3, 1);
 
 /// The API-keys artifact contract version written by this build.
 pub const API_KEYS_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(1, 0);
@@ -28,6 +28,9 @@ pub struct IdentityArtifact {
     pub generation: u64,
     /// How principal keys and tokens were hashed.
     pub hashing: HashingScheme,
+    /// Namespace-scoped MAC of a fixed message in its own domain. Absent in 3.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hashing_key_mac: Option<String>,
     /// Hashed reader tokens (`tok:<64 lowercase hex>`, the HMAC-SHA256 of the
     /// raw token); principals refer to them by index.
     pub tokens: Vec<String>,
@@ -398,6 +401,11 @@ impl IdentityArtifact {
         check_id("hashing.key_id", &self.hashing.key_id)?;
         if self.hashing.algorithm != "hmac-sha256" {
             return Err("hashing.algorithm must be hmac-sha256".into());
+        }
+        if let Some(mac) = &self.hashing_key_mac
+            && !is_hashed(mac, "mac:")
+        {
+            return Err("hashing_key_mac must be mac:<64 lowercase hex>".into());
         }
         // The writer stores tokens in strictly ascending order; check that in
         // one pass without allocating, falling back to sorting inline prefixes

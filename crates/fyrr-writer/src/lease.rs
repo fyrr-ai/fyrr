@@ -237,8 +237,8 @@ async fn free_head_on(
     let expected = version_of(&object.meta);
     let mut head: ServingHead =
         fyrr_storage::parse_stored(&object.bytes().await?, StorageError::PublicationInvalid)?;
-    // Only the first keyed success needs the new minor. Older writers may
-    // still lease an unkeyed namespace, but cannot drop a receipt.
+    // Taking a lease alone does not upgrade a legacy head. A writer must
+    // preserve any keyed receipts and the published hashing key check.
     rewritten::<ServingHead>(head.schema_version)?;
     head.schema_version = head
         .schema_version

@@ -141,6 +141,7 @@
     "kind": "rust",
     "backend": "local",
     "cases": {
+      "full:fyrr:test:integration/dense_path::storage_budget::idle_writer::a_writer_started_during_a_storage_outage_publishes_after_recovery": {"tier": "full", "seconds": 10},
       "full:fyrr:test:integration/dense_path::storage_budget::idle_writer::a_writer_service_without_sources_or_committer_reads_nothing": {"tier": "full", "seconds": 32.9},
       "full:fyrr:test:integration/dense_path::storage_budget::idle_writer::an_idle_writer_service_reads_each_of_100_idle_namespaces_once_an_hour": {"tier": "full", "seconds": 74.8},
       "full:fyrr:test:integration/dense_path::storage_budget::idle_writer::an_idle_writer_service_reads_one_idle_namespace_once_an_hour": {"tier": "full", "seconds": 84.0},
@@ -154,6 +155,7 @@
     "kind": "rust",
     "backend": "local",
     "cases": {
+      "full:fyrr:test:integration/dense_path::storage_budget::writer_service::a_wrong_key_write_is_refused_before_embedding_or_schema_changes": {"tier": "full", "seconds": 10},
       "full:fyrr:test:integration/dense_path::storage_budget::writer_service::a_publishing_writer_service_reads_the_newest_index_segments": {"tier": "full", "seconds": 29.3},
       "full:fyrr:test:integration/dense_path::storage_budget::writer_service::a_writer_service_maintains_the_namespace_it_serves": {"tier": "full", "seconds": 31.9},
       "full:fyrr:test:integration/dense_path::storage_budget::writer_service::a_writer_service_publishing_four_namespaces_reads_the_newest_segments_of_each": {"tier": "full", "seconds": 28.9},

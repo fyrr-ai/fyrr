@@ -38,6 +38,12 @@
 4. Replace the binary or image of **every** writer. Until an older writer is replaced, it
    can fail with `newer_release_required`. A writer of 0.2.0 also
    [drops kept readers](#a-writer-of-020-drops-kept-readers).
+   **For v0.3.0, upgrade all writers together.** Check [`identity.hashing_key`](identity.md#the-two-keys)
+   before starting any new writer. The first commit or directory publication upgrades the
+   identity from 3.0 to 3.1 and cannot detect a key changed at the same time.
+   The serving head (4.4) carries the same check value so sync workers need no
+   extra storage read. Readers of 0.2 keep serving, but a 0.2 writer refuses to commit
+   with `newer_release_required`.
 5. Check the result:
 
    ```sh
@@ -59,12 +65,11 @@
 **While no writer can publish, the rights are frozen too.** A revoked right, a removed
 member and a user deactivated in the directory all keep their access.
 
-Two features make this happen at a moment you choose. Before you use either, upgrade all
-readers and then all writers:
+These changes also affect older writers. Upgrade all readers and then all writers.
 
 | Feature | What it writes | An older writer then |
 | --- | --- | --- |
-| [Retryable writes](http-write.md#retrying-a-write) | The first successful write with an idempotency key raises the [serving head](#what-is-promised) from 4.2 to 4.3. A write that skips every row counts too. | Refuses every write to that namespace, ordinary ones included, if it supports heads only up to 4.2. |
+| [Retryable writes](http-write.md#retrying-a-write) | An idempotency key needs a [serving head](#what-is-promised) of at least 4.3. A write that skips every row counts too. | Refuses every write to that namespace, ordinary ones included, if it supports heads only up to 4.2. |
 | New write API namespaces [without some indexes](#indexes-that-a-namespace-can-leave-out) | A [content manifest](#what-is-promised) of version 6.1. | Refuses to publish to that namespace, if it supports only 6.0. |
 
 Nothing takes the head back to 4.2, not even a restore.
@@ -325,6 +330,7 @@ rest. The commands of the CLI report these codes:
 | `namespace_layout_old` | A metadata file has an older major. Readers and writer refuse the namespace, or only the writer if the file is a waiting batch. | [Upgrade across a major](#upgrade-across-a-major). |
 | `storage_root_old` | v0.1.x or an earlier build wrote this local storage root. It holds `.fyrr-storage.lock` or `.fyrr-storage.stage`. | Create the namespace again in a new root. |
 | `newer_release_required` | A newer release wrote a metadata file, and this build does not overwrite it. Readers go on serving. | Run the newer release. |
+| `hashing_key_mismatch` (needs v0.3.0) | The key for `writer sync`, `writer commit` or `writer serve` differs from the one used for the published identity. Nothing was published. | Restore the original [`identity.hashing_key`](identity.md#the-two-keys) on every host and retry. |
 | `cursor_invalid` | A stored cursor has another major or is damaged. The reads of its source fail, and readers go on serving. | See [blocked sources](blocked-sources.md#blocked-sources). |
 | `publication_invalid` | A serving head or content manifest has a newer major or is damaged. | After an upgrade, look for a process of the older release that still runs. Otherwise check for a [damaged envelope](blocked-sources.md#a-damaged-envelope), or [copy a backup back](backup.md#copy-a-backup-back). |
 | `authorization_unavailable` | A policy or an identity has a newer major or is damaged. | After an upgrade, look for a process of the older release that still runs. Otherwise [copy a backup back](backup.md#copy-a-backup-back). |
@@ -367,7 +373,7 @@ before any write:
 
 A lease of the newer release still expires, but only a build that knows its head can take
 it. The object `history-cut.json`, which records the oldest publication kept by maintenance,
-stays at 4.2 even when the serving head uses 4.3.
+stays at 4.2 even when the serving head uses 4.3 or 4.4.
 
 **The policy, the identity or the content manifest.** The older build refuses
 `writer commit`, also when it is idle, and `writer namespace copy`. It also refuses every other
