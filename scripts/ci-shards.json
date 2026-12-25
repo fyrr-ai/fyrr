@@ -1226,6 +1226,10 @@
       "shard": 4,
       "seconds": 15.7
     },
+    "full:fyrr:test:integration/dense_path::incremental::replay::incremental_a_listing_expires_unchanged_documents_on_storage": {
+      "shard": 2,
+      "seconds": 12.0
+    },
     "full:fyrr:test:integration/dense_path::incremental::replay::incremental_a_purged_document_that_is_gone_returns_hidden_on_storage": {
       "shard": 6,
       "seconds": 59.2

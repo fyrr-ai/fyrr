@@ -314,6 +314,88 @@ async fn incremental_a_returned_document_is_readable_by_its_newer_rights_on_stor
     }
 }
 
+/// A shorter retention period also applies to roots still listed by the source.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_listing_expires_unchanged_documents_on_storage() {
+    let mut run = Run::new(true);
+    let configs = [run.worker.clone(), run.commit.clone()].map(|path| {
+        let text = std::fs::read_to_string(&path).unwrap();
+        (path, text)
+    });
+    let retention = |days| {
+        for (path, text) in &configs {
+            let text = text.replace_exactly(
+                "id='incremental'",
+                &format!("id='incremental'\nretention_days={days}"),
+                1,
+            );
+            std::fs::write(path, text).unwrap();
+        }
+    };
+    retention(90);
+    let now = fyrr_core::clock::now();
+    let document = |id, revision, days: Option<i64>| {
+        let mut change = doc(id, revision, "fixture document 2");
+        change["readers"] = json!([]);
+        if let Some(days) = days {
+            change["updated_at"] = json!(now - chrono::Duration::days(days));
+        }
+        change
+    };
+    let all = ["delivered", "new", "old", "undated"];
+    run.content(json!([
+        document("old", "r1", Some(60)),
+        document("delivered", "r1", Some(60)),
+        document("new", "r1", Some(1)),
+        document("undated", "r1", None)
+    ]));
+    run.permissions(named(all, "p1", &["usr:fixture"]));
+    run.members(&["fixture"]);
+    publish(&run.commit);
+    let search = |worker: &Path| {
+        let result = super::super::mcp::Mcp::open(worker).call(
+            "search",
+            json!({"order":"updated_at","sources":["incremental"]}),
+        );
+        let mut ids: Vec<_> = result["structuredContent"]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["root_id"].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort();
+        ids
+    };
+    retention(30);
+    run.input(json!({"listing":[{"last":true,"complete":false,"roots":[]}]}));
+    run.run(&["reconcile"], false);
+    publish(&run.commit);
+    assert_eq!(search(&run.worker), all);
+
+    run.listing(&all);
+    // This delivery of the served revision leaves the old timestamp in storage.
+    run.content(json!([document("delivered", "r1", None)]));
+    publish(&run.commit);
+    assert_eq!(search(&run.worker), ["delivered", "new", "undated"]);
+
+    run.content(json!([document("old", "r2", Some(0))]));
+    run.permissions(named(["old"], "p2", &["usr:fixture"]));
+    publish(&run.commit);
+    assert_eq!(search(&run.worker), all);
+
+    // A one-row group still removes a missing root before a listed
+    // document that can now expire. Resume after the first publication.
+    one_row_groups(&run.commit);
+    run.listing(&["delivered"]);
+    killed_commit(&run.commit, "/head.json ").await;
+    let first = search(&run.worker);
+    assert_eq!(first.len(), 3);
+    assert!(first.iter().any(|id| id == "delivered"));
+    publish(&run.commit);
+    assert!(search(&run.worker).is_empty());
+}
+
 /// The delete ends what is published with it and what a permissions read said of
 /// the deleted document before another delete, and the mark of a purge.
 #[tokio::test]

@@ -7,6 +7,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ## [Unreleased]
 
+### Upgrading
+
+- **Before upgrading to v0.3.0**, raise or remove [`retention_days`](docs/configuration.md#how-retention_days-works) on all writers to keep older documents. The first complete listing and commit after the upgrade remove documents older than the limit from search, even if they have not changed.
+
 ### Breaking
 
 - Omitting `[embedding]` now creates a keyword-only namespace by default (needs v0.3.0). In 0.2 it created a vector namespace. If your connector or HTTP client supplies vectors, [add an explicit table before creating a new namespace](docs/upgrades.md#namespace-formats). Existing 0.2 vector namespaces keep working unchanged.
@@ -46,8 +50,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
-- The documentation says that `retention_days` does not remove an indexed document
-  that did not change, and that temporary files can outlast `writer.purge_window`.
+- The documentation says that temporary files can outlast `writer.purge_window`.
 - The `search` tool description and the API schema say that `order: "updated_at"`
   with a query sorts only the `limit` most relevant hits.
 - Local storage works in a directory whose path holds an accent or one of

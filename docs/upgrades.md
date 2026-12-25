@@ -28,6 +28,9 @@
 
 1. Read the [changelog](../CHANGELOG.md) from your release to the new one. If a contract
    has a new major, follow [Upgrade across a major](#upgrade-across-a-major) instead.
+   **Before upgrading to v0.3.0**, check [`retention_days`](configuration.md#how-retention_days-works).
+   The first complete listing and commit remove even unchanged documents older than
+   the limit from search. To keep them, raise or remove the limit on all writers first.
 2. If you want a way back for the writers, [copy](backup.md#backup-and-copy) the namespace
    with the old release.
 3. Replace the binary or image of every reader. A new reader reads what an old writer

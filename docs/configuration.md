@@ -327,9 +327,9 @@ branch = "main"
 | `intervals.content` | `15m` | How often to read new and changed documents. |
 | `intervals.permissions` | absent | How often to read who may open what. Required with `sync`, refused with `fixed`. |
 | `intervals.members` | absent | How often to read the people and groups of the source. Refused with `fixed`. **Set it for every `sync` source.** |
-| `intervals.reconcile` | `1d` | How often to list all documents, to find those that were deleted. |
+| `intervals.reconcile` | `1d` | How often to list all documents to find deletions and, from v0.3.0, [expired documents](#how-retention_days-works). |
 | `row_error` | absent | The most rows that the source may have. A long document takes several. A sync that would exceed it fails with `source_row_limit`. |
-| `retention_days` | absent | At least 1. Leaves out new and changed documents whose last change is longer ago. [It does not remove indexed documents](#what-retention_days-does-not-do) that did not change. |
+| `retention_days` | absent | At least 1. Skip documents last changed more than this many days ago. [Removing unchanged documents](#how-retention_days-works) needs v0.3.0. |
 | `settings` | `{}` | How to connect. The page of the connector lists the keys. |
 | `scope` | `{}` | What to read. The page of the connector lists the keys. |
 
@@ -341,16 +341,26 @@ branch = "main"
 - **Every bundled connector supports both modes.** A connector of your own may support only
   one, and then it refuses the other.
 
-### What `retention_days` does not do
+### How `retention_days` works
 
-- **It does not remove an indexed document that only grew too old.** fyrr checks the age when
-  the connector sends a document, and most connectors send only new and changed ones. `--full`
-  does not change this. To apply a new value to all documents,
-  [purge the source](blocked-sources.md#retiring-and-purging-sources), then add it under a
-  new `id`.
-- **It keeps every document without a time of its last change.** Some connectors, such as
-  `s3`, `smb` and `web`, give none. `local-files` gives one only with
+With `retention_days = 30`, fyrr skips documents last changed more than 30 days
+ago. It checks `updated_at` when the connector sends a document.
+
+**Removing unchanged documents needs v0.3.0.** At the next complete listing
+(`intervals.reconcile`) and commit, expired documents disappear from search
+even if the source still lists them. An incomplete listing removes nothing.
+A document delivered since the listing began is safe from that listing.
+
+- **Without `updated_at`, a document never expires.** Some connectors, such as
+  `s3`, `smb` and `web`, give no date. `local-files` supplies one only with
   `settings.metadata = true`.
+- **Raising or removing the limit does not restore documents by itself.**
+  A document returns when the connector sends it again within the limit and
+  the reader has access. A change in the source triggers a new delivery.
+  Some connectors, such as `local-files`, also send missing documents on the
+  next content scan. Others may skip unchanged documents even with `--full`.
+  To read the whole source again, [purge it](blocked-sources.md#retiring-and-purging-sources)
+  and add it under a new `id`.
 
 ### Change or remove a source
 
@@ -358,7 +368,7 @@ branch = "main"
 | --- | --- |
 | Change the `readers` of a `fixed` source | Edit the list, restart a running `fyrr writer serve`, then run `fyrr writer commit` |
 | Change `scope` or `settings` | Edit them, then sync and commit. With a smaller scope, the other documents leave the index at the latest after the next complete listing (`intervals.reconcile`) |
-| Change `retention_days` | Edit it, then sync and commit. It applies to [new and changed documents](#what-retention_days-does-not-do) |
+| Change `retention_days` | Edit it on all writers and restart any running `fyrr writer serve`. A shorter limit removes [expired documents](#how-retention_days-works) at the next complete listing and commit (needs v0.3.0). A longer limit does not restore them by itself |
 | Change `permissions` | [Purge the source](blocked-sources.md#retiring-and-purging-sources), then add it under a new `id` |
 | Stop serving the source | [Retire or purge it](blocked-sources.md#retiring-and-purging-sources), then delete its `[[sources]]` block |
 

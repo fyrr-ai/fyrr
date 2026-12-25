@@ -492,7 +492,7 @@ mod tests {
             let mut step = dataset.scan();
             step.filter(&keys_filter("one", &roots)).unwrap();
             let in_step = if indexed > 0 { 4 } else { STEP_ROWS };
-            let listing = listing_scan(&dataset, "one").unwrap();
+            let listing = listing_scan(&dataset, "one", false).unwrap();
             for (scan, most) in [(in_steps(&mut step), in_step), (&listing, 4)] {
                 let batches: Vec<_> = scan
                     .try_into_stream()
