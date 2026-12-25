@@ -263,7 +263,7 @@ class Snapshot(Connector[SettingsT, ScopeT]):
 
     def _upserts(self, known: dict[str, str], seen: set[str]) -> Iterator[Upsert]:
         for doc in self._scan(seen):
-            if isinstance(doc, File):
+            if isinstance(doc, File) and not self.context.full:
                 if self._unchanged(doc, known):
                     continue
                 # A zero-byte replacement still needs a conditional read before deletion.
@@ -284,7 +284,9 @@ class Snapshot(Connector[SettingsT, ScopeT]):
         # A walk can miss a document, as when a page boundary shifts under it, and the source
         # can change between two walks. Only the documents that both miss are gone.
         if missing := known.keys() - seen:
-            for root in self._deletable(missing - self._roots(known)):
+            # A full read can discover blank text even under the same stamp.
+            confirmed = self._roots({} if self.context.full else known)
+            for root in self._deletable(missing - confirmed):
                 yield Delete(root_id=root)
 
     def _deletable(self, missing: set[str]) -> Iterator[str]:

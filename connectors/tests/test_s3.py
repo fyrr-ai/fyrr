@@ -51,6 +51,12 @@ def _serve(calls):
     }
 
     class Handler(JsonHandler):
+        def do_POST(self):
+            assert self.path == "/fake/replace"
+            self.read_body()
+            replies[GET] = (200, b"x" * len(BODY), {"ETag": '"abc-2"'})
+            self.send_json(200, {"result": True})
+
         def do_GET(self):
             calls.append((self.path, self.headers))
             key = self.headers["Authorization"].split("Credential=")[1].split("/")[0]
@@ -79,18 +85,21 @@ def s3(monkeypatch):
         yield run, replies, calls, settings
 
 
-def _fixed(settings, known, readers=("grp:testkit",), **limits):
+def _fixed(settings, known, readers=("grp:testkit",), *, full=False, **limits):
     source = dict(
         source_id="docs",
         provider="s3",
         settings=settings,
         scope=SCOPE,
         permissions="fixed",
+        full=full,
         readers=readers,
         limits={**asdict(testkit.DEFAULT_LIMITS), **limits},
     )
     pages = iter([list(known.items())])
-    return runtime.open_connector(source, revision_view=(None, lambda: next(pages, [])))
+    return runtime.open_connector(
+        source, revision_view=(lambda roots: known, lambda: next(pages, []))
+    )
 
 
 def test_signed_scan(s3, monkeypatch):
@@ -119,6 +128,18 @@ def test_signed_scan(s3, monkeypatch):
     calls.clear()
     assert not list(_fixed(settings, known).content(None))
     assert [path for path, _ in calls] == [LIST, NEXT]
+    calls.clear()
+    assert not list(_fixed(settings, known, full=True).content(None))
+    assert [path for path, _ in calls] == [LIST, NEXT, GET]
+    replies[GET] = (200, b"x" * len(BODY), {"ETag": '"abc-2"'})
+    [row] = next(_fixed(settings, known, full=True).content(None)).changes.to_pylist()
+    assert row["source_revision"] != change["source_revision"]
+    replies[GET] = (200, b" " * len(BODY), {"ETag": '"abc-2"'})
+    calls.clear()
+    [removed] = next(_fixed(settings, known, full=True).content(None)).changes.to_pylist()
+    assert removed["op"] == "delete" and removed["root_id"] == change["root_id"]
+    assert [path for path, _ in calls] == [LIST, NEXT, GET] * 2
+    replies[GET] = (200, BODY, {"ETag": '"abc-2"'})
     for field in ("document_max_bytes", "max_bytes"):
         limits = {field: getattr(testkit.DEFAULT_LIMITS, field) - 1}
         calls.clear()
@@ -371,6 +392,16 @@ def test_reader_revisions(s3, monkeypatch):
             replies["alice", GET] = (status, b"", headers)
             with pytest.raises(ValueError, match=error):
                 next(scan("new").permissions(None))
+    for status in (409, 412, 423, 403):
+        body = b"<Error><Code>InvalidObjectState</Code></Error>" if status == 403 else b""
+        replies["alice", GET] = (status, body, {})
+        with pytest.raises(ValueError, match="s3_object_changed"):
+            next(scan("new").permissions(None))
+    view("alice", "new")
+    incomplete = LAST.replace(f"<Size>{len(BODY)}</Size>", "")
+    replies["alice", NEXT] = (200, incomplete.encode(), {})
+    with pytest.raises(ValueError, match="s3_page_invalid"):
+        next(scan("new").permissions(None))
     view("alice", "broken")
     with pytest.raises(ValueError, match="s3_xml_invalid"):
         next(scan("new").members(None))

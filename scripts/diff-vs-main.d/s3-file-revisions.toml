@@ -37,3 +37,9 @@ want = 0
 name = "scan unchanged objects"
 run = ["writer", "sync", "bucket", "--kind", "content", "--kind", "reconcile"]
 want = 0
+
+[[step]]
+name = "force a read after a same-size replacement with the same ETag"
+fake = [{ op = "replace", args = {} }]
+run = ["writer", "sync", "bucket", "--kind", "content", "--full"]
+want = 0

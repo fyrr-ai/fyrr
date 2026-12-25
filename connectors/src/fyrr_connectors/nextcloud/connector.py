@@ -58,8 +58,8 @@ def _properties(response: Element) -> dict[str, Element]:
             raise ValueError("nextcloud_propstat_invalid")
         status = _text(fields[_D + "status"])
         props = _children(fields[_D + "prop"])
-        if status.startswith(("HTTP/1.1 5", "HTTP/1.1 429 ", "HTTP/1.1 408 ")):
-            raise ValueError("nextcloud_listing_incomplete")
+        if status.startswith(("HTTP/1.1 401 ", "HTTP/1.1 403 ")):
+            raise ValueError("nextcloud_propstat_failed")
         if status == "HTTP/1.1 200 OK" and props and not good:
             good = props
         elif (
@@ -71,7 +71,7 @@ def _properties(response: Element) -> dict[str, Element]:
             # Counts are folder properties. SabreDAV reports them missing on files.
             missing = True
         else:
-            raise ValueError("nextcloud_propstat_failed")
+            raise ValueError("nextcloud_listing_incomplete")
     if good.keys() not in (_FIELDS, _FIELDS | _COUNTS) or (missing and good.keys() != _FIELDS):
         raise ValueError("nextcloud_properties_invalid")
     return good
@@ -95,6 +95,8 @@ def _request(api, method, path, *, _retry, **kwargs):
     with api.session.request(
         method, api.origin + path, timeout=(10, 30), stream=True, allow_redirects=False, **kwargs
     ) as response:
+        if response.status_code in (409, 412, 423):
+            raise ValueError("nextcloud_file_changed")
         if response.status_code == 408:
             raise ValueError("transport_failure")
         if response.status_code == 206:
@@ -152,8 +154,9 @@ def _files(api, folder: str, scope: Scope, listed) -> list[tuple[str, str, str, 
             not re.fullmatch(r"[0-9]{8}[a-zA-Z0-9_-]{1,120}", identity)
             or not re.fullmatch(r'"[a-zA-Z0-9._-]{1,128}"', etag)
             or not re.fullmatch(r"[SRMGDNVWCK]+", permissions)
-            or "G" not in permissions
         ):
+            raise ValueError("nextcloud_listing_invalid")
+        if "G" not in permissions:
             raise ValueError("nextcloud_entry_invalid")
         if identity in ids or path.removesuffix("/") in paths:
             raise ValueError("nextcloud_listing_incomplete")
@@ -208,7 +211,12 @@ class Nextcloud(DelegatedSnapshot[Settings, Scope]):
     _scan_failures = FILE_SCAN_FAILURES | {
         "nextcloud_doctype",
         "nextcloud_xml_invalid",
-        "nextcloud_xml_limit",
+        "nextcloud_properties_invalid",
+        "nextcloud_propstat_invalid",
+        "nextcloud_fields_invalid",
+        "nextcloud_field_invalid",
+        "nextcloud_number_invalid",
+        "nextcloud_type_invalid",
         "nextcloud_listing_invalid",
         "nextcloud_listing_incomplete",
         "nextcloud_response_invalid",

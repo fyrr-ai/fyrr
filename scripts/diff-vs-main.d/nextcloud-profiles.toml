@@ -52,3 +52,9 @@ name = "publish the permissions"
 host = "commit"
 run = ["writer", "commit"]
 want = 0
+
+[[step]]
+name = "force a read after a same-size replacement with the same ETag"
+fake = [{ op = "replace", args = {} }]
+run = ["writer", "sync", "docs", "--full"]
+want = 0

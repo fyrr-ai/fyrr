@@ -156,7 +156,7 @@ def open_connector(
     revision_view: tuple[Any, Any] | None = None,
 ) -> Connector:
     """Instantiate the connector of one configured source (fyrr's JSON form:
-    source_id, provider, permissions, readers, settings, scope, limits). The
+    source_id, provider, permissions, readers, settings, scope, limits, full). The
     provider's metadata is loaded from its entry point unless given."""
     if info is None:
         info = provider_entry_point(source["provider"]).load()()
@@ -168,6 +168,7 @@ def open_connector(
         settings=cls.Settings.parse(source.get("settings"), "settings"),
         scope=cls.Scope.parse(source.get("scope"), "scope"),
         limits=Limits(**source["limits"]),
+        full=source.get("full") is True,
         lookup_revisions=revision_view[0] if revision_view else None,
         next_revisions=revision_view[1] if revision_view else None,
     )

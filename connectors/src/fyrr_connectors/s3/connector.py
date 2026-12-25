@@ -38,6 +38,10 @@ def _auth(settings: Settings):
     return sign
 
 
+class _ForbiddenError(ValueError):
+    status = 403
+
+
 @_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
 def _download(api, path, *, _retry, **kwargs):
     api.pages += 1
@@ -46,6 +50,19 @@ def _download(api, path, *, _retry, **kwargs):
     with api.session.get(
         api.origin + path, timeout=(10, 30), stream=True, allow_redirects=False, **kwargs
     ) as response:
+        if response.status_code == 403:
+            # S3 also uses 403 for objects that need to be restored from archive.
+            data = _http.read_body(response, _http.MAX_RESPONSE, ValueError("response_limit"))
+            try:
+                code = parse(data, "s3").findtext("{*}Code")
+            except ValueError:
+                # A gateway can deny access without an S3 XML error body.
+                code = None
+            if code == "InvalidObjectState":
+                raise ValueError("s3_object_changed")
+            raise _ForbiddenError("http_failure")
+        if response.status_code in (409, 412, 423):
+            raise ValueError("s3_object_changed")
         if response.status_code == 408:
             raise ValueError("transport_failure")
         if response.status_code == 206:
@@ -104,13 +121,14 @@ def _objects(api, scope: Scope, listed) -> Iterator[tuple[str, str, int]]:
             key = _field(item, ns + "Key")
             etag = _field(item, ns + "ETag")
             size = _field(item, ns + "Size")
-            if not key.startswith(scope.prefix) or key <= previous:
-                raise ValueError("s3_page_invalid")
             if (
-                not valid_key(key)
+                not key.startswith(scope.prefix)
+                or key <= previous
                 or not re.fullmatch(r'"[!#-~]{1,1024}"', etag)
                 or not re.fullmatch(r"[0-9]{1,20}", size)
             ):
+                raise ValueError("s3_page_invalid")
+            if not valid_key(key):
                 raise ValueError("s3_object_invalid")
             previous = key
             if key.lower().endswith((".txt", ".md")) or (

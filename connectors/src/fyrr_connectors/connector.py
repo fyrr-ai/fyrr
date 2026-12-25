@@ -71,6 +71,8 @@ class SourceContext(Generic[SettingsT, ScopeT]):
     lookup_revisions: Callable[[list[str]], dict[str, str]] | None = None
     #: Permission and member scans also see revisions retained after a content purge.
     next_revisions: Callable[[], list[tuple[str, str]]] | None = None
+    #: The writer requested a fresh read even when the listed version is unchanged.
+    full: bool = False
 
     def all_revisions(self, limit: int, error: Exception) -> dict[str, str]:
         """The whole revision view, root to revision, read from `next_revisions`

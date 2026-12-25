@@ -107,6 +107,12 @@ def _dav():
                 {"Content-Type": "application/xml", **page["headers"]},
             )
 
+        def do_POST(self):
+            assert self.path == "/fake/replace"
+            self.read_body()
+            download["body"] = b"x" * len(BODY)
+            self.send_json(200, {"result": True})
+
         def do_GET(self):
             calls.append(
                 (self.path, self.headers.get("If-Match"), self.headers.get("Authorization"))
@@ -388,6 +394,12 @@ def test_shared_file_at_reader_path(dav, monkeypatch):
     [grant] = next(scan("old").permissions(None)).documents
     assert len(grant.readers) == 2
     assert [tag for _, tag, _ in calls] == ["1", "1", ETAG, "1", ETAG] * 2
+    # Force a fresh read even if the server reused both ETag and size.
+    views["alice"] = states["redacted"]
+    source["full"] = True
+    [row] = next(scan("old").content(None)).changes.to_pylist()
+    assert row["source_revision"] != revisions["old"]
+    del source["full"]
     # A leading space changes only the URI, as the published title is stripped.
     moved = dict(listing, entries=listing["entries"].replace(PATH, BASE + "%20" + quote(NAME)))
     for view in (states["new"], states["renamed"], (moved, download)):
@@ -416,8 +428,24 @@ def test_shared_file_at_reader_path(dav, monkeypatch):
     [grant] = next(scan("old").permissions(None)).documents
     assert grant.readers == ("usr:profile:docs:eve",)
     assert [tag for _, tag, _ in calls] == ["1", "1", "1", ETAG] * 2
-    views["bob"] = (listing, dict(download, body=BODY[:-1]))
-    with pytest.raises(ValueError, match="nextcloud_file_changed"):
+    for change in ({"body": BODY[:-1]}, {"status": 409}, {"status": 412}, {"status": 423}):
+        views["bob"] = (listing, dict(download, **change))
+        with pytest.raises(ValueError, match="nextcloud_file_changed"):
+            next(scan("old").permissions(None))
+    missing_size = listing["entries"].replace(f"<oc:size>{len(BODY)}</oc:size>", "")
+    views["bob"] = (dict(listing, entries=missing_size), download)
+    with pytest.raises(ValueError, match="nextcloud_properties_invalid"):
+        next(scan("old").permissions(None))
+
+    # After unsharing, a large personal folder can occupy the same path.
+    huge = (dict(listing, entries="<d:response/>" * 200_001), download)
+    views["bob"] = huge
+    [grant] = next(scan("old").permissions(None)).documents
+    assert grant.readers == ("usr:profile:docs:eve",)
+    views["eve"] = states["denied"]
+    assert not next(scan("old").permissions(None)).documents[0].readers
+    views["alice"] = huge
+    with pytest.raises(ValueError, match="nextcloud_xml_limit"):
         next(scan("old").permissions(None))
 
     for indexed, primary, bob, eve in product(revisions, revisions, states, states):
