@@ -18,6 +18,8 @@ services:
       WEBUI_URL: https://${CHAT_HOST:?}
       CORS_ALLOW_ORIGIN: https://${CHAT_HOST:?}
       ENABLE_SIGNUP: "false"
+      ENABLE_ADMIN_CHAT_ACCESS: "false"
+      ENABLE_ADMIN_EXPORT: "false"
       ENABLE_OLLAMA_API: "false"
       OAUTH_SCOPES: openid email profile fyrr:read
       TOOL_SERVER_CONNECTIONS: >-

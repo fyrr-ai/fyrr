@@ -12,6 +12,9 @@ Open WebUI is a separate product with its [own license](https://github.com/open-
 **The model receives the question and the passages that fyrr returns.**
 With a hosted model those leave your company. Use a local model for private
 data and protect the chat volume, which holds conversation history.
+The overlay turns off administrator access to other people's chats and
+bulk exports. Choose a trusted administrator because they still control
+connections and settings.
 
 ## Prepare the chat
 
@@ -89,7 +92,8 @@ docker compose up --wait
    This forwards the user's Open WebUI login token. The OAuth 2.1 options
    start a separate login. Keep `fyrr:read` in Open WebUI's own
    `OAUTH_SCOPES` alongside `openid email profile`. Sign in again after
-   changing scopes.
+   changing scopes. When your Keycloak session ends, sign in again to
+   use the fyrr tools.
 
 ## Ask a question
 
@@ -107,9 +111,13 @@ Remove the person from **finance** in Keycloak. Allow up to two minutes
 on a healthy sample server, then repeat in a **new chat**. A previous
 answer can still contain the text. If payroll still appears, check the
 [directory pull](team-login.md#first-answer-and-removal) and confirm that
-the connection uses OAuth. Open WebUI can retain saved connections in its
-database across configuration changes. Never reuse the shared-key chat
-volume for company login.
+the connection uses OAuth. Never reuse the shared-key chat volume for
+company login.
+
+Open WebUI [saves connections](https://docs.openwebui.com/reference/env-configuration/)
+on first start. If you change `OPENAI_API_BASE_URL` in `.env.chat`, also
+update **Settings → Connections**. If you rotate `ADA_KEY` in `.env`,
+update the Bearer token under **Settings → Integrations → fyrr**.
 
 ## What we tested
 
