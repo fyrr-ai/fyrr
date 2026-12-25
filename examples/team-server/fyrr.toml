@@ -4,6 +4,7 @@ name = "team"
 fts_positions = true
 
 # Across languages, matching common words can outrank the translated passage.
+# Set 0.5 if people ask in the language of the files. Fixed after the first start.
 [namespace.retrieval]
 dense_weight = 0.8
 

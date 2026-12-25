@@ -570,6 +570,18 @@ These keys set the balance and the size of the answer.
 The vector search gives up to 75 candidates and the text search up to 200. The answer holds
 as many as `limit` asks for, at most 75.
 
+#### Which weight to choose
+
+The weight is fixed when the namespace is created, so choose it before the first sync.
+
+| Language of the questions | `dense_weight` |
+| --- | --- |
+| The same as in the documents | `0.5`, the default. The text search finds documents that a small embedding model misses. |
+| Often another one | `0.8`. The words of the question do not match there, and a common one can outrank the translated passage. |
+| Both | `0.6` |
+
+[Issue #2011](https://github.com/fyrr-ai/fyrr/issues/2011) has the measurements.
+
 #### How the scores are combined
 
 **With `"l2"`,** the size of a score counts. A match that stands out, such as a rare
