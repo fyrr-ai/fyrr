@@ -20,7 +20,7 @@ Google Cloud Storage reads objects under one prefix.
 GitBook reads pages at the active space revision.
 Google Chat reads messages in a named space with history enabled.
 Gmail reads messages carrying one label in one mailbox.
-GitLab reads project issues and merge requests.
+GitLab reads issues, merge requests and repository files.
 Azure Blob Storage reads files under one container prefix.
 Google Calendar reads events on one calendar.
 Azure DevOps reads selected work items, wiki pages or Git files.
@@ -216,7 +216,7 @@ def gitbook() -> dict[str, Any]:
 
 
 def gitlab() -> dict[str, Any]:
-    return _cloud_info("gitlab", "GitLab", "GitLab project issues and merge requests") | {
+    return _cloud_info("gitlab", "GitLab", "GitLab issues, merge requests and repository files") | {
         "min_sdk_version": "0.1.4",
     }
 

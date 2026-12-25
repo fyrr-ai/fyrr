@@ -246,8 +246,12 @@ def exercise(
 
     def visible():
         found = hits()
-        if name == "gitlab" and len(found) != 1:
-            raise AssertionError("expected only the Reporter's project")
+        if name == "gitlab" and (
+            len(found) != 2
+            or {hit["project"] for hit in found} != {"team/docs/handbook"}
+            or {hit["source_type"] for hit in found} != {"gitlab-issue", "gitlab-file"}
+        ):
+            raise AssertionError("expected only the Reporter's issue and file")
         if root_id is not None:
             ok = any(hit["root_id"] == root_id for hit in found)
         else:

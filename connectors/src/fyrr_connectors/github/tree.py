@@ -57,11 +57,11 @@ def sha(value: object) -> str:
     return value
 
 
-def eligible(path: str, scope: RepositoryScope) -> bool:
+def eligible(path: str, *, prose: bool, code: bool) -> bool:
     name = PurePosixPath(path)
     suffix = name.suffix.lower()
-    return (scope.prose and (suffix in PROSE or name.name.lower() in BASENAMES)) or (
-        scope.code and suffix in CODE
+    return (prose and (suffix in PROSE or name.name.lower() in BASENAMES)) or (
+        code and suffix in CODE
     )
 
 
@@ -151,7 +151,7 @@ class Tree:
                 elif (
                     kind == "blob"
                     and entry.get("mode") in ("100644", "100755")
-                    and eligible(path, scope)
+                    and eligible(path, prose=scope.prose, code=scope.code)
                 ):
                     size = entry.get("size")
                     if not isinstance(size, int) or isinstance(size, bool) or size < 0:

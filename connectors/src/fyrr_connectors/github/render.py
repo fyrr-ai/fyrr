@@ -171,18 +171,12 @@ def conversation(
     )
 
 
-def file(
-    repo: Repository, ref: FileRef, data: bytes, commit: dict[str, Any] | None, limit: int
-) -> Rendered:
-    try:
-        source = text(data.decode("utf-8"), limit)
-    except UnicodeError:
-        raise InvalidDocument from None
+def file_sections(path: str, source: str) -> list[Section]:
     sections: list[Section] = []
     buffer: list[str] = []
     start = 1
-    heading = ref.path
-    split = PurePosixPath(ref.path).suffix.lower() in MARKDOWN
+    heading = path
+    split = PurePosixPath(path).suffix.lower() in MARKDOWN
 
     def flush() -> None:
         if chunk := "\n".join(buffer):
@@ -202,6 +196,17 @@ def file(
             start, heading = ordinal, line.lstrip("# ")[:512]
         buffer.append(line)
     flush()
+    return sections
+
+
+def file(
+    repo: Repository, ref: FileRef, data: bytes, commit: dict[str, Any] | None, limit: int
+) -> Rendered:
+    try:
+        source = text(data.decode("utf-8"), limit)
+    except UnicodeError:
+        raise InvalidDocument from None
+    sections = file_sections(ref.path, source)
     facts = commit.get("commit") if isinstance(commit, dict) else None
     author = facts.get("author") if isinstance(facts, dict) else None
     committer = facts.get("committer") if isinstance(facts, dict) else None

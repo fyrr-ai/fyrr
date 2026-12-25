@@ -1,4 +1,4 @@
-"""Two private projects in a GitLab CE group. The Reporter can read only the subgroup issue."""
+"""Two private projects in a GitLab CE group. The Reporter can read only the subgroup project."""
 
 import secrets
 import subprocess
@@ -116,11 +116,20 @@ def fixture(work: Path, marker: str):
                 "POST",
                 "projects",
                 name="Handbook",
+                path="handbook",
                 namespace_id=subgroup["id"],
                 visibility="private",
             )
             path = f"projects/{project['id']}"
             api("POST", path + "/issues", title="Sample issue", description=marker)
+            for repo in (project, other):
+                api(
+                    "POST",
+                    f"projects/{repo['id']}/repository/files/guide.md",
+                    branch="main",
+                    commit_message="Add guide",
+                    content=f"# {repo['name']}\n{marker}",
+                )
             key = api(
                 "POST",
                 f"groups/{group['id']}/access_tokens",
@@ -147,7 +156,7 @@ def fixture(work: Path, marker: str):
             restore()
             yield (
                 {"api_endpoint": url, "token": {"env": "FYRR_GITLAB_TOKEN"}},
-                {"group_id": group["id"]},
+                {"group_id": group["id"], "prose": True},
                 {"FYRR_GITLAB_TOKEN": key},
                 f"usr:gitlab:{host}:{user}",
                 revoke,
