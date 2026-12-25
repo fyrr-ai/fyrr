@@ -201,9 +201,18 @@ impl ServerHandler for McpService {
             // A warm reader may open before the new worker has even started.
             // Wait briefly for its verdict without delaying initialization.
             let pending = failure.with_extension("pending");
+            let running = failure.with_extension("running");
             let until = Instant::now() + Duration::from_secs(3);
             loop {
-                let checking = pending.try_exists().unwrap_or(true);
+                // Only a live writer holds the exclusive lock. Shared probes
+                // cannot mistake another standby for the writer.
+                let live = std::fs::File::open(&running).is_ok_and(|file| {
+                    matches!(
+                        file.try_lock_shared(),
+                        Err(std::fs::TryLockError::WouldBlock)
+                    )
+                });
+                let checking = !live || pending.try_exists().unwrap_or(true);
                 if failure.try_exists().unwrap_or(true) {
                     return tool_response(CallToolResult::structured_error(json!(ToolError {
                         code: StorageUnavailable.mcp_code(),

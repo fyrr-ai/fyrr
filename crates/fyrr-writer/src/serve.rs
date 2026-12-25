@@ -97,7 +97,7 @@ pub(crate) async fn run(
             scanned: Default::default(),
         })
     });
-    if let Some(folder) = &recovery {
+    let _session = if let Some(folder) = &recovery {
         // Only the elected writer reaches here. A surviving marker means its
         // predecessor may have left a cursor lease without reporting a scan.
         let running = path.with_extension("running");
@@ -105,8 +105,16 @@ pub(crate) async fn run(
             std::fs::rename(&running, &folder.marker)
                 .map_err(|_| WriterError::StorageUnavailable)?;
         }
-        std::fs::File::create_new(running).map_err(|_| WriterError::StorageUnavailable)?;
-    }
+        // Standby readers can detect our exit before the next election.
+        let session =
+            std::fs::File::create_new(running).map_err(|_| WriterError::StorageUnavailable)?;
+        session
+            .lock()
+            .map_err(|_| WriterError::StorageUnavailable)?;
+        Some(session)
+    } else {
+        None
+    };
     let client_closed = client.map(|(closed, _)| closed);
     let shutdown = tokio::spawn(async move {
         let client_closed = client_closed.unwrap_or_default();

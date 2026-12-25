@@ -2260,7 +2260,7 @@ async fn tools_mcp_follows_a_private_folder_on_storage() {
         // The first successful fetch after recovery must already see the deletion.
         wait_until(
             "recovered folder publication",
-            Duration::from_secs(30),
+            Duration::from_secs(90), // A killed writer can leave a 60-second lease.
             Duration::from_millis(25),
             || {
                 let fetched = fetch_note(client);
@@ -2272,6 +2272,16 @@ async fn tools_mcp_follows_a_private_folder_on_storage() {
             },
         );
     };
+    // A connected standby must check the writer even between election ticks.
+    let mut standby = open(None);
+    wait(&mut standby, "updated", 1);
+    drop(second); // SIGKILL and reap the elected writer.
+    fs::remove_file(&note).unwrap();
+    wait_recovered(&mut standby);
+    fs::write(&note, "updated").unwrap();
+    wait(&mut standby, "updated", 1);
+    second = standby;
+
     let python = home.join("stalled/bin/python");
     fs::create_dir_all(python.parent().unwrap()).unwrap();
     fs::write(&python, "#!/bin/sh\n: > \"$0.started\"\nexec sleep 30\n").unwrap();
