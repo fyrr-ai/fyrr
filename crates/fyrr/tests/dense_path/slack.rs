@@ -1,5 +1,5 @@
 //! Slack through the actual worker/reader and owned RustFS, using the one HTTP fake.
-use super::incremental_source::{publish, source_roots};
+use super::incremental_source::{publish, source_roots, source_rows};
 use super::synthetic::{FIXED, SYNC, Server as Fake, connector_fixture, kind_stats};
 use super::*;
 
@@ -54,12 +54,13 @@ async fn slack_fixed_windows_threads_quarantine_and_reconcile_on_storage() {
     let fake = Fake::start("slack/fake_slack.py");
     let (worker, commit, root) = fixture(&fake, FIXED);
     let first = fake.call("post", json!({"text":"fixture document 0","seconds":400}));
+    let sibling = fake.call("post", json!({"text":"fixture document 5"}));
     fake.call("post", json!({"text":"fixture document 1","seconds":400}));
     fake.call("post", json!({"text":"fixture document 2","seconds":400}));
     let report = synced(&worker, &["--kind", "content"]);
     assert_eq!(
-        report["paid_calls"], 2,
-        "three novel texts occupy two bounded envelopes"
+        report["paid_calls"], 3,
+        "four novel texts occupy three bounded envelopes"
     );
     publish(&commit);
     let windows = source_roots(&worker, "slack").await;
@@ -79,12 +80,23 @@ async fn slack_fixed_windows_threads_quarantine_and_reconcile_on_storage() {
     );
     publish(&commit);
     assert_eq!(source_roots(&worker, "slack").await, windows);
+    assert_eq!(source_rows(&worker, "slack").await.num_rows(), 4);
+    // Keep the parent on a repeat refusal, but apply the sibling's deletion.
+    fake.call("remove", json!({"channel":"C001","ts":sibling["ts"]}));
+    fake.call("advance", json!({"seconds":172800}));
+    let repeat = synced(&worker, content);
+    assert_eq!(repeat["stats"]["embedding_text_refused"], 1);
+    assert_eq!(repeat["paid_calls"], 0);
+    publish(&commit);
+    assert_eq!(source_roots(&worker, "slack").await, windows);
+    assert_eq!(source_rows(&worker, "slack").await.num_rows(), 3);
     // Only the next read sees the replacement's acknowledged revision.
     mode.store(0, std::sync::atomic::Ordering::SeqCst);
     fake.call(
         "edit",
         json!({"channel":"C001","ts":reply["ts"],"text":"fixture document 3"}),
     );
+    fake.call("advance", json!({"seconds":172800}));
     synced(&worker, content);
     publish(&commit);
     assert_eq!(source_roots(&worker, "slack").await.len(), 4);

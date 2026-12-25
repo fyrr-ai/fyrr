@@ -641,8 +641,8 @@ def test_a_message_that_becomes_a_thread_is_there_before_it_leaves_its_window(sl
         batches = [slack_index.apply(batch) for batch in slack_index.run(cursor=slack_index.cursor)]
         return [(item["op"], item["root_id"].split(":")[3]) for batch in batches for item in batch]
 
-    assert changes() == [("upsert", "thread"), ("upsert", "window"), ("upsert", "thread")]
-    assert changes() == [("delete", "window")]
+    assert changes() == [("upsert", "thread"), ("upsert", "thread")]
+    assert changes() == [("upsert", "window"), ("delete", "window")]
 
 
 def test_a_message_that_gets_a_window_of_its_own_is_there_before_it_leaves_the_old_one(

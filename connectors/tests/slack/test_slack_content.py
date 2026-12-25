@@ -605,6 +605,32 @@ def test_a_run_reads_the_newest_published_threads_again(slack, slack_index, monk
     assert "Edited, too." in bodies(slack_index.sync())
 
 
+@pytest.mark.parametrize("remove_sibling", [False, True])
+def test_a_quarantined_thread_keeps_its_parent_in_the_current_window(
+    slack, slack_index, remove_sibling
+):
+    sibling = slack.post(text="First.")["ts"]
+    parent = slack.post(text="Question.")["ts"]
+    window = next(iter(slack_index.sync()))
+    if remove_sibling:
+        other = slack.post(text="Answer.", thread=sibling)
+    reply = slack.post(text="\0", thread=parent)
+    slack_index.sync()
+    assert "Question." in bodies(slack_index.published)
+    if remove_sibling:
+        slack.remove("C001", sibling)
+        slack.remove("C001", other["ts"])
+    slack_index.sync()
+    expected = ["Question."] if remove_sibling else ["First.", "Question."]
+    assert bodies(slack_index.published).split() == expected
+    slack.edit("C001", reply["ts"], "Valid.")
+    slack_index.sync()
+    assert "Valid." in bodies(slack_index.published)
+    slack_index.sync()
+    assert bodies(slack_index.published).count("Question.") == 1
+    assert (window in slack_index.published) != remove_sibling
+
+
 def test_a_thread_with_an_invalid_reply_is_read_until_it_is_valid(slack, slack_index):
     slack.post(text="First.")
     parent = slack.post(text="Question.")["ts"]

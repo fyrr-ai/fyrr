@@ -340,13 +340,18 @@ class Slack(Connector[Settings, Scope]):
         for item in messages:
             if item.thread is not None:
                 found[item.thread] = min(item.ts, found.get(item.thread, item.ts))
-        # The messages that a thread's document shows, and a window's no more.
+        # The messages shown in thread documents, including broadcast replies.
         shown = sorted((m.ts, m.thread) for m in messages if m.thread is not None and m.shown)
         built: dict[int, int] = {}
         published = self.roots.get((channel.id, "window"), set())
 
+        # Keep a parent in its published window until the thread has a revision.
+        # Rebuild from current messages so edits and deletions still take effect.
+        waiting: set[int] = set()
+
         def windows():
-            for item in build(messages, own, self._rendered):
+            current = (replace(m, thread=None) if m.ts in waiting else m for m in messages)
+            for item in build(current, own, self._rendered):
                 built[item.start] = item.end
                 ledger[item.start] = [item.start, item.end]
                 make = partial(self._change, channel, "window", item.start, item.messages)
@@ -371,12 +376,12 @@ class Slack(Connector[Settings, Scope]):
         for start, end in own:
             if end > high:
                 continue
-            stamps = {
-                thread
-                for _, thread in shown[
-                    bisect_left(shown, (start, 0)) : bisect_right(shown, (end, end))
-                ]
-            }
+            within = shown[bisect_left(shown, (start, 0)) : bisect_right(shown, (end, end))]
+            if start in published:
+                waiting.update(
+                    ts for ts, thread in within if ts == thread and ts not in known_threads
+                )
+            stamps = {thread for _, thread in within}
             spans.append((start, 3, end, partial(emptied, start, end, stamps)))
         changed = signs(messages)
         due = {thread for thread, sign in changed.items() if sign >= look}
