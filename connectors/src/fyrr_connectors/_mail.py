@@ -1,5 +1,6 @@
 """Choose inline message text without decoding unused HTML alternatives."""
 
+import unicodedata
 from collections.abc import Callable, Iterable
 from email.errors import MessageError
 
@@ -9,11 +10,16 @@ from ._html import text
 Body = str | Callable[[], str | Exception]
 
 
+def _visible(value: str) -> str:
+    blank = all(c.isspace() or unicodedata.category(c) == "Cf" for c in value)
+    return "" if blank else value
+
+
 def _html(decode: Callable[[], str]) -> str | Exception:
     # A mixed part may need to inspect HTML before an outer alternative
     # chooses plain text. Report a decoding failure only if that HTML wins.
     try:
-        return text(decode())
+        return _visible(text(decode()))
     except (MessageError, ValueError, LookupError, OverflowError) as error:
         return error
 
@@ -21,8 +27,7 @@ def _html(decode: Callable[[], str]) -> str | Exception:
 def inline(kind: str, decode: Callable[[], str]) -> Body:
     if kind == "text/html":
         return lambda: _html(decode)
-    value = decode()
-    return "" if value.isspace() else value
+    return _visible(decode())
 
 
 def multipart(kind: str, parts: Iterable[Body]) -> Body:

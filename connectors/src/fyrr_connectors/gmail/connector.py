@@ -95,12 +95,17 @@ def _message(item: dict, account: str) -> Document:
         raise ValueError("gmail_timestamp_invalid") from None
     headers = _headers(payload)
     subject = headers.get("Subject", "").strip()
+    try:
+        content = _mail.content(_body(payload, headers))
+    except RecursionError:
+        # Keep the root in the scan and quarantine only this deeply nested message.
+        content = "\0"
     return Document(
         root_id=f"gmail:{account}:{identity}",
         source_type="gmail-message",
         source_uri=f"https://mail.google.com/mail/?authuser={quote(account)}#all/{identity}",
         title=subject or "(No subject)",
-        text=_mail.content(_body(payload, headers)),
+        text=content,
         updated_at=updated,
     )
 

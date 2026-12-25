@@ -152,6 +152,14 @@ def test_label_messages(gmail):
     }
     assert first["sections"][0]["text"] == "Přehled\n\na < b & 東京 🦊"
     assert second["sections"][0]["text"] == "(No subject)\n\nŽluťoučký\nA & B"
+    nested = _part("text/plain", "deep")
+    for _ in range(400):
+        nested = _multipart("mixed", nested)
+    responses["messages/ca11"]["payload"] = nested
+    quarantined, following = sync("content").documents[0]["body"]["changes"]
+    assert quarantined["root_id"] == roots[0] and quarantined["sections"] == [{"text": "\0"}]
+    assert following == second
+
     responses["messages/ca11"]["payload"] = _part(
         "text/plain",
         "hidden",
