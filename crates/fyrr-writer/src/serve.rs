@@ -97,6 +97,16 @@ pub(crate) async fn run(
             scanned: Default::default(),
         })
     });
+    if let Some(folder) = &recovery {
+        // Only the elected writer reaches here. A surviving marker means its
+        // predecessor may have left a cursor lease without reporting a scan.
+        let running = path.with_extension("running");
+        if running.exists() {
+            std::fs::rename(&running, &folder.marker)
+                .map_err(|_| WriterError::StorageUnavailable)?;
+        }
+        std::fs::File::create_new(running).map_err(|_| WriterError::StorageUnavailable)?;
+    }
     let client_closed = client.map(|(closed, _)| closed);
     let shutdown = tokio::spawn(async move {
         let client_closed = client_closed.unwrap_or_default();
@@ -201,6 +211,8 @@ pub(crate) async fn run(
                     };
                     folder.observe(report.as_ref());
                 }
+                // Every worker has now reported or been recorded as failed.
+                let _ = std::fs::remove_file(path.with_extension("running"));
             }
         })
     });

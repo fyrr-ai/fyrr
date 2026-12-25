@@ -2238,19 +2238,10 @@ async fn tools_mcp_follows_a_private_folder_on_storage() {
             fs::remove_file(path).unwrap();
         }
     }
-    second.finish(true);
     let marker = state.join("folder.failed");
     let fetch_note =
         |client: &mut Mcp| client.call("fetch", json!({"source_id":"folder","root_id":"čaj.md"}));
-    // A previous worker still owns the cursor. The publication remains usable.
     let config = fyrr_core::config::load(&state.join("folder.toml")).unwrap();
-    let lease = fyrr_writer::sync_lease::CursorLease::acquire(
-        &config.config,
-        "folder",
-        fyrr_core::connector::SyncKind::Content,
-    )
-    .await
-    .unwrap();
     let log = home.join("busy.log");
     let open_busy = || {
         let client = open(Some(&log));
@@ -2265,49 +2256,6 @@ async fn tools_mcp_follows_a_private_folder_on_storage() {
         );
         client
     };
-    let mut second = open_busy();
-    assert!(!marker.exists());
-    wait(&mut second, "updated", 1);
-    assert!(
-        body(fetch_note(&mut second))
-            .to_string()
-            .contains("updated")
-    );
-    second.finish(false);
-
-    // Keep the content lease busy across a shutdown that has to stop its
-    // worker. The same contention must now keep the cached note hidden.
-    let python = home.join("stalled/bin/python");
-    fs::create_dir_all(python.parent().unwrap()).unwrap();
-    fs::write(&python, "#!/bin/sh\n: > \"$0.started\"\nexec sleep 30\n").unwrap();
-    chmod(&python, 0o755);
-    let stalled = Mcp::spawn(
-        command(&notes).env("VIRTUAL_ENV", home.join("stalled")),
-        None,
-    );
-    wait_until(
-        "stalled folder worker",
-        Duration::from_secs(20),
-        Duration::from_millis(50),
-        || {
-            python
-                .with_extension("started")
-                .exists()
-                .then_some(())
-                .ok_or("not started")
-        },
-    );
-    stalled.finish(false);
-    fs::remove_file(&note).unwrap();
-    let mut second = open_busy();
-    let refused = fetch_note(&mut second);
-    assert!(
-        refused["structuredContent"]["message"]
-            .as_str()
-            .is_some_and(|s| s.contains("scan failed")),
-        "{refused}"
-    );
-    lease.release().await.unwrap();
     let wait_recovered = |client: &mut Mcp| {
         // The first successful fetch after recovery must already see the deletion.
         wait_until(
@@ -2324,9 +2272,69 @@ async fn tools_mcp_follows_a_private_folder_on_storage() {
             },
         );
     };
-    wait_recovered(&mut second);
-    fs::write(&note, "updated").unwrap();
-    wait(&mut second, "updated", 1);
+    let python = home.join("stalled/bin/python");
+    fs::create_dir_all(python.parent().unwrap()).unwrap();
+    fs::write(&python, "#!/bin/sh\n: > \"$0.started\"\nexec sleep 30\n").unwrap();
+    chmod(&python, 0o755);
+    for kill in [true, false] {
+        second.finish(true);
+        // A healthy peer holding the cursor must not block a cached answer.
+        let lease = fyrr_writer::sync_lease::CursorLease::acquire(
+            &config.config,
+            "folder",
+            fyrr_core::connector::SyncKind::Content,
+        )
+        .await
+        .unwrap();
+        second = open_busy();
+        assert!(!marker.exists());
+        wait(&mut second, "updated", 1);
+        assert!(
+            body(fetch_note(&mut second))
+                .to_string()
+                .contains("updated")
+        );
+        second.finish(false);
+
+        // Keep the content lease busy across a shutdown that has to stop its
+        // worker. The same contention must now keep the cached note hidden.
+        let stalled = Mcp::spawn(
+            command(&notes).env("VIRTUAL_ENV", home.join("stalled")),
+            None,
+        );
+        wait_until(
+            "stalled folder worker",
+            Duration::from_secs(20),
+            Duration::from_millis(50),
+            || {
+                python
+                    .with_extension("started")
+                    .exists()
+                    .then_some(())
+                    .ok_or("not started")
+            },
+        );
+        fs::remove_file(python.with_extension("started")).unwrap();
+        if kill {
+            // Dropping the client sends SIGKILL and waits for the process.
+            drop(stalled);
+        } else {
+            stalled.finish(false);
+        }
+        fs::remove_file(&note).unwrap();
+        second = open_busy();
+        let refused = fetch_note(&mut second);
+        assert!(
+            refused["structuredContent"]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("scan failed")),
+            "{refused}"
+        );
+        lease.release().await.unwrap();
+        wait_recovered(&mut second);
+        fs::write(&note, "updated").unwrap();
+        wait(&mut second, "updated", 1);
+    }
 
     if denied {
         second.finish(false);
