@@ -396,10 +396,16 @@ async fn scim_resource(
     if method == "POST" && id.is_some() || method != "POST" && id.is_none() {
         return Err(ScimError::new(405, "invalidSyntax"));
     }
-    let version = header_str(request.headers(), header::IF_MATCH).map(str::to_owned);
-    if method != "POST" && version.is_none() {
-        return Err(ScimError::new(428, "preconditionRequired"));
-    }
+    // A non-ASCII precondition is invalid, never an unconditional write.
+    let version = request
+        .headers()
+        .get(header::IF_MATCH)
+        .map(|v| {
+            v.to_str()
+                .map(str::to_owned)
+                .map_err(|_| ScimError::new(412, "invalidVers"))
+        })
+        .transpose()?;
     if !matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
         return Err(ScimError::new(405, "invalidSyntax"));
     }
@@ -637,19 +643,31 @@ async fn read_resources(
     id: Option<String>,
     uri: axum::http::Uri,
 ) -> std::result::Result<Response, ScimError> {
+    let query = reqwest::Url::parse(&format!("http://localhost{uri}"))
+        .map_err(|_| ScimError::new(400, "invalidSyntax"))?;
+    let exclude_members = query
+        .query_pairs()
+        .any(|(key, value)| key == "excludedAttributes" && value.eq_ignore_ascii_case("members"));
+    let project = |resource: &Value| {
+        // Compute the version from the full resource, even for a projection.
+        let mut value = crate::scim::response(resource, users);
+        if exclude_members && let Some(fields) = value.as_object_mut() {
+            fields.remove("members");
+        }
+        value
+    };
     if let Some(id) = id {
         let v = crate::scim::resource(config, users, &id)
             .await?
             .ok_or(ScimError::new(404, "notFound"))?;
-        return Ok(reply(200, crate::scim::response(&v, users)));
+        return Ok(reply(200, project(&v)));
     }
     let mut resources = crate::scim::resources(config, users).await?;
     let mut start = 1usize;
     let mut count = 100usize;
-    let query = reqwest::Url::parse(&format!("http://localhost{uri}"))
-        .map_err(|_| ScimError::new(400, "invalidSyntax"))?;
     for (key, value) in query.query_pairs() {
         match key.as_ref() {
+            "excludedAttributes" if value.eq_ignore_ascii_case("members") => {}
             "startIndex" => match value.parse::<usize>() {
                 Ok(v) if v > 0 => start = v,
                 _ => return Err(ScimError::new(400, "invalidValue")),
@@ -662,6 +680,14 @@ async fn read_resources(
                 let (field, expected) =
                     crate::scim::eq_filter(&value).ok_or(ScimError::new(400, "invalidFilter"))?;
                 let field = match field.to_ascii_lowercase().as_str() {
+                    "emails.value" | crate::scim::WORK_EMAIL if users => {
+                        crate::scim::filter_emails(
+                            &mut resources,
+                            expected,
+                            field.eq_ignore_ascii_case(crate::scim::WORK_EMAIL),
+                        );
+                        continue;
+                    }
                     "username" if users => "userName",
                     "displayname" => "displayName",
                     "id" => "id",
@@ -683,7 +709,7 @@ async fn read_resources(
         .iter()
         .skip(start - 1)
         .take(count)
-        .map(|v| crate::scim::response(v, users))
+        .map(project)
         .collect();
     Ok(reply(
         200,
@@ -1108,7 +1134,7 @@ mod tests {
                 "PUT",
                 "/scim/v2/Users/u1",
                 Some(scim),
-                scim_err(428, None, None),
+                scim_err(415, Some("invalidSyntax"), None),
             ),
         ] {
             assert_eq!(
@@ -1118,6 +1144,16 @@ mod tests {
             );
         }
 
+        assert_eq!(
+            send(
+                "DELETE",
+                "/scim/v2/Users/u1",
+                Some(scim),
+                Some(("if-match", "ž"))
+            )
+            .await,
+            scim_err(412, Some("invalidVers"), None)
+        );
         // `HEAD` must not match `GET`-only routes.
         assert_eq!(
             send("HEAD", "/admin/status", Some(op), None).await,

@@ -305,8 +305,10 @@ What the identity provider must do:
   has, and a new person is active.
 - **Send a corporate e-mail address.** fyrr takes the primary address, else the first one,
   else `userName`. A person whose address is not in `verified_domains` gets no access.
-- **Send the version with each change.** `PUT`, `PATCH` and `DELETE` need
-  `If-Match: <meta.version>`.
+- **Send `If-Match: <meta.version>` when possible.** A stale version gets `412`.
+  In 0.2, `PUT`, `PATCH` and `DELETE` require this header (`428` if missing).
+  With v0.3.0 you can omit it. The writer still holds the lease during the change,
+  but a late request can undo a newer one, even a deactivation.
 - **Send changes one after another.** Finish the retries of one change before you send the
   next, or their order is lost.
 
@@ -315,8 +317,10 @@ gives the `id`. A group that is created again gets a new `id`, also in a copy of
 namespace. Change the token wherever `readers` names it.
 
 **Lists** take `startIndex`, `count` up to 1,000, and `eq` filters on `userName` (users
-only), `displayName`, `id` or `externalId`. Projections, sorting and bulk operations are not
-supported.
+only), `displayName`, `id` or `externalId`. Sorting and bulk operations are not supported.
+With v0.3.0, you can also find users by `emails.value` or `emails[type eq "work"].value`.
+To omit the member list, add `excludedAttributes=members` to a group list or a single
+group read. Other projections are not supported.
 
 **Removing members or e-mail addresses with `PATCH`:**
 
@@ -334,7 +338,6 @@ supported.
 | `409` with `scimType` `invalidValue` | The namespace holds the directory of another provider, which SCIM cannot take over. The log says `code=directory_of_another_provider` | Use a new namespace |
 | `412` | The resource changed since you read it | Read it again, then repeat with its `meta.version` |
 | `413` | The body is over 1 MiB, or the directory is over [its size](#directory-sizes) | Send less, or raise the limit |
-| `428` | `If-Match` is missing | Send it |
 | `503` with `Retry-After: 1` | Another change, a commit, a write or maintenance is busy, or the state of the namespace could not be read. Nothing was published | Try again after one second. If it goes on, check that the namespace exists |
 | `503` without it | A read found no namespace | Create the namespace |
 | The same | This writer has `writer.serve.committer = false` and takes no changes | Send changes to the writer that commits |
@@ -344,6 +347,40 @@ supported.
 A change has 30 seconds to read and write what it publishes. After that it answers `503` and
 publishes nothing. Once the last write has started, which makes the change visible, the
 answer waits for storage, however long that takes.
+
+##### Provision from Microsoft Entra ID or Okta
+
+This setup needs v0.3.0. It has been checked against documented requests only.
+A live tenant of each provider still needs testing. Provisioning alone does not
+enable sign-in. Your issuer and the `subjects` mapping above are still required
+for users to sign in.
+
+1. Run the writer that commits with the SCIM settings above. Put an HTTPS proxy
+   in front of `[writer.serve.admin]` and forward only `/scim/v2/` and its paths.
+   Pass the `Authorization` header through. Keep the operator routes private.
+   The Helm chart has no Service for this listener. Use a proxy in the writer pod
+   or add a private Service and set `tls_terminated = true` on a non-loopback
+   listener behind the proxy.
+2. Use `https://<your-host>/scim/v2` as the base URL and the value of
+   `FYRR_SCIM_TOKEN` as the bearer token. Keep `FYRR_OPERATOR_TOKEN` private.
+   - **[Microsoft Entra ID](https://learn.microsoft.com/en-us/entra/identity/app-provisioning/use-scim-to-provision-users-and-groups)**.
+     Add a non-gallery enterprise application. In automatic provisioning, enter
+     the Tenant URL and Secret Token. Match `userPrincipalName` to `userName`,
+     map `mail` to `emails[type eq "work"].value` and keep the mapping from
+     `IsSoftDeleted` to its inverse, `active`. Match groups by `displayName`
+     and send `members`.
+   - **[Okta](https://developer.okta.com/docs/api/openapi/okta-scim/guides/scim-20/)**.
+     Enable SCIM 2.0 with HTTP Header authentication. Match on `userName`.
+     Map the app username to `userName` and the primary email to the work
+     address. Enable user creation, updates and deactivation. Use Push Groups
+     for group names and membership.
+3. Test the connection and assign one user in a verified domain. Check that the
+   provider can find the user again, update the name and set `active` to false.
+   A missing work address can prevent a match by mail. Prefer `userName`.
+
+The writer accepts booleans and the strings `"true"` and `"false"` in any case
+for `active`. It discards unused standard user attributes such as `roles`, `locale`,
+`password` and the enterprise extension. Unknown attribute names get `400`.
 
 #### Snapshot file
 

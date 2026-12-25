@@ -1450,6 +1450,7 @@ async fn identity_storage_inputs_credentials_missing_key_and_rotation_are_fail_c
     let issuer = format!("https://{}.example.test", sentinels.mark("issuer"));
     let credential = sentinels.mark("connector-secret");
     let provider_token = sentinels.mark("scim-secret");
+    let password = sentinels.mark("scim-password");
     let operator_token = sentinels.mark("operator-secret");
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     let bucket = std::env::var("FYRR_TEST_S3_BUCKET").unwrap();
@@ -1621,8 +1622,9 @@ async fn identity_storage_inputs_credentials_missing_key_and_rotation_are_fail_c
         },
     )
     .await;
-    let response=client.post(&url).bearer_auth(&provider_token).json(&json!({"schemas":["urn:ietf:params:scim:schemas:core:2.0:User","urn:fyrr:params:scim:schemas:extension:identity:2.0:User"],"userName":email,"active":true,"emails":[{"value":email,"primary":true}],"urn:fyrr:params:scim:schemas:extension:identity:2.0:User":{"subjects":[{"issuer":issuer,"subject":subject}]}})).send().await.unwrap();
+    let response=client.post(&url).bearer_auth(&provider_token).json(&json!({"schemas":["urn:ietf:params:scim:schemas:core:2.0:User","urn:fyrr:params:scim:schemas:extension:identity:2.0:User"],"userName":email,"password":password,"active":true,"emails":[{"value":email,"primary":true}],"urn:fyrr:params:scim:schemas:extension:identity:2.0:User":{"subjects":[{"issuer":issuer,"subject":subject}]}})).send().await.unwrap();
     assert_eq!(response.status(), 201);
+    assert!(!response.text().await.unwrap().contains(&password));
     // A commit round of the running service shows in its metrics.
     let (status, body) = common::wait_until_async(
         "the writer's metrics show a commit round",
@@ -1852,6 +1854,7 @@ async fn identity_storage_inputs_credentials_missing_key_and_rotation_are_fail_c
             members += 1;
         }
         if name.contains("/directory/") {
+            assert!(!plain.contains(&password));
             directory += 1;
         }
         if name.contains("/credentials/") {

@@ -45,9 +45,8 @@ HARNESS = ("crates/fyrr/tests/dense_path.rs", TESTS + "harness/*")
 SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("crates/fyrr-reader/src/*", READER),
     ("crates/fyrr-storage/src/*", READER),
-    # `local: identity` alone takes longer than the quick tier: only the
-    # reader's authentication, HTTP and serving code select it, and the fetch
-    # code below.
+    # `local: identity` alone takes longer than the quick tier. Select it
+    # for the reader's authentication and serving paths and SCIM provisioning.
     ("crates/fyrr-reader/src/auth.rs", IDENTITY),
     ("crates/fyrr-reader/src/cli.rs", IDENTITY),
     ("crates/fyrr-reader/src/http.rs", IDENTITY),
@@ -148,6 +147,9 @@ SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # `incremental::rights`, whose step loop is `native.rs`.
     ("crates/fyrr-writer/src/apply/content_apply.rs", ("local storage: writer",)),
     ("crates/fyrr-writer/src/commit/group/native.rs", INCREMENTAL),
+    # SCIM provisioning through the administration listener.
+    ("crates/fyrr-writer/src/admin.rs", IDENTITY),
+    ("crates/fyrr-writer/src/scim.rs", IDENTITY),
     # Pulling a directory from Keycloak: only the Keycloak fixture's cases
     # (`directory_ops`) read what it keeps of a user.
     ("crates/fyrr-writer/src/directory_pull.rs", KEYCLOAK),

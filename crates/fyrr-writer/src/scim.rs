@@ -161,10 +161,33 @@ fn email(resource: &Value) -> Result<String> {
     }
     Ok(clean_name(value))
 }
-/// Parses a simple SCIM `field eq "value"` filter expression.
+/// Entra's work address selector contains its own equality expression.
+pub(crate) const WORK_EMAIL: &str = r#"emails[type eq "work"].value"#;
+
 pub(crate) fn eq_filter(filter: &str) -> Option<(&str, &str)> {
-    let (field, value) = filter.split_once(" eq \"")?;
+    let (field, value) = filter
+        .rsplit_once(" eq \"")
+        .filter(|(field, _)| field.eq_ignore_ascii_case(WORK_EMAIL))
+        .or_else(|| filter.split_once(" eq \""))?;
     Some((field, value.strip_suffix('"')?))
+}
+
+pub(crate) fn filter_emails(resources: &mut Vec<Value>, expected: &str, work: bool) {
+    let expected = clean_name(expected);
+    let matches = |entry: &Value| {
+        (!work
+            || entry["type"]
+                .as_str()
+                .is_some_and(|t| t.eq_ignore_ascii_case("work")))
+            && entry["value"]
+                .as_str()
+                .is_some_and(|s| equals_cleaned(s, &expected))
+    };
+    resources.retain(|v| {
+        v["emails"]
+            .as_array()
+            .is_some_and(|emails| emails.iter().any(matches))
+    });
 }
 
 fn canonical_field(value: &str) -> Option<&'static str> {
@@ -181,6 +204,83 @@ fn canonical_field(value: &str) -> Option<&'static str> {
     .into_iter()
     .find(|v| v.eq_ignore_ascii_case(value))
 }
+// RFC 7643 sections 4.1 and 4.3. Discard these before building a resource
+// or a replay fingerprint. Unknown attributes must still fail the whole request.
+fn ignored_user_attribute(path: &str, item: &Value) -> bool {
+    const ENTERPRISE: &str = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:user";
+    let enterprise_field = |field: &str| {
+        matches!(
+            field,
+            "employeenumber"
+                | "costcenter"
+                | "organization"
+                | "division"
+                | "department"
+                | "manager"
+                | "manager.value"
+                | "manager.$ref"
+                | "manager.displayname"
+        )
+    };
+    let path = path.to_ascii_lowercase();
+    if path == ENTERPRISE {
+        return item.is_null()
+            || item.as_object().is_some_and(|fields| {
+                fields
+                    .keys()
+                    .all(|key| enterprise_field(&key.to_ascii_lowercase()))
+            });
+    }
+    if let Some(sub) = path
+        .strip_prefix(ENTERPRISE)
+        .and_then(|tail| tail.strip_prefix(':'))
+    {
+        return enterprise_field(sub);
+    }
+    let (field, suffix) = path.split_at(path.find(['[', '.']).unwrap_or(path.len()));
+    match field {
+        "nickname" | "profileurl" | "title" | "usertype" | "preferredlanguage" | "locale"
+        | "timezone" | "password" => suffix.is_empty(),
+        "phonenumbers" | "ims" | "photos" | "addresses" | "groups" | "entitlements" | "roles"
+        | "x509certificates" => {
+            let suffix = if let Some(filter) = suffix.strip_prefix('[') {
+                let Some((filter, tail)) = filter.split_once(']') else {
+                    return false;
+                };
+                if !matches!(eq_filter(filter), Some(("type" | "value", _))) {
+                    return false;
+                }
+                tail
+            } else {
+                suffix
+            };
+            matches!(
+                suffix,
+                "" | ".type" | ".primary" | ".display" | ".$ref" | ".value"
+            ) || field == "addresses"
+                && matches!(
+                    suffix,
+                    ".formatted"
+                        | ".streetaddress"
+                        | ".locality"
+                        | ".region"
+                        | ".postalcode"
+                        | ".country"
+                )
+        }
+        _ => false,
+    }
+}
+
+fn active(item: &Value) -> Result<Value> {
+    match item {
+        Value::Bool(_) => Ok(item.clone()),
+        Value::String(s) if s.eq_ignore_ascii_case("true") => Ok(Value::Bool(true)),
+        Value::String(s) if s.eq_ignore_ascii_case("false") => Ok(Value::Bool(false)),
+        _ => Err(ScimError::new(400, "invalidValue")),
+    }
+}
+
 fn validate_with(resource: &Value, users: bool, strict_email: bool) -> Result<()> {
     const LIMIT: usize = 1024 * 1024;
     if !resource.is_object() {
@@ -280,13 +380,22 @@ fn normalize_with(body: &Value, users: bool, id: &str, strict_email: bool) -> Re
         if matches!(key.as_str(), "schemas" | "id" | "meta" | "groups") {
             continue;
         }
-        let field = canonical_field(key).ok_or(ScimError::new(400, "invalidValue"))?;
+        let Some(field) = canonical_field(key) else {
+            if users && ignored_user_attribute(key, item) {
+                continue;
+            }
+            return Err(ScimError::new(400, "invalidValue"));
+        };
         if users && field == "members"
             || !users && !matches!(field, "members" | "displayName" | "externalId")
         {
             return Err(ScimError::new(400, "invalidValue"));
         }
-        value[field] = item.clone();
+        value[field] = if field == "active" {
+            active(item)?
+        } else {
+            item.clone()
+        };
     }
     if value.get(IDENTITY_EXTENSION).is_some() {
         value["schemas"]
@@ -399,11 +508,46 @@ impl PatchArrays {
     fn apply(
         &mut self,
         resource: &mut Value,
-        field: &'static str,
+        path: &str,
         op: &str,
         item: &Value,
         users: bool,
     ) -> Result<()> {
+        if path.len() > 4096 {
+            return Err(ScimError::new(400, "invalidPath"));
+        }
+        if let Some((field, sub)) = path.split_once('.')
+            && field.eq_ignore_ascii_case("name")
+        {
+            let sub = [
+                "formatted",
+                "familyName",
+                "givenName",
+                "middleName",
+                "honorificPrefix",
+                "honorificSuffix",
+            ]
+            .into_iter()
+            .find(|f| f.eq_ignore_ascii_case(sub))
+            .ok_or(ScimError::new(400, "invalidPath"))?;
+            if resource.get("name").is_none() && op != "remove" {
+                resource["name"] = json!({});
+            }
+            if !resource["name"].is_object() {
+                return Err(ScimError::new(400, "noTarget"));
+            }
+            return apply(&mut resource["name"], sub, op, item);
+        }
+        let Some(field) = canonical_field(path) else {
+            if users && ignored_user_attribute(path, item) {
+                return Ok(());
+            }
+            return Err(ScimError::new(400, "invalidPath"));
+        };
+        if field == "active" && op != "remove" {
+            resource[field] = active(item)?;
+            return Ok(());
+        }
         let list = if users { "emails" } else { "members" };
         if op == "add" {
             if let Some(entries) = self.0.get_mut(field) {
@@ -488,7 +632,9 @@ fn patch(resource: &Value, body: &Value, users: bool) -> Result<Value> {
                 .as_object()
                 .ok_or(ScimError::new(400, "invalidValue"))?;
             for (field, item) in fields {
-                let field = canonical_field(field).ok_or(ScimError::new(400, "invalidPath"))?;
+                if field.eq_ignore_ascii_case("id") && item == &resource["id"] {
+                    continue;
+                }
                 arrays.apply(&mut value, field, &op, item, users)?;
             }
             continue;
@@ -496,9 +642,7 @@ fn patch(resource: &Value, body: &Value, users: bool) -> Result<Value> {
         if path.len() > 4096 {
             return Err(ScimError::new(400, "invalidPath"));
         }
-        if let Some(field) = canonical_field(path) {
-            arrays.apply(&mut value, field, &op, &operation["value"], users)?;
-        } else if path.eq_ignore_ascii_case(IDENTITY_EXTENSION_SUBJECTS) {
+        if path.eq_ignore_ascii_case(IDENTITY_EXTENSION_SUBJECTS) {
             if op == "remove" {
                 apply(&mut value, IDENTITY_EXTENSION, "remove", &Value::Null)?;
             } else {
@@ -515,10 +659,9 @@ fn patch(resource: &Value, body: &Value, users: bool) -> Result<Value> {
                     &operation["value"],
                 )?;
             }
-        } else if let Some((field, tail)) = path.split_once('[') {
-            let field = canonical_field(field)
-                .filter(|f| matches!(*f, "members" | "emails"))
-                .ok_or(ScimError::new(400, "invalidPath"))?;
+        } else if let Some((field, tail)) = path.split_once('[')
+            && let Some(field @ ("members" | "emails")) = canonical_field(field)
+        {
             let (filter, suffix) = tail
                 .split_once(']')
                 .ok_or(ScimError::new(400, "invalidFilter"))?;
@@ -579,30 +722,8 @@ fn patch(resource: &Value, body: &Value, users: bool) -> Result<Value> {
             if sub.is_some() && !remove && item.is_null() {
                 return Err(ScimError::new(400, "invalidValue"));
             }
-        } else if let Some((field, sub)) = path.split_once('.') {
-            let field = canonical_field(field)
-                .filter(|f| *f == "name")
-                .ok_or(ScimError::new(400, "invalidPath"))?;
-            let sub = [
-                "formatted",
-                "familyName",
-                "givenName",
-                "middleName",
-                "honorificPrefix",
-                "honorificSuffix",
-            ]
-            .into_iter()
-            .find(|f| f.eq_ignore_ascii_case(sub))
-            .ok_or(ScimError::new(400, "invalidPath"))?;
-            if value.get(field).is_none() && op != "remove" {
-                value[field] = json!({});
-            }
-            if !value[field].is_object() {
-                return Err(ScimError::new(400, "noTarget"));
-            }
-            apply(&mut value[field], sub, &op, &operation["value"])?;
         } else {
-            return Err(ScimError::new(400, "invalidPath"));
+            arrays.apply(&mut value, path, &op, &operation["value"], users)?;
         }
     }
     let mut remaining = 1024 * 1024;
@@ -1346,7 +1467,11 @@ fn apply_mutation(
     let old = resources.get(&id).cloned();
     if request.method != "POST" {
         let old = old.as_ref().ok_or(ScimError::new(404, "notFound"))?;
-        if request.version.as_deref() != Some(etag(old).as_str()) {
+        if request
+            .version
+            .as_ref()
+            .is_some_and(|version| *version != etag(old))
+        {
             return Err(ScimError::new(412, "invalidVers"));
         }
     }

@@ -41,12 +41,36 @@ operator_token = { env = "OP_TOKEN" }
 """
 
 [[expect]]
-match = '\| (request GET ok directory/\d+-\{hex\}\.json|requests by kind GET directory): \d+ -> \d+$'
+match = '^(?!delete a group without If-Match ).*\| (request GET ok directory/\d+-\{hex\}\.json|requests by kind GET directory): \d+ -> \d+$'
 why = "a changed SCIM call reads the published snapshot once, and does not read back the one it has just written"
 
 [[expect]]
 match = '^stop the service \| messages\[\d+\]: '
 why = "each failed SCIM call logs one line with its closed code (scim_failed); the lines after them shift, and writer_busy shows the time it was logged"
+
+[[expect]]
+match = '^delete a group without If-Match \| status: 428 -> 204$'
+why = "an omitted precondition now allows the deletion under the lease"
+
+[[expect]]
+match = '^delete a group without If-Match \| answer(?:: - -> ""|\.detail: "Request could not be applied" -> -|\.schemas: \["urn:ietf:params:scim:api:messages:2.0:Error"\] -> -|\.status: "428" -> -)$'
+why = "the successful DELETE has an empty body"
+
+[[expect]]
+match = '^delete a group without If-Match \| request (GET ok (directory/(state-)?10|members/incremental-1)|PUT ok (directory/(state-)?11|identity/8))-\{hex\}\.json: 0 -> 1$'
+why = "read the current snapshot, state and source members once and publish the deletion once"
+
+[[expect]]
+match = '^delete a group without If-Match \| requests by kind ((GET|PUT) directory: 0 -> 2|GET members: 0 -> 1|PUT identity: 0 -> 1)$'
+why = "the snapshot and state are separate directory objects"
+
+[[expect]]
+match = '^(?:delete a group without If-Match|stop the service) \| state\.objects: (.*"directory/10-\{hex\}\.json")(.*"directory/state-10-\{hex\}\.json")(.*"identity/7-\{hex\}\.json")(.*) -> \1, "directory/11-\{hex\}\.json"\2, "directory/state-11-\{hex\}\.json"\3, "identity/8-\{hex\}\.json"\4$'
+why = "only the new snapshot, state and identity are added"
+
+[[expect]]
+match = '^(delete a group without If-Match|stop the service) \| state\.status\.directory\.identity_generation: 7 -> 8$'
+why = "deleting the group advances the identity generation once"
 
 [[step]]
 name = "initial"
@@ -146,6 +170,11 @@ ignore_requests = ['head\.json$', 'cursors', 'policy', 'publications', 'envelope
 [[step]]
 name = "unknown user"
 http = { method = "GET", path = "/scim/v2/Users/unknown", headers = { Authorization = "Bearer $SCIM_TOKEN" }, settle = 3 }
+ignore_requests = ['head\.json$', 'cursors', 'policy', 'publications', 'envelopes', 'dataset\.lance']
+
+[[step]]
+name = "delete a group without If-Match"
+http = { method = "DELETE", path = "$GROUP_PATH", headers = { Authorization = "Bearer $SCIM_TOKEN" }, settle = 3 }
 ignore_requests = ['head\.json$', 'cursors', 'policy', 'publications', 'envelopes', 'dataset\.lance']
 
 [[step]]
