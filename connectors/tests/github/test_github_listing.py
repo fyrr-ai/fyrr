@@ -199,3 +199,39 @@ def test_truncated_nonrecursive_tree_fails(github, index, monkeypatch):
     monkeypatch.setattr(github, "_answer", answer)
     with pytest.raises(ValueError, match="tree_incomplete"):
         index.listing()
+
+
+def test_installation_selection_tracks_numeric_roots_across_pages(github, index):
+    github.page_size = 100
+    index.scope = {"repositories": [{"pattern": "*", "exclude": ["synthetic/repo-2"]}]}
+    for repo in range(2, 202):
+        github.repo(repo)
+        github.branch(repo, {})
+    github.topic(2)
+    github.topic(201)
+    github.comment(201)
+    github.repos[1]["default_branch"] = "větve/hlavní"
+    github.branch(1, {"Café notes.md": "Přehled."}, branch="větve/hlavní")
+    before = index.sync()
+    assert len(before) == 2 and set(before) == index.listing()
+    github.repos[1]["full_name"] = "synthetic/renamed"
+    github.repos[201]["full_name"] = "synthetic/new"
+    github.requests.clear()
+    assert index.sync() == {}
+    assert not any("/git/blobs/" in path for _, path, _ in github.requests)
+    github.repos[201]["installed"] = False
+    github.repo(202)
+    github.branch(202, {})
+    github.topic(202)
+    assert list(index.sync()) == ["github:repo:202:issue:101:1"]
+    assert {root.split(":")[2] for root in index.listing()} == {"1", "202"}
+    github.after(
+        lambda _, path, __: path == "/installation/repositories",
+        lambda: github.repos[1].update(full_name="synthetic/replaced"),
+    )
+    with pytest.raises(ValueError, match=r"inventory_changed|repository_moved"):
+        next(index.run("reconcile"))
+    index.scope = {"repositories": [{"name": "SYNTHETIC/REPO-202"}]}
+    assert index.listing() == {"github:repo:202:issue:101:1"}
+    index.scope = {"repositories": [{"id": 1}]}
+    assert index.listing() == {root for root in before if ":file:" in root}

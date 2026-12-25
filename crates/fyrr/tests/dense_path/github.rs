@@ -233,4 +233,83 @@ async fn github_sync_silent_content_and_revoke_on_storage() {
                 .is_empty()
         );
     }
+
+    // Discover the same repository alongside a named one and a second page of matches.
+    for path in [&worker, &commit] {
+        let config = std::fs::read_to_string(path).unwrap();
+        std::fs::write(path, config.replace_exactly("id=1\nbranch='main'",
+            "name='synthetic/named'\n[[sources.scope.repositories]]\npattern='synthetic/repo-*'\nexclude=['synthetic/repo-2']\nprose=false", 1)
+            .replace_exactly("# fyrr-test-group-rows = 1", "", 1)).unwrap();
+    }
+    fake.server
+        .call("repo", json!({"repo_id":2,"visibility":"public"}));
+    fake.server
+        .call("repo", json!({"repo_id":3,"name":"synthetic/named"}));
+    fake.server.call("branch", json!({"repo_id":3,"files":{}}));
+    for repo_id in 4..=68 {
+        fake.server.call("repo", json!({"repo_id":repo_id}));
+    }
+    fake.server
+        .call("collaborator", json!({"repo_id":1,"user_id":7}));
+    synced(
+        &worker,
+        &fake,
+        &[
+            "--kind",
+            "content",
+            "--kind",
+            "permissions",
+            "--kind",
+            "members",
+        ],
+    );
+    publish(&commit);
+    let fetch = || {
+        super::mcp::Mcp::open(&worker).call(
+            "fetch",
+            json!({"source_id":"github","root_id":"github:repo:1:issue:101:1"}),
+        )["structuredContent"]["documents"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(fetch(), 1);
+    fake.server
+        .call("repo", json!({"repo_id":1,"name":"synthetic/repo-new"}));
+    assert_eq!(
+        synced(&worker, &fake, &["--kind", "content"])["stats"]["upserts"],
+        0
+    );
+    fake.server
+        .call("repo", json!({"repo_id":1,"visibility":"public"}));
+    synced(&worker, &fake, &["--kind", "permissions"]);
+    publish(&commit);
+    assert_eq!(fetch(), 0);
+    let status = super::hosts::command(&worker, &["writer", "status"]);
+    let read = status["source_reads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["source_id"] == "github" && row["kind"] == "permissions")
+        .unwrap();
+    assert_eq!(read["skipped_repositories"], 1);
+    assert_eq!(read["overdue"], false);
+    fake.server
+        .call("repo", json!({"repo_id":1,"name":"synthetic/outside"}));
+    fake.server
+        .call("repo", json!({"repo_id":3,"installed":false}));
+    fake.server.call(
+        "fail",
+        json!({"path":"/installation/repositories","status":403}),
+    );
+    assert!(
+        !sync(&worker, &fake, &["--kind", "reconcile"])
+            .status
+            .success()
+    );
+    publish(&commit);
+    assert_eq!(source_roots(&worker, "github").await.len(), 1);
+    synced(&worker, &fake, &["--kind", "reconcile"]);
+    publish(&commit);
+    assert!(source_roots(&worker, "github").await.is_empty());
 }

@@ -149,7 +149,8 @@ def test_rate_wait_is_not_clamped_or_retried_early(github, index):
 
 
 @pytest.mark.parametrize(
-    "corruption", ["cross_origin", "repeated_page", "malformed_entries", "partial_inventory"]
+    "corruption",
+    ["cross_origin", "repeated_page", "malformed_entries", "partial_inventory", "changing_count"],
 )
 def test_hostile_pages_are_refused(github, index, monkeypatch, corruption):
     github.repo(2)
@@ -170,6 +171,8 @@ def test_hostile_pages_are_refused(github, index, monkeypatch, corruption):
                 )
             elif corruption == "malformed_entries":
                 body["repositories"] = ["bad"]
+            elif corruption == "changing_count" and int(params["page"]) == 1:
+                body["total_count"] += 1
             elif corruption == "partial_inventory":
                 headers.pop("Link", None)
         return status, body, headers

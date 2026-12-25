@@ -86,6 +86,7 @@ class FakeGitHub:
             "id": repo_id,
             "full_name": name or f"synthetic/repo-{repo_id}",
             "visibility": visibility,
+            "default_branch": "main",
             "owner": {"id": self.account_id, "type": owner_type},
             "archived": archived,
             "has_issues": True,
@@ -485,6 +486,8 @@ class _Handler(JsonHandler):
                     for collection in (world.topics, world.comments, world.reviews, world.inline):
                         collection.pop(key, None)
                     result = None
+                elif operation == "request_log":
+                    result = world.requests
                 elif operation == "requests":
                     result = [path for _, path, _ in world.requests]
                 else:

@@ -284,6 +284,7 @@ class Client:
         arguments.setdefault("per_page", 100)
         current = 1
         count = 0
+        total = None
         for _ in range(_http.MAX_PAGES):
             result, headers = self.request("GET", path, params={**arguments, "page": current})
             entries = result.get(key) if key and isinstance(result, dict) else result
@@ -291,10 +292,13 @@ class Client:
             count += len(entries)
             if count > _http.MAX_ENTRIES:
                 raise ValueError("github_listing_limit")
-            if key == "repositories" and (
-                not isinstance(result.get("total_count"), int) or result["total_count"] < count
-            ):
-                raise ValueError("github_response_invalid")
+            if key == "repositories":
+                size = result.get("total_count") if isinstance(result, dict) else None
+                if type(size) is not int or size < count:
+                    raise ValueError("github_response_invalid")
+                if total is not None and size != total:
+                    raise ValueError("github_inventory_changed_during_listing")
+                total = size
             yield entries
             target = _http.next_link(
                 headers,
@@ -304,7 +308,7 @@ class Client:
                 by_id(path, repository),
             )
             if target is None:
-                if key == "repositories" and count != result["total_count"]:
+                if total is not None and count != total:
                     raise ValueError("github_listing_incomplete")
                 return
             query = parse_qs(target.query, strict_parsing=True)

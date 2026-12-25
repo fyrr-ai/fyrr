@@ -8,6 +8,9 @@ from fyrr_connectors.github.config import Scope, Settings
 
 def test_scope_defaults():
     repo = Scope.parse({"repositories": [{"id": 1, "branch": "main"}]}).repositories[0]
+    assert (
+        Scope.parse({"repositories": [{"id": n} for n in range(1, 201)]}).repositories[-1].id == 200
+    )
     assert (repo.issues, repo.pull_requests, repo.prose, repo.code) == (True, True, True, False)
 
 
@@ -17,7 +20,7 @@ def test_scope_defaults():
         {"id": 0, "branch": "main"},
         {"id": True, "branch": "main"},
         {"id": "1", "branch": "main"},
-        {"id": 1},
+        {},
         {"id": 1, "branch": ""},
         {"id": 1, "branch": "\0"},
         {"id": 1, "branch": "main", "unknown": True},

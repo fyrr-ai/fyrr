@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import re
+import zlib
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -12,7 +14,7 @@ from typing import Any
 
 from ..validate import MAX_CURSOR_BYTES
 from .client import Client, instant, number, object_id
-from .config import RepositoryScope, Scope
+from .config import Scope, SelectedRepository, valid_name
 
 
 class FeedKind(StrEnum):
@@ -41,16 +43,9 @@ class Repository:
     def read(cls, client: Client, repo_id: int) -> Repository:
         body = client.get(f"/repositories/{repo_id}")
         name, owner = body.get("full_name"), body.get("owner")
-        if (
-            object_id(body) != repo_id
-            or not isinstance(name, str)
-            or len(name.encode()) > 256
-            or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", name)
-        ):
+        if object_id(body) != repo_id or not isinstance(name, str) or not valid_name(name):
             raise ValueError("github_repository_invalid")
         if not isinstance(owner, dict) or owner.get("type") not in ("User", "Organization"):
-            raise ValueError("github_repository_invalid")
-        if any(part in (".", "..") for part in name.split("/")):
             raise ValueError("github_repository_invalid")
         visibility = body.get("visibility")
         if visibility not in ("private", "public", "internal") or not isinstance(
@@ -60,14 +55,24 @@ class Repository:
         return cls(repo_id, name, visibility, object_id(owner), owner["type"], body["archived"])
 
 
-def inventory(client: Client) -> set[int]:
-    found: set[int] = set()
+def inventory(client: Client, scope: Scope) -> dict[int, tuple[str, str | None]]:
+    by_name = any(item.id is None for item in scope.repositories)
+    defaults = any(item.branch is None for item in scope.repositories)
+    found: dict[int, tuple[str, str | None]] = {}
+    names: set[str] = set()
     for entries in client.pages("/installation/repositories", key="repositories"):
         for entry in entries:
             repo_id = object_id(entry)
             if repo_id in found:
                 raise ValueError("github_inventory_duplicate")
-            found.add(repo_id)
+            name = entry.get("full_name") if by_name else ""
+            if not isinstance(name, str) or (by_name and not valid_name(name)):
+                raise ValueError("github_repository_invalid")
+            if by_name:
+                if name.lower() in names:
+                    raise ValueError("github_inventory_duplicate")
+                names.add(name.lower())
+            found[repo_id] = (name, entry.get("default_branch") if defaults else None)
     return found
 
 
@@ -142,13 +147,21 @@ class Cursor:
     #: The roots of the conversations that GitHub denied an unfinished run, until it answers for
     #: them. The next one asks for them again: the delete is handed over, and no feed may list them.
     denied: list[str] = field(default_factory=list)
+    skipped: int | None = None
 
     @classmethod
     def decode(cls, text: str | None, scope: Scope) -> Cursor:
         fingerprint = hashlib.sha256(
             json.dumps(
                 [
-                    [r.id, r.branch, r.issues, r.pull_requests, r.prose, r.code]
+                    [
+                        r.id if r.id else [r.name, r.pattern, r.exclude],
+                        r.branch,
+                        r.issues,
+                        r.pull_requests,
+                        r.prose,
+                        r.code,
+                    ]
                     for r in scope.repositories
                 ],
                 separators=(",", ":"),
@@ -160,6 +173,12 @@ class Cursor:
         try:
             if len(text.encode()) > MAX_CURSOR_BYTES:
                 raise ValueError
+            if text.startswith("Z"):
+                stream = zlib.decompressobj()
+                raw = stream.decompress(base64.b85decode(text[1:]), 256 * 1024)
+                if not stream.eof or stream.unused_data:
+                    raise ValueError
+                text = raw.decode("ascii")
             body = json.loads(text)
             if (
                 body["v"] != 1
@@ -168,9 +187,8 @@ class Cursor:
             ):
                 raise ValueError
             observed = {number(value) for value in body["observed"]}
-            if len(observed) > 64:
-                raise ValueError
-            fresh.observed = observed & {repo.id for repo in scope.repositories}
+            ids = {repo.id for repo in scope.repositories}
+            fresh.observed = observed if None in ids else observed.intersection(ids)
             if body["scope"] != fingerprint:
                 return fresh
             for key, value in body["repos"].items():
@@ -237,14 +255,11 @@ class Cursor:
                 fresh.spent = number(body["spent"])
             fresh.denied = list(body.get("denied", []))
             refs = [ConversationRef.decode(root) for root in fresh.denied]
-            if len(fresh.repos) > 64 or {
-                *fresh.repos,
-                fresh.turn or 0,
-                *(ref and ref.repo_id for ref in refs),
-            } - {0, *(r.id for r in scope.repositories)}:
+            used = {*fresh.repos, fresh.turn or 0, *(ref and ref.repo_id for ref in refs)}
+            if None in used or (None not in ids and used - {0, *ids}):
                 raise ValueError
             return fresh
-        except (ValueError, TypeError, KeyError, AttributeError):
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError, zlib.error):
             raise ValueError("github_cursor_invalid") from None
 
     def encode(self) -> str:
@@ -253,11 +268,13 @@ class Cursor:
                 "v": 1,
                 "scope": self.fingerprint,
                 "observed": sorted(self.observed),
+                **({"skipped": self.skipped} if self.skipped is not None else {}),
                 "repos": {
                     str(key): {
                         "since": r.since,
-                        # Of the last run that came to its end. 64 unfinished ones fit without.
-                        "commit": None if r.walk or r.file else r.commit,
+                        # Only legacy scopes record the last head. Resuming uses
+                        # the file position and blob revisions, never that head.
+                        "commit": None if r.walk or r.file or len(self.repos) > 64 else r.commit,
                         "rotate": r.rotate,
                         "refresh_step": r.refresh_step,
                         "rotation_start": r.rotation_start,
@@ -274,12 +291,14 @@ class Cursor:
             separators=(",", ":"),
             sort_keys=True,
         )
-        if len(text.encode()) > MAX_CURSOR_BYTES:
+        if MAX_CURSOR_BYTES < len(text) <= 256 * 1024:
+            text = "Z" + base64.b85encode(zlib.compress(text.encode())).decode()
+        if len(text) > MAX_CURSOR_BYTES:
             raise ValueError("github_cursor_limit")
         return text
 
 
-def listed(client: Client, repo: Repository, scope: RepositoryScope, start: datetime | None):
+def listed(client: Client, repo: Repository, scope: SelectedRepository, start: datetime | None):
     """The issues and pull requests the scope takes, as the feed lists them, oldest update first."""
     if not (scope.issues or scope.pull_requests):
         return
@@ -297,7 +316,7 @@ def _place(feed: int, entry: dict[str, Any]) -> tuple[int, ...]:
     return feed, int(datetime.fromisoformat(entry["updated_at"]).timestamp()), object_id(entry)
 
 
-def conversations(client: Client, repo: Repository, scope: RepositoryScope, place: RepoCursor):
+def conversations(client: Client, repo: Repository, scope: SelectedRepository, place: RepoCursor):
     """The conversations that the walk has not read, each with the walk's place after it."""
     done = place.walk[1:]
     if done > (1,):
@@ -315,7 +334,7 @@ def conversations(client: Client, repo: Repository, scope: RepositoryScope, plac
             yield ConversationRef(repo.id, FeedKind.ISSUE, object_id(entry), ordinal), after
 
 
-def comment_hints(client: Client, repo: Repository, scope: RepositoryScope, place: RepoCursor):
+def comment_hints(client: Client, repo: Repository, scope: SelectedRepository, place: RepoCursor):
     """The same for the conversations of changed comments; `None` for one out of the scope."""
     done = place.walk[1:]
     feeds = ["/issues/comments"] if scope.issues or scope.pull_requests else []

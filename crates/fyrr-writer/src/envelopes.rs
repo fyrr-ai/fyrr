@@ -35,17 +35,16 @@ async fn source_reads(
         .sources
         .iter()
         .filter(|s| !policy.retired_sources.contains_key(&s.id))
-        .flat_map(|source| {
-            crate::telemetry::read_kinds(source).map(|kind| (source.id.as_str(), kind))
-        });
+        .flat_map(|source| crate::telemetry::read_kinds(source).map(move |kind| (source, kind)));
     let mut in_flight = futures::stream::FuturesOrdered::new();
     let mut reads = Vec::new();
     loop {
         while in_flight.len() < crate::io::CONCURRENCY {
-            let Some((source_id, kind)) = targets.next() else {
+            let Some((source, kind)) = targets.next() else {
                 break;
             };
             in_flight.push_back(async move {
+                let source_id = source.id.as_str();
                 // A missing, damaged or never-completed cursor is a null read: a
                 // connector broken from the start must show up too.
                 let state =
@@ -55,12 +54,26 @@ async fn source_reads(
                         Err(error) => return Err(error),
                     }
                     .filter(|state| state.updated_at > chrono::DateTime::UNIX_EPOCH);
-                Ok(serde_json::json!({
+                let mut read = serde_json::json!({
                     "source_id": source_id,
                     "kind": kind,
                     "last_read_at": state.as_ref().map(|s| s.updated_at),
                     "age_ms": state.as_ref().map(|s| (now - s.updated_at).num_milliseconds().max(0)),
-                }))
+                });
+                if source.provider == "github" && kind == SyncKind::Permissions
+                    && let Some(interval) = source.intervals.permissions
+                {
+                    read["overdue"] = serde_json::json!(read["age_ms"].as_u64()
+                        .is_none_or(|age| age > interval.as_millis()));
+                    // Only expose the bounded count, never the provider cursor.
+                    if let Some(cursor) = state.and_then(|s| s.cursor)
+                        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&cursor)
+                        && let Some(count @ 0..=100_000) = value["skipped"].as_u64()
+                    {
+                        read["skipped_repositories"] = serde_json::json!(count);
+                    }
+                }
+                Ok(read)
             });
         }
         let Some(entry) = in_flight.next().await else {

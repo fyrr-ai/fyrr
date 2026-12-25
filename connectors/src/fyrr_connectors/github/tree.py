@@ -13,7 +13,7 @@ from urllib.parse import quote
 from .._http import MAX_ENTRIES
 from ..consistency import consistent_read
 from .client import Client
-from .config import RepositoryScope
+from .config import SelectedRepository
 from .feeds import Repository
 
 PROSE = {".md", ".markdown", ".rst", ".txt", ".text"}
@@ -85,7 +85,7 @@ class Tree:
     def __init__(self, client: Client):
         self.client = client
 
-    def head(self, repo: Repository, scope: RepositoryScope) -> str:
+    def head(self, repo: Repository, scope: SelectedRepository) -> str:
         """The branch's commit. Two answers in a row must agree on it, as one can come from
         a replica that is behind."""
 
@@ -97,7 +97,7 @@ class Tree:
 
         return consistent_read(read, error="github_branch_unstable")
 
-    def files(self, repo: Repository, scope: RepositoryScope, commit: str):
+    def files(self, repo: Repository, scope: SelectedRepository, commit: str):
         body = self.client.get(repo.path + "/git/commits/" + commit)
         tree_sha = sha(body.get("tree", {}).get("sha"))
         result = self.client.get(repo.path + "/git/trees/" + tree_sha, {"recursive": "1"})

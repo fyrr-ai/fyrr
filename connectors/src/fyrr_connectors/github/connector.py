@@ -37,7 +37,7 @@ from ..validate import ContractViolation
 from . import conversation, render
 from .auth import AppAuth
 from .client import ApiError, Client, ResponseLimit, number, object_id
-from .config import RepositoryScope, Scope, Settings
+from .config import Scope, SelectedRepository, Settings, valid_branch
 from .feeds import (
     ConversationRef,
     Cursor,
@@ -83,19 +83,45 @@ class GitHub(Connector[Settings, Scope]):
         self.client = Client(settings.api_endpoint)
         self.auth = AppAuth(self.client, settings)
         self.tree = Tree(self.client)
-        self.installed = inventory(self.client)
         self.scope = scope
-        self.repos = {
-            item.id: Repository.read(self.client, item.id)
-            for item in scope.repositories
-            if item.id in self.installed
-        }
-        if any(repo.owner_id != self.auth.installation.account_id for repo in self.repos.values()):
-            raise ValueError("github_repository_account_mismatch")
-        if self.context.permissions == "sync" and any(
-            repo.visibility != "private" for repo in self.repos.values()
-        ):
-            raise ValueError("github_sync_private_only")
+        self.installed = inventory(self.client, scope)
+        self.items: dict[int, SelectedRepository] = {}
+        self.repos: dict[int, Repository] = {}
+        self.skipped: set[int] = set()
+        self.explicit = {r.id for r in scope.repositories if r.id is not None}
+        for rule in scope.repositories:
+            candidates = (rule.id,) if rule.id is not None else self.installed.keys()
+            for repo_id in candidates:
+                if repo_id not in self.installed:
+                    continue
+                name, default = self.installed[repo_id]
+                if rule.id is None and not rule.matches(name):
+                    continue
+                if repo_id in self.items or repo_id in self.skipped:
+                    raise ValueError("github_inventory_duplicate")
+                repo = Repository.read(self.client, repo_id)
+                if name and repo.name != name:
+                    raise ValueError("github_repository_moved_during_listing")
+                if repo.owner_id != self.auth.installation.account_id:
+                    raise ValueError("github_repository_account_mismatch")
+                if self.context.permissions == "sync" and repo.visibility != "private":
+                    if rule.pattern is None:
+                        raise ValueError("github_sync_private_only")
+                    self.skipped.add(repo_id)
+                    continue
+                branch = rule.branch or default
+                if not isinstance(branch, str) or not valid_branch(branch):
+                    raise ValueError("github_branch_invalid")
+                self.items[repo_id] = SelectedRepository(
+                    repo_id,
+                    branch,
+                    rule.issues,
+                    rule.pull_requests,
+                    rule.prose,
+                    rule.code,
+                    rule.pattern is not None,
+                )
+                self.repos[repo_id] = repo
         self.known: dict[str, str] = {}
         # Roots without a revision: those the effective view lacks, until this
         # run upserts one, and those this run deletes.
@@ -120,6 +146,8 @@ class GitHub(Connector[Settings, Scope]):
     def _missing_roots(self, observed: set[int]):
         known_repos = {ref.repo_id for root in self.known if (ref := ConversationRef.decode(root))}
         for item in self.scope.repositories:
+            if item.id is None:
+                continue
             if item.id not in self.installed and item.id not in observed | known_repos:
                 # Even a files-only source has stable repository prefixes.
                 prefix = f"github:repo:{item.id}:"
@@ -153,6 +181,10 @@ class GitHub(Connector[Settings, Scope]):
         # Moves with the reads: what it says is done is pending or handed over.
         state = Cursor.decode(cursor, self.scope)
         self._missing_roots(state.observed)
+        state.observed.intersection_update(self.items.keys() | self.explicit)
+        state.denied = [root for root in state.denied if int(root.split(":")[2]) in self.items]
+        if state.turn not in self.items:
+            state.turn = None
         state.repos = {key: state.repos.get(key, RepoCursor()) for key in self.repos}
         kept = state.encode()
         pending: dict[str, Upsert | Delete] = {}
@@ -257,7 +289,7 @@ class GitHub(Connector[Settings, Scope]):
                 state.denied = [*state.denied, ref.root][:DENIED]
             yield from hand(change)
 
-        def repository(item: RepositoryScope) -> Iterator[ContentBatch]:
+        def repository(item: SelectedRepository) -> Iterator[ContentBatch]:
             repo, place = self.repos[item.id], state.repos[item.id]
             begun = clock()
             # First what the last run was denied. An answer counts, so no source stops here.
@@ -299,7 +331,12 @@ class GitHub(Connector[Settings, Scope]):
                 current = {ref.root for ref in files}
                 repository_revision = hashlib.sha256(
                     json.dumps(
-                        [render.FILE_FORMAT, repo.name, repo.visibility, repo.archived]
+                        [
+                            render.FILE_FORMAT,
+                            repo.id if item.by_pattern else repo.name,
+                            repo.visibility,
+                            repo.archived,
+                        ]
                     ).encode()
                 ).hexdigest()[:32]
                 numbered = list(enumerate(files, 1))
@@ -386,7 +423,7 @@ class GitHub(Connector[Settings, Scope]):
             state.observed.add(item.id)
             took[item.id] = clock() - asked[item.id]
 
-        def again(item: RepositoryScope) -> Iterator[tuple[int, Repository, ConversationRef]]:
+        def again(item: SelectedRepository) -> Iterator[tuple[int, Repository, ConversationRef]]:
             """What the rotation reads of a repository in this run, and since when each is due.
             Asking for the next one says that this one is read."""
             repo, place = self.repos[item.id], state.repos[item.id]
@@ -428,9 +465,9 @@ class GitHub(Connector[Settings, Scope]):
             elif place.rotation_start is None:
                 place.rotation_start = now
 
-        order = [item for item in self.scope.repositories if item.id in self.repos]
-        ids = [item.id for item in order]
-        first = ids.index(state.turn) + 1 if state.turn in ids else 0
+        order = list(self.items.values())
+        ids = list(self.items)
+        first = ids.index(state.turn) + 1 if state.turn is not None and state.turn in ids else 0
         order = order[first:] + order[:first]
         # The first walk through a repository can take hours: it comes after the others.
         new = [item for item in order if state.repos[item.id].since is None]
@@ -464,10 +501,8 @@ class GitHub(Connector[Settings, Scope]):
         roots: set[str] = set()
         # Known roots this pass read and found gone.
         self._gone: set[str] = set()
-        for item in self.scope.repositories:
-            if item.id not in self.repos:
-                continue
-            repo = self.repos[item.id]
+        for repo_id, item in self.items.items():
+            repo = self.repos[repo_id]
             # The feed does not give the ID of a pull request: a known one is found by its
             # number, one that content has not read yet is left out.
             pulls: set[int] = set()
@@ -495,12 +530,12 @@ class GitHub(Connector[Settings, Scope]):
                     roots.add(root)
                 else:
                     self._gone.add(root)
-            current = Repository.read(self.client, item.id)
+            current = Repository.read(self.client, repo_id)
             if current != repo:
                 raise ValueError("github_repository_moved_during_listing")
             if len(roots) > MAX_ENTRIES:
                 raise ValueError("github_listing_limit")
-        if inventory(self.client) != self.installed:
+        if inventory(self.client, self.scope) != self.installed:
             raise ValueError("github_inventory_changed_during_listing")
         return roots
 
@@ -521,7 +556,9 @@ class GitHub(Connector[Settings, Scope]):
         before = {repo.id: collaborators(self.client, repo) for repo in self.repos.values()}
         roots = self._listing_ids(state.observed) | set(self.known)
         access = AccessSnapshot.read(self.client, self.repos, before)
-        configured = {repo.id for repo in self.scope.repositories}
+        configured = self.explicit | self.repos.keys() | state.observed
+        if any(rule.pattern is not None for rule in self.scope.repositories):
+            state.skipped = len(self.skipped)
         repository_ids = configured | {int(root.split(":")[2]) for root in roots}
         grants = []
         for repo_id in sorted(repository_ids):
@@ -546,6 +583,7 @@ class GitHub(Connector[Settings, Scope]):
             )
             for root in sorted(roots)
         ]
+        state.observed.intersection_update(self.explicit)
         state.observed.update(self.repos)
         frontier = state.encode()
         # Every batch is cut and measured before the first is yielded: no
@@ -580,6 +618,7 @@ class GitHub(Connector[Settings, Scope]):
         state = Cursor.decode(cursor, self.scope)
         self._missing_roots(state.observed)
         access = AccessSnapshot.read(self.client, self.repos)
+        state.observed.intersection_update(self.explicit)
         state.observed.update(self.repos)
         frontier = state.encode()
         snapshot_id = hashlib.sha256(f"{frontier}:{time.time_ns()}".encode()).hexdigest()

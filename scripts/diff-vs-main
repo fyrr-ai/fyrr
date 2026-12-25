@@ -292,6 +292,7 @@ class Fake:
         #: names (a key), which `env` passes to every process.
         self.connection = json.loads(self.child.stdout.readline())
         self.endpoint = self.connection["endpoint"]
+        self.request_log = table.get("request_log", False)
         self.source = table.get("source", "").replace("{endpoint}", self.endpoint)
         self.env = {name: self.connection[key] for name, key in table.get("env", {}).items()}
 
@@ -1387,6 +1388,8 @@ fixture = "{self.root / "input.json"}"
                 requests=self.requests(record),
                 seconds=round(time.monotonic() - started, 1),
             )
+            if self.fake and self.fake.request_log:
+                result["provider_requests"] = self.fake.call("request_log", {})
             if gate is not None and not events.gated:
                 events.events.append({"do": "gate", "path": "gate-ready", "fired": False})
             unfired = [
@@ -2273,7 +2276,7 @@ SCENARIO = {
                 "token_seconds",
             ]
         ),
-        "fake": {"script": None, "source": None, "env": None},
+        "fake": {"script": None, "source": None, "env": None, "request_log": None},
     },
     "step": [STEP],
     "expect": [MATCH],

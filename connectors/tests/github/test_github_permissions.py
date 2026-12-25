@@ -158,6 +158,16 @@ def test_revoked_collaborator_and_removed_repo_get_empty_grant(github, index):
     index.mode = "sync"
     github.collaborator(1, 7)
     assert grants(index)["github:repo:1"].readers
+    index.scope = {"repositories": [{"pattern": "synthetic/repo-*"}]}
+    github.repo(2, visibility="internal")
+    github.repos[1]["visibility"] = "public"
+    assert grants(index)["github:repo:1"].readers == ()
+    assert not index.listing()
+    assert list(index.run("members"))[-1].users == ()
+    github.repos[1].update(visibility="private", full_name="synthetic/outside")
+    assert grants(index)["github:repo:1"].readers == ()
+    github.repos[1]["full_name"] = "synthetic/repo-1"
+    assert grants(index)["github:repo:1"].readers
     github.acls[1].clear()
     assert grants(index)["github:repo:1"].readers == ()
     github.repos[1]["installed"] = False

@@ -177,6 +177,8 @@ world for each; `{endpoint}` in `source` is its address. A step's
 world (`POST /fake/issue`) before the step runs, also in a step an event runs.
 `env = { FYRR_TEST_GDRIVE_KEY = "service_account" }` in `fake` passes a field of
 the script's first line, such as a key it made, to every process.
+Set `request_log = true` in `fake` to compare the ordered calls returned by
+`POST /fake/request_log` after each command. The fake must omit credentials.
 
 With `keycloak`, the realm has users `u00000`… (`user-N@example.test`) and
 top-level groups `g000`…, each with `children` child groups `g000c0`… (default

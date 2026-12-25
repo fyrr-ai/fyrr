@@ -22,8 +22,8 @@
 2. Install it on the account that owns the repositories, and select the repositories.
 3. Create a private key for the App. GitHub gives you a file. Put its whole text into the
    writer's environment: `export FYRR_GITHUB_APP_KEY="$(cat fyrr.private-key.pem)"`.
-4. Collect four numbers. fyrr uses numbers and not names, so a renamed or transferred
-   repository keeps its documents:
+4. Collect the first three numbers. For the setup below, also look up the repository ID.
+   With v0.3.0 you can [choose repositories by name](#choose-repositories-needs-v030).
 
    | Key | Where to find it |
    | --- | --- |
@@ -50,7 +50,7 @@ installation_id = 67890
 account_id = 24680
 private_key = { env = "FYRR_GITHUB_APP_KEY" }
 
-[[sources.scope.repositories]]  # repeat for each repository, at most 64
+[[sources.scope.repositories]]  # repeat for each repository (up to 64 in 0.2)
 id = 13579
 branch = "main"
 issues = true
@@ -59,13 +59,37 @@ prose = true
 code = false
 ```
 
-- **`branch`** is the one branch whose files are read. You must name it.
+- **`branch`** is the one branch whose files are read. In 0.2 you must name it.
 - **`prose`** reads `.md`, `.markdown`, `.rst`, `.txt` and `.text` files, and files named
   such as `README`, `LICENSE` or `CHANGELOG`.
 - **`code`** also reads source files, such as `.py`, `.rs`, `.ts`, `.go`, `.java`, `.sql`
   and `.yaml`.
 - **Without a line of its own**, each of `issues`, `pull_requests` and `prose` is on, and
   `code` is off. A repository needs at least one of the four.
+
+### Choose repositories (needs v0.3.0)
+
+To follow new repositories automatically, replace the `[[sources.scope.repositories]]`
+table above with this one. It takes the whole installation except the listed names and
+patterns, using each repository's default branch.
+
+```toml
+[[sources.scope.repositories]]
+pattern = "*"
+exclude = ["acme/sandbox", "acme/archive-*"]
+```
+
+- Choose one of `id`, `name = "acme/handbook"` or `pattern = "acme/docs-*"` per table.
+  Names ignore case. In patterns and exclusions, `*` matches any number of characters
+  and `?` matches one. Only a pattern takes `exclude`. Keep tables disjoint.
+- Leave out `branch` to follow the default branch, or set it to pin one branch.
+  The four content switches above apply to every match. One source can cover more
+  than 64 repositories.
+- A name follows that exact name. Use an ID to follow one repository through a rename.
+  A rename within a pattern keeps the numeric ID and does not re-index unchanged text.
+  The project name and links on existing documents change with their next edit.
+- A repository that leaves the installation or stops matching disappears on the next
+  complete listing. A failed or partial listing removes nothing.
 
 ## Documents
 
@@ -110,10 +134,24 @@ requests are used up, it fails with `provider_failure`, and the next run continu
 there. The same holds for a run that `--timeout` stopped. Do not use `--full` to hurry it:
 that starts over.
 
-With `sync`, a content run stops early to leave about a tenth of the hour's requests for
-rights. A permissions run needs about 13 requests for each repository and 2 for every 100
-issues and pull requests. A members run needs fewer. With up to about 60 requests for a
-run, an interval of 15 minutes works for both. Above that, choose a longer one.
+### Plan the request budget
+
+A permissions read takes about 13 requests per repository plus 2 per 100 issues and
+pull requests. For 200 repositories every 15 minutes that is over 10,400 requests an
+hour with issues to read. The [GitHub installation limit](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#primary-rate-limit-for-github-app-installations)
+starts at 5,000 per hour and grows to 12,500, or 15,000 on GitHub Enterprise Cloud.
+Content, listings and members share that budget.
+
+fyrr checks GitHub's remaining requests and reset time. With `sync`, content can stop
+early to leave about a tenth of the budget for rights. When the wait is too long,
+`github_rate_wait_budget` ends the run. A partial permissions read never replaces
+published rights. Leave room for complete reads by narrowing the scope or increasing
+the intervals. Longer permissions intervals delay revocations.
+
+With v0.3.0, `writer status` reports an overdue permissions read. In the JSON
+`source_reads` entry for `permissions`, `overdue` is true if no read has completed or
+the last success is older than the configured interval. Check `age_ms` and the sync
+error before changing the schedule.
 
 ## Permissions
 
@@ -130,7 +168,10 @@ fyrr:
 - **No account connects by itself.** GitHub confirms no corporate e-mail address, so
   [connect](access.md#connect-accounts-to-people) each person. `gh api users/LOGIN --jq .id`
   gives the user ID.
-- **Public and internal repositories are refused.** Use a source with `fixed` for them.
+- **Public and internal repositories** need a source with `fixed` when selected by ID or
+  name. A pattern skips them (needs v0.3.0). If a private match becomes public or
+  internal, the next successful permissions read removes its readers. `writer status`
+  reports the number skipped in that read as `skipped_repositories` in `source_reads`.
 - **Everything or nothing.** When GitHub gives an incomplete list of people, or the list keeps
   changing while the connector reads it, the run fails and the last published rights stay in
   force. Somebody who joins during a run gets access with the next one.
@@ -153,6 +194,7 @@ A sync [names the error](README.md#when-a-connector-fails) after `provider_failu
 | Error | What it means and what to do |
 | --- | --- |
 | `github_installation_mismatch`, `github_repository_account_mismatch` | The numbers in `settings` do not belong together, or a repository belongs to another account. Check them |
+| `github_inventory_duplicate` | Check for overlapping repository selections. If GitHub repeated a repository during paging, retry the read |
 | `github_repository_not_installed` | The App cannot see a repository from the scope. Select it in the installation |
 | `github_sync_private_only` | A repository is public or internal. Move it to a source with `fixed` |
 | `github_rate_wait_budget` | The requests for this hour are used up, or the rest is kept for rights. The next run continues |
