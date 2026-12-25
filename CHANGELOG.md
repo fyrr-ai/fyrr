@@ -21,6 +21,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - The [GitLab connector](docs/connectors/gitlab.md) can follow a group and its subgroups, with separate readers for each project.
 - Search the 30 newest comments and replies on each [Linear issue](docs/connectors/linear.md#documents) and follow a result to the comment (needs v0.3.0).
 - [Claude Code and Codex](docs/connect.md#look-up-earlier-decisions) can look up earlier decisions with sources and dates. [Spec Kit](docs/software-factory.md#look-up-decisions-with-spec-kit) runs the same lookup before specifications and plans.
+- The [sizing guide](docs/sizing.md) shows which sources fit a company of 150 people and how long revoked access can last.
 - One [Slack source](docs/connectors/slack.md) can read 300 channels. `writer status --sources` shows how many still need their first read.
 - Release downloads include both HTTP clients and the connector SDK with SHA-256 checksums. See [client and SDK versions](docs/upgrades.md#client-and-sdk-versions).
 - The [reader metrics](docs/operations.md#how-often-do-searches-find-nothing) count tool calls by outcome, including searches that return no hits.

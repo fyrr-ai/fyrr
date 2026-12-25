@@ -68,6 +68,11 @@ export const navigation = [
         "From a laptop to a bucket, a schedule and Kubernetes."
       ],
       [
+        "sizing.md",
+        "Will a company of 150 people fit?",
+        "Plan the number of sources and how soon readers lose access."
+      ],
+      [
         "team-server.md",
         "A team server with Docker Compose",
         "Share one HTTPS address and give each person an API key that controls which documents they can search."

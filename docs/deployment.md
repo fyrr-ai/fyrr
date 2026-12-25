@@ -12,6 +12,7 @@
 
 | You want to | Go to |
 | --- | --- |
+| Size your sources and plan for revoked access | [Will a company of 150 people fit?](sizing.md) |
 | Choose a setup | [Topology](#topology) |
 | Set up a bucket, a writer and a reader | [Minimal production setup](#minimal-production-setup) |
 | Run the writer as a service or from cron | [Scheduling](#scheduling) |
