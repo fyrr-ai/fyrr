@@ -68,10 +68,12 @@ Each file is one document. Its ID is the path within the directory, such as `ops
 `acme-framework-agreement.txt` by searching for `acme` even if the text never mentions it.
 The connector puts the name without its extension before the text. In Markdown it skips
 the name if the title or first line already says the same thing. Only the first section
-gets the name. If adding it would exceed `writer.document_max_bytes`, the connector
-keeps the full text and leaves out the name. Empty files stay out of the index.
+gets the name. If adding it would exceed `writer.document_max_bytes` or
+`writer.commit.group_max_bytes`, the connector keeps the full text and leaves out the
+name. Empty files stay out of the index.
 
-After an upgrade, the next sync publishes each file with `metadata = true` once more.
+After the upgrade or a change to either limit, the next sync publishes each file with
+`metadata = true` once more so that names that now fit become searchable.
 You do not need `--full`. With `permissions = "sync"`, run a permissions sync and commit
 to make the new revisions visible.
 

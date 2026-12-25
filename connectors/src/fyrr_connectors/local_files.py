@@ -296,18 +296,20 @@ def _name_words(value: str) -> str:
     return re.sub(r"[\s_-]+", " ", value.lower()).strip()
 
 
-def _prepend_name(sections: list[Section], name: str, limit: int) -> None:
-    """Keep the original text if adding the name would quarantine the document."""
+def _prepend_name(change: Upsert, name: str, limit: int) -> Upsert:
+    """Keep the original text if adding the name would exceed the text limit."""
     prefix = f"{name}\n\n"
+    sections = change.sections
     if len(prefix.encode()) + sum(len(section.text.encode()) for section in sections) <= limit:
-        first = sections[0]
-        sections[0] = replace(first, text=prefix + first.text)
+        first = replace(sections[0], text=prefix + sections[0].text)
+        return replace(change, sections=[first, *sections[1:]])
+    return change
 
 
 def _markdown(
-    text: str, stem: str | None, limit: int, *, split_sections: bool
-) -> tuple[str | None, list[Section]]:
-    """Extract optional title and optional heading-delimited sections from Markdown."""
+    text: str, stem: str | None, *, split_sections: bool
+) -> tuple[str | None, list[Section], str | None]:
+    """Return the title, sections and the file name still missing from the text."""
     all_lines = _LINES.split(text)
     if all_lines and all_lines[0].startswith("\ufeff"):
         all_lines[0] = all_lines[0].removeprefix("\ufeff")
@@ -354,15 +356,16 @@ def _markdown(
         sections = [Section(text=text)]
 
     if stem is None:
-        return None, sections
+        return None, sections, None
     indexed_title = fm_title if literal_title else first_h1
     name = _fit(stem)
-    if name and _name_words(name) not in (
+    title = fm_title or first_h1 or name
+    if name and _name_words(name) in (
         _name_words(indexed_title or ""),
         _name_words(first_line),
     ):
-        _prepend_name(sections, name, limit)
-    return fm_title or first_h1 or name, sections
+        name = None
+    return title, sections, name
 
 
 def _personal_root(base: Path, expected: str) -> int:
@@ -556,6 +559,15 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
         if held:
             raise ValueError("local_files_root_empty")
 
+    def _probe_limits(self) -> tuple[int, int, int, int]:
+        limits = self.context.limits
+        return (
+            limits.document_max_bytes,
+            limits.max_bytes,
+            limits.change_max_bytes,
+            limits.record_bytes,
+        )
+
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
         batcher = ContentBatcher(self.context.limits, max_rows=256)
         with self._scan_root() as anchor:
@@ -593,8 +605,19 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                 fingerprint.update((change.source_revision or "delete").encode())
             return ContentBatch(changes=rows, cursor=fingerprint.hexdigest())
 
-        def hand(change: Upsert | Delete) -> Iterator[ContentBatch]:
-            encoded = batcher.encode(change)
+        def hand(
+            change: Upsert | Delete, name: str | None = None, known: dict[str, str] | None = None
+        ) -> Iterator[ContentBatch]:
+            candidate = (
+                _prepend_name(change, name, limit)
+                if name and isinstance(change, Upsert)
+                else change
+            )
+            encoded = batcher.encode(candidate)
+            if candidate is not change and (
+                batcher.oversized(encoded) or not self._fits_preparation(encoded, known)
+            ):
+                encoded = batcher.encode(change)
             if batcher.oversized(encoded) and isinstance(change, Upsert):
                 # Its own row is over a batch: quarantined, as a file over the text limit is.
                 change = replace(change, sections=[Section(text="\0")])
@@ -637,7 +660,7 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                 try:
                     revision, data, updated_at = _local_probe.read(
                         path,
-                        limit,
+                        self._probe_limits(),
                         extract,
                         settings.metadata,
                         settings.markdown_sections,
@@ -668,9 +691,7 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                     except UnicodeDecodeError:
                         text = None
                 if text == "" or (
-                    settings.metadata
-                    and text is not None
-                    and not text.removeprefix("\ufeff").strip()
+                    settings.metadata and text is not None and not text.lstrip("\ufeff").strip()
                 ):
                     # Delete any old revision after a complete walk, like a missing file.
                     found.remove(root)
@@ -681,14 +702,13 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                     and path.suffix.lower() in _MARKDOWN
                     and (settings.metadata or settings.markdown_sections)
                 ):
-                    title, sections = _markdown(
-                        text, stem, limit, split_sections=settings.markdown_sections
+                    title, sections, name = _markdown(
+                        text, stem, split_sections=settings.markdown_sections
                     )
                 else:
                     title = _fit(stem) if stem else None
                     sections = [Section(text=text or "\0")]
-                    if title and text is not None and text != "\0":
-                        _prepend_name(sections, title, limit)
+                    name = title if text is not None and text != "\0" else None
                 yield from hand(
                     Upsert(
                         root_id=root,
@@ -704,7 +724,9 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                         permission_revision="fyrr:require-proof:v1"
                         if self.context.permissions == "sync"
                         else None,
-                    )
+                    ),
+                    name,
+                    known,
                 )
         try:
             for root in self._gone(found, empty):
@@ -823,7 +845,7 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                                 profile.uid,
                                 account.pw_gid,
                                 groups,
-                                self.context.limits.document_max_bytes,
+                                self._probe_limits(),
                                 settings.metadata,
                                 settings.markdown_sections,
                                 files,

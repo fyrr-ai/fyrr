@@ -31,6 +31,7 @@ class Writer:
         metadata: bool = False,
         markdown_sections: bool = False,
         include_documents: bool = False,
+        limits: Limits = LIMITS,
     ) -> LocalFiles:
         view = self.view()
         pages = iter([list(view.items())])
@@ -49,7 +50,7 @@ class Writer:
                     {"metadata": metadata, "markdown_sections": markdown_sections}
                 ),
                 scope=LocalFilesScope.parse(raw_scope),
-                limits=LIMITS,
+                limits=limits,
                 lookup_revisions=lambda roots: {r: view[r] for r in roots if r in view},
                 next_revisions=lambda: next(pages, []),
             )
@@ -755,7 +756,35 @@ def test_file_name_yields_to_the_document_byte_limit(tmp_path: Path, name: str) 
         assert named["sections"] == expected
 
 
-@pytest.mark.parametrize("body", ["\ufeff", "\ufeff \t\n"])
+def test_file_name_yields_to_the_commit_group_limit(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    # The name adds a fourteenth 16 KiB chunk. Each keyword-only record costs 2 KiB.
+    path = tmp_path / "acme-framework-agreement.txt"
+    body = "bordercases " + "a " * 106_490
+    path.write_text(body)
+    limits = Limits(
+        max_rows=256,
+        document_max_bytes=220 << 10,
+        max_bytes=251 << 10,
+        change_max_bytes=(251 - 16) << 10,
+        record_bytes=2048,
+    )
+    raised = replace(limits, max_bytes=255 << 10, change_max_bytes=(255 - 16) << 10)
+    writer = Writer()
+    [original] = writer.sync([tmp_path], metadata=True, limits=limits)
+    assert original["sections"] == [{"text": body}]
+    writer.commit()
+    assert not writer.sync([tmp_path], metadata=True, limits=limits)
+    [updated] = writer.sync([tmp_path], metadata=True, limits=raised)
+    assert updated["sections"] == [{"text": f"{path.stem}\n\n{body}"}]
+
+    writer.sync([tmp_path], markdown_sections=True, limits=limits)
+    writer.commit()
+    assert not writer.sync([tmp_path], markdown_sections=True, limits=raised)
+
+
+@pytest.mark.parametrize("body", ["\ufeff", "\ufeff \t\n", "\ufeff\ufeff"])
 def test_bom_without_text_has_no_searchable_name(tmp_path: Path, body: str) -> None:
     (tmp_path / "emptymarker.md").write_text(body)
     assert not Writer().sync([tmp_path], metadata=True)
@@ -1029,6 +1058,7 @@ def test_kernel_read_requires_the_published_file_and_configured_uid(monkeypatch,
                 source_id="files",
                 permissions="sync",
                 readers=readers,
+                limits=LIMITS,
             )
             return result.documents[0]["body"]
 
@@ -1040,7 +1070,7 @@ def test_kernel_read_requires_the_published_file_and_configured_uid(monkeypatch,
             for c in changes
         )
 
-        def grants():
+        def grants(limits=LIMITS):
             pages = iter([[(c["root_id"], c["source_revision"]) for c in changes]])
             connector = LocalFiles(
                 SourceContext(
@@ -1049,7 +1079,7 @@ def test_kernel_read_requires_the_published_file_and_configured_uid(monkeypatch,
                     readers=("grp:ignored",),
                     settings=LocalFilesSettings.parse(settings),
                     scope=LocalFilesScope.parse(scope),
-                    limits=LIMITS,
+                    limits=limits,
                     next_revisions=lambda: next(pages, []),
                 )
             )
@@ -1064,6 +1094,8 @@ def test_kernel_read_requires_the_published_file_and_configured_uid(monkeypatch,
         assert first_grants[file.name][0] == ("usr:" + user,)
         assert first_grants[file.name][1].startswith(f"fyrr:proof:v1:{file_rev}:")
         assert first_grants["invalid.txt"][0] == ()
+        # A change in the space available for the name needs a new revision and proof.
+        assert not grants(testkit.DEFAULT_LIMITS)[file.name][0]
         none = {file.name: (), "invalid.txt": ()}
         # Account probes start at / and require read permission on every ancestor.
         parent.chmod(0o311)
