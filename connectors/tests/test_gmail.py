@@ -1,5 +1,6 @@
 """Gmail label scans through the installed provider and a loopback Gmail API."""
 
+import json
 from base64 import urlsafe_b64encode
 from dataclasses import asdict
 from itertools import product, repeat
@@ -152,14 +153,17 @@ def test_label_messages(gmail):
     }
     assert first["sections"][0]["text"] == "Přehled\n\na < b & 東京 🦊"
     assert second["sections"][0]["text"] == "(No subject)\n\nŽluťoučký\nA & B"
-    nested = _part("text/plain", "deep")
-    for _ in range(400):
-        nested = _multipart("mixed", nested)
-    responses["messages/ca11"]["payload"] = nested
-    quarantined, following = sync("content").documents[0]["body"]["changes"]
-    assert quarantined["root_id"] == roots[0] and quarantined["sections"] == [{"text": "\0"}]
-    assert following == second
+    # Send raw JSON so the server's encoder never hits its own recursion limit.
+    message = json.dumps({**MESSAGE, "payload": None}).encode()
+    leaf = json.dumps(_part("text/plain", "deep")).encode()
+    for depth in (400, 500):
+        nested = b'{"mimeType":"multipart/mixed","parts":[' * depth + leaf + b"]}" * depth
+        responses["messages/ca11"] = message.replace(b"null", nested)
+        quarantined, following = sync("content").documents[0]["body"]["changes"]
+        assert quarantined["root_id"] == roots[0] and quarantined["sections"] == [{"text": "\0"}]
+        assert following == second
 
+    responses["messages/ca11"] = dict(MESSAGE)
     responses["messages/ca11"]["payload"] = _part(
         "text/plain",
         "hidden",
@@ -375,7 +379,6 @@ def test_reader_revisions(gmail, monkeypatch):
 
 if __name__ == "__main__":
     # Serve the same label to scripts/diff-vs-main.
-    import json
     import sys
 
     server, responses, _ = _label()

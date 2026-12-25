@@ -100,6 +100,12 @@ def _message(item: dict, account: str) -> Document:
     except RecursionError:
         # Keep the root in the scan and quarantine only this deeply nested message.
         content = "\0"
+    return _document(account, identity, subject, content, updated)
+
+
+def _document(
+    account: str, identity: str, subject: str, content: str, updated: datetime | None
+) -> Document:
     return Document(
         root_id=f"gmail:{account}:{identity}",
         source_type="gmail-message",
@@ -168,7 +174,12 @@ class Gmail(DelegatedSnapshot[Settings, Scope]):
             if not _valid(info) or info.get("id") != label:
                 raise ValueError("gmail_label_mismatch")
             for identity in _ids(api, label):
-                item = api.get(f"{_USER}/messages/{identity}", params={"format": "full"})
+                try:
+                    item = api.get(f"{_USER}/messages/{identity}", params={"format": "full"})
+                except RecursionError:
+                    # The JSON decoder can reach its limit before we have MIME headers.
+                    yield _document(account, identity, "", "\0", None)
+                    continue
                 if not _valid(item) or item.get("id") != identity:
                     raise ValueError("gmail_message_mismatch")
                 labels = entries(item.get("labelIds"), ValueError("gmail_labels_invalid"), str)
