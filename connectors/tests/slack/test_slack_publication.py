@@ -104,18 +104,32 @@ def test_quiet_channel_after_retention(slack, slack_index):
         slack.requests.clear()
         slack.clock += HOUR // 4
         changes = slack_index.sync()
-        assert len(slack.requests) <= 11
+        assert len(slack.requests) == 4
         assert not changes
     slack.post(text="Back again.")
     assert len(slack_index.sync()) == 1
 
 
-def test_returning_channel_recovers_unexpired_history(slack, slack_index):
+def old_threads(slack, channel):
+    slack.page_size = 100
+    for _ in range(105):
+        parent = slack.post(channel)
+        slack.post(channel, thread=parent["ts"])
+    slack.clock += 4 * 24 * HOUR
+
+
+@pytest.mark.parametrize("recent", [False, True])
+def test_returning_channel_recovers_unexpired_history(slack, slack_index, recent):
     slack_index.limits = replace(slack_index.limits, retention_days=1)
-    slack.post(text="Before the overlap.")
-    slack.post(text="Recent.", seconds=7200)
-    original = slack_index.sync()
-    assert len(original) == 2
+    old = slack.post(text="Old.")
+    parent = slack.post(seconds=400)
+    old_threads(slack, "C001")
+    slack.edit("C001", old["ts"], "Edited.")
+    slack.post(thread=parent["ts"], text="New reply.")
+    slack.clock += 23 * HOUR
+    if recent:
+        slack.post(text="Recent.")
+    slack_index.sync()
 
     # Only the listing ran while the channel was out of scope.
     slack_index.scope["exclude"] = ["C001"]
@@ -123,28 +137,50 @@ def test_returning_channel_recovers_unexpired_history(slack, slack_index):
     slack_index.revisions.clear()
     slack_index.published.clear()
     del slack_index.scope["exclude"]
-    assert slack_index.sync() == original
+    restored = {c["sections"][-1]["text"] for c in slack_index.sync().values()}
+    assert {"Edited.", "New reply."} <= restored
+    assert ("Recent." in restored) == recent
 
 
-def test_edit_of_an_expired_window_returns_on_the_next_sweep(slack, slack_index):
+@pytest.mark.parametrize("width", [None, 11, 32])
+def test_expired_threads_take_turns_after_reply_edits(slack, slack_index, monkeypatch, width):
+    channel = "C001"
+    if width:
+        import zlib
+
+        channel = rooms(slack, width)[0]
+        compress = zlib.compress
+        monkeypatch.setattr(zlib, "compress", lambda raw: compress(raw, level=0))
     slack_index.limits = replace(slack_index.limits, retention_days=1)
-    first = slack.post(text="Old.")
-    slack.post(text="Same window.")
-    root = next(iter(slack_index.sync()))
-    slack.clock += 48 * HOUR
+    first = slack.post(channel, "Old.")
+    slack.post(channel, "Same window.")
+    parent = slack.post(channel, seconds=400)
+    reply = slack.post(channel, thread=parent["ts"])
+    old_threads(slack, channel)
     slack_index.sync()
-    slack_index.revisions.clear()
-    slack_index.published.clear()
-    for _ in range(2):
-        slack.clock += 13 * HOUR
-        slack_index.sync()
-        # The writer drops any redelivery that is still too old.
+    seen = set()
+    for turn in range(2):
+        # The writer drops the entire expired history after each delivery.
         slack_index.revisions.clear()
         slack_index.published.clear()
-    slack.edit("C001", first["ts"], "Edited.")
-    slack.clock += 13 * HOUR
-    restored = slack_index.sync()[root]
-    assert [s["text"] for s in restored["sections"]] == ["Edited.", "Same window."]
+        if turn:
+            slack.edit(channel, first["ts"], "Edited.")
+            slack.edit(channel, reply["ts"], "Edited reply.")
+        slack.requests.clear()
+        slack.clock += 13 * HOUR
+        changes = slack_index.sync()
+        assert len(slack_index.cursor.encode()) <= 16384
+        if width and not turn:
+            assert '"packed"' in slack_index.cursor
+            # Give this channel the next sweep without waiting for 299 others.
+            slack_index.scope["include"] = [channel]
+        calls = [p["ts"] for method, p in slack.requests if method == "conversations.replies"]
+        assert len(calls) <= 100
+        seen.update(calls)
+    assert len(seen) == 106
+    texts = [[s["text"] for s in c["sections"]] for c in changes.values()]
+    assert ["Edited.", "Same window."] in texts
+    assert ["Body.", "Edited reply."] in texts
 
 
 def test_a_first_sync_that_is_stopped_goes_on(slack, slack_index, sync):

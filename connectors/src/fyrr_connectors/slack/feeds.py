@@ -153,7 +153,7 @@ class ChannelCursor:
     #: When the sweep before the present one began, and when the present one did. All of the
     #: channel was looked through since the former: by that sweep, or by the news behind its end.
     sweeps: list[int] = field(default_factory=list)
-    #: No document of the channel was ever handed over.
+    #: No document handed over can still be within retention, or none was handed over.
     empty: bool = False
     #: The first history read has started and has yet to finish.
     initial: bool = False
@@ -396,7 +396,7 @@ def _pack(channels):
         # Use the six free digits for the early check. A partial read needs
         # the full message timestamp to resume inside a window.
         since = place.since
-        if not short and len(place.look) != 2:
+        if len(place.look) != 2:
             since = since // 1_000_000 * 1_000_000 + place.early_offset
         for stamp in (since, place.windows, place.threads):
             n = n * 10**18 + stamp
@@ -439,7 +439,7 @@ def _unpack(text):
         n, threads = divmod(n, 10**18)
         n, windows = divmod(n, 10**18)
         n, since = divmod(n, 10**18)
-        early_offset = since % 1_000_000 if not short and flags // 2 != 2 else 0
+        early_offset = since % 1_000_000 if flags // 2 != 2 else 0
         suffix = ""
         while n >= 36:
             n, digit = divmod(n, 36)
