@@ -29,7 +29,7 @@ from .auth import Identity
 from .client import ApiError, Client, number
 from .comments import visibility_signature
 from .config import Scope, Settings
-from .feeds import BindingRevisionLimit, Cursor, IssueBinding, fingerprint, rotation, stamp
+from .feeds import BindingRevisionLimit, Cursor, IssueBinding, fingerprint, rotation
 from .members import Directory, account_id, user_id
 from .permissions import DYNAMIC, PolicyGraph, container, digest, field_id, policy_token
 from .projects import Project, lead
@@ -199,7 +199,7 @@ class Jira(Connector[Settings, Scope]):
             return bool(binding.targets) or any(c.restricted for c in comments)
         return binding.visibility != visibility_signature(comments)
 
-    def _readings(self, hints):
+    def _readings(self, hints, lower, observed, expected):
         """Each issue of `hints` and its comments, read by the pool, in the order of `hints`."""
 
         def read(item):
@@ -209,7 +209,22 @@ class Jira(Connector[Settings, Scope]):
 
         items = list(hints.items())
         for offset in range(0, len(items), READ_IDS):
-            yield from self.pool.map(read, items[offset : offset + READ_IDS])
+            for identity, hint, issue, comments in self.pool.map(
+                read, items[offset : offset + READ_IDS]
+            ):
+                # Rotation and policy reads can predate the search window. A missing
+                # hint for an issue already read is the canonical recheck itself.
+                current = issue or hint
+                in_window = current and issues.moved(current, lower)
+                if issue and in_window and (hint or identity not in observed):
+                    expected.add(identity)
+                else:
+                    expected.discard(identity)
+                if current:
+                    observed[identity] = current["fields"]["updated"]
+                else:
+                    observed.pop(identity, None)
+                yield identity, issue, comments
 
     def _change(self, issue, comments):
         identity = number(issue["id"])
@@ -315,7 +330,8 @@ class Jira(Connector[Settings, Scope]):
         if again:
             parts = [sorted(candidates), again, rechecked]
         last = max(candidates, default=0)
-        observed = {}
+        observed: dict[int, str] = {}
+        expected: set[int] = set()
         width = min(READ_IDS, self.context.limits.max_rows)
         batcher = ContentBatcher(self.context.limits, max_rows=width)
         handed, sent = time.monotonic(), None
@@ -326,12 +342,10 @@ class Jira(Connector[Settings, Scope]):
                 hints = {identity: candidates.get(identity) for identity in chunk}
                 readings = {}
                 for _ in range(3):
-                    for identity, hint, issue, comments in self._readings(hints):
+                    for identity, issue, comments in self._readings(
+                        hints, lower, observed, expected
+                    ):
                         readings[identity] = (issue, comments)
-                        if issue or hint:
-                            updated = (issue or hint)["fields"]["updated"]
-                            stamp(updated)
-                            observed[identity] = updated
                     catchup = issues.candidates(
                         self,
                         lower,
@@ -343,6 +357,7 @@ class Jira(Connector[Settings, Scope]):
                         for identity, item in catchup.items()
                         if observed.get(identity) != item["fields"]["updated"]
                     }
+                    hints.update((i, None) for i in chunk if i in expected and i not in catchup)
                     if not hints:
                         break
                 else:
@@ -391,12 +406,14 @@ class Jira(Connector[Settings, Scope]):
                     self._confirm()
                     yield ContentBatch(changes=batcher.take()[1], cursor=durable)
                     handed, sent = time.monotonic(), durable
+            catchup = issues.candidates(self, lower, self.client.now)
             candidates = {
                 identity: item
-                for identity, item in issues.candidates(self, lower, self.client.now).items()
+                for identity, item in catchup.items()
                 if observed.get(identity) != item["fields"]["updated"]
                 and (identity not in passed or issues.moved(item, began))
             }
+            candidates.update(dict.fromkeys(expected - catchup.keys()))
             if not candidates:
                 break
             parts = [sorted(candidates)]
@@ -659,10 +676,11 @@ class Jira(Connector[Settings, Scope]):
     def _access_documents(self, graph, candidates, lower, due):
         """The permissions of the issues of `candidates`, each read canonically,
         and of those changed meanwhile, until a read finds none changed."""
-        observed = {}
+        observed: dict[int, str] = {}
+        expected: set[int] = set()
         documents = {}
         for _ in range(3):
-            for identity, hint, issue, comments in self._readings(candidates):
+            for identity, issue, comments in self._readings(candidates, lower, observed, expected):
                 if issue:
                     if self._restrictions_changed(identity, comments):
                         raise ValueError("jira_published_visibility_stale")
@@ -690,8 +708,6 @@ class Jira(Connector[Settings, Scope]):
                         readers=readers,
                         containers=containers,
                     )
-                    stamp(issue["fields"]["updated"])
-                    observed[identity] = issue["fields"]["updated"]
                 else:
                     documents[identity] = DocumentPermission(
                         root_id=self._root(identity),
@@ -699,9 +715,6 @@ class Jira(Connector[Settings, Scope]):
                         readers=(),
                         containers=(),
                     )
-                    if hint:
-                        stamp(hint["fields"]["updated"])
-                        observed[identity] = hint["fields"]["updated"]
             catchup = issues.candidates(self, lower, self.client.now)
             late = {
                 identity: item
@@ -709,6 +722,7 @@ class Jira(Connector[Settings, Scope]):
                 if observed.get(identity) != item["fields"]["updated"]
                 and (identity in observed or due(identity, item))
             }
+            late.update(dict.fromkeys(expected - catchup.keys()))
             if not late:
                 break
             candidates = late
