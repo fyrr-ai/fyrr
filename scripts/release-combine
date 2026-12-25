@@ -6,7 +6,7 @@
 #
 # Each PLATFORM_DIR is a fyrr-V directory written by scripts/release and is
 # verified against its own SHA256SUMS first. The result, DIR/fyrr-V/, holds
-# - every platform's binaries and image archives (their names carry the
+# - every platform's binaries, CLI wheel and image archives (their names carry the
 #   platform);
 # - each platform's manifest as manifest-<platform>.txt, unchanged;
 # - the clients, SDK and Spec Kit extension supplied by one platform;
@@ -61,12 +61,20 @@ for input in "${INPUTS[@]}"; do
   this_commit="$(awk '$1 == "commit" {print $2}' "$input/manifest.txt")"
   [[ -z "$commit" || "$commit" == "$this_commit" ]] || die "$input was built from $this_commit, not $commit"
   commit="$this_commit"
+  wheels=("$input"/fyrr-*.whl)
+  wheel="${wheels[0]##*/}"
+  [[ ${#wheels[@]} == 1 && -f "$input/$wheel" &&
+     "$wheel" == fyrr-*-py3-none-manylinux_2_34_"${platform#linux-}".whl ]] ||
+    die "$input must supply one CLI wheel for $platform"
+  grep -Fqx "cli_wheel $wheel" "$input/manifest.txt" || die "$wheel is missing from the manifest"
+  awk -v file="$wheel" '$2 == file {found = 1} END {exit !found}' "$input/SHA256SUMS" ||
+    die "$wheel is missing from the checksums"
   cp "$input/manifest.txt" "$DIR/manifest-$platform.txt"
   for file in "$input"/*; do
     name="$(basename "$file")"
     case "$name" in
       manifest.txt | SHA256SUMS) ;;
-      *"-$platform" | *"-$platform".tar.gz) cp "$file" "$DIR/$name" ;;
+      *"-$platform" | *"-$platform".tar.gz | fyrr-*.whl) cp "$file" "$DIR/$name" ;;
       fyrr_client-* | fyrr_connectors-* | fyrr-client-*.tgz | fyrr-spec-kit-*.zip)
         [[ ! -e "$DIR/$name" ]] || die "duplicate package $name; use --no-packages on other platforms"
         cp "$file" "$DIR/$name" ;;

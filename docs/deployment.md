@@ -277,6 +277,18 @@ Both programs target **glibc 2.34 or newer** starting with v0.3.0. On Ubuntu 22.
 Debian 12 or Rocky Linux 9, use v0.3.0 or later. The v0.2.0 downloads need glibc
 2.38 on x86-64 and 2.39 on aarch64.
 
+### Run a folder with uvx
+
+**Needs v0.3.0.** To search a private folder from an
+[MCP client](cli.md#fyrr-mcp), run `uvx fyrr mcp FOLDER` on Linux x86-64 or
+aarch64 with glibc 2.34 or newer. In WSL2 run the command inside Linux.
+Use a path the Linux process can read.
+
+The first run needs network access unless the packages are cached. uvx installs
+the full binary, the matching `fyrr-connectors` and PyArrow in its own Python
+3.11+ environment. The server then indexes and searches locally. If uvx cannot
+find a compatible wheel, check your architecture, glibc and Python versions.
+
 ### Install fyrr
 
 1. Download the file for your platform and `SHA256SUMS` from the release.
@@ -316,7 +328,7 @@ fyrr writer providers
 An error that `fyrr_connectors` or `pyarrow` cannot be imported means that this package is
 missing from the Python that fyrr uses.
 
-**Use the wheel from the same release as your binary,** not a package from PyPI.
+**Use the wheel from the same release as your binary.** For 0.2, download it from the GitHub release.
 fyrr refuses a package that speaks another version of its protocol. The wheel's file name
 carries the version of the connector package.
 

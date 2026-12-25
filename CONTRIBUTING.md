@@ -77,6 +77,7 @@ annotations; PyArrow's untyped API remains covered by Arrow contract tests.
 | `crates/fyrr-writer` | Full build only: provider discovery, workers and their Python provider host, batch validation, committer, maintenance, directory and SCIM. |
 | `crates/fyrr` | The `fyrr` binary; feature `writer` (default) is the full build. |
 | `connectors/` | Python package `fyrr-connectors`: provider API, test kit and the bundled providers. |
+| `packaging/pypi/` | Builds the platform wheel for `uvx fyrr mcp FOLDER` (needs v0.3.0). |
 | `clients/python/` | Python package `fyrr-client`: synchronous and asynchronous clients of the HTTP API, with types generated from `schemas/openapi.json`. Separate from the binary. |
 | `clients/typescript/` | npm package `fyrr-client`: a client of the HTTP API for server runtimes, with types generated from `schemas/openapi.json`. Separate from the binary; tested by the `typescript-client` workflow, not by `scripts/ci`. |
 | `examples/` | The quickstart (configuration, documents and `run`), an independently built provider wheel and a derived-image Dockerfile. |
@@ -601,6 +602,14 @@ platform's manifest. Bare binaries use the host ABI; their measured runtime
 requirements are recorded in the same manifest (see
 [downloadable binaries](docs/deployment.md#downloadable-binaries)).
 
+Each platform packages its full binary in a `fyrr` wheel for glibc 2.34 or
+newer, including when you pass `--no-packages`. The wheel takes its version
+from the workspace and pins `fyrr-connectors` to the version in
+`connectors/pyproject.toml`. To test before publication, use the combined
+release directory for `DIR` and the wheel for your platform for `WHEEL`.
+With Python and PyArrow already cached, run
+`uvx --offline --find-links DIR --from WHEEL fyrr mcp FOLDER`.
+
 The x86_64 job also builds the Python client and SDK (source archives and
 wheels) and the TypeScript client (npm tarball). For a local build, use
 the Node.js version in `clients/typescript/.node-version`. Pass
@@ -610,7 +619,7 @@ Bump the version of each changed package and update its lockfiles. For
 the SDK, also update `connectors/src/fyrr_connectors/versions.py`.
 
 Configure trusted publishing for `fyrr-ai/fyrr`, workflow `release.yml`,
-on PyPI for `fyrr-client` and `fyrr-connectors` and on npm for `fyrr-client`.
+on PyPI for `fyrr`, `fyrr-client` and `fyrr-connectors` and on npm for `fyrr-client`.
 After GitHub publishes the release, each package job downloads the release
 files, verifies their SHA-256 checksums and uses OIDC to publish them.
 If an upload fails, rerun the failed job. It skips files with identical

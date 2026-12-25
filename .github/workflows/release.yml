@@ -1,6 +1,6 @@
 # Release: on a `v*` tag, runs ci.yml (`scripts/ci`, full tier) and, only if
 # it passes, builds the artifacts of every platform with scripts/release (both
-# binaries, contracts and images, plus the SDK and clients on x86_64), joins
+# binaries, CLI wheel, contracts and images, plus the SDK and clients on x86_64), joins
 # them with scripts/release-combine (manifest.txt and SHA256SUMS over all of
 # them), uploads them to a draft, pushes both images to GHCR as multi-arch
 # manifests, then publishes the release. Registry uploads follow in separate jobs.
@@ -149,6 +149,16 @@ jobs:
           /usr/bin/time -v -o target/release-logs/release.time \
             scripts/release --version "$VERSION" --out dist "${args[@]}"
           grep -E 'Elapsed|Maximum resident' target/release-logs/release.time
+
+      # Only this job has both wheels. doctor cached PyArrow for the pinned Python.
+      - name: Run the CLI wheel with the release SDK
+        if: matrix.platform == 'linux-x86_64'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          dir="$PWD/dist/fyrr-$VERSION"
+          uvx --offline --python "$(cat connectors/.python-version)" --find-links "$dir" \
+            --from "$dir"/fyrr-*.whl fyrr --version
 
       - name: Check release binaries in supported runtime images
         env:
@@ -320,7 +330,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package: [clients/python, connectors, clients/typescript]
+        package: [clients/python, connectors, packaging/pypi, clients/typescript]
     permissions:
       contents: read
       id-token: write
@@ -352,11 +362,14 @@ jobs:
       - name: Publish the verified package
         env:
           PACKAGE: ${{ matrix.package }}
+          TAG: ${{ github.ref_name }}
         shell: bash
         run: |
           if [[ "$PACKAGE" == clients/typescript ]]; then
             version="$(jq -er .version "$PACKAGE/package.json")"
             files=("fyrr-client-$version.tgz")
+          elif [[ "$PACKAGE" == packaging/pypi ]]; then
+            files=("fyrr-${TAG#v}-py3-none-manylinux_2_34_"{x86_64,aarch64}.whl)
           else
             version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$PACKAGE/pyproject.toml")"
             name=fyrr_connectors
