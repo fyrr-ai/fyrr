@@ -82,10 +82,11 @@ A single message says little, so fyrr keeps related messages together:
 Every message has its author, its time and a link to it. Messages such as "joined the channel"
 are left out.
 
-Mentions of people show names. A mention of a public channel shows its name if `channel_types`
-has `public_channel` or `include` has the channel's ID. A mention of a private channel shows its
-name only if the source reads that channel with `fixed` rights. Every other mention of a channel
-reads `#channel` (needs v0.3.0). Each run takes the names from Slack's channel list.
+Mentions of people show names. A mention of a channel shows its name if the channel is public and
+the connector lists or opens it, or if the source reads it with `fixed` rights. Every other mention
+of a channel reads `#channel` (needs v0.3.0). With `channel_types = ["private_channel"]` the
+connector does not list public channels. Each run reads the names again. If the names would make
+a message too long to index, it shows the IDs of people and `#channel` instead.
 
 | Field | Value |
 | --- | --- |

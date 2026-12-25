@@ -44,7 +44,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   channels in mentions, also of those outside the source. Other channels read `#channel`,
   unless a source with `fixed` rights includes them. Published messages follow within one
   round, which takes about 12 hours and longer in a large workspace. A document in
-  quarantine keeps its published text.
+  quarantine keeps its published text. Names no longer put a long message in quarantine.
 - If a scan fails, `writer sync` keeps the documents already read and
   checked, even when they fill only part of a batch. This applies to
   snapshot connectors such as web, S3 and SMB, to local files, GitHub,

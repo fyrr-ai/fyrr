@@ -108,14 +108,18 @@ def test_a_channel_that_changed_since_the_list_was_read_is_not_named(slack, slac
     assert sorted(bodies(slack_index.published).split("\n")) == ["#channel", "Ahoj"]
 
 
-def test_a_channel_name_does_not_make_a_message_too_long(slack, slack_index):
-    """A message has at most 16 KiB. One that only the name of a channel would make longer
-    reads `#channel` instead of going to quarantine."""
-    slack.channel("C002", "ř" * 60)
-    text = "x" * 16_300 + " <#C002|x>"
+@pytest.mark.parametrize(
+    "person,channel", [("ž" * 14, "ř"), ("ž", "ř" * 60)], ids=["person", "channel"]
+)
+def test_names_do_not_make_a_message_too_long(slack, slack_index, person, channel):
+    """A message has at most 16 KiB. One that only the name of a person or of a channel would
+    make longer shows none, instead of going to quarantine."""
+    slack.user("U002", profile={"display_name": person})
+    slack.channel("C002", channel)
+    text = "<@U002> <#C002|x> ".ljust(16_384, "x")
     parent = slack.post(text=text, reply_count=1)
     slack.post(text=text, thread=parent["ts"])
     slack.post(text=text, seconds=600)
     slack_index.sync()
     texts = [s["text"] for change in slack_index.published.values() for s in change["sections"]]
-    assert texts == ["x" * 16_300 + " #channel"] * 3
+    assert texts == ["@U002 #channel " + text.split()[2]] * 3
