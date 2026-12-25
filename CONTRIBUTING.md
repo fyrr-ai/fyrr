@@ -191,8 +191,9 @@ indexed content stays the same. Add `--only <provider>` to repeat one check.
   off. `hubspot/refresh_token` comes from a user-level app and stays valid while
   the reader keeps the app installed. The test account expires after 90 days
   without API calls.
-- **Linear** suspends and reactivates a second member of the test workspace,
-  because private teams need a paid plan. The entry also needs that member's
+- **Linear** creates a temporary comment on the test issue and deletes it after
+  the search check. It suspends and reactivates a second member of the test
+  workspace because private teams need a paid plan. The entry also needs that member's
   user ID as `reader_id`. `linear/reader_api_key` is their personal API key.
   Never use an account that belongs to a person.
 - **monday.com** removes and adds a second member's subscription to a private
