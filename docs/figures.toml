@@ -891,6 +891,7 @@ texts = [
   "A value above 30 s only delays the start",
   "further requests wait up to 800 ms for a place",
   "1–2048 bytes: the",
+  "company login, 1–2048 bytes.",
   "need more than 1.5 GiB for one field",
   "16 to 8192 bytes. Both",
 ]

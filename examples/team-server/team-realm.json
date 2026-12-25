@@ -44,7 +44,10 @@
         "https://chatgpt.com/connector_platform_oauth_redirect",
         "http://localhost:8787/callback",
         "http://127.0.0.1/callback",
-        "http://127.0.0.1/callback/*"
+        "http://127.0.0.1/callback/*",
+        "http://127.0.0.1/mcp/oauth/callback",
+        "http://127.0.0.1/",
+        "https://vscode.dev/redirect"
       ]
     },
     {

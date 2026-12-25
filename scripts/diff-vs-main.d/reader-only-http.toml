@@ -55,6 +55,12 @@ ready = { path = "/readyz", field = "warm_ready" }
 snapshot = false
 
 [[step]]
+name = "the connect page is off by default"
+http = { method = "GET", path = "/", want = 404 }
+requests = "local"
+snapshot = false
+
+[[step]]
 name = "prewarm the already warm namespace"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/prewarm", want = 202, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = {} }
 snapshot = false

@@ -170,6 +170,8 @@ sends none. Clients see the text, so do not put a secret into it.
 | --- | --- | --- |
 | `listen` | required | Socket address (`IP:port`). The listener speaks plain HTTP: put a TLS proxy before it, see [HTTP boundary](http-users.md#http-boundary). |
 | `public_url` | required | 1–2048 bytes: the `https://…/mcp` URL that clients use. See [the public URL](#the-public-url). |
+| `connect_page` | `false` | Serve a public [setup page](connect.md#the-team-setup-page) at `GET /` with the MCP address and client instructions (needs v0.3.0). |
+| `oauth_client_id` | absent | Public OAuth client ID to show on the setup page with company login, 1–2048 bytes. Never put a secret here (needs v0.3.0). |
 | `public_read` | `false` | Lets anybody query the configured namespace without signing in. See [public queries](#public-queries). |
 | `operator_credential` | absent | `{ env = "VAR" }`: the credential for `POST /admin/refresh`. Absent, the route answers 404, and the reader still finds new versions with its version check. |
 | `user_requests_per_minute` | `120` | At least 1 request a minute for each user. See [request limits](#request-limits). |

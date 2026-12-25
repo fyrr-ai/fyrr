@@ -195,6 +195,16 @@ fn identity_urls_and_http(config: &Config, error: &mut impl FnMut(&str, String))
                 "requires a secure /mcp URL".into(),
             );
         }
+        if http.oauth_client_id.as_ref().is_some_and(|id| {
+            id.trim().is_empty() || id.len() as u64 > URL_MAX_BYTES || id.contains(char::is_control)
+        }) {
+            error(
+                "reader.http.oauth_client_id",
+                format!(
+                    "requires 1 to {URL_MAX_BYTES} bytes of nonblank text without control characters"
+                ),
+            );
+        }
         if http.listen.parse::<std::net::SocketAddr>().is_err()
             || http.public_url.is_empty()
             || http.public_url.len() as u64 > URL_MAX_BYTES

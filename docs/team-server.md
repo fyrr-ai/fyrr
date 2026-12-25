@@ -88,7 +88,11 @@ scheme, port or path. After a host or configuration change run
   Rootless Docker may need a higher `FYRR_PORT` or [permission to bind port 443](https://docs.docker.com/engine/security/rootless/tips/#exposing-privileged-ports).
 
 Give each person just their own key through a secret manager. Set `FYRR_API_KEY`
-in the client's environment. Use the **HTTP with an API key** block for
+in the client's environment. With a v0.3.0 reader, send them the
+[setup page](connect.md#the-team-setup-page) at your server address, for
+example `https://fyrr.internal:19443/`. The pinned 0.2 image serves no page.
+
+Use the **HTTP with an API key** block for
 [Claude Code](connect.md#claude-code), [Codex](connect.md#codex),
 [Cursor](connect.md#cursor), [VS Code](connect.md#vs-code) or
 [OpenCode](connect.md#opencode), using your server URL, such as
