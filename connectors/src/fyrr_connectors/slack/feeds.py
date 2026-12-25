@@ -192,7 +192,8 @@ class Cursor:
         try:
             if len(text.encode()) > MAX_CURSOR_BYTES:
                 raise ValueError
-            if text.startswith("U"):
+            large = text.startswith("U")
+            if large:
                 count, text = text[1:].split(":", 1)
                 if not re.fullmatch("[0-9]{1,3}", count) or int(count) > MAX_CHANNELS:
                     raise ValueError
@@ -263,6 +264,10 @@ class Cursor:
                 if count > max(SMALL_SCOPE, len(body["channels"])):
                     raise ValueError
                 place = ChannelCursor(**value)
+                # The v0.2.1 format records a first read with a zero lower
+                # bound. Later reads start at the previous run's clock.
+                if not large and len(place.look) == 2:
+                    place.initial = not place.step and not place.look[0]
                 if not place.sweeps:
                     # An older version: each window had a turn within `TARGET` before the last
                     # rotation, or, while the news began within it, within twice that.
@@ -280,7 +285,10 @@ class Cursor:
             most = min(PER_CHANNEL_ANCHORS, SMALL_SCOPE // max(1, len(self.channels)))
             for seen in (self.seen, ""):
                 for allocation in range(most, -1, -1):
-                    if len(result := self._encoded(allocation, seen)) <= MAX_CURSOR_BYTES:
+                    if (
+                        len(result := self._encoded(allocation, seen, small=True))
+                        <= MAX_CURSOR_BYTES
+                    ):
                         return result
         # Only the count is visible to writer status. Include interrupted first reads.
         unread = max(total, len(self.channels)) - sum(
@@ -301,11 +309,13 @@ class Cursor:
             raise ValueError("slack_cursor_limit")
         return result
 
-    def _encoded(self, allocation, seen):
+    def _encoded(self, allocation, seen, *, small=False):
         """The state with as many anchors for each channel, in ASCII."""
         channels = {}
         for key, value in self.channels.items():
             part = asdict(value)
+            if small:
+                del part["initial"]  # Keep the small-source format.
             part["anchors"] = part["anchors"][-allocation:] if allocation else []
             channels[key] = {
                 name: held

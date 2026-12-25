@@ -321,7 +321,6 @@ class Slack(Connector[Settings, Scope]):
             return Delete(root_id=identity, source_revision="empty")
 
         spans = []
-        migrating: set[int] = set()
         for start, end in own:
             if end > high:
                 continue
@@ -331,26 +330,26 @@ class Slack(Connector[Settings, Scope]):
                     bisect_left(shown, (start, 0)) : bisect_right(shown, (end, end))
                 ]
             }
-            if start in published:
-                migrating.update(stamps)
             spans.append((start, 3, end, partial(emptied, start, end, stamps)))
         changed = signs(messages)
         due = {thread for thread, sign in changed.items() if sign >= look}
         due |= {thread for _, thread in shown} - known_threads
-        saved = self.state.channels.get(channel.id)
-        if (
-            news
-            and len(self.channels) > SMALL_SCOPE
-            and saved
-            and len(saved.look) == 2
-            and saved.threads
-        ):
-            # Filtered and quarantined threads have no published revision.
-            # Only a message leaving a published window must be read again
-            # behind the marker, before that window can be rebuilt.
-            marker = (found.get(saved.threads, saved.threads), saved.threads)
-            due = {stamp for stamp in due if (found[stamp], stamp) > marker}
-            due |= migrating - known_threads
+        if news and self.large:
+            # A quarantined thread has no revision, even inside a published
+            # window. Resume only if the same threads precede the checkpoint.
+            # A first reply behind it changes the prefix, so its parent moves
+            # to a thread before the window is rebuilt. Replies to existing
+            # threads leave the order intact.
+            saved = self.state.channels.get(channel.id)
+            marker = saved.threads if saved and len(saved.look) == 2 else 0
+            self.thread_markers: dict[int, int] = {}
+            prefix = hashlib.sha256()
+            for thread in sorted(found, key=found.__getitem__):
+                prefix.update(thread.to_bytes(8, "big"))
+                position = int.from_bytes(prefix.digest()[:8], "big") % (10**18 - 1) + 1
+                self.thread_markers[thread] = position
+                if position == marker:
+                    due.difference_update(self.thread_markers)
         rest = changed.keys() - due
         open_ones = {m.ts for m in messages if m.ts in rest - known_threads and self._answered(m)}
         again = rest & known_threads
@@ -388,8 +387,8 @@ class Slack(Connector[Settings, Scope]):
     def _news(self, channel, hand):
         """Hands over what is new since the channel's cursor, oldest first."""
         frontier = self.client.now
-        large = len(self.channels) > SMALL_SCOPE
-        new = ChannelCursor(start=frontier, sweeps=[frontier, frontier], initial=large)
+        large = self.large
+        new = ChannelCursor(start=frontier, sweeps=[frontier, frontier], initial=True)
         saved = self.state.channels.get(channel.id, new)
         previous = saved.until(frontier)
         ledger = self.ledger[channel.id]
@@ -578,7 +577,7 @@ class Slack(Connector[Settings, Scope]):
         places = {item.id: self.state.channels[item.id] for item in channels}
         # With shared clocks, differently sized sweeps may never finish
         # together. Use the news frontier and give each due channel a turn.
-        large = len(self.channels) > SMALL_SCOPE
+        large = self.large
         behind = [
             ((key <= self.state.early if large else place.start), key)
             for key, place in places.items()
@@ -591,14 +590,17 @@ class Slack(Connector[Settings, Scope]):
     def content(self, cursor):
         self._open(cursor)
         self.state.seen = self.note
-        large = len(self.channels) > SMALL_SCOPE
-        if not large:
-            self.state.after = self.state.early = ""
-        elif not self.state.after:
-            # An interrupted small source used threads only for rotations.
+        # A channel can disappear during the scan. Use one cursor format
+        # throughout the run, even if the remaining count falls to 64.
+        large = self.large = len(self.channels) > SMALL_SCOPE
+        if large != bool(self.state.after):
+            # In a partial history read, large sources use the rotation
+            # marker for a thread prefix. Never use one as the other.
             for state in self.state.channels.values():
                 if len(state.look) == 2:
                     state.threads = 0
+        if not large:
+            self.state.after = self.state.early = ""
 
         pending: dict[str, Upsert | Delete] = {}
         # The `batch_weight` of each pending change; their sum bounds the batch's bytes.
@@ -748,7 +750,7 @@ class Slack(Connector[Settings, Scope]):
                             place,
                             since=since,
                             empty=channel.id not in self.filled,
-                            threads=int(change.root_id.rsplit(":", 1)[1]),
+                            threads=self.thread_markers[int(change.root_id.rsplit(":", 1)[1])],
                         )
                     yield from checkpoint()
             if large:

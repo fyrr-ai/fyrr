@@ -676,7 +676,7 @@ def test_a_large_workspace_resumes_after_the_busy_channel(slack, slack_index):
     }
 
 
-@pytest.mark.parametrize("kind", ["first", "bots", "incremental", "quarantine"])
+@pytest.mark.parametrize("kind", ["first", "bots", "incremental", "quarantine", "published"])
 def test_a_timeout_inside_one_window_still_gives_the_next_channel_a_turn(
     slack, slack_index, sync, kind
 ):
@@ -690,11 +690,18 @@ def test_a_timeout_inside_one_window_still_gives_the_next_channel_a_turn(
         slack.messages[busy].clear()
     slack.post(busy, seconds=400)
     bot = kind == "bots"
-    for n in range(33 if kind == "quarantine" else 60):
+    oversized = kind in ("quarantine", "published")
+    for _ in range(30 if oversized else 60):
         parent = slack.post(busy, bot=bot)
-        text = "x" * 17_000 if kind == "quarantine" and n < 30 else "Good reply"
+        text = "x" * 17_000 if oversized else "Good reply"
         slack.post(busy, text, thread=parent["ts"], bot=bot)
-    slack.post(busy, "End of window")
+    if oversized:
+        ordinary = [slack.post(busy, f"Question {i}") for i in range(3)]
+        if kind == "published":
+            slack_index.sync()
+        for parent in ordinary:
+            slack.post(busy, "Good reply", thread=parent["ts"])
+    slack.post(busy, "End of window", seconds=400 if kind == "published" else 1)
     # Catalog first, then 3 seconds per request. All threads overlap a single window.
     assert sync(slack_index, 330) is None
     if kind != "quarantine" and not bot:
@@ -704,15 +711,37 @@ def test_a_timeout_inside_one_window_still_gives_the_next_channel_a_turn(
     assert next(p["channel"] for m, p in slack.requests if m.endswith("history")) == f"C{2:031}"
     for _ in range(26):
         assert sync(slack_index, 500) is None
+        if kind == "published":
+            assert all(f"Question {i}" in str(slack_index.published) for i in range(3))
         if "End of window" in str(slack_index.published):
             break
     else:
         pytest.fail("the overlapping threads blocked publication of their window")
-    expected = {"bots": 0, "quarantine": 3}.get(kind, 60)
+    expected = 3 if oversized else 0 if bot else 60
     assert sum(":thread:" in key for key in slack_index.published) == expected
     assert slack_index.cursor.startswith("U0:")
     if kind == "incremental":
         assert len(slack_index.published) == 361
+
+
+def test_a_first_read_stays_unread_when_the_workspace_grows_past_64(slack, slack_index):
+    for n in range(2, 65):
+        slack.channel(f"C{n:03}", f"room-{n}")
+    talk(slack, "C064", 12)
+    slack_index.limits = replace(slack_index.limits, max_rows=5)
+    stream = slack_index.run()
+    slack_index.apply(next(stream))
+    stream.close()
+    # The v0.2.1 cursor records an interrupted first read with a zero lower bound.
+    place = json.loads(slack_index.cursor)["channels"]["C064"]
+    assert place["look"][0] == 0 and "initial" not in place
+    slack.channel("C000", "new")
+    for count in (10, 15, 20, 24):
+        stream = slack_index.run(cursor=slack_index.cursor)
+        slack_index.apply(next(stream))
+        stream.close()
+        assert len(slack_index.published) == count
+        assert slack_index.cursor.startswith("U1:" if count < 24 else "U0:")
 
 
 def test_an_interrupted_update_before_the_first_rotation_stays_read(slack, slack_index):
