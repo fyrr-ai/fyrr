@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from .._snapshot import Grant, SyncedSnapshot
 from ..arrow import Delete, Metadata, Section, Upsert
@@ -45,6 +47,27 @@ QUARANTINE = [Section(text="\0")]
 _ROW_PARENTS = ("data_source_id", "database_id")
 
 
+def _root(value: str) -> str:
+    """Only configured roots can be links. Never follow one or use its host for API calls."""
+    if "://" not in value:
+        return ident(value)
+    try:
+        url = urlsplit(value)
+    except ValueError:
+        raise ValueError("notion_id_invalid") from None
+    match = re.fullmatch(r"/(?:[a-zA-Z0-9_-]+/)?(?:[^/]+-)?([a-fA-F0-9]{32})/?", url.path)
+    if (
+        url.scheme != "https"
+        or not re.fullmatch(r"(?:[a-z0-9][a-z0-9-]*\.)?notion\.(?:so|site)", url.netloc.lower())
+        or re.search(r"[\s\\\x00-\x1f\x7f]", value)
+        or not match
+        or re.search(r"[a-fA-F0-9]{32}", url.path[: match.start(1)].replace("-", ""))
+        or "p" in parse_qs(url.query, keep_blank_values=True)
+    ):
+        raise ValueError("notion_id_invalid")
+    return ident(match[1])
+
+
 def _revision(page: Mapping[str, Any], mark: str) -> str:
     """Identity of what a read of `page` publishes. Notion stamps edits to
     the minute, so `mark` tells a read that may be followed by another edit
@@ -61,7 +84,7 @@ class Notion(SyncedSnapshot[Settings, Scope]):
         settings = self.context.settings
         tree = Tree(Client(settings.token.reveal(), settings.api_endpoint))
         count = 0
-        for root in dict.fromkeys(ident(value) for value in self.context.scope.root_pages):
+        for root in dict.fromkeys(_root(value) for value in self.context.scope.root_pages):
             ref = tree.page(root)
             if ref is None or ref.page is None:
                 raise ValueError("notion_root_unreadable")
@@ -105,7 +128,7 @@ class Notion(SyncedSnapshot[Settings, Scope]):
         self._projects: dict[str, str | None] = {}
         self._unsettled: str | None = None
         live = []
-        for root in dict.fromkeys(ident(root) for root in scope.root_pages):
+        for root in dict.fromkeys(_root(root) for root in scope.root_pages):
             ref = self._tree.page(root)
             if ref is None or ref.page is None:
                 if access:

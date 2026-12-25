@@ -36,6 +36,6 @@ class Settings(ConfigModel):
 
 class Scope(ConfigModel):
     root_pages: list[str] = setting(
-        description="IDs of the pages whose subtrees are read, with or without dashes",
+        description="Notion page links or IDs (with or without dashes) whose subtrees are read",
         min_items=1,
     )

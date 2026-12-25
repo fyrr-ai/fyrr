@@ -235,7 +235,8 @@ def test_incomplete_listing_fails(linear, pages, error):
 
 
 def test_team_scope():
-    for teams in ([TEAM, TEAM], ["ENG"]):
+    assert Scope.parse({"team_ids": ["ENG", TEAM]}).team_ids == ("ENG", TEAM)
+    for teams in ([TEAM, TEAM], ["ENG", "ENG"], [""], ["ENG-7"], ["a" * 10000]):
         with pytest.raises(ConfigError, match=r"scope\.team_ids"):
             Scope.parse({"team_ids": teams})
 

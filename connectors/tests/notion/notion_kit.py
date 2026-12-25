@@ -39,7 +39,11 @@ class Index:
             "permissions": permissions,
             "readers": READERS if permissions == "fixed" else [],
             "settings": self.settings,
-            "scope": {"root_pages": [ident(root) for root in self.roots]},
+            "scope": {
+                "root_pages": [
+                    root if root.startswith("https://") else ident(root) for root in self.roots
+                ]
+            },
             "limits": self.limits,
         }
         remaining = iter([list(self.revisions.items())])

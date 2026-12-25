@@ -9,11 +9,19 @@
 
 ## Setup
 
+`fyrr writer check handbook` [checks the connection](../cli.md#check-a-source) and counts
+root pages after you add the source below (needs v0.3.0).
+On v0.2.1, [run `fyrr writer sync handbook --dry-run`](../cli.md#sync-sources).
+With `permissions = "sync"`, add `--kind content` to skip the permission proof
+that requires an index. A dry run can read the entire source. Neither command
+writes to the index.
+
 1. In Notion, create an internal integration that may read content. Put its secret into
    `FYRR_NOTION_TOKEN` in the writer's environment.
 2. Share each page you want to index with the integration. That shares everything
    beneath it too.
-3. Copy the ID of each page: the 32 characters at the end of its address.
+3. Copy each page link (needs v0.3.0) or its ID, the 32 hexadecimal characters
+   at the end of the path before any `?` or `#`.
 4. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
@@ -30,10 +38,15 @@ token = { env = "FYRR_NOTION_TOKEN" }
 root_pages = ["11111111-2222-3333-4444-555555555555"]
 ```
 
-`root_pages` takes IDs with or without dashes. When one of them is
-deleted or not shared with the integration, a content sync fails, so a page that you forgot
-to share never looks like an empty one. With `sync`, a permissions run goes on without that
-page, and nobody reads the pages under it any more.
+`root_pages` takes IDs with or without dashes. You can also paste a page link
+(needs v0.3.0), for example
+`root_pages = ["https://www.notion.so/Handbook-11111111222233334444555555555555"]`.
+Use the page's own link. A block link selects the whole page.
+
+If a page is deleted or not shared with the integration, a content sync fails.
+A page that you forgot to share never looks like an empty one. With `sync`, a
+permissions run goes on without that page, and nobody reads the pages under it
+any more.
 
 ## Documents
 

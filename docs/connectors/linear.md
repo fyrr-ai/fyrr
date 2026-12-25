@@ -10,11 +10,19 @@
 
 ## Setup
 
+`fyrr writer check linear-eng` [checks the connection](../cli.md#check-a-source) and counts
+teams after you add the source below (needs v0.3.0).
+On v0.2.1, [run `fyrr writer sync linear-eng --dry-run`](../cli.md#sync-sources).
+With `permissions = "sync"`, add `--kind content` to skip the permission proof
+that requires an index. A dry run can read the entire source. Neither command
+writes to the index.
+
 1. Create a [personal API key](https://linear.app/docs/api-and-webhooks) with **Read**
    access, limited to the teams. Put it into `FYRR_LINEAR_API_KEY` in the writer's
    environment.
-2. Find the IDs of the teams: run `{ teams { nodes { id name } } }` against
-   [Linear's GraphQL API](https://linear.app/developers/graphql) with the key.
+2. Copy the team key from an issue identifier, such as `ENG` from `ENG-7`
+   (needs v0.3.0). For a UUID, run `{ teams { nodes { id key } } }` against
+   [Linear's GraphQL API](https://linear.app/developers/graphql) with the API key.
 3. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
@@ -31,7 +39,13 @@ api_key = { env = "FYRR_LINEAR_API_KEY" }
 team_ids = ["11111111-1111-4111-8111-111111111111"]
 ```
 
-`team_ids` holds 1 to 64 teams. List every sub-team too.
+`team_ids` holds 1 to 64 teams. List every sub-team too. You can mix UUIDs
+and uppercase keys, or use just `team_ids = ["ENG"]` (needs v0.3.0).
+
+If a key matches no team or more than one, or two entries select the same team,
+the run fails with `linear_team_ids_invalid`. A sync also stops if a key now
+points to a different team while the old team's issues are indexed. Check the
+API key's access and use the original team's UUID or its new key.
 
 ## Documents
 
