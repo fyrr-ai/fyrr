@@ -11,9 +11,12 @@ import sys
 import textwrap
 import venv
 import zipfile
+from functools import partial
+from http.server import SimpleHTTPRequestHandler
 from pathlib import Path
 
 import pytest
+from fake_http import Serving
 
 WORKFLOW = Path(__file__).parents[2] / ".github/workflows/release.yml"
 STEP = WORKFLOW.read_text().split("      - name: Publish the release and images\n", 1)[1]
@@ -323,6 +326,7 @@ def test_release_rebuild_keeps_the_last_complete_bundle(release_root, tmp_path):
         assert archive.read("fyrr/fyrr") == (binaries / "fyrr").read_bytes()
         metadata = archive.read("fyrr-1.2.3.dist-info/METADATA")
         assert b"Requires-Dist: fyrr-connectors==0.0.0\n" in metadata
+        assert b"Description-Content-Type: text/markdown\n" in metadata
     env = tmp_path / "tool"
     venv.create(env)
     subprocess.run(
@@ -594,6 +598,49 @@ def test_a_combine_after_a_killed_swap_restores_the_previous_bundle(release_root
     assert [path.name for path in out.iterdir()] == ["fyrr-1.2.3"]
 
 
+def test_cli_smoke_resolves_pyarrow_with_an_empty_cache(release_root, tmp_path):
+    root, tools, binaries = release_root
+    built = release(root, tools, binaries, root / "dist", "--no-images", "--no-packages")
+    assert built.returncode == 0, built.stderr
+    (root / "connectors/.python-version").write_text(sys.executable)
+    # The CLI and SDK are local. Only the loopback package index provides PyArrow.
+    index = tmp_path / "index"
+    (index / "pyarrow").mkdir(parents=True)
+    for directory, name, version, requires in (
+        (root / "dist/fyrr-1.2.3", "fyrr_connectors", "0.0.0", "Requires-Dist: pyarrow>=17,<100"),
+        (index / "pyarrow", "pyarrow", "17.0.0", ""),
+    ):
+        info = f"{name}-{version}.dist-info"
+        with zipfile.ZipFile(directory / f"{name}-{version}-py3-none-any.whl", "w") as wheel:
+            wheel.writestr(
+                f"{info}/METADATA",
+                f"Metadata-Version: 2.3\nName: {name}\nVersion: {version}\n{requires}\n",
+            )
+            wheel.writestr(
+                f"{info}/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+            )
+            wheel.writestr(f"{info}/RECORD", "")
+
+    step = WORKFLOW.read_text().split("      - name: Run the CLI wheel with the release SDK\n")[1]
+    command = textwrap.dedent(step.split("        run: |\n")[1].split("\n      - name:")[0])
+    with Serving(partial(SimpleHTTPRequestHandler, directory=index)) as registry:
+        result = subprocess.run(
+            ["bash", "-ec", command],
+            cwd=root,
+            env=dict(
+                PATH=os.environ["PATH"],
+                HOME=str(tmp_path),
+                VERSION="1.2.3",
+                UV_CACHE_DIR=str(tmp_path / "cache"),
+                UV_DEFAULT_INDEX=registry.endpoint,
+            ),
+            capture_output=True,
+            text=True,
+        )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "fyrr 1.2.3 (full build)"
+
+
 def test_registry_retry_uses_the_verified_release_files(tmp_path):
     wheels = [cli_wheel(platform) for platform in PLATFORMS]
     packages = platform_bundle(
@@ -610,7 +657,7 @@ def test_registry_retry_uses_the_verified_release_files(tmp_path):
 set -euo pipefail
 curl() { printf '%s' "$STATUS"; }
 npm() { echo "npm $*"; }
-uv() { echo "uv $*"; }
+uv() { echo "uv $*"; [[ "$STATUS" != 500 ]]; }
 """
 
     def run(project, status=404):
@@ -622,23 +669,22 @@ uv() { echo "uv $*"; }
             text=True,
         )
 
-    for project, name in (("connectors", "fyrr_connectors"), ("clients/python", "fyrr_client")):
-        result = run(project)
-        assert result.returncode == 0, result.stderr
-        assert result.stdout.strip() == (
-            "uv publish --trusted-publishing always --check-url https://pypi.org/simple "
-            f"{name}-0.0.0.tar.gz {name}-0.0.0-py3-none-any.whl"
-        )
-
-    assert re.search(r"package: \[.*\bpackaging/pypi\b.*\]", STEP)
-    cli = run("packaging/pypi")
-    assert cli.returncode == 0, cli.stderr
-    assert cli.stdout.strip() == (
-        "uv publish --trusted-publishing always --check-url https://pypi.org/simple "
-        + " ".join(wheels)
+    publish_cmd = "uv publish --trusted-publishing always --check-url https://pypi.org/simple "
+    client = run("clients/python")
+    assert client.returncode == 0, client.stderr
+    assert (
+        client.stdout.strip()
+        == publish_cmd + "fyrr_client-0.0.0.tar.gz fyrr_client-0.0.0-py3-none-any.whl"
     )
+
+    sdk = publish_cmd + "fyrr_connectors-0.0.0.tar.gz fyrr_connectors-0.0.0-py3-none-any.whl"
+    result = run("connectors")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [sdk, publish_cmd + " ".join(wheels)]
+    failed = run("connectors", 500)
+    assert failed.returncode != 0 and failed.stdout.splitlines() == [sdk]
     (packages / wheels[1]).write_text("changed after release")
-    corrupt = run("packaging/pypi")
+    corrupt = run("connectors")
     assert corrupt.returncode != 0 and "Checksum mismatch" in corrupt.stderr
     assert "uv publish" not in corrupt.stdout
 

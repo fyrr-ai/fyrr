@@ -21,6 +21,7 @@ def build(binary: Path, output: Path, glibc: str) -> None:
 Name: fyrr
 Version: {version}
 Summary: Search a local folder over MCP with fyrr
+Description-Content-Type: text/markdown
 License-Expression: Apache-2.0
 License-File: LICENSE
 License-File: NOTICE

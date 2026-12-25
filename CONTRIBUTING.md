@@ -607,7 +607,9 @@ newer, including when you pass `--no-packages`. The wheel takes its version
 from the workspace and pins `fyrr-connectors` to the version in
 `connectors/pyproject.toml`. To test before publication, use the combined
 release directory for `DIR` and the wheel for your platform for `WHEEL`.
-With Python and PyArrow already cached, run
+Run `uvx --find-links DIR --from WHEEL fyrr --version` online once to cache
+PyArrow and its package index metadata. A locked `uv sync` can cache the
+wheel without that metadata. Then use the same Python and uv cache for
 `uvx --offline --find-links DIR --from WHEEL fyrr mcp FOLDER`.
 
 The x86_64 job also builds the Python client and SDK (source archives and
@@ -622,6 +624,7 @@ Configure trusted publishing for `fyrr-ai/fyrr`, workflow `release.yml`,
 on PyPI for `fyrr`, `fyrr-client` and `fyrr-connectors` and on npm for `fyrr-client`.
 After GitHub publishes the release, each package job downloads the release
 files, verifies their SHA-256 checksums and uses OIDC to publish them.
+The connectors job publishes `fyrr-connectors` before the two `fyrr` wheels.
 If an upload fails, rerun the failed job. It skips files with identical
 contents. If the registry already has different bytes for that version,
 cut a new release with a new package version.

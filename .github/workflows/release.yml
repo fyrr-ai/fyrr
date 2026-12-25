@@ -150,14 +150,14 @@ jobs:
             scripts/release --version "$VERSION" --out dist "${args[@]}"
           grep -E 'Elapsed|Maximum resident' target/release-logs/release.time
 
-      # Only this job has both wheels. doctor cached PyArrow for the pinned Python.
+      # Use the local wheels. A locked sync can leave the PyArrow index uncached.
       - name: Run the CLI wheel with the release SDK
         if: matrix.platform == 'linux-x86_64'
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           dir="$PWD/dist/fyrr-$VERSION"
-          uvx --offline --python "$(cat connectors/.python-version)" --find-links "$dir" \
+          uvx --python "$(cat connectors/.python-version)" --find-links "$dir" \
             --from "$dir"/fyrr-*.whl fyrr --version
 
       - name: Check release binaries in supported runtime images
@@ -330,7 +330,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package: [clients/python, connectors, packaging/pypi, clients/typescript]
+        package: [clients/python, connectors, clients/typescript]
     permissions:
       contents: read
       id-token: write
@@ -368,21 +368,28 @@ jobs:
           if [[ "$PACKAGE" == clients/typescript ]]; then
             version="$(jq -er .version "$PACKAGE/package.json")"
             files=("fyrr-client-$version.tgz")
-          elif [[ "$PACKAGE" == packaging/pypi ]]; then
-            files=("fyrr-${TAG#v}-py3-none-manylinux_2_34_"{x86_64,aarch64}.whl)
           else
             version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$PACKAGE/pyproject.toml")"
             name=fyrr_connectors
             [[ "$PACKAGE" != clients/python ]] || name=fyrr_client
             files=("$name-$version.tar.gz" "$name-$version-py3-none-any.whl")
           fi
+          cli=()
+          if [[ "$PACKAGE" == connectors ]]; then
+            cli=("fyrr-${TAG#v}-py3-none-manylinux_2_34_"{x86_64,aarch64}.whl)
+          fi
           cd packages
-          for file in "${files[@]}"; do
+          for file in "${files[@]}" "${cli[@]}"; do
             sum="$(sha256sum -- "$file")"
             grep -Fxq "$sum" SHA256SUMS || { echo "Checksum mismatch for $file" >&2; exit 1; }
           done
           if [[ "$PACKAGE" != clients/typescript ]]; then
-            uv publish --trusted-publishing always --check-url https://pypi.org/simple "${files[@]}"
+            publish=(uv publish --trusted-publishing always --check-url https://pypi.org/simple)
+            "${publish[@]}" "${files[@]}"
+            # The CLI pins the SDK. Publish it only after the SDK upload succeeds.
+            if ((${#cli[@]})); then
+              "${publish[@]}" "${cli[@]}"
+            fi
             exit 0
           fi
 
