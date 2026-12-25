@@ -94,7 +94,9 @@ def test_an_injected_fault_reaches_the_connector(server: FakeServer, index: Inde
         retry_after="0",
     )
     _call(server, "fail", match={"path": "/export$"}, status=403, reason="cannotExportFile")
-    assert index.sync(owners=[ALICE])["plan"]["sections"] == [{"text": "\0"}]
+    with pytest.raises(ValueError, match="google_drive_no_readable_items"):
+        index.sync(owners=[ALICE])
+    assert index.batches[-1]["plan"]["sections"] == [{"text": "\0"}]
     assert len(server.world.sleeps) == 2
 
 

@@ -226,7 +226,7 @@ def presentation(data: bytes, limit: int, title: str | None = None) -> list[Sect
         _named(title, budget, sections)
     except Unexportable:
         raise
-    except (KeyError, ElementTree.ParseError, zipfile.BadZipFile):
+    except Exception:
         raise Unexportable("presentation export is unreadable") from None
     return sections
 

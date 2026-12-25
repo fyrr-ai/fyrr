@@ -600,17 +600,18 @@ async fn google_drive_quarantine_and_permission_read_failure_keeps_rights_on_sto
     let oversized = "fixture document 1 ".repeat(4);
     drive.put_unindexed("big", &oversized, place.clone()).await;
     drive.put("refused", "fixture document 2", place).await;
-    drive.server
+    drive
+        .server
         .call_async(
             "fail",
-            json!({"match":{"path":"/files/refused/export$"},"status":403,"reason":"exportSizeLimitExceeded"}),
+            json!({"match":{"path":"/files/refused/export$"},"status":404,"reason":"notFound"}),
         )
         .await;
     let (worker, commit, _root) = fixture(&drive, SYNC);
     let text = std::fs::read_to_string(&worker).unwrap();
     std::fs::write(&worker, text + "\n[writer]\ndocument_max_bytes='64B'\n").unwrap();
 
-    drive.synced(
+    let synced = drive.synced(
         &worker,
         &[
             "--kind",
@@ -621,6 +622,7 @@ async fn google_drive_quarantine_and_permission_read_failure_keeps_rights_on_sto
             "members",
         ],
     );
+    assert_eq!(kind_stats(&synced, "content")["quarantined"], 2);
     publish(&commit);
     assert_eq!(published(&worker).await, ["good"]);
     assert_eq!(
@@ -632,11 +634,13 @@ async fn google_drive_quarantine_and_permission_read_failure_keeps_rights_on_sto
     drive.put_unindexed("good", &oversized, json!({})).await;
     drive.synced(&worker, &["--kind", "content"]);
     publish(&commit);
+    assert_eq!(drive.exports("refused").await, 2);
+    assert!(readable(&worker, "refused"));
     let kept = fetch(&worker, "good")["structuredContent"]["documents"][0].clone();
     assert_eq!(kept["records"][0]["text"], "good\n\nfixture document 0");
     assert_eq!(
         command(&commit, &["writer", "status"])["quarantine"]["document_invalid"],
-        3
+        4 // The oversized file was tried again too.
     );
 
     // The shared drive's members cannot be read: nothing is derived from the

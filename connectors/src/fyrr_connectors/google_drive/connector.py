@@ -42,7 +42,7 @@ from ..connector import (
     SourceUser,
     SyncKind,
 )
-from . import acl
+from . import acl, bounds
 from .bounds import Budget
 from .client import DIRECTORY, ApiError, Client
 from .config import MIME_TYPES, UPLOADS, Scope, Settings
@@ -157,7 +157,7 @@ class GoogleDrive(Connector[Settings, Scope]):
             fields="primaryEmail,suspended,archived",
         )
 
-    def _open(self, sync_only: bool = False) -> list[Feed]:
+    def _open(self, sync_only: bool = False, *, refused: set[str] | None = None) -> list[Feed]:
         """The feeds: of `scope.owners`, or under `sync` of every active
         Directory user (those of `scope.owners`, if any are listed)."""
         self._connect(sync_only)
@@ -171,7 +171,7 @@ class GoogleDrive(Connector[Settings, Scope]):
                 if not (user.get("suspended") or user.get("archived"))
             ]
             users = [user for user in active if not users or user in users]
-        return discover(self._client, scope, users, self._sync)
+        return discover(self._client, scope, users, self._sync, refused)
 
     def _published(self, roots: list[str]) -> dict[str, str] | None:
         """Published and pending revisions of `roots`; None without the worker."""
@@ -181,9 +181,8 @@ class GoogleDrive(Connector[Settings, Scope]):
         # The host asks the worker 256 roots at a time.
         return lookup(roots) if roots else {}
 
-    def _export(self, feed: Feed, file: dict[str, Any]) -> list[Section] | None:
-        """The file's sections; `QUARANTINE` when it cannot be exported; None
-        when it vanished since the change was read."""
+    def _export(self, feed: Feed, file: dict[str, Any]) -> list[Section]:
+        """The file's sections or a marker to keep its last good version."""
         limit = self.context.limits.document_max_bytes
         title = clean(file.get("name", ""), limit)
         try:
@@ -197,10 +196,12 @@ class GoogleDrive(Connector[Settings, Scope]):
                     fields="id,version,mimeType,trashed",
                     supportsAllDrives="true",
                 )
-                if current.get("trashed") is not False or any(
-                    current.get(k) != file[k] for k in ("id", "version", "mimeType")
-                ):
+                if current.get("id") != file["id"]:
                     raise ValueError("google_drive_file_changed")
+                if current.get("trashed") is not False or any(
+                    current.get(k) != file[k] for k in ("version", "mimeType")
+                ):
+                    return QUARANTINE
                 body = file_text("." + ext, data, limit)
                 if not body.strip():
                     return []
@@ -212,14 +213,23 @@ class GoogleDrive(Connector[Settings, Scope]):
                 )
             export_type, parse, _, _ = FORMATS[file["mimeType"]]
             data = self._client.download(feed.subject, file["id"], export_type)
-            return parse(data, limit, title)
+            sections = parse(data, limit, title)
+            return QUARANTINE if any("\0" in s.text for s in sections) else sections
         except Unexportable:
             return QUARANTINE
         except ApiError as error:
-            # A rate limit or an outage fails the sync instead (client.py).
-            if error.transient or error.status not in (403, 404):
-                raise
-            return QUARANTINE if error.status == 403 else None
+            if (
+                error.refused
+                or (error.exhausted and 500 <= error.status < 600)
+                or (error.status < 300 and error.reason == "incomplete_download")
+                or (
+                    error.status == 400
+                    and error.reason
+                    in {"cannotExportFile", "exportFormatNotFound", "fileNotExportable"}
+                )
+            ):
+                return QUARANTINE
+            raise
 
     def _upsert(self, feed: Feed, file: dict[str, Any], sections: list[Section]) -> Upsert:
         if ext := UPLOADS.get(file["mimeType"]):
@@ -264,6 +274,8 @@ class GoogleDrive(Connector[Settings, Scope]):
             file for file in files if file.get("mimeType") in self._mime_types and feed.owns(file)
         ]
         published = self._published([file["id"] for file in files])
+        if published:
+            self._has_published = True
         exports = []
         for file in files:
             known = None if published is None else published.get(file["id"])
@@ -280,9 +292,7 @@ class GoogleDrive(Connector[Settings, Scope]):
         for file, sections in zip(exports, exported, strict=True):
             if sections:
                 yield self._upsert(feed, file, sections)
-            elif sections is not None and (
-                published is None or file["id"] in published or file["id"] in pending
-            ):
+            elif published is None or file["id"] in published or file["id"] in pending:
                 # Nothing left to index: an emptied document leaves.
                 yield self._delete(file, _revision(file))
 
@@ -313,12 +323,21 @@ class GoogleDrive(Connector[Settings, Scope]):
 
     @_run
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
-        feeds = self._open()
+        refused: set[str] = set()
+        feeds = self._open(refused=refused)
         if self._mime_types.intersection(UPLOADS):
             require_documents()
         limits = self.context.limits
         state = Cursor.decode(cursor)
-        state.retain(feeds)
+        # On replay, hold only marker batches until we know whether the
+        # exact same failures would be reported again. Never hold an edit
+        # or deletion, and stream large runs within the acquisition budget.
+        checking = bool(state.unread.pop("content", None) or state.retry)
+        held: list[ContentBatch] = []
+        held_bytes = 0
+        if not refused:
+            # An undiscovered shared drive may still be in scope.
+            state.retain(feeds)
         sent = cursor
         pending: dict[str, Upsert | Delete] = {}
         size = 0
@@ -326,72 +345,172 @@ class GoogleDrive(Connector[Settings, Scope]):
         oversized: set[str] = set()
         # Positions to replay when a partial batch omits deletes or oversized rows.
         replay = Cursor()
+        # A direct retry has no change page to replay. Keep its ID until
+        # the batch that actually includes the deletion.
+        retry_deletes: set[tuple[str, str]] = set()
+        self._has_published = False
+        feed_read = readable = quarantined = False
 
-        def flush() -> ContentBatch:
-            nonlocal size, sent
+        def changes() -> Iterator[tuple[Feed | None, Upsert | Delete | None]]:
+            nonlocal feed_read
+            for feed, files in content_pages(self._client, feeds, state, self._mime_types, refused):
+                if files is None:
+                    # Hand over new edits before potentially slow retries.
+                    if pending and all(
+                        isinstance(row, Upsert) and row.sections != QUARANTINE
+                        for row in pending.values()
+                    ):
+                        yield feed, None
+                    continue
+                feed_read = True
+                for candidates in self._candidates(feed, files):
+                    # A trashed, empty or out-of-scope file can finish
+                    # without emitting a change. Retire its retry too.
+                    retry = state.retry.get(feed.key, {})
+                    skipped = set()
+                    for file in candidates:
+                        root = file["id"]
+                        if root not in retry:
+                            continue
+                        # Check retries from lists and direct reads alike.
+                        # A move can leave a file without parents or a shared drive.
+                        if (
+                            not isinstance(file.get("mimeType"), str)
+                            or not file["mimeType"]
+                            or not isinstance(file.get("trashed"), bool)
+                            or (
+                                not file.get("driveId")
+                                and not isinstance(file.get("ownedByMe"), bool)
+                            )
+                        ):
+                            raise ValueError("google_drive_listing_invalid")
+                        if root not in pending:
+                            skipped.add(root)
+                    for change in self._changes(feed, candidates, pending):
+                        skipped.discard(change.root_id)
+                        yield feed, change
+                    for root in skipped:
+                        retry.pop(root, None)
+            # A refused feed has no file IDs to report. Its own marker
+            # identifies no person and never stands for an individual file.
+            if refused:
+                state.unread["content"] = hashlib.sha256(
+                    repr(sorted(refused)).encode()
+                ).hexdigest()[:32]
+            for key in sorted(refused):
+                marker = Upsert(
+                    root_id=f"fyrr:drive:{key}",
+                    source_revision="unreadable",
+                    metadata=Metadata(
+                        source_uri="https://drive.google.com/", source_type="google-drive"
+                    ),
+                    sections=QUARANTINE,
+                )
+                yield None, marker
+
+        def flush() -> Iterator[ContentBatch]:
+            nonlocal size, sent, replay, readable, quarantined, checking, held_bytes
             if oversized:
                 raise ValueError("google_drive_batch_limit")
+            for row in pending.values():
+                if isinstance(row, Upsert) and row.sections == QUARANTINE:
+                    quarantined = True
+                else:
+                    checking = False
+                    readable |= isinstance(row, Upsert)
+            for key, root in retry_deletes:
+                if isinstance(pending[root], Delete):
+                    state.retry.get(key, {}).pop(root, None)
+            retry_deletes.clear()
             sent = state.encode()
             batch = ContentBatch(changes=document_changes(pending.values()), cursor=sent)
             pending.clear()
-            replay.feeds.clear()
-            replay.starts.clear()
+            replay = Cursor()
             size = 0
-            return batch
+            held_bytes += batch.changes.get_total_buffer_size() + len(sent)
+            if checking and held_bytes <= bounds.MAX_BYTES:
+                held.append(batch)
+                return
+            checking = False
+            yield from held
+            held.clear()
+            yield batch
 
         try:
-            for feed, files in content_pages(self._client, feeds, state, self._mime_types):
-                for candidates in self._candidates(feed, files):
-                    for change in self._changes(feed, candidates, pending):
-                        encoded = document_changes([change])
-                        if encoded.get_total_buffer_size() > limits.max_bytes and isinstance(
-                            change, Upsert
-                        ):
-                            # The writer applies a fixed connection's readers
-                            # from the source configuration: the marker needs none.
-                            change = replace(change, sections=QUARANTINE, readers=())
-                            encoded = document_changes([change])
-                        # The sum of the pending changes' `batch_weight`s bounds
-                        # the batch's bytes, readers and metadata included.
-                        weight = batch_weight(encoded)
-                        if (
-                            isinstance(pending.get(change.root_id), Delete)
-                            and isinstance(change, Upsert)
-                            and change.sections == QUARANTINE
-                        ):
-                            # A marker keeps what is published: the delete it
-                            # would replace goes first.
-                            yield flush()
-                        candidate = {**pending, change.root_id: change}
-                        if pending and (
-                            len(pending) >= limits.max_rows
-                            or batch_bytes(candidate.values(), size + weight, limits.max_bytes)
-                            > limits.max_bytes
-                        ):
-                            yield flush()
-                        pending[change.root_id] = change
-                        size += weight
-                        if encoded.get_total_buffer_size() > limits.max_bytes:
-                            oversized.add(change.root_id)
-                        else:
-                            oversized.discard(change.root_id)
+            for feed, change in changes():
+                if change is None:
+                    yield from flush()
+                    continue
+                encoded = document_changes([change])
+                if encoded.get_total_buffer_size() > limits.max_bytes and isinstance(
+                    change, Upsert
+                ):
+                    # The writer applies a fixed connection's readers
+                    # from the source configuration: the marker needs none.
+                    change = replace(change, sections=QUARANTINE, readers=())
+                    encoded = document_changes([change])
+                # The sum of the pending changes' `batch_weight`s bounds
+                # the batch's bytes, readers and metadata included.
+                weight = batch_weight(encoded)
+                previous = pending.get(change.root_id)
+                marker = isinstance(change, Upsert) and change.sections == QUARANTINE
+                if (
+                    marker
+                    and previous
+                    and (isinstance(previous, Delete) or previous.sections != QUARANTINE)
+                ):
+                    # A marker keeps the last good version. Hand over a
+                    # pending edit or deletion before it can be replaced.
+                    yield from flush()
+                candidate = {**pending, change.root_id: change}
+                if pending and (
+                    len(pending) >= limits.max_rows
+                    or batch_bytes(candidate.values(), size + weight, limits.max_bytes)
+                    > limits.max_bytes
+                ):
+                    yield from flush()
+                pending[change.root_id] = change
+                size += weight
+                if encoded.get_total_buffer_size() > limits.max_bytes:
+                    oversized.add(change.root_id)
+                else:
+                    oversized.discard(change.root_id)
 
-                        if isinstance(change, Delete) or change.root_id in oversized:
-                            if feed.key in state.feeds:
-                                replay.feeds.setdefault(feed.key, state.feeds[feed.key])
-                            elif state.listing:
-                                replay.starts[feed.key] = state.listing[1]
+                if feed is not None:
+                    if change.root_id in oversized or isinstance(change, Delete):
+                        replay.remember(feed, state)
+                    if isinstance(change, Delete):
+                        if change.root_id in state.retry.get(feed.key, {}):
+                            retry_deletes.add((feed.key, change.root_id))
+                    elif marker and feed.key not in state.relist:
+                        retry = state.retry.setdefault(feed.key, {})
+                        if retry.get(change.root_id) != change.source_revision:
+                            checking = False
+                        retry[change.root_id] = change.source_revision
+                    else:
+                        state.retry.get(feed.key, {}).pop(change.root_id, None)
             if pending or state.encode() != sent:
-                yield flush()
+                yield from flush()
         except Exception:
             ready = [
                 change
                 for root, change in pending.items()
                 if root not in oversized and isinstance(change, Upsert)
             ]
+            if checking and all(row.sections == QUARANTINE for row in ready):
+                raise
+            yield from held
             if ready:
                 yield ContentBatch(changes=document_changes(ready), cursor=state.resume(replay))
             raise
+        if sent != cursor:
+            yield from held
+        if (quarantined or any(state.retry.values())) and not readable:
+            # Unchanged published files need no export, even on a retry
+            # where the only file left to export is still unreadable.
+            published = self.context.next_revisions
+            if not feed_read or not (self._has_published or (published and published())):
+                raise ValueError("google_drive_no_readable_items")
 
     @_run
     def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
