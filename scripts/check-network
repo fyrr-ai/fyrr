@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Exercise the full binary and its Python worker through a loopback CONNECT proxy."""
+
+import base64
+import json
+import os
+import secrets
+import socket
+import ssl
+import subprocess
+import tempfile
+import threading
+import time
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+HOST = "127.0.0.1"
+
+
+def certificates(work):
+    def openssl(command):
+        subprocess.run(["openssl", *command.split()], cwd=work, check=True, stderr=subprocess.PIPE)
+
+    openssl(
+        "req -x509 -newkey rsa:2048 -nodes -subj /CN=TestCA -days 1 "
+        "-addext keyUsage=critical,keyCertSign,cRLSign -keyout ca.key -out ca.pem"
+    )
+    openssl("req -newkey rsa:2048 -nodes -subj /CN=localhost -keyout leaf.key -out leaf.csr")
+    (work / "extensions").write_text(f"subjectAltName=IP:{HOST}\n")
+    openssl(
+        "x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial "
+        "-extfile extensions -out leaf.pem"
+    )
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(work / "leaf.pem", work / "leaf.key")
+    return tls
+
+
+class Proxy(BaseHTTPRequestHandler):
+    def do_CONNECT(self):
+        # The origin exists only inside this tunnel. Never forward a request.
+        if self.path != origin:
+            self.send_error(403)
+            return
+        self.send_response_only(200, "Connection established")
+        self.end_headers()
+        try:
+            with tls.wrap_socket(self.connection, server_side=True) as stream:
+                Service(stream, self.client_address, self.server)
+        except ssl.SSLError:
+            pass  # The negative controls reject the private CA.
+
+
+class Service(BaseHTTPRequestHandler):
+    def reply(self, body):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        path = self.path.partition("?")[0]
+        if path == "/jwks":
+            modulus = (
+                subprocess.check_output(
+                    ["openssl", "rsa", "-in", work / "leaf.key", "-noout", "-modulus"]
+                )
+                .decode()
+                .split("=")[1]
+            )
+            n = base64.urlsafe_b64encode(bytes.fromhex(modulus)).decode().rstrip("=")
+            self.reply({"keys": [{"kid": "test", "kty": "RSA", "n": n, "e": "AQAB"}]})
+        elif path == "/drive/v3/files":
+            self.reply({"files": []})
+        elif path == "/feed":
+            self.reply(
+                b'<rss version="2.0"><channel><item><guid>1</guid><title>Backup</title>'
+                b"<description>Restore a backup.</description></item></channel></rss>"
+            )
+        elif path in ("/v1/embeddings/models", "/v1/models"):
+            self.reply({"data": [{"id": "test"}]})
+        elif path.startswith("/bucket"):
+            self.reply(b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+        elif path.startswith("/admin/realms/test/"):
+            self.reply(0 if path.endswith("/count") else [])
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        if self.path == "/token":
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.reply({"access_token": "fixture", "expires_in": 3600})
+        elif self.path == "/v1/embeddings":
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            inputs.extend(body["input"])
+            self.reply(
+                {
+                    "data": [
+                        {"index": i, "embedding": [1] + [0] * 7} for i in range(len(body["input"]))
+                    ]
+                }
+            )
+        elif self.path == "/rerank":
+            while size := int(self.rfile.readline(), 16):
+                rerank.extend(self.rfile.read(size))
+                self.rfile.read(2)
+            self.reply({"results": [{"index": 0, "relevance_score": 1}]})
+        else:
+            self.send_error(404)
+
+
+def fyrr(*args, missing=None):
+    env = {key: value for key, value in settings.items() if key != missing}
+    result = subprocess.run(
+        [ROOT / "target/debug/fyrr", *args],
+        cwd=work,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    if not missing and result.returncode:
+        raise SystemExit(result.stderr + result.stdout)
+    return result
+
+
+def check_login():
+    with socket.socket() as listener:
+        listener.bind((HOST, 0))
+        port = listener.getsockname()[1]
+    config.write_text(
+        base
+        + f"""
+[identity.oidc]
+issuer = "{url}"
+audience = "fyrr"
+jwks_url = "{url}/jwks"
+[reader.http]
+listen = "{HOST}:{port}"
+public_url = "http://{HOST}:{port}/mcp"
+"""
+    )
+    with subprocess.Popen(
+        [ROOT / "target/debug/fyrr", "reader", "serve"], cwd=work, env=settings
+    ) as reader:
+        try:
+            for _ in range(100):
+                probe = HTTPConnection(HOST, port, timeout=2)
+                try:
+                    probe.request("GET", "/readyz")
+                    if probe.getresponse().status == 200:
+                        return
+                except ConnectionRefusedError:
+                    if reader.poll() is not None:
+                        break
+                finally:
+                    probe.close()
+                time.sleep(0.1)
+            raise SystemExit("OIDC reader did not become ready")
+        finally:
+            reader.terminate()
+
+
+with (
+    tempfile.TemporaryDirectory() as tmp,
+    socket.socket() as reserved,
+    ThreadingHTTPServer((HOST, 0), Proxy) as proxy,
+):
+    work = Path(tmp)
+    tls = certificates(work)
+    reserved.bind((HOST, 0))
+    origin = f"{HOST}:{reserved.getsockname()[1]}"
+    url = f"https://{origin}"
+    inputs = []
+    rerank = bytearray()
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    settings = {
+        "PATH": os.environ["PATH"],
+        "HOME": tmp,
+        "VIRTUAL_ENV": str(ROOT / "connectors/.venv"),
+        "FYRR_IDENTITY_KEY": secrets.token_hex(32),
+        "TEST_ENCRYPTION": secrets.token_hex(32),
+        "HTTPS_PROXY": f"http://{HOST}:{proxy.server_port}",
+        "SSL_CERT_FILE": str(work / "ca.pem"),
+        "REQUESTS_CA_BUNDLE": str(work / "ca.pem"),
+    }
+    config = work / "fyrr.toml"
+    base = f"""
+[namespace]
+name = "test"
+[storage]
+uri = "file://{work}/index"
+[identity]
+stdio_user = "me"
+stdio_readers = ["usr:me"]
+hashing_key = {{env = "FYRR_IDENTITY_KEY"}}
+encryption_key = {{env = "TEST_ENCRYPTION"}}
+[embedding]
+endpoint = "{url}/v1"
+model = "test"
+dimensions = 8
+reader_live = true
+[embedding.spend]
+limit_microusd = 100
+max_call_microusd = 1
+[namespace.rerank]
+endpoint = "{url}/rerank"
+model = "test"
+candidates = 2
+weight = 1
+deadline = "5s"
+spend_limit_microusd = 100
+max_call_cost_microusd = 1
+[[sources]]
+id = "news"
+type = "rss"
+permissions = "fixed"
+readers = ["usr:me"]
+settings.api_endpoint = "{url}"
+scope.feed_path = "/feed"
+"""
+    config.write_text(base)
+    fyrr("writer", "namespace", "create")
+    fyrr("writer", "sync")
+    fyrr("writer", "commit")
+    query = ("reader", "search", "záloha")
+    answer = json.loads(fyrr(*query).stdout)
+    assert answer["hits"] and not answer["metadata"]["degraded"], answer
+    assert "záloha" in inputs and any("Restore" in text for text in inputs), inputs
+    scored = json.loads(rerank)
+    assert scored["query"] == "záloha" and "Restore" in scored["documents"][0]
+    for missing in ("SSL_CERT_FILE", "HTTPS_PROXY"):
+        result = fyrr(*query, missing=missing)
+        assert json.loads(result.stdout)["metadata"]["degraded"] == ["dense"], result
+        print(f"Without {missing}: query embedding failed as expected")
+    dry_run = ("writer", "sync", "--dry-run", "--kind", "content")
+    fyrr(*dry_run)
+    for missing in ("REQUESTS_CA_BUNDLE", "HTTPS_PROXY"):
+        result = fyrr(*dry_run, missing=missing)
+        assert result.returncode and "transport_failure" in result.stdout, result
+        print(f"Without {missing}: RSS transport failed as expected")
+
+    check_login()
+    subprocess.run(
+        [
+            ROOT / "connectors/.venv/bin/python",
+            "-c",
+            """
+import json, sys
+from pathlib import Path
+from fyrr_connectors.google_drive.client import Client
+url = sys.argv[1]
+client = Client(json.dumps({"client_email": "drive@example.org", "token_uri": url + "/token",
+                            "private_key": Path("leaf.key").read_text()}), url)
+assert client.get("user@example.org", "files") == {"files": []}
+client.close()
+""",
+            url,
+        ],
+        cwd=work,
+        env=settings,
+        check=True,
+        timeout=60,
+    )
+    config.write_text(
+        base
+        + f"""
+[identity.directory]
+provider = "keycloak"
+realm = "test"
+verified_domains = ["example.org"]
+endpoint = "{url}"
+credentials = {{env = "TEST_TOKEN"}}
+"""
+    )
+    settings["TEST_TOKEN"] = secrets.token_hex(32)
+    fyrr("writer", "sync", "--directory")
+    config.write_text(f"""
+[identity]
+hashing_key = {{env = "FYRR_IDENTITY_KEY"}}
+[namespace]
+name = "test"
+[storage]
+uri = "s3://bucket"
+endpoint = "{url}"
+""")
+    settings.update(AWS_ACCESS_KEY_ID="test", AWS_SECRET_ACCESS_KEY=secrets.token_hex(32))
+    fyrr("writer", "namespace", "list")
