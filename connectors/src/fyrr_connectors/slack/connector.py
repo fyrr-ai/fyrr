@@ -130,18 +130,27 @@ class Slack(Connector[Settings, Scope]):
         #: The channel names that a mention shows, whoever reads the document.
         self.labels = names
         self.note = encode_seen(self.identity.workspace, self.seen)
-        #: The channels of which a document is published, waits, or is handed over.
-        self.filled = live
-        # A frontier can skip history only while this channel has live roots, or never had
-        # any: a listing may have removed them while the channel was out of scope.
-        self.state.channels = {
-            key: value
-            for key, value in self.state.channels.items()
-            if key in self.channels and (key in live or value.empty)
+        # If a channel loses documents that could still be retained, read it
+        # from the start. Edits and replies can be much newer than their parents.
+        days = self.context.limits.retention_days
+        self.cutoff = None if days is None else max(0, self.client.now - days * 86_400_000_000)
+        self.filled = live.copy()
+        for key, value in list(self.state.channels.items()):
+            if self.cutoff is not None and len(value.look) != 2 and value.since < self.cutoff:
+                value.empty = True
+            if key not in self.channels or (key not in live and not value.empty):
+                del self.state.channels[key]
+            elif self.cutoff is not None and value.empty:
+                self.filled.discard(key)
+                if key not in live:
+                    # No published windows remain for the rotation to finish.
+                    value.windows = 0
+                    value.anchors.clear()
+        # With retention an empty channel may have a long expired history.
+        # Check it on the normal sweep schedule instead of on every run.
+        self.blank = {
+            key for key, value in self.state.channels.items() if value.empty and days is None
         }
-        #: The channels read before that had no document when the run began. `_early` reads
-        #: all of them in each run, also when they get one.
-        self.blank = {key for key, value in self.state.channels.items() if value.empty}
         # The cursor also has windows that are not published, such as a quarantined one.
         for identity, state in self.state.channels.items():
             for start, end in state.anchors:
@@ -543,6 +552,20 @@ class Slack(Connector[Settings, Scope]):
                 raise
             payloads = {}
         messages = self._messages(payloads, known_threads)
+        # History is ordered by posting time. A recent edit can bring back a
+        # whole expired window before the oldest published one.
+        if self.cutoff is not None:
+            edited = {
+                m.ts
+                for m in messages
+                if m.thread is None and m.shown and m.edited is not None and m.edited >= self.cutoff
+            }
+            if edited:
+                for window in build(messages, [], self._rendered):
+                    if any(m.ts in edited for m in window.messages):
+                        self.unchecked.add(channel.id)
+                        change = self._change(channel, "window", window.start, window.messages)
+                        yield from hand(channel, [change], place)
         unread = {
             thread: sign for thread, sign in signs(messages).items() if thread not in known_threads
         }
@@ -563,6 +586,7 @@ class Slack(Connector[Settings, Scope]):
             place = replace(place, start=min(sign + OVERLAP, begun))
             yield from self._read(channel, hand, [thread], place)
         if len(due) <= AGAIN:
+            offset = place.early_offset
             place = replace(place, start=begun, early_offset=0)
             rest = unread.keys() - {thread for _, thread in due}
             quiet = sorted(m.ts for m in messages if m.ts in rest and self._answered(m))
@@ -570,6 +594,14 @@ class Slack(Connector[Settings, Scope]):
                 turn = bisect_right(quiet, place.threads)
                 for thread in (quiet[turn:] + quiet[:turn])[:AGAIN]:
                     place = replace(place, threads=thread)
+                    yield from self._read(channel, hand, [thread], place)
+            elif self.cutoff is not None:
+                # A reply edit is invisible on the parent. Give every expired
+                # thread a turn even when the newest hundred never come back.
+                quiet.reverse()
+                offset = offset if offset < len(quiet) else 0
+                for index, thread in enumerate(quiet[offset : offset + AGAIN], offset + 1):
+                    place = replace(place, early_offset=index)
                     yield from self._read(channel, hand, [thread], place)
             else:
                 self.later[channel.id].update(quiet)
@@ -722,7 +754,10 @@ class Slack(Connector[Settings, Scope]):
             weights[change.root_id] = weight
             if isinstance(change, Upsert):
                 # A batch of only quarantines leaves no live roots on reopen.
-                if not large or change.root_id not in bad:
+                updated = change.metadata.updated_at
+                if (not large or change.root_id not in bad) and (
+                    self.cutoff is None or updated is None or updated >= render.date(self.cutoff)
+                ):
                     self.filled.add(identity)
                 self.known[change.root_id] = change.source_revision
             else:

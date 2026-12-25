@@ -1,0 +1,144 @@
+# The same file in two sources. Only notes has a retention period.
+storage = ["local"]
+
+[fixture]
+documents = 1
+append = """
+[[sources]]
+id = "notes"
+type = "local-files"
+permissions = "fixed"
+readers = ["grp:allow"]
+retention_days = 1
+[sources.settings]
+metadata = true
+[sources.scope]
+paths = ["sources"]
+"""
+
+[[step]]
+name = "index the dated file"
+run = ["writer", "sync", "notes", "--kind", "content"]
+snapshot = false
+want = 0
+
+[[step]]
+name = "publish the file"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+want = 0
+
+[[step]]
+name = "list without retention"
+run = ["writer", "sync", "allowed", "--kind", "reconcile", "--full"]
+snapshot = false
+want = 0
+
+[[step]]
+name = "commit without retention"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+want = 0
+
+[[step]]
+name = "list before expiry"
+run = ["writer", "sync", "notes", "--kind", "reconcile", "--full"]
+snapshot = false
+want = 0
+
+[[step]]
+name = "commit before expiry"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+want = 0
+
+[[step]]
+name = "list two days later"
+files = { "clock-ms" = "172800000" }
+env = { FYRR_TEST_CLOCK_FILE = "clock-ms" }
+run = ["writer", "sync", "notes", "--kind", "reconcile", "--full"]
+snapshot = false
+want = 0
+
+[[step]]
+name = "expire the file"
+host = "commit"
+files = { "commit-host/clock-ms" = "172800000" }
+env = { FYRR_TEST_CLOCK_FILE = "clock-ms" }
+run = ["writer", "commit"]
+snapshot_parts = ["rows"]
+want = 0
+
+[[expect]]
+match = '^expire the file \| state\.rows\.notes/0\.txt: \["sha256:[0-9a-f]+ [0-9a-f]+"\] -> -$'
+why = "The file expires only in notes. The same file in allowed stays."
+
+[[expect]]
+match = '^expire the file \| report\[0\]: .*"lance_version": 11, .* -> .*"lance_version": 13, '
+why = "The deletion and its indexes advance Lance before the listing is acknowledged."
+
+[[expect]]
+match = '^expire the file \| request (GET|HEAD|PUT) (ok|not_found) dataset\.lance/(_indices|_transactions|_versions|data)/'
+why = "Publish the tombstone, remove the old rows and update the indexes."
+
+[[expect]]
+match = '^expire the file \| request (GET|LIST|PUT) (ok|not_found) (cursors/notes-(permissions|reconcile)\.json|envelopes(/env:notes/reconcile/2/0\.json)?|head\.json|policy/[12]-\{hex\}\.json|publications/pub-\{hex\}\.json): (3 -> [45]|4 -> 6|2 -> 3|0 -> [13]|1 -> 2)$'
+why = "The first publication deletes the file. The next confirms the listing."
+
+[[expect]]
+match = '^expire the file \| requests by kind (GET cursors: 6 -> 10|GET dataset\.lance: 10 -> 68|GET envelopes: 2 -> 3|GET policy: 3 -> 7|GET publications: 2 -> 3|HEAD dataset\.lance: 9 -> 28|LIST envelopes: 4 -> 6|PUT dataset\.lance: 0 -> 34|PUT head\.json: 3 -> 4|PUT policy: 0 -> 1|PUT publications: 1 -> 2)$'
+why = "Count the additional requests for one deletion and the follow-up publication."
+
+# A content scan sees the same file again after expiry. Neither commit writes.
+[[step]]
+name = "unchanged content"
+env = { FYRR_TEST_CLOCK_FILE = "clock-ms" }
+run = ["writer", "sync", "notes", "--kind", "content"]
+snapshot = false
+want = 0
+
+[[step]]
+name = "idle commit"
+host = "commit"
+env = { FYRR_TEST_CLOCK_FILE = "clock-ms" }
+run = ["writer", "commit"]
+snapshot = false
+want = 0
+
+[[step]]
+name = "unchanged content"
+env = { FYRR_TEST_CLOCK_FILE = "clock-ms" }
+run = ["writer", "sync", "notes", "--kind", "content"]
+snapshot = false
+want = 0
+
+[[step]]
+name = "idle commit"
+host = "commit"
+env = { FYRR_TEST_CLOCK_FILE = "clock-ms" }
+run = ["writer", "commit"]
+snapshot = false
+want = 0
+
+[[expect]]
+match = '^unchanged content( \(2\))? \| report\[0\]: .*"batches": 0, .*"upserts": 0, .* -> .*"batches": 1, .*"upserts": 1, '
+why = "The connector offers the missing file again. The worker counts the input but writes no envelope."
+
+[[expect]]
+match = '^(unchanged content|idle commit)( \(2\))? \| request (GET|HEAD) ok (dataset\.lance/_versions/(11|13)\.manifest|policy/[12]-\{hex\}\.json): ([123] -> 0|0 -> [123])$'
+why = "Read the manifest and policy published at expiry."
+
+[[expect]]
+match = '^unchanged content( \(2\))? \| (request GET ok dataset\.lance/(_indices/\{uuid\}/bitmap_page_lookup\.lance: 3 -> 2|data/\{hex\}\.lance: 3 -> 0)|requests by kind GET dataset\.lance: 13 -> 9)$'
+why = "There are no rows of notes to read after expiry."
+
+[[expect]]
+match = '^idle commit( \(2\))? \| report\[0\]: .*"lance_version": 11, .* -> .*"lance_version": 13, '
+why = "Return the previous publication on both sides. Neither commit writes."
+
+[[expect]]
+match = '^idle commit( \(2\))? \| request HEAD not_found dataset\.lance/_versions/(12\.manifest: 1 -> 0|14\.manifest: 0 -> 1)$'
+why = "Probe the next version once, two versions further along after expiry."

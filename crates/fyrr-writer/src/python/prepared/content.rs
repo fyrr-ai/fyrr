@@ -5,10 +5,9 @@ use super::*;
 /// leaves, none after a delete or a write without one. The pending summary is read
 /// before the provider starts and does not hold them.
 ///
-/// Kept only for a provider that declares it states no revision order, so that the
-/// change it sends last of a document wins within one read. Of a provider that may
-/// state one, each change follows what is pending or published: the commit skips a
-/// change whose order is not above the applied one, which only the commit sees.
+/// Only a provider without revision orders uses `left` to make its last change win.
+/// For ordered changes only the commit knows which ones apply. With retention,
+/// `unknown` still tracks new roots that a later batch may need to delete.
 ///
 /// A root of which no revision is known follows what is pending or published for the
 /// rest of the read once it writes it: the commit keeps a purged document that nobody
@@ -75,8 +74,6 @@ pub(super) struct ContentStage<'a> {
     pub(super) revisions: &'a PendingRevisions,
     pub(super) cache: &'a mut WriterEmbedding,
     pub(super) budget: RowBudget,
-    /// What the earlier batches staged; kept only for a provider that states no
-    /// revision order.
     pub(super) staged: Option<Staged>,
 }
 
@@ -111,12 +108,20 @@ impl Preparation<'_> {
             .collect::<Vec<_>>();
         // A provider that declares no revision order and states one breaks its
         // declaration: the batch fails before it is written.
-        if staged.is_some() && changes.iter().any(|c| c.revision_order.is_some()) {
+        if !self.revision_orders && changes.iter().any(|c| c.revision_order.is_some()) {
             return Err(WriterError::BatchInvalid);
         }
         let (published, known, counts) =
             revision_views_and_counts(dataset.as_deref(), revisions, &roots).await?;
-        for change in &mut changes {
+        // What a change follows: what an earlier batch of this read staged, else what is
+        // pending or published.
+        let effective = |root: &str| match staged.as_ref().and_then(|s| s.left.get(root)) {
+            Some(revision) => revision.as_ref(),
+            None => known.get(root).map(|(revision, _)| revision),
+        };
+        let mut check_markers = Vec::new();
+        let mut prepared_changes = Vec::new();
+        changes.retain_mut(|change| {
             if change.op == fyrr_core::connector::ChangeOp::Upsert
                 && source.retention_days.is_some_and(|days| {
                     change
@@ -129,6 +134,22 @@ impl Preparation<'_> {
                         })
                 })
             {
+                // Snapshot providers offer expired roots again after deletion.
+                // Keep the first publication and any delete that could advance
+                // the revision order or supersede an earlier write.
+                let root = &change.root_id;
+                if base.is_some()
+                    && change.revision_order.is_none()
+                    && !context.pending.source_pending
+                    && !counts.contains_key(root)
+                    && effective(root).is_none()
+                    && !staged.as_ref().is_some_and(|s| s.unknown.contains(root))
+                {
+                    if source.permissions == fyrr_core::config::PermissionsMode::Fixed {
+                        return false;
+                    }
+                    check_markers.push(root.clone());
+                }
                 change.op = fyrr_core::connector::ChangeOp::Delete;
                 change.sections.clear();
                 change.metadata = None;
@@ -136,15 +157,6 @@ impl Preparation<'_> {
                 change.containers.clear();
                 change.attributes.clear();
             }
-        }
-        // What a change follows: what an earlier batch of this read staged, else what is
-        // pending or published.
-        let effective = |root: &str| match staged.as_ref().and_then(|s| s.left.get(root)) {
-            Some(revision) => revision.as_ref(),
-            None => known.get(root).map(|(revision, _)| revision),
-        };
-        let mut prepared_changes = Vec::new();
-        changes.retain(|change| {
             let unchanged = change.op == fyrr_core::connector::ChangeOp::Upsert
                 && change.source_revision.as_ref().is_some_and(|revision| {
                     published
@@ -170,6 +182,41 @@ impl Preparation<'_> {
             }
             !unchanged
         });
+        // A permission grant can precede content or follow a delete. Only
+        // inspect markers for expired roots with no content to delete.
+        if !check_markers.is_empty()
+            && let Some(dataset) = dataset
+        {
+            let (markers, _) = crate::apply::content_state(
+                dataset,
+                &source.id,
+                &check_markers,
+                &Default::default(),
+            )
+            .await?;
+            let missing = check_markers
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>();
+            // The first delete records an explicit empty permission statement.
+            // Only a tombstone that still holds it makes the delete redundant.
+            let cleared = Some(crate::apply::PermissionState::default());
+            changes.retain(|change| {
+                !missing.contains(&change.root_id)
+                    || markers
+                        .get(&change.root_id)
+                        .is_none_or(|state| !state.deleted || state.permission != cleared)
+            });
+        }
+        if changes.is_empty()
+            && prepared_changes.is_empty()
+            && base.is_some()
+            && source.retention_days.is_some()
+            && !context.replaces_rejection
+        {
+            // The completed read saves its cursor even without a content envelope.
+            state.cursor = Some(batch.cursor.end.clone());
+            return Ok(());
+        }
         // Whether the commit takes each change as it follows: one whose provider states
         // another prior revision is refused there, and stages nothing.
         let mut refused = std::collections::BTreeSet::new();
@@ -229,6 +276,7 @@ impl Preparation<'_> {
                 {
                     staged.unknown.insert(root.clone());
                 }
+                _ if self.revision_orders => continue,
                 fyrr_core::connector::ChangeOp::Upsert => {
                     staged
                         .left

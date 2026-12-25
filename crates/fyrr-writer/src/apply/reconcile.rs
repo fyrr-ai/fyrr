@@ -4,6 +4,7 @@ use super::steps::in_steps;
 use super::steps::{STEP_BYTES, write_rows};
 use super::{deleted, marker_row, state, strings};
 use crate::{Result, WriterError};
+use arrow_array::{Array, RecordBatch, TimestampMicrosecondArray};
 use futures::TryStreamExt;
 use fyrr_core::config::Config;
 use fyrr_core::envelope::{DocumentIntent, EnvelopePayload, PreparedEnvelope, ReconcilePayload};
@@ -88,27 +89,56 @@ pub(crate) async fn reconcile(
     // Listing necessarily visits all IDs, but projects no text/vector and bounds the delete output.
     // Of the markers only a purged document's holds rights that a delete ends: a permissions
     // read may name a document before its first content.
-    let mut stream = listing_scan(dataset, &envelope.source_id)?
+    let cutoff = config
+        .sources
+        .iter()
+        .find(|s| s.id == envelope.source_id)
+        .and_then(|s| s.retention_days)
+        .and_then(|days| fyrr_core::clock::now().checked_sub_days(chrono::Days::new(days.into())))
+        .map(|t| t.timestamp_micros());
+    let mut stream = listing_scan(dataset, &envelope.source_id, cutoff.is_some())?
         .try_into_stream()
         .await
         .map_err(|_| WriterError::ChangedRowScanFailed)?;
     let mut selected = BTreeMap::new();
+    let mut expired = BTreeMap::new();
+    let max_rows = fyrr_storage::group_max_rows();
+    let max_bytes = config.writer.commit.group_max_bytes.as_u64();
+    let estimate = |marker: &RecordBatch| marker.get_array_memory_size() as u64 + 4096;
     let mut bytes = 16384u64;
-    let mut full = false;
+    let mut expiry_full = false;
     let mut taken_read = false;
-    while let Some(batch) = stream
+    'batches: while let Some(batch) = stream
         .try_next()
         .await
         .map_err(|_| WriterError::ChangedRowScanFailed)?
     {
         let roots = strings(&batch, "root_id")?;
+        let retention = if let Some(cutoff) = cutoff {
+            let updated = batch
+                .column_by_name("updated_at")
+                .and_then(|a| a.as_any().downcast_ref::<TimestampMicrosecondArray>())
+                .ok_or(WriterError::ChangedRowsInvalid)?;
+            Some((updated, cutoff))
+        } else {
+            None
+        };
         for row in 0..batch.num_rows() {
             let root = roots.value(row);
+            let listed = present.contains(root);
+            if listed
+                && retention.is_none_or(|(updated, cutoff)| {
+                    expiry_full
+                        || updated.is_null(row)
+                        || updated.value(row) >= cutoff
+                        || (selected.len() + expired.len()) as u64 >= max_rows
+                })
+            {
+                continue;
+            }
             let spared =
                 |delivered: &BTreeSet<String>| delivered.contains(&digest(root.as_bytes()));
-            // A listed or delivered root, nearly every one, is kept without
-            // reading its state.
-            if present.contains(root) || spared(&delivered) || selected.contains_key(root) {
+            if spared(&delivered) || selected.contains_key(root) || expired.contains_key(root) {
                 continue;
             }
             let mut current = state(&batch, row)?;
@@ -139,25 +169,41 @@ pub(crate) async fn reconcile(
                     root,
                     &current,
                 )?;
-                let estimate = marker.get_array_memory_size() as u64 + 4096;
-                if bytes.saturating_add(estimate) > config.writer.commit.group_max_bytes.as_u64() {
-                    if selected.is_empty() {
+                // Expiry fills spare capacity only. A missing root must still
+                // be removed in the same publication as without retention.
+                let size = estimate(&marker);
+                if !listed {
+                    while ((selected.len() + expired.len()) as u64 >= max_rows
+                        || bytes.saturating_add(size) > max_bytes)
+                        && let Some((_, deferred)) = expired.pop_last()
+                    {
+                        bytes -= estimate(&deferred);
+                        expiry_full = true;
+                    }
+                }
+                if bytes.saturating_add(size) > max_bytes {
+                    if selected.is_empty() && expired.is_empty() {
                         return Err(WriterError::EnvelopeBoundsInvalid);
                     }
-                    full = true;
-                    break;
+                    if listed {
+                        expiry_full = true;
+                        continue;
+                    }
+                    break 'batches;
                 }
-                bytes += estimate;
+                bytes += size;
+                if listed {
+                    expired.insert(root.to_owned(), marker);
+                    continue;
+                }
                 selected.insert(root.to_owned(), marker);
-                if selected.len() as u64 >= fyrr_storage::group_max_rows() {
-                    break;
+                if selected.len() as u64 >= max_rows {
+                    break 'batches;
                 }
             }
         }
-        if full || selected.len() as u64 >= fyrr_storage::group_max_rows() {
-            break;
-        }
     }
+    selected.append(&mut expired);
     if selected.is_empty() {
         return Ok(Some((Vec::new(), Vec::new(), true)));
     }
@@ -176,9 +222,15 @@ pub(crate) async fn reconcile(
 pub(super) fn listing_scan(
     dataset: &Dataset,
     source: &str,
+    retention: bool,
 ) -> Result<lance::dataset::scanner::Scanner> {
     let mut scan = dataset.scan();
-    scan.project(&["source_id", "root_id", "metadata_json"])
+    let columns: &[&str] = if retention {
+        &["source_id", "root_id", "metadata_json", "updated_at"]
+    } else {
+        &["source_id", "root_id", "metadata_json"]
+    };
+    scan.project(columns)
         .map_err(|_| WriterError::ChangedRowsInvalid)?
         .filter(&crate::source::rows_filter(source))
         .map_err(|_| WriterError::ChangedRowsInvalid)?
