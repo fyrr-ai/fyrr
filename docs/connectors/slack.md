@@ -128,9 +128,11 @@ at most an hour before the last sync.
 
 When a published message gets its first reply, fyrr splits its conversation into individual
 messages (needs v0.3.0). The original message stays searchable until a sync sees the
-published thread, even if the embedding service refuses the reply. If a sync stops during
-the split, the next sync rereads that channel. A refused message does not hold up the
-others. An edit can bring it back on a later pass. Before the oldest published
+published thread, even if the embedding service refuses the reply. The writer replaces
+the conversation in place. If the conversation also changed and the replacement goes
+into quarantine, the writer removes the outdated conversation in the same commit.
+An interrupted split can resume even with `--full`. A refused message does not hold up
+the others. An edit can bring it back on a later pass. Before the oldest published
 conversation, this check covers up to 10,000 messages.
 
 In a conversation that stays together, a refused edit keeps the last good version,

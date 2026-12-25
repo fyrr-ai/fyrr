@@ -376,7 +376,7 @@ impl PageRows {
         change: ContentChange,
         embedded: &mut impl Iterator<Item = Vec<f32>>,
     ) -> Result<()> {
-        let (change, verdict, condition) = match change {
+        let (mut change, verdict, condition) = match change {
             ContentChange::Write(Judged { change, verdict }, condition) => {
                 (*change, verdict, condition)
             }
@@ -389,16 +389,36 @@ impl PageRows {
                 return Ok(());
             }
         };
-        if let Some(reason) = verdict {
+        // A Slack conversation splitting after an edit or deletion is no
+        // longer a valid fallback. Consume the connector's marker here so
+        // a successful replacement keeps the ordinary revision and grants.
+        let split = if page.source.provider == "slack"
+            && let Some(revision) = change
+                .source_revision
+                .as_deref()
+                .and_then(|r| r.strip_prefix("split:"))
+        {
+            change.source_revision = Some(revision.to_owned());
+            true
+        } else {
+            false
+        };
+        let count = if let Some(reason) = verdict {
             self.quarantined.push(QuarantineEntry {
                 root_digest: digest(change.root_id.as_bytes()),
                 revision_digest: digest(change.source_revision.as_deref().unwrap_or("").as_bytes()),
                 reason: reason.into(),
             });
-            return Ok(());
-        }
-        let rows = DocumentRows::new(page, &change)?;
-        let count = self.columns.append(page, &rows, embedded)?;
+            if !split {
+                return Ok(());
+            }
+            change.op = ChangeOp::Delete;
+            change.source_revision = Some("empty".into());
+            0
+        } else {
+            let rows = DocumentRows::new(page, &change)?;
+            self.columns.append(page, &rows, embedded)?
+        };
         self.documents.push(EnvelopeDocument {
             root_id: change.root_id,
             intent: if change.op == ChangeOp::Delete {

@@ -28,9 +28,9 @@ fn synced(worker: &Path, args: &[&str]) -> Value {
     super::synthetic::synced(&sync(worker, args))
 }
 
-/// Both reads of the fixture's two users and two windows, in two parts each.
+/// Both reads of the fixture's users and grants take two parts each.
 #[track_caller]
-fn assert_split(report: &Value) {
+fn assert_split(report: &Value, documents: usize) {
     let members = kind_stats(report, "members");
     assert_eq!(
         (&members["batches"], &members["users"], &members["groups"]),
@@ -44,7 +44,7 @@ fn assert_split(report: &Value) {
             &permissions["permission_documents"],
             &permissions["container_grants"]
         ),
-        (&json!(2), &json!(2), &json!(1))
+        (&json!(2), &json!(documents), &json!(1))
     );
 }
 
@@ -191,12 +191,13 @@ async fn slack_fixed_windows_threads_quarantine_and_reconcile_on_storage() {
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn slack_sync_silent_content_and_revoke_on_storage() {
     let fake = Fake::start("slack/fake_slack.py");
-    let (worker, commit, _root) = fixture(&fake, SYNC);
+    let (worker, commit, root) = fixture(&fake, SYNC);
     fake.call(
         "channel",
         json!({"identity":"C001","name":"private-room","private":true}),
     );
     let message = fake.call("post", json!({"text":"fixture document 0"}));
+    let parent = fake.call("post", json!({"text":"fixture document 2"}));
     let root_id = format!(
         "slack:T001:C001:window:{}",
         message["ts"].as_str().unwrap().replace('.', "")
@@ -214,9 +215,50 @@ async fn slack_sync_silent_content_and_revoke_on_storage() {
     // The fixture negotiates 2 entries per batch: two users and the workspace
     // group, or two windows and their channel grant, need two batches.
     fake.call("user", json!({"identity":"U002"}));
-    fake.call("post", json!({"text":"fixture document 1","seconds":400}));
+    let removed = fake.call("post", json!({"text":"fixture document 1","seconds":400}));
+    let other = fake.call("post", json!({"text":"fixture document 3"}));
     let report = synced(&worker, &every_kind);
-    assert_split(&report);
+    assert_split(&report, 2);
+    publish(&commit);
+    // If the replacement is refused, the old mixed window must still go.
+    fake.call("remove", json!({"channel":"C001","ts":removed["ts"]}));
+    fake.call(
+        "edit",
+        json!({"channel":"C001","ts":other["ts"],"text":"Refused"}),
+    );
+    let reply = fake.call("post", json!({"text":"Reply","thread":other["ts"]}));
+    root.embedding.insert_both(
+        "fyrr model verification",
+        root.embedding.vector("fixture query"),
+    );
+    root.embedding
+        .state
+        .mode
+        .store(7, std::sync::atomic::Ordering::SeqCst);
+    let report = synced(&worker, &["--kind", "content"]);
+    assert_eq!(report["stats"]["embedding_text_refused"], 2);
+    publish(&commit);
+    assert!(!source_roots(&worker, "slack").await.contains(&format!(
+        "slack:T001:C001:window:{}",
+        removed["ts"].as_str().unwrap().replace('.', "")
+    )));
+    root.embedding
+        .state
+        .mode
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+    fake.call("remove", json!({"channel":"C001","ts":reply["ts"]}));
+    fake.call("remove", json!({"channel":"C001","ts":other["ts"]}));
+    // A changed window splits in place. Its first message stays readable
+    // in the same commit, before any subsequent permissions read.
+    fake.call(
+        "edit",
+        json!({"channel":"C001","ts":parent["ts"],"text":"fixture document 4"}),
+    );
+    fake.call(
+        "post",
+        json!({"text":"fixture document 5","thread":parent["ts"]}),
+    );
+    synced(&worker, &every_kind);
     publish(&commit);
     let mut reader = super::mcp::Mcp::open(&worker);
     for request in [
@@ -224,7 +266,7 @@ async fn slack_sync_silent_content_and_revoke_on_storage() {
         json!({"sources":["slack"],"query":"fixture document 0","limit":10}),
     ] {
         let result = reader.call("search", request);
-        assert!(!result["isError"].as_bool().unwrap_or(false));
+        assert!(!result["isError"].as_bool().unwrap_or(false), "{result}");
         assert!(
             !result["structuredContent"]["hits"]
                 .as_array()
@@ -234,7 +276,7 @@ async fn slack_sync_silent_content_and_revoke_on_storage() {
     }
     let fetched = reader.call("fetch", json!({"source_id":"slack","root_id":&root_id}));
     assert!(
-        !fetched["structuredContent"]["documents"]
+        !super::mcp::body(fetched)["documents"]
             .as_array()
             .unwrap()
             .is_empty()
@@ -242,7 +284,7 @@ async fn slack_sync_silent_content_and_revoke_on_storage() {
     fake.call("set_members", json!({"channel":"C001","members":[]}));
     // The revoke arrives in a read of several parts.
     let report = synced(&worker, &["--kind", "permissions", "--kind", "members"]);
-    assert_split(&report);
+    assert_split(&report, 3);
     publish(&commit);
     // A running session reads the head at every request here and answers
     // under the published identity: the revoke reaches it without a new session.
@@ -258,7 +300,7 @@ async fn slack_sync_silent_content_and_revoke_on_storage() {
         ("fetch", json!({"source_id":"slack","root_id":&root_id})),
     ] {
         let result = reader.call(tool, request);
-        assert!(!result["isError"].as_bool().unwrap_or(false));
+        assert!(!result["isError"].as_bool().unwrap_or(false), "{result}");
         let field = if tool == "search" {
             "hits"
         } else {
