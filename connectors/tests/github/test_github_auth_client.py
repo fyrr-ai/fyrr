@@ -220,6 +220,7 @@ def test_invalid_key_and_error_payloads_never_escape(github, index, monkeypatch)
         ("turn", 2),
         ("spent", 1e11),
         ("denied", ["private@example.test"]),
+        ("blank", ["private@example.test"]),
         ("denied", ["github:repo:2:issue:1:1"]),
         ("commit", "private@example.test"),
         ("rotate", "private@example.test"),
@@ -231,7 +232,7 @@ def test_cursor_contains_only_validated_ids_timestamps_digests(github, index, fi
     import json
 
     state = json.loads(index.cursor)
-    (state if field in ("turn", "spent", "denied") else state["repos"]["1"])[field] = value
+    (state if field in ("turn", "spent", "denied", "blank") else state["repos"]["1"])[field] = value
     with pytest.raises(ValueError, match="cursor_invalid"):
         list(index.run(cursor=json.dumps(state)))
     assert "synthetic-author" not in index.cursor and "@" not in index.cursor

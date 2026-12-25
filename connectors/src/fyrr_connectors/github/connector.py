@@ -39,6 +39,7 @@ from .auth import AppAuth
 from .client import ApiError, Client, ResponseLimit, number, object_id
 from .config import Scope, SelectedRepository, Settings
 from .feeds import (
+    MAX_BLANK_BLOBS,
     ConversationRef,
     Cursor,
     FeedKind,
@@ -455,12 +456,14 @@ class GitHub(Connector[Settings, Scope]):
                 if place.file:
                     parts.append(numbered[: place.file])
                 for part in parts:
-                    acquired: list[Upsert | Delete] = []
+                    acquired: list[Upsert | Delete | None] = []
                     for following, file in part:
                         # Without the commit: a push reads again only the files it changes.
                         stamp = f"{file.blob}:{repository_revision}"
                         known = self._lookup(file.root)
-                        if _stamped(known, stamp) if known else not file.size:
+                        if known and _stamped(known, stamp):
+                            continue
+                        if known is None and (not file.size or file.blob in state.blank):
                             continue
                         if not acquired:
                             # Without a change the time until the next hand-over is for files.
@@ -483,14 +486,19 @@ class GitHub(Connector[Settings, Scope]):
                                 latest[0] if latest else None,
                                 limits.document_max_bytes,
                             )
-                            change = (
-                                self._upsert(file.root, rendered)
-                                if rendered.sections
-                                else Delete(root_id=file.root, source_revision=rendered.revision)
-                            )
-                            if isinstance(change, Upsert):
+                            change: Upsert | Delete | None
+                            if rendered.sections:
+                                change = self._upsert(file.root, rendered)
                                 change = replace(
                                     change, source_revision=change.source_revision + ":" + stamp
+                                )
+                            else:
+                                if file.size and file.blob not in state.blank:
+                                    state.blank = [file.blob, *state.blank][:MAX_BLANK_BLOBS]
+                                change = (
+                                    Delete(root_id=file.root, source_revision=rendered.revision)
+                                    if known is not None
+                                    else None
                                 )
                         except (render.InvalidDocument, ResponseLimit):
                             change = self._bad(file.root, repo, "github-file", file.blob)

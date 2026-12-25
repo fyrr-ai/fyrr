@@ -275,6 +275,23 @@ def test_a_failed_blob_keeps_only_files_the_repository_confirms(github, index):
     }
 
 
+def test_only_indexed_files_are_deleted_when_blank(github, index):
+    blank = {"Blankfile.md": "  \n "}
+    root = file_root("Blankfile.md")
+    github.branch(1, blank)
+    assert index.sync() == {}
+    github.requests.clear()
+    for _ in range(2):
+        assert index.sync() == {}
+    assert not any("/git/blobs/" in path for _, path, _ in github.requests)
+
+    github.branch(1, {"Blankfile.md": "Prose."})
+    assert index.sync()[root]["op"] == "upsert"
+    github.branch(1, blank)
+    assert index.sync()[root]["op"] == "delete"
+    assert index.sync() == {}
+
+
 def test_changed_files_request_count(github, index, monkeypatch):
     files = {f"file-{number}.md": "Prose." for number in range(10)} | {"empty.md": ""}
     github.branch(1, files)
@@ -426,6 +443,7 @@ def test_display_values_are_fitted_and_the_sync_continues(github, index, fields,
 
 def test_markdown_headings_are_fitted(github, index):
     distinct = {
+        "İzmir.md": "# i\u0307zmir",
         "κόσμος.md": "# ΚΌΣΜΟΣ",
         "Füße.md": "# FÜSSE",
         "Straßenbahn.md": "# STRASSENBAHN",
@@ -440,7 +458,6 @@ def test_markdown_headings_are_fitted(github, index):
             "a.md": "Intro.\n#\n# Ta\tb\x01c\n# Title\nEnd.",
             "title.md": "\n# Title\n\nBody\n",
             "text.markdown": "\n# Přehled\n\nText\n",
-            "blank.md": "  \n\t",
             "same-title.md": "\ufeff---\ntitle: Same Title\n---\nBody.",
             "Guide_42.md": "Intro.\n# Guide 42 ###\nBody.",
             "docs/První kroky.md": "docs/První kroky.md\nBody.",
@@ -463,7 +480,6 @@ def test_markdown_headings_are_fitted(github, index):
         ("docs/Čas-plánu.md", "docs\n\n# Čas plánu\nBody."),
     ):
         assert changes[file_root(path)]["sections"][0]["text"] == first
-    assert changes[file_root("blank.md")]["op"] == "delete"
     labels = [s["location"]["label"] for s in index.published[file_root("a.md")]["sections"]]
     assert labels == ["a.md (line 1)", "Ta b c (line 3)", "Title (line 4)"]
 

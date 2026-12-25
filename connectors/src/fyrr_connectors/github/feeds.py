@@ -9,7 +9,7 @@ import re
 import struct
 import zlib
 from collections.abc import Container
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
@@ -199,6 +199,10 @@ def _unpack(body: dict[str, Any]) -> None:
         }
 
 
+_GIT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+MAX_BLANK_BLOBS = 128
+
+
 @dataclass
 class Cursor:
     fingerprint: str
@@ -213,6 +217,9 @@ class Cursor:
     #: them. The next one asks for them again: the delete is handed over, and no feed may list them.
     denied: list[str] = field(default_factory=list)
     skipped: int | None = None
+    # Whitespace-only blobs have no document revision. Git IDs identify their bytes
+    # across paths and repositories, even after a push.
+    blank: list[str] = field(default_factory=list)
 
     @classmethod
     def decode(cls, text: str | None, scope: Scope) -> Cursor:
@@ -271,8 +278,7 @@ class Cursor:
                 if since is not None and instant(since) is None:
                     raise ValueError
                 if commit is not None and (
-                    not isinstance(commit, str)
-                    or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit)
+                    not isinstance(commit, str) or not _GIT_ID.fullmatch(commit)
                 ):
                     raise ValueError
                 if (
@@ -324,6 +330,14 @@ class Cursor:
                 fresh.turn = number(body["turn"])
             if "spent" in body:
                 fresh.spent = number(body["spent"])
+            blank = body.get("blank", [])
+            if (
+                not isinstance(blank, list)
+                or len(blank) > MAX_BLANK_BLOBS
+                or any(not _GIT_ID.fullmatch(blob) for blob in blank)
+            ):
+                raise ValueError
+            fresh.blank = blank
             fresh.denied = list(body.get("denied", []))
             refs = [ConversationRef.decode(root) for root in fresh.denied]
             used = {*fresh.repos, fresh.turn or 0, *(ref and ref.repo_id for ref in refs)}
@@ -369,6 +383,7 @@ class Cursor:
                 **({"turn": self.turn} if self.turn else {}),
                 **({"spent": self.spent} if self.spent else {}),
                 **({"denied": self.denied} if self.denied else {}),
+                **({"blank": self.blank} if self.blank else {}),
             },
             separators=(",", ":"),
             sort_keys=True,
@@ -389,6 +404,9 @@ class Cursor:
                 body["repos"] = base64.b85encode(records).decode()
                 text = json.dumps(body, separators=(",", ":"))
         if len(text) > MAX_CURSOR_BYTES:
+            if self.blank:
+                # A cache miss costs a read. Never displace sync progress.
+                return replace(self, blank=[]).encode()
             raise ValueError("github_cursor_limit")
         return text
 

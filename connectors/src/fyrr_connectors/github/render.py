@@ -209,7 +209,12 @@ def _path_prefix(path: PurePosixPath, title: str | None, first_line: str) -> str
         lower = "".join(c.lower() for c in value)
         return re.sub(r"[\s_-]+", " ", lower).strip()
 
-    labels = {words(title or ""), words(first_line)} - {""}
+    # Lowercasing İ introduces a combining dot that can split a token in the label.
+    labels = {
+        label
+        for label in (words(title or ""), words(first_line))
+        if label and "\u0307" not in label
+    }
     if words(str(path)) in labels or words(str(path).removesuffix(path.suffix)) in labels:
         return ""
     if words(path.name) in labels or words(path.stem) in labels:
