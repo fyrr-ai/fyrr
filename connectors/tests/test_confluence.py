@@ -1,7 +1,9 @@
 """Confluence Cloud pagination and effective page access over loopback HTTP."""
 
 import json
-from dataclasses import asdict
+import sys
+from contextlib import contextmanager
+from dataclasses import asdict, replace
 from itertools import product
 from urllib.parse import parse_qs, urlsplit
 
@@ -39,9 +41,8 @@ def page(number, space=42):
     }
 
 
-@pytest.fixture
-def sync(monkeypatch):
-    monkeypatch.setenv("FYRR_TEST_CONFLUENCE", "synthetic")
+@contextmanager
+def server_fixture():
     requests = []
     replies = []
     checks = []
@@ -66,7 +67,10 @@ def sync(monkeypatch):
             requests.append((url.path, parse_qs(url.query), self.headers.get("Authorization")))
             if not replies:
                 return self.send_json(400, {})
-            results, links, headers = replies.pop(0)
+            result = replies.pop(0)
+            if isinstance(result, dict):
+                return self.send_json(200, result)
+            results, links, headers = result
             self.send_json(200, {"results": results, "_links": {"base": BASE, **links}}, headers)
 
     with Serving(Handler) as server:
@@ -77,6 +81,21 @@ def sync(monkeypatch):
             "api_endpoint": server.endpoint,
         }
         yield settings, replies, requests, checks
+
+
+if __name__ == "__main__":
+    with server_fixture() as (settings, replies, _, checks):
+        replies.extend([([page(1)], {}, {})] * 12)
+        checks.extend([(200, {"hasPermission": True})] * 8)
+        print(json.dumps({"endpoint": settings["api_endpoint"]}), flush=True)
+        sys.stdin.read()
+
+
+@pytest.fixture
+def sync(monkeypatch):
+    monkeypatch.setenv("FYRR_TEST_CONFLUENCE", "synthetic")
+    with server_fixture() as fixture:
+        yield fixture
 
 
 def test_confluence_pages(sync):
@@ -257,3 +276,200 @@ def test_effective_page_access_requires_two_matching_checks(sync, monkeypatch):
     scope["account_ids"] = []
     [batch] = open_source(revision).permissions(None)
     assert not batch.documents[0].readers
+
+
+def comment(number, text="Rozhodnutí 🦊", parent=None):
+    body = {"type": "doc", "version": 1, "content": [{"type": "text", "text": text}]}
+    return {
+        "id": str(number),
+        "status": "current",
+        **({"parentCommentId": str(parent)} if parent else {"pageId": "1"}),
+        "version": {"number": 1, "authorId": f"user:{number}", "createdAt": "2026-04-02T12:00:00Z"},
+        "body": {"atlas_doc_format": {"value": json.dumps(body)}},
+    }
+
+
+@pytest.mark.parametrize("mode", ["fixed", "sync"])
+def test_footer_discussion_changes_without_page_edit(sync, mode):
+    settings, replies, requests, checks = sync
+    known = {}
+    cursor = None
+    readers = ["grp:testkit"] if mode == "fixed" else []
+    root = f"confluence:{CLOUD}:page:1"
+    footer = "/wiki/api/v2/pages/1/footer-comments"
+    children = "/wiki/api/v2/footer-comments/2/children"
+    empty = ([], {}, {})
+    listing = ([page(1)], {}, {})
+
+    def source(limits=testkit.DEFAULT_LIMITS):
+        pages = iter([list(known.items())])
+        return runtime.open_connector(
+            dict(
+                source_id="docs",
+                provider="confluence",
+                settings=settings,
+                scope={"spaces": [42], "comments": True, "account_ids": ["account:123"]},
+                permissions=mode,
+                readers=readers,
+                limits=asdict(limits),
+            ),
+            revision_view=(None, lambda: next(pages, [])),
+        )
+
+    def update(responses):
+        nonlocal cursor
+        replies.extend(responses)
+        [batch] = source().content(cursor)
+        cursor = batch.cursor
+        [row] = batch.changes.to_pylist()
+        assert row["root_id"] == root and row["readers"] == readers
+        assert not replies
+        known[root] = row["source_revision"]
+        return row["sections"]
+
+    def discussion(text):
+        return [
+            listing,
+            ([comment(2)], {}, {}),
+            ([comment(3, text, 2)], {}, {}),
+            empty,
+        ]
+
+    [original] = update([listing, empty])
+    original_revision = known[root]
+    requests.clear()
+    [opening, first, reply] = update(discussion("Ano ✅"))
+    assert opening == original
+    assert [path for path, *_ in requests] == [
+        GATEWAY + path
+        for path in (PATH, footer, children, "/wiki/api/v2/footer-comments/3/children")
+    ]
+    assert "status" not in requests[2][1]
+    for number, section, text in [(2, first, "Rozhodnutí 🦊"), (3, reply, "Ano ✅")]:
+        link = f"{BASE}/pages/viewpage.action?pageId=1&focusedCommentId={number}"
+        assert section["text"] == f"user:{number} (2026-04-02T12:00:00Z):\n{text}\n{link}"
+        assert section["location_kind"] == "comment"
+        assert section["location_label"] == link
+
+    replies.extend(discussion("Ano ✅"))
+    assert not list(source().content(cursor))
+    if mode == "sync":
+        yes = (200, {"hasPermission": True})
+        replies.extend(discussion("Ano ✅") * 2)
+        checks.extend([yes, yes])
+        [batch] = source().permissions(None)
+        [grant] = batch.documents
+        assert grant.readers == (f"usr:atlassian.net:{CLOUD}:account:123",)
+        assert grant.permission_revision.startswith(f"fyrr:proof:v1:{known[root]}:")
+        replies.extend(discussion("Ano ✅") + discussion("Ne"))
+        checks.append(yes)
+        with pytest.raises(ValueError, match="unstable_permissions"):
+            list(source().permissions(None))
+        replies.extend(discussion("Ne") * 2)
+        [batch] = source().permissions(None)
+        assert batch.documents[0].readers == () and not checks
+
+    edited = comment(3, "Ne", 2)
+    original_version = edited["version"].copy()
+    edited["version"].update(number=2, authorId="editor", createdAt="2026-04-03T08:00:00Z")
+    changed = update([listing, ([comment(2)], {}, {}), ([edited], {}, {}), original_version, empty])
+    assert changed[-1]["text"] == reply["text"].replace("Ano ✅", "Ne")
+    assert requests[-2][0] == GATEWAY + "/wiki/api/v2/footer-comments/3/versions/1"
+    assert update([listing, ([comment(2)], {}, {}), empty]) == [original, first]
+    assert update([listing, empty]) == [original]
+    assert known[root] == original_revision
+
+    def check_parts(long_body):
+        _, _, *parts = update(discussion(long_body))
+        assert len(parts) > 1
+        assert len({part["location_index"] for part in parts}) == len(parts)
+        restored = []
+        for part in parts:
+            assert len(part["text"].encode()) <= 16_384
+            byline, body, link = part["text"].split("\n")
+            assert byline == "user:3 (2026-04-02T12:00:00Z):"
+            assert link == part["location_label"] == reply["location_label"]
+            restored.append(body)
+        assert "".join(restored) == long_body
+        return restored
+
+    # Without a word break the first byte limit falls inside an emoji.
+    check_parts("x" + "🦊" * 5000)
+    phrase = "čaj žlutý 🦊 " * 903
+    bodies = check_parts(f"Startmarker {phrase}Middlemarker {phrase}Endmarker")
+    words = {word for body in bodies for word in body.split()}
+    assert {"Startmarker", "Middlemarker", "Endmarker"} <= words
+
+    replies.extend([listing, ([comment(2, "大" * 1000)], {}, {})])
+    scan = source(replace(testkit.DEFAULT_LIMITS, document_max_bytes=2048))
+    [batch] = scan.content(cursor)
+    [oversized] = batch.changes.to_pylist()
+    assert oversized["sections"][0]["text"] == "\0"
+
+
+@pytest.mark.parametrize("author", [{"authorId": None}, {}, {"authorId": ""}])
+def test_anonymous_footer_comment(sync, author):
+    settings, replies, _, _ = sync
+    row = comment(2)
+    row["version"].pop("authorId")
+    row["version"].update(author)
+    replies.extend([([page(1)], {}, {}), ([row], {}, {}), ([], {}, {})])
+    result = testkit.run_sync(
+        "confluence", "content", settings=settings, scope={"spaces": [42], "comments": True}
+    )
+    [change] = result.documents[0]["body"]["changes"]
+    assert change["sections"][1]["text"].startswith("unknown (2026-04-02T12:00:00Z):\n")
+
+
+def test_footer_pagination_and_visibility(sync):
+    settings, replies, requests, _ = sync
+    footer = "/wiki/api/v2/pages/1/footer-comments"
+    children = "/wiki/api/v2/footer-comments/2/children"
+    hidden = [
+        {"status": "draft"},
+        {"status": "deleted"},
+        {**comment(7), "restrictions": {"read": ["other"]}},
+        {**comment(8), "visibility": "private"},
+        {**comment(9), "restricted": True},
+    ]
+    empty = ([], {}, {})
+    start = [([page(1)], {}, {}), ([comment(2), *hidden], {"next": footer + "?cursor=a"}, {})]
+    more = [comment(i, parent=2) for i in range(10, 34)]
+    replies.extend(
+        [
+            *start,
+            ([comment(4)], {}, {}),
+            ([comment(3, parent=2), *more], {}, {"Link": f'<{children}?cursor=b>; rel="next"'}),
+            ([comment(5, parent=2)], {}, {}),
+            empty,
+            ([comment(6, parent=3)], {}, {}),
+            *([empty] * (len(more) + 2)),
+        ]
+    )
+
+    def read():
+        return testkit.run_sync(
+            "confluence", "content", settings=settings, scope={"spaces": [42], "comments": True}
+        )
+
+    [row] = read().documents[0]["body"]["changes"]
+    assert [s["text"].split()[0] for s in row["sections"][1:]] == [
+        f"user:{i}" for i in (2, 4, 3, *range(10, 34), 5, 6)
+    ]
+    assert [query["cursor"] for _, query, _ in requests if "cursor" in query] == [["a"], ["b"]]
+    assert not replies
+    for bad in (
+        {**comment(4), "pageId": "9"},
+        comment(2),
+        {**comment(4), "body": {}},
+        {},
+    ):
+        replies.extend([*start, ([bad], {}, {})])
+        with pytest.raises(ValueError, match="confluence_comment_invalid"):
+            read()
+    replies.extend([([page(1)], {}, {}), ([comment(2)], {}, {}), ([comment(3, parent=9)], {}, {})])
+    with pytest.raises(ValueError, match="confluence_comment_invalid"):
+        read()
+    replies.extend([*start, ([], {"next": footer + "?cursor=a"}, {})])
+    with pytest.raises(ValueError, match="confluence_cursor_repeated"):
+        read()

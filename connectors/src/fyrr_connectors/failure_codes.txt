@@ -51,6 +51,7 @@ coda_page_invalid
 coda_pagination_invalid
 coda_scope_mismatch
 coda_timestamp_invalid
+confluence_comment_invalid
 confluence_cursor_repeated
 confluence_dc_page_invalid
 confluence_dc_pagination_invalid

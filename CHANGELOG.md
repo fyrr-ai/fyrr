@@ -18,6 +18,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - The [team server](docs/team-login.md) can import a Keycloak realm for Google Workspace or Microsoft Entra ID sign-in.
 - [Microsoft 365 sources](docs/connectors/README.md#microsoft-365-app-registration-needs-v030) with fixed readers can renew Graph tokens during a scan using an app registration, except for OneNote.
 - [GitLab issues and merge requests](docs/connectors/gitlab.md#issues-and-merge-requests) can include searchable comments and replies with links back to GitLab when you set `comments = true`.
+- [Confluence Cloud](docs/connectors/confluence.md#footer-comments-needs-v030) can index footer comments and replies with their page.
 - [GitLab repository files](docs/connectors/gitlab.md#repository-files-needs-v030) can be searched by heading, with source code available on request.
 - The [GitLab connector](docs/connectors/gitlab.md) can follow a group and its subgroups, with separate readers for each project.
 - Search the 30 newest comments and replies on each [Linear issue](docs/connectors/linear.md#documents) and follow a result to the comment (needs v0.3.0).

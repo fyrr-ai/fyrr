@@ -1,0 +1,41 @@
+# Existing tokens can resume without a comment scope or a new page revision.
+[fixture]
+documents = 0
+publish = false
+env = { FYRR_TEST_CONFLUENCE = "synthetic" }
+
+[fixture.fake]
+script = "test_confluence.py"
+source = """
+[[sources]]
+id = "wiki"
+type = "confluence"
+permissions = "sync"
+intervals = { permissions = "15m", members = "15m" }
+[sources.settings]
+site_url = "https://example.atlassian.net"
+cloud_id = "11111111-1111-4111-8111-111111111111"
+api_token = { env = "FYRR_TEST_CONFLUENCE" }
+api_endpoint = "{endpoint}"
+[sources.scope]
+spaces = [42]
+account_ids = ["account:123"]
+"""
+
+[[step]]
+name = "index one page on main"
+connector = "base"
+run = ["writer", "sync", "wiki", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "publish the page"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "resume the same space"
+run = ["writer", "sync", "wiki", "--kind", "content", "--kind", "permissions", "--kind", "members", "--kind", "reconcile"]
+want = 0

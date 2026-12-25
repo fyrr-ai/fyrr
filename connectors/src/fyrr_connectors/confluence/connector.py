@@ -1,16 +1,21 @@
 """Current Confluence Cloud pages, through the scoped-token gateway."""
 
+import codecs
+import hashlib
 import json
 import re
+from collections import deque
 from collections.abc import Iterator
+from dataclasses import dataclass, replace
 from datetime import datetime
 from urllib.parse import parse_qs
 
 from .. import _http
 from .._snapshot import Document, Grant, SyncedSnapshot
-from .._snapshot_http import client
+from .._snapshot_http import _Client, client
+from ..arrow import Location, Section, Upsert
 from ..jira import adf
-from ..jira.members import user_id
+from ..jira.members import account_id, user_id
 from .config import Scope, Settings
 
 _PARAMS = {"status": "current", "body-format": "atlas_doc_format", "limit": "25"}
@@ -66,32 +71,184 @@ def _cursor(links, headers, path) -> str | None:
     return cursor
 
 
-def _document(page, settings, space) -> Document:
+def _results(api, settings, path, *, children=False):
+    params = _PARAMS.copy()
+    if children:
+        # The children endpoint does not accept a status filter.
+        del params["status"]
+    seen: set[str] = set()
+    while True:
+        data, headers = api.get_with_headers(
+            f"/ex/confluence/{settings.cloud_id}{path}", params=params
+        )
+        links = data.get("_links") if isinstance(data, dict) else None
+        if not isinstance(links, dict) or links.get("base") != settings.site_url + "/wiki":
+            raise ValueError("confluence_site_mismatch")
+        cursor = _cursor(links, headers, path)
+        if cursor in seen:
+            raise ValueError("confluence_cursor_repeated")
+        rows = _http.entries(data.get("results"), ValueError("confluence_pages_invalid"))
+        if "error" in data or data.get("errors", []) != [] or len(rows) > int(_PARAMS["limit"]):
+            raise ValueError("confluence_pages_invalid")
+        yield from rows
+        if cursor is None:
+            break
+        seen.add(cursor)
+        params["cursor"] = cursor
+
+
+def _text(row) -> str:
+    body = json.loads(row["body"]["atlas_doc_format"]["value"])
+    if not isinstance(body, dict) or not isinstance(body.get("content"), list):
+        raise ValueError
+    return adf.text(body)
+
+
+def _byline(api, settings, identity, version):
+    # A space admin can edit another person's comment. Only version one
+    # identifies the original author and posting date.
+    number = version.get("number") if isinstance(version, dict) else None
+    if type(number) is not int or number < 1:
+        raise ValueError("confluence_comment_invalid")
+    if number > 1:
+        version = api.get(
+            f"/ex/confluence/{settings.cloud_id}/wiki/api/v2/footer-comments/{identity}/versions/1",
+            params={},
+        )
+        if (
+            not isinstance(version, dict)
+            or version.get("number") != 1
+            or "error" in version
+            or version.get("errors", []) != []
+        ):
+            raise ValueError("confluence_comment_invalid")
+    try:
+        author = version.get("authorId")
+        author = "unknown" if author in (None, "") else account_id(author)
+        date = datetime.fromisoformat(version["createdAt"])
+        if date.tzinfo is None:
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("confluence_comment_invalid") from None
+    return f"{author} ({date.isoformat().replace('+00:00', 'Z')}):"
+
+
+def _parts(byline: str, text: str, link: str) -> Iterator[Section]:
+    # The writer splits at 16 KiB. Keep the byline and link in every search hit.
+    room = 16_384 - len(f"{byline}\n\n{link}".encode())
+    remaining = memoryview(text.encode())
+    multiple = len(remaining) > room
+    index = 0
+    while True:
+        # Leave an incomplete trailing code point for the next part.
+        body, used = codecs.utf_8_decode(remaining[:room])
+        # Move a trailing word to the next part, keeping the whitespace here.
+        if used < len(remaining) and (word := re.search(r"\s(\S+)\Z", body)):
+            used -= len(word[1].encode())
+            body = body[: word.start(1)]
+        yield Section(
+            text=f"{byline}\n{body}\n{link}",
+            location=Location(kind="comment", label=link, index=index if multiple else None),
+        )
+        if used == len(remaining):
+            return
+        remaining = remaining[used:]
+        index += 1
+
+
+def _comments(api, settings, page_id, uri):
+    # The page lists only roots. Each child list names its parent, not the page.
+    parents: deque[str | None] = deque([None])
+    seen: set[str] = set()
+    while parents:
+        parent = parents.popleft()
+        path = (
+            f"/wiki/api/v2/footer-comments/{parent}/children"
+            if parent
+            else f"/wiki/api/v2/pages/{page_id}/footer-comments"
+        )
+        for row in _results(api, settings, path, children=parent is not None):
+            if not isinstance(row.get("status"), str):
+                raise ValueError("confluence_comment_invalid")
+            if (
+                row["status"] != "current"
+                or "restrictions" in row
+                or "visibility" in row
+                or row.get("restricted", False) is not False
+            ):
+                continue
+            try:
+                identity = row["id"]
+                if (
+                    not re.fullmatch(r"[1-9][0-9]{0,18}", identity)
+                    or identity in seen
+                    or row.get("pageId", page_id if parent else None) != page_id
+                    or row.get("parentCommentId") != parent
+                ):
+                    raise ValueError
+                text = _text(row)
+            except (KeyError, TypeError, ValueError, RecursionError):
+                raise ValueError("confluence_comment_invalid") from None
+            seen.add(identity)
+            parents.append(identity)
+            byline = _byline(api, settings, identity, row.get("version"))
+            yield from _parts(byline, text, f"{uri}&focusedCommentId={identity}")
+
+
+@dataclass(frozen=True)
+class _Page(Document):
+    api: _Client | None
+    settings: Settings
+
+    def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
+        # Content and both access passes need the same discussion. Root listings do not.
+        change = super().upsert(readers, limit)
+        if self.api is None or change.sections[0].text == "\0":
+            return change
+        sections = list(change.sections)
+        size = len(sections[0].text.encode())
+        revision = hashlib.sha256(change.source_revision.encode())
+        page_id = self.root_id.rsplit(":", 1)[1]
+        for section in _comments(self.api, self.settings, page_id, self.source_uri):
+            size += len(section.text.encode())
+            revision.update(json.dumps(section.text, ensure_ascii=False).encode())
+            if size > limit:
+                return replace(
+                    change,
+                    sections=[Section(text="\0")],
+                    source_revision="bad:" + revision.hexdigest(),
+                )
+            sections.append(section)
+        if len(sections) == 1:
+            return change
+        return replace(change, sections=sections, source_revision=revision.hexdigest())
+
+
+def _document(page, settings, space, api) -> Document:
     if page.get("spaceId") != str(space) or page.get("status") != "current":
         raise ValueError("confluence_page_out_of_scope")
     try:
         page_id = page["id"]
         title = page["title"]
         updated = datetime.fromisoformat(page["version"]["createdAt"])
-        body = json.loads(page["body"]["atlas_doc_format"]["value"])
         if (
             not re.fullmatch(r"[1-9][0-9]{0,18}", page_id)
             or not isinstance(title, str)
             or not title.strip()
             or updated.tzinfo is None
-            or not isinstance(body, dict)
-            or not isinstance(body.get("content"), list)
         ):
             raise ValueError
-        text = adf.text(body)
+        text = _text(page)
     except (KeyError, TypeError, ValueError, RecursionError):
         raise ValueError("confluence_page_invalid") from None
-    return Document(
+    return _Page(
         f"confluence:{settings.cloud_id}:page:{page_id}",
         "confluence-page",
         f"{settings.site_url}/wiki/pages/viewpage.action?pageId={page_id}",
         title,
         text,
+        api=api,
+        settings=settings,
         project=str(space),
         status="current",
         updated_at=updated,
@@ -117,36 +274,10 @@ class Confluence(SyncedSnapshot[Settings, Scope]):
         with self._client() as api:
             for space in self.context.scope.spaces:
                 path = f"/wiki/api/v2/spaces/{space}/pages"
-                params = _PARAMS.copy()
-                seen: set[str] = set()
-                while True:
-                    data, response_headers = api.get_with_headers(
-                        f"/ex/confluence/{settings.cloud_id}{path}", params=params
+                for page in _results(api, settings, path):
+                    yield _document(
+                        page, settings, space, api if self.context.scope.comments else None
                     )
-                    links = data.get("_links") if isinstance(data, dict) else None
-                    if (
-                        not isinstance(links, dict)
-                        or links.get("base") != settings.site_url + "/wiki"
-                    ):
-                        raise ValueError("confluence_site_mismatch")
-                    cursor = _cursor(links, response_headers, path)
-                    if cursor in seen:
-                        raise ValueError("confluence_cursor_repeated")
-                    pages = _http.entries(
-                        data.get("results"), ValueError("confluence_pages_invalid")
-                    )
-                    if (
-                        "error" in data
-                        or data.get("errors", []) != []
-                        or len(pages) > int(_PARAMS["limit"])
-                    ):
-                        raise ValueError("confluence_pages_invalid")
-                    for page in pages:
-                        yield _document(page, settings, space)
-                    if cursor is None:
-                        break
-                    seen.add(cursor)
-                    params["cursor"] = cursor
 
     def access(self) -> dict[str, Grant]:
         settings = self.context.settings

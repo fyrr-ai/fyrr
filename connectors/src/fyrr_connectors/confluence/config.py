@@ -28,6 +28,7 @@ class Settings(ConfigModel):
 
 class Scope(ConfigModel):
     spaces: list[int] = setting(description="Numeric space IDs", min_items=1, max_items=256)
+    comments: bool = setting(description="Include footer comments and replies", default=False)
 
     account_ids: list[str] = setting(
         description="Atlassian accounts whose page read permissions to check in sync mode",

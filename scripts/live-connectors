@@ -258,6 +258,13 @@ def exercise(
             raise AssertionError("expected only the Reporter's issue comment and file")
         if name == "linear":
             ok = any(hit["root_id"] == root_id and query in (hit["content"] or "") for hit in found)
+        elif name == "confluence" and scope.get("comments"):
+            ok = any(
+                hit["root_id"] == root_id
+                and query in (hit["content"] or "")
+                and "&focusedCommentId=" in hit["content"]
+                for hit in found
+            )
         elif root_id is not None:
             ok = any(hit["root_id"] == root_id for hit in found)
         else:
