@@ -169,12 +169,17 @@ github_tree_invalid
 github_tree_limit
 github_updated_order_invalid
 github_updated_tie_limit
+gitlab_blob_invalid
+gitlab_branch_invalid
+gitlab_branch_unstable
 gitlab_identity_invalid
 gitlab_paging_invalid
 gitlab_project_mismatch
 gitlab_project_path_invalid
 gitlab_response_invalid
+gitlab_sha_invalid
 gitlab_timestamp_invalid
+gitlab_tree_invalid
 gitlab_visibility_invalid
 gmail_account_mismatch
 gmail_body_invalid
