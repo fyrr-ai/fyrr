@@ -145,18 +145,20 @@ def test_a_failed_walk_retries_the_parent_and_its_unlisted_children(
 
 
 @pytest.mark.parametrize(
-    "missing",
+    ("missing", "status", "code"),
     [
-        f"blocks/{ident('unchanged/toggle')}/children",
-        f"pages/{ident('child')}",
-        f"blocks/{ident('child')}/children",
-        f"blocks/{ident('unchanged/toggle')}",
-        f"databases/{ident('tasks')}",
-        f"data_sources/{ident('tasks#0')}/query",
+        (f"blocks/{ident('unchanged/toggle')}/children", 404, "object_not_found"),
+        (f"pages/{ident('child')}", 404, "object_not_found"),
+        (f"blocks/{ident('child')}/children", 404, "object_not_found"),
+        (f"blocks/{ident('unchanged/toggle')}", 404, "object_not_found"),
+        (f"databases/{ident('tasks')}", 404, "object_not_found"),
+        (f"data_sources/{ident('tasks#0')}/query", 404, "object_not_found"),
+        (f"blocks/{ident('unchanged/toggle')}", 403, "restricted_resource"),
+        (f"blocks/{ident('unchanged')}/children", 400, "validation_error"),
     ],
 )
 def test_a_missing_branch_keeps_its_edited_ancestor_for_retry(
-    notion: FakeNotion, index: Index, missing: str
+    notion: FakeNotion, index: Index, missing: str, status: int, code: str
 ) -> None:
     notion.page("plan", "root", blocks=_note("Plan."))
     notion.page("unchanged", "plan", blocks=[block("toggle", "Open", name="toggle")])
@@ -172,7 +174,7 @@ def test_a_missing_branch_keeps_its_edited_ancestor_for_retry(
     notion.row("inner", "tasks", title="Edited")
     notion.page("plan", blocks=_note("Edited plan."))
     notion.page("done", "root", blocks=_note("Done."))
-    notion.fail(lambda url, _: url == f"/v1/{missing}", 404, "object_not_found")
+    notion.fail(lambda url, _: url == f"/v1/{missing}", status, code)
     path = f"/v1/blocks/{ident('later')}/children"
     notion.fail(lambda url, _: url == path, 503, times=RetryPolicy.attempts)
     with pytest.raises(ApiError):

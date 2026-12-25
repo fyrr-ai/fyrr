@@ -113,7 +113,7 @@ class Tree:
         #: The root pages that exist and are not trashed.
         self.roots: frozenset[str] = frozenset()
         self._parents: dict[str, tuple[str, str] | None] = {}
-        #: A cached 404 differs from a known parent outside the roots.
+        #: A cached 403 or 404 differs from a known parent outside the roots.
         self._missing_parents: set[str] = set()
         self.ancestors: set[str] = set()
         #: The pages and databases beneath a synced original that only a copy of it,
@@ -315,8 +315,7 @@ class Tree:
                 except ApiError as error:
                     if not error.missing and (error.transient or error.status != 403):
                         raise
-                    if error.missing:
-                        self._missing_parents.add(node)
+                    self._missing_parents.add(node)
                     self._parents[node] = None
             parent = self._parents[node]
             if parent is None:

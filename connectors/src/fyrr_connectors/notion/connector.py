@@ -250,6 +250,7 @@ class Notion(SyncedSnapshot[Settings, Scope]):
             if not error.refused:
                 raise
             # A block list Notion will not serve: a bad document, not a failed sync.
+            self._tree.incomplete.add(ref.id)
             bad = None if text is None else self._upsert(page, ref.id, root, revision, QUARANTINE)
             return bad, []
         if text is None:
