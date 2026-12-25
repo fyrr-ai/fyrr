@@ -30,6 +30,13 @@ fn publish(path: &Path, contents: &str) -> io::Result<()> {
     fs::rename(temp, path)
 }
 
+// Opening "/." requires search permission as well as a readable directory.
+pub(crate) fn readable(root: &Path) -> bool {
+    fs::read_dir(root.join("."))
+        .and_then(|mut entries| entries.next().transpose())
+        .is_ok()
+}
+
 fn setup(folder: &Path, home: &Path, include: bool) -> io::Result<(PathBuf, File, String)> {
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -120,6 +127,10 @@ scope.exclude = {}
     if fs::read_to_string(&path).ok().as_ref() != Some(&text) {
         publish(&path, &text)?;
     }
+    // A previous publication can open before the first worker reports.
+    if !readable(folder) {
+        publish(&path.with_extension("failed"), "")?;
+    }
     directory.sync_all()?;
     Ok((path, key_file, key))
 }
@@ -165,7 +176,7 @@ pub fn run(folder: &Path, allow_broad: bool, include: bool) -> ExitCode {
     else {
         return ExitCode::from(exit::FAILURE);
     };
-    let result = runtime.block_on(session(&loaded, &path, key_file));
+    let result = runtime.block_on(session(&loaded, &path, key_file, &folder));
     // Tokio stdin can still be waiting on a blocking read after a signal.
     runtime.shutdown_background();
     match result {
@@ -181,6 +192,7 @@ async fn session(
     loaded: &LoadedConfig,
     path: &Path,
     lock: File,
+    folder: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate())?;
@@ -204,7 +216,7 @@ async fn session(
                 path,
                 1,
                 Duration::from_secs(600),
-                Some(stop.clone()),
+                Some((stop.clone(), folder)),
             )
             .await?;
         }

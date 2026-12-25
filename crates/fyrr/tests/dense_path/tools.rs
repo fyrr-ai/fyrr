@@ -2078,9 +2078,9 @@ async fn tools_fuzzy_checks_follow_the_grant_on_storage() {
     assert!(stdout.contains("1 passed; 0 failed"), "{stdout}");
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
-fn tools_mcp_follows_a_private_folder_on_storage() {
+async fn tools_mcp_follows_a_private_folder_on_storage() {
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::time::Duration;
@@ -2107,13 +2107,13 @@ fn tools_mcp_follows_a_private_folder_on_storage() {
     }
     let outside = sandbox.input("outside.md", "excluded");
     symlink(outside, notes.join("link.md")).unwrap();
-    let open = || {
+    let open = |log: Option<&Path>| {
         let mut cmd = common::fyrr();
         cmd.arg("mcp")
             .arg(&notes)
             .env("HOME", &home)
             .env_remove("XDG_STATE_HOME");
-        Mcp::spawn(&mut cmd, None)
+        Mcp::spawn(&mut cmd, log)
     };
     let chmod = |path: &std::path::Path, mode| {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
@@ -2126,7 +2126,7 @@ fn tools_mcp_follows_a_private_folder_on_storage() {
     chmod(&blocked, 0);
     chmod(&alpha, 0);
     let denied = fs::File::open(&alpha).is_err();
-    let mut first = open();
+    let mut first = open(None);
     first.send(json!({"jsonrpc":"2.0","id":"list","method":"tools/list"}));
     let list = first.read();
     let tools = list["result"]["tools"].as_array().unwrap();
@@ -2135,7 +2135,7 @@ fn tools_mcp_follows_a_private_folder_on_storage() {
     let notice = &pending["structuredContent"];
     assert_eq!(notice["retryable"], true);
     assert!(notice["message"].as_str().unwrap().contains("indexing"));
-    let mut second = open();
+    let mut second = open(None);
     if denied {
         chmod(&notes, 0);
         wait_until(
@@ -2230,10 +2230,74 @@ fn tools_mcp_follows_a_private_folder_on_storage() {
             fs::remove_file(path).unwrap();
         }
     }
+    second.finish(true);
+    let marker = state.join("folder.failed");
+    let fetch_note =
+        |client: &mut Mcp| client.call("fetch", json!({"source_id":"folder","root_id":"čaj.md"}));
+    // A previous worker still owns the cursor. The publication remains usable.
+    let config = fyrr_core::config::load(&state.join("folder.toml")).unwrap();
+    let lease = fyrr_writer::sync_lease::CursorLease::acquire(
+        &config.config,
+        "folder",
+        fyrr_core::connector::SyncKind::Content,
+    )
+    .await
+    .unwrap();
+    let log = home.join("busy.log");
+    let mut second = open(Some(&log));
+    wait_until(
+        "content lease contention",
+        Duration::from_secs(30),
+        Duration::from_millis(100),
+        || {
+            let text = fs::read_to_string(&log).unwrap();
+            text.contains("code=sync_busy").then_some(()).ok_or(text)
+        },
+    );
+    assert!(!marker.exists());
+    wait(&mut second, "updated", 1);
+    assert!(
+        body(fetch_note(&mut second))
+            .to_string()
+            .contains("updated")
+    );
+    lease.release().await.unwrap();
+
+    if denied {
+        second.finish(false);
+        chmod(&note, 0);
+        chmod(&notes, 0);
+        second = open(None);
+        let refused = fetch_note(&mut second);
+        assert!(
+            refused["structuredContent"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("scan failed"),
+            "{refused}"
+        );
+        chmod(&notes, 0o700);
+        // The first successful fetch after recovery must already see the deletion.
+        wait_until(
+            "recovered folder publication",
+            Duration::from_secs(30),
+            Duration::from_millis(25),
+            || {
+                let fetched = fetch_note(&mut second);
+                if fetched["isError"] == true {
+                    return Err(fetched);
+                }
+                assert_eq!(body(fetched)["documents"], json!([]));
+                Ok(())
+            },
+        );
+        chmod(&note, 0o600);
+        wait(&mut second, "updated", 1);
+    }
     fs::remove_file(note).unwrap();
     wait(&mut second, "updated", 0);
     second.finish(true);
-    let mut restarted = open();
+    let mut restarted = open(None);
     wait(&mut restarted, "updated", 0);
     let fetch = restarted.call("fetch", json!({"source_id":"folder","root_id":"čaj.md"}));
     assert_eq!(body(fetch)["documents"], json!([]));

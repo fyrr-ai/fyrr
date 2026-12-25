@@ -6,12 +6,58 @@ mod supervisor;
 
 use crate::{Result, WriterError};
 use fyrr_core::config::LoadedConfig;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// A successful scan only stages changes. Keep every folder session blocked
+/// until a later commit has drained them, including after a worker takeover.
+#[derive(Debug)]
+struct FolderRecovery {
+    root: PathBuf,
+    marker: PathBuf,
+    scanned: std::sync::Mutex<Option<Instant>>,
+}
+
+impl FolderRecovery {
+    fn observe(&self, report: &crate::sync::PreparedReport) {
+        let mut scanned = self
+            .scanned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, cause)) = report.failure() {
+            if cause.is_some_and(|c| c.as_str() == "source_unavailable") {
+                *scanned = None;
+                let _ = std::fs::File::create_new(&self.marker);
+            }
+        } else if report.kinds.iter().flatten().any(|k| {
+            k.kind == fyrr_core::connector::SyncKind::Content
+                && k.stats.is_some()
+                && k.skipped.is_none()
+        }) && self.marker.exists()
+        {
+            scanned.get_or_insert_with(Instant::now);
+        }
+    }
+}
+
+impl namespace::Observer for FolderRecovery {
+    fn committed(&self, began: Instant) {
+        let mut scanned = self
+            .scanned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if scanned.is_some_and(|at| at <= began)
+            && crate::folder::readable(&self.root)
+            && std::fs::remove_file(&self.marker).is_ok()
+        {
+            *scanned = None;
+        }
+    }
+}
 
 /// Workers have their existing independent process deadlines even during commits.
 #[allow(clippy::print_stderr)]
@@ -20,7 +66,7 @@ pub(crate) async fn run(
     path: &Path,
     jobs: usize,
     timeout: Duration,
-    client_closed: Option<tokio_util::sync::CancellationToken>,
+    client: Option<(tokio_util::sync::CancellationToken, &Path)>,
 ) -> Result<serde_json::Value> {
     if jobs == 0 || timeout.is_zero() {
         return Err(WriterError::ConfigInvalid);
@@ -33,7 +79,14 @@ pub(crate) async fn run(
     // The administration listener stops where `stop` is set.
     let stop_admin = tokio_util::sync::CancellationToken::new();
     let (requested, requested_admin) = (stop.clone(), stop_admin.clone());
-    let folder = client_closed.is_some();
+    let recovery = client.as_ref().map(|(_, root)| {
+        Arc::new(FolderRecovery {
+            root: root.to_path_buf(),
+            marker: path.with_extension("failed"),
+            scanned: Default::default(),
+        })
+    });
+    let client_closed = client.map(|(closed, _)| closed);
     let shutdown = tokio::spawn(async move {
         let client_closed = client_closed.unwrap_or_default();
         tokio::select! {
@@ -98,10 +151,8 @@ pub(crate) async fn run(
     let supervisor = supervised.map(|config| {
         let path = path.to_owned();
         let stopped = stop.clone();
+        let folder = recovery.clone();
         tokio::task::spawn_blocking(move || {
-            // The one folder writer reports scan failures to all stdio sessions.
-            let marker = path.with_extension("failed");
-            let mut failed = folder && marker.exists();
             let running = supervisor::run(
                 &config,
                 &path,
@@ -109,23 +160,16 @@ pub(crate) async fn run(
                 timeout,
                 &stopped,
                 &heads,
-                |i, report, error| {
-                    if let (Some(reads), Some(report)) = (&mut reads, report) {
+                |i, report| {
+                    if let Some(reads) = &mut reads {
                         reads.observe(i, report, fyrr_core::clock::now());
                     }
-                    if folder && failed != error {
-                        let result = if error {
-                            std::fs::write(&marker, [])
-                        } else {
-                            std::fs::remove_file(&marker)
-                        };
-                        if result.is_ok() {
-                            failed = error;
-                        }
+                    if let Some(folder) = &folder {
+                        folder.observe(report);
                     }
                 },
             );
-            if folder {
+            if folder.is_some() {
                 // Let the one local scan release its cursor lease so the next
                 // session can resume immediately. Never wait out a stuck read.
                 let until = std::time::Instant::now() + Duration::from_secs(2);
@@ -157,7 +201,7 @@ pub(crate) async fn run(
         stop: stop.clone(),
         stop_admin: stop_admin.clone(),
         park: park.clone(),
-        observer: None,
+        observer: recovery.map(|folder| folder as Arc<dyn namespace::Observer>),
         ticks: ticked,
         reports,
         timeout,

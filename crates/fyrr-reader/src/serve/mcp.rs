@@ -209,7 +209,14 @@ impl ServerHandler for McpService {
                 member: None,
             })));
         }
-        let arrived = prepared::<Instant>(&context.extensions).unwrap_or_else(Instant::now);
+        // The folder writer can have cleared a failure while this reader
+        // still has the preceding publication. Check after the marker read.
+        let folder = self.folder_failure.is_some();
+        let arrived = if folder {
+            Instant::now()
+        } else {
+            prepared::<Instant>(&context.extensions).unwrap_or_else(Instant::now)
+        };
         let parsed = prepared::<Result<ToolCall, Refused>>(&context.extensions);
         let call = match parsed.unwrap_or_else(|| {
             ToolCall::parse_in(
@@ -282,9 +289,14 @@ impl ServerHandler for McpService {
             format @ (fyrr_core::config::McpFormat::Structured
             | fyrr_core::config::McpFormat::Chatgpt) => {
                 let answer = self
-                    .run(call, access, timing, admitted.claims.clone(), false, |tx| {
-                        Reply::Mcp(tx, id_bytes)
-                    })
+                    .run(
+                        call,
+                        access,
+                        timing,
+                        admitted.claims.clone(),
+                        folder,
+                        |tx| Reply::Mcp(tx, id_bytes),
+                    )
                     .await
                     .inspect_err(failed);
                 if format == fyrr_core::config::McpFormat::Chatgpt {
