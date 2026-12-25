@@ -8,6 +8,10 @@
 match = '^query from the mirror \| metrics\.fyrr_reader_(mirror_bytes|object_store_bytes_total): '
 why = "on S3 the bytes the query adds to the mirror vary from run to run: main against main added 9665 or 27531"
 
+[[expect]]
+match = '^query from the mirror \| metrics\.fyrr_reader_mirror_hits_total: 4[6-8]\.0 -> 42\.0$'
+why = "Prewarming the full-text index during warm readiness and searching it directly avoids 4 to 6 mirror reads on the query."
+
 [fixture]
 documents = 8
 env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000079" }

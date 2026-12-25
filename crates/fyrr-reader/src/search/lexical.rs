@@ -17,10 +17,15 @@ use std::collections::{HashMap, HashSet};
 #[derive(Clone, Copy)]
 pub(super) enum LexicalTarget<'a> {
     Candidates(usize),
-    /// Warm unrestricted candidate list eligible for speculative WAND floor.
+    /// Warm direct candidate list bypassing DataFusion planning (with a
+    /// speculative WAND score floor on unrestricted 3+ term OR queries).
     WarmCandidates(usize, &'a [lance_table::format::IndexMetadata]),
     /// Match by root, keeping the complete lane for hybrid fusion.
-    Hybrid(&'a str, usize),
+    Hybrid(
+        &'a str,
+        usize,
+        Option<&'a [lance_table::format::IndexMetadata]>,
+    ),
     /// A supplied vector can match the complete lane by row ID.
     Deferred(
         &'a str,
@@ -272,8 +277,8 @@ pub(crate) struct TextMatch {
 impl TextMatch {
     const TEXT: &'static str = "searchable_text";
 
-    pub(super) fn is_plain(&self) -> bool {
-        self.attributes.is_empty() && !self.all_terms && self.fuzzy.is_none()
+    pub(super) fn is_direct_fts(&self) -> bool {
+        self.attributes.is_empty() && self.fuzzy.is_none()
     }
 
     /// The attributes the query scores, each with its weight.
@@ -828,65 +833,92 @@ impl PreparedReader {
         (floor.is_finite() && floor > 0.0).then_some(floor)
     }
 
-    /// Search only the first window directly. A plain page can still use
-    /// prepared search when there is no useful starting score.
+    /// Search only the first window directly through Lance's prepared BM25 API,
+    /// bypassing DataFusion planning across single- or multi-partition and
+    /// single- or multi-segment full-text indexes, OR/AND operators, and
+    /// row-address masks.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn warm_matches(
         dataset: &Dataset,
         indexes: &[lance_table::format::IndexMetadata],
         eligible: &RowAddrMask,
+        unrestricted: bool,
         query: &str,
+        operator: Operator,
         requested: usize,
-        require_floor: bool,
     ) -> Result<Option<Vec<(u64, f32)>>> {
+        use futures::stream::{self, StreamExt, TryStreamExt};
         use lance_index::prefilter::PreFilter;
+        use lance_index::scalar::inverted::builder::ScoredDoc;
         use lance_index::scalar::inverted::query::try_collect_query_tokens;
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        if requested == 0 {
+            return Ok(Some(Vec::new()));
+        }
         let Some(field) = dataset.schema().field(TextMatch::TEXT) else {
             return Ok(None);
         };
-        let mut segments = indexes
+        let segments: Vec<_> = indexes
             .iter()
-            .filter(|i| i.name == Layout::FTS_INDEX || i.fields.contains(&field.id));
-        let Some(segment) = segments.next() else {
-            return Ok(None);
-        };
-        if segments.next().is_some()
-            || segment.name != Layout::FTS_INDEX
-            || segment.fields != [field.id]
+            .filter(|i| i.name == Layout::FTS_INDEX || i.fields.contains(&field.id))
+            .cloned()
+            .collect();
+        if segments.is_empty()
+            || segments
+                .iter()
+                .any(|s| s.name != Layout::FTS_INDEX || s.fields != [field.id])
             || indexes
                 .iter()
                 .any(|i| i.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME)
             || dataset.manifest().uses_stable_row_ids()
-            || !segment.fragment_bitmap.as_ref().is_some_and(|ids| {
-                ids.len() == dataset.manifest().fragments.len() as u64
-                    && dataset.manifest().fragments.iter().all(|f| {
-                        f.deletion_file.is_none()
-                            && f.overlays.is_empty()
-                            && u32::try_from(f.id).is_ok_and(|id| ids.contains(id))
-                    })
-            })
         {
             return Ok(None);
         }
-        let metadata = std::slice::from_ref(segment);
+        let mut live = HashSet::with_capacity(dataset.manifest().fragments.len());
+        for fragment in dataset.manifest().fragments.iter() {
+            if fragment.deletion_file.is_some() || !fragment.overlays.is_empty() {
+                return Ok(None);
+            }
+            let Ok(id) = u32::try_from(fragment.id) else {
+                return Ok(None);
+            };
+            live.insert(id);
+        }
+        let mut covered = HashSet::with_capacity(live.len());
+        for segment in &segments {
+            let Some(ids) = segment.fragment_bitmap.as_ref() else {
+                return Ok(None);
+            };
+            for id in ids.iter() {
+                if !live.contains(&id) || !covered.insert(id) {
+                    return Ok(None);
+                }
+            }
+        }
+        if covered.len() != live.len() {
+            return Ok(None);
+        }
         let opened = open_fts_segments(
             dataset,
-            metadata,
+            &segments,
             Layout::FTS_INDEX,
             TextMatch::TEXT,
             StorageUnavailable,
         )
         .await
         .map_err(|_| StorageUnavailable)?;
-        let index = &opened[0];
-        if !index.supports_wand_exactness_certificate()
-            || index.partition_count() != 1
-            || index.params().get_document_granularity().is_list_element()
-            || !index.deleted_fragments().is_empty()
-            || index.allowed_rows().is_some()
+        if opened.len() != segments.len()
+            || !opened.iter().all(|index| {
+                index.supports_wand_exactness_certificate()
+                    && !index.params().get_document_granularity().is_list_element()
+                    && index.deleted_fragments().is_empty()
+                    && index.allowed_rows().is_none()
+            })
         {
             return Ok(None);
         }
-        let tokens = try_collect_query_tokens(query, &mut index.tokenizer())
+        let tokens = try_collect_query_tokens(query, &mut opened[0].tokenizer())
             .map_err(|_| StorageUnavailable)?;
         if tokens.is_empty() {
             return Ok(None);
@@ -895,22 +927,27 @@ impl PreparedReader {
         let prepared = prepare_bm25_query(&opened, tokens, &params, None, None)
             .await
             .map_err(|_| StorageUnavailable)?;
-        // A starting score skips more work on long OR queries. Short pages
-        // keep the single search, without the risk of a second traversal.
-        let floor = if require_floor || prepared.tokens().len() >= 9 {
+        // A starting score skips more work on multi-term OR queries. Restrict
+        // the corpus-wide estimate to unrestricted 3+ term OR searches so
+        // short queries, selective masks and conjunctions never waste a retry.
+        let floor = if operator == Operator::Or && unrestricted && prepared.tokens().len() >= 3 {
             Self::estimated_floor(&prepared, requested)
         } else {
             None
         };
-        if require_floor && floor.is_none() {
-            return Ok(None);
-        }
         // The coverage bitmap can omit retired fragments still in the postings.
-        // Keep Lance's complete deletion mask even for an unrestricted reader.
-        let filter = Arc::new(DatasetPreFilter::new(
+        // Share one `DatasetPreFilter` across all segments (as Lance's own FTS
+        // execution does): when every allocated fragment is live and covered,
+        // unrestricted readers avoid per-row mask checks, while restricted
+        // readers intersect their admission mask once.
+        let loader = (!unrestricted).then(|| {
+            Box::new(RowAdmission(Arc::new(eligible.clone())))
+                as Box<dyn lance_index::prefilter::FilterLoader>
+        });
+        let filter: Arc<dyn PreFilter> = Arc::new(DatasetPreFilter::new(
             Arc::new(dataset.clone()),
-            metadata,
-            None,
+            &segments,
+            loader,
         ));
         filter
             .wait_for_ready()
@@ -918,42 +955,84 @@ impl PreparedReader {
             .map_err(|_| StorageUnavailable)?;
         let prepared = Arc::new(prepared);
         let params = Arc::new(params);
+        let concurrency = lance_core::utils::tokio::get_num_compute_intensive_cpus().max(1);
+        let search_segment = |index: Arc<InvertedIndex>, floor: Option<f32>| {
+            let prepared = Arc::clone(&prepared);
+            let params = Arc::clone(&params);
+            let filter = Arc::clone(&filter);
+            async move {
+                let metrics = Arc::new(NoOpMetricsCollector);
+                match floor {
+                    Some(floor) => {
+                        index
+                            .bm25_search_prepared_documents_with_score_floor(
+                                prepared, params, operator, filter, metrics, floor,
+                            )
+                            .await
+                    }
+                    None => {
+                        index
+                            .bm25_search_prepared_documents(
+                                prepared, params, operator, filter, metrics,
+                            )
+                            .await
+                    }
+                }
+                .map_err(|_| StorageUnavailable)
+            }
+        };
+        let search_all = |floor: Option<f32>| {
+            let opened = &opened;
+            let search_segment = &search_segment;
+            async move {
+                if opened.len() == 1 {
+                    let hits = search_segment(Arc::clone(&opened[0]), floor).await?;
+                    for hit in &hits {
+                        Self::check_lexical_hit(eligible, hit.row_id, hit.score.0)?;
+                    }
+                    return Ok::<Vec<ScoredDoc>, ReaderError>(hits);
+                }
+                let mut stream = stream::iter(
+                    opened
+                        .iter()
+                        .cloned()
+                        .map(|index| search_segment(index, floor)),
+                )
+                .buffer_unordered(concurrency);
+                let mut top: BinaryHeap<Reverse<ScoredDoc>> = BinaryHeap::with_capacity(requested);
+                while let Some(segment_hits) = stream.try_next().await? {
+                    for hit in segment_hits {
+                        Self::check_lexical_hit(eligible, hit.row_id, hit.score.0)?;
+                        if top.len() < requested {
+                            top.push(Reverse(hit));
+                        } else if let Some(lowest) = top.peek()
+                            && lowest.0.score < hit.score
+                        {
+                            top.pop();
+                            top.push(Reverse(hit));
+                        }
+                    }
+                }
+                Ok(top
+                    .into_sorted_vec()
+                    .into_iter()
+                    .map(|Reverse(hit)| hit)
+                    .collect())
+            }
+        };
         let mut hits = None;
         if let Some(floor) = floor {
-            let attempt = index
-                .bm25_search_prepared_documents_with_score_floor(
-                    prepared.clone(),
-                    params.clone(),
-                    Operator::Or,
-                    filter.clone(),
-                    Arc::new(NoOpMetricsCollector),
-                    floor,
-                )
-                .await
-                .map_err(|_| StorageUnavailable)?;
+            let attempt = search_all(Some(floor)).await?;
             // WAND can prune scores at or below the exclusive floor. Require
             // the entire window, including the tie probe, strictly above it.
-            // Otherwise validate the partial result and retry without a floor.
+            // Every returned row was already validated inside `search_all`.
             if attempt.len() == requested && attempt.iter().all(|hit| hit.score.0 > floor) {
                 hits = Some(attempt);
-            } else {
-                for hit in &attempt {
-                    Self::check_lexical_hit(eligible, hit.row_id, hit.score.0)?;
-                }
             }
         }
         let hits = match hits {
             Some(hits) => hits,
-            None => index
-                .bm25_search_prepared_documents(
-                    prepared,
-                    params,
-                    Operator::Or,
-                    filter,
-                    Arc::new(NoOpMetricsCollector),
-                )
-                .await
-                .map_err(|_| StorageUnavailable)?,
+            None => search_all(None).await?,
         };
         Ok(Some(
             hits.into_iter()
@@ -979,7 +1058,7 @@ impl PreparedReader {
         let limit = match target {
             LexicalTarget::Candidates(count)
             | LexicalTarget::WarmCandidates(count, _)
-            | LexicalTarget::Hybrid(_, count)
+            | LexicalTarget::Hybrid(_, count, _)
             | LexicalTarget::Deferred(_, count, _) => count,
             LexicalTarget::Page { .. } => LEXICAL_CANDIDATES,
         };
@@ -1005,19 +1084,31 @@ impl PreparedReader {
             let requested = window - rows.len();
             let warm_indexes = match target {
                 LexicalTarget::Deferred(_, _, Some(indexes))
+                | LexicalTarget::Hybrid(_, _, Some(indexes))
                 | LexicalTarget::WarmCandidates(_, indexes) => Some(indexes),
                 LexicalTarget::Page { warm_indexes, .. } => warm_indexes,
                 _ => None,
             };
             let initial = if let Some(indexes) = warm_indexes
                 && window == first
-                && unrestricted
                 && predicate.is_none()
-                && text.is_plain()
+                && text.is_direct_fts()
             {
-                let require_floor = !matches!(target, LexicalTarget::Page { .. });
-                Self::warm_matches(dataset, indexes, eligible, query, requested, require_floor)
-                    .await?
+                let operator = if text.all_terms {
+                    Operator::And
+                } else {
+                    Operator::Or
+                };
+                Self::warm_matches(
+                    dataset,
+                    indexes,
+                    eligible,
+                    unrestricted,
+                    query,
+                    operator,
+                    requested,
+                )
+                .await?
             } else {
                 None
             };
@@ -1178,7 +1269,7 @@ impl PreparedReader {
             // winner's source and record just once, even with mixed ties.
             let (columns, source): (&[&str], _) = match target {
                 LexicalTarget::Page { source, .. }
-                | LexicalTarget::Hybrid(source, _)
+                | LexicalTarget::Hybrid(source, _, _)
                 | LexicalTarget::Deferred(source, _, _) => (&["root_id", "_rowid"], Some(source)),
                 LexicalTarget::Candidates(_) | LexicalTarget::WarmCandidates(..) => {
                     (&["source_id", "root_id", "record_id", "_rowid"], None)

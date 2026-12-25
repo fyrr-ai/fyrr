@@ -184,10 +184,18 @@ async fn report(dataset: &Dataset, delta: bool) -> String {
     ];
     let indexes = dataset.load_indices().await.unwrap();
     let exact = TextMatch::default();
+    let all_terms = TextMatch {
+        all_terms: true,
+        ..TextMatch::default()
+    };
     // The index stems "needle" to "needl". "u42x7" has more words within two edits
     // than one term expands to.
     let fuzzy = TextMatch {
-        fuzzy: Some((Fuzziness::Edits(2), vec![default_tokenizer()], indexes)),
+        fuzzy: Some((
+            Fuzziness::Edits(2),
+            vec![default_tokenizer()],
+            indexes.clone(),
+        )),
         ..TextMatch::default()
     };
     let mut out = String::new();
@@ -202,13 +210,55 @@ async fn report(dataset: &Dataset, delta: bool) -> String {
                     let eligible = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
                         rows.iter().map(|&row| address(row, delta)),
                     ));
-                    PreparedReader::lexical(dataset, &eligible, None, &query, &text, None, LANE)
+                    let cold = PreparedReader::lexical(
+                        dataset, &eligible, None, &query, &text, None, LANE,
+                    )
+                    .await
+                    .unwrap()
+                    .0
+                    .into_iter()
+                    .map(|c| (c.root, c.score.to_bits()))
+                    .collect::<Vec<_>>();
+                    if text.fuzzy.is_none() {
+                        let unrestricted = *name == "all";
+                        assert!(
+                            PreparedReader::warm_matches(
+                                dataset,
+                                &indexes,
+                                &eligible,
+                                unrestricted,
+                                &query,
+                                lance_index::scalar::inverted::query::Operator::Or,
+                                LIMIT + 1,
+                            )
+                            .await
+                            .unwrap()
+                            .is_some(),
+                            "warm_matches must cover {query:?} ({name}, delta={delta})"
+                        );
+                        let warm = PreparedReader::lexical_lane(
+                            dataset,
+                            (&eligible, unrestricted),
+                            None,
+                            &query,
+                            &text,
+                            None,
+                            LexicalTarget::WarmCandidates(LIMIT, &indexes),
+                        )
                         .await
+                        .unwrap()
+                        .keys()
                         .unwrap()
                         .0
                         .into_iter()
                         .map(|c| (c.root, c.score.to_bits()))
-                        .collect::<Vec<_>>()
+                        .collect::<Vec<_>>();
+                        assert_eq!(
+                            warm, cold,
+                            "warm vs cold OR {query:?} ({name}, delta={delta})"
+                        );
+                    }
+                    cold
                 }
                 None if text.fuzzy.is_none() => unmasked(dataset, &query).await,
                 None => continue,
@@ -218,6 +268,64 @@ async fn report(dataset: &Dataset, delta: bool) -> String {
                 "{query}"
             );
             writeln!(out, "{query:?} {name} {candidates:?}").unwrap();
+        }
+    }
+    for query in ["alpha beta", "tiemark alpha", "alpha absentterm"] {
+        for (name, rows) in &masks {
+            let Some(rows) = rows else {
+                continue;
+            };
+            let eligible = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
+                rows.iter().map(|&row| address(row, delta)),
+            ));
+            let unrestricted = *name == "all";
+            assert!(
+                PreparedReader::warm_matches(
+                    dataset,
+                    &indexes,
+                    &eligible,
+                    unrestricted,
+                    query,
+                    lance_index::scalar::inverted::query::Operator::And,
+                    LIMIT + 1,
+                )
+                .await
+                .unwrap()
+                .is_some(),
+                "warm_matches must cover AND {query:?} ({name}, delta={delta})"
+            );
+            let cold =
+                PreparedReader::lexical(dataset, &eligible, None, query, &all_terms, None, LANE)
+                    .await
+                    .unwrap()
+                    .0
+                    .into_iter()
+                    .map(|c| (c.root, c.score.to_bits()))
+                    .collect::<Vec<_>>();
+            let warm = PreparedReader::lexical_lane(
+                dataset,
+                (&eligible, unrestricted),
+                None,
+                query,
+                &all_terms,
+                None,
+                LexicalTarget::WarmCandidates(LIMIT, &indexes),
+            )
+            .await
+            .unwrap()
+            .keys()
+            .unwrap()
+            .0
+            .into_iter()
+            .map(|c| (c.root, c.score.to_bits()))
+            .collect::<Vec<_>>();
+            assert_eq!(
+                warm, cold,
+                "warm vs cold AND {query:?} ({name}, delta={delta})"
+            );
+            if query == "alpha absentterm" {
+                assert!(warm.is_empty());
+            }
         }
     }
     out
@@ -450,6 +558,256 @@ async fn a_fuzzy_text_lane_scores_as_lances_fuzzy_match() {
         .unwrap();
     assert_eq!(err_cache.opens(), 3);
     assert_eq!((recovered.stats.clone(), recovered.unindexed), uncached);
+}
+
+#[tokio::test]
+async fn prewarm_files_warms_all_fts_segments_and_requires_all_local() {
+    use object_store::ObjectStoreExt as _;
+
+    let path = scratch("prewarm-fts");
+    let mut dataset = write(&path, 0..BASE_ROWS, WriteMode::Create).await;
+    index(&mut dataset, true).await;
+    let mut dataset = write(&path, BASE_ROWS..ROWS, WriteMode::Append).await;
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    let indexes = dataset.load_indices().await.unwrap();
+    let fts_segments: Vec<_> = indexes
+        .iter()
+        .filter(|index| index.name == Layout::FTS_INDEX)
+        .collect();
+    assert_eq!(fts_segments.len(), 2, "two FTS segments");
+
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let mut manifest: fyrr_core::publication::ContentManifest = serde_json::from_str(include_str!(
+        "../../../../fixtures/contracts/content-manifest/manifest.json"
+    ))
+    .unwrap();
+    manifest.files.clear();
+    let mut seg0_files = Vec::new();
+    for (idx, seg) in fts_segments.iter().enumerate() {
+        for file in seg.files.as_ref().unwrap() {
+            let rel = format!("_indices/{}/{}", seg.uuid, file.path);
+            let bytes = std::fs::read(path.join(&rel)).unwrap();
+            let entry = fyrr_core::envelope::FileRef {
+                path: rel.clone(),
+                size_bytes: bytes.len() as u64,
+                digest: fyrr_core::pages::digest(&bytes),
+            };
+            store
+                .put(
+                    &object_store::path::Path::parse(format!("dataset.lance/{rel}")).unwrap(),
+                    bytes.into(),
+                )
+                .await
+                .unwrap();
+            if idx == 0 {
+                seg0_files.push(entry.clone());
+            }
+            manifest.files.push(entry);
+        }
+    }
+
+    let pool = Arc::new(tokio::sync::Semaphore::new(512 * 1024));
+    let budget = crate::generation::MemoryPool::new(pool.clone(), 0);
+    let native_session = crate::generation::NativeSession::acquire(
+        budget,
+        crate::generation::PreparationReservation::cache_bytes(&manifest),
+        0,
+        None,
+        "",
+    )
+    .unwrap();
+    let cold_dataset = Arc::new(
+        lance::dataset::builder::DatasetBuilder::from_uri(path.to_str().unwrap())
+            .with_session(native_session.session.clone())
+            .load()
+            .await
+            .unwrap(),
+    );
+    let mut reader = super::tests::synthetic_reader(
+        &path.join("reader"),
+        cold_dataset,
+        indexes.clone(),
+        manifest,
+        ROWS as u64,
+    )
+    .await;
+    reader.fixture_publication().native_session = native_session;
+    Arc::get_mut(&mut reader.namespace).unwrap().control_backend = store.clone();
+    reader.generation_state = crate::generation::GenerationState::Serving;
+    reader.admit_synthetic_rows(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
+        (0..ROWS).map(|row| address(row, true)),
+    )));
+
+    // Neither segment is mirrored yet, and mirroring only the first segment
+    // must not mark the multi-segment FTS index locally complete.
+    assert!(!reader.has_local_fts_index());
+    reader
+        .mirror
+        .prewarm(store.clone(), &seg0_files)
+        .await
+        .unwrap();
+    assert!(!reader.has_local_fts_index());
+
+    // Both FTS segments start cold in Lance's session index cache.
+    for seg in &fts_segments {
+        let opened = reader
+            .dataset
+            .open_generic_index("searchable_text", &seg.uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        let inverted = opened.as_any().downcast_ref::<InvertedIndex>().unwrap();
+        assert!(
+            !inverted
+                .prewarm_residency_result(false)
+                .await
+                .fully_resident
+        );
+    }
+
+    // `prewarm_files` mirrors the remaining segment and warms every FTS
+    // segment into Lance's session index cache before advertising WarmReady.
+    assert!(reader.fts_prewarm_fits());
+    reader.prewarm_files().await.unwrap();
+    assert!(reader.has_local_fts_index());
+    assert_eq!(
+        reader.generation_state,
+        crate::generation::GenerationState::WarmReady
+    );
+    for seg in &fts_segments {
+        let opened = reader
+            .dataset
+            .open_generic_index("searchable_text", &seg.uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        let inverted = opened.as_any().downcast_ref::<InvertedIndex>().unwrap();
+        assert!(
+            inverted
+                .prewarm_residency_result(false)
+                .await
+                .fully_resident,
+            "FTS segment {} must be resident after prewarm_files",
+            seg.uuid
+        );
+    }
+
+    // When non-FTS index bytes still fit `cache_bytes` (`fits(needed)` is true)
+    // but leave no 3x headroom for FTS expansion inside the reserved index
+    // cache, `prewarm_fts_index` skips FTS prewarming on a cold session so
+    // vector cache pages are never evicted.
+    let fts_bytes: u64 = reader.manifest.files.iter().map(|f| f.size_bytes).sum();
+    let other_bytes = (64 * 1024 * 1024_u64)
+        .saturating_mul(100)
+        .checked_div(108)
+        .unwrap()
+        .saturating_sub(fts_bytes.saturating_mul(2));
+    let mut tight_manifest = (*reader.manifest).clone();
+    tight_manifest.files.push(fyrr_core::envelope::FileRef {
+        path: "_indices/00000000-0000-0000-0000-000000000000/index.idx".into(),
+        size_bytes: other_bytes,
+        digest: String::new(),
+    });
+    let needed = crate::generation::PreparationReservation::cache_bytes(&tight_manifest);
+    // Size the pool to exactly `needed` so `native_session.index_cache_bytes()`
+    // equals `needed.0` (64 MiB), fitting `needed` without the 1.25x growth.
+    let exact_pages = usize::try_from(needed.0.saturating_add(needed.1) / 4096).unwrap();
+    let tight_session = crate::generation::NativeSession::acquire(
+        crate::generation::MemoryPool::new(Arc::new(tokio::sync::Semaphore::new(exact_pages)), 0),
+        needed,
+        0,
+        None,
+        "",
+    )
+    .unwrap();
+    assert!(tight_session.fits(needed));
+    let tight_dataset = Arc::new(
+        lance::dataset::builder::DatasetBuilder::from_uri(path.to_str().unwrap())
+            .with_session(tight_session.session.clone())
+            .load()
+            .await
+            .unwrap(),
+    );
+    let mut tight_reader = super::tests::synthetic_reader(
+        &path.join("reader-tight"),
+        tight_dataset,
+        indexes.clone(),
+        tight_manifest,
+        ROWS as u64,
+    )
+    .await;
+    tight_reader.fixture_publication().native_session = tight_session;
+    tight_reader.admit_synthetic_rows(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
+        (0..ROWS).map(|row| address(row, true)),
+    )));
+    tight_reader
+        .mirror
+        .prewarm(store.clone(), &reader.manifest.files)
+        .await
+        .unwrap();
+    assert!(tight_reader.has_local_fts_index());
+    assert!(!tight_reader.fts_prewarm_fits());
+    tight_reader.prewarm_fts_index().await.unwrap();
+    for seg in &fts_segments {
+        let opened = tight_reader
+            .dataset
+            .open_generic_index("searchable_text", &seg.uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        let inverted = opened.as_any().downcast_ref::<InvertedIndex>().unwrap();
+        assert!(
+            !inverted
+                .prewarm_residency_result(false)
+                .await
+                .fully_resident,
+            "FTS segment {} must stay cold when 3x headroom does not fit",
+            seg.uuid
+        );
+    }
+
+    // Optional FTS prewarm errors degrade cleanly and still reach WarmReady.
+    let degraded_session = crate::generation::NativeSession::acquire(
+        crate::generation::MemoryPool::new(Arc::new(tokio::sync::Semaphore::new(512 * 1024)), 0),
+        crate::generation::PreparationReservation::cache_bytes(&reader.manifest),
+        0,
+        None,
+        "",
+    )
+    .unwrap();
+    let degraded_dataset = Arc::new(
+        lance::dataset::builder::DatasetBuilder::from_uri(path.to_str().unwrap())
+            .with_session(degraded_session.session.clone())
+            .load()
+            .await
+            .unwrap(),
+    );
+    let mut degraded_reader = super::tests::synthetic_reader(
+        &path.join("reader-degraded"),
+        degraded_dataset,
+        indexes.clone(),
+        (*reader.manifest).clone(),
+        ROWS as u64,
+    )
+    .await;
+    degraded_reader.fixture_publication().native_session = degraded_session;
+    Arc::get_mut(&mut degraded_reader.namespace)
+        .unwrap()
+        .control_backend = store;
+    degraded_reader.generation_state = crate::generation::GenerationState::Serving;
+    degraded_reader.admit_synthetic_rows(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
+        (0..ROWS).map(|row| address(row, true)),
+    )));
+    let seg_dir = path.join("_indices").join(fts_segments[1].uuid.to_string());
+    let hidden_dir = path.join("_indices").join("hidden-fts-segment");
+    std::fs::rename(&seg_dir, &hidden_dir).unwrap();
+    let result = degraded_reader.prewarm_files().await;
+    std::fs::rename(&hidden_dir, &seg_dir).unwrap();
+    result.unwrap();
+    assert_eq!(
+        degraded_reader.generation_state,
+        crate::generation::GenerationState::WarmReady
+    );
 }
 
 /// A term whose words one edit away take every place of the expansion gets the
