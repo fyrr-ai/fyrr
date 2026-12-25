@@ -565,7 +565,9 @@ class GitHub(Connector[Settings, Scope]):
                     (ref.kind == FeedKind.ISSUE and item.issues)
                     or (ref.kind == FeedKind.PR and item.pull_requests)
                 ):
-                    if item.by_pattern or (ref.kind == FeedKind.ISSUE and repo.issues_disabled):
+                    if item.id not in self.explicit or (
+                        ref.kind == FeedKind.ISSUE and repo.issues_disabled
+                    ):
                         self._gone.add(root)
                     continue
                 if ref.number in pulls or conversation.find(self, repo, ref):
