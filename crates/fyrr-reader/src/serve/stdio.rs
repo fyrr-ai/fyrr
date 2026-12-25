@@ -129,7 +129,23 @@ where
 }
 
 pub(crate) async fn serve_stdio(reader: PreparedReader) -> Result<()> {
-    let service = start(reader).await?;
+    serve(start(reader).await?).await
+}
+
+#[cfg(feature = "writer-support")]
+pub async fn serve_folder(config: &fyrr_core::config::Config) -> Result<()> {
+    serve(scheduler::launch(
+        Arc::new(config.clone()),
+        None,
+        (),
+        false,
+        false,
+        None,
+    ))
+    .await
+}
+
+async fn serve(service: McpService) -> Result<()> {
     let transport = StdioTransport {
         inner: rmcp::transport::async_rw::AsyncRwTransport::new_server(
             BoundedStdin {

@@ -2077,3 +2077,99 @@ async fn tools_fuzzy_checks_follow_the_grant_on_storage() {
     assert!(output.status.success(), "{stdout}\n{stderr}");
     assert!(stdout.contains("1 passed; 0 failed"), "{stdout}");
 }
+
+#[test]
+#[ignore = "real executable and local storage; scripts/ci"]
+fn tools_mcp_follows_a_private_folder_on_storage() {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::time::Duration;
+
+    let sandbox = common::Sandbox::new("folder");
+    let home = sandbox.output().join("home");
+    let notes = home.join("mé poznámky");
+    fs::create_dir(&notes).unwrap();
+    for dir in [".git", "node_modules", ".venv", "target"] {
+        fs::create_dir(notes.join(dir)).unwrap();
+        fs::write(notes.join(dir).join("hidden.md"), "excluded").unwrap();
+    }
+    let keys = [
+        ".env",
+        ".env.local",
+        "id_ed25519",
+        "private.pem",
+        "secret.key",
+    ];
+    for file in keys {
+        fs::write(notes.join(file), "excluded").unwrap();
+    }
+    let outside = sandbox.input("outside.md", "excluded");
+    symlink(outside, notes.join("link.md")).unwrap();
+    let open = || {
+        let mut cmd = common::fyrr();
+        cmd.arg("mcp")
+            .arg(&notes)
+            .env("HOME", &home)
+            .env_remove("XDG_STATE_HOME");
+        Mcp::spawn(&mut cmd, None)
+    };
+    let mut first = open();
+    first.send(json!({"jsonrpc":"2.0","id":"list","method":"tools/list"}));
+    let list = first.read();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "search"));
+    let pending = first.call("search", json!({"query":"hello"}));
+    let notice = &pending["structuredContent"];
+    assert_eq!(notice["retryable"], true);
+    assert!(notice["message"].as_str().unwrap().contains("indexing"));
+    let mut second = open();
+    let note = notes.join("čaj.md");
+    let wait = |client: &mut Mcp, word: &str, count| {
+        wait_until(
+            "folder publication",
+            Duration::from_secs(90),
+            Duration::from_millis(250),
+            || {
+                let result = client.call("search", json!({"query": word}));
+                if result["structuredContent"]["hits"]
+                    .as_array()
+                    .is_some_and(|hits| hits.len() == count)
+                {
+                    Ok(())
+                } else {
+                    Err(result)
+                }
+            },
+        );
+    };
+    fs::write(&note, "hello světe").unwrap();
+    for client in [&mut first, &mut second] {
+        wait(client, "hello", 1);
+        let fetch = client.call("fetch", json!({"source_id":"folder","root_id":"čaj.md"}));
+        assert!(body(fetch).to_string().contains("světe"));
+        let excluded = client.call("search", json!({"query":"excluded"}));
+        assert_eq!(body(excluded)["hits"], json!([]));
+    }
+    let mut dirs = fs::read_dir(home.join(".local/state/fyrr/mcp")).unwrap();
+    let state = dirs.next().unwrap().unwrap().path();
+    assert!(dirs.next().is_none());
+    assert_eq!(
+        fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let key = fs::metadata(state.join("key")).unwrap();
+    assert_eq!(key.permissions().mode() & 0o777, 0o600);
+    first.finish(false);
+    fs::write(&note, "updated").unwrap();
+    wait(&mut second, "updated", 1);
+    fs::remove_file(note).unwrap();
+    wait(&mut second, "updated", 0);
+    second.finish(true);
+    let mut restarted = open();
+    wait(&mut restarted, "hello", 0);
+    assert_eq!(
+        fs::metadata(state.join("key")).unwrap().modified().unwrap(),
+        key.modified().unwrap()
+    );
+    restarted.finish(false);
+}

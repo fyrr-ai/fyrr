@@ -152,9 +152,10 @@ impl MemoryPool {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum GenerationState {
+    #[default]
     Cold,
     Serving,
     WarmReady,

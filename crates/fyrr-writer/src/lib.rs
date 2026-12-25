@@ -43,6 +43,7 @@ pub mod commit;
 pub mod directory;
 mod embedding;
 mod envelopes;
+pub mod folder;
 mod keys;
 pub mod lease;
 mod maintenance;

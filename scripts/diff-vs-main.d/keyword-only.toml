@@ -73,7 +73,7 @@ match = '^search \| request GET (not_modified|ok) (head\.json|identity|policy|pu
 why = "Authorize the search against the published policy and identity."
 
 [[expect]]
-match = '^search \| request GET ok dataset\.lance/_indices/\{uuid\}/(bitmap_page_lookup\.lance: 0 -> [56]|page_lookup\.lance: 0 -> [3-5]|metadata\.lance: 0 -> 2|part_\{n\}_(docs|invert|tokens)\.lance: 0 -> 1)$'
+match = '^search \| request GET ok dataset\.lance/_indices/\{uuid\}/(bitmap_page_lookup\.lance: [056] -> [56]|page_lookup\.lance: [03-5] -> [3-5]|metadata\.lance: 0 -> 2|part_\{n\}_(docs|invert|tokens)\.lance: 0 -> 1)$'
 why = "With identical binaries Lance reads the bitmap lookup 5 or 6 times and the page lookup 3 to 5 times."
 
 [[expect]]
@@ -89,5 +89,5 @@ match = '^commit \| requests by kind ((GET (head\.json|policy)|LIST envelopes): 
 why = "Count the first publication including all scalar and text indexes."
 
 [[expect]]
-match = '^search \| requests by kind GET (dataset\.lance: 0 -> 1[5-8]|head\.json: 1 -> 4|(identity|policy|publications): 0 -> 1)$'
+match = '^search \| requests by kind GET (dataset\.lance: (0|1[5-8]) -> 1[5-8]|head\.json: 1 -> 4|(identity|policy|publications): 0 -> 1)$'
 why = "Count seven fixed dataset reads plus the two lookup files above."

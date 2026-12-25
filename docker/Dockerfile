@@ -75,7 +75,8 @@ ENTRYPOINT ["/usr/local/bin/fyrr"]
 CMD ["--help"]
 
 FROM ${PYTHON_IMAGE} AS fyrr
-RUN useradd --uid 10001 --create-home --home-dir /home/fyrr --shell /usr/sbin/nologin fyrr
+RUN useradd --uid 10001 --create-home --home-dir /home/fyrr --shell /usr/sbin/nologin fyrr \
+    && install -d -m 0700 -o fyrr -g fyrr /state
 # The third-party wheels in a layer of their own, which only a change of
 # requirements.txt rebuilds; a change of the SDK alone rebuilds the small one below.
 RUN --mount=type=bind,from=sdk,source=/dist/requirements.txt,target=/tmp/requirements.txt \

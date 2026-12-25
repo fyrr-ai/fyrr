@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) struct Mcp {
     child: Child,
-    input: std::process::ChildStdin,
     output: std::sync::mpsc::Receiver<std::io::Result<String>>,
     next: u64,
     stderr_log: PathBuf,
@@ -31,15 +30,16 @@ impl Mcp {
         Self::open_options(config, env, None)
     }
     fn open_options(config: &Path, env: &[(&str, &Path)], log: Option<&Path>) -> Self {
-        let binary = crate::common::binary();
-        Self::open_binary(config, &binary, env, log)
+        Self::spawn(
+            Command::new(crate::common::binary())
+                .arg("--config")
+                .arg(config)
+                .args(["reader", "serve"])
+                .envs(env.iter().copied()),
+            log,
+        )
     }
-    fn open_binary(
-        config: &Path,
-        binary: &std::ffi::OsStr,
-        env: &[(&str, &Path)],
-        log: Option<&Path>,
-    ) -> Self {
+    pub(super) fn spawn(command: &mut Command, log: Option<&Path>) -> Self {
         static NEXT_LOG: AtomicU64 = AtomicU64::new(0);
         let stderr_log = log.map(Path::to_owned).unwrap_or_else(|| {
             crate::common::target_tmp().join(format!(
@@ -55,17 +55,12 @@ impl Mcp {
             .mode(0o600)
             .open(&stderr_log)
             .unwrap();
-        let mut child = Command::new(binary)
-            .arg("--config")
-            .arg(config)
-            .args(["reader", "serve"])
-            .envs(env.iter().copied())
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::from(stderr))
             .spawn()
             .unwrap();
-        let input = child.stdin.take().unwrap();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let (lines, output) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
@@ -80,7 +75,6 @@ impl Mcp {
         });
         let mut client = Self {
             child,
-            input,
             output,
             next: 0,
             stderr_log,
@@ -91,8 +85,9 @@ impl Mcp {
         client
     }
     pub(super) fn send(&mut self, value: Value) {
-        writeln!(self.input, "{value}").unwrap();
-        self.input.flush().unwrap();
+        let input = self.child.stdin.as_mut().unwrap();
+        writeln!(input, "{value}").unwrap();
+        input.flush().unwrap();
     }
     pub(super) fn read(&mut self) -> Value {
         let line = self
@@ -112,6 +107,21 @@ impl Mcp {
             panic!("MCP ended: {diagnostics}");
         }
         serde_json::from_str(&line).unwrap()
+    }
+    pub(super) fn finish(mut self, signal: bool) {
+        use std::time::Duration;
+        if signal {
+            self.signal("TERM");
+        } else {
+            self.child.stdin.take();
+        }
+        let status = wait_until(
+            "MCP exit",
+            Duration::from_secs(30),
+            Duration::from_millis(50),
+            || self.child.try_wait().unwrap().ok_or("still running"),
+        );
+        assert!(status.success(), "{status}");
     }
     pub(super) fn pid(&self) -> u32 {
         self.child.id()

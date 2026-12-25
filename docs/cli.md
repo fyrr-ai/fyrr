@@ -2,7 +2,7 @@
 
 > **In short**
 >
-> - Look up any `fyrr config`, `fyrr reader` or `fyrr writer` command here: what it
+> - Look up any `fyrr mcp`, `fyrr config`, `fyrr reader` or `fyrr writer` command here: what it
 >   does, its flags, what it prints and what a failure means.
 > - The reader-only build has `reader` and `config` only.
 > - Setting up a deployment? Start with [deployment](deployment.md). Running one? See
@@ -28,6 +28,7 @@ fyrr reader search "refund policy" --limit 5
 | You want to | Go to |
 | --- | --- |
 | Validate or inspect the configuration | [`fyrr config`](#fyrr-config) |
+| Search one local folder from an agent | [`fyrr mcp`](#fyrr-mcp) (needs v0.3.0) |
 | Search or serve MCP | [`fyrr reader`](#fyrr-reader) |
 | Read sources and publish | [Sync sources](#sync-sources), [Commit](#commit), [Serve](#serve) |
 | See what waits or is broken | [Status](#status) |
@@ -40,7 +41,7 @@ fyrr reader search "refund policy" --limit 5
 ## Global options and exit codes
 
 - **`--config FILE`**, or the variable `FYRR_CONFIG`, names the configuration file. The
-  default is `fyrr.toml`. It is the only global option, and every command accepts it.
+  default is `fyrr.toml`. The standalone `mcp` command ignores this file.
 - **`fyrr --version`** prints the version and the build: `full build` or
   `reader-only build`.
 - **`--help`** works on every command.
@@ -61,6 +62,34 @@ storage operation to that private file. See
 
 Words such as *serving head*, *publication*, *envelope* and *lease holder* (the committer)
 are explained in [How fyrr works](architecture.md#terms).
+
+## `fyrr mcp`
+
+**Needs v0.3.0.** Give your MCP client the full `fyrr` binary and the arguments
+`mcp` and the path to your folder. The binary needs the matching
+`fyrr-connectors` wheel in its Python environment. The full image includes it.
+
+| Command | Effect |
+| --- | --- |
+| `mcp FOLDER [--allow-broad] [--include-excluded]` | Indexes the folder for keyword search offline and follows edits and deletions until the client disconnects. |
+
+The client can connect over stdio and list tools immediately. A search before the
+first publication asks you to retry. If indexing never finishes, check the worker
+errors on stderr and make sure the folder has readable text files. If the entire
+folder becomes empty, `local-files` keeps the last publication in case a drive
+was disconnected.
+
+Only your client gets access, with your file permissions. **Do not use this to
+serve a team.** Each folder has a private index and key under
+`$XDG_STATE_HOME/fyrr/mcp` (default `~/.local/state/fyrr/mcp`). Multiple clients
+can use the same folder. In Docker, mount the folder read-only at `/data` and a
+private named volume at `/state`, keep stdin open with `-i` and pass `mcp /data`.
+
+Links inside the folder are skipped. The default excludes `.git`, `node_modules`,
+`.venv`, `target`, `.env*`, `*.env`, SSH and GnuPG directories and common private
+key filenames. Review the folder for other secrets before connecting a client.
+`--include-excluded` includes those files in a separate index.
+`--allow-broad` permits indexing your home directory or `/`.
 
 ## `fyrr config`
 

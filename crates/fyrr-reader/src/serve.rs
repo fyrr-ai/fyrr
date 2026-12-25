@@ -318,17 +318,8 @@ impl McpService {
             prewarm,
             publication: Arc::new(tokio::sync::RwLock::new(crate::readiness::Readiness {
                 ready: true,
-                vectorless: false,
                 state: crate::generation::GenerationState::WarmReady,
-                publication_id: String::new(),
-                io: Default::default(),
-                preparation_reserved_bytes: 0,
-                minimum_memory_bytes: 0,
-                native_cache_needed_bytes: 0,
-                native_cache_available_bytes: 0,
-                cache_degraded: false,
-                rss_bytes: None,
-                check_failed: false,
+                ..Default::default()
             })),
         };
         (service, jobs)
@@ -602,6 +593,8 @@ pub(crate) struct Room {
     pub(crate) asks: mpsc::UnboundedSender<(String, Arc<RoomReply>)>,
     pub(crate) reply: Arc<RoomReply>,
 }
+#[cfg(feature = "writer-support")]
+pub use stdio::serve_folder;
 pub(crate) use stdio::serve_stdio;
 
 #[cfg(test)]

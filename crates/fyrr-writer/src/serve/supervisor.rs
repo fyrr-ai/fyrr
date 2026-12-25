@@ -104,7 +104,7 @@ pub(super) fn run(
     stopped: &AtomicBool,
     observed: &AtomicU64,
     mut reads: Option<crate::telemetry::SourceReads>,
-) {
+) -> impl Iterator<Item = Running> {
     let memory = config.writer.worker_memory_max_bytes.as_u64();
     let embedding_cap = config.embedding.spend.as_ref().map(|s| s.limit_microusd);
     let count = config.sources.len();
@@ -196,7 +196,8 @@ pub(super) fn run(
         }
         std::thread::sleep(crate::worker::POLL);
     }
-    // Dropping running reaps only the supervisor's worker groups.
+    // Dropping these reaps only the supervisor's worker groups.
+    running.into_iter().map(|(_, worker)| worker)
 }
 
 /// Logs a failed worker ([`failed_line`]).

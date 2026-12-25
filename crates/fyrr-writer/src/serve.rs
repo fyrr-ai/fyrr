@@ -20,6 +20,7 @@ pub(crate) async fn run(
     path: &Path,
     jobs: usize,
     timeout: Duration,
+    client_closed: Option<tokio_util::sync::CancellationToken>,
 ) -> Result<serde_json::Value> {
     if jobs == 0 || timeout.is_zero() {
         return Err(WriterError::ConfigInvalid);
@@ -32,10 +33,13 @@ pub(crate) async fn run(
     // The administration listener stops where `stop` is set.
     let stop_admin = tokio_util::sync::CancellationToken::new();
     let (requested, requested_admin) = (stop.clone(), stop_admin.clone());
+    let folder = client_closed.is_some();
     let shutdown = tokio::spawn(async move {
+        let client_closed = client_closed.unwrap_or_default();
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {},
             _ = term.recv() => {},
+            () = client_closed.cancelled() => {},
         }
         requested.store(true, Ordering::Release);
         requested_admin.cancel();
@@ -95,7 +99,17 @@ pub(crate) async fn run(
         let path = path.to_owned();
         let stopped = stop.clone();
         tokio::task::spawn_blocking(move || {
-            supervisor::run(&config, &path, jobs, timeout, &stopped, &heads, reads);
+            let running = supervisor::run(&config, &path, jobs, timeout, &stopped, &heads, reads);
+            if folder {
+                // Let the one local scan release its cursor lease so the next
+                // session can resume immediately. Never wait out a stuck read.
+                let until = std::time::Instant::now() + Duration::from_secs(2);
+                for mut worker in running {
+                    while std::time::Instant::now() < until && matches!(worker.poll(), Ok(None)) {
+                        std::thread::sleep(crate::worker::POLL);
+                    }
+                }
+            }
         })
     });
     let mut timer = tokio::time::interval(period);
