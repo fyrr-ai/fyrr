@@ -64,6 +64,16 @@ file, in any directory. Do not put `**` in the middle of a pattern here. It does
 
 Each file is one document. Its ID is the path within the directory, such as `ops/backup.md`.
 
+**Search by file name (needs v0.3.0).** With `metadata = true`, you can find
+`acme-framework-agreement.txt` by searching for `acme` even if the text never mentions it.
+The connector puts the name without its extension before the text. In Markdown it skips
+the name if the title or first line already says the same thing. Only the first section
+gets the name. Empty files stay out of the index.
+
+After an upgrade, the next sync publishes each file with `metadata = true` once more.
+You do not need `--full`. With `permissions = "sync"`, run a permissions sync and commit
+to make the new revisions visible.
+
 | Field | Value |
 | --- | --- |
 | `source_type` | `local-files` |

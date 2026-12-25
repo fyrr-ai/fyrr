@@ -71,7 +71,9 @@ def read(
         updated_at = _mtime(stream.fileno()) if metadata else None
     if metadata or markdown:
         timestamp = updated_at.isoformat(timespec="microseconds") if updated_at else "none"
-        tag = f"v1:meta={int(metadata)}:md={int(markdown)}:mtime={timestamp}".encode()
+        # Only metadata-enabled files need to be republished with their names.
+        version = "v2" if metadata else "v1"
+        tag = f"{version}:meta={int(metadata)}:md={int(markdown)}:mtime={timestamp}".encode()
         fingerprint.update(len(tag).to_bytes(8, "big"))
         fingerprint.update(tag)
     return fingerprint.hexdigest(), data, updated_at

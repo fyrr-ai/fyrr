@@ -47,7 +47,7 @@ class LocalFilesSettings(ConfigModel):
     """Local file metadata, Markdown sections and Linux access profiles."""
 
     metadata: bool = setting(
-        description="Populate title and updated_at from file contents and mtime",
+        description="Index the file name and populate title and updated_at",
         default=False,
     )
     markdown_sections: bool = setting(
@@ -292,8 +292,13 @@ def _markdown_lines(lines: Iterable[str]) -> Iterator[tuple[str, tuple[int, str]
             yield line, _atx_heading(line)
 
 
+def _name_words(value: str) -> str:
+    """Compare a file name with a heading written with spaces instead of separators."""
+    return re.sub(r"[\s_-]+", " ", value.casefold()).strip()
+
+
 def _markdown(
-    text: str, stem: str, *, want_title: bool, split_sections: bool
+    text: str, stem: str | None, *, split_sections: bool
 ) -> tuple[str | None, list[Section]]:
     """Extract optional title and optional heading-delimited sections from Markdown."""
     all_lines = _LINES.split(text)
@@ -301,6 +306,7 @@ def _markdown(
         all_lines[0] = all_lines[0].removeprefix("\ufeff")
     fm_title, body_start = _frontmatter(all_lines)
     first_h1: str | None = None
+    first_line = ""
     has_heading = False
     sections: list[Section] = []
     buffer: list[str] = list(all_lines[:body_start])
@@ -319,6 +325,8 @@ def _markdown(
         sections.append(Section(text=body, location=location))
 
     for line, heading in _markdown_lines(all_lines[body_start:]):
+        if stem and not first_line:
+            first_line = heading[1] if heading else line.strip()
         if heading is not None:
             level, raw_label = heading
             label = _fit(raw_label)
@@ -333,11 +341,19 @@ def _markdown(
         elif split_sections:
             buffer.append(line)
 
-    title = (fm_title or first_h1 or _fit(stem)) if want_title else None
-    if not split_sections or not has_heading:
-        return title, [Section(text=text)]
-    flush()
-    return title, sections or [Section(text=text)]
+    if has_heading:
+        flush()
+    else:
+        sections = [Section(text=text)]
+
+    if stem is None:
+        return None, sections
+    title = fm_title or first_h1
+    name = _fit(stem)
+    if name and _name_words(name) not in (_name_words(title or ""), _name_words(first_line)):
+        first = sections[0]
+        sections[0] = replace(first, text=f"{name}\n\n{first.text}")
+    return title or name, sections
 
 
 def _personal_root(base: Path, expected: str) -> int:
@@ -641,25 +657,24 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                         text = data.decode("utf-8").translate(_CONTROLS)
                     except UnicodeDecodeError:
                         text = None
-                if text == "":
+                if text == "" or (settings.metadata and text is not None and text.isspace()):
                     # Delete any old revision after a complete walk, like a missing file.
                     found.remove(root)
                     continue
-                if text is None:
-                    title = _fit(path.stem) if settings.metadata else None
-                    sections = [Section(text="\0")]
-                elif path.suffix.lower() in _MARKDOWN and (
-                    settings.metadata or settings.markdown_sections
+                stem = path.stem if settings.metadata else None
+                if (
+                    text is not None
+                    and path.suffix.lower() in _MARKDOWN
+                    and (settings.metadata or settings.markdown_sections)
                 ):
                     title, sections = _markdown(
-                        text,
-                        path.stem,
-                        want_title=settings.metadata,
-                        split_sections=settings.markdown_sections,
+                        text, stem, split_sections=settings.markdown_sections
                     )
                 else:
-                    title = _fit(path.stem) if settings.metadata else None
-                    sections = [Section(text=text)]
+                    title = _fit(stem) if stem else None
+                    if title and text is not None and text != "\0":
+                        text = f"{title}\n\n{text}"
+                    sections = [Section(text=text or "\0")]
                 yield from hand(
                     Upsert(
                         root_id=root,

@@ -637,6 +637,13 @@ def test_metadata_title_and_updated_at(tmp_path: Path) -> None:
         ),
         "h2_only.md": "## Only H2\nBody.\n",
         "plain.txt": "# Heading in text file\nBody.\n",
+        "Příliš žlutý_kůň-42.txt": "Body.",
+        ".notes": "Hidden",
+        "README": "No extension",
+        "same-title.md": "---\ntitle: Same Title\n---\nBody.",
+        "same_heading.md": "Intro\n# Same heading ###\nBody.",
+        "first line.md": "first line\nBody.",
+        "globex-invoice-7731.md": "# Payment\nBody.",
         "long_fm.md": f"---\ntitle: {'ž' * 600}\n---\nBody.\n",
     }
     for name, body in files.items():
@@ -644,6 +651,7 @@ def test_metadata_title_and_updated_at(tmp_path: Path) -> None:
         path.write_text(body, encoding="utf-8")
         os.utime(path, (stamp, stamp))
 
+    (tmp_path / "empty.txt").write_bytes(b"")
     bad_utf8 = tmp_path / "broken.md"
     bad_utf8.write_bytes(b"bad\xffbytes")
     os.utime(bad_utf8, (stamp, stamp))
@@ -657,7 +665,8 @@ def test_metadata_title_and_updated_at(tmp_path: Path) -> None:
     default_changes = {c["root_id"]: c for c in default_writer.sync([tmp_path])}
     assert default_changes["fm_unquoted.md"]["metadata"].get("title") is None
     assert default_changes["fm_unquoted.md"]["metadata"].get("updated_at") is None
-    assert len(default_changes["fm_unquoted.md"]["sections"]) == 1
+    for name, body in files.items():
+        assert default_changes[name]["sections"] == [{"text": body}]
 
     # Opt-in metadata extracts titles (with YAML edge cases) and updated_at.
     extra = {
@@ -696,6 +705,11 @@ def test_metadata_title_and_updated_at(tmp_path: Path) -> None:
     assert changes["h1_after_fence.md"]["metadata"]["title"] == "Skutečný nadpis"
     assert changes["h2_only.md"]["metadata"]["title"] == "h2_only"
     assert changes["plain.txt"]["metadata"]["title"] == "plain"
+    assert "empty.txt" not in changes
+    for name in ("Příliš žlutý_kůň-42.txt", ".notes", "README", "globex-invoice-7731.md"):
+        assert changes[name]["sections"] == [{"text": f"{Path(name).stem}\n\n{files[name]}"}]
+    for name in ("same-title.md", "same_heading.md", "first line.md"):
+        assert changes[name]["sections"] == [{"text": files[name]}]
     long_title = changes["long_fm.md"]["metadata"]["title"]
     assert len(long_title.encode("utf-8")) <= MAX_METADATA_VALUE_BYTES
     assert long_title == "ž" * (MAX_METADATA_VALUE_BYTES // 2)
@@ -722,6 +736,28 @@ def test_metadata_title_and_updated_at(tmp_path: Path) -> None:
     # Enabling markdown_sections also advances source_revision for existing files.
     re_extracted = writer.sync([tmp_path], metadata=True, markdown_sections=True)
     assert len(re_extracted) == len(changes)
+
+
+def test_metadata_upgrade_republishes_unchanged_files_once(tmp_path: Path) -> None:
+    import os
+    from hashlib import sha256
+
+    path = tmp_path / "acme-framework-agreement.txt"
+    path.write_text("Terms")
+    os.utime(path, (1_700_000_000, 1_700_000_000))
+    # The published v1 revision includes the reader, URI, raw bytes and metadata tag.
+    digest = sha256()
+    for token in (b"grp:a", path.as_uri().encode()):
+        digest.update(len(token).to_bytes(8, "big") + token)
+    tag = b"v1:meta=1:md=0:mtime=2023-11-14T22:13:20.000000+00:00"
+    digest.update(b"Terms" + len(tag).to_bytes(8, "big") + tag)
+    writer = Writer()
+    writer.published[path.name] = (digest.hexdigest(), path.as_uri())
+
+    [change] = writer.sync([tmp_path], metadata=True)
+    assert change["sections"] == [{"text": "acme-framework-agreement\n\nTerms"}]
+    writer.commit()
+    assert not writer.sync([tmp_path], metadata=True)
 
 
 def test_include_keeps_path_match_semantics(tmp_path: Path) -> None:
@@ -812,6 +848,7 @@ def test_markdown_heading_sections(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     (tmp_path / "no_headings.md").write_text("Just a paragraph.\nSecond line.\n", encoding="utf-8")
+    (tmp_path / "steps.md").write_text("# Start\nOne\n## Finish\nTwo")
     (tmp_path / "empty.md").write_text("   \n", encoding="utf-8")
     (tmp_path / "notes.txt").write_text("# One\nBody\n## Two\nMore\n", encoding="utf-8")
 
@@ -853,6 +890,20 @@ def test_markdown_heading_sections(tmp_path: Path) -> None:
     assert changes["no_headings.md"]["sections"] == [{"text": "Just a paragraph.\nSecond line.\n"}]
     assert changes["empty.md"]["sections"] == [{"text": "   \n"}]
     assert changes["notes.txt"]["sections"] == [{"text": "# One\nBody\n## Two\nMore\n"}]
+
+    named = {
+        c["root_id"]: c for c in Writer().sync([tmp_path], metadata=True, markdown_sections=True)
+    }
+    assert named["guide.md"]["sections"] == [
+        {"text": "guide\n\nIntro before headings."},
+        *guide_sections[1:],
+    ]
+    first, second = changes["steps.md"]["sections"]
+    assert named["steps.md"]["sections"] == [{**first, "text": "steps\n\n# Start\nOne"}, second]
+    assert (
+        named["steps.md"]["metadata"]["source_uri"] == changes["steps.md"]["metadata"]["source_uri"]
+    )
+    assert "empty.md" not in named
 
 
 def test_binary_extraction_is_opt_in_and_bounded(tmp_path, monkeypatch) -> None:
