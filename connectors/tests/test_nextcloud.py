@@ -438,15 +438,16 @@ def test_shared_file_at_reader_path(dav, monkeypatch):
         next(scan("old").permissions(None))
 
     # After unsharing, a large personal folder can occupy the same path.
-    huge = (dict(listing, entries="<d:response/>" * 200_001), download)
-    views["bob"] = huge
-    [grant] = next(scan("old").permissions(None)).documents
-    assert grant.readers == ("usr:profile:docs:eve",)
-    views["eve"] = states["denied"]
-    assert not next(scan("old").permissions(None)).documents[0].readers
-    views["alice"] = huge
-    with pytest.raises(ValueError, match="nextcloud_xml_limit"):
-        next(scan("old").permissions(None))
+    for entries in ("<d:response/>" * 200_001, " " * _http.MAX_RESPONSE + listing["entries"]):
+        huge = (dict(listing, entries=entries), download)
+        views.update(alice=states["old"], bob=huge, eve=states["old"])
+        [grant] = next(scan("old").permissions(None)).documents
+        assert grant.readers == ("usr:profile:docs:eve",)
+        views["eve"] = states["denied"]
+        assert not next(scan("old").permissions(None)).documents[0].readers
+        views["alice"] = huge
+        with pytest.raises(ValueError, match="nextcloud_xml_limit"):
+            next(scan("old").permissions(None))
 
     for indexed, primary, bob, eve in product(revisions, revisions, states, states):
         views.update(alice=states[primary], bob=states[bob], eve=states[eve])

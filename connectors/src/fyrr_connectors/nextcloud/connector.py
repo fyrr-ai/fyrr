@@ -108,7 +108,8 @@ def _request(api, method, path, *, _retry, **kwargs):
         headers = response.headers
         if "Content-Range" in headers or headers.get("Content-Encoding", "identity") != "identity":
             raise ValueError("nextcloud_partial_response")
-        return _http.read_body(response, _http.MAX_RESPONSE, ValueError("response_limit")), headers
+        limit = "nextcloud_xml_limit" if method == "PROPFIND" else "response_limit"
+        return _http.read_body(response, _http.MAX_RESPONSE, ValueError(limit)), headers
 
 
 def _files(api, folder: str, scope: Scope, listed) -> list[tuple[str, str, str, int]]:
