@@ -143,6 +143,8 @@ class ChannelCursor:
     sweeps: list[int] = field(default_factory=list)
     #: No document of the channel was ever handed over.
     empty: bool = False
+    #: Already finished this rotation, even if another channel times out.
+    rotated: bool = False
 
     def until(self, clock):
         """The same with no time of a run after `clock`, as Slack's can be behind that of the last
@@ -226,7 +228,7 @@ class Cursor:
                         or not 0 <= value[key] < 10**18
                     ):
                         raise ValueError
-                if not isinstance(value.get("empty", False), bool):
+                if any(type(value.get(k, False)) is not bool for k in ("empty", "rotated")):
                     raise ValueError
                 anchors = value.get("anchors", [])
                 if not isinstance(anchors, list) or len(anchors) > PER_CHANNEL_ANCHORS:
@@ -297,7 +299,7 @@ class Cursor:
             channels[key] = {
                 name: held
                 for name, held in part.items()
-                if held or name not in ("anchors", "look", "sweeps", "empty")
+                if held or name not in ("anchors", "look", "sweeps", "empty", "rotated")
             }
         body = {"v": 1, "scope": self.scope, "channels": channels}
         if self.early:
@@ -312,26 +314,45 @@ class Cursor:
 # Worst case: 300 * 43 bytes in base85 take 16,125 bytes. A base36 ID
 # (C/G as 1/2 to preserve leading zeroes), three 18-digit markers and
 # six combinations of empty and look length fit: 3 * 36**31 * 10**54 * 6 < 256**43.
-_CLOCKS = struct.Struct(">4QH")
+# Grouping by progress preserves a separate step for the channels that have
+# finished this rotation. The first group has no step at all.
+_CLOCKS = struct.Struct(">5QHH?")
 
 
 def _pack(channels):
-    # Shared lower bounds may make a check due earlier. Keep channels without
-    # a rotation first so their zero steps never reset the other channels.
     places = channels.values()
+    short = all(len(key) <= 11 for key in channels)
+    steps = [
+        min((p.step for p in places if p.step and p.rotated == done), default=0)
+        for done in (False, True)
+    ]
+    starts = [
+        min(p.start for p in places),
+        *(min(p.sweeps[i] if p.sweeps else 0 for p in places) for i in range(2)),
+    ]
     raw = bytearray(
         _CLOCKS.pack(
-            min((p.step for p in places if p.step), default=0),
-            min(p.start for p in places),
-            *(min(p.sweeps[i] if p.sweeps else 0 for p in places) for i in range(2)),
+            *steps,
+            *starts,
             sum(not p.step for p in places),
+            sum(not p.rotated for p in places),
+            short,
         )
     )
-    for key, place in sorted(channels.items(), key=lambda item: (bool(item[1].step), item[0])):
+    for key, place in sorted(
+        channels.items(), key=lambda item: (item[1].rotated, bool(item[1].step), item[0])
+    ):
         n = int(("1" if key[0] == "C" else "2") + key[1:], 36)
         for stamp in (place.since, place.windows, place.threads):
             n = n * 10**18 + stamp
-        raw.extend((n * 6 + len(place.look) * 2 + place.empty).to_bytes(43, "big"))
+        raw.extend((n * 6 + len(place.look) * 2 + place.empty).to_bytes(30 if short else 43, "big"))
+        if short:
+            # 11-character IDs leave room for four 24-bit offsets, in seconds.
+            # Rounding down or saturating can only make a check due earlier.
+            clocks = [place.step, place.start, *(place.sweeps or [0, 0])]
+            for stamp, base in zip(clocks, [steps[place.rotated], *starts], strict=True):
+                seconds = max(0, (stamp - base) // 1_000_000)
+                raw.extend(min(seconds, 0xFFFFFF).to_bytes(3, "big"))
     return base64.b85encode(raw).decode()
 
 
@@ -339,13 +360,21 @@ def _unpack(text):
     raw = base64.b85decode(text)
     if len(raw) < _CLOCKS.size:
         raise ValueError
-    step, start, before, current, unrotated = _CLOCKS.unpack_from(raw)
+    step, done, start, before, current, unrotated, pending, short = _CLOCKS.unpack_from(raw)
     raw = raw[_CLOCKS.size :]
-    if not raw or len(raw) % 43 or not unrotated <= len(raw) // 43 <= MAX_CHANNELS:
+    size = 42 if short else 43
+    if not raw or len(raw) % size or not unrotated <= pending <= len(raw) // size <= MAX_CHANNELS:
         raise ValueError
     channels: dict[str, dict] = {}
-    for offset in range(0, len(raw), 43):
-        n, flags = divmod(int.from_bytes(raw[offset : offset + 43], "big"), 6)
+    for offset in range(0, len(raw), size):
+        record = raw[offset : offset + size]
+        rotated = len(channels) >= pending
+        clocks = [done if rotated else step, start, before, current]
+        if short:
+            for i in range(4):
+                clocks[i] += int.from_bytes(record[30 + 3 * i : 33 + 3 * i], "big") * 1_000_000
+            record = record[:30]
+        n, flags = divmod(int.from_bytes(record, "big"), 6)
         n, threads = divmod(n, 10**18)
         n, windows = divmod(n, 10**18)
         n, since = divmod(n, 10**18)
@@ -365,9 +394,10 @@ def _unpack(text):
                 threads=threads,
                 empty=bool(flags % 2),
                 look=[0] * (flags // 2),
-                step=0 if len(channels) < unrotated else step,
-                start=start,
-                sweeps=[before, current],
+                rotated=rotated,
+                step=0 if len(channels) < unrotated else clocks[0],
+                start=clocks[1],
+                sweeps=[min(clocks[2:]), clocks[3]],
             )
         )
     return channels

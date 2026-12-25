@@ -127,7 +127,8 @@ def test_a_cursor_of_an_older_version_says_when_all_was_looked_through(step, sin
     assert (place.sweeps, place.start) == ([since, since], since)
 
 
-def test_300_independent_channel_frontiers_fit_even_without_compression():
+@pytest.mark.parametrize("width", [11, 32])
+def test_300_independent_channel_frontiers_fit_even_without_compression(width):
     import random
     import string
 
@@ -136,9 +137,12 @@ def test_300_independent_channel_frontiers_fit_even_without_compression():
     cursor = Cursor.decode(None, scope)
     for n in range(300):
         key = "CG"[n % 2] + "".join(
-            randomizer.choices(string.ascii_uppercase + string.digits, k=31)
+            randomizer.choices(string.ascii_uppercase + string.digits, k=width - 1)
         )
         times = sorted(randomizer.randrange(10**18) for _ in range(11))
+        if width == 11:
+            for i in (0, 5, 6, 9):
+                times[i] = NOW + i * DAY + randomizer.randrange(86400) * 1_000_000
         cursor.channels[key] = ChannelCursor(
             since=times[10],
             windows=times[3],
@@ -168,5 +172,7 @@ def test_300_independent_channel_frontiers_fit_even_without_compression():
         assert (0 < new.step <= old.step) if old.step else new.step == 0
         assert 0 < new.start <= old.start
         assert 0 < new.sweeps[0] <= old.sweeps[0]
+        if width == 11:
+            assert (new.step, new.start, new.sweeps) == (old.step, old.start, old.sweeps)
     with pytest.raises(ValueError, match="slack_cursor_invalid"):
         Cursor.decode(encoded[:-10], scope)

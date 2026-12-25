@@ -55,9 +55,9 @@ def sync(slack, monkeypatch):
     handed over, or None where it was stopped."""
     monkeypatch.setattr(client.time, "monotonic", lambda: 3 * len(slack.requests))
     slack.page_size = 100
-    answer = slack.handle
 
     def run(index, limit):
+        answer = slack.handle
         end = len(slack.requests) + limit
 
         def handle(*request):
@@ -676,43 +676,93 @@ def test_a_large_workspace_resumes_after_the_busy_channel(slack, slack_index):
     }
 
 
-def test_a_timeout_inside_one_window_still_gives_the_next_channel_a_turn(slack, slack_index, sync):
+@pytest.mark.parametrize("incremental,bot", [(False, False), (False, True), (True, False)])
+def test_a_timeout_inside_one_window_still_gives_the_next_channel_a_turn(
+    slack, slack_index, sync, incremental, bot
+):
     slack.workspace_channels()
     slack_index.scope["channel_types"] = ["public_channel"]
     busy = f"C{1:031}"
-    slack.messages[busy].clear()
-    slack.post(busy)
+    if incremental:
+        slack.post()
+        slack_index.sync()
+    else:
+        slack.messages[busy].clear()
+    slack.post(busy, seconds=400)
     for _ in range(60):
-        parent = slack.post(busy)
-        slack.post(busy, thread=parent["ts"])
-    slack.post(busy)
+        parent = slack.post(busy, bot=bot)
+        slack.post(busy, thread=parent["ts"], bot=bot)
+    slack.post(busy, "End of window")
     # Catalog first, then 3 seconds per request. All threads overlap a single window.
     assert sync(slack_index, 330) is None
-    assert slack_index.published
-    assert sync(slack_index, 360) is None
-    assert any(f":C{2:031}:" in key for key in slack_index.published)
+    if not bot:
+        assert slack_index.published
     slack.requests.clear()
-    slack_index.sync()
-    first = next(p["ts"] for method, p in slack.requests if method.endswith("replies"))
-    assert first > slack.messages[busy][1]["ts"]
-    assert sum(":thread:" in key for key in slack_index.published) == 60
+    assert sync(slack_index, 360) is None
+    assert next(p["channel"] for m, p in slack.requests if m.endswith("history")) == f"C{2:031}"
+    for _ in range(26):
+        assert sync(slack_index, 500) is None
+        if "End of window" in str(slack_index.published):
+            break
+    else:
+        pytest.fail("the overlapping threads blocked publication of their window")
+    assert sum(":thread:" in key for key in slack_index.published) == (0 if bot else 60)
+    if incremental:
+        assert len(slack_index.published) == 361
 
 
-def test_packed_channels_rotate_early_replies_and_only_reread_due_threads(
-    slack, slack_index, monkeypatch
+@pytest.mark.parametrize("width", [11, 32])
+def test_an_interrupted_packed_rotation_finishes_after_an_outage(
+    slack, slack_index, sync, monkeypatch, width
 ):
+    import zlib
+    from functools import partial
+
+    # Exercise the fixed-size encoding regardless of zlib version.
+    monkeypatch.setattr(zlib, "compress", partial(zlib.compress, level=0))
+    keys = rooms(slack, width)
+    for key in keys:
+        for _ in range(7):
+            slack.post(key, seconds=4000)
+    slack.clock += 24 * HOUR
+    answer = slack.handle
+
+    def moving(*args):
+        slack.clock += 1_200_000
+        return answer(*args)
+
+    monkeypatch.setattr(slack, "handle", moving)
+    slack_index.sync()
+    slack.clock += 14 * HOUR
+    assert sync(slack_index, 1700) is None
+    assert '"packed"' in slack_index.cursor
+    for _ in range(4):
+        if sync(slack_index, 1700):
+            break
+    else:
+        pytest.fail("the rotation restarted on each timeout")
+
+
+def rooms(slack, width):
     import random
     import string
 
     randomizer = random.Random(300)
     slack.channels.clear()
     slack.page_size = 100
-    parents = {}
     for n in range(300):
-        key = "C" + "".join(randomizer.choices(string.ascii_uppercase + string.digits, k=31))
+        key = "C" + "".join(randomizer.choices(string.ascii_uppercase + string.digits, k=width - 1))
         slack.channel(key, f"room-{n}")
+    return sorted(slack.channels)
+
+
+def test_packed_channels_rotate_early_replies_and_only_reread_due_threads(
+    slack, slack_index, monkeypatch
+):
+    parents = {}
+    for n, key in enumerate(rooms(slack, 32)):
         parents[key] = slack.post(key, bot=True)["ts"]
-        talk(slack, key, 4)
+        talk(slack, key, 8 if n < 30 else 1)
     slack.clock += 24 * HOUR
     answer = slack.handle
 
@@ -722,7 +772,9 @@ def test_packed_channels_rotate_early_replies_and_only_reread_due_threads(
 
     monkeypatch.setattr(slack, "handle", moving)
     slack_index.sync()
-    slack.clock += 12 * HOUR
+    slack.clock += 4 * HOUR
+    slack_index.sync()
+    slack.clock += 2 * HOUR
     for key in sorted(parents)[:4]:
         slack.post(key, thread=parents[key])
     for turn, key in enumerate(sorted(parents)[:4]):

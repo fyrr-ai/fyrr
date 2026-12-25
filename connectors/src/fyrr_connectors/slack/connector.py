@@ -335,10 +335,17 @@ class Slack(Connector[Settings, Scope]):
         due = {thread for _, thread in shown} - known_threads
         due |= {thread for thread, sign in changed.items() if sign >= look}
         saved = self.state.channels.get(channel.id)
-        if news and saved and not saved.step and len(saved.look) == 2 and saved.threads:
-            # During a first read the thread rotation has not started yet.
-            # Only skip threads confirmed by the writer's revision view.
-            due -= {stamp for stamp in known_threads if stamp <= saved.threads}
+        if (
+            news
+            and len(self.channels) > SMALL_SCOPE
+            and saved
+            and len(saved.look) == 2
+            and saved.threads
+        ):
+            # A completed read can yield a delete (e.g. a bot-only thread).
+            # Its position is durable even without a published revision.
+            marker = (found.get(saved.threads, saved.threads), saved.threads)
+            due = {stamp for stamp in due if (found[stamp], stamp) > marker}
         rest = changed.keys() - due
         open_ones = {m.ts for m in messages if m.ts in rest - known_threads and self._answered(m)}
         again = rest & known_threads
@@ -401,7 +408,9 @@ class Slack(Connector[Settings, Scope]):
         look, *going_on = previous.look or [previous.since]
         first = going_on[0] if going_on else frontier
         begun = replace(previous, look=[look, first])
-        if large and not previous.step:
+        # While news is incomplete, the thread marker tracks progress inside
+        # the current part. A completed part has no thread to resume after.
+        if large:
             begun.threads = 0
         news = recent, max(0, previous.sweeps[0] - OVERLAP)
         for rest, changes in self._parts(channel, oldest, latest, max(0, look - OVERLAP), news):
@@ -414,6 +423,8 @@ class Slack(Connector[Settings, Scope]):
         place = replace(begun, since=frontier, anchors=anchors, look=[])
         if going_on:
             place = replace(place, look=[first])
+        elif large:
+            place.threads = previous.threads
         yield from hand(channel, (), place)
 
     def _rotation(self, channel, hand):
@@ -552,17 +563,16 @@ class Slack(Connector[Settings, Scope]):
         document, of which it was all there is, and the one of the others that waited longest,
         if a sweep began since. Each sweep that takes some time, so that it is every `TARGET`."""
         places = {item.id: self.state.channels[item.id] for item in channels}
+        # With shared clocks, differently sized sweeps may never finish
+        # together. Use the news frontier and give each due channel a turn.
+        large = len(self.channels) > SMALL_SCOPE
         behind = [
-            (place.start, key)
+            ((key <= self.state.early if large else place.start), key)
             for key, place in places.items()
-            if key not in self.blank and place.sweeps[1] - place.start >= TARGET // 2
+            if key not in self.blank
+            and (place.since if large else place.sweeps[1]) - place.start >= TARGET // 2
         ]
-        # Packed clocks tie. Continue from the last early check, independently
-        # of where the news and rotations ended.
-        marker = self.state.early
-        longest = min(
-            behind, key=lambda pair: (pair[0], pair[1] <= marker, pair[1]), default=(0, None)
-        )[1]
+        longest = min(behind, default=(0, None))[1]
         return [item for item in channels if item.id == longest or item.id in self.blank]
 
     def content(self, cursor):
@@ -571,6 +581,11 @@ class Slack(Connector[Settings, Scope]):
         large = len(self.channels) > SMALL_SCOPE
         if not large:
             self.state.after = self.state.early = ""
+        elif not self.state.after:
+            # An interrupted small source used threads only for rotations.
+            for state in self.state.channels.values():
+                if len(state.look) == 2:
+                    state.threads = 0
 
         pending: dict[str, Upsert | Delete] = {}
         # The `batch_weight` of each pending change; their sum bounds the batch's bytes.
@@ -707,11 +722,12 @@ class Slack(Connector[Settings, Scope]):
                 # turn, but advance the frontier only after the whole part.
                 if large:
                     self.state.after = channel.id
-                    if not place.step and len(place.look) == 2 and ":thread:" in change.root_id:
+                    if len(place.look) == 2 and ":thread:" in change.root_id:
                         saved = self.state.channels.get(channel.id)
                         self.state.channels[channel.id] = replace(
                             place,
                             since=saved.since if saved else 0,
+                            empty=channel.id not in self.filled,
                             threads=int(change.root_id.rsplit(":", 1)[1]),
                         )
                     yield from checkpoint()
@@ -738,13 +754,21 @@ class Slack(Connector[Settings, Scope]):
                 order = sorted(self.channels.values(), key=place)
             for read in (self._news, self._rotation, self._early, self._again):
                 channels = [channel for channel in order if channel.id in self.channels]
+                if large and read == self._rotation:
+                    channels = [
+                        item for item in channels if not self.state.channels[item.id].rotated
+                    ]
                 if read == self._early:
+                    for state in self.state.channels.values():
+                        state.rotated = False
                     channels = self._waiting(channels)
                 for channel in channels:
                     if channel.id not in self.channels:
                         continue
                     try:
                         yield from read(channel, hand)
+                        if large and read == self._rotation:
+                            self.state.channels[channel.id].rotated = True
                         if large and read == self._early and channel.id not in self.blank:
                             self.state.early = channel.id
                     except ApiError as error:
