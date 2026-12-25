@@ -73,7 +73,7 @@ pub(crate) async fn run(
     } else {
         None
     };
-    let reads = config
+    let mut reads = config
         .writer
         .serve
         .metrics_listen
@@ -99,7 +99,32 @@ pub(crate) async fn run(
         let path = path.to_owned();
         let stopped = stop.clone();
         tokio::task::spawn_blocking(move || {
-            let running = supervisor::run(&config, &path, jobs, timeout, &stopped, &heads, reads);
+            // The one folder writer reports scan failures to all stdio sessions.
+            let marker = path.with_extension("failed");
+            let mut failed = folder && marker.exists();
+            let running = supervisor::run(
+                &config,
+                &path,
+                jobs,
+                timeout,
+                &stopped,
+                &heads,
+                |i, report, error| {
+                    if let (Some(reads), Some(report)) = (&mut reads, report) {
+                        reads.observe(i, report, fyrr_core::clock::now());
+                    }
+                    if folder && failed != error {
+                        let result = if error {
+                            std::fs::write(&marker, [])
+                        } else {
+                            std::fs::remove_file(&marker)
+                        };
+                        if result.is_ok() {
+                            failed = error;
+                        }
+                    }
+                },
+            );
             if folder {
                 // Let the one local scan release its cursor lease so the next
                 // session can resume immediately. Never wait out a stuck read.

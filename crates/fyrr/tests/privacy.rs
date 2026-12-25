@@ -300,7 +300,7 @@ fn dense_reader_and_namespace_paths_keep_identity_and_query_values_private() {
     let sandbox = Sandbox::new("privacy-dense");
     let missing = sentinels.mark("missing-folder");
     let expected_exit = if cfg!(feature = "writer") { 78 } else { 2 };
-    for folder in ["/", "../home", &missing] {
+    for folder in ["/", "..", "../home", &missing] {
         let output = sandbox.run(["mcp", folder], &[]);
         assert_eq!(output.status.code(), Some(expected_exit));
         assert_clean(&sentinels, &output, &sandbox, "refused MCP folder");

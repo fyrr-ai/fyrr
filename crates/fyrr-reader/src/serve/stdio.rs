@@ -133,16 +133,13 @@ pub(crate) async fn serve_stdio(reader: PreparedReader) -> Result<()> {
 }
 
 #[cfg(feature = "writer-support")]
-pub async fn serve_folder(config: &fyrr_core::config::Config) -> Result<()> {
-    serve(scheduler::launch(
-        Arc::new(config.clone()),
-        None,
-        (),
-        false,
-        false,
-        None,
-    ))
-    .await
+pub async fn serve_folder(
+    config: &fyrr_core::config::Config,
+    failure: std::path::PathBuf,
+) -> Result<()> {
+    let mut service = scheduler::launch(Arc::new(config.clone()), None, (), false, false, None);
+    service.folder_failure = Some(failure);
+    serve(service).await
 }
 
 async fn serve(service: McpService) -> Result<()> {

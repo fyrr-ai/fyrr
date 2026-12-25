@@ -87,7 +87,7 @@ enum Command {
     Mcp {
         /// Directory to index and follow.
         folder: PathBuf,
-        /// Allow indexing / or your home directory.
+        /// Allow indexing your home directory or any of its parents, including /.
         #[arg(long)]
         allow_broad: bool,
         /// Include build directories, .env files and private key files.

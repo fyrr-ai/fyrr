@@ -108,6 +108,7 @@ permissions = "fixed"
 readers = ["usr:me"]
 intervals.content = "2s"
 settings.metadata = true
+settings.personal_folder = true
 scope.paths = [{}]
 scope.exclude = {}
 "#,
@@ -138,9 +139,9 @@ pub fn run(folder: &Path, allow_broad: bool, include: bool) -> ExitCode {
         eprintln!("error: choose an existing, readable folder with a UTF-8 path");
         return invalid;
     };
-    if !allow_broad && (folder.parent().is_none() || folder == home) {
+    if !allow_broad && home.starts_with(&folder) {
         eprintln!(
-            "error: choose a smaller folder or pass --allow-broad to index / or your home directory"
+            "error: choose a smaller folder or pass --allow-broad to index your home directory or its parents"
         );
         return invalid;
     }
@@ -212,7 +213,7 @@ async fn session(
     tokio::pin!(writer);
     let result = tokio::select! {
         result = &mut writer => return result,
-        result = fyrr_reader::serve_folder(&loaded.config) => result,
+        result = fyrr_reader::serve_folder(&loaded.config, path.with_extension("failed")) => result,
         _ = term.recv() => Ok(()),
         _ = tokio::signal::ctrl_c() => Ok(()),
     };

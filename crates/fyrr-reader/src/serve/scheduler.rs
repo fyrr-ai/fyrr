@@ -146,6 +146,7 @@ pub(super) fn launch<G: Send + 'static>(
         #[cfg(test)]
         native_slots: observed_native_slots,
         http,
+        folder_failure: None,
         mcp_format,
         max_response_bytes,
         instructions,

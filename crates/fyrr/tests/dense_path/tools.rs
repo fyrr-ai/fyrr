@@ -2096,6 +2096,8 @@ fn tools_mcp_follows_a_private_folder_on_storage() {
     let keys = [
         ".env",
         ".env.local",
+        ".ENV",
+        "A.PEM",
         "id_ed25519",
         "private.pem",
         "secret.key",
@@ -2113,6 +2115,17 @@ fn tools_mcp_follows_a_private_folder_on_storage() {
             .env_remove("XDG_STATE_HOME");
         Mcp::spawn(&mut cmd, None)
     };
+    let chmod = |path: &std::path::Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let blocked = notes.join("blocked");
+    let alpha = notes.join("alpha.md");
+    fs::create_dir(&blocked).unwrap();
+    fs::write(blocked.join("private.md"), "private").unwrap();
+    fs::write(&alpha, "private").unwrap();
+    chmod(&blocked, 0);
+    chmod(&alpha, 0);
+    let denied = fs::File::open(&alpha).is_err();
     let mut first = open();
     first.send(json!({"jsonrpc":"2.0","id":"list","method":"tools/list"}));
     let list = first.read();
@@ -2123,6 +2136,28 @@ fn tools_mcp_follows_a_private_folder_on_storage() {
     assert_eq!(notice["retryable"], true);
     assert!(notice["message"].as_str().unwrap().contains("indexing"));
     let mut second = open();
+    if denied {
+        chmod(&notes, 0);
+        wait_until(
+            "folder scan failure reported to another session",
+            Duration::from_secs(30),
+            Duration::from_millis(250),
+            || {
+                let error = second.call("search", json!({"query":"hello"}));
+                let notice = &error["structuredContent"];
+                if notice["retryable"] == true
+                    && notice["message"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("scan failed"))
+                {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            },
+        );
+        chmod(&notes, 0o700);
+    }
     let note = notes.join("čaj.md");
     let wait = |client: &mut Mcp, word: &str, count| {
         wait_until(
@@ -2150,6 +2185,9 @@ fn tools_mcp_follows_a_private_folder_on_storage() {
         let excluded = client.call("search", json!({"query":"excluded"}));
         assert_eq!(body(excluded)["hits"], json!([]));
     }
+    if denied {
+        wait(&mut first, "private", 0);
+    }
     let mut dirs = fs::read_dir(home.join(".local/state/fyrr/mcp")).unwrap();
     let state = dirs.next().unwrap().unwrap().path();
     assert!(dirs.next().is_none());
@@ -2162,11 +2200,43 @@ fn tools_mcp_follows_a_private_folder_on_storage() {
     first.finish(false);
     fs::write(&note, "updated").unwrap();
     wait(&mut second, "updated", 1);
+    chmod(&alpha, 0o600);
+    chmod(&blocked, 0o700);
+    let later = notes.join("later.md");
+    fs::write(&later, "private").unwrap();
+    wait(&mut second, "private", 3);
+    if denied {
+        chmod(&alpha, 0);
+        chmod(&blocked, 0);
+        fs::remove_file(&later).unwrap();
+        wait(&mut second, "private", 0);
+        let fetch = second.call(
+            "fetch",
+            json!({"documents":[
+                {"source_id":"folder","root_id":"alpha.md"},
+                {"source_id":"folder","root_id":"blocked/private.md"},
+                {"source_id":"folder","root_id":"later.md"}
+            ]}),
+        );
+        assert_eq!(body(fetch)["documents"], json!([]));
+        chmod(&blocked, 0o700);
+    }
+    // Leave the directory itself in place, with no excluded entries either.
+    for entry in fs::read_dir(&notes).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            fs::remove_dir_all(path).unwrap();
+        } else if path != note {
+            fs::remove_file(path).unwrap();
+        }
+    }
     fs::remove_file(note).unwrap();
     wait(&mut second, "updated", 0);
     second.finish(true);
     let mut restarted = open();
-    wait(&mut restarted, "hello", 0);
+    wait(&mut restarted, "updated", 0);
+    let fetch = restarted.call("fetch", json!({"source_id":"folder","root_id":"čaj.md"}));
+    assert_eq!(body(fetch)["documents"], json!([]));
     assert_eq!(
         fs::metadata(state.join("key")).unwrap().modified().unwrap(),
         key.modified().unwrap()

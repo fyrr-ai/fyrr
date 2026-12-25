@@ -74,22 +74,28 @@ are explained in [How fyrr works](architecture.md#terms).
 | `mcp FOLDER [--allow-broad] [--include-excluded]` | Indexes the folder for keyword search offline and follows edits and deletions until the client disconnects. |
 
 The client can connect over stdio and list tools immediately. A search before the
-first publication asks you to retry. If indexing never finishes, check the worker
-errors on stderr and make sure the folder has readable text files. If the entire
-folder becomes empty, `local-files` keeps the last publication in case a drive
-was disconnected.
+first publication asks you to retry. If a scan fails, search reports the failure
+and fyrr retries. Check the folder permissions and worker errors on stderr.
+
+The folder itself must be readable and searchable. Inside it, fyrr skips symlinks
+and unreadable files and directories. When a file becomes unreadable or you
+delete it, the next successful scan and publication remove it from search and
+fetch. This includes deleting the last file in the folder.
 
 Only your client gets access, with your file permissions. **Do not use this to
 serve a team.** Each folder has a private index and key under
 `$XDG_STATE_HOME/fyrr/mcp` (default `~/.local/state/fyrr/mcp`). Multiple clients
 can use the same folder. In Docker, mount the folder read-only at `/data` and a
 private named volume at `/state`, keep stdin open with `-i` and pass `mcp /data`.
+The container runs as UID 10001. This user needs read and search permissions
+on the mounted folder and write access to the private state volume.
 
-Links inside the folder are skipped. The default excludes `.git`, `node_modules`,
+The default excludes `.git`, `node_modules`,
 `.venv`, `target`, `.env*`, `*.env`, SSH and GnuPG directories and common private
-key filenames. Review the folder for other secrets before connecting a client.
+key filenames. Exclusions ignore case. Review the folder for other secrets
+before connecting a client.
 `--include-excluded` includes those files in a separate index.
-`--allow-broad` permits indexing your home directory or `/`.
+`--allow-broad` permits indexing your home directory or any of its parents, including `/`.
 
 ## `fyrr config`
 

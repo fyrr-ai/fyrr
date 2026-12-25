@@ -197,6 +197,18 @@ impl ServerHandler for McpService {
                 None,
             ));
         }
+        if self
+            .folder_failure
+            .as_ref()
+            .is_some_and(|path| path.try_exists().unwrap_or(true))
+        {
+            return tool_response(CallToolResult::structured_error(json!(ToolError {
+                code: StorageUnavailable.mcp_code(),
+                message: "Folder scan failed. Check folder permissions and worker errors on stderr. Indexing will retry.".into(),
+                retryable: true,
+                member: None,
+            })));
+        }
         let arrived = prepared::<Instant>(&context.extensions).unwrap_or_else(Instant::now);
         let parsed = prepared::<Result<ToolCall, Refused>>(&context.extensions);
         let call = match parsed.unwrap_or_else(|| {

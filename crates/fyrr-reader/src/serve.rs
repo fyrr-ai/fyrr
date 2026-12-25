@@ -307,6 +307,7 @@ impl McpService {
         let service = Self {
             native_slots: Arc::new(tokio::sync::Semaphore::new(1)),
             http: true,
+            folder_failure: None,
             mcp_format: fyrr_core::config::McpFormat::Structured,
             max_response_bytes: None,
             instructions: None,
@@ -331,6 +332,7 @@ pub(crate) struct McpService {
     #[cfg(test)]
     native_slots: Arc<tokio::sync::Semaphore>,
     http: bool,
+    folder_failure: Option<std::path::PathBuf>,
     mcp_format: fyrr_core::config::McpFormat,
     /// `reader.max_response_bytes`, which also bounds a ChatGPT `fetch`.
     max_response_bytes: Option<usize>,
