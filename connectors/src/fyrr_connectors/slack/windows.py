@@ -113,14 +113,15 @@ def merged(spans):
     return result
 
 
-def build(messages, spans, prepare=lambda item: item, waiting=frozenset()):
+def build(messages, spans, prepare=lambda item: item, isolated=None):
     """The windows of `messages`, oldest first, each message as `prepare` returns it. A
     window keeps the start and the bounds that it has in `spans`."""
+    isolated = isolated or {}
     ordered = sorted(
         (
             item
             for item in messages
-            if item.eligible and (item.thread is None or item.ts in waiting)
+            if item.eligible and (item.thread is None or item.ts in isolated)
         ),
         key=lambda item: item.ts,
     )
@@ -128,10 +129,10 @@ def build(messages, spans, prepare=lambda item: item, waiting=frozenset()):
     current: list[Message] = []
     used: set[int] = set()
     start, bytes_used = 0, 0
-    for item in map(prepare, ordered):
-        # A parent waiting for its thread gets a window of its own. If its
-        # text is refused, neighboring messages can still change.
-        weight = UNIT + 1 if item.ts in waiting else size(item)
+    for message in ordered:
+        item = isolated.get(message.ts) or prepare(message)
+        # Each message leaving a mixed window can publish independently.
+        weight = UNIT + 1 if item.ts in isolated else size(item)
         last, begun = current[-1].ts if current else 0, 0
         while ahead and ahead[0][1] < item.ts:
             begun = ahead.popleft()[0]

@@ -176,8 +176,10 @@ class Slack(Connector[Settings, Scope]):
             elif self.cutoff is not None and value.empty:
                 self.filled.discard(key)
                 if key not in live:
-                    # No published windows remain for the rotation to finish.
-                    value.windows = 0
+                    # Drop the old rotation, but keep the first replacement
+                    # due on a channel restarting after a split.
+                    if value.since:
+                        value.windows = 0
                     value.anchors.clear()
         # With retention an empty channel may have a long expired history.
         # Check it on the normal sweep schedule instead of on every run.
@@ -186,6 +188,10 @@ class Slack(Connector[Settings, Scope]):
         }
         # The cursor also has windows that are not published, such as a quarantined one.
         for identity, state in self.state.channels.items():
+            # A channel restarting at a split has a window due before its
+            # first read. The packed cursor keeps this position but no anchors.
+            if state.empty and not state.since and state.windows:
+                self.ledger[identity].setdefault(state.windows, [state.windows, state.windows])
             for start, end in state.anchors:
                 published = self.ledger[identity].get(start, (start, end))
                 self.ledger[identity][start] = [start, max(end, published[1])]
@@ -347,13 +353,27 @@ class Slack(Connector[Settings, Scope]):
 
         # Keep published parents in windows until their threads have revisions.
         waiting: set[int] = set()
+        splitting: list[tuple[int, int]] = []
 
         def windows():
-            for item in build(messages, own, self._rendered, waiting):
-                parent = item.messages[0].ts
-                if parent in waiting and ledger.get(item.start) != [parent, parent]:
-                    # The old window also held messages that have moved or disappeared.
-                    self.split.add(root(self.identity.workspace, channel.id, "window", item.start))
+            isolated: dict[int, Message] = {}
+            if splitting:
+                ordered = sorted(
+                    (m for m in messages if m.eligible and (m.thread is None or m.ts in waiting)),
+                    key=lambda m: m.ts,
+                )
+                for start, end in merged(splitting):
+                    left = bisect_left(ordered, start, key=lambda m: m.ts)
+                    right = bisect_right(ordered, end, key=lambda m: m.ts)
+                    parts = [self._rendered(m) for m in ordered[left:right]]
+                    isolated.update((m.ts, m) for m in parts)
+                    if start in published and start != end:
+                        # If the conversation is unchanged, it can safely stay
+                        # until the writer accepts the individual messages.
+                        old = self._change(channel, "window", start, parts)
+                        if self.known.get(old.root_id) != old.source_revision:
+                            self.split[old.root_id] = parts[0].ts
+            for item in build(messages, own, self._rendered, isolated):
                 built[item.start] = item.end
                 ledger[item.start] = [item.start, item.end]
                 make = partial(self._change, channel, "window", item.start, item.messages)
@@ -379,10 +399,11 @@ class Slack(Connector[Settings, Scope]):
             if end > high:
                 continue
             within = shown[bisect_left(shown, (start, 0)) : bisect_right(shown, (end, end))]
-            if start in published:
-                waiting.update(
-                    ts for ts, thread in within if ts == thread and ts not in known_threads
-                )
+            # A previous batch may already have retired the mixed window.
+            parents = {ts for ts, thread in within if ts == thread and ts not in known_threads}
+            if parents:
+                waiting.update(parents)
+                splitting.append((start, end))
             stamps = {thread for _, thread in within}
             spans.append((start, 3, end, partial(emptied, start, end, stamps)))
         changed = signs(messages)
@@ -606,6 +627,14 @@ class Slack(Connector[Settings, Scope]):
                         self.unchecked.add(channel.id)
                         change = self._change(channel, "window", window.start, window.messages)
                         yield from hand(channel, [change], place)
+        else:
+            # A refused message from a split can precede every published window.
+            # Its edit is visible in this history even after its anchor ages out.
+            for item in messages:
+                if item.thread is None and item.shown and item.edited is not None:
+                    self.unchecked.add(channel.id)
+                    change = self._change(channel, "window", item.ts, [self._rendered(item)])
+                    yield from hand(channel, [change], place)
         unread = {
             thread: sign for thread, sign in signs(messages).items() if thread not in known_threads
         }
@@ -666,7 +695,7 @@ class Slack(Connector[Settings, Scope]):
 
     def content(self, cursor):
         self._open(cursor)
-        self.split: set[str] = set()
+        self.split: dict[str, int] = {}
         self.state.seen = self.note
         # A channel can disappear during the scan. Use one cursor format
         # throughout the run, even if the remaining count falls to 64.
@@ -716,7 +745,7 @@ class Slack(Connector[Settings, Scope]):
                 return ()
             return pending.values()
 
-        def flush():
+        def flush(resume=None):
             nonlocal kept
             try:
                 check()
@@ -727,7 +756,14 @@ class Slack(Connector[Settings, Scope]):
             self.state.channels = {
                 key: value for key, value in self.state.channels.items() if key in self.channels
             }
-            kept = self.state.encode(len(self.channels))
+            state = self.state
+            if resume:
+                # The delete may remove the last live window. Restart this
+                # channel with the first replacement still due on interruption.
+                channel, stamp = resume
+                retry = ChannelCursor(windows=stamp, empty=True)
+                state = replace(state, channels={**state.channels, channel: retry})
+            kept = state.encode(len(self.channels))
             batch = ContentBatch(changes=document_changes(pending.values()), cursor=kept)
             pending.clear()
             weights.clear()
@@ -777,10 +813,10 @@ class Slack(Connector[Settings, Scope]):
             if targets & bad or targets - acknowledged:
                 return
             if change.root_id in self.split and change.root_id in self.known:
-                self.split.remove(change.root_id)
+                stamp = self.split.pop(change.root_id)
                 # Retire the mixed window in a separate batch. The parent can be refused.
                 yield from take(Delete(root_id=change.root_id, source_revision="empty"))
-                yield flush()
+                yield flush((change.root_id.split(":")[2], stamp))
             if pending and over():
                 yield flush()
             identity = change.root_id.split(":")[2]

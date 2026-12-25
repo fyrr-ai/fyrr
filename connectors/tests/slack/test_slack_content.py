@@ -685,6 +685,70 @@ def test_a_refused_parent_reusing_a_window_retires_its_old_messages(
     assert bodies(slack_index.published) == ("Updated." if "Old." in stamps else "")
 
 
+@pytest.mark.parametrize(("packed", "days"), [(False, None), (True, None), (False, 1)])
+def test_an_interrupted_split_retries_the_parent_when_the_reply_is_refused(
+    slack, slack_index, monkeypatch, packed, days
+):
+    slack_index.limits = replace(slack_index.limits, retention_days=days)
+    if packed:
+        import zlib
+        from functools import partial
+
+        monkeypatch.setattr(zlib, "compress", partial(zlib.compress, level=0))
+        slack.page_size = 100
+        for n in range(1, 300):
+            slack.channel(f"C{n:031}", f"room-{n}")
+    parent = slack.post(text="Question.")
+    deleted = slack.post(text="Removed.")
+    slack_index.sync()
+    slack.remove("C001", deleted["ts"])
+    slack.post(text="Reply.", thread=parent["ts"])
+    slack_index.refused.add("Reply.")
+    slack.post(text="Later.", seconds=600)
+    batches = slack_index.run(cursor=slack_index.cursor)
+    assert any(change["op"] == "delete" for change in slack_index.apply(next(batches)))
+    batches.close()
+    if packed:
+        assert '"packed"' in slack_index.cursor
+    slack_index.sync()
+    assert sorted(bodies(slack_index.published).split()) == ["Later.", "Question."]
+
+
+@pytest.mark.parametrize("refuse_parent", [False, True])
+def test_a_split_keeps_each_neighbor_and_revisits_the_refused_one(
+    slack, slack_index, refuse_parent
+):
+    parent = slack.post(text="Question.")
+    edited = slack.post(text="Old.")
+    slack.post(text="Stays.")
+    # Also exercise a split older than all the anchors saved in the cursor.
+    for _ in range(10 if refuse_parent else 1):
+        slack.post(text="Later.", seconds=400)
+    slack_index.sync()
+    slack.edit("C001", edited["ts"], "Refused.")
+    slack_index.refused.add("Refused.")
+    if refuse_parent:
+        slack.edit("C001", parent["ts"], "Refused.")
+        slack.clock += 12 * HOUR
+        slack_index.sync()
+    slack.post(text="Reply.", thread=parent["ts"])
+    slack.clock += 12 * HOUR
+    slack_index.sync()
+    visible = bodies(slack_index.published)
+    assert visible.count("Stays.") == 1 and "Old." not in visible
+    slack.clock += 12 * HOUR
+    slack_index.sync()
+    slack.edit("C001", edited["ts"], "Fixed.")
+    if refuse_parent:
+        slack.edit("C001", parent["ts"], "Recovered.")
+    for _ in range(2):
+        slack.clock += 12 * HOUR
+        slack_index.sync()
+    visible = bodies(slack_index.published)
+    assert visible.count("Stays.") == visible.count("Fixed.") == 1
+    assert "Reply." in visible and "Old." not in visible
+
+
 def test_a_thread_with_an_invalid_reply_is_read_until_it_is_valid(slack, slack_index):
     slack.post(text="First.")
     parent = slack.post(text="Question.")["ts"]

@@ -126,12 +126,14 @@ workspace.
 A message is *recent* when it belongs to the newest conversation of its channel, or came
 at most an hour before the last sync.
 
-When a published message gets its first reply, fyrr gives it a conversation of its own
-until a sync sees the published thread (needs v0.3.0). If the embedding service refuses
-only the reply, the original message stays searchable. If it refuses the original message,
-the other messages can still change or disappear.
+When a published message gets its first reply, fyrr splits its conversation into individual
+messages (needs v0.3.0). The original message stays searchable until a sync sees the
+published thread, even if the embedding service refuses the reply. If a sync stops during
+the split, the next sync rereads that channel. A refused message does not hold up the
+others. An edit can bring it back on a later pass. Before the oldest published
+conversation, this check covers up to 10,000 messages.
 
-Outside a thread, a refused edit keeps the last good version of the whole conversation,
+In a conversation that stays together, a refused edit keeps the last good version,
 including the other messages, until you edit that message again (needs v0.3.0).
 
 ### The first sync
