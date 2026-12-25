@@ -52,7 +52,7 @@ fn assert_split(report: &Value) {
 #[ignore = "actual worker/reader and local storage; coordinator Cargo slot"]
 async fn slack_fixed_windows_threads_quarantine_and_reconcile_on_storage() {
     let fake = Fake::start("slack/fake_slack.py");
-    let (worker, commit, _root) = fixture(&fake, FIXED);
+    let (worker, commit, root) = fixture(&fake, FIXED);
     let first = fake.call("post", json!({"text":"fixture document 0","seconds":400}));
     fake.call("post", json!({"text":"fixture document 1","seconds":400}));
     fake.call("post", json!({"text":"fixture document 2","seconds":400}));
@@ -62,15 +62,51 @@ async fn slack_fixed_windows_threads_quarantine_and_reconcile_on_storage() {
         "three novel texts occupy two bounded envelopes"
     );
     publish(&commit);
-    assert_eq!(source_roots(&worker, "slack").await.len(), 3);
+    let windows = source_roots(&worker, "slack").await;
+    assert_eq!(windows.len(), 3);
     fake.call("advance", json!({"seconds":172800}));
-    fake.call(
-        "post",
-        json!({"text":"fixture document 3","thread":first["ts"]}),
+    let reply = fake.call("post", json!({"text":"First reply","thread":first["ts"]}));
+    root.embedding.insert_both(
+        "fyrr model verification",
+        root.embedding.vector("fixture query"),
     );
-    synced(&worker, &["--kind", "content"]);
+    let mode = &root.embedding.state.mode;
+    mode.store(7, std::sync::atomic::Ordering::SeqCst);
+    let content = &["--kind", "content"];
+    assert_eq!(
+        synced(&worker, content)["stats"]["embedding_text_refused"],
+        1
+    );
     publish(&commit);
-    assert_eq!(source_roots(&worker, "slack").await.len(), 3);
+    assert_eq!(source_roots(&worker, "slack").await, windows);
+    // Only the next read sees the replacement's acknowledged revision.
+    mode.store(0, std::sync::atomic::Ordering::SeqCst);
+    fake.call(
+        "edit",
+        json!({"channel":"C001","ts":reply["ts"],"text":"fixture document 3"}),
+    );
+    synced(&worker, content);
+    publish(&commit);
+    assert_eq!(source_roots(&worker, "slack").await.len(), 4);
+    fake.call("advance", json!({"seconds":172800}));
+    synced(&worker, content);
+    publish(&commit);
+    let roots = source_roots(&worker, "slack").await;
+    assert_eq!(roots.len(), 3);
+    assert!(roots.contains(&windows[0].replace(":window:", ":thread:")));
+    // A later refusal leaves the acknowledged thread intact.
+    mode.store(7, std::sync::atomic::Ordering::SeqCst);
+    fake.call(
+        "edit",
+        json!({"channel":"C001","ts":first["ts"],"text":"Edited parent"}),
+    );
+    assert_eq!(
+        synced(&worker, content)["stats"]["embedding_text_refused"],
+        1
+    );
+    publish(&commit);
+    assert_eq!(source_roots(&worker, "slack").await, roots);
+    mode.store(0, std::sync::atomic::Ordering::SeqCst);
     fake.call(
         "edit",
         json!({"channel":"C001","ts":first["ts"],"text":"fixture document 4"}),

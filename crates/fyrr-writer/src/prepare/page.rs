@@ -205,7 +205,7 @@ struct RowColumns {
 }
 /// The texts of the sections without a vector of the upserts that are not
 /// quarantined, chunk by chunk: what [`stage`] embeds of the documents.
-fn section_texts<'a>(config: &Config, changes: &'a [ContentChange]) -> Vec<&'a str> {
+pub(crate) fn section_texts<'a>(config: &Config, changes: &'a [ContentChange]) -> Vec<&'a str> {
     if config.embedding.omitted {
         return Vec::new();
     }

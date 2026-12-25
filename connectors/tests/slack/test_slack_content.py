@@ -32,6 +32,9 @@ def test_slack_old_thread_growth_and_reply_deletion_without_new_parent_time(slac
     changes = slack_index.sync()
     assert "Late reply." in bodies(changes)
     assert any("thread" in key for key in changes)
+    assert min(initial) in slack_index.published
+    slack.clock += 2 * 86400 * 1_000_000
+    slack_index.sync()
     assert min(initial) not in slack_index.published
     # Deleting the parent leaves a tombstone root while replies remain live.
     parent["subtype"] = "tombstone"

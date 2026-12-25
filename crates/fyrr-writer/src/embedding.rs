@@ -495,6 +495,24 @@ async fn write_cached_batch(
 }
 
 impl WriterEmbedding {
+    /// Recheck a row limit without paying for any new embeddings. With zero
+    /// dimensions only checksummed refusal entries can match.
+    pub(crate) async fn has_cached_refusal(&mut self, texts: &[&str]) -> Result<bool> {
+        if texts.is_empty() {
+            return Ok(false);
+        }
+        let (root, _) = resolve_scope(&mut self.scope, &self.config).await?;
+        let local = acquire_scope(&self.shared, &mut self.turn, root).await?;
+        let keys = texts
+            .iter()
+            .map(|text| cache_key(&self.config, text, Role::Document))
+            .collect();
+        Ok(read_cached_vectors(local, keys, 0, self.element)
+            .await?
+            .iter()
+            .any(|(_, vector)| vector.is_some()))
+    }
+
     pub(crate) async fn embed(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         if let Some((made, _)) = self.ahead.front()
             && made.len() == texts.len()
@@ -679,12 +697,21 @@ async fn embed_batches(
         }
         // Drain calls already sent before trying a smaller input. No new
         // batch starts until we know the service accepts the model probe.
-        let (batch, embedded) = match sent.next().await {
+        let kept = match sent.next().await {
             Some((batch, stats, Ok(None))) => {
                 refused.push_back((batch, stats));
                 continue;
             }
-            Some((batch, _, Ok(Some(vectors)))) => (batch, Ok(vectors)),
+            Some((batch, _, Ok(Some(vectors)))) => {
+                write_cached_batch(
+                    Arc::clone(local),
+                    batch,
+                    vectors,
+                    writer.config.dimensions,
+                    writer.element,
+                )
+                .await
+            }
             Some((_, _, Err(error))) => {
                 failed.get_or_insert(WriterError::from(error));
                 continue;
@@ -697,22 +724,9 @@ async fn embed_batches(
                     .acquire()
                     .await
                     .map_err(|_| WriterError::EmbeddingUnavailable)?;
-                (batch, recover_batch(client, batch, stats, writer).await)
+                recover_batch(client, batch, stats, writer, local).await
             }
             None => break,
-        };
-        let kept = match embedded {
-            Ok(embedded) => {
-                write_cached_batch(
-                    Arc::clone(local),
-                    batch,
-                    embedded,
-                    writer.config.dimensions,
-                    writer.element,
-                )
-                .await
-            }
-            Err(error) => Err(error),
         };
         match kept {
             Ok(pairs) => {
@@ -735,13 +749,14 @@ async fn recover_batch(
     input: &[(String, &str)],
     stats: &mut ProviderStats,
     writer: &WriterEmbedding,
-) -> Result<Vec<Vec<f32>>> {
+    local: &Arc<std::sync::Mutex<LocalCache>>,
+) -> Result<Vec<(String, Vec<f32>)>> {
     client
         .embed(&[EmbeddingClient::MODEL_PROBE], Role::Document, stats)
         .await?;
     let mut vectors = Vec::with_capacity(input.len());
-    for (_, text) in input {
-        let vector = embed_text(client, text, stats, writer.metric, input.len() == 1).await?;
+    for item in input {
+        let vector = embed_text(client, item.1, stats, writer.metric, input.len() == 1).await?;
         if vector.is_empty() {
             // The service may have stopped accepting inputs during recovery.
             client
@@ -751,7 +766,17 @@ async fn recover_batch(
                 return Err(WriterError::EmbeddingTextRefused);
             }
         }
-        vectors.push(vector);
+        // Keep each paid result even if the next call exhausts the budget.
+        vectors.extend(
+            write_cached_batch(
+                Arc::clone(local),
+                std::slice::from_ref(item),
+                vec![vector],
+                writer.config.dimensions,
+                writer.element,
+            )
+            .await?,
+        );
     }
     Ok(vectors)
 }
@@ -1468,16 +1493,15 @@ mod tests {
                 post(move |axum::Json(body): axum::Json<serde_json::Value>| {
                     let (seen, plan) = (state.clone(), plan.clone());
                     async move {
-                        if body["input"][0] == "fyrr model verification" {
-                            seen.requests.fetch_add(1, Ordering::SeqCst);
-                            return axum::http::StatusCode::UNPROCESSABLE_ENTITY.into_response();
-                        }
                         let numbers = body["input"]
                             .as_array()
                             .unwrap()
                             .iter()
                             .map(|text| {
                                 let text = text.as_str().unwrap();
+                                if text == EmbeddingClient::MODEL_PROBE {
+                                    return 0;
+                                }
                                 text.rsplit(' ').next().unwrap().parse::<usize>().unwrap()
                             })
                             .collect::<Vec<_>>();
@@ -1696,6 +1720,7 @@ mod tests {
             |_| 200,
             |arrival, _| match arrival {
                 0 => Answer::Waiting(4, 400),
+                4 => Answer::AfterFirst(422),
                 _ => Answer::AfterFirst(200),
             },
         )
@@ -1726,6 +1751,34 @@ mod tests {
             requests + 5,
             "the batches that succeeded were cached"
         );
+    }
+
+    #[tokio::test]
+    async fn recovery_keeps_paid_vectors_when_the_budget_runs_out() {
+        let scratch = Scratch::new();
+        let (endpoint, _) = provider(
+            |_| 200,
+            |arrival, _| {
+                Answer::After(
+                    std::time::Duration::ZERO,
+                    if arrival == 0 { 413 } else { 200 },
+                )
+            },
+        )
+        .await;
+        let mut config = provider_config(&scratch, &endpoint);
+        // Catalog, refused batch, probe and one of the two texts.
+        config.embedding.spend.as_mut().unwrap().limit_microusd = 4;
+        let mut writer = WriterEmbedding::open(&config, "source").await.unwrap();
+        let texts = ["chunk 1", "chunk 2"];
+        assert_eq!(
+            writer.embed(&texts).await,
+            Err(WriterError::EmbeddingSpendLimitExceeded)
+        );
+        drop(writer);
+        let mut retry = embedding_against(&scratch, &endpoint).await;
+        assert_eq!(retry.embed(&texts).await.unwrap(), [[2.0; 512], [3.0; 512]]);
+        assert_eq!(retry.hits, 1);
     }
 
     /// Once the provider answers 429, the text's next batches go out one at a

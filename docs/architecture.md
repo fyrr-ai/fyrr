@@ -124,6 +124,7 @@ same. Every call counts against `[embedding.spend]`.
 A refusal of the check, or a `401`, `403` or `404` on an embedding request, stops the
 sync. A document that still has a refused piece goes into quarantine.
 `writer sync` and `writer status` count it as `embedding_text_refused`.
+`writer sync --dry-run` makes no embedding calls, so it cannot predict these refusals.
 
 The next scan reads the file again. The writer remembers refused inputs in its
 [local vector cache](configuration.md#the-vector-cache) until eviction. To try the

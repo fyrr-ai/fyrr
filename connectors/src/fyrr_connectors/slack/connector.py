@@ -764,19 +764,9 @@ class Slack(Connector[Settings, Scope]):
             targets = (
                 self.migrations.get(change.root_id, set()) if isinstance(change, Delete) else set()
             )
-            if targets & bad:
-                return
-            # Keep a replacement and its delete together, in that order.
-            # If they cannot fit, defer deletion until the replacement's
-            # acknowledged envelope is available on the next pass.
-            if targets - acknowledged and (
-                not targets.issubset(pending)
-                or any(
-                    not isinstance(prepared := pending[key], Upsert) or quarantined(prepared)
-                    for key in targets
-                )
-                or over()
-            ):
+            # A pending replacement can still go into quarantine in the writer.
+            # Keep the window until a later read sees the replacement's revision.
+            if targets & bad or targets - acknowledged:
                 return
             if pending and over():
                 yield flush()

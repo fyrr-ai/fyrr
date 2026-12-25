@@ -235,7 +235,6 @@ impl Preparation<'_> {
                 .filter(|&n| source.row_error.is_none_or(|max| n <= max))
                 .ok_or(WriterError::SourceRowLimit)
         };
-        let mut projected = budget.source_rows;
         for mut change in changes {
             let follows = effective(&change.root_id).cloned();
             match &change.expected_prior_revision {
@@ -247,16 +246,37 @@ impl Preparation<'_> {
             }
             // Judged as it is written, with the prior revision it follows.
             let judged = crate::prepare::Judged::new(config, source, change);
-            if budget.limited && judged.verdict.is_none() {
-                let rows = judged
-                    .change
-                    .sections
-                    .iter()
-                    .map(|s| crate::chunk::chunks(&s.text).len() as u64)
-                    .sum();
-                projected = project(budget, projected, &judged.change.root_id, rows)?;
-            }
             prepared_changes.push(crate::prepare::ContentChange::Write(judged, None));
+        }
+        let check_limit = |changes: &[crate::prepare::ContentChange]| {
+            let mut projected = budget.source_rows;
+            for change in changes {
+                if let crate::prepare::ContentChange::Write(judged, _) = change
+                    && judged.verdict.is_none()
+                {
+                    let rows = judged
+                        .change
+                        .sections
+                        .iter()
+                        .map(|s| crate::chunk::chunks(&s.text).len() as u64)
+                        .sum();
+                    projected = project(budget, projected, &judged.change.root_id, rows)?;
+                }
+            }
+            Ok::<_, WriterError>(())
+        };
+        if budget.limited && check_limit(&prepared_changes).is_err() {
+            // A previous scan may already have quarantined one of these texts.
+            // Only consult the local cache early when the batch would not fit.
+            for change in &mut prepared_changes {
+                let texts = crate::prepare::section_texts(config, std::slice::from_ref(change));
+                if cache.has_cached_refusal(&texts).await?
+                    && let crate::prepare::ContentChange::Write(judged, _) = change
+                {
+                    judged.verdict = Some(WriterError::EmbeddingTextRefused.as_str());
+                }
+            }
+            check_limit(&prepared_changes)?;
         }
         stats.quarantined += crate::prepare::content(
             config,

@@ -72,12 +72,29 @@ fn embedding_refusals_isolate_documents_on_storage() {
     let sync = &["writer", "sync"];
     let commit = &["writer", "commit"];
     run(&["writer", "namespace", "create"]);
-    std::fs::write(notes.join("gone.txt"), "gone").unwrap();
-    std::fs::write(notes.join("private.txt"), "previous").unwrap();
+    let original = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        original.replace("[[sources]]", "[[sources]]\nrow_error=2"),
+    )
+    .unwrap();
+    limit.store(32, SeqCst);
+    std::fs::write(notes.join("edit.txt"), "first").unwrap();
+    std::fs::write(notes.join("private.txt"), "PRIVATE_TEXT".repeat(450)).unwrap();
+    assert_eq!(run(sync)["stats"]["embedding_text_refused"], 1);
+    run(commit);
     std::fs::write(notes.join("edit.txt"), "before").unwrap();
+    std::fs::write(notes.join("gone.txt"), "gone").unwrap();
+    assert_eq!(run(sync)["stats"]["embedding_text_refused"], 1);
+    run(commit);
+    std::fs::write(notes.join("private.txt"), "previous").unwrap();
+    let out = sandbox.configured(&config, sync, &[]);
+    let error: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(error["error"], "source_row_limit");
+    assert_eq!(error["paid_calls"], 0);
+    std::fs::write(&config, original).unwrap();
     run(sync);
     run(commit);
-    limit.store(32, SeqCst);
     std::fs::remove_file(notes.join("gone.txt")).unwrap();
     std::fs::write(notes.join("private.txt"), "PRIVATE_TEXT".repeat(500)).unwrap();
     std::fs::write(notes.join("edit.txt"), "after").unwrap();
@@ -90,7 +107,8 @@ fn embedding_refusals_isolate_documents_on_storage() {
     run(commit);
     assert_eq!(
         run(&["writer", "status"])["quarantine"]["embedding_text_refused"],
-        1
+        3,
+        "the two scans at the row limit and this scan"
     );
     let hits = run(&["reader", "search", "previous new after"]);
     let hits = hits["hits"].as_array().unwrap();

@@ -236,6 +236,9 @@ async fn embeddings(
             >()))
             .unwrap();
     }
+    if mode == 7 && inputs[0] != "fyrr model verification" {
+        return axum::http::StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    }
     let limit = service.state.max_input_bytes.load(Ordering::SeqCst);
     if limit > 0
         && inputs

@@ -29,7 +29,7 @@ pub(crate) use objects::{
     streamed_digest_pinned,
 };
 use page::content_page;
-pub(crate) use page::texts_to_embed;
+pub(crate) use page::{section_texts, texts_to_embed};
 pub(crate) use permissions::PermissionRepeats;
 pub(crate) use permissions::{HeldPermissions, permission_end, permission_parts};
 #[cfg(test)]
