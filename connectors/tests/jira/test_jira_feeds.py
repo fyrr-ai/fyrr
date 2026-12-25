@@ -598,6 +598,42 @@ def test_jira_ambiguous_forbidden_is_not_authoritative_scope_loss(jira, jira_ind
     assert jira_index.published
 
 
+@pytest.mark.parametrize("kind", ["content", "permissions", "members", "after batch"])
+def test_jira_rechecks_an_issue_missing_from_catchup(jira, jira_index, kind):
+    jira_index.mode = "sync"
+    jira.project(2)
+    jira.issue(101)
+    jira_index.sync()
+    jira.edit(101, summary="Edited.")
+    jira.requests.clear()
+
+    def move():
+        jira.edit(101, project={"id": "2"})
+
+    if kind == "after batch":
+        stream = jira_index.run(cursor=jira_index.cursor)
+        jira_index.apply(next(stream))
+        move()
+        for batch in stream:
+            jira_index.apply(batch)
+        assert not jira_index.published
+        return
+
+    def parent(method, path, *_):
+        return path == "/issue/101"
+
+    jira.after(parent, lambda: jira.after(parent, move))
+    batches = list(jira_index.run(kind))
+    if kind == "content":
+        assert [row["op"] for b in batches for row in jira_index.apply(b)] == ["delete"]
+    elif kind == "permissions":
+        (record,) = [d for b in batches for d in b.documents]
+        assert not record.readers and not record.containers
+    else:
+        assert batches[-1].last
+        assert sum(path == "/issue/101" for _, path, _ in jira.requests) == 3
+
+
 def test_jira_later_dynamic_holder_within_same_second_replaces_permission(jira, jira_index):
     jira_index.mode = "sync"
     jira.user("U002")
