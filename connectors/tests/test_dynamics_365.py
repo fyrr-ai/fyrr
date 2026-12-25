@@ -45,13 +45,16 @@ def accounts(monkeypatch):
                 return self.send_json(400, {})
             if url.path == "/api/data/v9.2/WhoAmI":
                 return self.send_json(200, identities[who])
+            selected = f"accountid eq {ID} or accountid eq {OTHER}"
+            if ORG in url.query:
+                selected += f" or accountid eq {ORG}"
             if (
                 url.path != "/api/data/v9.2/accounts"
                 or self.headers.get("Prefer") != "odata.maxpagesize=64"
                 or parse_qs(url.query)
                 != {
                     "$select": ["accountid,name,description,statecode"],
-                    "$filter": [f"statecode eq 0 and (accountid eq {ID} or accountid eq {OTHER})"],
+                    "$filter": [f"statecode eq 0 and ({selected})"],
                     "$count": ["true"],
                 }
             ):
@@ -106,6 +109,8 @@ def test_active_accounts(accounts):
         ([ACCOUNT], {"@Microsoft.Dynamics.CRM.totalrecordcount": 2}, "listing"),
         ([ACCOUNT], {"@Microsoft.Dynamics.CRM.totalrecordcount": True}, "listing"),
         ([ACCOUNT], {"error": {}}, "listing"),
+        ([ACCOUNT, SECOND | {"error": {}}], {}, "listing"),
+        ([ACCOUNT, SECOND | {"accountid": None}], {}, "account"),
         ([ACCOUNT | {"accountid": ORG}], {}, "account"),
         ([ACCOUNT, ACCOUNT], {}, "account"),
         ([ACCOUNT | {"statecode": 1}], {}, "account"),
@@ -115,6 +120,29 @@ def test_active_accounts(accounts):
 def test_bad_scan(accounts, rows, change, error):
     with pytest.raises(ValueError, match=f"^dynamics_365_{error}_invalid$"):
         fixed(accounts, "reconcile", rows, **change)
+
+
+def test_quarantine_account(accounts):
+    settings, views, _ = accounts
+
+    def run(kind="content"):
+        return testkit.run_sync(
+            "dynamics-365", kind, settings=settings, scope={"account_ids": [ID, OTHER, ORG]}
+        ).documents[0]["body"]
+
+    bad = SECOND | {"name": " "}
+    views["primary"] = (200, page(ACCOUNT, bad, ACCOUNT | {"accountid": ORG}))
+    for _ in range(2):
+        first, middle, last = run()["changes"]
+        assert middle["sections"] == [{"text": "\0"}]
+        assert first["sections"] == last["sections"] != middle["sections"]
+    assert run("reconcile")["root_ids"] == [r["root_id"] for r in (first, middle, last)]
+    views["primary"] = (200, page(bad))
+    with pytest.raises(ValueError, match=r"^dynamics_365_account_invalid$"):
+        run()
+    views["primary"] = (401, {})
+    with pytest.raises(ValueError, match=r"^http_failure$"):
+        run()
 
 
 def test_account_selection():
@@ -160,6 +188,7 @@ def test_delegated_accounts(accounts, monkeypatch):
     personal = {
         **complete,
         "missing field": missing,
+        "missing ID": (200, page(ACCOUNT, SECOND | {"accountid": None})),
         "denied": (403, {}),
         "partial": (206, full[1]),
         "paged": (200, full[1] | {"@odata.nextLink": "/more"}),
@@ -182,8 +211,9 @@ def test_delegated_accounts(accounts, monkeypatch):
         views["primary"], views["alice"] = complete[primary], personal[reader]
         known = published[indexed]
         grants = next(scan(known).permissions(None)).documents
+        first_view = "full" if reader == "missing field" else reader
         expected = {
-            first: (alice,) if primary == reader == indexed else (),
+            first: (alice,) if primary == first_view == indexed else (),
             second: () if indexed == "stale" else (alice, bob) if reader in complete else (bob,),
         }
         assert {grant.root_id: grant.readers for grant in grants} == expected
@@ -228,8 +258,11 @@ def test_delegated_accounts(accounts, monkeypatch):
         next(scan(known).permissions(None))
     source["limits"]["max_rows"] = 1
     views["primary"] = missing
-    with pytest.raises(ValueError, match="account_invalid"):
-        next(scan({}).content(None))
+    [change] = next(scan(known).content(None)).changes.to_pylist()
+    assert change["root_id"] == second and change["sections"][0]["text"] == "\0"
+    views["alice"] = full
+    grants = [g for part in scan(known).permissions(None) for g in part.documents]
+    assert [g.readers for g in grants] == [(alice,), ()]
     views["primary"] = absent
     [change] = next(scan(known).content(None)).changes.to_pylist()
     assert change["op"] == "delete" and change["root_id"] == first

@@ -55,8 +55,13 @@ one such as `CET`.
 
 - A feed may have 16 MiB, 100,000 elements and attributes, and 64 levels. A feed with a
   DTD is refused.
-- One item without an ID, or without both a title and a text, stops the whole scan. So does
-  an ID that is used twice.
+- **Needs v0.3.0.** An item with neither title nor text, a broken link or unreadable
+  content goes into [quarantine](../architecture.md#terms). It stays in the listing.
+  The next run tries it again even if it has not changed.
+- Without an item ID, fyrr reads the other items, then fails the run. It cannot
+  safely decide which old items to remove or who can read them.
+  Conflicting or duplicate IDs stop the scan because the listing is ambiguous.
+  If every item fails, the run fails.
 - A feed that is valid but empty removes every document of the source.
 
 ## Synchronized access
@@ -70,5 +75,5 @@ With `sync`, fyrr checks that anybody can read the items, and you decide who fin
    `fixed` instead.** A directory snapshot can link this account to one person only:
    linked to several, it gives access to none of them.
 
-All of them see the same items. If the feed fails in both passes, nobody can read the source
-until a later run succeeds.
+All of them see the same items. If the feed is unreachable in both passes, nobody can read
+the source until a later run succeeds. A missing ID leaves existing permissions unchanged.

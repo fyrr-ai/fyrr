@@ -52,7 +52,9 @@ def zoom(monkeypatch):
         "next_page_token": "",
         "meetings": [meeting],
     }
-    other = dict(meeting, uuid="previous", recording_files=[{"file_type": "CC"}])
+    other = dict(
+        meeting, uuid="previous", recording_files=[{"file_type": "CC", "file_extension": "VTT"}]
+    )
     first = dict(last, next_page_token=NEXT, meetings=[other])
     download: list[Any] = [200, BODY, {}]
 
@@ -76,6 +78,8 @@ def zoom(monkeypatch):
                     "recording_source_type": ["cloud_recording_only"],
                 }:
                     return self.send_json(200, end if token else start)
+            if self.path == "/rec/download/good":
+                return self.send_json(200, BODY)
             if self.path == "/rec/download/opaque.token":
                 return self.send_json(*response)
             self.send_json(400, {})
@@ -136,6 +140,9 @@ def test_invalid_snapshot(zoom):
         (meeting, {"host_id": "other"}, "meeting_invalid"),
         (meeting, {"start_time": "2026-03-01T00:00:00+01:00"}, "meeting_invalid"),
         (meeting, {"type": 96}, "meeting_invalid"),
+        (meeting, {"start_time": "bad"}, "meeting_invalid"),
+        (meeting, {"uuid": None}, "meeting_invalid"),
+        (file, {"id": None}, "file_invalid"),
         (meeting, {"recording_count": 2}, "meeting_invalid"),
         (file, {"meeting_id": "other"}, "file_invalid"),
         (file, {"status": "processing"}, "file_invalid"),
@@ -155,6 +162,41 @@ def test_invalid_snapshot(zoom):
         download[1] = data
         with pytest.raises(ValueError, match=r"^zoom_vtt_invalid$"):
             run()
+
+
+def test_quarantine_transcript(zoom):
+    run, _, _, meeting, file, download, views, *_ = zoom
+    good = dict(file, download_url=file["download_url"].replace("opaque.token", "good"))
+    meeting.update(
+        recording_count=3, recording_files=[dict(good, id="a"), file, dict(good, id="z")]
+    )
+    for status, body, size in [
+        (404, b"", 1),
+        (410, b"", 1),
+        (200, b"WEBVTT\n\ninvalid", 15),
+        (200, b"", _http.MAX_RESPONSE + 1),
+        (200, b"\xff", 1),
+    ]:
+        file["file_size"] = size
+        download[:2] = status, body
+        for _ in range(2):
+            first, middle, last = run("content").documents[0]["body"]["changes"]
+            assert middle["sections"] == [{"text": "\0"}]
+            assert first["sections"] == last["sections"] != middle["sections"]
+        assert run().documents[0]["body"]["root_ids"] == [
+            r["root_id"] for r in (first, middle, last)
+        ]
+    for status, code in [(403, "http_failure"), (429, "rate_header_invalid")]:
+        download[0] = status
+        with pytest.raises(ValueError, match=f"^{code}$"):
+            run("content")
+    meeting.update(recording_count=1, recording_files=[file])
+    download[0] = 200
+    with pytest.raises(ValueError, match=r"^zoom_vtt_invalid$"):
+        run("content")
+    views.clear()
+    with pytest.raises(ValueError, match=r"^http_failure$"):
+        run("content")
 
 
 def test_download_boundary(zoom, monkeypatch):
@@ -230,9 +272,11 @@ def test_delegated_transcripts(zoom, monkeypatch):
     end = dict(last, meetings=[second])
     states = {
         "full": (start, end, download),
+        "bad": (start, dict(end, meetings=[dict(second, topic="")]), download),
         "edited": (start, end, [200, BODY.replace(b"Eva", b"Ada"), {}]),
         "subset": (start, first | {"next_page_token": ""}, download),
         "partial": (start, {}, download),
+        "missing": (start, dict(end, meetings=[dict(second, uuid=None)]), download),
     }
     views["Bearer bob"] = states["full"]
     revisions = {}
@@ -260,9 +304,13 @@ def test_delegated_transcripts(zoom, monkeypatch):
         "full": {one: "full", two: "full"},
         "edited": {one: "edited", two: "edited"},
         "subset": {one: "full"},
+        "bad": {one: "full"},
         "partial": {},
+        "missing": {},
     }
-    for primary, alice, published in product(("full", "edited", "subset"), states, revisions):
+    for primary, alice, published in product(
+        ("full", "edited", "subset", "bad"), states, revisions
+    ):
         views["Bearer synthetic"] = states[primary]
         views["Bearer alice"] = states[alice]
         [batch] = scan(published).permissions(None)
@@ -284,6 +332,27 @@ def test_delegated_transcripts(zoom, monkeypatch):
     views["Bearer synthetic"] = states["full"]
     views["Bearer alice"] = states["partial"]
     assert [user.id for user in next(scan().members(None)).users] == ["profile:eng:bob"]
+    # An incomplete second meeting cannot prove its published transcript is gone.
+    video = {"file_type": "MP4", "id": file["id"], "meeting_id": second["uuid"]}
+    for patch, code in [
+        ({"error": True}, "meeting"),
+        ({"partial": True}, "meeting"),
+        ({"truncated": True}, "meeting"),
+        ({"recording_files": [video | {"meeting_id": "other"}]}, "file"),
+        ({"recording_files": [video | {"recording_type": "audio_transcript"}]}, "file"),
+        ({"recording_files": [video | {"file_extension": "vtt"}]}, "file"),
+        ({"recording_files": [], "participant_audio_files": second["recording_files"]}, "meeting"),
+        ({"recording_files": [], "participant_audio_files": [{"file_extension": "VTT"}]}, "file"),
+        ({"recording_files": [], "participant_audio_files": [{"error": True}]}, "meeting"),
+        ({"recording_files": [], "participant_audio_files": [{"meeting_id": "other"}]}, "file"),
+        ({"recording_files": [video], "topic": " "}, "meeting"),
+        ({"recording_files": [video | {"partial": True}]}, "meeting"),
+        ({"recording_files": [second["recording_files"][0] | {"truncated": True}]}, "meeting"),
+    ]:
+        views["Bearer synthetic"] = (start, dict(end, meetings=[second | patch]), download)
+        for method in ("content", "listing", "permissions"):
+            with pytest.raises(ValueError, match=f"^zoom_{code}_invalid$"):
+                next(getattr(scan(), method)(None))
     views["Bearer synthetic"] = states["subset"]
     [change] = next(scan().content(None)).changes.to_pylist()
     assert change["root_id"] == two and change["op"] == "delete"

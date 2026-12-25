@@ -59,6 +59,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   unless a source with `fixed` rights includes them. Published messages follow within one
   round, which takes about 12 hours and longer in a large workspace. A document in
   quarantine keeps its published text. Names no longer put a long message in quarantine.
+- RSS, Dynamics 365, Coda and Zoom quarantine unreadable items and keep syncing
+  the rest. The next run retries them even if they have not changed (needs v0.3.0).
 - If a scan fails, `writer sync` keeps the documents already read and
   checked, even when they fill only part of a batch. This applies to
   snapshot connectors such as web, S3 and SMB, to local files, GitHub,

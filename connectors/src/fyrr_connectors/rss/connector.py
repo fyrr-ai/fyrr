@@ -12,7 +12,8 @@ from xml.etree import ElementTree as ET
 from .. import _http
 from .._delegated import PublicSnapshot
 from .._html import text
-from .._snapshot import Document
+from .._item_scan import ItemError, ItemScan
+from .._snapshot import Document, Grant
 from .._snapshot_http import client
 from .._xml import parse
 from ..validate import MAX_ID_BYTES, MAX_URI_BYTES, ContractViolation, check_text
@@ -79,11 +80,7 @@ def _date(value: str, rss: bool) -> datetime | None:
         return None
 
 
-def _document(item: ET.Element, feed: str, base: str) -> Document:
-    ids = item.findall("guid" if item.tag == "item" else _ATOM + "id")
-    if len(ids) > 1 or (ids and len(ids[0])):
-        raise ValueError("rss_item_invalid")
-    identity = (ids[0].text or "").strip() if ids else ""
+def _document(item: ET.Element, feed: str, base: str, identity: str) -> Document:
     if item.tag == _ATOM + "entry":
         title = _atom_text(item, "title")
         body = _atom_text(item, "content") or _atom_text(item, "summary")
@@ -91,24 +88,16 @@ def _document(item: ET.Element, feed: str, base: str) -> Document:
         link = _atom_link(item, base)
     else:
         link = item.findtext("link", "").strip()
-        identity = identity or link
         title = item.findtext("title", "").strip()
         body = text(item.findtext(_ENCODED, "")) or text(item.findtext("description", ""))
         date = item.findtext("pubDate", "").strip()
 
-    if not identity or not (title or body):
+    if not (title or body):
         raise ValueError("rss_item_invalid")
     uri = link or feed
-    try:
-        target = urlsplit(uri)
-        if (
-            target.scheme not in ("http", "https")
-            or not target.hostname
-            or target.username is not None
-        ):
-            raise ValueError
-    except ValueError:
-        raise ValueError("rss_item_invalid") from None
+    target = urlsplit(uri)
+    if target.scheme not in ("http", "https") or not target.hostname or target.username is not None:
+        raise ValueError("rss_item_invalid")
     if len(uri.encode()) > MAX_URI_BYTES:
         uri = feed
     check_text("source_uri", uri, MAX_URI_BYTES)
@@ -127,11 +116,18 @@ def _download(session, url, *, _retry):
         return _http.read_body(response, _http.MAX_RESPONSE, ValueError("response_limit"))
 
 
-class RSS(PublicSnapshot[Settings, Scope]):
+class RSS(PublicSnapshot[Settings, Scope], ItemScan[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
-    def documents(self) -> Iterator[Document]:
+    def access(self) -> dict[str, Grant]:
+        grants = super().access()
+        # A missing ID in the only feed is not proof that public access ended.
+        if self._skipped:
+            raise self._skipped
+        return grants
+
+    def _items(self) -> Iterator[Document]:
         path = self.context.scope.feed_path
         with client(self.context.settings.api_endpoint, {}) as api:
             feed = api.origin + path
@@ -167,4 +163,18 @@ class RSS(PublicSnapshot[Settings, Scope]):
         base = urljoin(feed, root.get(_BASE, "")) if container is root else feed
         check_text("feed_base", base, MAX_URI_BYTES)
         for item in items:
-            yield _document(item, feed, base)
+            ids = item.findall("guid" if item.tag == "item" else _ATOM + "id")
+            if len(ids) > 1 or (ids and len(ids[0])):
+                raise ValueError("rss_item_invalid")
+            identity = (ids[0].text or "").strip() if ids else ""
+            if not identity and item.tag == "item":
+                identity = item.findtext("link", "").strip()
+            if not identity:
+                self._skipped = ValueError("rss_item_invalid")
+                continue
+            try:
+                document = _document(item, feed, base, identity)
+            except ValueError:
+                self._failure = ItemError("rss_item_invalid")
+                document = Document(_root_id(identity), "rss-item", feed, "", "\0")
+            yield document

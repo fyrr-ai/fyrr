@@ -44,8 +44,7 @@ to_date = "2026-03-31"
 
 - **`from_date`** and **`to_date`** are days in UTC, both included, in the same month. Use one
   source for each host and month.
-- **Choose a month that is over.** A transcript that Zoom has not finished stops the whole
-  scan.
+- **Choose a month that is over.** Zoom needs time to finish the transcripts.
 - With `fixed`, everybody in `readers` finds every transcript, also of recordings that have a
   passcode.
 - The connector does not renew the token: replace it before it expires.
@@ -67,9 +66,20 @@ what was said, with the names of the speakers but without times.
 Every document links to Zoom's page with recordings, not to the one recording. Passcodes
 and sharing links are not indexed.
 
-**One bad transcript stops the whole scan:** one over 16 MiB, or one that is not valid
-UTF-8 or WebVTT. It does not go into quarantine. To go on without it, leave its day out of
-the dates.
+## Limits
+
+- **Needs v0.3.0.** fyrr puts an unfinished transcript, one without a topic,
+  one over 16 MiB, or one that is not valid UTF-8 or WebVTT into
+  [quarantine](../architecture.md#terms). It stays in the listing. The next run
+  tries it again even if it has not changed.
+- If the main account returns an unusable meeting or file ID, fyrr reads the other
+  transcripts, then fails the run. It cannot safely decide which old transcripts to
+  remove or who can read them. If only one reader's list has a missing ID, only
+  that reader loses access.
+- An invalid meeting type or start time stops the scan because fyrr cannot tell if the
+  recording belongs in this source. A meeting with neither a topic nor a transcript,
+  an incomplete file list or conflicting file details cannot confirm a deletion,
+  so the scan stops. The run fails if every transcript fails.
 
 ## Synchronized access
 
