@@ -66,9 +66,46 @@ def test_one_groups_failed_member_list_fails_the_snapshot(drive: FakeDrive, inde
         list(index.run("members", "sync"))
 
 
+@pytest.mark.parametrize(
+    ("path", "page"),
+    [
+        ("/users", {}),
+        ("/users", {"users": []}),
+        ("/users", {"users": {}}),
+        ("/groups", {"groups": None}),
+        ("/members", {"members": {}}),
+    ],
+)
+def test_directory_list_validation(drive, index, path, page):
+    drive.group("team@example.com")
+    real = drive._answer
+
+    def answer(subject, resource, params):
+        if resource.endswith(path):
+            return 200, page
+        return real(subject, resource, params)
+
+    drive._answer = answer
+    with pytest.raises(ValueError, match="google_drive_listing_invalid"):
+        list(index.run("reconcile" if path == "/users" else "members", "sync"))
+
+
 @pytest.mark.parametrize("kind", ["content", "reconcile", "permissions"])
 @pytest.mark.parametrize(
-    "fault", ["incomplete", "tokens", "identity", "second_page", "removed", "removed_with_file"]
+    "fault",
+    [
+        "incomplete",
+        "tokens",
+        "second_page",
+        pytest.param({"fileId": "a", "file": {"id": "b"}}, id="identity"),
+        pytest.param({"fileId": "a", "removed": "false", "file": {"id": "a"}}, id="removed"),
+        pytest.param({"fileId": "a", "removed": True, "file": {"id": "a"}}, id="removed_with_file"),
+        pytest.param({"changeType": None}, id="null_type"),
+        pytest.param({"changeType": []}, id="list_type"),
+        pytest.param({"changeType": "other"}, id="unknown_type"),
+        pytest.param({"changeType": "drive", "fileId": "a"}, id="drive_with_file_id"),
+        pytest.param({"changeType": "drive", "file": {"id": "a"}}, id="drive_with_file"),
+    ],
 )
 def test_partial_or_contradictory_pages_are_not_user_refusals(drive, index, kind, fault):
     drive.page_size = 1
@@ -85,12 +122,8 @@ def test_partial_or_contradictory_pages_are_not_user_refusals(drive, index, kind
         if path.endswith("/changes"):
             if fault == "tokens":
                 body["nextPageToken"] = "next"
-            if fault == "removed":
-                body["changes"] = [{"fileId": "a", "removed": "false", "file": {"id": "a"}}]
-            if fault == "removed_with_file":
-                body["changes"] = [{"fileId": "a", "removed": True, "file": {"id": "a"}}]
-            if fault == "identity":
-                body["changes"] = [{"fileId": "a", "file": {"id": "b"}}]
+            if isinstance(fault, dict):
+                body["changes"] = [fault]
         return status, body, after
 
     drive.handle = handle
