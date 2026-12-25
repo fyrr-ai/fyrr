@@ -12,7 +12,7 @@ from time import monotonic
 from typing import Protocol, overload
 from uuid import uuid4
 
-from .arrow import Delete, Metadata, Section, Upsert, _instant
+from .arrow import Delete, Metadata, Section, Upsert, _instant, rows_to_json
 from .connector import (
     Connector,
     ContentBatch,
@@ -170,6 +170,23 @@ class _DocumentSource(Protocol):
     def documents(self) -> Iterator[Document]: ...
 
 
+def _chunk_count(body: bytes) -> int:
+    """Match the writer's chunk.rs, including UTF-8 and preferred breaks."""
+    start = count = 0
+    while len(body) - start > 16_384:
+        end = start + 16_384
+        while body[end] & 0xC0 == 0x80:
+            end -= 1
+        for separator in (b"\n\n", b"\n", b". ", b" "):
+            split = body.rfind(separator, start, end)
+            if split > (start + end) // 2:
+                end = split + len(separator)
+                break
+        start = end
+        count += 1
+    return count + int(start < len(body))
+
+
 class Snapshot(Connector[SettingsT, ScopeT]):
     """Every retry scans from the start against the writer's durable revisions."""
 
@@ -260,6 +277,41 @@ class Snapshot(Connector[SettingsT, ScopeT]):
         if self.context.permissions == "sync":
             return replace(change, permission_revision="fyrr:require-proof:v1")
         return change
+
+    def _readable(self, doc: Document) -> bool:
+        """Can this single-section snapshot document survive writer preparation?"""
+        change = self._document_change(doc)
+        text = change.sections[0].text
+        if text == "\0":
+            return False
+        limits = self.context.limits
+        batcher = ContentBatcher(limits)
+        row = batcher.encode(change)
+        if batcher.oversized(row):
+            return False
+        if not limits.record_bytes:
+            return True
+
+        # prepare/bounds.rs weighs the compact JSON change plus one record per
+        # chunk. Snapshot documents have no connector map or supplied vectors.
+        [value] = rows_to_json(row.rows)
+        encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+        left = (
+            limits.change_max_bytes
+            - len(encoded)
+            - limits.record_bytes * _chunk_count(text.encode())
+        )
+        if left < 0:
+            return False
+        # The writer fills in the prior revision before weighing a replacement.
+        # Only look it up when even a fully escaped revision could change the verdict.
+        field = len(',"expected_prior_revision":')
+        lookup = self.context.lookup_revisions
+        if lookup and left < field + 2 + 2 * MAX_REVISION_BYTES:
+            prior = lookup([doc.root_id]).get(doc.root_id)
+            if prior is not None:
+                return field + len(json.dumps(prior, ensure_ascii=False).encode()) <= left
+        return True
 
     def _upserts(self, known: dict[str, str], seen: set[str]) -> Iterator[Upsert]:
         for doc in self._scan(seen):

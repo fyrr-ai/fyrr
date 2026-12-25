@@ -1,5 +1,6 @@
 """Bounded checks over the content, reconcile and permission iterators."""
 
+import json
 from dataclasses import replace
 from datetime import datetime, tzinfo
 from itertools import product
@@ -8,7 +9,7 @@ import pytest
 
 from fyrr_connectors import NoConfig, SourceContext, testkit
 from fyrr_connectors._snapshot import Document, Snapshot
-from fyrr_connectors.arrow import document_changes
+from fyrr_connectors.arrow import document_changes, rows_to_json
 
 
 class Scan(Snapshot):
@@ -138,6 +139,24 @@ def test_quarantine_respects_utf8_document_and_arrow_batch_limits():
     assert row["sections"][0]["text"] == "Cut ?\n\n?"
 
 
+def test_preparation_budget_includes_prior_revision_and_whole_utf8_chunks():
+    prior = 'old"revision'
+    scan = Scan(known={"a": prior})
+    # Exactly 32 KiB including the two newlines. The first 16 KiB cut lands
+    # inside a character or after a paragraph break, so both need three chunks.
+    for text in ("文" * 10_922, "a" * 9000 + "\n\n" + "b" * 23_764):
+        doc = Document("a", "page", "https://example.org/a", "", text)
+        change = replace(scan._document_change(doc), expected_prior_revision=prior)
+        [value] = rows_to_json(document_changes([change]))
+        size = len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+        for record in (2048, 4096):  # Keyword-only, then 1024 float16 dimensions.
+            exact = size + 3 * record
+            for budget in (exact, exact - 1):
+                limits = replace(scan.context.limits, record_bytes=record, change_max_bytes=budget)
+                scan.context = replace(scan.context, limits=limits)
+                assert scan._readable(doc) == (budget == exact)
+
+
 def test_a_document_without_room_for_its_url_is_skipped(monkeypatch):
     for length, expected in ((4096, ["a", "b"]), (4097, ["b"])):
         scan = Scan("b", "b", "b", known={})
@@ -151,7 +170,6 @@ def test_a_document_without_room_for_its_url_is_skipped(monkeypatch):
 
 if __name__ == "__main__":
     # Record both reads and the two public outputs for Everystate conformance.
-    import json
     import sys
 
     walks = ("a", "a!" if "--partial" in sys.argv else "a")

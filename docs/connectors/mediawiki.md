@@ -52,11 +52,20 @@ A page that the wiki reports as missing is removed.
 
 ## Limits
 
-- **One hidden or unsupported page stops the whole scan.** The connector reads three pages
-  in one request.
-- **A busy wiki stops it too.** When the wiki answers that its database is [too far
-  behind](https://www.mediawiki.org/wiki/Manual:Maxlag_parameter), the scan fails, and the
-  next run starts again.
+A hidden, unsupported or unreadable page goes into quarantine (needs v0.3.0). The
+next run retries it even if it has not changed. A failed request for one page does
+not count as confirmation that the page is missing.
+
+The connector requests up to three pages at a time. The scan fails if every page
+goes into quarantine. This includes pages whose text exceeds
+`writer.document_max_bytes` or that cannot fit in `writer.commit.group_max_bytes`
+after encoding and allowing space for each chunk and its vectors.
+The scan also fails if a batch is incomplete or the wiki says its database is [too far
+behind](https://www.mediawiki.org/wiki/Manual:Maxlag_parameter).
+
+With `fixed`, readers keep the last good version. With `sync`, the next
+[permissions run](access.md#what-readers-see-when-something-changes) hides it until
+access to the current version is confirmed.
 
 ## Synchronized access
 
@@ -69,5 +78,4 @@ With `sync`, fyrr checks that anybody can read the pages, and you decide who fin
    people who sign in, use `fixed` instead.** A directory snapshot can link this account
    to one person only: linked to several, it gives access to none of them.
 
-All of them see the same pages. If one page fails in both passes, nobody can read the source
-until a later run succeeds.
+All of them see the same pages.

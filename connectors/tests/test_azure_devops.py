@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fake_http import JsonHandler, Serving
+from snapshot_cases import SMALL_GROUP, oversized
 
 from fyrr_connectors import runtime, testkit
 from fyrr_connectors.azure_devops.config import Scope
@@ -56,6 +57,11 @@ def devops(monkeypatch):
                 return self.send_json(400, {})
             if url.path in parents:
                 return self.send_json(200, parents[url.path])
+            if isinstance(response[0], list):
+                item = response[0].pop(0)
+                return (
+                    self.send_json(item, {}) if isinstance(item, int) else self.send_json(200, item)
+                )
             self.send_json(200, *response)
 
     with Serving(Handler) as server:
@@ -71,6 +77,7 @@ def devops(monkeypatch):
                     "personal_access_token": {"env": "FYRR_AZURE_DEVOPS_PAT"},
                 },
                 scope=BASE | scope,
+                limits=SMALL_GROUP,
                 readers=["grp:ops"],
             ).documents[-1]["body"]
 
@@ -100,7 +107,7 @@ def test_project_documents(devops):
             {
                 "ids": ["42"],
                 "api-version": ["7.1"],
-                "errorPolicy": ["fail"],
+                "errorPolicy": ["omit"],
                 "fields": ["System.TeamProject,System.Title,System.State,System.Description"],
             },
         ),
@@ -138,6 +145,42 @@ def test_unexpected_content(devops, scope, data, error):
     run, _, _, _ = devops
     with pytest.raises(ValueError, match=f"^azure_devops_{error}_invalid$"):
         run(scope, data, "reconcile")
+
+
+def test_unreadable_selection(devops, monkeypatch):
+    run, _, _, _ = devops
+    scope = WIKI | {"paths": ["/A", "/B", "/C"]}
+    a, c = ({"path": path, "content": "文"} for path in ("/A", "/C"))
+    for status in (401, 429):
+        with pytest.raises(ValueError, match=r"^(http_failure|rate_header_invalid)$"):
+            run(scope, [a, status, c])
+    monkeypatch.setattr("fyrr_connectors._http.time.sleep", lambda _: None)
+    with pytest.raises(ValueError, match=r"^transient_failure$"):
+        run(scope, [a, *([503] * 6), c])
+    for failure in (301, 403, 404, 410, a, {"path": "/B"}):
+        rows = run(scope, [a, failure, c])["changes"]
+        assert [r["sections"][0]["text"] for r in rows] == ["/A\n\n文", "\0", "/C\n\n文"]
+        assert run(scope, [a, failure, c] * 2, "reconcile")["root_ids"] == [
+            r["root_id"] for r in rows
+        ]
+    with pytest.raises(ValueError, match=r"^http_failure$"):
+        run(scope, [403, 404, 410])
+    items = [{"id": i, "fields": FIELDS if i != 2 else {}} for i in (1, 2, 3)]
+    scope = {"work_item_ids": [1, 2, 3]}
+    for values in (items[::2], [items[2], None, items[0]], items):
+        data = {"count": len(values), "value": values}
+        rows = run(scope, data)["changes"]
+        assert [r["sections"][0]["text"] == "\0" for r in rows] == [False, True, False]
+        assert run(scope, data, "reconcile")["root_ids"] == [r["root_id"] for r in rows]
+
+
+@oversized
+def test_all_quarantined(devops, body):
+    run, _, _, _ = devops
+    with pytest.raises(ValueError, match="azure_devops_content_invalid"):
+        run(WIKI, {"path": "/Přehled", "content": body})
+    with pytest.raises(ValueError, match="azure_devops_work_item_invalid"):
+        run(WORK, {"count": 1, "value": [{"id": 42, "fields": FIELDS | {"System.Title": body}}]})
 
 
 def test_complete_selection(devops):
@@ -200,6 +243,9 @@ def delegated(monkeypatch):
             url = urlsplit(self.path)
             auth = self.headers["Authorization"]
             calls.append(auth)
+            if url.path == f"{API}/wit/workitems":
+                items = [{"id": i, "fields": FIELDS} for i in views[auth]]
+                return self.send_json(200, {"count": len(items), "value": items})
             if url.path == REPO_API:
                 return self.send_json(200, {"id": ID, "project": {"name": BASE["project"]}})
             path = parse_qs(url.query)["path"][0]
@@ -223,10 +269,11 @@ def delegated(monkeypatch):
             "limits": asdict(testkit.DEFAULT_LIMITS),
         }
 
-        def scan(known):
+        def scan(known, scope=source["scope"]):
             chunks = iter([list(known.items())])
             return runtime.open_connector(
-                source, revision_view=(lambda roots: known, lambda: next(chunks, []))
+                source | {"scope": scope},
+                revision_view=(lambda roots: known, lambda: next(chunks, [])),
             )
 
         yield scan, settings, views, calls
@@ -247,7 +294,7 @@ def test_personal_reads(delegated):
         published[pair] = {r["root_id"]: r["source_revision"] for r in rows}
     assert set(calls) == {primary}
 
-    # Model each file by its text. A failure on B also invalidates the read of A.
+    # Model each file by its text. A denial on B proves nothing about B.
     views[bob] = ("short", "B")
     for current, personal, indexed in product(
         published, (full, edited, partial, ("A", "short")), published
@@ -260,7 +307,7 @@ def test_personal_reads(delegated):
             expected = tuple(
                 f"usr:profile:ops:{user}"
                 for user, pair in (("alice", personal), ("bob", views[bob]))
-                if None not in pair and pair[i] == current[i] == indexed[i]
+                if pair[i] == current[i] == indexed[i]
             )
             assert grant.readers == expected
             proof = f"fyrr:proof:v1:{known[grant.root_id]}:"
@@ -268,13 +315,30 @@ def test_personal_reads(delegated):
 
     known = published[full]
     views[primary], views[alice] = full, partial
-    assert [u.id for u in next(scan(known).members(None)).users] == ["profile:ops:bob"]
+    assert [u.id for u in next(scan(known).members(None)).users] == [
+        "profile:ops:alice",
+        "profile:ops:bob",
+    ]
     assert not next(scan({}).permissions(None)).documents
     views[primary] = partial
-    with pytest.raises(ValueError, match="http_failure"):
-        next(scan(known).permissions(None))
-    with pytest.raises(ValueError, match="http_failure"):
-        next(scan(known).listing(None))
+    grants = next(scan(known).permissions(None)).documents
+    assert grants[0].readers == ("usr:profile:ops:alice",) and not grants[1].readers
+    assert list(next(scan(known).listing(None)).root_ids) == roots
+    for _ in range(2):
+        [row] = next(scan(known).content(None)).changes.to_pylist()
+        assert row["root_id"] == roots[1] and row["sections"][0]["text"] == "\0"
+        assert not row["readers"] and row["permission_revision"] == "fyrr:require-proof:v1"
+    views[primary] = (None, None)
+    assert all(not g.readers for g in next(scan(known).permissions(None)).documents)
+    views[primary] = full
+    assert not list(scan(known).content(None))
+    scope = BASE | {"work_item_ids": [1, 2, 3]}
+    views[primary], views[alice], views[bob] = [1, 2, 3], [1, 3], []
+    rows = next(scan({}, scope).content(None)).changes.to_pylist()
+    work = {r["root_id"]: r["source_revision"] for r in rows}
+    grants = next(scan(work, scope).permissions(None)).documents
+    reader = ("usr:profile:ops:alice",)
+    assert [g.readers for g in grants] == [reader, (), reader]
     settings["profiles"].clear()
     assert all(not g.readers for g in next(scan(known).permissions(None)).documents)
 

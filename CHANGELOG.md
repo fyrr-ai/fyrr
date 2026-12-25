@@ -54,6 +54,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `%#~*?[]{}`. `writer namespace create` failed there with
   `conditional_put_unsupported`.
 - [IMAP](docs/connectors/imap.md#documents) and [Gmail](docs/connectors/gmail.md#documents) now index the HTML text when the plain text is blank. The next content sync corrects previously indexed messages.
+- HubSpot, Azure DevOps, Discourse, MediaWiki and ServiceNow quarantine unreadable items and retry them on the next scan (needs v0.3.0).
 - The [Slack connector](docs/connectors/slack.md#documents) shows the names of public
   channels in mentions, also of those outside the source. Other channels read `#channel`,
   unless a source with `fixed` rights includes them. Published messages follow within one

@@ -3,6 +3,7 @@
 import re
 from collections.abc import Iterator
 
+from .. import _http
 from .._delegated import DelegatedSnapshot
 from .._http import entries
 from .._snapshot import Document, Grant
@@ -24,16 +25,32 @@ def _has_errors(data) -> bool:
     )
 
 
+@_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
+def _batch(api, scope: Scope, *, _retry):
+    path = f"/crm/objects/2026-03/{scope.object_type}/batch/read"
+    payload = {
+        "inputs": [{"id": key} for key in scope.record_ids],
+        "properties": scope.properties,
+        "propertiesWithHistory": [],
+    }
+    with api.response("POST", path, _retry, json=payload) as response:
+        if response.status_code != 207:
+            return _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE)
+        # Only batch/read can name missing records in a multi-status response.
+        body = _http.read_body(response, _http.MAX_RESPONSE, ValueError("response_limit"))
+        data = _http.decode_json(body, ValueError("response_invalid"))
+        if not isinstance(data, dict) or not data.get("errors"):
+            raise ValueError("hubspot_batch_invalid")
+        return data
+
+
 def _record(record, scope: Scope) -> Document:
     identity, properties = record.get("id"), record.get("properties")
     if (
-        identity not in scope.record_ids
-        or record.get("archived") is not False
+        record.get("archived") is not False
         or record.get("archivedAt") is not None
         or "status" in record
-        or _has_errors(record)
         or not isinstance(properties, dict)
-        or properties.get("hs_object_id", identity) != identity
     ):
         raise ValueError("hubspot_record_invalid")
 
@@ -119,31 +136,55 @@ class HubSpot(DelegatedSnapshot[Settings, Scope]):
         with client(
             settings.api_endpoint, {"Authorization": f"Bearer {settings.access_token.reveal()}"}
         ) as api:
-            data = api.post_read(
-                f"/crm/objects/2026-03/{scope.object_type}/batch/read",
-                json={
-                    "inputs": [{"id": key} for key in scope.record_ids],
-                    "properties": scope.properties,
-                    "propertiesWithHistory": [],
-                },
-            )
-        if (
-            not isinstance(data, dict)
-            or data.get("status") != "COMPLETE"
-            or _has_errors(data)
-            or "paging" in data
-        ):
-            raise ValueError("hubspot_batch_invalid")
-        records = entries(data.get("results"), ValueError("hubspot_batch_invalid"))
-        # Batch results may arrive out of order. Validate the entire selection
-        # before yielding anything, even when the writer takes one row at a time.
-        if len(records) != len(scope.record_ids):
-            raise ValueError("hubspot_batch_invalid")
-        documents = {record.get("id"): _record(record, scope) for record in records}
-        if documents.keys() != set(scope.record_ids):
-            raise ValueError("hubspot_batch_invalid")
+            data = _batch(api, scope)
+        error = ValueError("hubspot_batch_invalid")
+        if not isinstance(data, dict) or data.get("status") != "COMPLETE" or "paging" in data:
+            raise error
+        errors = entries(data.pop("errors", []), error)
+        count = data.pop("numErrors", len(errors))
+        if _has_errors(data) or type(count) is not int or count != len(errors):
+            raise error
+        # Every selected ID must occur exactly once, in results or in a named failure.
+        records: dict[str, dict | None] = {}
+        for failure in errors:
+            context = failure.get("context")
+            if failure.get("category") != "OBJECT_NOT_FOUND" or not isinstance(context, dict):
+                raise error
+            ids = entries(context.get("ids"), error, str)
+            if not ids or len(ids) != len(set(ids)) or records.keys() & set(ids):
+                raise error
+            records.update(dict.fromkeys(ids))
+        for record in entries(data.get("results"), error):
+            key, props = record.get("id"), record.get("properties")
+            if (
+                key not in scope.record_ids
+                or _has_errors(record)
+                or (isinstance(props, dict) and props.get("hs_object_id", key) != key)
+            ):
+                raise ValueError("hubspot_record_invalid")
+            if key in records:
+                raise error
+            records[key] = record
+        if records.keys() != set(scope.record_ids):
+            raise error
+        readable = False
         for key in scope.record_ids:
-            yield documents[key]
+            try:
+                doc = _record(records[key] or {}, scope)
+            except ValueError:
+                kind = scope.object_type
+                doc = Document(
+                    f"hubspot:{kind}:{key}",
+                    "hubspot-record",
+                    f"https://api.hubapi.com/crm/objects/2026-03/{kind}/{key}",
+                    "",
+                    "\0",
+                )
+            readable = readable or self._readable(doc)
+            yield doc
+        # A permissions pass has the published revisions and must revoke even the last grant.
+        if not readable and not hasattr(self, "_known"):
+            raise ValueError("hubspot_record_invalid")
 
     def access(self) -> dict[str, Grant]:
         # A matching payload alone can reflect an app's access to the entire account.

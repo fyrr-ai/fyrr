@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fake_http import JsonHandler, Serving
+from snapshot_cases import SMALL_GROUP, oversized
 
 from fyrr_connectors import ConfigError, runtime, testkit
 from fyrr_connectors.discourse.config import Scope, Settings
@@ -56,7 +57,10 @@ def forum():
             auth = ("Authorization", "Api-Key", "Api-Username", "Cookie")
             calls.append((url.path, parse_qs(url.query), any(h in self.headers for h in auth)))
             if replies:
-                self.send_json(200, replies.pop(0), {"Set-Cookie": "session=test; Path=/"})
+                reply = replies.pop(0)
+                if isinstance(reply, int):
+                    return self.send_json(reply, {})
+                self.send_json(200, reply, {"Set-Cookie": "session=test; Path=/"})
             else:
                 self.send_json(400, {})
 
@@ -69,6 +73,7 @@ def forum():
                 kind,
                 settings={"api_endpoint": server.endpoint},
                 scope={"topic_ids": list(ids)},
+                limits=SMALL_GROUP,
                 readers=["grp:research"],
             )
 
@@ -133,11 +138,6 @@ def test_selected_topics(forum, monkeypatch):
         [topic([11, 12]), batch(post(13))],
         [topic([11, 12, 13]), batch(post(12), post(12, hidden=True))],
         [topic([11, 12]), batch(post(12, topic_id=8))],
-        [topic([11, 12]), batch(post(12, hidden=None))],
-        [topic([11, 12]), batch(post(12, deleted_at="bad date"))],
-        [topic([11, 12]), batch(post(12, cooked=None))],
-        [topic([11, 12]), batch(post(12, cooked=""))],
-        [topic([11, 12]), batch(post(12, updated_at="2026-03-01"))],
         [topic([11, 12]), {**batch(post(12)), "errors": ["incomplete"]}],
         [topic([11, 12]), {"post_stream": {"posts": [post(12)], "truncated": True}}],
         [topic([11, 12]), batch(post(12, partial=True))],
@@ -147,6 +147,59 @@ def test_incomplete_listing_fails(forum, responses):
     run, _, _, _ = forum
     with pytest.raises(ValueError, match=r"^discourse_(topic|stream|post)_invalid$"):
         run("reconcile", *responses, *responses)
+
+
+def test_unreadable_topic(forum):
+    run, _, _, _ = forum
+    ids = (7, 8, 9)
+    last = topic(id=9, post_stream={"stream": [44], "posts": [post(44, topic_id=9)]})
+    for status in (401, 429):
+        with pytest.raises(ValueError, match=r"^(http_failure|rate_header_invalid)$"):
+            run("content", topic(), status, last, ids=ids)
+    hidden = topic(
+        id=8, visible=False, post_stream={"stream": [33], "posts": [post(33, topic_id=8)]}
+    )
+    for failure in (301, 403, 404, 410, hidden, {"id": 8, "visible": False}):
+        pages = [topic(), failure, last]
+        rows = run("content", *pages, ids=ids).documents[0]["body"]["changes"]
+        assert [r["sections"][0]["text"] == "\0" for r in rows] == [False, True, False]
+        assert not run("reconcile", *pages, *pages, ids=ids).documents[0]["body"]["complete"]
+    with pytest.raises(ValueError, match=r"^discourse_topic_invalid$"):
+        run("content", 404)
+    for failure in (
+        403,
+        batch(post(12, cooked=None)),
+        batch(post(12, hidden=None)),
+        batch(post(12, deleted_at="bad date")),
+        batch(post(12, updated_at="bad")),
+    ):
+        rows = run("content", topic([11, 12]), failure).documents[0]["body"]["changes"]
+        assert rows[1]["root_id"] == "discourse:post:12" and rows[1]["sections"][0]["text"] == "\0"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"id": 55},
+        {"truncated": True},
+        {"post_stream": {"stream": [33, 33], "posts": [post(33, topic_id=8)]}},
+        {"post_stream": {"stream": [33], "posts": [post(34, topic_id=8)]}},
+    ],
+)
+def test_hidden_topic_must_be_consistent(forum, change):
+    run, _, _, _ = forum
+    hidden = topic(
+        id=8, visible=False, post_stream={"stream": [33], "posts": [post(33, topic_id=8)]}
+    )
+    with pytest.raises(ValueError, match=r"^discourse_(topic|stream|post)_invalid$"):
+        run("content", topic(), hidden | change, ids=(7, 8))
+
+
+@oversized
+def test_all_quarantined(forum, body):
+    run, _, _, _ = forum
+    with pytest.raises(ValueError, match="discourse_topic_invalid"):
+        run("content", topic(title=body), 404, ids=(7, 8))
 
 
 def test_configuration():
@@ -160,7 +213,7 @@ def test_configuration():
 def test_public_revisions(forum):
     _, calls, origin, replies = forum
 
-    def source(pages, known):
+    def source(pages, known, ids=(7,)):
         replies[:] = pages
         chunks = iter([list(known.items())])
         return runtime.open_connector(
@@ -169,7 +222,7 @@ def test_public_revisions(forum):
                 "provider": "discourse",
                 "permissions": "sync",
                 "settings": {"api_endpoint": origin},
-                "scope": {"topic_ids": [7]},
+                "scope": {"topic_ids": list(ids)},
                 "limits": asdict(testkit.DEFAULT_LIMITS),
             },
             revision_view=(
@@ -226,5 +279,8 @@ def test_public_revisions(forum):
         assert [user.id for user in members.users] == users
     assert not any(auth for _, _, auth in calls)
 
+    scan = source([topic(), 404], known, (7, 8))
+    [held] = [row for part in scan.content(None) for row in part.changes.to_pylist()]
+    assert held["sections"][0]["text"] == "\0"
     [change] = next(source([topic(), topic()], known).content(None)).changes.to_pylist()
     assert (change["op"], change["root_id"]) == ("delete", reply)

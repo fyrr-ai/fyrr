@@ -48,7 +48,7 @@ pub(super) fn quarantine_reason(
     if change.op != ChangeOp::Delete
         && (work > fyrr_storage::group_max_rows()
             || column > crate::apply::COLUMN_BYTES
-            || estimate.saturating_add(16384) > config.writer.commit.group_max_bytes.as_u64()
+            || estimate.saturating_add(BASE_BYTES) > config.writer.commit.group_max_bytes.as_u64()
             || text_bytes > config.writer.document_max_bytes.as_u64())
     {
         return Some("document_oversized");
@@ -221,7 +221,7 @@ pub(super) const RECORD_METADATA_BYTES: u64 = 512;
 /// What a record adds to the size of an envelope besides its change. A
 /// multi-vector attribute adds none: a record holds as many vectors as it
 /// carries, which [`listed_bytes`] counts.
-pub(super) fn record_estimate(config: &Config) -> u64 {
+pub(crate) fn record_estimate(config: &Config) -> u64 {
     let dimensions = u64::from(config.embedding.vector_dimensions())
         + config
             .namespace
@@ -275,7 +275,7 @@ pub(crate) fn longest_lists(
 }
 
 /// What an envelope weighs before its first change.
-pub(super) const BASE_BYTES: u64 = 16384;
+pub(crate) const BASE_BYTES: u64 = 16384;
 
 /// What the committer may write for a patched document: its record with the
 /// text and every attribute at the largest its type holds, and what any record

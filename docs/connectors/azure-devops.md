@@ -73,9 +73,21 @@ A renamed page or file is a new document: change its path in the list.
 
 ## Limits
 
-**One missing entry stops the whole scan.** When a work item, page or file is deleted or
-renamed, take it out of the list. Its old text stays searchable until the next successful
-sync and commit.
+A moved, missing or unreadable entry goes into quarantine (needs v0.3.0). For work
+items, fyrr asks Azure DevOps to omit entries the token cannot read. Each selected ID
+missing from the response goes into quarantine. Other work items can still be indexed.
+The next run retries each entry even if it has not changed. Remove obsolete entries
+from the list to remove their last good versions.
+
+The scan fails if every entry goes into quarantine. This includes entries whose text
+exceeds `writer.document_max_bytes` or that cannot fit in `writer.commit.group_max_bytes`
+after encoding and allowing space for each chunk and its vectors. A refused or
+truncated batch, a count that disagrees with the response, or a duplicate or
+unexpected ID also stops the scan.
+
+With `fixed`, readers keep the last good version. With `sync`, the next
+[permissions run](access.md#what-readers-see-when-something-changes) hides it until
+access to the current version is confirmed.
 
 ## Synchronized access
 
@@ -89,5 +101,4 @@ personal_access_token = { env = "FYRR_AZURE_DEVOPS_ALICE" }
 ```
 
 [Connect](access.md#connect-accounts-to-people) `usr:profile:azure-devops-ops:alice` to
-Alice. She must be able to read everything on the list: one entry that she cannot read
-costs her the whole source. Use one source for each group of people with the same rights.
+Alice. She can find only entries that her token can read in full.
