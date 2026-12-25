@@ -428,6 +428,16 @@ class GitHub(Connector[Settings, Scope]):
                 commit = self.tree.head(repo, item) if read_files else None
                 files = list(self.tree.files(repo, item, commit))
                 current = {ref.root for ref in files}
+                # Confirm missing paths before a file refresh can exhaust the request budget.
+                gone = [
+                    root
+                    for root in self.known
+                    if root.startswith(file_prefix) and root not in current
+                ]
+                if gone:
+                    repo.verify(self.client)
+                    for root in gone:
+                        yield from hand(Delete(root_id=root, source_revision=commit or "empty"))
                 repository_revision = hashlib.sha256(
                     json.dumps(
                         [
@@ -513,10 +523,8 @@ class GitHub(Connector[Settings, Scope]):
                         repo.verify(self.client)
                         for prepared in acquired:
                             yield from hand(prepared)
-                    repo.verify(self.client)
-                    for root in list(self.known):
-                        if root.startswith(file_prefix) and root not in current:
-                            yield from hand(Delete(root_id=root, source_revision=commit or "empty"))
+                    if not gone:
+                        repo.verify(self.client)
                     place.file = 0
             place.commit = commit
             state.observed.add(item.id)

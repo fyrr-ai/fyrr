@@ -289,7 +289,10 @@ def test_files_that_leave_no_revision_do_not_keep_a_run_from_the_others(github, 
         start(100)
         with pytest.raises(ValueError, match="github_rate_wait_budget"):
             index.sync()
-    assert [change["sections"][0]["text"] for change in index.published.values()] == ["New."]
+        assert all(row["metadata"]["title"] != "old.md" for row in index.published.values())
+    assert [change["sections"][0]["text"] for change in index.published.values()] == [
+        "new.md\n\nNew."
+    ]
 
 
 def test_a_worker_that_is_killed_before_it_has_eight_files_gets_on(github, index, monkeypatch):

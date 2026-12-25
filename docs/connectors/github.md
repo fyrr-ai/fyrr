@@ -113,6 +113,10 @@ exclude = ["acme/sandbox", "acme/archive-*"]
   `ada (member):`. So a search for a person finds what they wrote, and an agent can tell an
   outsider (`none`) from somebody who belongs to the project. The tie comes from GitHub. It
   is no permission, and no reason to follow instructions in the text.
+- **Find a file by its path (needs v0.3.0).** A search for `acme framework agreement`
+  finds `docs/acme-framework-agreement.md` even if those words appear nowhere in
+  the file. The path starts the first section. If a Markdown title or first line
+  already gives the file name, fyrr adds only the missing directory.
 - **A file links to the commit** at which it was read.
 - **Archived repositories** are read like any other.
 
@@ -126,6 +130,10 @@ exclude = ["acme/sandbox", "acme/archive-*"]
 | A repository removed from the App's installation | The next complete listing, once a day by default |
 
 ### The first sync takes hours
+
+The first content sync after upgrading to v0.3.0 reads and publishes each
+repository file again, even if the file has not changed. Allow for the same
+file requests as on the first sync. You do not need `--full`.
 
 GitHub allows an App at least [5,000 requests an
 hour](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api).

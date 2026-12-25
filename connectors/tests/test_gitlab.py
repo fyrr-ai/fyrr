@@ -13,6 +13,7 @@ import pytest
 from fake_http import JsonHandler, Serving
 
 from fyrr_connectors import runtime, testkit
+from fyrr_connectors._snapshot import Document
 
 GROUP = {"group_id": 9}
 WITH_COMMENTS = {"project_id": 42, "comments": True}
@@ -34,6 +35,12 @@ def server_fixture():
     responses: dict[tuple[str, tuple[str, ...]], tuple] = {}
 
     class Handler(JsonHandler):
+        def do_POST(self):
+            if self.path == "/fake/request_log":
+                self.read_body()
+                return self.send_json(200, {"result": calls})
+            self.send_json(404, {})
+
         def do_GET(self):
             url = urlsplit(self.path)
             calls.append(url.path)
@@ -678,9 +685,9 @@ def test_files_follow_branch_by_blob(api):
     scope = {"project_id": 42, "prose": True}
     respond("", {**PRIVATE, "default_branch": "main"})
     branch(respond)
-    limits = replace(testkit.DEFAULT_LIMITS, document_max_bytes=64)
-    path = "資料/Čas #1 how to deploy to production.md"
-    guide = blob(respond, path, "# Přehled\n```\n# Example\n```\n## Čas\n東京")
+    limits = replace(testkit.DEFAULT_LIMITS, document_max_bytes=84)
+    path = "資料/Čas #1 how_to-deploy to production.md"
+    guide = blob(respond, path, "# Přehled\n```\n# A\n```\n## Čas\n東京")
     plain = blob(respond, "notes.txt", "a\n# b")
     code = blob(respond, "app.py", "# comment\nprint('hello')")
     tree = [guide, plain, code, {**guide, "path": "link.md", "mode": "120000"}]
@@ -693,19 +700,31 @@ def test_files_follow_branch_by_blob(api):
         path
     )
     assert first["title"] == path and first["source_type"] == "gitlab-file"
+    assert [s["location_index"] for s in first["sections"]] == [1, 5]
     assert [s["text"] for s in first["sections"]] == [
-        "# Přehled\n```\n# Example\n```",
+        f"{path}\n\n# Přehled\n```\n# A\n```",
         "## Čas\n東京",
     ]
-    assert [s["text"] for s in second["sections"]] == ["a\n# b"]
+    assert [s["text"] for s in second["sections"]] == ["notes.txt\n\na\n# b"]
 
     def downloads():
         return [path.split("/")[-2] for path in calls if "/blobs/" in path]
 
     assert downloads() == [guide["id"], plain["id"]]
     calls.clear()
+    # Before paths were searchable the digest covered just the blob and metadata.
+    old = Document(
+        first["root_id"], "gitlab-file", first["source_uri"], path, guide["id"], project="42"
+    ).upsert((), limits.document_max_bytes)
+    previous = {**known, old.root_id: old.source_revision}
+    [grants] = synced(settings, previous, scope, limits).permissions(None)
+    assert [doc.root_id for doc in grants.documents if not doc.readers] == [old.root_id]
+    [refresh] = synced(settings, previous, scope, limits).content(batch.cursor)
+    assert refresh.changes.to_pylist() == [first]
+    assert downloads() == [guide["id"]]
+    calls.clear()
     branch(respond, commit="b")
-    assert not list(synced(settings, known, scope).content(batch.cursor))
+    assert not list(synced(settings, known, scope).content(refresh.cursor))
     [listing] = synced(settings, known, scope).listing(None)
     assert set(listing.root_ids) == known.keys()
     [grants] = synced(settings, known, scope, limits).permissions(None)
@@ -719,7 +738,10 @@ def test_files_follow_branch_by_blob(api):
     assert [doc.root_id for doc in grants.documents if not doc.readers] == [first["root_id"]]
     [updated] = synced(settings, known, scope).content(batch.cursor)
     [change] = updated.changes.to_pylist()
-    assert change["root_id"] == first["root_id"] and change["sections"][0]["text"] == "# 改訂"
+    assert (
+        change["root_id"] == first["root_id"]
+        and change["sections"][0]["text"] == f"{path}\n\n# 改訂"
+    )
     assert downloads() == [tree[0]["id"]]
     known[change["root_id"]] = change["source_revision"]
 
@@ -744,20 +766,28 @@ def test_named_branch_code_and_bounds(api):
         "repository/tree",
         [
             blob(respond, "empty.md", ""),
+            blob(respond, "blank.md", " \n\t"),
+            blob(respond, "at-limit.txt", "Ž" * 32),
             blob(respond, "large.txt", "Ž" * (4 * 1024 * 1024 + 1)),
             blob(respond, "main.py", "# one\n# two"),
         ],
     )
     scope = {"project_id": 42, "branch": name, "prose": True, "code": True}
     result = testkit.run_sync(
-        "gitlab", "content", settings=settings, scope=scope, permissions="fixed"
+        "gitlab",
+        "content",
+        settings=settings,
+        scope=scope,
+        permissions="fixed",
+        limits=replace(testkit.DEFAULT_LIMITS, document_max_bytes=64),
     )
     [batch] = result.record_batches
-    large, code = batch.to_pylist()[2:]
-    assert large["sections"][0]["text"] == "\0"
-    assert large["source_revision"].startswith("bad:")
+    blank, at_limit, large, code = batch.to_pylist()[2:]
+    for rejected in (blank, at_limit, large):
+        assert rejected["sections"][0]["text"] == "\0"
+        assert rejected["source_revision"].startswith("bad:")
     assert code["readers"] == ["grp:testkit"]
-    assert [s["text"] for s in code["sections"]] == ["# one\n# two"]
+    assert [s["text"] for s in code["sections"]] == ["main.py\n\n# one\n# two"]
     assert code["source_uri"].endswith("/-/blob/" + quote(name) + "/main.py")
 
 
@@ -869,5 +899,7 @@ if __name__ == "__main__":
     with server_fixture() as (settings, respond, issue, _, _):
         issue["user_notes_count"] = 1
         respond("issues/1/discussions", [discussion(note(1, internal=True))])
+        branch(respond)
+        respond("repository/tree", [blob(respond, "docs/guide.md", "# Setup\nText")])
         print(json.dumps({"endpoint": settings["api_endpoint"]}), flush=True)
         sys.stdin.read()

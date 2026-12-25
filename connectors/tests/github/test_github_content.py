@@ -272,10 +272,12 @@ def test_a_failed_blob_keeps_only_files_the_repository_confirms(github, index):
     }
 
 
-def test_changed_files_request_count(github, index):
+def test_changed_files_request_count(github, index, monkeypatch):
     files = {f"file-{number}.md": "Prose." for number in range(10)} | {"empty.md": ""}
     github.branch(1, files)
-    index.sync()
+    with monkeypatch.context() as old:
+        old.setattr(render, "FILE_FORMAT", "2")
+        index.sync()
     blobs = sum("/git/blobs/" in path for _, path, _ in github.requests)
     commits = sum(path.endswith("/commits") for _, path, _ in github.requests)
     verification = sum(path == "/repositories/1" for _, path, _ in github.requests)
@@ -289,6 +291,12 @@ def test_changed_files_request_count(github, index):
     # One commit, the latest, per changed file.
     pages = [params for _, path, params in github.requests if path.endswith("/commits")]
     assert {page["per_page"] for page in pages} == {"1"}
+
+    # The old file stamp triggers one refresh even at the same commit.
+    github.requests.clear()
+    assert len(index.sync()) == 10
+    assert index.sync() == {}
+    assert sum("/git/blobs/" in path for _, path, _ in github.requests) == 10
 
     # A push has only the files it changes read again. One during a run is for the next.
     github.requests.clear()
@@ -415,14 +423,26 @@ def test_markdown_headings_are_fitted(github, index):
             "a.md": "Intro.\n#\n# Ta\tb\x01c\n# Title\nEnd.",
             "title.md": "\n# Title\n\nBody\n",
             "text.markdown": "\n# Přehled\n\nText\n",
-            "blank.md": "\n",
+            "blank.md": "  \n\t",
+            "same-title.md": "\ufeff---\ntitle: Same Title\n---\nBody.",
+            "Guide_42.md": "Intro.\n# Guide 42 ###\nBody.",
+            "docs/První kroky.md": "docs/První kroky.md\nBody.",
+            "docs/Čas-plánu.md": "# Čas plánu\nBody.",
         },
     )
     changes = index.sync()
     for path, title, body in (("title.md", "Title", "Body"), ("text.markdown", "Přehled", "Text")):
         (section,) = index.published[file_root(path)]["sections"]
-        assert section["text"] == f"# {title}\n\n{body}"
+        prefix = "" if path == "title.md" else f"{path}\n\n"
+        assert section["text"] == f"{prefix}# {title}\n\n{body}"
         assert section["location"] == {"kind": "heading", "label": f"{title} (line 2)", "index": 2}
+    for path, first in (
+        ("same-title.md", "---\ntitle: Same Title\n---\nBody."),
+        ("Guide_42.md", "Intro."),
+        ("docs/První kroky.md", "docs/První kroky.md\nBody."),
+        ("docs/Čas-plánu.md", "docs\n\n# Čas plánu\nBody."),
+    ):
+        assert changes[file_root(path)]["sections"][0]["text"] == first
     assert changes[file_root("blank.md")]["op"] == "delete"
     labels = [s["location"]["label"] for s in index.published[file_root("a.md")]["sections"]]
     assert labels == ["a.md (line 1)", "Ta b c (line 3)", "Title (line 4)"]
@@ -443,13 +463,13 @@ def test_only_markdown_headings_outside_fenced_blocks_open_a_section(github, ind
         return [(s["location"]["label"], s["text"]) for s in published]
 
     assert sections("a.md") == [
-        ("a.md (line 1)", "Intro.\n```sh\n# not a heading\n```\n#hashtag\n####### seven"),
+        ("a.md (line 1)", "a.md\n\nIntro.\n```sh\n# not a heading\n```\n#hashtag\n####### seven"),
         ("Žluťoučký kůň ## (line 7)", "## Žluťoučký kůň ##\n~~~\n# fenced\n~~~\nText."),
         ("Last (line 12)", "# Last"),
     ]
     assert sections("b.MARKDOWN") == [("b.MARKDOWN (line 1)", "x"), ("B (line 2)", "# B")]
-    assert sections("c.py") == [("c.py (line 1)", code.rstrip("\n"))]
-    assert sections("d.txt") == [("d.txt (line 1)", "# T\nx")]
+    assert sections("c.py") == [("c.py (line 1)", "c.py\n\n" + code.rstrip("\n"))]
+    assert sections("d.txt") == [("d.txt (line 1)", "d.txt\n\n# T\nx")]
 
 
 def test_control_character_in_an_inline_comment_path_only_changes_the_label(github, index):
@@ -488,13 +508,12 @@ def valid_document_revisions(renderer):
     }
 
 
-# Produced by loading render.py of commit 34fa1eb (before this change) as a
-# temporary module and running valid_document_revisions against it. The
-# multibyte-title value was recomputed when comments gained an author line.
+# File revisions include the path in the first section. Conversation
+# revisions are independent of the file format.
 PINNED_REVISIONS = {
     "multibyte-title": "af2fe7a2717b636b2f3e39525c90b11e20175db1e9d14d6035080442146d606c",
-    "heading-trailing-spaces": "9a67d0a343ef77b29f13c2cf6e48b6bc252802a0716497c45f3be7aa113576d4",
-    "long-path-label": "6bfc44e1cb1e7169c3c874525b39a688f023ffcb59d1dc78b6434fcd4c7fa8a3",
+    "heading-trailing-spaces": "f08b981978771f45d77583458b169d5c0f2ad367261e08d60ab5435329e7c06e",
+    "long-path-label": "0e3b4c14f61eef3ad56225121e75ec9bfc750d734c72a644cc8bc37e0d4912d6",
 }
 
 

@@ -1,0 +1,52 @@
+storage = ["local"]
+
+[fixture]
+embedding = false
+documents = 0
+publish = false
+env = { FYRR_TEST_GITLAB = "test-token" }
+
+[fixture.fake]
+script = "test_gitlab.py"
+request_log = true
+source = """
+[[sources]]
+id = "gitlab"
+type = "gitlab"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+token = { env = "FYRR_TEST_GITLAB" }
+api_endpoint = "{endpoint}"
+[sources.scope]
+project_id = 42
+branch = "main"
+prose = true
+"""
+
+[[step]]
+name = "read repository files"
+run = ["writer", "sync", "gitlab", "--kind", "content"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "publish repository files"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+snapshot_parts = ["rows"]
+
+[[step]]
+name = "read unchanged content"
+run = ["writer", "sync", "gitlab", "--kind", "content"]
+want = 0
+snapshot = false
+
+[[expect]]
+match = '^read repository files \| report\[0\]: (.*"text_bytes": )27(.*"text_bytes": )27(.*) -> \1(?:42)\2(?:42)\3$'
+why = "The path and two newlines add 15 bytes to the content and total counts."
+
+[[expect]]
+match = '^publish repository files \| state\.rows\.gitlab/gitlab:project:42:file:[a-f0-9]+: \["sha256:[a-f0-9]+ d627b833b7ae"\] -> \["sha256:[a-f0-9]+ 64f37f272f2a"\]$'
+why = "The first section now starts with docs/guide.md, changing the text and revision."

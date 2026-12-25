@@ -82,9 +82,21 @@ issues and merge requests.
 - With `project_id`, a missing branch fails the scan. Check the name or remove
   the setting to use the default branch.
 
+### Documents
+
+Search for `acme framework agreement` to find `docs/acme-framework-agreement.md`
+even if those words appear nowhere in the file. The path starts the first section.
+If a Markdown title or first line already gives the file name, fyrr adds only
+the missing directory.
+
 Each file is one `gitlab-file` document. Its title is the path and its link opens
 the file on the branch. Markdown splits at headings outside code fences. Other
 files have one section. Empty files, symbolic links and submodules are skipped.
+
+The first content sync after upgrading to v0.3.0 republishes each repository
+file once without `--full`. With `permissions = "sync"`, run the content sync
+before the permissions sync, then commit. Readers need a permissions check
+for the new revision before they can see the file.
 
 Each scan lists the files at one commit per project, even after a force push.
 fyrr skips downloads for unchanged files it has indexed. It retries rejected
