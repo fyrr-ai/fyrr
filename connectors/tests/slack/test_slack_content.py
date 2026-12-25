@@ -290,9 +290,9 @@ def test_a_channel_named_by_id_lost_before_its_first_hand_over_is_published_and_
         list(slack_index.run(kind))
 
 
-@pytest.mark.parametrize("before", ["interrupted", "reordered", "both"])
+@pytest.mark.parametrize("before", ["interrupted", "reordered", "both", "packed"])
 def test_a_named_channel_without_documents_is_remembered_until_it_is_deleted(
-    slack, slack_index, before
+    slack, slack_index, before, monkeypatch
 ):
     """The last run stopped after its first batch, `include` was reordered, or both."""
     slack.channel("C002", "empty")
@@ -300,6 +300,16 @@ def test_a_named_channel_without_documents_is_remembered_until_it_is_deleted(
         slack.post(seconds=3600)
     slack_index.scope = {"include": ["C001", "C002"]}
     slack_index.limits = replace(slack_index.limits, max_rows=1)
+    if before == "packed":
+        import zlib
+        from functools import partial
+
+        monkeypatch.setattr(zlib, "compress", partial(zlib.compress, level=0))
+        slack.page_size = 100
+        slack.channels["C001"]["name"] = "room-main"
+        for n in range(298):
+            slack.channel(f"C{n:031}", f"room-{n}")
+        slack_index.scope["include"] = ["room-*", "C002"]
     if before != "interrupted":
         slack_index.sync()
         slack_index.scope["include"].reverse()
@@ -312,6 +322,14 @@ def test_a_named_channel_without_documents_is_remembered_until_it_is_deleted(
         slack_index.apply(first)
     del slack.channels["C002"]
     slack_index.sync()
+    if before == "packed":
+        assert '"packed"' in slack_index.cursor
+        # The deleted channel now has neither a cursor entry nor live roots.
+        slack.post(seconds=3600)
+        slack_index.sync()
+        slack_index.scope["include"].append("C000")
+        with pytest.raises(ApiError, match="slack_channel_gone"):
+            slack_index.sync()
     assert len(slack_index.revisions) == len(slack.messages["C001"])
 
 

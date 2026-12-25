@@ -71,6 +71,16 @@ class Channel:
         return cls.parse(body)
 
 
+def _named(scope):
+    return {
+        value
+        for value in scope.include
+        if re.fullmatch(r"[CG][A-Z0-9]{2,31}", value)
+        and value not in scope.exclude
+        and "*" not in scope.exclude
+    }
+
+
 def catalog(client, scope, known_ids, seen):
     """The channels in scope, and those that left it. `seen` holds the channels named by
     ID that earlier runs opened, and gets those this one opens. Slack answers alike for a
@@ -86,13 +96,7 @@ def catalog(client, scope, known_ids, seen):
             item = Channel.parse(body)
             listed[item.id] = item
     candidates = {key for key, value in listed.items() if scope.matches(value)} | set(known_ids)
-    named = {
-        value
-        for value in scope.include
-        if re.fullmatch(r"[CG][A-Z0-9]{2,31}", value)
-        and value not in scope.exclude
-        and "*" not in scope.exclude
-    }
+    named = _named(scope)
     candidates |= named
     seen &= named
     found, gone = {}, set()
@@ -122,6 +126,11 @@ def decode_seen(text, workspace):
     """The channels `encode_seen` wrote for this workspace."""
     owner, *seen = text.split(":")
     return set(seen) if owner == workspace else set()
+
+
+def _seen_tag(note):
+    """Eight bytes for the workspace and the sorted IDs it opened."""
+    return hashlib.sha256(note.encode()).digest()[:8]
 
 
 @dataclass
@@ -197,6 +206,14 @@ class Cursor:
                 count, text = text[1:].split(":", 1)
                 if not re.fullmatch("[0-9]{1,3}", count) or int(count) > MAX_CHANNELS:
                     raise ValueError
+                if text.startswith("S"):
+                    tag, text = text[1:].split(":", 1)
+                    digest = base64.b85decode(tag)
+                    if len(digest) != 8:
+                        raise ValueError
+                    note = encode_seen(workspace, _named(scope))
+                    if digest == _seen_tag(note):
+                        result.seen = note
             if text.startswith("Z"):
                 stream = zlib.decompressobj()
                 raw = stream.decompress(base64.b85decode(text[1:]), 256 * 1024)
@@ -221,7 +238,7 @@ class Cursor:
                 or len(body["channels"]) > MAX_CHANNELS
             ):
                 raise ValueError
-            result.seen = body.get("seen", "")
+            result.seen = body.get("seen", result.seen)
             if body["scope"] not in (fingerprint, former):
                 return result
             result.after, result.early = after, early
@@ -302,6 +319,10 @@ class Cursor:
             result = prefix + "Z" + base64.b85encode(zlib.compress(raw)).decode()
             if len(result) <= MAX_CURSOR_BYTES:
                 return result
+            if seen:
+                # The full list did not fit. Both fallbacks have room for a
+                # 12-byte tag, restored only for the same workspace and IDs.
+                prefix += "S" + base64.b85encode(_seen_tag(seen)).decode() + ":"
         body = {"v": 1, "scope": self.scope, "after": self.after, "packed": _pack(self.channels)}
         body["early"] = self.early
         result = prefix + json.dumps(body, separators=(",", ":"))

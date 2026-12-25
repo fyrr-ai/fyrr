@@ -134,7 +134,7 @@ def test_300_independent_channel_frontiers_fit_even_without_compression(width):
 
     randomizer = random.Random(300)
     scope = Scope.parse({"include": ["*"]})
-    cursor = Cursor.decode(None, scope)
+    cursor = Cursor.decode(None, scope, "T001")
     for n in range(300):
         key = "CG"[n % 2] + "".join(
             randomizer.choices(string.ascii_uppercase + string.digits, k=width - 1)
@@ -158,7 +158,7 @@ def test_300_independent_channel_frontiers_fit_even_without_compression(width):
     cursor.early = cursor.after = key
     encoded = cursor.encode()
     assert len(encoded.encode()) <= 16384
-    resumed = Cursor.decode(encoded, scope)
+    resumed = Cursor.decode(encoded, scope, "T001")
     assert encoded.startswith("U100:")
     assert resumed.after == resumed.early == key
     assert resumed.channels.keys() == cursor.channels.keys()
@@ -177,4 +177,12 @@ def test_300_independent_channel_frontiers_fit_even_without_compression(width):
         if width == 11:
             assert (new.step, new.start, new.sweeps) == (old.step, old.start, old.sweeps)
     with pytest.raises(ValueError, match="slack_cursor_invalid"):
-        Cursor.decode(encoded[:-10], scope)
+        Cursor.decode(encoded[:-10], scope, "T001")
+    # Even all 63 IDs beside a glob must fit when none has a live entry.
+    ids = {f"C{n:031}" for n in range(63)}
+    scope = Scope.parse({"include": ["room-*", *sorted(ids)]})
+    cursor.seen = encode_seen("T001", ids)
+    encoded = cursor.encode()
+    assert len(encoded.encode()) <= 16384
+    assert Cursor.decode(encoded, scope, "T001").seen == cursor.seen
+    assert not Cursor.decode(encoded, scope, "T002").seen
