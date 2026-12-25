@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 struct FolderRecovery {
     root: crate::folder::Root,
     marker: PathBuf,
+    pending: PathBuf,
     scanned: std::sync::Mutex<Option<Instant>>,
 }
 
@@ -38,14 +39,16 @@ impl FolderRecovery {
         }) {
             *scanned = None;
             let _ = std::fs::File::create_new(&self.marker);
+        } else if report.is_some_and(crate::sync::PreparedReport::failed) {
+            // Only sync_busy. Never clear a previous failure on contention.
+            let _ = std::fs::remove_file(&self.pending);
         } else if let Some(report) = report
-            && !report.failed()
             && report.kinds.iter().flatten().any(|k| {
                 k.kind == fyrr_core::connector::SyncKind::Content
                     && k.stats.is_some()
                     && k.skipped.is_none()
             })
-            && self.marker.exists()
+            && (self.marker.exists() || self.pending.exists())
         {
             scanned.get_or_insert_with(Instant::now);
         }
@@ -58,10 +61,9 @@ impl namespace::Observer for FolderRecovery {
             .scanned
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if scanned.is_some_and(|at| at <= began)
-            && self.root.readable()
-            && std::fs::remove_file(&self.marker).is_ok()
-        {
+        if scanned.is_some_and(|at| at <= began) && self.root.readable() {
+            let _ = std::fs::remove_file(&self.pending);
+            let _ = std::fs::remove_file(&self.marker);
             *scanned = None;
         }
     }
@@ -91,6 +93,7 @@ pub(crate) async fn run(
         Arc::new(FolderRecovery {
             root: (*root).clone(),
             marker: path.with_extension("failed"),
+            pending: path.with_extension("pending"),
             scanned: Default::default(),
         })
     });

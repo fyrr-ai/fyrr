@@ -197,17 +197,29 @@ impl ServerHandler for McpService {
                 None,
             ));
         }
-        if self
-            .folder_failure
-            .as_ref()
-            .is_some_and(|path| path.try_exists().unwrap_or(true))
-        {
-            return tool_response(CallToolResult::structured_error(json!(ToolError {
-                code: StorageUnavailable.mcp_code(),
-                message: "Folder scan failed. Check folder permissions and worker errors on stderr. Indexing will retry.".into(),
-                retryable: true,
-                member: None,
-            })));
+        if let Some(failure) = &self.folder_failure {
+            // A warm reader may open before the new worker has even started.
+            // Wait briefly for its verdict without delaying initialization.
+            let pending = failure.with_extension("pending");
+            let until = Instant::now() + Duration::from_secs(3);
+            loop {
+                let checking = pending.try_exists().unwrap_or(true);
+                if failure.try_exists().unwrap_or(true) {
+                    return tool_response(CallToolResult::structured_error(json!(ToolError {
+                        code: StorageUnavailable.mcp_code(),
+                        message: "Folder scan failed. Check folder permissions and worker errors on stderr. Indexing will retry.".into(),
+                        retryable: true,
+                        member: None,
+                    })));
+                }
+                if !checking {
+                    break;
+                }
+                if Instant::now() >= until {
+                    return tool_response(tool_error(PublicationUnavailable, None));
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
         }
         // The folder writer can have cleared a failure while this reader
         // still has the preceding publication. Check after the marker read.

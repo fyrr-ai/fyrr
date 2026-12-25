@@ -2336,7 +2336,17 @@ async fn tools_mcp_follows_a_private_folder_on_storage() {
     fs::create_dir(&fresh).unwrap();
     for root in [&fresh, &notes] {
         let mut client = Mcp::spawn(command(root).env("VIRTUAL_ENV", home.join("missing")), None);
-        wait_failed(&mut client);
+        if root == &notes {
+            let first = client.call("search", json!({"query":"restored"}));
+            assert!(
+                first["structuredContent"]["message"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("scan failed")),
+                "{first}"
+            );
+        } else {
+            wait_failed(&mut client);
+        }
         let refused = fetch_note(&mut client);
         assert!(
             refused["structuredContent"]["message"]

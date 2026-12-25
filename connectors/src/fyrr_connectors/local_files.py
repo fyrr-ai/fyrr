@@ -11,6 +11,7 @@ import subprocess
 import sys
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -356,7 +357,7 @@ def _walk(
     base: Path,
     skip_dir: Callable[[tuple[str, ...]], bool] | None = None,
     *,
-    personal: str = "",
+    personal: tuple[Path, int] | None = None,
 ) -> Iterator[Path]:
     """The regular files beneath `base`, in name order, a directory's own files
     before its subdirectories. Links are not followed, not even a directory
@@ -371,8 +372,8 @@ def _walk(
         directory, rel_parts = stack.pop()
         try:
             flags = os.O_RDONLY | os.O_DIRECTORY
-            if personal and directory is base:
-                handle = _personal_root(directory, personal)
+            if personal:
+                handle = _local_probe._open(str(directory), flags, root=personal)
             else:
                 handle = os.open(directory, flags if directory is base else flags | os.O_NOFOLLOW)
         except OSError as error:
@@ -428,10 +429,26 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
     Settings = LocalFilesSettings
     Scope = LocalFilesScope
 
-    def _files(self) -> Iterator[tuple[str, Path]]:
+    @contextmanager
+    def _scan_root(self) -> Iterator[tuple[Path, int] | None]:
+        expected = self.context.settings.personal_folder
+        if not expected:
+            yield None
+            return
+        (directory,) = self.context.scope.paths
+        base = Path(directory)
+        try:
+            handle = _personal_root(base, expected)
+        except OSError as error:
+            raise ValueError("source_unavailable") from error
+        try:
+            yield base, handle
+        finally:
+            os.close(handle)
+
+    def _files(self, personal: tuple[Path, int] | None) -> Iterator[tuple[str, Path]]:
         scope = self.context.scope
         assert isinstance(scope, LocalFilesScope)
-        personal = self.context.settings.personal_folder
         excludes = _compile_excludes(
             [pattern.casefold() for pattern in scope.exclude] if personal else scope.exclude
         )
@@ -488,6 +505,8 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
         empty root may hold others: `empty` are the roots empty before the walk, and
         an ID that names no other root may be of any of them."""
         if not self.context.next_revisions:
+            if self.context.settings.personal_folder:
+                self._empty_roots()
             return
         # A disk can also go away during the walk, which then skips its files.
         empty = empty | self._empty_roots()
@@ -514,13 +533,17 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
 
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
         batcher = ContentBatcher(self.context.limits, max_rows=256)
-        changes = self._content(
-            cursor, batcher, skip_denied=bool(self.context.settings.personal_folder)
-        )
-        yield from _scan_batches(changes, batcher, cursor)
+        with self._scan_root() as anchor:
+            changes = self._content(cursor, batcher, skip_denied=anchor is not None, anchor=anchor)
+            yield from _scan_batches(changes, batcher, cursor)
 
     def _content(
-        self, cursor: str | None, batcher: ContentBatcher, *, skip_denied: bool
+        self,
+        cursor: str | None,
+        batcher: ContentBatcher,
+        *,
+        skip_denied: bool,
+        anchor: tuple[Path, int] | None = None,
     ) -> Iterator[ContentBatch]:
         if self.context.permissions not in ("fixed", "sync"):
             raise ValueError("fixed_readers_required")
@@ -565,9 +588,9 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
         # The IDs this walk found. Every other ID the revision view holds is
         # deleted, whatever form the roots gave it when it was written.
         found: set[str] = set()
-        empty = self._empty_roots()
+        empty = set() if anchor else self._empty_roots()
         page: list[tuple[str, Path]] = []
-        files = iter(self._files())
+        files = iter(self._files(anchor))
         while True:
             page.clear()
             for _ in range(width):
@@ -593,7 +616,8 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                         settings.metadata,
                         settings.markdown_sections,
                         readers,
-                        sync=skip_denied or self.context.permissions == "sync",
+                        sync=self.context.permissions == "sync",
+                        root=anchor,
                     )
                 except FileNotFoundError:
                     continue
@@ -667,11 +691,11 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
     def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
         def walk() -> Iterator[str]:
             found: set[str] = set()
-            empty = self._empty_roots()
-            for root, path in self._files():
-                if self.context.settings.personal_folder:
+            empty = set() if anchor else self._empty_roots()
+            for root, path in self._files(anchor):
+                if anchor:
                     try:
-                        os.close(_local_probe._open(str(path), os.O_RDONLY))
+                        os.close(_local_probe._open(str(path), os.O_RDONLY, root=anchor))
                     except (FileNotFoundError, PermissionError):
                         continue
                 found.add(root)
@@ -681,7 +705,8 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                 for _ in self._gone(found, empty):
                     pass
 
-        yield from self.listing_batches(cursor, walk(), lambda: True)
+        with self._scan_root() as anchor:
+            yield from self.listing_batches(cursor, walk(), lambda: True)
 
     def access(self) -> dict[str, Grant]:
         settings = self.context.settings

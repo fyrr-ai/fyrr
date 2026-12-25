@@ -17,7 +17,7 @@ const EXCLUDES: &str = ".git node_modules .venv target .env* *.env .ssh .gnupg \
 
 /// Publish only a complete file. The directory lock serializes setup, not serving.
 fn publish(path: &Path, contents: &str) -> io::Result<()> {
-    let temp = path.with_extension("tmp");
+    let temp = path.with_added_extension("tmp");
     let mut file = File::options()
         .write(true)
         .create(true)
@@ -58,7 +58,22 @@ impl Root {
     }
 }
 
-fn setup(root: &Root, home: &Path, include: bool) -> io::Result<(PathBuf, File, String)> {
+// Gate cached publications before another client can finish setup. A new
+// folder has no cached answer, so its first search can report indexing at once.
+fn elect(lock: &File, path: &Path) -> io::Result<bool> {
+    match lock.try_lock() {
+        Ok(()) => {
+            if fs::read_dir(path.with_file_name("index"))?.next().is_some() {
+                publish(&path.with_extension("pending"), "")?;
+            }
+            Ok(true)
+        }
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+fn setup(root: &Root, home: &Path, include: bool) -> io::Result<(PathBuf, File, String, bool)> {
     let folder = &root.path;
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -154,8 +169,9 @@ scope.exclude = {}
     if !root.readable() {
         publish(&path.with_extension("failed"), "")?;
     }
+    let elected = elect(&key_file, &path)?;
     directory.sync_all()?;
-    Ok((path, key_file, key))
+    Ok((path, key_file, key, elected))
 }
 
 #[allow(clippy::print_stderr, unsafe_code)]
@@ -175,7 +191,7 @@ pub fn run(folder: &Path, allow_broad: bool, include: bool) -> ExitCode {
         );
         return invalid;
     }
-    let Ok((path, key_file, key)) = setup(&folder, &home, include) else {
+    let Ok((path, key_file, key, elected)) = setup(&folder, &home, include) else {
         eprintln!(
             "error: check that your state directory is private and writable and its key is intact"
         );
@@ -195,7 +211,7 @@ pub fn run(folder: &Path, allow_broad: bool, include: bool) -> ExitCode {
     else {
         return ExitCode::from(exit::FAILURE);
     };
-    let result = runtime.block_on(session(&loaded, &path, key_file, &folder));
+    let result = runtime.block_on(session(&loaded, &path, key_file, &folder, elected));
     // Tokio stdin can still be waiting on a blocking read after a signal.
     runtime.shutdown_background();
     match result {
@@ -212,20 +228,17 @@ async fn session(
     path: &Path,
     lock: File,
     folder: &Root,
+    elected: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate())?;
     let stop = CancellationToken::new();
     let writer = async {
         // Only one session runs the connector. Another takes over on exit.
-        loop {
-            match lock.try_lock() {
-                Ok(()) => break,
-                Err(TryLockError::WouldBlock) => tokio::select! {
-                    () = stop.cancelled() => return Ok(()),
-                    () = tokio::time::sleep(Duration::from_millis(250)) => {}
-                },
-                Err(TryLockError::Error(error)) => return Err(error.into()),
+        while !elected && !elect(&lock, path)? {
+            tokio::select! {
+                () = stop.cancelled() => return Ok(()),
+                () = tokio::time::sleep(Duration::from_millis(250)) => {}
             }
         }
         crate::commit::create(&loaded.config).await?;
