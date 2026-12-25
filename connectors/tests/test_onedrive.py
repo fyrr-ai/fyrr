@@ -1,6 +1,8 @@
 """OneDrive folder membership and version checks through loopback Microsoft Graph."""
 
+import json
 import sys
+from contextlib import contextmanager
 from urllib.parse import urlsplit
 
 import pytest
@@ -30,9 +32,8 @@ FILE = {
 }
 
 
-@pytest.fixture
-def graph(monkeypatch):
-    monkeypatch.setenv("FYRR_TEST_ONEDRIVE", "synthetic")
+@contextmanager
+def graph_server():
     calls = []
     responses = {ITEM: FILE, CONTENT: BODY, CHILDREN: {"value": [FILE]}}
 
@@ -59,6 +60,19 @@ def graph(monkeypatch):
             self.send_json(200, responses[path])
 
     with Serving(Handler) as server:
+        yield server, responses, calls
+
+
+if __name__ == "__main__":
+    with graph_server() as (server, *_):
+        print(json.dumps({"endpoint": server.endpoint}), flush=True)
+        sys.stdin.read()
+
+
+@pytest.fixture
+def graph(monkeypatch):
+    monkeypatch.setenv("FYRR_TEST_ONEDRIVE", "synthetic")
+    with graph_server() as (server, responses, calls):
 
         def run(kind="content", scope=SCOPE):
             return testkit.run_sync(

@@ -767,11 +767,35 @@ mod providers {
                 );
             }
         }
+        let sync = "permissions = \"sync\"\nintervals = { permissions = \"1h\", members = \"1h\" }";
+        let fixed = "permissions = \"fixed\"\nreaders = [\"grp:x\"]";
+        let graph = r#"type = "onedrive"
+[sources.settings.app]
+tenant_id = "11111111-1111-4111-8111-111111111111"
+client_id = "22222222-2222-4222-8222-222222222222"
+client_secret = { env = "FYRR_GRAPH_SECRET" }
+[sources.scope]
+drive_id = "docs"
+folder_id = "guides""#;
+        for (mode, valid) in [(fixed, true), (sync, false)] {
+            let path = sandbox.input(
+                "fyrr.toml",
+                &config_with(&format!("\n[[sources]]\nid = \"x\"\n{mode}\n{graph}\n")),
+            );
+            let config = config_arg(&path);
+            let output = fyrr(&["--config", &config, "config", "check", "--no-env"], false);
+            let (_, stderr) = text(&output);
+            assert_eq!(output.status.success(), valid, "{stderr}");
+            if !valid {
+                assert!(
+                    stderr.contains("settings.app: works only with permissions = \"fixed\""),
+                    "{stderr}"
+                );
+            }
+        }
         // A public connector gives one account, which a directory links to one person: it
         // says so to people who sign in, unless the source is `fixed` or reads as people.
         let oidc = "[identity.oidc]\nissuer = \"https://sso.example\"\naudience = \"fyrr\"\njwks_url = \"https://sso.example/certs\"\n";
-        let sync = "permissions = \"sync\"\nintervals = { permissions = \"1h\", members = \"1h\" }";
-        let fixed = "permissions = \"fixed\"\nreaders = [\"grp:x\"]";
         let web = "type = \"web\"\nsettings = { api_endpoint = \"https://example.com\" }\nscope = { paths = [\"/\"] }";
         let zendesk =
             "type = \"zendesk\"\nsettings = { api_endpoint = \"https://acme.zendesk.com\"";

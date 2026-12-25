@@ -11,7 +11,6 @@ from .._graph_access import GraphSnapshot
 from .._html import text
 from .._profiles import Principal
 from .._snapshot import Document
-from .._snapshot_http import client
 from .config import Scope, Settings
 
 
@@ -100,9 +99,8 @@ class Teams(GraphSnapshot[Scope]):
 
     def documents(self) -> Iterator[Document]:
         scope = self.context.scope
-        settings = self.context.settings
         path = self._channel() + "/messages"
-        with client(settings.api_endpoint, settings.headers()) as api:
+        with self._client() as api:
             for post in pages(api, path, params={"$top": "50"}):
                 document = _message(post, scope)
                 if document is None:
@@ -116,9 +114,8 @@ class Teams(GraphSnapshot[Scope]):
 
     def _delegate(self, profile: Principal) -> Self:
         delegate = super()._delegate(profile)
-        settings = delegate.context.settings
         path = self._channel()
-        with client(settings.api_endpoint, settings.headers()) as api:
+        with delegate._client() as api:
             # An enabled account can still be a guest in the hosting tenant.
             me = api.get("/v1.0/me", params={"$select": "id,userType"})
             if (

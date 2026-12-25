@@ -5,7 +5,7 @@
 > - **Reads** the messages of one mail folder: subject and body.
 > - **Leaves out** drafts, hidden messages, messages marked private, personal or
 >   confidential, attachments, senders and recipients, and subfolders.
-> - **Needs** a Microsoft Graph token for the mailbox.
+> - **Needs** a Microsoft Graph token or [automatic renewal](#automatic-renewal-needs-v030).
 > - **Rights with `sync`** come from
 >   [reader profiles with Microsoft accounts](access.md#microsoft-accounts).
 > - **Tested** only against an imitation of the service, so start with test data
@@ -49,8 +49,18 @@ folder_id = "AAMkAA=="
   Restrict it in Exchange.
 - With `fixed`, everybody in `readers` finds every message, with the replies and forwarded
   mail quoted in it. Use a folder made for them.
-- The connector does not renew the token. Replace it before it expires, then restart the
-  writer.
+- Replace a pasted token before it expires and restart the writer.
+
+### Automatic renewal (needs v0.3.0)
+
+[App registration](README.md#microsoft-365-app-registration-needs-v030) requires
+`permissions = "fixed"`. The app does not check each reader's Microsoft rights.
+App-only renewal has not been tested against a real Microsoft tenant.
+
+Use the application permission
+[`Mail.Read`](https://learn.microsoft.com/en-us/graph/permissions-reference#mailread)
+with admin consent and restrict access to the intended mailbox in Exchange.
+`Mail.ReadBasic.All` omits message bodies.
 
 ## Documents
 

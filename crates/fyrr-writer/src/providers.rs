@@ -317,6 +317,38 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
     for (index, source) in config.sources.iter().enumerate() {
         let at = |field: &str| format!("sources[{index}].{field}");
         let sync = source.permissions == PermissionsMode::Sync;
+        if matches!(
+            source.provider.as_str(),
+            "sharepoint" | "onedrive" | "teams" | "outlook" | "outlook-calendar"
+        ) {
+            let app = source.settings.contains_key("app");
+            if app == source.settings.contains_key("access_token") {
+                issues.push(Issue::error(
+                    at("settings"),
+                    "set exactly one of access_token or app",
+                ));
+            }
+            if app && sync {
+                issues.push(Issue::error(
+                    at("settings.app"),
+                    "works only with permissions = \"fixed\"",
+                ));
+            }
+            let profiles = source.settings.get("profiles").and_then(Value::as_array);
+            if app && profiles.is_some_and(|p| !p.is_empty()) {
+                issues.push(Issue::error(
+                    at("settings.profiles"),
+                    "cannot be used with app",
+                ));
+            }
+            let endpoint = source.settings.get("api_endpoint").and_then(Value::as_str);
+            if app && endpoint.is_some_and(|url| url != "https://graph.microsoft.com") {
+                issues.push(Issue::error(
+                    at("settings.api_endpoint"),
+                    "use the default Graph endpoint with app",
+                ));
+            }
+        }
         if source.provider == "google-drive" {
             // The rules of `GoogleDrive.__init__`, which no config schema can hold.
             let empty = |value: Option<&Value>| match value {

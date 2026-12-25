@@ -38,7 +38,9 @@ owner_id = "11111111-1111-4111-8111-111111111111"
 section_id = "1-11111111-1111-4111-8111-111111111111"
 ```
 
-The connector does not renew the token: replace it before it expires.
+[Microsoft ended app-only access to OneNote](https://learn.microsoft.com/en-us/graph/integrate-with-onenote)
+on 31 March 2025. Use a delegated token even with `fixed`. Replace it before
+it expires and restart the writer.
 
 ## Documents
 

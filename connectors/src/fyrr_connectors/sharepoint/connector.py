@@ -11,7 +11,6 @@ from .._graph_access import GraphSnapshot
 from .._html import text
 from .._http import entries
 from .._snapshot import Document
-from .._snapshot_http import client
 from ..onedrive.connector import _Document as VersionedDocument
 from ..onedrive.connector import folder_files
 from .config import GUID, Scope, Settings
@@ -134,9 +133,8 @@ class SharePoint(GraphSnapshot[Scope]):
         library = self.context.scope.library
         if library and library.include_documents:
             require_documents()
-        settings = self.context.settings
         base = f"/v1.0/sites/{site}"
-        with client(settings.api_endpoint, settings.headers()) as api:
+        with self._client() as api:
             info = api.get(base, params={"$select": "id,webUrl"})
             if (
                 not isinstance(info, dict)

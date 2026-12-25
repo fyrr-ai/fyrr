@@ -12,7 +12,6 @@ from .._files import FORMATS, file_text, require_documents
 from .._graph import pages
 from .._graph_access import GraphSnapshot
 from .._snapshot import Document
-from .._snapshot_http import client
 from ..arrow import Upsert
 from .config import GRAPH_ID, Scope, Settings, canonical_drive_id
 
@@ -89,12 +88,16 @@ def _file(item, scope: Scope) -> _File | None:
     return _File(identity, name, size, etag, url, updated, malware)
 
 
-def _read(api, session, url, retry, size, limit, *, redirect=False):
+def _read(api, path, retry, size, limit, *, anonymous=None):
     """The bytes of a file listed with `size`, or None when they are over `limit`."""
-    api.pages += 1
-    if api.pages > _http.MAX_PAGES:
-        raise ValueError("invalid_page")
-    with _http.response(session, "GET", url) as response:
+    if anonymous is None:
+        opened = api.response("GET", path, retry)
+    else:
+        api.pages += 1
+        if api.pages > _http.MAX_PAGES:
+            raise ValueError("invalid_page")
+        opened = _http.response(anonymous, "GET", path)
+    with opened as response:
         if response.status_code == 200:
             try:
                 data = _http.read_body(response, limit, OverflowError())
@@ -106,7 +109,7 @@ def _read(api, session, url, retry, size, limit, *, redirect=False):
             if not chunked and "Content-Length" not in headers and len(data) != size:
                 raise ValueError("onedrive_size_mismatch")
             return data
-        if not redirect or response.status_code != 302:
+        if anonymous is not None or response.status_code != 302:
             return _http.json_response(response, retry, ValueError, _http.MAX_RESPONSE)
         location = response.headers.get("Location", "")
     if not _DOWNLOAD.fullmatch(location):
@@ -114,12 +117,12 @@ def _read(api, session, url, retry, size, limit, *, redirect=False):
     # Never send Graph credentials, cookies or .netrc credentials to a signed URL.
     with _http.session() as anonymous:
         anonymous.auth = lambda request: request
-        return _read(api, anonymous, location, retry, size, limit)
+        return _read(api, location, retry, size, limit, anonymous=anonymous)
 
 
 @_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
 def _fetch(api, path, size, limit, *, _retry):
-    return _read(api, api.session, api.origin + path, _retry, size, limit, redirect=True)
+    return _read(api, path, _retry, size, limit)
 
 
 @dataclass(frozen=True)
@@ -174,8 +177,7 @@ class OneDrive(GraphSnapshot[Scope]):
         scope = self.context.scope
         if scope.include_documents:
             require_documents()
-        settings = self.context.settings
-        with client(settings.api_endpoint, settings.headers()) as api:
+        with self._client() as api:
             limit = self.context.limits.document_max_bytes
             for file, text in folder_files(api, scope, limit, self._listed):
                 yield _Document(

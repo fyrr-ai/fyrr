@@ -11,7 +11,6 @@ from .._graph import pages
 from .._graph_access import GraphSnapshot
 from .._html import text
 from .._snapshot import Document
-from .._snapshot_http import client
 from ..arrow import Upsert
 from .config import MAIL_ID, Scope, Settings
 
@@ -113,10 +112,9 @@ class Outlook(GraphSnapshot[Scope]):
 
     def documents(self) -> Iterator[Document]:
         scope = self.context.scope
-        settings = self.context.settings
         mailbox = scope.mailbox_id.lower()
         path = f"/v1.0/users/{mailbox}/mailFolders/{quote(scope.folder_id, safe='')}"
-        with client(settings.api_endpoint, {**settings.headers(), "Prefer": _PREFER}) as api:
+        with self._client(Prefer=_PREFER) as api:
             folder = api.get(path, params={"$select": "id,isHidden"})
             if (
                 not isinstance(folder, dict)

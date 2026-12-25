@@ -185,6 +185,34 @@ supports `fixed`.
 | [RSS and Atom](rss.md) | `rss` | Current items of one public feed | Public | Daily |
 | [Web](web.md) | `web` | The public HTML pages you select on one site | Public | Daily |
 
+## Microsoft 365 app registration (needs v0.3.0)
+
+To run SharePoint, OneDrive, Teams, Outlook or Outlook Calendar unattended, use a
+[Microsoft Entra app](https://learn.microsoft.com/en-us/graph/auth-v2-service).
+The writer gets a Graph token and renews it before it expires, even during a scan.
+App-only renewal has not been tested against a real Microsoft tenant.
+
+1. Choose `permissions = "fixed"`. Every listed reader can see everything the
+   source indexes. The app does not check each person's Microsoft rights.
+   For `sync`, keep using [delegated tokens](access.md#microsoft-accounts).
+2. Register the app in the tenant that owns the data. Grant only the application
+   permission on the connector's page and obtain the required consent.
+3. Put the client secret **value** in the writer's `FYRR_GRAPH_SECRET` environment
+   variable. Replace the source's `[sources.settings]` and `access_token` with
+   this table, using the directory and application IDs from the registration.
+
+   ```toml
+   [sources.settings.app]
+   tenant_id = "11111111-1111-4111-8111-111111111111"
+   client_id = "22222222-2222-4222-8222-222222222222"
+   client_secret = { env = "FYRR_GRAPH_SECRET" }
+   ```
+
+Keep the default Graph endpoint. The writer must reach `login.microsoftonline.com`
+and `graph.microsoft.com`. Rotate the secret before it expires and restart the
+writer. If Microsoft refuses the secret, check its value and expiry. For a
+permission error, check the grant on the selected resource and admin consent.
+
 ## What every connector does
 
 A connector's page tells you only what is special about it. The rest is the same

@@ -214,6 +214,8 @@ google_drive_shared_with_me_requires_fixed_permissions
 graph_next_link_invalid
 graph_profile_mismatch
 graph_response_invalid
+graph_token_invalid
+graph_token_refused
 guru_card_invalid
 guru_card_mismatch
 guru_collection_mismatch

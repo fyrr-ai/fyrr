@@ -4,10 +4,11 @@ from typing import Self
 from urllib.parse import urlsplit
 
 from ._delegated import DelegatedSnapshot
+from ._graph import App, AppToken
 from ._graph import Settings as GraphSettings
 from ._profiles import Principal, profiles
 from .config import ConfigError, Secret, secret, setting
-from .connector import ScopeT
+from .connector import ScopeT, SourceContext
 
 
 class Profile(Principal):
@@ -18,7 +19,7 @@ class Profile(Principal):
     access_token: Secret = secret(description="Delegated Graph token for this user")
 
 
-class Settings(GraphSettings):
+class TokenSettings(GraphSettings):
     profiles: list[Profile] = profiles()
 
     def __post_init__(self):
@@ -33,13 +34,41 @@ class Settings(GraphSettings):
             raise ConfigError("settings.profiles", "use a dedicated token for each account")
 
 
-class GraphSnapshot(DelegatedSnapshot[Settings, ScopeT]):
-    def _delegate(self, profile: Principal) -> Self:
+class Settings(TokenSettings):
+    access_token: Secret | None = secret(
+        description="Microsoft Graph OAuth access token", required=False
+    )
+    app: App | None = setting(description="Microsoft Entra app for fixed readers", default=None)
+
+    def __post_init__(self):
+        super().__post_init__()
+        if (self.access_token is None) == (self.app is None):
+            raise ConfigError("settings", "set exactly one of access_token or app")
+        if self.app and self.profiles:
+            raise ConfigError("settings.profiles", "cannot be used with app")
+        if self.app and self.api_endpoint != "https://graph.microsoft.com":
+            raise ConfigError("settings.api_endpoint", "use the default Graph endpoint with app")
+
+
+class GraphSnapshot(DelegatedSnapshot[TokenSettings, ScopeT]):
+    def __init__(self, context: SourceContext[TokenSettings, ScopeT]):
+        super().__init__(context)
+        settings = context.settings
+        self._token = None
+        if isinstance(settings, Settings) and settings.app:
+            if context.permissions != "fixed":
+                raise ConfigError("settings.app", 'works only with permissions = "fixed"')
+            self._token = AppToken(settings.app)
+
+    def _client(self, **headers):
         from ._snapshot_http import client
 
+        settings = self.context.settings
+        return client(settings.api_endpoint, settings.headers() | headers, token=self._token)
+
+    def _delegate(self, profile: Principal) -> Self:
         delegate = super()._delegate(profile)
-        settings = delegate.context.settings
-        with client(settings.api_endpoint, settings.headers()) as api:
+        with delegate._client() as api:
             info = api.get("/v1.0/me", params={"$select": "id,accountEnabled"})
             if (
                 not isinstance(info, dict)

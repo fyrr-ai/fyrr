@@ -4,7 +4,7 @@
 >
 > - **Reads** the posts and replies of one Teams channel.
 > - **Leaves out** chats, system messages, attachments, images and reactions.
-> - **Needs** a Microsoft Graph token.
+> - **Needs** a Microsoft Graph token or [automatic renewal](#automatic-renewal-needs-v030).
 > - **Rights with `sync`** come from
 >   [reader profiles with Microsoft accounts](access.md#microsoft-accounts).
 > - **Tested** only against an imitation of the service, so start with test data
@@ -41,7 +41,21 @@ channel_id = "19:abc@thread.tacv2"
 
 - With `fixed`, check a private or shared channel first: everybody in `readers` finds its
   whole history.
-- The connector does not renew the token: replace it before it expires.
+- Replace a pasted token before it expires and restart the writer.
+
+### Automatic renewal (needs v0.3.0)
+
+[App registration](README.md#microsoft-365-app-registration-needs-v030) requires
+`permissions = "fixed"`. The app does not check each reader's Microsoft rights.
+App-only renewal has not been tested against a real Microsoft tenant.
+
+For chosen teams, request
+[`ChannelMessage.Read.Group`](https://learn.microsoft.com/en-us/graph/api/channel-list-messages)
+in the Teams app manifest and obtain resource-specific consent when installing it
+in each team. To read channel messages across all teams, Microsoft requires a
+tenant administrator to grant the application permission
+[`ChannelMessage.Read.All`](https://learn.microsoft.com/en-us/graph/permissions-reference#channelmessagereadall).
+Check any additional protected API approval requirements before deployment.
 
 ## Documents
 
