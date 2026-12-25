@@ -2077,3 +2077,345 @@ async fn tools_fuzzy_checks_follow_the_grant_on_storage() {
     assert!(output.status.success(), "{stdout}\n{stderr}");
     assert!(stdout.contains("1 passed; 0 failed"), "{stdout}");
 }
+
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn tools_mcp_follows_a_private_folder_on_storage() {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::time::Duration;
+
+    let sandbox = common::Sandbox::new("folder");
+    let home = sandbox.output().join("home");
+    let notes = home.join("mé poznámky");
+    fs::create_dir(&notes).unwrap();
+    for dir in [".git", "node_modules", ".venv", "target"] {
+        fs::create_dir(notes.join(dir)).unwrap();
+        fs::write(notes.join(dir).join("hidden.md"), "excluded").unwrap();
+    }
+    let keys = [
+        ".env",
+        ".env.local",
+        ".ENV",
+        "A.PEM",
+        "id_ed25519",
+        "private.pem",
+        "secret.key",
+    ];
+    for file in keys {
+        fs::write(notes.join(file), "excluded").unwrap();
+    }
+    let outside = sandbox.input("outside.md", "excluded");
+    symlink(outside, notes.join("link.md")).unwrap();
+    let command = |root: &Path| {
+        let mut cmd = common::fyrr();
+        cmd.arg("mcp")
+            .arg(root)
+            .env("HOME", &home)
+            .env_remove("XDG_STATE_HOME");
+        cmd
+    };
+    let open = |log: Option<&Path>| Mcp::spawn(&mut command(&notes), log);
+    let chmod = |path: &std::path::Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let blocked = notes.join("blocked");
+    let alpha = notes.join("alpha.md");
+    fs::create_dir(&blocked).unwrap();
+    fs::write(blocked.join("private.md"), "private").unwrap();
+    fs::write(&alpha, "private").unwrap();
+    chmod(&blocked, 0);
+    chmod(&alpha, 0);
+    let denied = fs::File::open(&alpha).is_err();
+    let mut first = open(None);
+    first.send(json!({"jsonrpc":"2.0","id":"list","method":"tools/list"}));
+    let list = first.read();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "search"));
+    let pending = first.call("search", json!({"query":"hello"}));
+    let notice = &pending["structuredContent"];
+    assert_eq!(notice["retryable"], true);
+    assert!(notice["message"].as_str().unwrap().contains("indexing"));
+    let mut second = open(None);
+    let wait_failed = |client: &mut Mcp| {
+        wait_until(
+            "folder scan failure",
+            Duration::from_secs(30),
+            Duration::from_millis(250),
+            || {
+                let error = client.call("search", json!({"query":"outside"}));
+                let notice = &error["structuredContent"];
+                assert!(
+                    notice["hits"].as_array().is_none_or(Vec::is_empty),
+                    "{error}"
+                );
+                if notice["retryable"] == true
+                    && notice["message"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("scan failed"))
+                {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            },
+        );
+    };
+    if denied {
+        chmod(&notes, 0);
+        wait_failed(&mut second);
+        chmod(&notes, 0o700);
+    }
+    let note = notes.join("čaj.md");
+    let wait = |client: &mut Mcp, word: &str, count| {
+        wait_until(
+            "folder publication",
+            Duration::from_secs(90),
+            Duration::from_millis(250),
+            || {
+                let result = client.call("search", json!({"query": word}));
+                if result["structuredContent"]["hits"]
+                    .as_array()
+                    .is_some_and(|hits| hits.len() == count)
+                {
+                    Ok(())
+                } else {
+                    Err(result)
+                }
+            },
+        );
+    };
+    fs::write(&note, "hello světe").unwrap();
+    for client in [&mut first, &mut second] {
+        wait(client, "hello", 1);
+        let fetch = client.call("fetch", json!({"source_id":"folder","root_id":"čaj.md"}));
+        assert!(body(fetch).to_string().contains("světe"));
+        let excluded = client.call("search", json!({"query":"excluded"}));
+        assert_eq!(body(excluded)["hits"], json!([]));
+    }
+    if denied {
+        wait(&mut first, "private", 0);
+    }
+    let mut dirs = fs::read_dir(home.join(".local/state/fyrr/mcp")).unwrap();
+    let state = dirs.next().unwrap().unwrap().path();
+    assert!(dirs.next().is_none());
+    assert_eq!(
+        fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let key = fs::metadata(state.join("key")).unwrap();
+    assert_eq!(key.permissions().mode() & 0o777, 0o600);
+    first.finish(false);
+    fs::write(&note, "updated").unwrap();
+    wait(&mut second, "updated", 1);
+    chmod(&alpha, 0o600);
+    chmod(&blocked, 0o700);
+    let later = notes.join("later.md");
+    fs::write(&later, "private").unwrap();
+    wait(&mut second, "private", 3);
+    if denied {
+        chmod(&alpha, 0);
+        chmod(&blocked, 0);
+        fs::remove_file(&later).unwrap();
+        wait(&mut second, "private", 0);
+        let fetch = second.call(
+            "fetch",
+            json!({"documents":[
+                {"source_id":"folder","root_id":"alpha.md"},
+                {"source_id":"folder","root_id":"blocked/private.md"},
+                {"source_id":"folder","root_id":"later.md"}
+            ]}),
+        );
+        assert_eq!(body(fetch)["documents"], json!([]));
+        chmod(&blocked, 0o700);
+    }
+    // Leave the directory itself in place, with no excluded entries either.
+    for entry in fs::read_dir(&notes).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            fs::remove_dir_all(path).unwrap();
+        } else if path != note {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    let marker = state.join("folder.failed");
+    let fetch_note =
+        |client: &mut Mcp| client.call("fetch", json!({"source_id":"folder","root_id":"čaj.md"}));
+    let config = fyrr_core::config::load(&state.join("folder.toml")).unwrap();
+    let log = home.join("busy.log");
+    let open_busy = || {
+        let client = open(Some(&log));
+        wait_until(
+            "content lease contention",
+            Duration::from_secs(30),
+            Duration::from_millis(100),
+            || {
+                let text = fs::read_to_string(&log).unwrap();
+                text.contains("code=sync_busy").then_some(()).ok_or(text)
+            },
+        );
+        client
+    };
+    let wait_recovered = |client: &mut Mcp| {
+        // The first successful fetch after recovery must already see the deletion.
+        wait_until(
+            "recovered folder publication",
+            Duration::from_secs(90), // A killed writer can leave a 60-second lease.
+            Duration::from_millis(25),
+            || {
+                let fetched = fetch_note(client);
+                if fetched["isError"] == true {
+                    return Err(fetched);
+                }
+                assert_eq!(body(fetched)["documents"], json!([]));
+                Ok(())
+            },
+        );
+    };
+    // A connected standby must check the writer even between election ticks.
+    let mut standby = open(None);
+    wait(&mut standby, "updated", 1);
+    drop(second); // SIGKILL and reap the elected writer.
+    fs::remove_file(&note).unwrap();
+    wait_recovered(&mut standby);
+    fs::write(&note, "updated").unwrap();
+    wait(&mut standby, "updated", 1);
+    second = standby;
+
+    let python = home.join("stalled/bin/python");
+    fs::create_dir_all(python.parent().unwrap()).unwrap();
+    fs::write(&python, "#!/bin/sh\n: > \"$0.started\"\nexec sleep 30\n").unwrap();
+    chmod(&python, 0o755);
+    for kill in [true, false] {
+        second.finish(true);
+        // A healthy peer holding the cursor must not block a cached answer.
+        let lease = fyrr_writer::sync_lease::CursorLease::acquire(
+            &config.config,
+            "folder",
+            fyrr_core::connector::SyncKind::Content,
+        )
+        .await
+        .unwrap();
+        second = open_busy();
+        assert!(!marker.exists());
+        wait(&mut second, "updated", 1);
+        assert!(
+            body(fetch_note(&mut second))
+                .to_string()
+                .contains("updated")
+        );
+        second.finish(false);
+
+        // Keep the content lease busy across a shutdown that has to stop its
+        // worker. The same contention must now keep the cached note hidden.
+        let stalled = Mcp::spawn(
+            command(&notes).env("VIRTUAL_ENV", home.join("stalled")),
+            None,
+        );
+        wait_until(
+            "stalled folder worker",
+            Duration::from_secs(20),
+            Duration::from_millis(50),
+            || {
+                python
+                    .with_extension("started")
+                    .exists()
+                    .then_some(())
+                    .ok_or("not started")
+            },
+        );
+        fs::remove_file(python.with_extension("started")).unwrap();
+        if kill {
+            // Dropping the client sends SIGKILL and waits for the process.
+            drop(stalled);
+        } else {
+            stalled.finish(false);
+        }
+        fs::remove_file(&note).unwrap();
+        second = open_busy();
+        let refused = fetch_note(&mut second);
+        assert!(
+            refused["structuredContent"]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("scan failed")),
+            "{refused}"
+        );
+        lease.release().await.unwrap();
+        wait_recovered(&mut second);
+        fs::write(&note, "updated").unwrap();
+        wait(&mut second, "updated", 1);
+    }
+
+    if denied {
+        second.finish(false);
+        chmod(&note, 0);
+        chmod(&notes, 0);
+        second = open(None);
+        let refused = fetch_note(&mut second);
+        assert!(
+            refused["structuredContent"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("scan failed"),
+            "{refused}"
+        );
+        chmod(&notes, 0o700);
+        wait_recovered(&mut second);
+        chmod(&note, 0o600);
+        wait(&mut second, "updated", 1);
+    }
+    let original = home.join("original");
+    let other = home.join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("new.md"), "outside").unwrap();
+    fs::rename(&notes, &original).unwrap();
+    symlink(&other, &notes).unwrap();
+    wait_failed(&mut second);
+    fs::remove_file(&notes).unwrap();
+    fs::rename(&original, &notes).unwrap();
+    wait(&mut second, "updated", 1);
+    wait(&mut second, "outside", 0);
+
+    fs::remove_file(&note).unwrap();
+    wait(&mut second, "updated", 0);
+    second.finish(true);
+    let mut restarted = open(None);
+    wait(&mut restarted, "updated", 0);
+    let fetch = restarted.call("fetch", json!({"source_id":"folder","root_id":"čaj.md"}));
+    assert_eq!(body(fetch)["documents"], json!([]));
+    assert_eq!(
+        fs::metadata(state.join("key")).unwrap().modified().unwrap(),
+        key.modified().unwrap()
+    );
+    fs::write(&note, "restored").unwrap();
+    wait(&mut restarted, "restored", 1);
+    restarted.finish(false);
+
+    // A missing interpreter must surface both before the first publication
+    // and after an offline deletion in a previously indexed folder.
+    fs::remove_file(&note).unwrap();
+    let fresh = home.join("fresh");
+    fs::create_dir(&fresh).unwrap();
+    for root in [&fresh, &notes] {
+        let mut client = Mcp::spawn(command(root).env("VIRTUAL_ENV", home.join("missing")), None);
+        if root == &notes {
+            let first = client.call("search", json!({"query":"restored"}));
+            assert!(
+                first["structuredContent"]["message"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("scan failed")),
+                "{first}"
+            );
+        } else {
+            wait_failed(&mut client);
+        }
+        let refused = fetch_note(&mut client);
+        assert!(
+            refused["structuredContent"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("scan failed")
+        );
+        client.finish(false);
+    }
+}

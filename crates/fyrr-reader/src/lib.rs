@@ -47,6 +47,8 @@ pub use http::V1_ROUTES;
 /// Entry points of the fuzz targets in `fuzz/`; `cargo fuzz` alone builds them.
 #[cfg(fuzzing)]
 pub use http::fuzz as fuzzing;
+#[cfg(feature = "writer-support")]
+pub use serve::serve_folder;
 
 /// The repository root, read at run time: a path compiled into the test
 /// executable would tie it to one checkout.

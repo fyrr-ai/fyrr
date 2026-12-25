@@ -6,12 +6,68 @@ mod supervisor;
 
 use crate::{Result, WriterError};
 use fyrr_core::config::LoadedConfig;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// A successful scan only stages changes. Keep every folder session blocked
+/// until a later commit has drained them, including after a worker takeover.
+#[derive(Debug)]
+struct FolderRecovery {
+    root: crate::folder::Root,
+    marker: PathBuf,
+    pending: PathBuf,
+    scanned: std::sync::Mutex<Option<Instant>>,
+}
+
+impl FolderRecovery {
+    fn observe(&self, report: Option<&crate::sync::PreparedReport>) {
+        let mut scanned = self
+            .scanned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A busy lease means another scan owns the cursor. Every other
+        // failure, including a worker without a report, blocks cached reads.
+        if report.is_none_or(|r| {
+            r.error
+                .into_iter()
+                .chain(r.kinds.iter().flatten().filter_map(|k| k.error))
+                .any(|error| error != WriterError::SyncBusy)
+        }) {
+            *scanned = None;
+            let _ = std::fs::File::create_new(&self.marker);
+        } else if report.is_some_and(crate::sync::PreparedReport::failed) {
+            // Only sync_busy. Never clear a previous failure on contention.
+            let _ = std::fs::remove_file(&self.pending);
+        } else if let Some(report) = report
+            && report.kinds.iter().flatten().any(|k| {
+                k.kind == fyrr_core::connector::SyncKind::Content
+                    && k.stats.is_some()
+                    && k.skipped.is_none()
+            })
+            && (self.marker.exists() || self.pending.exists())
+        {
+            scanned.get_or_insert_with(Instant::now);
+        }
+    }
+}
+
+impl namespace::Observer for FolderRecovery {
+    fn committed(&self, began: Instant) {
+        let mut scanned = self
+            .scanned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if scanned.is_some_and(|at| at <= began) && self.root.readable() {
+            let _ = std::fs::remove_file(&self.pending);
+            let _ = std::fs::remove_file(&self.marker);
+            *scanned = None;
+        }
+    }
+}
 
 /// Workers have their existing independent process deadlines even during commits.
 #[allow(clippy::print_stderr)]
@@ -20,6 +76,7 @@ pub(crate) async fn run(
     path: &Path,
     jobs: usize,
     timeout: Duration,
+    client: Option<(tokio_util::sync::CancellationToken, &crate::folder::Root)>,
 ) -> Result<serde_json::Value> {
     if jobs == 0 || timeout.is_zero() {
         return Err(WriterError::ConfigInvalid);
@@ -32,10 +89,39 @@ pub(crate) async fn run(
     // The administration listener stops where `stop` is set.
     let stop_admin = tokio_util::sync::CancellationToken::new();
     let (requested, requested_admin) = (stop.clone(), stop_admin.clone());
+    let recovery = client.as_ref().map(|(_, root)| {
+        Arc::new(FolderRecovery {
+            root: (*root).clone(),
+            marker: path.with_extension("failed"),
+            pending: path.with_extension("pending"),
+            scanned: Default::default(),
+        })
+    });
+    let _session = if let Some(folder) = &recovery {
+        // Only the elected writer reaches here. A surviving marker means its
+        // predecessor may have left a cursor lease without reporting a scan.
+        let running = path.with_extension("running");
+        if running.exists() {
+            std::fs::rename(&running, &folder.marker)
+                .map_err(|_| WriterError::StorageUnavailable)?;
+        }
+        // Standby readers can detect our exit before the next election.
+        let session =
+            std::fs::File::create_new(running).map_err(|_| WriterError::StorageUnavailable)?;
+        session
+            .lock()
+            .map_err(|_| WriterError::StorageUnavailable)?;
+        Some(session)
+    } else {
+        None
+    };
+    let client_closed = client.map(|(closed, _)| closed);
     let shutdown = tokio::spawn(async move {
+        let client_closed = client_closed.unwrap_or_default();
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {},
             _ = term.recv() => {},
+            () = client_closed.cancelled() => {},
         }
         requested.store(true, Ordering::Release);
         requested_admin.cancel();
@@ -69,7 +155,7 @@ pub(crate) async fn run(
     } else {
         None
     };
-    let reads = config
+    let mut reads = config
         .writer
         .serve
         .metrics_listen
@@ -94,8 +180,48 @@ pub(crate) async fn run(
     let supervisor = supervised.map(|config| {
         let path = path.to_owned();
         let stopped = stop.clone();
+        let folder = recovery.clone();
         tokio::task::spawn_blocking(move || {
-            supervisor::run(&config, &path, jobs, timeout, &stopped, &heads, reads);
+            let running = supervisor::run(
+                &config,
+                &path,
+                jobs,
+                timeout,
+                &stopped,
+                &heads,
+                |i, report| {
+                    if let (Some(reads), Some(report)) = (&mut reads, report) {
+                        reads.observe(i, report, fyrr_core::clock::now());
+                    }
+                    if let Some(folder) = &folder {
+                        folder.observe(report);
+                    }
+                },
+            );
+            if let Some(folder) = &folder {
+                // Let the local scan release its lease. Record a missing report
+                // before dropping the worker so its leftover lease cannot be
+                // mistaken for healthy contention on restart.
+                let until = Instant::now() + Duration::from_secs(2);
+                for mut worker in running {
+                    let report = loop {
+                        match worker.poll() {
+                            Ok(None) if Instant::now() < until => {
+                                std::thread::sleep(crate::worker::POLL);
+                            }
+                            Ok(Some(outcome)) => {
+                                break outcome
+                                    .result_line()
+                                    .and_then(|line| crate::sync::prepared_report("folder", line));
+                            }
+                            _ => break None,
+                        }
+                    };
+                    folder.observe(report.as_ref());
+                }
+                // Every worker has now reported or been recorded as failed.
+                let _ = std::fs::remove_file(path.with_extension("running"));
+            }
         })
     });
     let mut timer = tokio::time::interval(period);
@@ -118,7 +244,7 @@ pub(crate) async fn run(
         stop: stop.clone(),
         stop_admin: stop_admin.clone(),
         park: park.clone(),
-        observer: None,
+        observer: recovery.map(|folder| folder as Arc<dyn namespace::Observer>),
         ticks: ticked,
         reports,
         timeout,

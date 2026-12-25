@@ -3,7 +3,7 @@ use crate::generation::GenerationState;
 use crate::mirror::IoSnapshot;
 use serde_json::{Value, json};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Readiness {
     pub(crate) ready: bool,
     pub(crate) vectorless: bool,

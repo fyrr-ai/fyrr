@@ -36,7 +36,7 @@ pub(crate) fn pools(threads: usize) -> Pools {
 }
 
 /// Whether this process currently has exactly one OS thread.
-fn single_threaded() -> bool {
+pub(crate) fn single_threaded() -> bool {
     let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
         return false;
     };

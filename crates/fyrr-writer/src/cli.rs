@@ -457,9 +457,15 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                     {
                         return Err(error);
                     }
-                    crate::serve::run(loaded, path, usize::from(*jobs), timeout.as_duration())
-                        .await
-                        .map(|report| with_keys_left_out(report, &left_out))
+                    crate::serve::run(
+                        loaded,
+                        path,
+                        usize::from(*jobs),
+                        timeout.as_duration(),
+                        None,
+                    )
+                    .await
+                    .map(|report| with_keys_left_out(report, &left_out))
                 })
             }
             WriterCommand::Status { sources, json } => runtime_command(runtime, async {

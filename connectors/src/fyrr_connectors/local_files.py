@@ -11,6 +11,7 @@ import subprocess
 import sys
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -54,6 +55,11 @@ class LocalFilesSettings(ConfigModel):
         default=False,
     )
 
+    personal_folder: str = setting(
+        description="Device and inode of the private MCP folder to mirror, separated by a colon",
+        default="",
+        pattern=r"^([0-9]+:[0-9]+)?$",
+    )
     profiles: list[LocalProfile] = setting(
         description="Local accounts to check for effective access in sync mode",
         default_factory=list,
@@ -334,23 +340,49 @@ def _markdown(
     return title, sections or [Section(text=text)]
 
 
-def _walk(base: Path, skip_dir: Callable[[tuple[str, ...]], bool] | None = None) -> Iterator[Path]:
+def _personal_root(base: Path, expected: str) -> int:
+    """Check the directory we actually opened, including search permission."""
+    handle = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.stat(".", dir_fd=handle)
+        if f"{info.st_dev}:{info.st_ino}" != expected:
+            raise OSError("folder replaced")
+        return handle
+    except OSError:
+        os.close(handle)
+        raise
+
+
+def _walk(
+    base: Path,
+    skip_dir: Callable[[tuple[str, ...]], bool] | None = None,
+    *,
+    personal: tuple[Path, int] | None = None,
+) -> Iterator[Path]:
     """The regular files beneath `base`, in name order, a directory's own files
     before its subdirectories. Links are not followed, not even a directory
     replaced by one before the walk descends into it. Directories matched by
     `skip_dir` are pruned before being opened. A directory or entry that
     vanishes, or stops being a directory, is skipped. Any other entry that
     cannot be listed or classified fails the walk with `source_unavailable`: a
-    file the walk misses would be deleted."""
+    file the walk misses would be deleted. Personal folders omit denied entries
+    but still require a readable root."""
     stack: list[tuple[Path, tuple[str, ...]]] = [(base, ())]
     while stack:
         directory, rel_parts = stack.pop()
         try:
             flags = os.O_RDONLY | os.O_DIRECTORY
-            handle = os.open(directory, flags if directory is base else flags | os.O_NOFOLLOW)
+            if personal:
+                handle = _local_probe._open(str(directory), flags, root=personal)
+            else:
+                handle = os.open(directory, flags if directory is base else flags | os.O_NOFOLLOW)
         except OSError as error:
             gone = isinstance(error, FileNotFoundError | NotADirectoryError)
-            if directory is not base and (gone or error.errno == errno.ELOOP):
+            if directory is not base and (
+                gone
+                or error.errno == errno.ELOOP
+                or (personal and isinstance(error, PermissionError))
+            ):
                 continue
             raise ValueError("source_unavailable") from error
         files: list[Path] = []
@@ -369,7 +401,12 @@ def _walk(base: Path, skip_dir: Callable[[tuple[str, ...]], bool] | None = None)
                             files.append(directory / entry.name)
                     except FileNotFoundError:
                         continue
+                    except PermissionError:
+                        if not personal:
+                            raise
         except OSError as error:
+            if personal and directory is not base and isinstance(error, PermissionError):
+                continue
             raise ValueError("source_unavailable") from error
         finally:
             os.close(handle)
@@ -392,18 +429,43 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
     Settings = LocalFilesSettings
     Scope = LocalFilesScope
 
-    def _files(self) -> Iterator[tuple[str, Path]]:
+    @contextmanager
+    def _scan_root(self) -> Iterator[tuple[Path, int] | None]:
+        expected = self.context.settings.personal_folder
+        if not expected:
+            yield None
+            return
+        (directory,) = self.context.scope.paths
+        base = Path(directory)
+        try:
+            handle = _personal_root(base, expected)
+        except OSError as error:
+            raise ValueError("source_unavailable") from error
+        try:
+            yield base, handle
+        finally:
+            os.close(handle)
+
+    def _files(self, personal: tuple[Path, int] | None) -> Iterator[tuple[str, Path]]:
         scope = self.context.scope
         assert isinstance(scope, LocalFilesScope)
-        excludes = _compile_excludes(scope.exclude)
-        skip_dir = (
-            (lambda parts: any(pattern.matches_dir(parts) for pattern in excludes))
-            if excludes
-            else None
+        excludes = _compile_excludes(
+            [pattern.casefold() for pattern in scope.exclude] if personal else scope.exclude
         )
+
+        def match_parts(parts: tuple[str, ...]) -> tuple[str, ...]:
+            return tuple(part.casefold() for part in parts) if personal else parts
+
+        def skip_dir(parts: tuple[str, ...]) -> bool:
+            parts = match_parts(parts)
+            return any(pattern.matches_dir(parts) for pattern in excludes)
+
         for index, directory in enumerate(scope.paths):
             base = Path(directory)
-            walked = _walk(base) if skip_dir is None else _walk(base, skip_dir)
+            if personal:
+                walked = _walk(base, skip_dir, personal=personal)
+            else:
+                walked = _walk(base, skip_dir) if excludes else _walk(base)
             for path in walked:
                 relative = path.relative_to(base)
                 if not any(
@@ -411,7 +473,8 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                     for p in scope.include
                 ):
                     continue
-                if excludes and any(pattern.matches_file(relative.parts) for pattern in excludes):
+                parts = match_parts(relative.parts)
+                if excludes and any(pattern.matches_file(parts) for pattern in excludes):
                     continue
                 if len(path.absolute().as_uri()) > MAX_URI_BYTES:
                     continue
@@ -422,13 +485,18 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
         """The configured roots that hold no entry at all, or are gone. An unmounted
         disk and a folder created for a mistyped mount look like an emptied folder."""
         empty = set()
+        personal = self.context.settings.personal_folder
         for index, directory in enumerate(self.context.scope.paths):
             try:
+                if personal:
+                    os.close(_personal_root(Path(directory), personal))
+                    continue
                 with os.scandir(directory) as entries:
                     if next(entries, None) is not None:
                         continue
-            except OSError:
-                pass
+            except OSError as error:
+                if personal:
+                    raise ValueError("source_unavailable") from error
             empty.add(index)
         return empty
 
@@ -437,6 +505,8 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
         empty root may hold others: `empty` are the roots empty before the walk, and
         an ID that names no other root may be of any of them."""
         if not self.context.next_revisions:
+            if self.context.settings.personal_folder:
+                self._empty_roots()
             return
         # A disk can also go away during the walk, which then skips its files.
         empty = empty | self._empty_roots()
@@ -463,10 +533,17 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
 
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
         batcher = ContentBatcher(self.context.limits, max_rows=256)
-        yield from _scan_batches(self._content(cursor, batcher, skip_denied=False), batcher, cursor)
+        with self._scan_root() as anchor:
+            changes = self._content(cursor, batcher, skip_denied=anchor is not None, anchor=anchor)
+            yield from _scan_batches(changes, batcher, cursor)
 
     def _content(
-        self, cursor: str | None, batcher: ContentBatcher, *, skip_denied: bool
+        self,
+        cursor: str | None,
+        batcher: ContentBatcher,
+        *,
+        skip_denied: bool,
+        anchor: tuple[Path, int] | None = None,
     ) -> Iterator[ContentBatch]:
         if self.context.permissions not in ("fixed", "sync"):
             raise ValueError("fixed_readers_required")
@@ -511,9 +588,9 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
         # The IDs this walk found. Every other ID the revision view holds is
         # deleted, whatever form the roots gave it when it was written.
         found: set[str] = set()
-        empty = self._empty_roots()
+        empty = set() if anchor else self._empty_roots()
         page: list[tuple[str, Path]] = []
-        files = iter(self._files())
+        files = iter(self._files(anchor))
         while True:
             page.clear()
             for _ in range(width):
@@ -540,6 +617,7 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                         settings.markdown_sections,
                         readers,
                         sync=self.context.permissions == "sync",
+                        root=anchor,
                     )
                 except FileNotFoundError:
                     continue
@@ -613,8 +691,13 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
     def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
         def walk() -> Iterator[str]:
             found: set[str] = set()
-            empty = self._empty_roots()
-            for root, _ in self._files():
+            empty = set() if anchor else self._empty_roots()
+            for root, path in self._files(anchor):
+                if anchor:
+                    try:
+                        os.close(_local_probe._open(str(path), os.O_RDONLY, root=anchor))
+                    except (FileNotFoundError, PermissionError):
+                        continue
                 found.add(root)
                 yield root
             # A complete listing deletes what it does not name.
@@ -622,7 +705,8 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                 for _ in self._gone(found, empty):
                     pass
 
-        yield from self.listing_batches(cursor, walk(), lambda: True)
+        with self._scan_root() as anchor:
+            yield from self.listing_batches(cursor, walk(), lambda: True)
 
     def access(self) -> dict[str, Grant]:
         settings = self.context.settings

@@ -57,6 +57,8 @@ pub(super) trait Observer: std::fmt::Debug + Send + Sync {
     fn chose(&self, _event: &Event) -> bool {
         false
     }
+    /// The configured namespace finished a successful timer commit, even if idle.
+    fn committed(&self, _began: std::time::Instant) {}
     /// A round of the task's writes begins.
     fn writes_round(&self) {}
     /// The task has looked at its queue for the last time and asks the router to end once this
@@ -558,6 +560,12 @@ impl Task {
             let failed = self.record(tick, began, &round);
             if stop.load(Ordering::Acquire) {
                 return true;
+            }
+            if !failed
+                && matches!(round, Round::Timer)
+                && let Some(observer) = &shared.observer
+            {
+                observer.committed(began);
             }
             if matches!(round, Round::Writes) {
                 if failed {

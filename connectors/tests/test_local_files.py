@@ -354,6 +354,48 @@ def test_a_directory_replaced_by_a_link_before_its_walk_is_not_followed(
     assert sorted(writer.commit()) == ["top.txt"]
 
 
+@pytest.mark.parametrize("replace_root", [False, True])
+def test_personal_scan_stays_in_its_open_folder(tmp_path: Path, replace_root: bool) -> None:
+    from dataclasses import replace
+
+    parent = tmp_path / "parent"
+    root = parent / "notes"
+    (root / "sub").mkdir(parents=True)
+    (root / "a.md").write_text("first")
+    (root / "sub/b.md").write_text("second")
+    info = root.stat()
+    context = Writer().connector([root]).context
+    connector = LocalFiles(
+        replace(
+            context,
+            settings=LocalFilesSettings(personal_folder=f"{info.st_dev}:{info.st_ino}"),
+            limits=replace(LIMITS, max_rows=1),
+        )
+    )
+    if not replace_root:
+        parent.chmod(0o311)
+        try:
+            assert [rid for b in connector.listing(None) for rid in b.root_ids] == [
+                "a.md",
+                "sub/b.md",
+            ]
+            assert len(list(connector.content(None))) == 2
+        finally:
+            parent.chmod(0o700)
+        return
+
+    batches = connector.content(None)
+    assert rows_to_json(next(batches).changes)[0]["root_id"] == "a.md"
+    root.rename(parent / "original")
+    (root / "sub").mkdir(parents=True)
+    (root / "sub/b.md").write_text("outside")
+    (root / "sub/c.md").write_text("outside")
+    with pytest.raises(ValueError, match="source_unavailable"):
+        for batch in batches:
+            for row in rows_to_json(batch.changes):
+                assert row["sections"] == [{"text": "second"}]
+
+
 def test_a_file_whose_row_is_over_a_batch_is_quarantined(tmp_path: Path) -> None:
     """A batch limit of 1 MiB with a text limit one byte under it, as validation
     allows: a file at the text limit is not quarantined for its text, but its
@@ -878,13 +920,16 @@ def test_kernel_read_requires_the_published_file_and_configured_uid(monkeypatch,
     with pytest.raises(ConfigError, match="duplicate user ID"):
         LocalFilesSettings.parse({"profiles": [profile, profile]})
     with tempfile.TemporaryDirectory(dir="/tmp") as name:
-        base = Path(name)
+        parent = Path(name)
+        parent.chmod(0o755)
+        base = parent / "notes"
+        base.mkdir()
         base.chmod(0o755)
         file = base / "Žluťoučký %.md"
         file.write_text("# Notes\nFirst revision")
         file.chmod(0o644)
         (base / "invalid.txt").write_bytes(b"\xff")
-        scope = {"paths": [name]}
+        scope = {"paths": [str(base)]}
 
         def run(kind, readers=()):
             result = testkit.run_sync(
@@ -931,6 +976,12 @@ def test_kernel_read_requires_the_published_file_and_configured_uid(monkeypatch,
         assert first_grants[file.name][1].startswith(f"fyrr:proof:v1:{file_rev}:")
         assert first_grants["invalid.txt"][0] == ()
         none = {file.name: (), "invalid.txt": ()}
+        # Account probes start at / and require read permission on every ancestor.
+        parent.chmod(0o311)
+        try:
+            assert {k: v[0] for k, v in grants().items()} == none
+        finally:
+            parent.chmod(0o755)
         with monkeypatch.context() as patch:
             script = tmp_path / "probe.py"
             patch.setattr(_local_probe, "__file__", str(script))

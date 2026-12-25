@@ -103,8 +103,8 @@ pub(super) fn run(
     timeout: Duration,
     stopped: &AtomicBool,
     observed: &AtomicU64,
-    mut reads: Option<crate::telemetry::SourceReads>,
-) {
+    mut observe: impl FnMut(usize, Option<&crate::sync::PreparedReport>),
+) -> impl Iterator<Item = Running> {
     let memory = config.writer.worker_memory_max_bytes.as_u64();
     let embedding_cap = config.embedding.spend.as_ref().map(|s| s.limit_microusd);
     let count = config.sources.len();
@@ -142,11 +142,7 @@ pub(super) fn run(
                     _ => None,
                 };
                 let report = line.and_then(|line| crate::sync::prepared_report(&source.id, line));
-                if let Some(reads) = &mut reads
-                    && let Some(report) = &report
-                {
-                    reads.observe(*i, report, fyrr_core::clock::now());
-                }
+                observe(*i, report.as_ref());
                 schedules[*i].finish(source, now, result, report.is_some());
                 false
             }
@@ -182,6 +178,7 @@ pub(super) fn run(
                 }
                 Err(_) => {
                     schedule.report_failure(true);
+                    observe(i, None);
                     let retry = now + TimeDelta::seconds(1);
                     schedule.due = Due::At(retry);
                     failed_worker(
@@ -196,7 +193,8 @@ pub(super) fn run(
         }
         std::thread::sleep(crate::worker::POLL);
     }
-    // Dropping running reaps only the supervisor's worker groups.
+    // Dropping these reaps only the supervisor's worker groups.
+    running.into_iter().map(|(_, worker)| worker)
 }
 
 /// Logs a failed worker ([`failed_line`]).

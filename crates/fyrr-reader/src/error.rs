@@ -128,6 +128,9 @@ impl std::error::Error for ReaderError {}
 impl ReaderError {
     pub(crate) const fn tool_message(self) -> &'static str {
         match self {
+            Self::PublicationUnavailable => {
+                "Folder indexing is under way. Retry after the first publication."
+            }
             Self::NamespaceHasNoVectors => {
                 "this namespace has no vectors; search with words instead"
             }

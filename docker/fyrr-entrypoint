@@ -5,6 +5,9 @@
 # running fyrr; repeated starts are no-ops. Providers are trusted operator
 # code. A derived image (FROM fyrr, pip install) needs none of this.
 set -eu
+if [ "${1:-}" = mcp ]; then
+  export XDG_STATE_HOME=/state
+fi
 if [ -n "${FYRR_PROVIDER_WHEELS:-}" ]; then
   python3 -m pip install --quiet --user --no-index --disable-pip-version-check \
     --no-warn-script-location --find-links "$FYRR_PROVIDER_WHEELS" \

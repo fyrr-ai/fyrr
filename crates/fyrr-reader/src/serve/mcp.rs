@@ -197,7 +197,47 @@ impl ServerHandler for McpService {
                 None,
             ));
         }
-        let arrived = prepared::<Instant>(&context.extensions).unwrap_or_else(Instant::now);
+        if let Some(failure) = &self.folder_failure {
+            // A warm reader may open before the new worker has even started.
+            // Wait briefly for its verdict without delaying initialization.
+            let pending = failure.with_extension("pending");
+            let running = failure.with_extension("running");
+            let until = Instant::now() + Duration::from_secs(3);
+            loop {
+                // Only a live writer holds the exclusive lock. Shared probes
+                // cannot mistake another standby for the writer.
+                let live = std::fs::File::open(&running).is_ok_and(|file| {
+                    matches!(
+                        file.try_lock_shared(),
+                        Err(std::fs::TryLockError::WouldBlock)
+                    )
+                });
+                let checking = !live || pending.try_exists().unwrap_or(true);
+                if failure.try_exists().unwrap_or(true) {
+                    return tool_response(CallToolResult::structured_error(json!(ToolError {
+                        code: StorageUnavailable.mcp_code(),
+                        message: "Folder scan failed. Check folder permissions and worker errors on stderr. Indexing will retry.".into(),
+                        retryable: true,
+                        member: None,
+                    })));
+                }
+                if !checking {
+                    break;
+                }
+                if Instant::now() >= until {
+                    return tool_response(tool_error(PublicationUnavailable, None));
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+        // The folder writer can have cleared a failure while this reader
+        // still has the preceding publication. Check after the marker read.
+        let folder = self.folder_failure.is_some();
+        let arrived = if folder {
+            Instant::now()
+        } else {
+            prepared::<Instant>(&context.extensions).unwrap_or_else(Instant::now)
+        };
         let parsed = prepared::<Result<ToolCall, Refused>>(&context.extensions);
         let call = match parsed.unwrap_or_else(|| {
             ToolCall::parse_in(
@@ -270,9 +310,14 @@ impl ServerHandler for McpService {
             format @ (fyrr_core::config::McpFormat::Structured
             | fyrr_core::config::McpFormat::Chatgpt) => {
                 let answer = self
-                    .run(call, access, timing, admitted.claims.clone(), false, |tx| {
-                        Reply::Mcp(tx, id_bytes)
-                    })
+                    .run(
+                        call,
+                        access,
+                        timing,
+                        admitted.claims.clone(),
+                        folder,
+                        |tx| Reply::Mcp(tx, id_bytes),
+                    )
                     .await
                     .inspect_err(failed);
                 if format == fyrr_core::config::McpFormat::Chatgpt {

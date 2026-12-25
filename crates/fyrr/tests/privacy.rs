@@ -298,6 +298,15 @@ fn directory_snapshot_errors_never_echo_private_input() {
 fn dense_reader_and_namespace_paths_keep_identity_and_query_values_private() {
     let mut sentinels = Sentinels::new();
     let sandbox = Sandbox::new("privacy-dense");
+    let missing = sentinels.mark("missing-folder");
+    let expected_exit = if cfg!(feature = "writer") { 78 } else { 2 };
+    for folder in ["/", "..", "../home", &missing] {
+        let output = sandbox.run(["mcp", folder], &[]);
+        assert_eq!(output.status.code(), Some(expected_exit));
+        assert_clean(&sentinels, &output, &sandbox, "refused MCP folder");
+    }
+    let output = sandbox.run(["mcp", "."], &[("FYRR_MCP_KEY", &missing)]);
+    assert_clean(&sentinels, &output, &sandbox, "MCP key setup");
     let user = sentinels.mark("stdio-user");
     let token = sentinels.mark("stdio-reader");
     let query = sentinels.mark("query");

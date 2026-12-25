@@ -82,6 +82,18 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Search a local folder over MCP stdio for yourself only. Do not serve a team this way.
+    #[cfg(feature = "writer")]
+    Mcp {
+        /// Directory to index and follow.
+        folder: PathBuf,
+        /// Allow indexing your home directory or any of its parents, including /.
+        #[arg(long)]
+        allow_broad: bool,
+        /// Include build directories, .env files and private key files.
+        #[arg(long)]
+        include_excluded: bool,
+    },
     /// Read-only serving (the fyrr-reader image).
     #[command(subcommand)]
     Reader(fyrr_reader::cli::ReaderCommand),
@@ -122,6 +134,15 @@ fn main() -> ExitCode {
         Err(error) => return usage_error(&error),
     };
     match &cli.command {
+        #[cfg(feature = "writer")]
+        Command::Mcp {
+            folder,
+            allow_broad,
+            include_excluded,
+        } => {
+            apply_reader_environment();
+            fyrr_writer::folder::run(folder, *allow_broad, *include_excluded)
+        }
         Command::Reader(command) => {
             apply_reader_environment();
             fyrr_reader::cli::run(command, &cli.config)

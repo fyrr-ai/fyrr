@@ -6,6 +6,7 @@ import os
 import stat
 import sys
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 
@@ -16,20 +17,26 @@ def _mtime(fd: int) -> datetime | None:
         return None
 
 
-def _open(path: str, flags: int) -> int:
-    # Traverse from / under this account. Never inherit a directory descriptor
-    # from the writer or follow a replaced path component.
-    absolute = Path(path).absolute()
-    directory = os.open("/", os.O_DIRECTORY)
+def _open(path: str, flags: int, *, root: tuple[Path, int] | None = None) -> int:
+    # Traverse under this account without following replaced components. The
+    # standalone permissions probe always starts at / after dropping credentials.
+    search = os.O_DIRECTORY | os.O_NOFOLLOW
+    if root is None:
+        relative = Path(path).absolute().relative_to("/")
+        directory = os.open("/", search)
+    else:
+        base, handle = root
+        relative = Path(path).relative_to(base)
+        directory = os.dup(handle)
     try:
-        for part in absolute.parts[1:-1]:
-            child = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+        for part in relative.parts[:-1]:
+            child = os.open(part, search, dir_fd=directory)
             os.close(directory)
             directory = child
-        fd = os.open(absolute.name, flags | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
+        fd = os.open(relative.name or ".", flags | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
     finally:
         os.close(directory)
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
+    if not flags & os.O_DIRECTORY and not stat.S_ISREG(os.fstat(fd).st_mode):
         os.close(fd)
         raise PermissionError
     return fd
@@ -44,6 +51,7 @@ def read(
     readers: tuple[str, ...] = (),
     *,
     sync: bool = True,
+    root: tuple[Path, int] | None = None,
 ) -> tuple[str, bytearray | None, datetime | None]:
     fingerprint = hashlib.sha256(b"documents-v1\0" if extract else b"")
     # Moving an ID to another URI republishes it.
@@ -52,7 +60,8 @@ def read(
         fingerprint.update(len(encoded).to_bytes(8, "big"))
         fingerprint.update(encoded)
     data: bytearray | None = bytearray()
-    with open(path, "rb", opener=_open if sync else None) as stream:
+    opener = partial(_open, root=root) if root is not None or sync else None
+    with open(path, "rb", opener=opener) as stream:
         while piece := stream.read(65536):
             fingerprint.update(piece)
             if data is not None and len(data) + len(piece) <= limit:

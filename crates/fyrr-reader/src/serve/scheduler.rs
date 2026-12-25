@@ -44,37 +44,66 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
     shared_runtime: bool,
     room: Option<Room>,
 ) -> Result<McpService> {
-    let config = reader.namespace.config.clone();
-    let http = reader.namespace.config.reader.http.is_some();
-    let mcp_format = reader.namespace.config.reader.mcp_format;
-    let max_response_bytes = reader.namespace.config.reader.max_response_bytes;
-    let instructions = reader
-        .namespace
-        .config
-        .reader
-        .served_instructions()
-        .map(str::to_owned);
-    let cap = crate::generation::PreparationReservation::execution_slots(&reader.namespace.config);
-    let worker_count =
-        crate::generation::PreparationReservation::worker_count(&reader.namespace.config);
+    Ok(launch(
+        reader.namespace.config.clone(),
+        Some(reader),
+        guard,
+        sleeps,
+        shared_runtime,
+        room,
+    ))
+}
+
+/// A folder session starts the MCP transport before its first publication.
+pub(super) fn launch<G: Send + 'static>(
+    config: Arc<fyrr_core::config::Config>,
+    reader: Option<PreparedReader>,
+    guard: G,
+    sleeps: bool,
+    shared_runtime: bool,
+    room: Option<Room>,
+) -> McpService {
+    let http = config.reader.http.is_some();
+    let mcp_format = config.reader.mcp_format;
+    let max_response_bytes = config.reader.max_response_bytes;
+    let instructions = config.reader.served_instructions().map(str::to_owned);
+    let cap = crate::generation::PreparationReservation::execution_slots(&config);
+    let worker_count = crate::generation::PreparationReservation::worker_count(&config);
     let native_slots = Arc::new(tokio::sync::Semaphore::new(cap));
     let slots = Arc::new(tokio::sync::Semaphore::new(cap * 2));
     let admitted = slots.clone();
     #[cfg(test)]
     let observed_native_slots = native_slots.clone();
-    let template = reader;
-    let (sender, input) = mpsc::channel::<Job>(cap * 2);
-    let publication = Arc::new(tokio::sync::RwLock::new(template.readiness_state()));
+    let (sender, mut input) = mpsc::channel::<Job>(cap * 2);
+    let readiness = reader.as_ref().map_or_else(
+        || crate::readiness::Readiness {
+            vectorless: true,
+            ..Default::default()
+        },
+        PreparedReader::readiness_state,
+    );
+    let publication = Arc::new(tokio::sync::RwLock::new(readiness));
     let served = publication.clone();
-    let overtaken = template
-        .namespace
-        .head_cache
-        .past(template.manifest.sequence);
-    // A newer publication met by the open may have revoked rows of this one.
-    let first_check = overtaken.then_some(Duration::from_secs(1));
+    let opening = config.clone();
     let (reload, control) = mpsc::channel::<oneshot::Sender<Result<Value>>>(1);
     let (prewarm, prewarm_asked) = mpsc::channel::<Instant>(1);
     let run = async move {
+        let template = match reader {
+            Some(reader) => reader,
+            None => {
+                let Some(reader) = first_publication(&opening, &mut input).await else {
+                    return;
+                };
+                *served.write().await = reader.readiness_state();
+                reader
+            }
+        };
+        let overtaken = template
+            .namespace
+            .head_cache
+            .past(template.manifest.sequence);
+        // A newer publication met by the open may have revoked rows of this one.
+        let first_check = overtaken.then_some(Duration::from_secs(1));
         Scheduler::new(
             first_check,
             sleeps,
@@ -113,10 +142,11 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
             runtime.block_on(run);
         });
     }
-    Ok(McpService {
+    McpService {
         #[cfg(test)]
         native_slots: observed_native_slots,
         http,
+        folder_failure: None,
         mcp_format,
         max_response_bytes,
         instructions,
@@ -127,7 +157,32 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
         reload,
         prewarm,
         publication,
-    })
+    }
+}
+
+/// Keep the same bounded queue through startup. Tool calls do not wait
+/// behind the folder scan or restart an in-progress open.
+async fn first_publication(
+    config: &fyrr_core::config::Config,
+    input: &mut mpsc::Receiver<Job>,
+) -> Option<PreparedReader> {
+    let open = async {
+        loop {
+            match PreparedReader::open(config).await {
+                Err(NamespaceUnavailable | PublicationUnavailable) => {
+                    tokio::time::sleep(config.reader.version_check_interval.as_duration()).await;
+                }
+                other => return other,
+            }
+        }
+    };
+    tokio::pin!(open);
+    loop {
+        tokio::select! {
+            result = &mut open => return result.inspect_err(|error| emit(format_args!("error: {error}"))).ok(),
+            job = input.recv() => job?.reply.refuse(PublicationUnavailable),
+        }
+    }
 }
 
 type PreparationCompletion = <VersionPreparation as std::future::Future>::Output;
