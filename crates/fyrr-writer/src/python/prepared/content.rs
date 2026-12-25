@@ -119,6 +119,7 @@ impl Preparation<'_> {
             Some(revision) => revision.as_ref(),
             None => known.get(root).map(|(revision, _)| revision),
         };
+        let mut check_markers = Vec::new();
         let mut prepared_changes = Vec::new();
         changes.retain_mut(|change| {
             if change.op == fyrr_core::connector::ChangeOp::Upsert
@@ -133,14 +134,21 @@ impl Preparation<'_> {
                         })
                 })
             {
-                // Snapshot providers offer an expired root on every scan once it
-                // disappears. Delete only if it exists or a prior write may add it.
+                // Snapshot providers offer expired roots again after deletion.
+                // Keep the first publication and any delete that could advance
+                // the revision order or supersede an earlier write.
                 let root = &change.root_id;
-                if !counts.contains_key(root)
+                if base.is_some()
+                    && change.revision_order.is_none()
+                    && !context.pending.source_pending
+                    && !counts.contains_key(root)
                     && effective(root).is_none()
                     && !staged.as_ref().is_some_and(|s| s.unknown.contains(root))
                 {
-                    return false;
+                    if source.permissions == fyrr_core::config::PermissionsMode::Fixed {
+                        return false;
+                    }
+                    check_markers.push(root.clone());
                 }
                 change.op = fyrr_core::connector::ChangeOp::Delete;
                 change.sections.clear();
@@ -174,8 +182,35 @@ impl Preparation<'_> {
             }
             !unchanged
         });
+        // A permission grant can precede content or follow a delete. Only
+        // inspect markers for expired roots with no content to delete.
+        if !check_markers.is_empty()
+            && let Some(dataset) = dataset
+        {
+            let (markers, _) = crate::apply::content_state(
+                dataset,
+                &source.id,
+                &check_markers,
+                &Default::default(),
+            )
+            .await?;
+            let missing = check_markers
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>();
+            changes.retain(|change| {
+                !missing.contains(&change.root_id)
+                    || markers.get(&change.root_id).is_some_and(|state| {
+                        !state.deleted
+                            || state
+                                .permission
+                                .as_ref()
+                                .is_some_and(|p| p != &crate::apply::PermissionState::default())
+                    })
+            });
+        }
         if changes.is_empty()
             && prepared_changes.is_empty()
+            && base.is_some()
             && source.retention_days.is_some()
             && !context.replaces_rejection
         {

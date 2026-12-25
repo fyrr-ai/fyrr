@@ -136,7 +136,7 @@ class Slack(Connector[Settings, Scope]):
         self.cutoff = None if days is None else max(0, self.client.now - days * 86_400_000_000)
         self.filled = live.copy()
         for key, value in list(self.state.channels.items()):
-            if self.cutoff is not None and value.since < self.cutoff:
+            if self.cutoff is not None and len(value.look) != 2 and value.since < self.cutoff:
                 value.empty = True
             if key not in self.channels or (key not in live and not value.empty):
                 del self.state.channels[key]

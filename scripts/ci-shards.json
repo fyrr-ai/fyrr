@@ -1254,6 +1254,18 @@
       "shard": 5,
       "seconds": 21.9
     },
+    "full:fyrr:test:integration/dense_path::incremental::replay::incremental_expired_content_clears_prior_permissions_on_storage": {
+      "shard": 2,
+      "seconds": 8.0
+    },
+    "full:fyrr:test:integration/dense_path::incremental::replay::incremental_expired_content_keeps_revision_order_on_storage": {
+      "shard": 2,
+      "seconds": 8.0
+    },
+    "full:fyrr:test:integration/dense_path::incremental::replay::incremental_expired_first_sync_publishes_an_empty_namespace_on_storage": {
+      "shard": 2,
+      "seconds": 8.0
+    },
     "full:fyrr:test:integration/dense_path::incremental::replay::incremental_maintenance_purges_no_document_that_waits_for_its_rights_on_storage": {
       "shard": 4,
       "seconds": 32.5
