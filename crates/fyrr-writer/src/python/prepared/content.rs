@@ -333,6 +333,10 @@ impl Preparation<'_> {
             },
         )
         .await?;
+        // The last page has confirmed this batch's cursor under the lease.
+        if stats.cursor_advanced && config.writer.serve.metrics_listen.is_some() {
+            crate::worker::Progress::Saved.send(self.kind);
+        }
         Ok(())
     }
 }

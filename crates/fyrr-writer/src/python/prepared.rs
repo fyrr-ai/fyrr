@@ -329,7 +329,9 @@ fn not_due(
 ) -> KindOutcome {
     KindOutcome {
         skipped: Some(crate::sync::Skipped::IntervalNotDue),
-        last_read_at: kind.is_authorization().then_some(state.updated_at),
+        // Another writer may have completed the read. A listing also
+        // moves updated_at when incomplete, so its timestamp alone cannot tell.
+        last_read_at: (kind != SyncKind::Reconcile).then_some(state.updated_at),
         next_due,
         ..KindOutcome::read(kind, KindStats::default())
     }

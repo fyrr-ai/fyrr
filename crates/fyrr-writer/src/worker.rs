@@ -585,14 +585,15 @@ pub(crate) fn send(bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Single-byte notifications before a prepared worker's final JSON object.
-/// Bytes 0x80..=0x8f cannot begin JSON. Never wait for the supervisor on
+/// Bytes 0x80..=0x93 cannot begin JSON. Never wait for the supervisor on
 /// the read path, and never let a stream of batches grow the result buffer.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Progress {
-    Unused = 0x80,
+    Scheduled = 0x80,
     Batch = 0x84,
     Complete = 0x88,
     Failed = 0x8c,
+    Saved = 0x90,
 }
 
 impl Progress {
@@ -610,13 +611,19 @@ impl Progress {
     fn consume<'a>(mut bytes: &'a [u8], events: &mut [Option<Self>; 4]) -> &'a [u8] {
         while let Some((&code, rest)) = bytes.split_first() {
             let event = match code & !3 {
-                0x80 => Self::Unused,
+                0x80 => Self::Scheduled,
                 0x84 => Self::Batch,
                 0x88 => Self::Complete,
                 0x8c => Self::Failed,
+                0x90 => Self::Saved,
                 _ => break,
             };
-            events[usize::from(code & 3)] = Some(event);
+            // One poll can see both a cursor write and a later batch or
+            // failure. Only completion supersedes the saved position.
+            let slot = &mut events[usize::from(code & 3)];
+            if !matches!(slot, Some(Self::Saved)) || matches!(event, Self::Complete) {
+                *slot = Some(event);
+            }
             bytes = rest;
         }
         bytes

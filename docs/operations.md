@@ -233,10 +233,15 @@ It has no authentication.**
 The writer answers from memory with an empty body. It returns `200` while reads
 are current and `503` if any source goes three intervals without a complete read.
 Each kind the source uses (`content`, `permissions`, `members`, `reconcile`) has
-its own interval. For example, with
-`permissions = "5m"`, the alarm starts after 15 minutes even if content still
-arrives. A restart grants the same three intervals. During a long first read,
-each batch handed over by the provider restarts the timer for that kind.
+its own interval. A restart grants the same three intervals. A worker reads content
+before permissions, so a long first content read can delay permissions. With
+`permissions = "5m"`, the alarm starts after 15 minutes even if content still arrives.
+
+During a long first read, each batch handed over by the provider restarts the timer
+for that kind. If the worker stops, only content progress saved in the cursor counts
+toward the next attempt. An incomplete `reconcile` listing can trigger `503` without
+`event=worker_failed`. Freezing a namespace with `fyrr writer namespace read-only true`
+stops content reads and listings, so expect an alarm after three intervals.
 
 Use `fyrr writer status --sources` and look for `event=worker_failed` in the
 writer log to find the source. A successful read can still be waiting for publication.

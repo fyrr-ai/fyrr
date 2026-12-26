@@ -327,7 +327,7 @@ a connector returns holds no more than a group.
 | `maintenance.step_max_duration` | `5m` | Time limit of most maintenance steps. A write can wait that long, and longer for [a few kinds of work](operations.md#how-long-a-step-takes). See [what a maintenance step does](#what-a-maintenance-step-does). |
 | `serve.committer` | `true` | `writer serve` publishes what the syncs prepared. With `false` you run [`writer commit`](cli.md#commit) yourself. The write API and SCIM need `true`. |
 | `serve.maintenance` | `true` | `writer serve` runs [maintenance](cli.md#maintain) when it is due. With `false` you run `writer maintain` yourself. Needs `serve.committer`. |
-| `serve.metrics_listen` | absent | Socket address (`IP:port`) of an extra listener for `GET /metrics`, see [metrics](operations.md#metrics). **It has no authentication:** bind it to a loopback or private address. |
+| `serve.metrics_listen` | absent | Socket address (`IP:port`) for [`GET /metrics`](operations.md#metrics) and [`GET /healthz`](operations.md#check-source-reads-with-an-uptime-checker) (needs v0.3.0). **It has no authentication.** Bind it to a loopback or private address. |
 | `serve.admin` | absent | The administration listener: `listen`, `operator_token = { env = "VAR" }` and `tls_terminated`. See [the administration listener](#the-administration-listener). |
 
 `serve.maintenance` covers the configured namespace, those written through it and, with the

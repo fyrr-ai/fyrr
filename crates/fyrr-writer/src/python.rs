@@ -196,9 +196,11 @@ pub(crate) fn prepared_sync(
         let defaults = crate::providers::default_kinds(info, source);
         let monitored = loaded.config.writer.serve.metrics_listen.is_some();
         if monitored {
-            for kind in SyncKind::ALL {
-                if !defaults.contains(&kind) {
-                    Progress::Unused.send(kind);
+            // Announce optional kinds before the first one can hang,
+            // including when this worker only retries rights.
+            for &kind in &defaults {
+                if kind != SyncKind::Content {
+                    Progress::Scheduled.send(kind);
                 }
             }
         }

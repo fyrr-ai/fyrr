@@ -775,6 +775,18 @@ async fn serve_health_tracks_each_read_and_a_first_read_in_progress() {
         stop(service);
     }
 
+    let permissions_since = async |retry: i64| {
+        hosts::writer_metrics(metrics, |body| {
+            body.lines().any(|line| {
+                line.strip_prefix(
+                    "fyrr_writer_oldest_source_read_timestamp_seconds{kind=\"permissions\"} ",
+                )
+                .and_then(|at| at.parse::<i64>().ok())
+                .is_some_and(|at| at >= retry)
+            })
+        })
+        .await;
+    };
     // Neither an unfinished membership snapshot nor an incomplete listing
     // counts as a read, even when permissions have just succeeded.
     for (id, interval, data) in [
@@ -805,34 +817,13 @@ async fn serve_health_tracks_each_read_and_a_first_read_in_progress() {
         // that succeeds with a partial listing must not restart its timer.
         let retry = fyrr_core::clock::now().timestamp() + 20;
         advance(20);
-        hosts::writer_metrics(metrics, |body| {
-            body.lines().any(|line| {
-                line.strip_prefix(
-                    "fyrr_writer_oldest_source_read_timestamp_seconds{kind=\"permissions\"} ",
-                )
-                .and_then(|at| at.parse::<i64>().ok())
-                .is_some_and(|at| at >= retry)
-            })
-        })
-        .await;
+        permissions_since(retry).await;
         probe(200).await;
         advance(11);
         probe(503).await;
         stop(service);
     }
 
-    // Hold the first read before and after a batch, without returning a
-    // worker report. This provider has no reconcile stream.
-    configure(
-        "first-read",
-        "type='incremental-content-only'\npermissions='fixed'\nreaders=['grp:allow']\nintervals={content='10s',reconcile='1s'}",
-    );
-    input(
-        &root,
-        json!({"epoch":2,"gate":"content","gate_revisions":["a"],
-                        "content":[[],[]],"pause_content_at":1}),
-    );
-    let service = start();
     let wait = |file: &str| {
         wait_until(
             file,
@@ -846,6 +837,61 @@ async fn serve_health_tracks_each_read_and_a_first_read_in_progress() {
             },
         );
     };
+
+    // Another writer moves the content cursor. When this service wakes
+    // for permissions it skips content and learns the new completion time.
+    configure(
+        "shared",
+        "type='incremental-test'\npermissions='sync'\nintervals={content='20s',permissions='20s'}",
+    );
+    input(&root, json!({"epoch":1}));
+    let service = start();
+    permissions_since(1).await;
+    advance(15);
+    worker_sync(&config, &["shared", "--kind", "content"]);
+    let next = fyrr_core::clock::now().timestamp() + 10;
+    advance(10);
+    permissions_since(next).await;
+    input(&root, json!({"mode":"hang"}));
+    advance(36);
+    wait("entered");
+    probe(200).await;
+    advance(15);
+    probe(503).await;
+    stop(service);
+
+    // With one job, the second source cannot discover its capabilities
+    // while the first is hung. Neither provider implements reconcile.
+    let content_only = "type='incremental-content-only'\npermissions='fixed'\nreaders=['grp:allow']\nintervals={content='10s',reconcile='1s'}";
+    configure("held", content_only);
+    let text = std::fs::read_to_string(&config).unwrap();
+    let (_, source) = text.split_once("[[sources]]").unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "{text}[[sources]]{}",
+            source.replace("id='held'", "id='queued'")
+        ),
+    )
+    .unwrap();
+    std::fs::remove_file(root.join("entered")).unwrap();
+    let service = start();
+    wait("entered");
+    advance(5);
+    probe(200).await;
+    advance(26);
+    probe(503).await;
+    stop(service);
+
+    // Hold the first read before and after a batch, without returning a
+    // worker report. This provider has no reconcile stream.
+    configure("first-read", content_only);
+    input(
+        &root,
+        json!({"epoch":2,"gate":"content","gate_revisions":["a"],
+                        "content_log":[[],[],[{}]],"pause_content_at":1}),
+    );
+    let service = start();
     let healthy = async || {
         wait_until_async(
             "the first read made progress",
@@ -870,6 +916,25 @@ async fn serve_health_tracks_each_read_and_a_first_read_in_progress() {
     advance(20);
     probe(200).await;
     advance(11);
+    probe(503).await;
+    // The second batch moves the cursor. The malformed third batch
+    // fails the worker, but the next worker can resume at position two.
+    std::fs::remove_file(root.join("paused")).unwrap();
+    hosts::writer_metrics(metrics, |body| {
+        body.contains("fyrr_writer_failed_sources 1\n")
+    })
+    .await;
+    probe(200).await;
+    input(
+        &root,
+        json!({"content_log":[[],[],[]],"capture_cursors":true,"pause_content_at":0}),
+    );
+    advance(31);
+    wait("paused");
+    assert_eq!(
+        std::fs::read_to_string(root.join("content-cursor.json")).unwrap(),
+        r#""2""#
+    );
     probe(503).await;
     std::fs::remove_file(root.join("paused")).unwrap();
     healthy().await;

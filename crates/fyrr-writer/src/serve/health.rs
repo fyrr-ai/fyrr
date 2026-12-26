@@ -8,9 +8,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 struct Read {
+    active: bool,
     grace: i64,
     completed: Option<i64>,
     batch: Option<i64>,
+    saved: Option<i64>,
 }
 
 pub(super) struct Health {
@@ -36,9 +38,12 @@ impl Health {
                         Some((
                             kind,
                             Read {
+                                // A queued worker has yet to discover optional kinds.
+                                active: kind == SyncKind::Content,
                                 grace,
                                 completed: None,
                                 batch: None,
+                                saved: None,
                             },
                         ))
                     })
@@ -74,9 +79,10 @@ impl Health {
     fn publish(&self, index: usize) {
         let next = self.reads[index]
             .values()
+            .filter(|read| read.active)
             .map(|read| {
                 read.completed
-                    .or(read.batch)
+                    .or(read.batch.max(read.saved))
                     .unwrap_or(self.started)
                     .saturating_add(read.grace)
             })
@@ -90,10 +96,10 @@ impl Health {
         let Some(read) = reads.get_mut(&kind) else {
             return;
         };
+        read.active = true;
         match event {
-            Progress::Unused => {
-                reads.remove(&kind);
-            }
+            Progress::Scheduled => {}
+            Progress::Saved => read.saved = Some(now),
             Progress::Batch => read.batch = Some(now),
             Progress::Complete => read.completed = Some(now),
             Progress::Failed => read.batch = None,
@@ -115,11 +121,14 @@ impl Health {
                 reads.clear();
                 break;
             }
+            let Some(read) = reads.get_mut(&outcome.kind) else {
+                continue;
+            };
+            read.active = true;
             if outcome.error.is_none()
                 && let Some(at) = outcome.last_read_at
                 && at <= now
                 && at.timestamp_millis() >= self.started
-                && let Some(read) = reads.get_mut(&outcome.kind)
             {
                 read.completed = Some(at.timestamp_millis());
             }
