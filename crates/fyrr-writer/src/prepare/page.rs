@@ -577,6 +577,7 @@ impl<'a> DocumentRows<'a> {
         text: &str,
         tokens: &[String],
         own: bool,
+        uri: Option<&str>,
     ) -> Result<String> {
         use std::io::Write as _;
         let source = page.source;
@@ -596,6 +597,10 @@ impl<'a> DocumentRows<'a> {
         out.extend_from_slice(record_revision.as_bytes());
         out.extend_from_slice(br#"","_fyrr_text_utf8_bytes":"#);
         let _ = write!(out, "{}", text.len() as u64);
+        if let Some(uri) = uri {
+            out.extend_from_slice(br#","_fyrr_record_uri":"#);
+            serde_json::to_writer(&mut out, uri).map_err(|_| WriterError::DocumentInvalid)?;
+        }
         if include_own {
             // The section's own statement, kept so that its row stays
             // within it whenever the document's readers change.
@@ -699,6 +704,7 @@ impl RowColumns {
                     text,
                     statement,
                     section.readers.is_some(),
+                    record_uri(&source.provider, change, section),
                 )?);
                 let common = common.as_ref().ok_or(WriterError::DocumentInvalid)?;
                 self.record_orders
@@ -1227,8 +1233,15 @@ mod tests {
                 let record = "rec:0".to_owned();
                 let text = "text žluťoučký 中文";
                 assert_eq!(
-                    rows.metadata(&page, std::slice::from_ref(&record), text, &tokens, own)
-                        .unwrap(),
+                    rows.metadata(
+                        &page,
+                        std::slice::from_ref(&record),
+                        text,
+                        &tokens,
+                        own,
+                        None
+                    )
+                    .unwrap(),
                     reference(&page, &rows, &record, text, &tokens, own),
                     "source={} own={own}",
                     source.id

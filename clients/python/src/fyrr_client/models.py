@@ -701,6 +701,8 @@ class SearchHit(TypedDict):
     revision: str
     """Revision token of the record."""
     source_uri: str
+    record_uri: NotRequired[str | None]
+    """Direct link to this record, when available."""
     source_type: str
     title: str | None
     author: str | None
@@ -827,6 +829,8 @@ class FetchedRecord(TypedDict):
     """One record's text."""
     record_id: str
     revision: str
+    record_uri: NotRequired[str | None]
+    """Direct link to this record, when available."""
     text: str
 
 

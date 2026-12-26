@@ -191,7 +191,11 @@ pub(super) fn weigh_change(
                 readers = source.readers.len();
             }
             let readers = (readers + containers) as u64;
-            let widest = (metadata.saturating_sub(map) + TOKEN_BYTES * own)
+            let link = match super::record_uri(&source.provider, change, section) {
+                Some(uri) => json_bytes(uri)? + br#","_fyrr_record_uri":"#.len() as u64,
+                None => 0,
+            };
+            let widest = (metadata.saturating_sub(map) + TOKEN_BYTES * own + link)
                 .max(TOKEN_BYTES * readers)
                 .max(attributes);
             work += records;

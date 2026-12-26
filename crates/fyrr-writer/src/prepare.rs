@@ -67,6 +67,33 @@ use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
 use std::sync::Arc;
 
+/// Extract only a provider's known permalink. The complete location still
+/// identifies the record, including the display name and time on Slack.
+fn record_uri<'a>(
+    provider: &str,
+    change: &DocumentChange,
+    section: &'a fyrr_core::connector::Section,
+) -> Option<&'a str> {
+    let location = section.location.as_ref()?;
+    if provider != "slack" || location.kind != "message" {
+        return None;
+    }
+    let (uri, _) = location.label.as_deref()?.split_once(" · ")?;
+    let (channel, _) = change.metadata.as_ref()?.source_uri.rsplit_once("/p")?;
+    let stamp = uri.strip_prefix(channel)?.strip_prefix("/p")?;
+    let url = reqwest::Url::parse(uri).ok()?;
+    (url.scheme() == "https"
+        && url.host_str()?.ends_with(".slack.com")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && !uri.contains(char::is_whitespace)
+        && !stamp.is_empty()
+        && stamp.bytes().all(|b| b.is_ascii_digit()))
+    .then_some(uri)
+}
+
 pub(crate) fn store_params(config: &Config) -> Result<ObjectStoreParams> {
     Ok(ObjectStoreParams {
         storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(

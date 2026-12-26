@@ -63,6 +63,41 @@ async fn slack_fixed_windows_threads_quarantine_and_reconcile_on_storage() {
         "four novel texts occupy three bounded envelopes"
     );
     publish(&commit);
+    {
+        let key = super::api_key::Key::new("slack", "FYRR_TEST_READ_KEY", 42, "grp:allow");
+        let config = root.join("http.toml");
+        std::fs::write(
+            &config,
+            std::fs::read_to_string(&worker).unwrap() + &key.table(),
+        )
+        .unwrap();
+        for command in ["commit", "keys"] {
+            let output = super::api_key::writer(&config, &[&key])
+                .args(["writer", command])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", super::report(&output));
+        }
+        let http = super::http_reader::Reader::start_http(&config, &root).await;
+        let (status, page) = http.post(&key.secret, "dense-fixture/query", &json!({
+            "sources":["slack"],"vector":root.embedding.vector("fixture document 5"),"limit":1
+        })).await;
+        assert_eq!(status, 200, "{page}");
+        let hit = &page["hits"][0];
+        assert_eq!(hit["record_uri"], permalink(&sibling));
+        let (status, fetched) = http
+            .post(
+                &key.secret,
+                "dense-fixture/fetch",
+                &json!({"uri":hit["source_uri"]}),
+            )
+            .await;
+        assert_eq!(status, 200, "{fetched}");
+        assert_eq!(
+            fetched["documents"][0]["records"][1]["record_uri"],
+            hit["record_uri"]
+        );
+    }
     let windows = source_roots(&worker, "slack").await;
     assert_eq!(windows.len(), 3);
     fake.call("advance", json!({"seconds":172800}));
@@ -187,6 +222,68 @@ async fn slack_fixed_windows_threads_quarantine_and_reconcile_on_storage() {
     assert_eq!(synced(&worker, &["--kind", "content"])["paid_calls"], 0);
 }
 
+fn permalink(item: &Value) -> String {
+    format!(
+        "https://synthetic.slack.com/archives/C001/p{}",
+        item["ts"].as_str().unwrap().replace('.', "")
+    )
+}
+
+fn check_citation(
+    reader: &mut super::mcp::Mcp,
+    compact: &mut super::mcp::Mcp,
+    first: &Value,
+    second: &Value,
+    text: &str,
+) -> Value {
+    use super::mcp::body;
+    let (parent, exact) = (permalink(first), permalink(second));
+    let search = json!({"sources":["slack"],"query":text,"limit":1});
+    let hit = &body(reader.call("search", search.clone()))["hits"][0];
+    assert_eq!(hit["source_uri"], parent, "{hit}");
+    assert_eq!(hit["record_uri"], exact);
+    let window = json!({"source_id":"slack","root_id":hit["root_id"],"window":{
+        "record_id":hit["record_id"],"revision":hit["revision"],"start":0,"end":text.chars().count()}});
+    let single = body(reader.call("fetch", window.clone()));
+    let record = &single["documents"][0]["records"][0];
+    assert_eq!(record["text"], text);
+    assert_eq!(record["revision"], hit["revision"]);
+    assert_eq!(record["record_uri"], exact);
+    let uri = json!({"uri":parent});
+    let page = body(reader.call("fetch", uri.clone()));
+    let records = &page["documents"][0]["records"];
+    assert_eq!(records[0]["record_uri"], parent);
+    assert_eq!(records[1], *record);
+    for (tool, args, both) in [
+        ("search", search, false),
+        ("fetch", window.clone(), false),
+        ("fetch", uri, true),
+    ] {
+        let result = compact.call(tool, args);
+        assert!(result.get("structuredContent").is_none());
+        assert!(serde_json::to_vec(&result).unwrap().len() <= 4096);
+        let plain = result["content"][0]["text"].as_str().unwrap();
+        assert!(plain.contains(&format!("{exact}\n{text}")), "{plain}");
+        assert_eq!(plain.contains(&parent), both, "{plain}");
+        assert!(!plain.contains(hit["revision"].as_str().unwrap()));
+    }
+    window
+}
+
+fn assert_unavailable(
+    reader: &mut super::mcp::Mcp,
+    compact: &mut super::mcp::Mcp,
+    window: &Value,
+    changed: bool,
+) {
+    let result = super::mcp::body(reader.call("fetch", window.clone()));
+    assert_eq!(result["documents"], json!([]));
+    assert_eq!(result["document_changed"], changed);
+    let plain = compact.call("fetch", window.clone());
+    assert_eq!(plain["isError"], false);
+    assert!(!plain.to_string().contains("/archives/"));
+}
+
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn slack_sync_silent_content_and_revoke_on_storage() {
@@ -197,7 +294,16 @@ async fn slack_sync_silent_content_and_revoke_on_storage() {
         json!({"identity":"C001","name":"private-room","private":true}),
     );
     let message = fake.call("post", json!({"text":"fixture document 0"}));
-    let parent = fake.call("post", json!({"text":"fixture document 2"}));
+    let second = "Žlutý 🐎 okno";
+    let answer = "Příliš 🐈 odpověď";
+    for (body, vector) in [
+        (second, "fixture document 2"),
+        (answer, "fixture document 5"),
+    ] {
+        root.embedding
+            .insert_both(body, root.embedding.vector(vector));
+    }
+    let parent = fake.call("post", json!({"text":second}));
     let root_id = format!(
         "slack:T001:C001:window:{}",
         message["ts"].as_str().unwrap().replace('.', "")
@@ -220,6 +326,27 @@ async fn slack_sync_silent_content_and_revoke_on_storage() {
     let report = synced(&worker, &every_kind);
     assert_split(&report, 2);
     publish(&commit);
+    let compact_cfg = root.join("compact.toml");
+    let config = std::fs::read_to_string(&worker).unwrap();
+    std::fs::write(
+        &compact_cfg,
+        config.replace_exactly(
+            "[reader]",
+            "[reader]\nmcp_format='compact'\nmax_response_bytes=4096",
+            1,
+        ),
+    )
+    .unwrap();
+    // Pin each pair to the same content publication. Keep the same pair
+    // running across the permission change below.
+    let readers = || {
+        (
+            super::mcp::Mcp::open(&worker),
+            super::mcp::Mcp::open(&compact_cfg),
+        )
+    };
+    let (mut reader, mut compact) = readers();
+    let saved = check_citation(&mut reader, &mut compact, &message, &parent, second);
     // If the replacement is refused, the old mixed window must still go.
     fake.call("remove", json!({"channel":"C001","ts":removed["ts"]}));
     fake.call(
@@ -254,13 +381,12 @@ async fn slack_sync_silent_content_and_revoke_on_storage() {
         "edit",
         json!({"channel":"C001","ts":parent["ts"],"text":"fixture document 4"}),
     );
-    fake.call(
-        "post",
-        json!({"text":"fixture document 5","thread":parent["ts"]}),
-    );
+    let response = fake.call("post", json!({"text":answer,"thread":parent["ts"]}));
     synced(&worker, &every_kind);
     publish(&commit);
-    let mut reader = super::mcp::Mcp::open(&worker);
+    (reader, compact) = readers();
+    assert_unavailable(&mut reader, &mut compact, &saved, false);
+    let reply_window = check_citation(&mut reader, &mut compact, &parent, &response, answer);
     for request in [
         json!({"sources":["slack"],"query":"fixture query","limit":10}),
         json!({"sources":["slack"],"query":"fixture document 0","limit":10}),
@@ -274,18 +400,16 @@ async fn slack_sync_silent_content_and_revoke_on_storage() {
                 .is_empty()
         );
     }
-    let fetched = reader.call("fetch", json!({"source_id":"slack","root_id":&root_id}));
-    assert!(
-        !super::mcp::body(fetched)["documents"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    let fetched =
+        super::mcp::body(reader.call("fetch", json!({"source_id":"slack","root_id":&root_id})));
+    let visible = &fetched["documents"][0]["records"][0];
+    assert_eq!(visible["record_uri"], permalink(&message));
     fake.call("set_members", json!({"channel":"C001","members":[]}));
     // The revoke arrives in a read of several parts.
     let report = synced(&worker, &["--kind", "permissions", "--kind", "members"]);
     assert_split(&report, 3);
     publish(&commit);
+    assert_unavailable(&mut reader, &mut compact, &reply_window, false);
     // A running session reads the head at every request here and answers
     // under the published identity: the revoke reaches it without a new session.
     for (tool, request) in [
@@ -299,6 +423,9 @@ async fn slack_sync_silent_content_and_revoke_on_storage() {
         ),
         ("fetch", json!({"source_id":"slack","root_id":&root_id})),
     ] {
+        let plain = compact.call(tool, request.clone());
+        assert_eq!(plain["isError"], false);
+        assert!(!plain.to_string().contains("/archives/"));
         let result = reader.call(tool, request);
         assert!(!result["isError"].as_bool().unwrap_or(false), "{result}");
         let field = if tool == "search" {
@@ -313,6 +440,29 @@ async fn slack_sync_silent_content_and_revoke_on_storage() {
                 .is_empty()
         );
     }
+
+    // Restore access and change the reply under the same record ID.
+    fake.call("set_members", json!({"channel":"C001","members":["U001"]}));
+    fake.call(
+        "edit",
+        json!({"channel":"C001","ts":response["ts"],"text":"fixture document 5"}),
+    );
+    synced(&worker, &every_kind);
+    publish(&commit);
+    (reader, compact) = readers();
+    assert_unavailable(&mut reader, &mut compact, &reply_window, true);
+    let edited = check_citation(
+        &mut reader,
+        &mut compact,
+        &parent,
+        &response,
+        "fixture document 5",
+    );
+    fake.call("remove", json!({"channel":"C001","ts":response["ts"]}));
+    synced(&worker, &["--kind", "content"]);
+    publish(&commit);
+    (reader, compact) = readers();
+    assert_unavailable(&mut reader, &mut compact, &edited, false);
 
     // After the last window expires, a quiet channel only advances its cursor.
     for path in [&worker, &commit] {

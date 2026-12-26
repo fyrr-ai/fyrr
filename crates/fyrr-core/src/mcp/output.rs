@@ -50,6 +50,9 @@ pub struct SearchHit {
     /// Revision token of the record.
     pub revision: String,
     pub source_uri: String,
+    /// Direct link to this record, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_uri: Option<String>,
     pub source_type: String,
     pub title: Option<String>,
     pub author: Option<String>,
@@ -131,6 +134,9 @@ pub struct FetchedDocument {
 pub struct FetchedRecord {
     pub record_id: String,
     pub revision: String,
+    /// Direct link to this record, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_uri: Option<String>,
     pub text: String,
 }
 

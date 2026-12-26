@@ -10,6 +10,13 @@ struct RecordSize {
     #[serde(default, rename = "_fyrr_text_utf8_bytes")]
     bytes: Option<usize>,
 }
+
+#[derive(Deserialize)]
+struct RecordLink {
+    #[serde(rename = "_fyrr_record_uri")]
+    record_uri: Option<String>,
+}
+
 pub(super) fn text_size(metadata: &str) -> Option<usize> {
     serde_json::from_str::<RecordSize>(metadata).ok()?.bytes
 }
@@ -399,14 +406,8 @@ impl PreparedReader {
                 more = true;
                 break;
             }
-            self.append_fetch_document(
-                source,
-                root,
-                metadata.value(if by_key { key } else { row }),
-                row,
-                &connectors,
-                &mut result,
-            )?;
+            let metadata = metadata.value(if by_key { key } else { row });
+            self.append_fetch_document(source, root, metadata, row, &connectors, &mut result)?;
             if !result.document_changed {
                 result
                     .documents
@@ -416,6 +417,9 @@ impl PreparedReader {
                     .push(FetchedRecord {
                         record_id: record.into(),
                         revision: token,
+                        record_uri: serde_json::from_str::<RecordLink>(metadata)
+                            .map_err(|_| StorageUnavailable)?
+                            .record_uri,
                         text: served.into(),
                     });
             }

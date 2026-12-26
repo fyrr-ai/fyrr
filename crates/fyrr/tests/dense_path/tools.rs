@@ -419,11 +419,13 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
         false,
     );
     assert!(search_txt.contains("[1] r7"), "{search_txt}");
+    assert!(search_txt.contains("test://shared"), "{search_txt}");
     assert!(!search_txt.contains("sha256:"), "{search_txt}");
     let fetch_txt = compact_text_of(
         compact.call("fetch", json!({"source_id":"allowed","root_id":"r0"})),
         false,
     );
+    assert!(fetch_txt.contains("test://shared"), "{fetch_txt}");
     assert!(fetch_txt.starts_with("# r0"), "{fetch_txt}");
     let filters_txt = compact_text_of(compact.call("list_filters", json!({})), false);
     assert!(

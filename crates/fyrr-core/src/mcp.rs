@@ -40,7 +40,7 @@ pub use recall::*;
 pub use search::*;
 
 /// The MCP tool schema version, reported in tool `_meta` and every response.
-pub const MCP_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(4, 1);
+pub const MCP_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(4, 2);
 
 /// `tools/list` must stay within this many bytes of compact JSON. The five
 /// array operators of `filter` took it from 16 KiB to 17 KiB, the `aggregate`
