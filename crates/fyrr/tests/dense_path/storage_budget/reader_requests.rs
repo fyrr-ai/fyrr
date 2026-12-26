@@ -500,14 +500,19 @@ async fn connect_page_is_public_and_reads_nothing() {
     );
     default.stop().await;
 
-    for login in [false, true] {
+    for (login, collision) in [(false, false), (true, false), (true, true)] {
         let mut reader = Reader::start_appended(&observed, &root, |address, _| {
             let http = format!(
                 "\n[reader.http]\nlisten='{address}'\npublic_url='https://{address}/mcp'\nconnect_page=true\noperator_credential={{env='FYRR_HTTP_OPERATOR'}}\n"
             );
             if login {
+                let audience = if collision {
+                    format!("https://{address}/mcp/chatgpt")
+                } else {
+                    "fyrr-http-test".to_owned()
+                };
                 format!(
-                    "{http}oauth_client_id=\"tým & <client> ' \\\"\"\n[identity.oidc]\nissuer='{0}'\naudience='fyrr-http-test'\njwks_url='{0}/jwks'\n", issuer.url
+                    "{http}oauth_client_id=\"tým & <client> ' \\\"\"\n[identity.oidc]\nissuer='{0}'\naudience='{audience}'\njwks_url='{0}/jwks'\n", issuer.url
                 )
             } else {
                 http
@@ -545,6 +550,12 @@ async fn connect_page_is_public_and_reads_nothing() {
             login
         );
         assert_eq!(page.contains("FYRR_API_KEY"), !login);
+        assert_eq!(page.contains("/chatgpt"), !collision);
+        let chatgpt = reader.client.post(format!("{}/mcp/chatgpt", reader.base));
+        assert_eq!(
+            chatgpt.send().await.unwrap().status(),
+            if collision { 404 } else { 401 }
+        );
         for private in [
             "<script",
             "<client>",

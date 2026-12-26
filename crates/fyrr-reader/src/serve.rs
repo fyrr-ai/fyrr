@@ -339,7 +339,7 @@ pub(crate) struct McpService {
     native_slots: Arc<tokio::sync::Semaphore>,
     http: bool,
     folder_failure: Option<std::path::PathBuf>,
-    mcp_format: fyrr_core::config::McpFormat,
+    pub(crate) mcp_format: fyrr_core::config::McpFormat,
     /// `reader.max_response_bytes`, which also bounds a ChatGPT `fetch`.
     max_response_bytes: Option<usize>,
     instructions: Option<String>,

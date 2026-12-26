@@ -13,7 +13,7 @@ use axum::{
     routing::{get, post},
 };
 use fyrr_core::config::{
-    ApiKeyRole, Config, ProcessEnvironment, is_namespace_name, is_namespace_prefix,
+    ApiKeyRole, Config, McpFormat, ProcessEnvironment, is_namespace_name, is_namespace_prefix,
 };
 use fyrr_core::mcp::{ErrorCode, Refused};
 use rmcp::transport::streamable_http_server::{
@@ -40,7 +40,12 @@ const CLIENT_CLOSED_REQUEST: StatusCode = match StatusCode::from_u16(499) {
     Err(_) => unreachable!(),
 };
 
-/// What every request shares, behind one `Arc`: a request copies none of it.
+const CHATGPT_PATH: &str = "/mcp/chatgpt";
+const METADATA: &str = "/.well-known/oauth-protected-resource";
+
+/// One handle per resource. Cloning it shares admission, the scheduler,
+/// caches and limits. Only the public URL, audience and wire format differ.
+#[derive(Clone)]
 struct HttpState {
     admission: Arc<admission::Admission>,
     service: crate::serve::McpService,
@@ -273,7 +278,7 @@ impl Needs<'_> {
 /// The route of a request for the metrics: a fixed word, never the namespace.
 fn route_label(request: &Request) -> &'static str {
     match request.uri().path() {
-        "/mcp" => "mcp",
+        "/mcp" | CHATGPT_PATH => "mcp",
         "/readyz" => "readyz",
         "/admin/refresh" => "refresh",
         path if path.starts_with("/.well-known/") => "metadata",
@@ -371,7 +376,7 @@ async fn boundary_inner(
         prewarm: tool == Some(JsonRoute::Prewarm),
         namespace: namespace.as_deref(),
     };
-    let body = request.uri().path() == "/mcp" || tool.is_some();
+    let body = request.uri().path() == state.public.path() || tool.is_some();
     // Refuse only what the headers and in-memory keys can settle. Admission
     // checks again after upload and bounds any refresh by the call's deadline.
     if body && !public {
@@ -390,7 +395,7 @@ async fn boundary_inner(
         return error(StatusCode::PAYLOAD_TOO_LARGE, InvalidArgument);
     }
     if body {
-        let call = match read_call(request, tool, state.config.reader.mcp_format, metric).await {
+        let call = match read_call(request, tool, state.service.mcp_format, metric).await {
             Ok(call) => call,
             Err(response) => return response,
         };
@@ -1091,10 +1096,11 @@ fn authentication_failure(state: &HttpState, code: ReaderError) -> Response {
     );
     let challenge = match state.oidc() {
         Some(oidc) => format!(
-            "Bearer resource_metadata=\"{}://{}/.well-known/oauth-protected-resource\", \
+            "Bearer resource_metadata=\"{}://{}{METADATA}{}\", \
                 scope=\"{}\"",
             state.public.scheme(),
             state.public.authority(),
+            state.public.path(),
             oidc.advertised_scope.as_ref().unwrap_or(&oidc.scope)
         ),
         None => "Bearer".to_owned(),
@@ -1152,11 +1158,15 @@ impl hyper::body::Body for AccountedBody {
 }
 
 async fn metadata(State(state): State<Arc<HttpState>>) -> axum::Json<serde_json::Value> {
-    let h = state.http();
     let Some(oidc) = state.oidc() else {
         unreachable!("the metadata routes are registered only with an OIDC configuration");
     };
-    axum::Json(json!({"resource":h.public_url,
+    let resource = if state.public.path() == CHATGPT_PATH {
+        state.public.as_str()
+    } else {
+        &state.http().public_url
+    };
+    axum::Json(json!({"resource":resource,
             "authorization_servers":[oidc.authorization_server.as_ref().unwrap_or(&oidc.issuer)],
             "scopes_supported":[oidc.advertised_scope.as_ref().unwrap_or(&oidc.scope)],
             "bearer_methods_supported":["header"]}))
@@ -1606,30 +1616,29 @@ pub(crate) async fn serve(
     transport.legacy_session_mode = false;
     transport.json_response = true;
     transport.allowed_hosts = vec![public.authority().to_owned()];
-    let scheduler = service.clone();
-    let mcp = StreamableHttpService::new(
-        move || Ok(service.clone()),
-        Arc::new(NeverSessionManager::default()),
-        transport,
-    );
-    let mut router = Router::new()
-        .route_service("/mcp", mcp)
-        .route("/readyz", get(readiness));
+    let dedicated = config.reader.mcp_format == McpFormat::Chatgpt;
+    let mut chatgpt_url = public.clone();
+    chatgpt_url.set_path(CHATGPT_PATH);
+    // Never give a token for the existing resource a second audience.
+    let serve_chatgpt_path = !dedicated
+        && state
+            .oidc()
+            .is_none_or(|oidc| oidc.audience != chatgpt_url.as_str());
+    let mut router = Router::new().route("/readyz", get(readiness));
     if h.connect_page {
         let page = connect::page(
             &public,
             config.identity.oidc.is_some(),
             h.oauth_client_id.as_deref(),
-            config.reader.mcp_format == fyrr_core::config::McpFormat::Chatgpt,
+            dedicated,
+            serve_chatgpt_path,
         );
         router = router.route("/", get(page));
     }
     // Without an authorization server there is no metadata to advertise: the
     // routes are absent (404), which clients read as "no OAuth here".
     if config.identity.oidc.is_some() {
-        router = router
-            .route("/.well-known/oauth-protected-resource", get(metadata))
-            .route("/.well-known/oauth-protected-resource/mcp", get(metadata));
+        router = router.route(METADATA, get(metadata));
     }
     for (method, path) in V1_ROUTES {
         let route = match (method, path) {
@@ -1644,15 +1653,36 @@ pub(crate) async fn serve(
     if h.operator_credential.is_some() {
         router = router.route("/admin/refresh", post(refresh));
     }
-    let router = router
-        .layer(middleware::from_fn_with_state(state.clone(), boundary))
-        .with_state(state);
+    let mount = |mut routes: Router<Arc<HttpState>>, state: Arc<HttpState>| {
+        let path = state.public.path();
+        let service = state.service.clone();
+        let mcp = StreamableHttpService::new(
+            move || Ok(service.clone()),
+            Arc::new(NeverSessionManager::default()),
+            transport.clone(),
+        );
+        if state.auth.is_some() {
+            routes = routes.route(&format!("{METADATA}{path}"), get(metadata));
+        }
+        routes
+            .route_service(path, mcp)
+            .layer(middleware::from_fn_with_state(state.clone(), boundary))
+            .with_state(state)
+    };
+    let mut router = mount(router, state.clone());
+    if serve_chatgpt_path {
+        let mut chatgpt = (*state).clone();
+        chatgpt.public = chatgpt_url;
+        chatgpt.service.mcp_format = McpFormat::Chatgpt;
+        chatgpt.auth = chatgpt.auth.map(|auth| auth.for_resource(&chatgpt.public));
+        router = router.merge(mount(Router::new(), Arc::new(chatgpt)));
+    }
     accept(
         listener,
         router,
         metrics,
         api_keys_refresh,
-        &scheduler,
+        &service,
         terminate,
     )
     .await

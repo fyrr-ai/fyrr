@@ -37,7 +37,11 @@ async fn an_http_reader_with_api_keys_reads_them_once_per_version_check() {
     let (config, root) = setup_on(Backend::Local);
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     assert_eq!(endpoint, "local-storage", "owned by the local CI row");
-    let text = checked_every(&config, "1s");
+    let text = checked_every(&config, "1s").replace_exactly(
+        "[reader]",
+        "[reader]\nmcp_format = 'compact'",
+        1,
+    );
     let text = format!(
         "{text}\n[[identity.api_keys]]\nname='budget'\nkey={{env='FYRR_BUDGET_KEY'}}\nreaders=['usr:budget']\n\
          [[identity.api_keys]]\nname='outside'\nkey={{env='FYRR_BUDGET_OUTSIDE'}}\nreaders=['usr:out']\nnamespace_prefix='zz'\n"
@@ -45,6 +49,7 @@ async fn an_http_reader_with_api_keys_reads_them_once_per_version_check() {
     std::fs::write(&config, &text).unwrap();
     publish_kept(&config, &root);
     let key = format!("fyrr_key_{:064}", 6);
+    with_budget_key(&config, &["writer", "commit"], &key);
     let keys = super::hosts::host_command(&config)
         .args(["writer", "keys"])
         .env("FYRR_BUDGET_KEY", &key)
@@ -80,17 +85,18 @@ async fn an_http_reader_with_api_keys_reads_them_once_per_version_check() {
     let mut reader = super::http_reader::Reader::start_http(&observed, &root).await;
     // Requests that carry a key nobody published read no keys.
     let secret = format!("fyrr_key_{:064}", 7);
-    for _ in 0..20 {
-        let (status, body) = answered(|| {
-            reader
-                .client
-                .post(format!("{}/mcp", reader.base))
-                .bearer_auth(&secret)
-                .header("Accept", "application/json, text/event-stream")
-                .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
-        })
-        .await;
-        assert_eq!(status, 401, "{body}");
+    let list = |path, token| {
+        reader
+            .client
+            .post(format!("{}{path}", reader.base))
+            .bearer_auth(token)
+            .header("Accept", "application/json, text/event-stream")
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
+    };
+    for i in 0..20 {
+        let path = ["/mcp", "/mcp/chatgpt"][i % 2];
+        let (status, body) = answered(|| list(path, &secret)).await;
+        assert_eq!(status, 401, "{path}: {body}");
     }
     tokio::time::sleep(Duration::from_secs(4)).await;
     let keys_read = || {
@@ -139,6 +145,21 @@ async fn an_http_reader_with_api_keys_reads_them_once_per_version_check() {
             .collect();
         (heads, others)
     };
+    // Both MCP formats use the same warm reader and published keys.
+    let (mark, started) = (seen.len(), std::time::Instant::now());
+    for (path, tools) in [
+        ("/mcp", fyrr_core::mcp::tools_list_compact()),
+        ("/mcp/chatgpt", fyrr_core::mcp::chatgpt::tools_list()),
+    ] {
+        let (status, body) = answered(|| list(path, &key)).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["result"],
+            tools
+        );
+    }
+    let intervals = usize::try_from(started.elapsed().as_millis() / INTERVAL.as_millis()).unwrap();
+    within("both MCP formats", phase(mark), 0, intervals + 2);
     let post = |namespace: String| post_as(6, namespace);
     // A key outside its prefix reads no head: nothing of a namespace is read
     // before the published keys admit the caller.

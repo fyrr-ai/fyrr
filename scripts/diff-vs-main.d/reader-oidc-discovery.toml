@@ -5,6 +5,30 @@ storage = ["local"]
 match = '^discovery \| answer\.resource: "http://127\.0\.0\.1:\d+/mcp" -> "http://127\.0\.0\.1:\d+/mcp"$'
 why = "The two readers listen on separate ephemeral ports."
 
+[[expect]]
+match = '^ChatGPT (discovery|challenge) \| answer: "" -> -$'
+why = "Both new paths replace an empty 404 response with JSON."
+
+[[expect]]
+match = '^ChatGPT discovery \| (status: 404 -> 200|answer\.authorization_servers: - -> \["https://issuer\.invalid"\]|answer\.bearer_methods_supported: - -> \["header"\]|answer\.scopes_supported: - -> \["docs:read"\])$'
+why = "Discovery advertises the same login, bearer method and scope."
+
+[[expect]]
+match = '^ChatGPT discovery \| answer\.resource: (-|"http://127\.0\.0\.1:\d+/mcp/chatgpt") -> "http://127\.0\.0\.1:\d+/mcp/chatgpt"$'
+why = "The new resource has its own path on the reader's ephemeral port."
+
+[[expect]]
+match = '^ChatGPT challenge \| (status: 404 -> 401|answer\.error: - -> "unauthorized")$'
+why = "The new MCP endpoint requires authentication."
+
+[[expect]]
+match = '^ChatGPT challenge \| headers\.www-authenticate: (null|"Bearer resource_metadata=\\"http://127\.0\.0\.1:\d+/\.well-known/oauth-protected-resource/mcp/chatgpt\\", scope=\\"docs:read\\"") -> "Bearer resource_metadata=\\"http://127\.0\.0\.1:\d+/\.well-known/oauth-protected-resource/mcp/chatgpt\\", scope=\\"docs:read\\""$'
+why = "The challenge names the ChatGPT metadata on the reader's ephemeral port."
+
+[[expect]]
+match = '^stop the reader \| messages(: (-|\[\]) -> (-|\[\])|\[0\]: ("reader_refresh status=ready content_sequence=1" -> -|- -> "reader_refresh status=ready content_sequence=1"))$'
+why = "Whether the reader logs its first refresh before it stops depends on timing."
+
 [fixture]
 documents = 2
 config = { worker = "# fyrr-test-head-check = held\n" }
@@ -30,6 +54,20 @@ snapshot = false
 [[step]]
 name = "discovery"
 http = { path = "/.well-known/oauth-protected-resource", want = 200 }
+requests = "local"
+ignore_requests = ['^GET ok dataset\.lance/']
+snapshot = false
+
+[[step]]
+name = "ChatGPT discovery"
+http = { path = "/.well-known/oauth-protected-resource/mcp/chatgpt" }
+requests = "local"
+ignore_requests = ['^GET ok dataset\.lance/']
+snapshot = false
+
+[[step]]
+name = "ChatGPT challenge"
+http = { method = "POST", path = "/mcp/chatgpt", response_headers = ["WWW-Authenticate"] }
 requests = "local"
 ignore_requests = ['^GET ok dataset\.lance/']
 snapshot = false

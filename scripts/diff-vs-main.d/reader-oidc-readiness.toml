@@ -2,36 +2,6 @@
 storage = ["local"]
 
 [[expect]]
-match = '^readiness without a usable signing key \| status: 200 -> 503$'
-why = "Readiness needs a decodable signing key."
-required = true
-
-[[expect]]
-match = '^readiness without a usable signing key \| answer\.error: - -> "authorization_unavailable"$'
-why = "The probe names the unavailable signing keys."
-required = true
-
-[[expect]]
-match = '^readiness without a usable signing key \| answer\.publication_id: "pub-\{hex\}" -> -$'
-why = "A failed OIDC probe returns only the error code."
-required = true
-
-[[expect]]
-match = '^readiness without a usable signing key \| answer\.ready: true -> -$'
-why = "A failed OIDC probe returns only the error code."
-required = true
-
-[[expect]]
-match = '^readiness without a usable signing key \| answer\.state: "[a-z-]+" -> -$'
-why = "A failed OIDC probe returns only the error code."
-required = true
-
-[[expect]]
-match = '^readiness without a usable signing key \| answer\.warm_ready: (true|false) -> -$'
-why = "A failed OIDC probe returns only the error code."
-required = true
-
-[[expect]]
 match = '^stop the reader \| messages(: (-|\[\]) -> (-|\[\])|\[0\]: ("reader_refresh status=ready content_sequence=1" -> -|- -> "reader_refresh status=ready content_sequence=1"))$'
 why = "Whether the reader logs its first refresh before it stops depends on timing."
 
@@ -58,7 +28,7 @@ snapshot = false
 
 [[step]]
 name = "readiness without a usable signing key"
-http = { method = "GET", path = "/readyz" }
+http = { method = "GET", path = "/readyz", want = 503 }
 requests = "local"
 # The reader warms the dataset in the background while the probe runs.
 ignore_requests = ['^GET ok dataset\.lance/']

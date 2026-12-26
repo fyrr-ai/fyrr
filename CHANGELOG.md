@@ -26,6 +26,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [`writer sync --dry-run`](docs/connectors/README.md#add-a-source) ends on a terminal with how many documents and how much text it read, an upper price for paid embedding services (including model checks), and a warning when a source exceeds its share of the spending limit (needs v0.3.0).
 - [Microsoft Entra ID and Okta sign-in](docs/identity.md#sign-in-with-microsoft-entra-id-or-okta) can match access tokens to SCIM users by immutable ID (needs v0.3.0).
 - [SCIM provisioning](docs/identity.md#scim) accepts the documented Microsoft Entra ID and Okta requests, including changes without `If-Match` (needs v0.3.0).
+- One HTTP reader can serve [Claude and ChatGPT](docs/connect.md#chatgpt) on `/mcp` and `/mcp/chatgpt` with shared permissions and limits (needs v0.3.0).
 - HTTP readers can show a public [setup page](docs/connect.md#the-team-setup-page) with the server address, Claude connector links and instructions for each assistant (needs v0.3.0).
 - The [team server](docs/team-login.md) can import a Keycloak realm for Google Workspace, Microsoft Entra ID or [LDAP and Active Directory](docs/team-login.md#ldap-or-active-directory) sign-in.
 - [Dropbox](docs/connectors/dropbox.md#scope) can index a folder tree or the whole token root with `include_subfolders = true` (needs v0.3.0).
