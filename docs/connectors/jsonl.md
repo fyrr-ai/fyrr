@@ -51,6 +51,7 @@ import csv
 import json
 from pathlib import Path
 
+csv.field_size_limit(16 << 20)
 target = Path("old-tickets.jsonl")
 draft = target.with_suffix(".tmp")
 with open("old-tickets.csv", encoding="utf-8-sig", newline="") as src:

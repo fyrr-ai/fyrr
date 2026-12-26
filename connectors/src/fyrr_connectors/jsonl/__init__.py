@@ -1,11 +1,13 @@
 """One complete JSON Lines export for a fixed audience."""
 
 import json
+import re
 from collections.abc import Iterator
 from datetime import datetime
+from ipaddress import IPv4Address, IPv6Address
 from tempfile import TemporaryFile
 from typing import BinaryIO
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from .._snapshot import MAX_ENTRIES, Document, Snapshot
 from ..arrow import _instant
@@ -61,9 +63,23 @@ class Jsonl(Snapshot[NoConfig, Scope]):
                 or url.username is not None
                 or any(c.isspace() for c in uri)
                 or "\\" in uri
+                or re.search(r"%(?![0-9a-fA-F]{2})", uri)
             ):
                 raise ValueError
             _ = url.port  # Also reject an invalid or out-of-range port.
+            if url.netloc.startswith("["):
+                if IPv6Address(url.hostname).scope_id is not None:
+                    raise ValueError
+            else:
+                # Check the decoded host while keeping the original link for hits.
+                host = unquote(url.hostname, errors="strict").encode("idna").removesuffix(b".")
+                if len(host) > 253 or not all(
+                    re.fullmatch(rb"[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?", label)
+                    for label in host.split(b".")
+                ):
+                    raise ValueError
+                if host.rsplit(b".", 1)[-1].isdigit():
+                    IPv4Address(host.decode())
         else:
             uri = f"urn:fyrr:{self.context.source_id}:{quote(root, safe='')}"
         updated = datetime.fromisoformat(row["updated_at"]) if "updated_at" in row else None
