@@ -61,7 +61,7 @@ def _files(api, scope: Scope, listed) -> Iterator[dict]:
             ):
                 raise ValueError("dropbox_entry_invalid")
             if (
-                name.lower().endswith(extensions)
+                name.strip().lower().endswith(extensions)
                 and item.get("is_downloadable", True)
                 and item.get("symlink_info") is None
             ):

@@ -28,6 +28,11 @@ folder_path = "/Team/Příručky"
 """
 
 [[step]]
+name = "reconcile before indexing any files"
+run = ["writer", "sync", "docs", "--kind", "reconcile"]
+want = 0
+
+[[step]]
 name = "read the file"
 run = ["writer", "sync", "docs", "--kind", "content"]
 want = 0

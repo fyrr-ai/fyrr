@@ -167,6 +167,37 @@ def sibling(key, name=None):
     return file(name or key + ".txt", id="id:" + key, rev="123456789", size=len(BODY))
 
 
+def test_reconcile_before_first_sync(dropbox):
+    _, entry, _, download, calls, settings = dropbox
+    [listing] = file_scan("dropbox", settings, SCOPE, {}).listing(None)
+    assert listing.complete and list(listing.root_ids) == ["dropbox:" + entry["id"]]
+    assert [path for path, _ in calls] == [LIST, LIST + "/continue"] * 2
+    # Once a deletion is possible, an unindexed file must still prove readability.
+    download["status"] = 409
+    with pytest.raises(ValueError, match="http_failure"):
+        next(file_scan("dropbox", settings, SCOPE, {"dropbox:id:gone": "old"}).listing(None))
+
+
+@pytest.mark.parametrize("readers", [("grp:testkit",), ()], ids=["fixed", "sync"])
+def test_trailing_space_keeps_published_file(dropbox, readers):
+    _, entry, page, _, calls, settings = dropbox
+    page["entries"].append(sibling("good"))
+    known = {}
+
+    def source():
+        return file_scan("dropbox", settings, SCOPE, known, readers=readers)
+
+    [initial] = source().content(None)
+    known.update((r["root_id"], r["source_revision"]) for r in initial.changes.to_pylist())
+    entry.update(file(entry["name"] + " "))
+    calls.clear()
+    [bad] = [row for batch in source().content(None) for row in batch.changes.to_pylist()]
+    assert bad["op"] == "upsert" and bad["root_id"] == "dropbox:" + entry["id"]
+    assert bad["source_revision"].startswith("invalid:")
+    assert set(next(source().listing(None)).root_ids) == known.keys()
+    assert not any(path == DOWNLOAD for path, _ in calls)
+
+
 @pytest.mark.parametrize("name", ["sub/úvod.md", "a%2fb.txt", "a\\b.txt", "a\x00.txt", "ΟΣ.txt"])
 def test_quarantine_keeps_file_ids(dropbox, name):
     _, entry, page, download, calls, settings = dropbox

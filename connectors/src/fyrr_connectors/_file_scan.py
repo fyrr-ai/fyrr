@@ -60,9 +60,9 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
         for doc in self._scan(seen):
             assert isinstance(doc, File)
             known = revisions()
-            # Even a new file must prove the listing readable before it can
-            # justify deleting older roots. Once proved, skip other new files.
-            if indexed_only and readable and doc.root_id not in known:
+            # Reconcile needs proof of readability only when there are
+            # indexed roots it could delete. Once proved, skip new files.
+            if indexed_only and (readable or not known) and doc.root_id not in known:
                 continue
             stamp = known[doc.root_id].partition(":")[2] if self._unchanged(doc, known) else ""
             if stamp and (listing or (not self.context.full and stamp not in retries)):
