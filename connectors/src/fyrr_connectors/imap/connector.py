@@ -31,10 +31,13 @@ def _parse(raw: bytes) -> EmailMessage:
     remaining_cost = 1 << 26
 
     class Message(EmailMessage):
+        depth = 1
+
         def attach(self, payload) -> None:
             nonlocal parts
             parts += 1
-            if parts > 4096:
+            payload.depth = self.depth + 1
+            if parts > 4096 or payload.depth > 16:
                 raise _StructureLimit
             super().attach(payload)
 
