@@ -337,6 +337,56 @@ def test_retry_keeps_blank_checkpoint(dropbox):
     assert [path for path, _ in calls] == [LIST, LIST + "/continue"]
 
 
+@pytest.mark.parametrize(
+    ("name", "data"),
+    [("Úvod.MD", " \n\u3000".encode()), ("Úvod.MD", b""), ("Nový soubor.pdf", pdf(scan=True))],
+    ids=["blank", "zero", "pdf"],
+)
+def test_blank_replacement_with_quarantine(dropbox, name, data, subtests):
+    _, entry, page, download, calls, settings = dropbox
+    scope = dict(SCOPE, include_documents=True)
+    known = {}
+    cursor = None
+
+    def sync():
+        nonlocal cursor
+        calls.clear()
+        rows = []
+        for batch in file_scan("dropbox", settings, scope, known).content(cursor):
+            cursor = batch.cursor
+            rows.extend(batch.changes.to_pylist())
+        return rows
+
+    [original] = sync()
+    root = original["root_id"]
+    known[root] = original["source_revision"]
+    entry.update(file(name), rev="999999999", size=len(data))
+    download["data"] = data
+    page["entries"].append(sibling("blocked", "a%2fb.txt"))
+    with subtests.test("replacement"):
+        bad, gone = sync()
+        assert bad["source_revision"].startswith("invalid:")
+        assert gone["op"] == "delete" and gone["root_id"] == root
+        assert [path for path, _ in calls] == [LIST, LIST + "/continue", DOWNLOAD] * 2
+    known.clear()
+    with subtests.test("repeat"):
+        [retry] = sync()
+        assert retry["source_revision"].startswith("invalid:")
+        assert [path for path, _ in calls] == [LIST, LIST + "/continue"] + (
+            [] if data else [DOWNLOAD]
+        )
+    cursor = None
+    with subtests.test("fresh scan"):
+        [retry] = sync()
+        assert retry["source_revision"].startswith("invalid:")
+    download["status"] = 409
+    known["dropbox:id:gone"] = "previous"
+    for checkpoint in [None] if data else [None, cursor]:
+        with pytest.raises(ValueError, match="no_readable_items"):
+            for batch in file_scan("dropbox", settings, scope, known).content(checkpoint):
+                assert "delete" not in batch.changes["op"].to_pylist()
+
+
 def test_retry_when_only_failures_fill_a_batch(dropbox):
     _, entry, page, download, calls, settings = dropbox
     page["entries"] = [
