@@ -638,6 +638,7 @@ mod tests {
             updated_at: DateTime::UNIX_EPOCH,
             lease: None,
             last: None,
+            last_complete_listing: None,
             completed_generation: 0,
         };
         (format!("cursors/{source}-{}.json", kind.as_str()), state)

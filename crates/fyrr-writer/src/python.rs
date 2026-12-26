@@ -196,12 +196,10 @@ pub(crate) fn prepared_sync(
         let defaults = crate::providers::default_kinds(info, source);
         let monitored = loaded.config.writer.serve.metrics_listen.is_some();
         if monitored {
-            // Announce optional kinds before the first one can hang,
-            // including when this worker only retries rights.
+            // Even a content-only source must signal that discovery
+            // succeeded before its first read can hang.
             for &kind in &defaults {
-                if kind != SyncKind::Content {
-                    Progress::Scheduled.send(kind);
-                }
+                Progress::Scheduled.send(kind);
             }
         }
         let kinds = crate::providers::select_kinds(defaults, requested).0;
@@ -222,10 +220,11 @@ pub(crate) fn prepared_sync(
                 prepared_kind(loaded, source_id, run, &mut cache, &mut spare, credentials)
                     .await
                     .unwrap_or_else(|error| KindOutcome::failed(kind, error));
-            if monitored && outcome.skipped.is_none() {
-                if outcome.last_read_at.is_some() {
-                    Progress::Complete.send(kind);
-                } else {
+            if monitored {
+                // A later kind can hang before the final report arrives.
+                if let Some(at) = outcome.last_read_at {
+                    Progress::Complete(at.timestamp_millis()).send(kind);
+                } else if outcome.skipped.is_none() {
                     Progress::Failed.send(kind);
                 }
             }

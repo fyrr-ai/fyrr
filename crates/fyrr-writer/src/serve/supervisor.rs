@@ -154,9 +154,10 @@ pub(super) fn run(
         last = now;
         running.retain_mut(|(i, worker)| {
             let result = worker.poll();
-            if let (Some((_, health)), Some(events)) = (&mut observer.metrics, &mut worker.progress)
+            if let (Some((_, health)), Some(progress)) =
+                (&mut observer.metrics, &mut worker.progress)
             {
-                for (kind, event) in SyncKind::ALL.into_iter().zip(events) {
+                for (kind, event) in SyncKind::ALL.into_iter().zip(&mut progress.events) {
                     if let Some(event) = event.take() {
                         health.progress(*i, kind, event, now.timestamp_millis());
                     }

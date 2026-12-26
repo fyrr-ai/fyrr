@@ -298,6 +298,9 @@ impl Preparation<'_> {
         // A completed read, even one that found nothing, moves the schedule and
         // is the record of the source's last read.
         state.updated_at = fyrr_core::clock::now();
+        if kind == SyncKind::Reconcile && stats.listing_complete {
+            state.last_complete_listing = Some(state.updated_at);
+        }
         lease.write(state.clone()).await?;
         let next_due = state::next_due(source, kind, &state);
         let Some(cache) = &*embedding else {
@@ -329,9 +332,12 @@ fn not_due(
 ) -> KindOutcome {
     KindOutcome {
         skipped: Some(crate::sync::Skipped::IntervalNotDue),
-        // Another writer may have completed the read. A listing also
-        // moves updated_at when incomplete, so its timestamp alone cannot tell.
-        last_read_at: (kind != SyncKind::Reconcile).then_some(state.updated_at),
+        // Partial listings also advance the schedule.
+        last_read_at: if kind == SyncKind::Reconcile {
+            state.last_complete_listing
+        } else {
+            Some(state.updated_at)
+        },
         next_due,
         ..KindOutcome::read(kind, KindStats::default())
     }

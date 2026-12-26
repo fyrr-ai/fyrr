@@ -15,6 +15,14 @@ struct Read {
     saved: Option<i64>,
 }
 
+impl Read {
+    fn observe(&mut self, at: i64, started: i64) {
+        if (started..=fyrr_core::clock::now().timestamp_millis()).contains(&at) {
+            self.completed = Some(at);
+        }
+    }
+}
+
 pub(super) struct Health {
     started: i64,
     reads: Vec<BTreeMap<SyncKind, Read>>,
@@ -38,8 +46,7 @@ impl Health {
                         Some((
                             kind,
                             Read {
-                                // A queued worker has yet to discover optional kinds.
-                                active: kind == SyncKind::Content,
+                                active: false,
                                 grace,
                                 completed: None,
                                 batch: None,
@@ -58,7 +65,7 @@ impl Health {
                 .collect(),
         };
         for index in 0..health.reads.len() {
-            health.publish(index);
+            health.publish(index, false);
         }
         health
     }
@@ -76,11 +83,11 @@ impl Health {
         })
     }
 
-    fn publish(&self, index: usize) {
+    fn publish(&self, index: usize, discovery_failed: bool) {
         let next = self.reads[index]
-            .values()
-            .filter(|read| read.active)
-            .map(|read| {
+            .iter()
+            .filter(|(kind, read)| **kind == SyncKind::Content || read.active || discovery_failed)
+            .map(|(_, read)| {
                 read.completed
                     .or(read.batch.max(read.saved))
                     .unwrap_or(self.started)
@@ -101,10 +108,10 @@ impl Health {
             Progress::Scheduled => {}
             Progress::Saved => read.saved = Some(now),
             Progress::Batch => read.batch = Some(now),
-            Progress::Complete => read.completed = Some(now),
+            Progress::Complete(at) => read.observe(at, self.started),
             Progress::Failed => read.batch = None,
         }
-        self.publish(index);
+        self.publish(index, false);
     }
 
     // A worker that died mid-read must not leave a provisional batch behind.
@@ -115,7 +122,6 @@ impl Health {
         }
         // A nonblocking notification may be dropped. The final report
         // carries the actual completion time, never the end of another kind.
-        let now = fyrr_core::clock::now();
         for outcome in report.and_then(|r| r.kinds.as_deref()).unwrap_or_default() {
             if outcome.error == Some(crate::WriterError::SourceRetired) {
                 reads.clear();
@@ -127,12 +133,13 @@ impl Health {
             read.active = true;
             if outcome.error.is_none()
                 && let Some(at) = outcome.last_read_at
-                && at <= now
-                && at.timestamp_millis() >= self.started
             {
-                read.completed = Some(at.timestamp_millis());
+                read.observe(at.timestamp_millis(), self.started);
             }
         }
-        self.publish(index);
+        // While queued only content is certain. If discovery itself
+        // failed, use all configured intervals until it succeeds.
+        let discovery_failed = !reads.values().any(|read| read.active);
+        self.publish(index, discovery_failed);
     }
 }

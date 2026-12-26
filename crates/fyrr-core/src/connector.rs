@@ -358,6 +358,12 @@ pub struct CursorState {
     /// Incremented when a rejected envelope rewinds the cursor.
     pub rejection_generation: u32,
     pub updated_at: DateTime<Utc>,
+    /// Optional monitoring hint, outside the cursor contract. Writers of
+    /// 0.2 can ignore or drop it when rewriting a 2.0 cursor. Neither
+    /// scheduling nor publication depends on this value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub last_complete_listing: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<crate::publication::Lease>,
     /// The newest envelope this cursor confirmed. Only the envelopes that

@@ -775,6 +775,20 @@ async fn serve_health_tracks_each_read_and_a_first_read_in_progress() {
         stop(service);
     }
 
+    // The local-files provider rejects the fixture key before discovery.
+    configure(
+        "unknown-scope",
+        "type='local-files'\npermissions='sync'\nintervals={content='1h',permissions='10s',members='10s'}",
+    );
+    let service = start();
+    hosts::writer_metrics(metrics, |body| {
+        body.contains("fyrr_writer_failed_sources 1\n")
+    })
+    .await;
+    advance(31);
+    probe(503).await;
+    stop(service);
+
     let permissions_since = async |retry: i64| {
         hosts::writer_metrics(metrics, |body| {
             body.lines().any(|line| {
@@ -838,27 +852,59 @@ async fn serve_health_tracks_each_read_and_a_first_read_in_progress() {
         );
     };
 
-    // Another writer moves the content cursor. When this service wakes
-    // for permissions it skips content and learns the new completion time.
+    // An external sync completes content before this worker skips it
+    // and hangs in members. Check the original time, not the skip time.
     configure(
         "shared",
-        "type='incremental-test'\npermissions='sync'\nintervals={content='20s',permissions='20s'}",
+        "type='incremental-test'\npermissions='sync'\nintervals={content='30s',permissions='45s',members='45s'}",
     );
     input(&root, json!({"epoch":1}));
     let service = start();
     permissions_since(1).await;
-    advance(15);
+    advance(25);
     worker_sync(&config, &["shared", "--kind", "content"]);
-    let next = fyrr_core::clock::now().timestamp() + 10;
-    advance(10);
-    permissions_since(next).await;
-    input(&root, json!({"mode":"hang"}));
-    advance(36);
-    wait("entered");
+    input(
+        &root,
+        json!({"epoch":2,"gate":"members","gate_revisions":[]}),
+    );
+    advance(24);
+    wait("gate-ready");
+    advance(44);
     probe(200).await;
-    advance(15);
+    advance(27);
     probe(503).await;
     stop(service);
+    std::fs::remove_file(root.join("gate-ready")).unwrap();
+
+    // A skipped listing learns the last complete listing from the cursor.
+    // A partial listing also advances the schedule but cannot clear an alarm.
+    for (id, complete) in [("whole", true), ("partial", false)] {
+        configure(
+            id,
+            "type='incremental-test'\npermissions='sync'\nintervals={permissions='20s',reconcile='20s'}",
+        );
+        input(
+            &root,
+            json!({"epoch":1,"listing":[{"last":true,"complete":false,"roots":[]}]}),
+        );
+        let service = start();
+        permissions_since(1).await;
+        advance(15);
+        input(
+            &root,
+            json!({"epoch":2,"listing":[{"last":true,"complete":complete,"roots":[]}]}),
+        );
+        worker_sync(&config, &[id, "--kind", "reconcile"]);
+        let next = fyrr_core::clock::now().timestamp() + 10;
+        advance(10);
+        permissions_since(next).await;
+        input(&root, json!({"mode":"hang"}));
+        advance(36);
+        wait("entered");
+        probe(if complete { 200 } else { 503 }).await;
+        stop(service);
+        std::fs::remove_file(root.join("entered")).unwrap();
+    }
 
     // With one job, the second source cannot discover its capabilities
     // while the first is hung. Neither provider implements reconcile.
@@ -874,7 +920,6 @@ async fn serve_health_tracks_each_read_and_a_first_read_in_progress() {
         ),
     )
     .unwrap();
-    std::fs::remove_file(root.join("entered")).unwrap();
     let service = start();
     wait("entered");
     advance(5);
