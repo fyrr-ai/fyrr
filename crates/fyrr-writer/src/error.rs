@@ -172,6 +172,7 @@ writer_errors! {
     LeaseEpochOverflow => ("lease_epoch_overflow", false),
     LeaseInvalid => ("lease_invalid", false),
     LeaseLost => ("lease_lost", false),
+    LinearTeamIdsInvalid => ("linear_team_ids_invalid", false),
     MembershipExpansionLimit => ("membership_expansion_limit", false),
     MembershipSnapshotInvalid => ("membership_snapshot_invalid", false),
     PermissionCursorLost => ("permission_cursor_lost", false),
