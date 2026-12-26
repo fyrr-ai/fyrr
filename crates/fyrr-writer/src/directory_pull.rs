@@ -789,7 +789,7 @@ pub(crate) async fn pull_during<F: std::future::Future<Output = ()>>(
     // The namespace lease is held from before the read until its publication, so
     // an older read can never publish after a newer one and restore a grant that
     // the newer one revoked.
-    crate::lease::LeaseGuard::with_unscanned(config, |lease| async move {
+    let result = crate::lease::LeaseGuard::with_unscanned(config, |lease| async move {
         let read_started = fyrr_core::clock::now();
         let read = async {
             match config.identity.directory.provider {
@@ -849,7 +849,11 @@ pub(crate) async fn pull_during<F: std::future::Future<Output = ()>>(
             .await
             .map(|published| Some(published.report(config)))
     })
-    .await
+    .await;
+    if matches!(result, Ok(Some(_))) {
+        crate::failures::pulled(config, stop.is_none()).await;
+    }
+    result
 }
 
 pub(crate) fn corporate(config: &Config, email: &str) -> bool {

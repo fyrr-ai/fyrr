@@ -3,7 +3,7 @@ use super::{grants, input};
 use crate::{Result, WriterError, apply, commit, io};
 use arrow_array::BooleanArray;
 use futures::TryStreamExt;
-use fyrr_core::config::{Config, PermissionsMode};
+use fyrr_core::config::{Config, DirectoryProvider, PermissionsMode};
 use fyrr_core::connector::{API_SOURCE_ID, SyncKind};
 use fyrr_core::directory::DirectorySnapshot;
 use fyrr_core::envelope::{DocumentIntent, EnvelopePayload};
@@ -23,7 +23,7 @@ const URL: Answer = (
     "Use the source and root ID. The URL must identify one published document.",
 );
 
-#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+#[derive(Debug, Clone, PartialEq, Eq, clap::Parser)]
 pub struct Explain {
     /// Canonical person, as for identity.stdio_user.
     #[arg(long, value_parser = explain_id)]
@@ -203,7 +203,10 @@ async fn published(
                 "Compare the identity and publication used for fetch.",
             )
         } else if policy.fixed_grants.contains_key(&source) {
-            ("fixed_grants", "Check the configured readers and commit.")
+            (
+                "fixed_grants",
+                "Check the configured readers and run `fyrr writer commit`.",
+            )
         } else if source == API_SOURCE_ID && readers.is_empty() {
             (
                 "no_readers",
@@ -219,7 +222,7 @@ async fn published(
         } else if state.awaits_permissions() {
             (
                 "awaiting_permissions",
-                "Sync permissions for this revision and commit.",
+                "Run `fyrr writer sync --kind permissions` and `fyrr writer commit` for this revision.",
             )
         } else if state.permission.is_some_and(|p| p.readers.is_empty()) {
             (
@@ -273,10 +276,14 @@ async fn denied(
         |_, person| linked |= person.as_deref() == Some(key),
     )?;
     if !linked {
-        return Ok((
-            "account_not_linked",
-            "Check the source account, email and directory link.",
-        ));
+        let next = match config.identity.directory.provider {
+            DirectoryProvider::Scim => "Check SCIM provisioning and the source account mapping.",
+            DirectoryProvider::None => "Check the source account and its verified email.",
+            DirectoryProvider::Keycloak | DirectoryProvider::Snapshot => {
+                "Check the source account, email and directory link. After fixing the directory run `fyrr writer sync --directory`."
+            }
+        };
+        return Ok(("account_not_linked", next));
     }
     let tokens = apply::SourceTokens::new(config, &hasher, source);
     if readers.is_empty() {
@@ -288,7 +295,7 @@ async fn denied(
         if unmatched.is_empty() {
             return Ok((
                 "not_in_group",
-                "Check group membership, sync members and commit.",
+                "Check group membership, then run `fyrr writer sync --kind members` and `fyrr writer commit`.",
             ));
         }
     }
@@ -302,7 +309,10 @@ async fn denied(
 // damaged link cannot prove anything about older documents.
 async fn absent(config: &Config, head: &ServingHead, source: &str, id: &str) -> Result<Answer> {
     if !config.sources.iter().any(|s| s.id == source) {
-        return Ok(UNKNOWN);
+        return Ok((
+            "unknown",
+            "Check the configured source IDs with `writer_status` or `fyrr writer status --sources`.",
+        ));
     }
     let kind = SyncKind::Content;
     let taken = commit::taken(config, head).await?;
@@ -319,7 +329,7 @@ async fn absent(config: &Config, head: &ServingHead, source: &str, id: &str) -> 
     {
         return Ok((
             "not_read_yet",
-            "No completed content read is recorded. Sync content and commit.",
+            "No completed content read is recorded. Run `fyrr writer sync --kind content` and `fyrr writer commit`.",
         ));
     }
     let (store, root) = namespace_store(config)?;
@@ -352,7 +362,10 @@ async fn absent(config: &Config, head: &ServingHead, source: &str, id: &str) -> 
             if let Some(doc) = content.documents.iter().find(|d| d.root_id == id) {
                 answer = Some(
                     if doc.intent == DocumentIntent::Replace && !taken.contains(&link) {
-                        ("not_published", "Check writer status and commit.")
+                        (
+                            "not_published",
+                            "Check `fyrr writer status` and run `fyrr writer commit`.",
+                        )
                     } else {
                         UNKNOWN
                     },
@@ -360,7 +373,7 @@ async fn absent(config: &Config, head: &ServingHead, source: &str, id: &str) -> 
             } else if content.quarantined.iter().any(|q| q.root_digest == digest) {
                 answer = Some((
                     "quarantined",
-                    "Check writer status --sources and retry the sync.",
+                    "Check `fyrr writer status --sources` and retry `fyrr writer sync`.",
                 ));
             }
         }

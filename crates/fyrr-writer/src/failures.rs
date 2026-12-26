@@ -1,10 +1,10 @@
 //! Best-effort diagnostics on the writer host. Never part of a cursor,
 //! a publication, the retry schedule or the health check.
-use crate::WriterError;
 use crate::sync::{PreparedReport, ProviderCause};
 use crate::worker::Diagnostic;
+use crate::{ProviderReason, WriterError};
 use chrono::{DateTime, Utc};
-use fyrr_core::config::{Config, SourceConfig};
+use fyrr_core::config::{Config, DirectoryProvider, SourceConfig};
 use fyrr_core::connector::SyncKind;
 use fyrr_core::limits::{Json, digest_json};
 use serde::{Deserialize, Serialize};
@@ -38,17 +38,24 @@ impl Failure {
         at: DateTime<Utc>,
         retry_at: Option<DateTime<Utc>>,
     ) -> Self {
-        let (code, cause) = report
+        let (mut code, cause) = report
             .and_then(PreparedReport::failure)
             .map_or((Code::Worker(fallback), None), |(code, cause)| {
                 (Code::Writer(code), cause)
             });
-        let kind = report
+        let failed = report
             .and_then(|report| report.kinds.as_deref())
             .unwrap_or_default()
             .iter()
-            .find(|k| k.error.is_some())
-            .map(|k| k.kind);
+            .find(|k| k.error.is_some());
+        // WriterError serializes as just its code. Use the existing worker
+        // diagnostic to retain the host's independent, closed classification.
+        if let Some(kind) = failed
+            && matches!(code, Code::Writer(WriterError::ProviderFailure))
+            && !kind.reason.is_other()
+        {
+            code = Code::Worker(Diagnostic::ProviderDetail(None, kind.reason));
+        }
         let micros = |time: DateTime<Utc>| {
             DateTime::from_timestamp_micros(time.timestamp_micros()).unwrap_or(time)
         };
@@ -57,7 +64,7 @@ impl Failure {
             cause,
             at: micros(at),
             retry_at: retry_at.map(micros),
-            kind,
+            kind: failed.map(|k| k.kind),
         }
     }
 
@@ -92,7 +99,7 @@ fn path(config: &Config, source: &SourceConfig) -> Option<PathBuf> {
 }
 
 // Read back only typed fields, even if a local file has been replaced.
-fn read(path: &Path) -> Option<Failure> {
+fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     if !fyrr_storage::is_private_directory(&fs::symlink_metadata(path.parent()?).ok()?) {
         return None;
     }
@@ -109,23 +116,82 @@ fn read(path: &Path) -> Option<Failure> {
 }
 
 pub(crate) fn status(config: &Config, source: &SourceConfig) -> Option<serde_json::Value> {
-    let failure = read(&path(config, source)?)?;
-    Some(serde_json::json!({
-        "code": failure.code(), "cause": failure.cause,
-        "at": failure.at, "retry_at": failure.retry_at,
-    }))
+    let failure: Failure = read(&path(config, source)?)?;
+    let (code, cause) = failure.codes();
+    let mut result = serde_json::json!({
+        "code":code, "cause":cause, "at":failure.at, "retry_at":failure.retry_at,
+    });
+    let next = match failure.code {
+        Code::Worker(d @ (Diagnostic::TimedOut | Diagnostic::InvalidSource)) => Some(d.to_string()),
+        _ if code == "provider_failure" => {
+            let reason = match failure.code {
+                Code::Worker(Diagnostic::ProviderDetail(_, reason)) => reason,
+                _ => ProviderReason::Other,
+            };
+            crate::sync::provider_hint(source, std::iter::once((cause, reason)), None)
+        }
+        _ => fyrr_storage::code_hint(code, None),
+    };
+    if let Some(next) = next {
+        result["next"] = next.into();
+    }
+    Some(result)
+}
+
+fn pull_path(config: &Config) -> Option<PathBuf> {
+    let directory = &config.identity.directory;
+    if !matches!(
+        directory.provider,
+        DirectoryProvider::Keycloak | DirectoryProvider::Snapshot
+    ) {
+        return None;
+    }
+    let key = digest_json(
+        &(
+            &config.storage.uri,
+            &config.storage.endpoint,
+            &config.namespace.name,
+            directory.provider,
+            &directory.endpoint,
+            &directory.realm,
+            &directory.snapshot_file,
+        ),
+        Json::Compact,
+    );
+    Some(
+        crate::scratch::base_path(config)
+            .ok()?
+            .join(format!("pull-{key}.json")),
+    )
+}
+
+pub(crate) fn last_pull(config: &Config) -> Option<DateTime<Utc>> {
+    read(&pull_path(config)?)
+}
+
+/// Record only successful pulls, after releasing the namespace lease. The
+/// service can resume commits without waiting for local disk I/O.
+pub(crate) async fn pulled(config: &Config, wait: bool) {
+    if let Some(path) = pull_path(config) {
+        let at = fyrr_core::clock::now();
+        let task = tokio::task::spawn_blocking(move || update(&path, Update::Pulled(at)));
+        if wait {
+            let _ = task.await;
+        }
+    }
 }
 
 enum Update {
     Failed(Failure),
     Completed(Vec<SyncKind>),
+    Pulled(DateTime<Utc>),
 }
 
 fn update(path: &Path, event: Update) -> io::Result<()> {
     let Some(base) = path.parent() else {
         return Ok(());
     };
-    if matches!(event, Update::Failed(_)) {
+    if !matches!(event, Update::Completed(_)) {
         fyrr_storage::private_directory(base)?;
     } else if !path.try_exists()? {
         return Ok(());
@@ -136,7 +202,7 @@ fn update(path: &Path, event: Update) -> io::Result<()> {
     directory.lock()?;
     match event {
         Update::Completed(kinds) => {
-            if let Some(failure) = read(path)
+            if let Some(failure) = read::<Failure>(path)
                 // A worker lost without a report may have died in content
                 // before it could read the rights. Reading those alone cannot clear it.
                 && kinds.contains(&failure.kind.unwrap_or(SyncKind::Content))
@@ -144,19 +210,26 @@ fn update(path: &Path, event: Update) -> io::Result<()> {
                 fs::remove_file(path)?;
             }
         }
-        Update::Failed(failure) => {
-            let temporary = path.with_extension("tmp");
-            let _ = fs::remove_file(&temporary);
-            let file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temporary)?;
-            serde_json::to_writer(file, &failure)?;
-            fs::rename(temporary, path)?;
+        Update::Failed(failure) => write(path, &failure)?,
+        Update::Pulled(at) => {
+            if read::<DateTime<Utc>>(path).is_none_or(|prior| prior < at) {
+                write(path, &at)?;
+            }
         }
     }
     Ok(())
+}
+
+fn write(path: &Path, record: &impl Serialize) -> io::Result<()> {
+    let temporary = path.with_extension("tmp");
+    let _ = fs::remove_file(&temporary);
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    serde_json::to_writer(file, record)?;
+    fs::rename(temporary, path)
 }
 
 /// Keep local I/O off the worker scheduler, including its rights-only retries.

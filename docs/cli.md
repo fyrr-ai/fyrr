@@ -235,6 +235,7 @@ when the files do not fit the memory of the reader. If it fails with
 | `writer commit [--stage-timings]` | Publishes what the syncs prepared. [Details](#commit). |
 | `writer commit --receipt ENVELOPE_ID` | Prints which publication applied an envelope. Writes nothing. [Details](#look-up-a-receipt). |
 | `writer serve [--jobs N] [--timeout DURATION]` | Syncs, commits and maintains until you stop it. Runs `--jobs` (default `4`, 1–256) workers at once and stops each after `--timeout` (default `10m`). [Details](#serve). |
+| `writer mcp [--allow-explain]` | [Diagnose problems over stdio](#writer-diagnostics) on the writer host (needs v0.3.0). |
 | `writer status [--sources] [--json]` | Shows pending work, quarantine and the age of rights. Both flags need v0.3.0. [Details](#status). |
 | `writer explain --person PERSON --source SOURCE --root-id ID` | [Explain access](#explain-access) to one document on the writer host (needs v0.3.0). |
 | `writer explain --person PERSON --url URL` | Look up a published document by its exact source URL (needs v0.3.0). |
@@ -473,6 +474,12 @@ fyrr writer status
 `--json` for JSON. For routine monitoring, leave out `--sources`. Only this flag
 scans the published documents and reads extra cursors and identity snapshots.
 
+In JSON, `directory.last_read_at` is the read time of the published directory
+snapshot, or `null` if unknown. A pull that finds no changes leaves it alone.
+For Keycloak and snapshot files, `directory.last_pull_at` gives the last successful
+pull on this host, even if nothing changed. This local record can disappear.
+To see it, run status as the writer user with the same `TMPDIR`.
+
 Under `sources`, look up the source ID from your configuration.
 
 - `last_read_at` and `age_ms` give the last completed content read, including one
@@ -480,7 +487,7 @@ Under `sources`, look up the source ID from your configuration.
   recorded, or `unknown` if the content chain is broken or the cursor is damaged or lost.
 - `last_failure` (needs v0.3.0) shows the latest failure of a source worker.
   It gives the error `code`, the provider's `cause` (`null` if unknown) and the
-  time `at` in UTC.
+  time `at` in UTC. Where known, `next` gives the next step.
   `retry_at` is the next attempt that `writer serve` scheduled, in UTC. A one-off
   `writer sync` schedules no retry, so this field is `null`.
   A successful read of the failed kind clears the failure. A dry run or a skipped
@@ -536,6 +543,30 @@ The gate is open when `recovery` is absent. After
 `writer namespace recovery accept-backup-rights`, it is open when `accepted_at` is set and
 `pending` is empty.
 
+### Writer diagnostics
+
+**Needs v0.3.0.** To let a trusted MCP client investigate a failed sync, start
+`fyrr writer mcp` as the writer user with the same configuration and environment.
+Use the full build. The server uses stdin and stdout only. For a running Compose
+service named `writer`, use `docker compose exec -T writer fyrr writer mcp`.
+Over SSH, prefix the command with `ssh -T HOST` and run it in the Compose directory.
+
+- `config_check` counts sources, errors and warnings. Run `fyrr config check`
+  locally for details that might include private paths or identifiers.
+- `writer_status` returns the [source status](#status) and known next steps.
+  For Keycloak and snapshot files, it checks the newer of the published read
+  and the last recorded pull against the sync interval. SCIM receives changes
+  directly. A late read alone cannot prove that the writer stopped.
+  On a copy with a closed [recovery gate](#open-the-recovery-gate-of-a-copy),
+  check `recovery.pending` for the rights that still need to be read.
+- `writer_check` takes a `source` ID and runs the same credential and scope
+  check as `fyrr writer check`. It can contact the source.
+
+The tools suggest commands for you to run. They never sync or change settings.
+Only `--allow-explain` enables `writer_explain`. It takes `person` and either
+`source` with `root_id` or `url`. **Enabling it sends the access explanation
+to the AI model provider.** It can reveal that a hidden document exists.
+
 ### Explain access
 
 **Needs v0.3.0.** When a person cannot find a document, run this on the writer
@@ -558,7 +589,8 @@ For a [write API](http-write.md) document, `no_readers` means the row names
 nobody. Write the document again with `readers`.
 
 Keep the result private. It distinguishes missing documents from hidden ones.
-The command writes nothing to storage and has no HTTP or MCP endpoint. It needs
+The command writes nothing to storage. Only the [writer diagnostics](#writer-diagnostics)
+can expose it over stdio with explicit permission. HTTP never exposes it. It needs
 [both keys](identity.md#the-two-keys) and a published encrypted directory or
 membership snapshot to verify the writer's key.
 

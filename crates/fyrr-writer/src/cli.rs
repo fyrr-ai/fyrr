@@ -22,6 +22,12 @@ use crate::sync::{self, SyncOptions};
 /// Writing and administration commands.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum WriterCommand {
+    /// Serve read-only operator diagnostics over MCP on stdin and stdout.
+    Mcp {
+        /// Send access explanations, including document existence, to the AI model provider.
+        #[arg(long)]
+        allow_explain: bool,
+    },
     /// Check one source's credentials and scope without syncing or writing.
     Check { source: String },
     /// Sync all configured sources, or the named ones, into prepared envelopes.
@@ -273,10 +279,19 @@ fn parse_kind(text: &str) -> Result<SyncKind, String> {
         .ok_or_else(|| "expected content, permissions, members or reconcile".to_owned())
 }
 
+mod diagnostics;
+
 /// Runs a writer command; `config` is the configuration file path.
 #[allow(clippy::print_stdout, clippy::print_stderr)]
-pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
+pub fn run(
+    command: &WriterCommand,
+    path: &Path,
+    issues: fn(&LoadedConfig) -> Vec<Issue>,
+) -> ExitCode {
     match command {
+        WriterCommand::Mcp { allow_explain } => {
+            return diagnostics::run(path, *allow_explain, issues);
+        }
         WriterCommand::Providers => return providers(),
         WriterCommand::Worker(job) => return worker(job, path),
         _ => {}
@@ -306,7 +321,7 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
         let config = &loaded.config;
         let left_out = keys_left_out(command, config);
         match command {
-            WriterCommand::Providers | WriterCommand::Worker(_) => {
+            WriterCommand::Mcp { .. } | WriterCommand::Providers | WriterCommand::Worker(_) => {
                 unreachable!("handled before config")
             }
             WriterCommand::Check { source } => crate::check::run(config, path, source),

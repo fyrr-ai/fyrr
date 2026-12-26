@@ -142,13 +142,84 @@ pub async fn serve_folder(
     serve(service).await
 }
 
+fn stdin() -> BoundedStdin<tokio::io::Stdin> {
+    BoundedStdin {
+        reader: tokio::io::BufReader::new(tokio::io::stdin()),
+        line_bytes: 0,
+    }
+}
+
+/// A separate stdio session for the full build. Never part of the reader's
+/// router or service. Admit only one blocking operator command at a time.
+#[cfg(feature = "writer-support")]
+pub async fn serve_diagnostics(
+    catalog: Value,
+    call: impl Fn(String, Value) -> std::result::Result<Value, Value> + Send + 'static,
+) -> Result<()> {
+    struct Diagnostics<F> {
+        tools: ListToolsResult,
+        call: Arc<tokio::sync::Mutex<F>>,
+    }
+    impl<F> ServerHandler for Diagnostics<F>
+    where
+        F: Fn(String, Value) -> std::result::Result<Value, Value> + Send + 'static,
+    {
+        fn get_info(&self) -> ServerConfig {
+            let mut info = ServerConfig::default();
+            info.capabilities = ServerCapabilities::builder().enable_tools().build();
+            info.server_info = Implementation::new("fyrr-writer", env!("CARGO_PKG_VERSION"));
+            info
+        }
+        async fn list_tools(
+            &self,
+            _: Option<PaginatedRequestParams>,
+            _: RequestContext<RoleServer>,
+        ) -> std::result::Result<ListToolsResult, rmcp::ErrorData> {
+            Ok(self.tools.clone())
+        }
+        async fn call_tool(
+            &self,
+            request: CallToolRequestParams,
+            _: RequestContext<RoleServer>,
+        ) -> std::result::Result<CallToolResponse, rmcp::ErrorData> {
+            let Ok(call) = self.call.clone().try_lock_owned() else {
+                return Ok(CallToolResult::structured_error(
+                    json!({"code":"busy","next":"Retry after the current check."}),
+                )
+                .into());
+            };
+            let result = tokio::task::spawn_blocking(move || {
+                call(
+                    request.name.into_owned(),
+                    Value::Object(request.arguments.unwrap_or_default()),
+                )
+            })
+            .await
+            .map_err(|_| rmcp::ErrorData::internal_error("runtime_unavailable", None))?;
+            Ok(match result {
+                Ok(value) => CallToolResult::structured(value),
+                Err(value) => CallToolResult::structured_error(value),
+            }
+            .into())
+        }
+    }
+    Diagnostics {
+        tools: serde_json::from_value(catalog).map_err(|_| TransportUnavailable)?,
+        call: Arc::new(tokio::sync::Mutex::new(call)),
+    }
+    .serve((stdin(), tokio::io::stdout()))
+    .await
+    .map_err(|_| TransportUnavailable)?
+    .waiting()
+    .await
+    .map_err(|_| TransportUnavailable)?;
+    Ok(())
+}
+
 async fn serve(service: McpService) -> Result<()> {
     let transport = StdioTransport {
         inner: rmcp::transport::async_rw::AsyncRwTransport::new_server(
-            BoundedStdin {
-                reader: tokio::io::BufReader::new(tokio::io::stdin()),
-                line_bytes: 0,
-            },
+            stdin(),
             tokio::io::stdout(),
         ),
         slots: service.slots.clone(),

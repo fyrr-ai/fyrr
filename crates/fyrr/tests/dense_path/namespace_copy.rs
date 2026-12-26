@@ -722,6 +722,14 @@ async fn a_copy_of_synchronized_rights_opens_closed_on_local_storage() {
         assert_eq!(fetch(to, "allowed", "0.txt").as_array().unwrap().len(), 1);
     };
     closed(&to);
+    let mut server = super::mcp::Mcp::spawn(
+        super::hosts::worker_command(&to).args(["writer", "mcp"]),
+        None,
+    );
+    let report = super::mcp::body(server.call("writer_status", json!({})));
+    assert_eq!(report["recovery"], status(&to)["recovery"]);
+    assert!(report["next"].as_str().unwrap().contains("pending"));
+    server.finish(false);
     // A commit and maintenance in new processes keep the gate and what it
     // carried.
     success(&to, &["writer", "commit"]);
@@ -2008,9 +2016,28 @@ async fn confirming_the_directory_leaves_a_source_s_reads_pending_on_local_stora
     succeeds(&pulling, &["writer", "sync", "--directory"]);
     let gate = succeeds(&to, &["writer", "status"])["recovery"].clone();
     assert_eq!(gate["cleared"], json!([]), "{gate}");
+    let mut server = super::mcp::Mcp::spawn(
+        super::hosts::worker_command(&to)
+            .args(["writer", "mcp"])
+            .env(alice.variable, &alice.secret)
+            .env("SCIM_TOKEN", SCIM_TOKEN)
+            .env("OP_TOKEN", OP_TOKEN),
+        None,
+    );
+    let status = super::mcp::body(server.call("writer_status", json!({})));
+    let confirm = "fyrr writer namespace recovery confirm --directory";
+    let next = status["next"].as_str().unwrap();
+    assert!(
+        next.split_once(confirm)
+            .is_some_and(|(before, _)| before.contains("SCIM")),
+        "{next}"
+    );
 
     let confirmed = succeeds(&to, &CONFIRM);
     assert_eq!(confirmed["recovering"], true, "{confirmed}");
+    let status = super::mcp::body(server.call("writer_status", json!({})));
+    assert!(!status["next"].as_str().unwrap().contains(confirm));
+    server.finish(false);
     assert_eq!(served(&to).0["recovering"], true);
     let gate = succeeds(&to, &["writer", "status"])["recovery"].clone();
     assert_eq!(gate["cleared"], json!(["directory"]), "{gate}");

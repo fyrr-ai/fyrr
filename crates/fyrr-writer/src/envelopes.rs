@@ -397,6 +397,17 @@ pub(crate) async fn status(config: &Config, sources: bool) -> Result<serde_json:
     };
     let mut report = serde_json::json!({"directory":directory,"warnings":warnings,"retired_sources_configured":retired_configured,"content_sequence":head.content.map(|p|p.sequence),"lance_dataset":lance_dataset,"lance_version":lance_version,"envelopes":envelopes,"pending_envelopes":pending,"blocked_sources":blocked_sources,"quarantine":quarantine,"fragments":fragments,"index_segments":index_segments,"source_reads":source_reads(config,&policy).await?});
     if let Some(details) = details {
+        let directory = identity
+            .inputs
+            .iter()
+            .flatten()
+            .find(|i| i.kind == fyrr_core::identity::IdentityInputKind::Directory);
+        report["directory"]["last_read_at"] = serde_json::json!(directory.map(|i| i.read_at));
+        if directory.is_some()
+            && let Some(at) = crate::failures::last_pull(config)
+        {
+            report["directory"]["last_pull_at"] = serde_json::json!(at);
+        }
         report["sources"] = details;
         report["quarantine_period"] = serde_json::json!(
             "Skipped entries in retained content envelopes confirmed by the cursor, including pending changes. A document can count more than once. Incomplete counts are lower bounds."

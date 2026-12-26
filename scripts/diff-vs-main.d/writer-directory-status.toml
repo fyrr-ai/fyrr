@@ -1,0 +1,27 @@
+# The directory read time comes from the same identity as the counts.
+[fixture]
+documents = 1
+sources = false
+append = """
+[identity.directory]
+provider = "snapshot"
+snapshot_file = "directory.json"
+"""
+
+[[step]]
+name = "create"
+run = ["writer", "namespace", "create"]
+snapshot = false
+
+[[step]]
+name = "pull"
+files = { "directory.json" = '{"schema_version":"1.1","namespace":"diff-fixture","provider":"file","built_at":"2026-10-04T00:00:00Z","hashing":{"algorithm":"hmac-sha256","key_id":"namespace-v1"},"users":[],"groups":[],"links":[]}' }
+run = ["writer", "sync", "--directory"]
+
+[[step]]
+name = "directory read time"
+run = ["writer", "status", "--sources"]
+
+[[expect]]
+match = '^directory read time \| report\[0\]: (.*"identity_generation": \d+, )("principals": .*) -> \1"last_pull_at": "\{time\}", "last_read_at": "\{time\}", \2$'
+why = "The diagnostic reports the local pull and published read times without another storage request."
