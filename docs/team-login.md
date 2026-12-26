@@ -111,7 +111,8 @@ sample key grants in `fyrr.toml`, generates secrets and selects the
 [Compose overlay](../examples/team-server/keycloak.yaml) in `.env`. For LDAP,
 fill `LDAP_BIND_PASSWORD` in that file. For Google or Microsoft, fill
 `IDP_CLIENT_ID` and `IDP_CLIENT_SECRET`. Enclose the values in single
-quotes. Keep the file private and back it up with the index.
+quotes. In `LDAP_BIND_PASSWORD`, write `"` as `\"` and `\` as `\\`.
+Keep the file private and back it up with the index.
 
 ```bash
 docker compose config --quiet
@@ -200,7 +201,9 @@ verified**, the domain and [directory errors](http-users.md#6-troubleshooting).
 
 ### LDAP changes and outages
 
-Remove membership, lock the account or delete it in the directory.
+Remove group membership in the directory. To end access for existing
+tokens, lock the account in OpenLDAP, disable it in Active Directory
+or delete it in either directory.
 Keycloak reads membership and account status without a user cache.
 No administrator action in Keycloak is needed.
 
