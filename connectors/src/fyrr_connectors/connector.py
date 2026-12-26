@@ -77,7 +77,7 @@ class SourceContext(Generic[SettingsT, ScopeT]):
     next_revisions: Callable[[], list[tuple[str, str]]] | None = None
     #: The writer requested a fresh read even when the listed version is unchanged.
     full: bool = False
-    #: Other kinds' cursors when initializing a Linear team binding.
+    #: Other kinds' cursors for Linear team bindings or pending file downloads.
     related_cursors: tuple[str, ...] = ()
 
     def all_revisions(self, limit: int, error: Exception) -> dict[str, str]:

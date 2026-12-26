@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from .. import _http
 from .._delegated import _PREFIX, CheckpointedFiles
-from .._file_scan import _MAX_RETRIES, BlockedFile, FileScan
+from .._file_scan import BlockedFile, FileScan
 from .._files import FORMATS, require_documents
 from .._graph import pages
 from .._graph_access import GraphSnapshot, TokenSettings
@@ -268,13 +268,12 @@ class GraphFiles(
         if cursor and ":" in cursor and not cursor.startswith(_PREFIX):
             pending, _, checkpoint = cursor.partition(":")[2].partition(":")
             cursor = checkpoint or None
-        self._retry = {s for s in pending.split(",") if re.fullmatch("[0-9a-f]{64}", s)}
-        self._failed = set()
+        self._start_retries(pending)
 
-        def save(stamps: set[str]) -> str:
+        def save(stamps: str) -> str:
             if not stamps:
                 return cursor or uuid4().hex
-            saved = uuid4().hex + ":" + ",".join(sorted(stamps))
+            saved = uuid4().hex + ":" + stamps
             if (
                 cursor
                 and cursor.startswith(_PREFIX)
@@ -283,11 +282,11 @@ class GraphFiles(
                 return saved + ":" + cursor
             return saved
 
-        saved = self._retry.copy()
+        saved = self._retry_list()
         try:
             for batch in CheckpointedFiles.content(self, cursor):
                 cursor = batch.cursor
-                saved = self._retry | self._failed
+                saved = self._retry_list()
                 yield replace(batch, cursor=save(saved))
         except ValueError as error:
             # A full or timed batch can cover the entire unreadable folder.
@@ -297,8 +296,9 @@ class GraphFiles(
                 yield ContentBatch(changes=document_changes([]), cursor=save(saved))
             raise
         # Only a complete walk can retire retries for files no longer listed.
-        if saved != self._failed:
-            yield ContentBatch(changes=document_changes([]), cursor=save(self._failed))
+        final = self._retry_list(complete=True)
+        if saved != final:
+            yield ContentBatch(changes=document_changes([]), cursor=save(final))
 
     def _listed_change(self, doc, known, seen, *, listing=False) -> Upsert | None:
         root = doc.root_id
@@ -307,8 +307,11 @@ class GraphFiles(
             prior.partition(":")[2] if isinstance(doc, File) and self._unchanged(doc, known) else ""
         )
         pending = stamp and stamp in getattr(self, "_retry", ())
+        confirming = pending and root in self._blank_retries
+        if confirming:
+            listing = False
         if stamp and listing and (pending or stamp in getattr(self, "_failed", ())):
-            self._failed.add(stamp)
+            self._failed[stamp] = None
             return None
         if stamp and (listing or (not self.context.full and not pending)):
             self._accepted = True
@@ -331,20 +334,25 @@ class GraphFiles(
             self._failure = error.with_traceback(None)
             change = self._document_change(replace(doc, read=lambda: None))
             retry = True
-        if pending:
-            self._retry.discard(stamp)
-            self._failed.discard(stamp)
         if change is None:
             self._accepted = True
-            seen.remove(root)
-            if stamp:
-                known[root] = ""
+            if pending and self._empty_text is not None:
+                # Keep the file in the checkpoint until confirmation. A blank
+                # bit would skip a replacement under this same stamp on replay.
+                self._blank_retries.add(root)
+            else:
+                seen.remove(root)
             return None
+        if pending:
+            self._retry.discard(stamp)
+            self._failed.pop(stamp, None)
+            if confirming and change.source_revision != prior:
+                self._failed[stamp] = None
         if change.sections[0].text == "\0":
             if isinstance(doc, BlockedFile):
                 self._failure = doc.error
-            if stamp and len(self._failed) < _MAX_RETRIES:
-                self._failed.add(stamp)
+            if stamp:
+                self._failed[stamp] = None
             extract = (
                 doc.title.lower().endswith(FORMATS)
                 and isinstance(doc, File)
@@ -383,6 +391,8 @@ class GraphFiles(
             yield result
         self._resume = None
         self._empty_text = None
+        if missing is None:
+            seen.difference_update(self._blank_retries)
         if missing is None and seen and not self._accepted:
             # A checkpoint can prove blank text, but a zero-byte text file
             # can enter the same checkpoint from its listing alone.
@@ -422,6 +432,8 @@ class GraphFiles(
         # and before the primary session closes. Legacy reads already ran.
         if self._primary_reads and root in self._primary_reads and root not in self._verified:
             self._verified.add(root)
+            if self._verify_files:
+                return
             read = self._primary_reads[root]
 
             def check(exc_type, *_):
@@ -565,7 +577,7 @@ class GraphFiles(
             ):
                 stamp = self._resume[root].partition(":")[2]
                 if stamp in self._retry:
-                    self._failed.add(stamp)
+                    self._failed[stamp] = None
                 else:
                     self._accepted = True
             yield doc

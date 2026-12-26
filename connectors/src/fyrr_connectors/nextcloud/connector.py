@@ -9,7 +9,7 @@ from urllib.parse import quote, unquote
 from xml.etree.ElementTree import Element
 
 from .. import _http
-from .._delegated import FILE_SCAN_FAILURES, DelegatedSnapshot
+from .._delegated import FILE_SCAN_FAILURES, FileProfiles
 from .._file_scan import BlockedFile, FileScan
 from .._files import FORMATS, require_documents
 from .._item_scan import ItemError
@@ -285,7 +285,7 @@ def _read(api, path: str, etag: str, size: int, personal: bool) -> bytes | None:
     return data
 
 
-class Nextcloud(DelegatedSnapshot[Settings, Scope], FileScan[Settings, Scope]):
+class Nextcloud(FileProfiles[Settings, Scope], FileScan[Settings, Scope]):
     Settings = Settings
     Scope = Scope
     _scan_failures = FILE_SCAN_FAILURES | {
@@ -366,7 +366,7 @@ class Nextcloud(DelegatedSnapshot[Settings, Scope], FileScan[Settings, Scope]):
         credentials = f"{settings.username}:{settings.app_password.reveal()}"
         auth = "Basic " + b64encode(credentials.encode()).decode("ascii")
         headers = {"Authorization": auth, "Accept-Encoding": "identity"}
-        with client(settings.api_endpoint, headers) as api:
+        with self._session(client(settings.api_endpoint, headers)) as api:
             personal = self._source_user is not None and scope.include_subfolders
             for relative, (identity, name, etag, size) in self._tree(api, base, personal):
                 uri = api.origin + quote(published + relative + name)

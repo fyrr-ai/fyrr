@@ -218,7 +218,9 @@ impl Preparation<'_> {
             state.cursor = (!old.is_empty()).then(|| old.to_owned());
             lease.write(state.clone()).await?;
         }
-        if full {
+        // A full file walk starts at the beginning even with a cursor. Carry
+        // earlier retries until the walk reaches their files.
+        if full && !(kind == SyncKind::Content && file_access(source)) {
             state.cursor = None;
         }
         // The first permissions read of a source that was `fixed` ends the reader list
@@ -380,7 +382,33 @@ fn linear_bindings(cursor: &str) -> impl Iterator<Item = (&str, &str)> {
         .filter_map(|entry| entry.split_once(':'))
 }
 
+/// Delegated file scans can leave retries under a published stamp.
+fn file_access(source: &fyrr_core::config::SourceConfig) -> bool {
+    source.permissions == fyrr_core::config::PermissionsMode::Sync
+        && matches!(
+            source.provider.as_str(),
+            "nextcloud"
+                | "s3"
+                | "gcs"
+                | "azure-blob"
+                | "smb"
+                | "dropbox"
+                | "onedrive"
+                | "sharepoint"
+        )
+        && (source.provider != "sharepoint" || source.scope.get("library").is_some())
+        && source
+            .settings
+            .get("profiles")
+            .and_then(|v| v.as_array())
+            .is_some_and(|p| !p.is_empty())
+}
+
 impl Preparation<'_> {
+    fn file_access(&self) -> bool {
+        self.kind.is_authorization() && file_access(self.source)
+    }
+
     /// Only a new Linear key needs the other kinds' bindings. A team may
     /// have no issues, so even the entire revision view cannot supply them.
     async fn linear_cursors(&self, cursor: Option<&str>, full: bool) -> Result<Vec<String>> {
@@ -530,6 +558,10 @@ impl Preparation<'_> {
                 .linear_cursors(state.cursor.as_deref(), context.full)
                 .await?
                 .into();
+        } else if self.file_access()
+            && let Some(cursor) = &pending.content_cursor
+        {
+            source["related_cursors"] = serde_json::json!([cursor]);
         }
         let source_json = source.to_string();
         // shortcut: a members snapshot is held whole until the provider read
@@ -553,7 +585,11 @@ impl Preparation<'_> {
                         self.config,
                         &self.source.id,
                         dataset.clone(),
-                        recovering.map(|r| r.grants.clone()),
+                        // These snapshots emit only document permissions. No container
+                        // grants are needed to compare their rows with the publication.
+                        recovering
+                            .map(|r| r.grants.clone())
+                            .or_else(|| self.file_access().then(Default::default)),
                     )
                     .await?,
                 )

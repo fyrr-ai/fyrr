@@ -5,7 +5,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fake_http import KeepAliveHandler, Serving
-from file_scans import scan
+from file_scans import check_blank_retry, scan
 from test_box import FILE as BOX
 from test_dropbox import DOWNLOAD, FOLDER, LIST, file, metadata
 from test_sharepoint import DRIVE, DRIVES, ITEM, LIBRARY, SITE, SITE_PATH, URL, USERS, library_files
@@ -32,8 +32,7 @@ def folder(request, monkeypatch):
     items = {}
     tree = False
     graph = library_files()[ITEM]
-    blanks = set()
-    invalid = set()
+    bodies = {}
     offset = "2026-03-01T02:00:00-08:00"
 
     def populate(
@@ -42,16 +41,17 @@ def folder(request, monkeypatch):
         version="9",
         link=URL + "/guide",
         *,
+        first_body=b"x",
         blank=(),
         bad=(),
         blocked=0,
         other_version="9",
         local=False,
     ):
-        invalid.clear()
-        invalid.update(map(str, bad))
-        blanks.clear()
-        blanks.update(map(str, blank))
+        bodies.clear()
+        bodies["1"] = first_body
+        bodies.update(dict.fromkeys(map(str, blank), b" "))
+        bodies.update(dict.fromkeys(map(str, bad), b"\xff"))
         items.clear()
         for n in range(1, count + 1):
             key = str(n)
@@ -136,6 +136,8 @@ def folder(request, monkeypatch):
 
         def download(self, key, headers=None):
             calls.append(("download", key))
+            if (self.headers["Authorization"], key) in denied:
+                return self.send_json(404, {})
             for entry in denied:
                 if isinstance(entry, tuple) and entry[0] == key:
                     if entry[1] == "short":
@@ -147,8 +149,7 @@ def folder(request, monkeypatch):
                 return self.send_json(400, {})
             if self.headers["Authorization"] in denied:
                 return self.send_json(403, {})
-            body = b"\xff" if key in invalid else b" " if key in blanks else b"x"
-            self.send_json(200, body, headers)
+            self.send_json(200, bodies.get(key, b"x"), headers)
 
     with Serving(Handler) as server:
         settings = dict(api_endpoint=server.endpoint, access_token={"env": "PRIMARY"})
@@ -252,6 +253,118 @@ def test_file_revisions(folder, monkeypatch):
     assert not list(repeat.content(checkpoint.cursor))
     assert repeat._without_text() == 1
     assert len(calls) == lists
+
+
+@pytest.mark.parametrize("folder", ["dropbox", "onedrive", "sharepoint"], indirect=True)
+def test_access_rechecks_pending_downloads(folder, monkeypatch):
+    provider, populate, source, known, calls, denied = folder
+    populate(3)
+    for batch in source([]).content(None):
+        known.update((r["root_id"], r["source_revision"]) for r in batch.changes.to_pylist())
+    denied.update({("Bearer primary", "1"), ("Bearer primary", "2")})
+    cursor = list(source([], full=True).content(None))[-1].cursor
+    if provider != "dropbox":
+        cursor += ":files3:::0"
+
+    def grants():
+        reader = source([], related_cursors=[cursor])
+        return [bool(g.readers) for g in next(reader.permissions(None)).documents]
+
+    assert grants() == [False, False, True]
+    assert calls.count(("download", "3")) == 2
+    monkeypatch.setattr(_snapshot, "BATCH_SECONDS", 0)
+    retry = source([]).content(cursor)
+    cursor = next(retry).cursor
+    assert grants() == [False, False, True]
+    for batch in retry:
+        cursor = batch.cursor
+    denied.clear()
+    assert grants() == [True, True, True]
+    assert [calls.count(("download", str(i))) for i in (1, 2, 3)] == [4, 4, 2]
+
+
+@pytest.mark.parametrize("folder", ["dropbox", "onedrive", "sharepoint"], indirect=True)
+def test_repeated_blank_confirmation(folder):
+    _, populate, source, known, _, denied = folder
+    populate(2)
+
+    def blank():
+        denied.clear()
+        populate(2, blank=[1])
+
+    check_blank_retry(
+        source, known, blank, lambda: denied.add(("1", 423)), lambda: populate(2, first_body=b"y")
+    )
+
+
+@pytest.mark.parametrize("folder", ["dropbox", "onedrive", "sharepoint"], indirect=True)
+@pytest.mark.parametrize("case", ["missing", "blank", "replacement"])
+def test_retry_during_deletion_confirmation(folder, case):
+    _, populate, source, known, calls, denied = folder
+    items = populate(2)
+    for batch in source([]).content(None):
+        known.update((r["root_id"], r["source_revision"]) for r in batch.changes.to_pylist())
+    denied.add(("Bearer primary", "1"))
+    cursor = list(source([], full=True).content(None))[-1].cursor
+    reader = source([], full=True)
+    documents = reader.documents
+
+    denied.clear()
+    if case == "blank":
+        populate(2, blank=[1])
+    else:
+        del items["1"]
+
+    def walks():
+        yield from documents()
+        populate(2, first_body=b"y" if case == "replacement" else b"x")
+        if case == "missing":
+            denied.add(("Bearer primary", "1"))
+        elif case == "blank":
+            denied.add(("1", 423))
+
+    reader.documents = walks
+    batches = list(reader.content(cursor))
+    assert not any(b.changes.num_rows for b in batches)
+    if batches:
+        cursor = batches[-1].cursor
+    denied.clear()
+    changes = [r for b in source([]).content(cursor) for r in b.changes.to_pylist()]
+    assert ("download", "1") in calls
+    if case == "replacement":
+        [replacement] = changes
+        assert replacement["sections"][0]["text"] == "Úvod 東京.md\n\ny"
+
+
+@pytest.mark.parametrize("folder", ["dropbox", "onedrive", "sharepoint"], indirect=True)
+def test_full_retry_batches(folder):
+    provider, populate, source, known, calls, denied = folder
+    items = populate(509)
+    for batch in source([]).content(None):
+        known.update((r["root_id"], r["source_revision"]) for r in batch.changes.to_pylist())
+    denied.update(("Bearer primary", str(i)) for i in range(258, 509))
+    cursor = list(source([], full=True).content(None))[-1].cursor
+    denied.clear()
+    denied.add(("Bearer primary", "1"))
+    for i in range(2, 257):
+        if provider == "dropbox":
+            items[str(i)]["rev"] = "a" * 64
+        else:
+            items[str(i)]["eTag"] = "changed"
+    batches = list(source([], full=True).content(cursor))
+    assert max(len(b.cursor.encode()) for b in batches) <= MAX_CURSOR_BYTES
+    # The first batch still has all 251 earlier downloads outstanding.
+    assert batches[0].changes.num_rows == 256
+    for i in [*range(2, 258), 509]:
+        del items[str(i)]
+    denied.update(("Bearer primary", key) for key in items)
+    reader = source([], related_cursors=[batches[0].cursor])
+    assert not next(reader.members(None)).users
+    denied.clear()
+    for i in range(258, 508):
+        del items[str(i)]
+    next(source([], related_cursors=[batches[-1].cursor]).members(None))
+    assert [calls.count(("download", i)) for i in ("1", "508")] == [4, 2]
 
 
 @pytest.mark.parametrize("folder", ["onedrive", "sharepoint"], indirect=True)
