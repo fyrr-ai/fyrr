@@ -99,6 +99,9 @@ class FakeJira:
         )
         self.levels.setdefault(identity, {})
 
+    def browse(self, project, holder):
+        self.schemes[project] = [{"permission": "BROWSE_PROJECTS", "holder": holder}]
+
     def issue(self, identity, project=1, **fields):
         self.clock += 1
         self.issues[identity] = {

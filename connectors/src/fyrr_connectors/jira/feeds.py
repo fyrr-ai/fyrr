@@ -44,8 +44,10 @@ class Cursor:
     #: The last issue the unfinished pass handed over; 0, and not written, when there is none.
     position: int = 0
 
-    def encode(self):
+    def encode(self, skipped=None):
         body = {key: value for key, value in self.__dict__.items() if value or key != "position"}
+        if skipped:
+            body["skipped_projects"] = skipped
         value = json.dumps(body, sort_keys=True, separators=(",", ":"))
         if len(value.encode()) > MAX_CURSOR_BYTES:
             raise ValueError("jira_cursor_limit")
@@ -64,6 +66,8 @@ class Cursor:
             raise ValueError("jira_cursor_invalid") from None
         if isinstance(body, dict):
             body.setdefault("position", 0)
+            # Counts describe the last read. Never use them to decide what to read.
+            body.pop("skipped_projects", None)
         if (
             not isinstance(body, dict)
             or set(body) != set(cls(key).__dict__)

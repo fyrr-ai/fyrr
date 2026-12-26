@@ -1,5 +1,7 @@
 """Permission layer proofs at the batch boundary, with the stateful transport."""
 
+import json
+
 import pytest
 
 from fyrr_connectors.arrow import rows_to_json
@@ -54,13 +56,19 @@ def allowed(record, groups, cloud, user):
 @pytest.mark.parametrize(
     "holder", [{"type": "anyone"}, {"type": "public"}, {"type": "unknown_portal_holder"}]
 )
-def test_jira_public_refused_unknown_holder_under_restricted(jira, jira_index, holder):
+def test_jira_skips_public_projects_and_grants_nothing_for_unknown_holders(
+    jira, jira_index, holder
+):
     jira_index.mode = "sync"
     jira.schemes[1] = [{"permission": "BROWSE_PROJECTS", "holder": holder}]
     jira.issue(101)
     if holder["type"] != "unknown_portal_holder":
-        with pytest.raises(ValueError, match="public_browse_refused"):
-            readers(jira_index)
+        assert not jira_index.sync()
+        assert not jira_index.listing()
+        records, cursor = readers(jira_index)
+        assert not any(d.readers or d.containers for d in records.values())
+        skipped = json.loads(cursor)["skipped_projects"]
+        assert skipped["public_browse"] == 1 and skipped["configuration_error"]
     else:
         records, _ = readers(jira_index)
         assert not allowed(next(iter(records.values())), tokens(jira_index), jira.cloud, "U001")
@@ -144,15 +152,25 @@ def test_jira_membership_exception_never_reads_static_unsecured_issue(jira, jira
     assert not any(path == "/issue/202" for _, path, _ in jira.requests)
 
 
-def test_jira_removed_project_is_emptied_without_failing_other_project(jira, jira_index):
+@pytest.mark.parametrize("change", ["removed", "team_managed", "public_browse"])
+def test_jira_project_is_emptied_without_failing_other_project(jira, jira_index, change):
     jira_index.mode = "sync"
     jira.project(2)
+    jira.browse(1, {"type": "reporter"})
     jira.issue(101)
     jira.issue(202, project=2)
     jira_index.scope = {"projects": [1, 2]}
     jira_index.sync()
-    del jira.projects[1]
-    batches = list(jira_index.run("permissions"))
+    first, cursor = readers(jira_index)
+    assert any(t.startswith("usr:") for t in first[f"jira:{jira.cloud}:issue:101"].readers)
+    jira.clock += 900
+    if change == "removed":
+        del jira.projects[1]
+    elif change == "team_managed":
+        jira.projects[1]["simplified"] = True
+    else:
+        jira.browse(1, {"type": "public"})
+    batches = list(jira_index.run("permissions", cursor))
     grants = {g.container_id: g.readers for b in batches for g in b.container_grants}
     assert grants["jira:" + jira.cloud + ":project:1"] == ()
     assert grants["jira:" + jira.cloud + ":project:2"]

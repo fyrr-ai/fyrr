@@ -125,7 +125,8 @@ def test_jira_a_run_reads_each_project_and_catalog_once(jira, jira_index):
         assert counts["/group/bulk"] == 4
     _, listing = _run(jira, jira_index, "reconcile")
     assert listing["/issue/N"] == 100
-    assert listing["/project/N"] == 3
+    assert listing["/project/N"] == 2
+    assert listing["/project/N/permissionscheme"] == 1
     assert listing["/search/jql"] == 4
 
 
@@ -278,7 +279,9 @@ def test_jira_an_application_role_that_moves_during_a_run_hands_over_nothing(jir
         next(jira_index.run("permissions"))
 
 
-def test_jira_a_listing_drops_a_project_archived_during_a_pass(jira, jira_index):
+@pytest.mark.parametrize("mode", ["fixed", "sync"])
+def test_jira_a_listing_drops_a_project_archived_during_a_pass(jira, jira_index, mode):
+    jira_index.mode = mode
     jira_index.scope = {"projects": [1, 2]}
     _two_projects(jira)
     jira.after(_get("/issue/201"), lambda: jira.projects[2].update(archived=True))

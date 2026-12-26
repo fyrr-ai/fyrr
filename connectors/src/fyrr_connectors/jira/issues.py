@@ -62,11 +62,6 @@ def fetch(connector: Jira, identity, queued_project=None):
             or matches[0]["fields"]["updated"] != issue["fields"]["updated"]
         ):
             raise ValueError("jira_scope_membership_unproven")
-    # Several issues are read at once: one of the readers reads their project.
-    with connector.lock:
-        project = connector._project(project_id, known=identity in connector.ids)
-    if project is None:
-        return None
     return issue
 
 
@@ -74,8 +69,13 @@ def canonical(connector: Jira, identity, queued_project=None):
     before = fetch(connector, identity, queued_project)
     if before is None:
         return None, ()
+    # Several issues are read at once: one of the readers reads their project.
+    project = number(before["fields"]["project"]["id"])
+    with connector.lock:
+        if connector._project(project, known=identity in connector.ids, browse=True) is None:
+            return None, ()
     comments = Comment.read(connector.client, identity, connector.scope.skip_comment_authors)
-    after = fetch(connector, identity, number(before["fields"]["project"]["id"]))
+    after = fetch(connector, identity, project)
     if after != before:
         raise ValueError("jira_issue_changed_during_read")
     return after, comments

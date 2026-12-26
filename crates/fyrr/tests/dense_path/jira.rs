@@ -311,6 +311,98 @@ async fn jira_sync_archived_issue_is_deleted_and_returns_hidden_until_its_rights
 }
 
 #[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn jira_sync_skips_unsupported_projects_and_revokes_their_readers_on_storage() {
+    let fake = Fake::start("jira/fake_jira.py");
+    let (worker, commit, _root) = fixture(&fake, SYNC);
+    for path in [&worker, &commit] {
+        let config = std::fs::read_to_string(path).unwrap();
+        std::fs::write(
+            path,
+            config.replace_exactly("projects=[1]", "projects=[1,2,3]", 1),
+        )
+        .unwrap();
+    }
+    fake.call("project", json!({"identity":2,"simplified":true}));
+    fake.call("project", json!({"identity":3}));
+    fake.call("browse", json!({"project":3,"holder":{"type":"anyone"}}));
+    for project in 1..=3 {
+        fake.call("issue", json!({"identity":100+project,"project":project,"summary":"fixture document 0","description":null,"status":null,"issuetype":{"id":"1"},"reporter":null}));
+    }
+    super::directory::link_account(
+        &worker,
+        "jira",
+        "atlassian.net:11111111-1111-4111-8111-111111111111:U001",
+    )
+    .await;
+    let report = synced(
+        &worker,
+        &[
+            "--kind",
+            "content",
+            "--kind",
+            "permissions",
+            "--kind",
+            "members",
+            "--kind",
+            "reconcile",
+        ],
+    );
+    let mut skipped =
+        json!({"team_managed":1,"service":0,"public_browse":1,"configuration_error":false});
+    for kind in ["content", "permissions", "members", "reconcile"] {
+        assert_eq!(
+            super::synthetic::kind_stats(&report, kind)["skipped_projects"],
+            skipped
+        );
+    }
+    publish(&commit);
+    assert_eq!(source_roots(&worker, "jira").await.len(), 1);
+    let readable = || {
+        let mut reader = super::mcp::Mcp::open(&worker);
+        let result = reader.call("fetch", json!({"source_id":"jira","root_id":"jira:11111111-1111-4111-8111-111111111111:issue:101"}));
+        !super::mcp::body(result)["documents"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    };
+    assert!(readable());
+    let permissions = &["--kind", "permissions"];
+    fake.call(
+        "fail",
+        json!({"path":"/project/3/permissionscheme","status":429,"headers":{"Retry-After":"301"}}),
+    );
+    assert!(!sync(&worker, permissions).status.success());
+    publish(&commit);
+    assert!(readable());
+
+    fake.call(
+        "project",
+        json!({"identity":1,"projectTypeKey":"service_desk"}),
+    );
+    let output = sync(&worker, permissions);
+    let report = super::synthetic::synced(&output);
+    skipped["service"] = json!(1);
+    skipped["configuration_error"] = json!(true);
+    assert_eq!(
+        super::synthetic::kind_stats(&report, "permissions")["skipped_projects"],
+        skipped
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no supported Jira project"));
+    publish(&commit);
+    assert!(!readable());
+    assert_eq!(source_roots(&worker, "jira").await.len(), 1);
+    let status = super::hosts::command(&worker, &["writer", "status", "--sources"]);
+    let read = status["source_reads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["source_id"] == "jira" && row["kind"] == "permissions")
+        .unwrap();
+    assert_eq!(read["skipped_projects"], skipped);
+}
+
+#[tokio::test]
 #[ignore = "actual worker/reader and local storage; coordinator Cargo slot"]
 async fn jira_issue_key_attribute_finds_one_issue_for_a_permitted_subject_on_storage() {
     let fake = Fake::start("jira/fake_jira.py");

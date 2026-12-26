@@ -163,12 +163,25 @@ permission scheme names them.
 
 | Case | What fyrr does |
 | --- | --- |
-| Anybody on the internet may browse the project | Refuses it. Use `fixed` |
-| A team-managed project, or one of Jira Service Management | Refuses it. Use `fixed` |
+| Anybody on the internet may browse the project | Skips the project (needs v0.3.0) |
+| A team-managed project, or one of Jira Service Management | Skips the project (needs v0.3.0) |
 | A comment that somebody may read only as reporter, assignee or through a field of the issue | Leaves it out for everybody |
 | A kind of permission or restriction that fyrr does not know | Gives access to nobody |
 | An administrator, or the author of an issue or a comment | No special access |
 | A scheme that Jira returns incomplete | The run fails, and the last published rights stay in force |
+
+**Skipped projects (needs v0.3.0).** With `sync`, the other projects keep syncing.
+If a project becomes unsupported, the next permissions run removes its readers
+when you commit. A temporary error still fails the read and leaves the last rights in force.
+
+Each run reports the projects it skipped under `skipped_projects`, counted once per
+project by reason (`team_managed`, `service`, `public_browse`). `writer status` shows
+the counts from the last permissions and members reads. Add `--sources` for content.
+An incremental read counts only projects it checks.
+
+If a complete read skips every project, it reports `configuration_error: true`.
+**Commit the result** to remove the old readers. Check `projects` or `jql`. To index a
+skipped project, put it in a separate source with `fixed` and choose its readers.
 
 **When the restrictions of comments change,** the text in the index no longer fits them.
 Permissions runs then fail until the new text is committed. If the new text cannot be
@@ -207,8 +220,7 @@ A sync [names the error](README.md#when-a-connector-fails) after `provider_failu
 | Error | What it means and what to do |
 | --- | --- |
 | `jira_tenant_identity_mismatch` | `site_url` and `cloud_id` do not belong together |
-| `jira_sync_company_managed_only` | A project is team-managed or a service project. Move it to a source with `fixed` |
-| `jira_public_browse_refused` | Anybody may browse a project. Move it to a source with `fixed` |
+| `jira_sync_company_managed_only` | Jira returned an unknown project type. Check the projects in scope |
 | `jira_project_changed_during_read`, `jira_policy_catalog_changed` | Somebody changed the project or its rights during the run. The next run reads them again |
 | `jira_listing_membership_unproven` | An issue changed while the listing checked it. Nothing was deleted, and the next listing tries again |
 | `jira_published_visibility_stale` | The restrictions of comments changed. Sync the content and commit, then the permissions run works again |

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import threading
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from functools import partial, wraps
@@ -31,7 +32,15 @@ from .comments import visibility_signature
 from .config import Scope, Settings
 from .feeds import BindingRevisionLimit, Cursor, IssueBinding, fingerprint, rotation
 from .members import Directory, account_id, user_id
-from .permissions import DYNAMIC, PolicyGraph, container, digest, field_id, policy_token
+from .permissions import (
+    DYNAMIC,
+    PolicyGraph,
+    browse_scheme,
+    container,
+    digest,
+    field_id,
+    policy_token,
+)
 from .projects import Project, lead
 
 #: Issue IDs one search reconciles (`reconcileIssues` takes at most 50).
@@ -77,7 +86,7 @@ class Jira(Connector[Settings, Scope]):
     lock: threading.Lock
     pool: ThreadPoolExecutor
 
-    def _open(self, cursor=None, content=False):
+    def _open(self, cursor=None, content=False, *, defer_projects=False):
         self.settings, self.scope = self.context.settings, self.context.scope
         key = hashlib.sha256(
             (
@@ -98,6 +107,8 @@ class Jira(Connector[Settings, Scope]):
         self.read_projects = ConfirmedFacts(error="jira_project_changed_during_read")
         self.projects = {}
         self.gone = set()
+        self.skipped: dict[int, str] = {}
+        self.schemes: dict[int, tuple] = {}
         self.graph = None
         if self.context.next_revisions:
             while page := self.context.next_revisions():
@@ -109,6 +120,8 @@ class Jira(Connector[Settings, Scope]):
             identity = self._id(key)
             if identity is not None:
                 self.ids[identity] = value
+        if defer_projects:
+            return
         # A project lost later must not stop the others. Until a content sync has read
         # everything once, one that Jira does not show can also be a wrong ID, unless a
         # published issue is bound to it: one pass over the bindings, which ends once
@@ -136,7 +149,7 @@ class Jira(Connector[Settings, Scope]):
                 return None
         return None
 
-    def _project(self, identity, known=False):
+    def _project(self, identity, known=False, *, browse=False):
         try:
             project = self._read_projects(identity)[0]
         except ApiError as error:
@@ -147,12 +160,35 @@ class Jira(Connector[Settings, Scope]):
         if project.archived:
             self.gone.add(identity)
             return None
-        if self.context.permissions == "sync" and (
-            project.simplified or project.kind not in ("software", "business")
-        ):
-            raise ValueError("jira_sync_company_managed_only")
+        if self.context.permissions == "sync":
+            if project.kind == "service_desk":
+                self.skipped[identity] = "service"
+            elif project.simplified:
+                self.skipped[identity] = "team_managed"
+            elif project.kind not in ("software", "business"):
+                raise ValueError("jira_sync_company_managed_only")
+            elif browse and identity not in self.schemes:
+                scheme = browse_scheme(self.client, identity)
+                self.schemes[identity] = scheme
+                if any(h["type"] in ("anyone", "public") for h in scheme[1]):
+                    self.skipped[identity] = "public_browse"
+            if identity in self.skipped:
+                self.gone.add(identity)
+                self.projects.pop(identity, None)
+                return None
         self.projects[identity] = project
         return project
+
+    def _skipped(self, full):
+        if not self.skipped:
+            return None
+        counts = Counter(self.skipped.values())
+        return {
+            "team_managed": counts["team_managed"],
+            "service": counts["service"],
+            "public_browse": counts["public_browse"],
+            "configuration_error": not self.projects and bool(self.scope.projects or full),
+        }
 
     def _read_project(self, identity):
         body = self.client.call(f"/project/{identity}")
@@ -176,6 +212,8 @@ class Jira(Connector[Settings, Scope]):
             self.read_projects.forget()
             self.projects.clear()
             self.gone.clear()
+            self.skipped.clear()
+            self.schemes.clear()
         return held
 
     def _confirm(self):
@@ -379,6 +417,12 @@ class Jira(Connector[Settings, Scope]):
                         Delete(root_id=self._root(identity), source_revision="out_of_scope")
                     )
                     for identity, (issue, comments) in readings.items()
+                    if issue
+                    or self._root(identity) in self.known
+                    or not (
+                        candidates.get(identity)
+                        and _binding(candidates[identity])[0] in self.skipped
+                    )
                 ]
                 for encoded in changes:
                     change = encoded.change
@@ -411,7 +455,7 @@ class Jira(Connector[Settings, Scope]):
                         turn = rotated.index(chunk[-1]) + 1
                         state.marker = chunk[-1]
                         state.step = turned + (upper - turned) * turn // len(rotated)
-                    durable = state.encode()
+                    durable = state.encode(self._skipped(False))
                 if batcher or due:
                     self._confirm()
                     yield ContentBatch(changes=batcher.take()[1], cursor=durable)
@@ -434,12 +478,14 @@ class Jira(Connector[Settings, Scope]):
         state.marker, state.step = rotated[-1] if rotated else 0, self.client.now
         # Unchanged issues were passed over on the cached reads too.
         self._confirm()
-        if state.encode() != sent:
-            yield ContentBatch(changes=document_changes([]), cursor=state.encode())
+        end = state.encode(self._skipped(full))
+        if end != sent:
+            yield ContentBatch(changes=document_changes([]), cursor=end)
 
     @_pooled
     def listing(self, cursor):
-        self._open()
+        synced = self.context.permissions == "sync"
+        self._open(defer_projects=synced)
         previous = None
         # What the pass before read for each issue, by the search hint it read it for.
         before: dict[int, tuple[tuple, tuple]] = {}
@@ -466,6 +512,17 @@ class Jira(Connector[Settings, Scope]):
             for identity, issue in zip(found, reads, strict=True):
                 if issue:
                     bindings[identity] = _binding(issue)
+            # With sync, read project details after the first census, then confirm
+            # them alongside Browse on the settled listing. This keeps the same
+            # three requests per project and still sees a mid-census archive.
+            if synced and previous is None:
+                for project in self.scope.projects:
+                    self._project(project, known=True)
+            bindings = {
+                identity: binding
+                for identity, binding in bindings.items()
+                if self._project(binding[0], known=identity in self.ids)
+            }
             # Independently check every missing acknowledged/pending root.
             missing = sorted(self.ids.keys() - bindings.keys())
             for identity, issue in zip(
@@ -474,16 +531,27 @@ class Jira(Connector[Settings, Scope]):
                 if issue:
                     bindings[identity] = _binding(issue)
             # A project that moved during the pass leaves nothing of it to reuse.
-            held = self._projects_held()
+            if synced and bindings == previous:
+                for project in sorted(self.projects):
+                    self._project(project, browse=True)
+            held = (synced and previous is None) or self._projects_held()
             if held and bindings == previous:
-                roots = {self._root(identity) for identity in bindings}
+                roots = {
+                    self._root(identity)
+                    for identity, (project, _) in bindings.items()
+                    if project not in self.skipped
+                }
                 break
             previous = bindings if held else None
             before = {i: (hints[i], b) for i, b in bindings.items() if i in hints} if held else {}
         else:
             raise ValueError("jira_listing_did_not_converge")
+        skipped = self._skipped(True)
         yield from self.listing_batches(
-            cursor, sorted(roots), lambda: self.context.next_revisions is not None
+            cursor,
+            sorted(roots),
+            lambda: self.context.next_revisions is not None,
+            suffix=":" + json.dumps({"skipped_projects": skipped}) if skipped else "",
         )
 
     def _unlisted(self, identity):
@@ -491,6 +559,9 @@ class Jira(Connector[Settings, Scope]):
         issue = issues.fetch(self, identity)
         if issue is None:
             return None
+        with self.lock:
+            if self._project(_binding(issue)[0], known=True) is None:
+                return None
         query = issues.query(self, extra=f"id = {identity}")
         if list(self.client.search(query, reconcile=(identity,))):
             return issue
@@ -514,7 +585,7 @@ class Jira(Connector[Settings, Scope]):
     def _content_binding(self, issue, comments):
         graph = self._graph()
         project = number(issue["fields"]["project"]["id"])
-        graph.project(project)
+        graph.project(project, self.schemes[project])
         level = render.number_level(issue["fields"])
         holders = graph.rules[project] + graph.levels[project].get(level, [])
         dynamic = False
@@ -597,6 +668,7 @@ class Jira(Connector[Settings, Scope]):
         self.state.step = self.client.now
         self.state.policies = graph.membership_hash()
         self.state.holder_types = holder_types
+        self.end = self.state.encode(self._skipped(full))
         return (
             tuple(documents.values()),
             tuple(grants),
@@ -615,10 +687,10 @@ class Jira(Connector[Settings, Scope]):
         for project in sorted(projects):
             if project in self.gone:
                 continue
-            current = self._project(project, known=project in bound)
+            current = self._project(project, known=project in bound, browse=True)
             if current is None:
                 continue
-            graph.project(project)
+            graph.project(project, self.schemes[project])
             graph.audience(project)
         for binding in descriptors.values():
             if not binding or binding.project in self.gone:
@@ -634,7 +706,6 @@ class Jira(Connector[Settings, Scope]):
         """Adds to `candidates` every issue a changed policy may revoke a reader
         of: a policy change must revoke direct users now, not on the next rotation."""
         for project in sorted(projects - self.gone):
-            graph.project(project)
             if self.state.holder_types != holder_types:
                 candidates.update(issues.candidates(self, extra=f"project = {project}"))
                 continue
@@ -760,7 +831,7 @@ class Jira(Connector[Settings, Scope]):
         if self.context.permissions == "fixed":
             return
         documents, grants, _, _ = self._access(cursor)
-        safe, end = cursor or Cursor(self.state.scope).encode(), self.state.encode()
+        safe, end = cursor or Cursor(self.state.scope).encode(), self.end
 
         def part(entries, number, last):
             return PermissionBatch(
@@ -784,10 +855,8 @@ class Jira(Connector[Settings, Scope]):
         if self.context.permissions == "fixed":
             return
         _, _, groups, users = self._access(cursor, members=True)
-        snapshot = digest(
-            [self.state.encode(), [g.__dict__ for g in groups], [u.__dict__ for u in users]]
-        )
-        start, end = cursor or self.state.encode(), self.state.encode()
+        snapshot = digest([self.end, [g.__dict__ for g in groups], [u.__dict__ for u in users]])
+        start, end = cursor or self.end, self.end
 
         def part(entries, number, last):
             return PrincipalBatch(
