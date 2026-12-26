@@ -177,6 +177,8 @@ def test_incomplete_listing_fails(discord, key, response, error):
         (404, {"code": 10003}),
         (404, {"code": "10008"}),
         (404, b"not JSON"),
+        (404, b'{"code":10008,"message":NaN}'),
+        (404, b'{"code":10003,"code":10008}'),
         (401, {}),
         (429, {}),
         (503, {"code": 10008}),
@@ -202,6 +204,30 @@ def test_empty_history(discord, kind, status, body):
             batches.extend(sync(kind, known=known))
         assert not batches
     assert probes == [probe]
+
+
+@pytest.mark.parametrize("kind", ["content", "reconcile"])
+@pytest.mark.parametrize("status", [None, 403, 404])
+def test_empty_history_after_scope_change(discord, kind, status):
+    sync, responses, probes = discord
+    responses[None] = []
+    # A full batch from the old scope sorts before the current channel.
+    known = {f"discord:123:44:{i + 1}": "old" for i in range(testkit.DEFAULT_LIMITS.max_rows)}
+    known["discord:11:456:300"] = "old"
+    probe = f"{PATH}/messages/301"
+    if status is not None:
+        known["discord:123:456:301"] = "current"
+        responses[probe] = status, {"code": 10008}
+    if status == 403:
+        with pytest.raises(ValueError, match=r"^discord_history_unverified$"):
+            next(sync(kind, known=known))
+    elif kind == "content":
+        rows = [r for batch in sync(kind, known=known) for r in batch.changes.to_pylist()]
+        assert {r["root_id"] for r in rows if r["op"] == "delete"} == set(known)
+    else:
+        [batch] = sync(kind, known=known)
+        assert batch.complete and not batch.root_ids
+    assert probes == ([] if status is None else [probe])
 
 
 def test_effective_channel_history(discord):

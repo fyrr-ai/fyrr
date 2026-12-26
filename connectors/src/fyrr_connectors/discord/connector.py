@@ -1,5 +1,6 @@
 """Discord guild text messages and replies with channel history permissions."""
 
+import json
 import re
 from collections.abc import Iterator
 from datetime import datetime
@@ -15,6 +16,17 @@ from .config import SNOWFLAKE, Scope, Settings
 _LIMIT = 100
 _EPHEMERAL = 1 << 6
 _MESSAGE_CONTENT = (1 << 18) | (1 << 19)  # Approved or limited application flag.
+
+
+def _reject_constant(value: str) -> None:
+    raise ValueError
+
+
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError
+    return data
 
 
 def _snowflake(value: object) -> int:
@@ -207,17 +219,25 @@ class Discord(SyncedSnapshot[Settings, Scope]):
         return False
 
     def _deletable(self, missing: set[str]) -> Iterator[str]:
-        for index, root in enumerate(super()._deletable(missing)):
-            if self._emptied and index == 0:
-                self._confirm_empty(root)
-            yield root
+        live = super()._deletable(missing)
+        if not self._emptied:
+            yield from live
+            return
+        # A previous scope can sort first. Check the current channel before
+        # yielding even one batch of deletes from the old channel.
+        scope = self.context.scope
+        prefix = f"discord:{scope.guild_id}:{scope.channel_id}:"
+        roots = list(live)
+        for root in roots:
+            if root.startswith(prefix):
+                self._confirm_empty(_snowflake(root.removeprefix(prefix)))
+                break
+        yield from roots
 
-    def _confirm_empty(self, root: str) -> None:
+    def _confirm_empty(self, identity: int) -> None:
         # Without Read Message History the list can be empty, but a single
         # message request must explicitly report Unknown Message.
-        scope = self.context.scope
-        identity = _snowflake(root.removeprefix(f"discord:{scope.guild_id}:{scope.channel_id}:"))
-        path = f"/api/v10/channels/{scope.channel_id}/messages/{identity}"
+        path = f"/api/v10/channels/{self.context.scope.channel_id}/messages/{identity}"
         error = ValueError("discord_history_unverified")
         try:
             with (
@@ -226,8 +246,12 @@ class Discord(SyncedSnapshot[Settings, Scope]):
             ):
                 if response.status_code != 404:
                     raise error
-                data = _http.decode_json(_http.read_body(response, 64 << 10, error), error)
-        except (OSError, RecursionError):
+                data = json.loads(
+                    _http.read_body(response, 64 << 10, error),
+                    parse_constant=_reject_constant,
+                    object_pairs_hook=_unique_keys,
+                )
+        except (OSError, RecursionError, ValueError):
             raise error from None
         code = data.get("code") if isinstance(data, dict) else None
         if type(code) is not int or code != 10008:
