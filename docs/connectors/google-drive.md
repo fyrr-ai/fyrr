@@ -1,21 +1,50 @@
 # Google Drive connector
 
-> **In short**
->
-> - **Reads** Google Docs, Sheets and Slides in My Drive and in shared drives, and uploaded
->   PDF and Office files if you add them.
-> - **Leaves out** other file types, shortcuts, images and speaker notes.
-> - **Needs** a service account that may act for the people of your Google Workspace.
-> - **Rights with `sync`** come from Drive: how files are shared, groups, and the members of
->   shared drives.
-> - **Tested** only against an imitation of the service, so start with test data
->   ([what this means](README.md#all-connectors)).
+## Share a folder with the service account
 
-## Setup
+**Needs v0.3.0.** To search a team's folder without domain-wide delegation,
+use a dedicated service account and choose who can search its files in fyrr.
+The connector has only been tested against an imitation of Google Drive.
+Start with test data ([what this means](README.md#all-connectors)).
 
-1. Create a service account and a JSON key for it. Google gives you a file. Put its whole
-   text into the writer's environment:
+1. Enable the Google Drive API in your Google Cloud project. [Create a service
+   account and a JSON key](https://developers.google.com/workspace/guides/create-credentials).
+   Copy the `client_email` address from the key. If you saved the key as
+   `fyrr-key.json`, set it in the writer's environment with
    `export FYRR_GDRIVE_SERVICE_ACCOUNT="$(cat fyrr-key.json)"`.
+2. In Drive, share the folder or individual files with that address as a
+   **Viewer**. The account can read files in subfolders too.
+
+Add this source and replace `grp:team` with your readers. Leave out `owners`
+and `admin_email`. Then [try it and publish it](README.md#add-a-source).
+
+```toml
+[[sources]]
+id = "drive"
+type = "google-drive"
+permissions = "fixed"
+readers = ["grp:team"]
+
+[sources.settings]
+service_account = { env = "FYRR_GDRIVE_SERVICE_ACCOUNT" }
+```
+
+**Every listed reader can search every indexed file**, even if they cannot
+open it in Drive. By default this includes files shared separately with the
+account. To restrict the source to one folder, set `folders = ["FOLDER_ID"]`
+under `[sources.scope]`. Use the ID after `/folders/` in its Drive URL.
+
+fyrr reads Google Docs, Sheets and Slides by default. You can add uploaded
+PDF and Office files. It skips shortcuts, images, speaker notes and other
+file types.
+
+## Read a whole Google Workspace
+
+To follow each person's Drive permissions, use `permissions = "sync"`.
+This needs domain-wide delegation so fyrr can read the Workspace directory.
+
+1. Create a service account and set the key as above. Enable the Drive API
+   and the Admin SDK API.
 2. In the Google Admin console, give the service account
    [domain-wide delegation](https://support.google.com/a/answer/162106) with these scopes:
 
@@ -55,9 +84,9 @@ extensions = ["gdoc", "gsheet", "gslides"]
 | Key | Meaning |
 | --- | --- |
 | `settings.admin_email` | The administrator from step 3. Only for `sync` |
-| `scope.my_drive` | Read the files that the `owners` own. On by default |
-| `scope.shared_drives` | IDs of shared drives. **Without this line, or with `["*"]`, every drive that one of the `owners` can open is read.** `[]` means none |
-| `scope.owners` | E-mail addresses of the people whose Drive is read. Empty means every active user, and works only with `sync` |
+| `scope.my_drive` | Read files shared from My Drive with the service account, or files owned by the listed users. On by default |
+| `scope.shared_drives` | Shared drive IDs. By default (`["*"]`) include files from any accessible shared drive. `[]` excludes them |
+| `scope.owners` | Addresses of people to act as. Omitted or empty means the service account itself with `fixed` and every active user with `sync` |
 | `scope.folders` | IDs of folders: only files beneath them are read. Empty means everywhere |
 | `scope.shared_with_me` | Read files too that others shared with an owner. Only for `fixed`, off by default |
 | `scope.extensions` | Types to read: `gdoc`, `gsheet`, `gslides`, `pdf`, `docx`, `xlsx`, `pptx`. By default the first three |
@@ -73,7 +102,7 @@ Each file is one document. Its ID is the Drive file ID.
 | --- | --- |
 | `source_type` | `google-doc`, `google-sheet`, `google-slides`, or `google-drive-` with `pdf`, `docx`, `xlsx` or `pptx` |
 | `author` | The owner's e-mail address, or that of whoever changed the file last |
-| `project` | The name of the shared drive |
+| `project` | The shared drive's name when reading through a delegated member |
 | `created_at`, `updated_at` | When the file was created and last changed |
 
 - **Docs** are split at their headings.
@@ -90,7 +119,8 @@ Each file is one document. Its ID is the Drive file ID.
 | What changed | When fyrr follows |
 | --- | --- |
 | A new or edited file | The next content sync |
-| How a file is shared | The next permissions run. The text is not read again |
+| The service account loses access to a file or folder | The next complete listing and commit remove files it can no longer read. Listings run daily by default |
+| Who can read a file with `sync` | The next permissions run. The text is not read again |
 | A file in the trash | The next content sync |
 | A file deleted for good, or moved out of the scope | The next complete listing, once a day by default |
 | A suspended user | The next complete listing removes the files of their My Drive |
@@ -142,8 +172,9 @@ Two more cases:
 - A drive that belongs to another organization does not show its members. Only people with
   access to the file itself, or to a folder above it, find it.
 
-With `fixed`, the connector asks Google about no person, and `owners` must list whose
-Drive to read.
+With `fixed`, you can still use delegation to read as specific people.
+List their addresses in `owners` and grant the `drive.readonly` scope.
+The configured `readers` apply to every file.
 
 ## Limits
 
@@ -189,8 +220,8 @@ A sync [names the error](README.md#when-a-connector-fails) after `provider_failu
 
 | Error | What it means and what to do |
 | --- | --- |
-| `google_drive_admin_email_required` | `sync` needs `admin_email`. `fyrr config check` finds it |
-| `google_drive_owners_required` | `fixed` needs `owners`. `fyrr config check` finds it |
+| `google_drive_sync_requires_directory_delegation` | Set `admin_email` and grant domain-wide delegation for the directory and Drive scopes above, or use `fixed` with `readers` |
+| `google_drive_owner_invalid` | Remove blank addresses from `owners` |
 | `google_drive_shared_with_me_requires_fixed_permissions` | `shared_with_me` works only with `fixed`. Google does not show reliably who else may open such a file |
 | `google_drive_file_changed` | Google returned a different file ID after a download. The connector cannot tell which file it read |
 | `google_drive_listing_invalid` | Google returned an incomplete or inconsistent list. Retry the run |

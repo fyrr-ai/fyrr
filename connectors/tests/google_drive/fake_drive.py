@@ -44,6 +44,7 @@ ROLES = ["reader", "commenter", "writer", "fileOrganizer", "organizer", "owner"]
 EDITORS = ROLES[2:]
 EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 ADMIN = "admin@example.com"
+SERVICE_ACCOUNT = "fyrr-test@fake.iam.gserviceaccount.com"
 TOKEN_PATH = "/token"
 #: google-auth addresses every grant to Google's token endpoint, whatever the key's token URI.
 TOKEN_AUDIENCE = "https://oauth2.googleapis.com/token"
@@ -308,7 +309,10 @@ class FakeDrive:
     def _matches(self, subject: str, file: dict[str, Any], params: dict[str, str]) -> bool:
         query = params.get("q", "")
         drive = params["driveId"] if params.get("corpora") == "drive" else None
-        if file["drive"] != drive or not self._visible(subject, file):
+        all_drives = not drive and params.get("includeItemsFromAllDrives") == "true"
+        if not all_drives and file["drive"] != drive:
+            return False
+        if not self._visible(subject, file):
             return False
         if "trashed = false" in query and file["trashed"]:
             return False
@@ -506,7 +510,8 @@ class FakeServer(Serving):
     sync), `parked` and `requests` (the log entries a `match` selects).
     """
 
-    def __init__(self, world: FakeDrive) -> None:
+    def __init__(self, world: FakeDrive, *, delegation: bool = True) -> None:
+        self.delegation = delegation
         self.world = world
         self.holds = Holds()
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -526,7 +531,7 @@ class FakeServer(Serving):
         return json.dumps(
             {
                 "type": "service_account",
-                "client_email": "fyrr-test@fake.iam.gserviceaccount.com",
+                "client_email": SERVICE_ACCOUNT,
                 "private_key_id": "fake",
                 "private_key": self._private_key,
                 "token_uri": self.endpoint + TOKEN_PATH,
@@ -538,8 +543,7 @@ class FakeServer(Serving):
         super().close()
 
     def token(self, form: dict[str, str]) -> tuple[int, Any]:
-        """The OAuth JWT-bearer grant: an access token for the `sub` of a
-        grant this server's key signed, if that user can sign in."""
+        """Accept a signed grant for the service account or a delegated user."""
         try:
             claims = jwt.decode(
                 form.get("assertion", ""),
@@ -548,10 +552,16 @@ class FakeServer(Serving):
             )
         except (ValueError, exceptions.GoogleAuthError):
             return 400, {"error": "invalid_grant"}
-        subject = claims.get("sub", "")
-        user = self.world.users.get(subject)
-        if subject != ADMIN and (user is None or user.get("suspended") or user.get("archived")):
+        if claims.get("iss") != SERVICE_ACCOUNT:
             return 400, {"error": "invalid_grant"}
+        subject = SERVICE_ACCOUNT
+        if "sub" in claims:
+            if not self.delegation:
+                return 400, {"error": "unauthorized_client"}
+            subject = claims["sub"]
+            user = self.world.users.get(subject)
+            if subject != ADMIN and (user is None or user.get("suspended") or user.get("archived")):
+                return 400, {"error": "invalid_grant"}
         token = secrets.token_urlsafe(16)
         self._tokens[token] = (subject, frozenset(claims.get("scope", "").split()))
         return 200, {"access_token": token, "token_type": "Bearer", "expires_in": 3600}
@@ -582,6 +592,8 @@ class FakeServer(Serving):
             return self.holds.parked()
         # The lock of `handle`: a change never lands in the middle of an answer.
         with world._lock:
+            if name == "request_log":
+                return sorted(world.paths())
             if name == "requests":
                 match = matcher(arguments.get("match", {}))
                 return [

@@ -21,3 +21,7 @@ name = "a connector fails with a listed code"
 run = ["writer", "sync", "drive"]
 want = 1
 ignore_messages = ["^warning: "]
+
+[[expect]]
+match = '^a connector fails with a listed code \| messages\[[01]\]: "error: source drive: (content|reconcile): provider_failure: google_drive_owners_required" -> "error: source drive: \1: provider_failure: google_drive_service_account_invalid"$'
+why = "A fixed source without owners now reaches validation of the empty key."

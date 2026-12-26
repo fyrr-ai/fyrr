@@ -1,0 +1,82 @@
+"""Google Drive over HTTP with a key that cannot impersonate anyone."""
+
+import pytest
+from google_drive.fake_drive import ADMIN, FOLDER, SERVICE_ACCOUNT, FakeDrive, FakeServer
+
+from fyrr_connectors import testkit
+from fyrr_connectors.google_drive.client import ApiError
+
+
+def test_files_shared_with_the_service_account(monkeypatch: pytest.MonkeyPatch) -> None:
+    drive = FakeDrive(page_size=1)
+    owner = "owner@example.test"
+    shared = (SERVICE_ACCOUNT,)
+    drive.put("direct", b"Direct", owner=owner, shared_with=shared)
+    drive.put("private", b"Private", owner=owner)
+    drive.put("team", owner=owner, mime=FOLDER, shared_with=shared)
+    drive.put("sub", owner=owner, parent="team", mime=FOLDER)
+    drive.put("nested", "Příliš žluťoučký".encode(), owner=owner, parent="sub", name="Plán týmu")
+    drive.drive("company", "Company", [owner])
+    drive.put("project", drive="company", mime=FOLDER, shared_with=shared)
+    drive.put("brief", b"Brief", drive="company", parent="project")
+    drive.put("other", b"Other", drive="company")
+
+    with FakeServer(drive, delegation=False) as server:
+        monkeypatch.setenv("FYRR_TEST_GDRIVE_KEY", server.service_account)
+        settings = {
+            "service_account": {"env": "FYRR_TEST_GDRIVE_KEY"},
+            "api_endpoint": server.endpoint,
+        }
+
+        def run(kind="content", cursor=None, **scope):
+            return testkit.run_sync(
+                "google-drive",
+                kind,
+                permissions="fixed",
+                settings=settings,
+                scope=scope,
+                readers=["grp:team"],
+                cursor=cursor,
+            )
+
+        first = run()
+        rows = {r["root_id"]: r for b in first.documents for r in b["body"]["changes"]}
+        assert rows.keys() == {"direct", "nested", "brief"}
+        assert rows["nested"]["sections"][0]["text"] == "Plán týmu\n\nPříliš žluťoučký"
+        assert all(r["readers"] == ["grp:team"] for r in rows.values())
+        assert rows["brief"]["metadata"]["connector_map"]["drive_id"] == "company"
+        drives = run("reconcile", my_drive=False, shared_drives=["company"])
+        assert drives.documents[-1]["body"]["root_ids"] == ["brief"]
+        scoped = run("reconcile", folders=["team"], owners=[])
+        assert scoped.documents[-1]["body"]["complete"]
+        assert scoped.documents[-1]["body"]["root_ids"] == ["nested"]
+
+        # Drive reports the newly shared folder alone, not its existing children.
+        drive.put("later", owner=owner, mime=FOLDER)
+        drive.put("child", b"Child", owner=owner, parent="later")
+        drive.share("later", type="user", emailAddress=SERVICE_ACCOUNT)
+        added = run(cursor=first.cursor)
+        assert [r["root_id"] for b in added.documents for r in b["body"]["changes"]] == ["child"]
+
+        drive.unshare("direct", f"p-{SERVICE_ACCOUNT}")
+        drive.unshare("team", f"p-{SERVICE_ACCOUNT}")
+        run(cursor=added.cursor)
+        drive.fail(lambda path, p: path.endswith("/files") and "pageToken" in p, 403)
+        with pytest.raises(ApiError):
+            run("reconcile")
+        listing = run("reconcile")
+        assert listing.documents[-1]["body"]["complete"]
+        assert sorted(r for b in listing.documents for r in b["body"]["root_ids"]) == [
+            "brief",
+            "child",
+        ]
+        assert {subject for subject, _, _ in drive.requests} == {SERVICE_ACCOUNT}
+        assert all(
+            "/admin/" not in path and not path.endswith("/permissions") for path in drive.paths()
+        )
+
+        for admin in ({}, {"admin_email": ADMIN}):
+            with pytest.raises(ValueError, match="google_drive_sync_requires_directory_delegation"):
+                testkit.run_sync(
+                    "google-drive", "content", permissions="sync", settings=settings | admin
+                )

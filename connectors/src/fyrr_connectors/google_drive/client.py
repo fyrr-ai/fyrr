@@ -1,4 +1,4 @@
-"""Delegated Drive/Directory REST, complete paging and bounded exports.
+"""Drive/Directory REST, complete paging and bounded exports.
 
 A failed request keeps its status and reason for the caller.
 """
@@ -71,7 +71,8 @@ class Credentials:
                 self._built[api] = service_account.Credentials.from_service_account_info(
                     self.key, scopes=scopes
                 )
-            return self._built[api].with_subject(subject)
+            credentials = self._built[api]
+            return credentials.with_subject(subject) if subject else credentials
 
 
 def authorized_session(credentials: Credentials, subject: str, api: str) -> requests.Session:
@@ -102,6 +103,13 @@ class Client:
         self._lock = threading.Lock()
         #: One session per thread, subject and API, until the subject is released.
         self._sessions: dict[tuple[int, str, str], requests.Session] = {}
+
+    @property
+    def service_account_email(self) -> str:
+        email = self._key.get("client_email") if isinstance(self._key, dict) else None
+        if not isinstance(email, str) or not email:
+            raise ValueError("google_drive_service_account_invalid")
+        return email
 
     def _session(self, subject: str, api: str) -> requests.Session:
         key = (threading.get_ident(), subject, api)
