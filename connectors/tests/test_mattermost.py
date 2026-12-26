@@ -1,5 +1,6 @@
 """Installed provider against a local Mattermost v4 API."""
 
+import json
 from dataclasses import asdict
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -45,6 +46,7 @@ def api(monkeypatch):
         pages=[page()],
         calls=[],
         gone={},
+        statuses=[],
         second=None,
     )
 
@@ -67,6 +69,8 @@ def api(monkeypatch):
                         state.pages, state.second = state.second, None
                     return self.send_json(403 if result is None else 200, result)
             if url.path.startswith("/api/v4/posts/"):
+                if state.statuses:
+                    return self.send_json(state.statuses.pop(0), {}, {"Retry-After": "0"})
                 return self.send_json(404, state.gone.get(url.path.split("/")[-1], {}))
             self.send_json(400, {})
 
@@ -126,9 +130,9 @@ def test_channel(api):
 
 
 def test_paged_history(api):
-    parent = post(1, "parent", replies=1)
-    reply = post(1002, "reply", parent["id"])
-    posts = [reply, *(post(n, "字" * 100) for n in range(1001, 1, -1)), parent]
+    parent = post(2, "parent", replies=1)
+    reply = post(2001, "reply", parent["id"])
+    posts = [reply, *(post(n, "字" * 100) for n in range(2000, 2, -1)), parent]
     api.pages = [
         page(
             *posts[i : i + 200],
@@ -137,11 +141,17 @@ def test_paged_history(api):
         )
         for i in range(0, len(posts), 200)
     ]
+    api.pages.append(page())
     api.pages[0]["posts"][parent["id"]] = parent  # Parent included outside the page's order.
     rows = [r for batch in run(api, {}) for r in batch.changes.to_pylist()]
-    assert sum(r["sections"][0]["text"].count("字") for r in rows) == 100000
+    assert sum(r["sections"][0]["text"].count("字") for r in rows) == 199800
     assert sum(r["source_type"] == "mattermost-thread" for r in rows) == 1
     assert all(len(r["sections"][0]["text"].encode()) < 17000 for r in rows)
+    extra = post(1, "overflow")
+    api.pages[-2]["prev_post_id"] = extra["id"]
+    api.pages[-1] = page(extra, following=parent["id"])
+    with pytest.raises(ValueError, match="mattermost_history_limit"):
+        next(run(api, {}))
     api.pages[0]["prev_post_id"] = ""
     with pytest.raises(ValueError, match="mattermost_page_invalid"):
         next(run(api, {}))
@@ -154,12 +164,12 @@ def test_paged_history(api):
 def test_scope_and_history_fail_closed(api):
     with pytest.raises(ValueError, match="fixed_readers_required"):
         testkit.run_sync("mattermost", "content", permissions="sync", **api.config)
-    for channel_type in ("D", "G", "P", None):
-        api.channel.update(type=channel_type)
+    for channel_type, deleted in (("D", 0), ("G", 0), ("P", 0), (None, 0), ("O", 1)):
+        api.channel.update(type=channel_type, delete_at=deleted)
         with pytest.raises(ValueError, match="mattermost_public_channel_required"):
             next(run(api, {}))
     assert set(api.calls) == {PATH}
-    api.channel.update(type="O")
+    api.channel.update(type="O", delete_at=0)
     item = post(1, "hello")
     api.pages = [page(item)]
     [batch] = run(api, {})
@@ -186,9 +196,71 @@ def test_scope_and_history_fail_closed(api):
         with pytest.raises(ValueError, match="http_failure"):
             next(run(api, known, kind))
     api.pages = [page()]
+    api.gone[item["id"]] = {"id": "other", "status_code": 404}
+    with pytest.raises(ValueError, match="mattermost_deletion_unverified"):
+        next(run(api, known))
     api.gone[item["id"]] = b'{"id":"other","id":"app.post.get.app_error","status_code":404}'
     with pytest.raises(ValueError, match="mattermost_deletion_unverified"):
         next(run(api, known))
     api.gone[item["id"]] = {"id": "app.post.get.app_error", "status_code": 404}
+    api.statuses = [429]
     [delete] = run(api, known)
     assert delete.changes.to_pylist()[0]["op"] == "delete"
+
+
+def test_post_types(api):
+    types = ("", "me", "slack_attachment", "system_join_channel", "burn_on_read")
+    messages = [dict(post(i, kind or "plain"), type=kind) for i, kind in enumerate(types, 1)]
+    api.pages = [page(*reversed(messages))]
+    [batch] = run(api, {})
+    [window] = batch.changes.to_pylist()
+    assert window["sections"][0]["text"].split("\n\n")[1:] == ["plain", "me", "slack_attachment"]
+    messages[0]["reply_count"] = 4
+    for message in messages[1:]:
+        message["root_id"] = messages[0]["id"]
+    [batch] = run(api, {})
+    [thread] = batch.changes.to_pylist()
+    assert thread["sections"][0]["text"].split("\n\n")[1:] == ["plain", "me", "slack_attachment"]
+
+
+def test_equal_timestamps_across_pages(api):
+    posts = [post(n, "字") for n in range(210, 0, -1)]
+    # Cursor lookups use strictly earlier/later timestamps, skipping all three ties.
+    for i in (198, 199):
+        posts[i]["create_at"] = posts[200]["create_at"]
+    api.pages = [
+        page(*posts[:200], prev=posts[201]["id"]),
+        page(*posts[200:], following=posts[197]["id"]),
+    ]
+    [batch] = run(api, {})
+    [window] = batch.changes.to_pylist()
+    assert window["sections"][0]["text"].count("字") == 210
+    # When all remaining posts are tied there is no strictly older cursor.
+    api.pages = [page(*posts[:200]), page(posts[200], following=posts[197]["id"])]
+    [batch] = run(api, {})
+    [window] = batch.changes.to_pylist()
+    assert window["sections"][0]["text"].count("字") == 201
+
+
+@pytest.mark.parametrize("failure", ["forbidden", "inconsistent", "duplicate"])
+def test_failed_read_emits_no_partial_window(api, failure):
+    first, second, last = post(1, "amber"), post(2, "blue"), post(500000, "green")
+    api.pages = [page(last, second, first)]
+    [batch] = run(api, {})
+    known = {r["root_id"]: r["source_revision"] for r in batch.changes.to_pylist()}
+    if failure == "forbidden":
+        api.pages, api.statuses = [page(first)], [403]
+        error = "http_failure"
+    elif failure == "inconsistent":
+        api.pages, api.second = [page(last, first)], [page(last, second, first)]
+        error = "mattermost_history_changed"
+    else:
+        raw = json.dumps(page(last, second, first)).replace('"amber"', '"amber","message":""')
+        api.pages = [raw.encode()]
+        error = "response_invalid"
+    with pytest.raises(ValueError, match=f"^{error}$"):
+        next(run(api, known))
+    assert not api.statuses
+    if failure == "duplicate":
+        with pytest.raises(ValueError, match="response_invalid"):
+            next(run(api, known, "reconcile"))

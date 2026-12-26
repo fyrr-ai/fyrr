@@ -6,8 +6,7 @@ Private channels, direct messages and group messages are refused.
 
 ## Setup
 
-1. Use the full writer image or install the SDK with the `slack` extra for
-   its HTTP client. Both chat connectors use `requests`.
+1. Use the full writer image or install `fyrr-connectors[mattermost]`.
 2. Give a dedicated account access to the team, channel and full post history.
    A [personal access token](https://docs.mattermost.com/developers/integrate/reference/personal-access-token)
    inherits the account's permissions and has no read-only scope. The connector
@@ -39,10 +38,12 @@ Remove access in fyrr before changing the channel's visibility.
 
 ## Documents and requests
 
-A thread includes the parent and replies in time order. Other messages share
-a window until a gap exceeds five minutes or another message would exceed
-the window size below. A larger message stands alone. System events, files
-and reactions are omitted. Filter by channel name in `project` or by
+Threads include the parent and replies in time order. The connector reads
+regular messages, `/me` actions and the message text of webhook alerts.
+Messages outside threads share a window until a gap exceeds five minutes
+or another message would exceed the window size below. A larger message
+stands alone. System events, files and reactions are omitted. Filter by
+channel name in `project` or by
 `source_type` (`mattermost-thread` or `mattermost-window`).
 
 Each pass checks the channel twice, reads the team once and reads
@@ -52,9 +53,11 @@ even after a long gap because `since` can skip posts and ordinary accounts
 cannot list deleted posts.
 
 - An unchanged content sync costs four requests for fewer than 200 posts, then
-  one more per full page to verify the end of history. Reconciliation adds two passes when due.
-- A missing document triggers a second content pass. Both passes must miss
-  it. Each absent first post also needs a direct lookup confirming deletion.
+  one more per full page to verify the end of history. Reconciliation adds
+  two passes when due.
+- A changed or missing indexed document triggers a second content pass.
+  Both passes must agree before the connector sends any changes. Each
+  absent first post also needs a direct lookup confirming deletion.
   One such deletion costs nine requests on a single page, before retries.
 
 | Limit | Maximum |
@@ -80,4 +83,5 @@ check the account's history access.
    check for zero upserts and deletes.
 3. Edit the reply to `tulip` and delete the separate post. Sync and commit
    again. Check that `fyrr reader search tulip` finds the thread and
-   `fyrr reader search amber` returns no hits. Remove the preview afterwards.
+   none of the hits from `fyrr reader search amber` contains the deleted post.
+   A vector search can still return related messages. Remove the preview afterwards.

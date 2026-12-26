@@ -342,6 +342,7 @@ local_files_revision_view_unavailable
 local_files_root_empty
 local_permissions_require_linux
 mattermost_deletion_unverified
+mattermost_history_changed
 mattermost_history_limit
 mattermost_page_invalid
 mattermost_post_invalid

@@ -26,7 +26,7 @@ project. The steps are the same for every connector.
    contributors' `scripts/doctor` removes them too. With a downloaded binary,
    [install the wheel](../deployment.md#downloadable-binaries) instead. The `fyrr`
    image already has every connector. For JSON Lines, use the `jsonl` extra.
-   `local-files` needs no extra. [Mattermost](mattermost.md) uses the `slack` extra.
+   `local-files` needs no extra.
 
 2. **Create a credential** at the service that can only read. Put it into the
    writer's environment. The configuration names the variable, never the value:
