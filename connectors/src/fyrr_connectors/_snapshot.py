@@ -345,26 +345,30 @@ class Snapshot(Connector[SettingsT, ScopeT]):
                 return field + len(json.dumps(prior, ensure_ascii=False).encode()) <= left
         return True
 
-    def _content_docs(self, known: dict[str, str], seen: set[str]) -> Iterator[Document | File]:
-        return self._scan(seen)
+    def _listed_change(
+        self, doc: Document | File, known: dict[str, str], seen: set[str]
+    ) -> Upsert | None:
+        if isinstance(doc, File) and not self.context.full:
+            if self._unchanged(doc, known):
+                return None
+            # A zero-byte replacement still needs a conditional read before deletion.
+            if (
+                doc.size == 0
+                and doc.root_id not in known
+                and doc.title.lower().endswith((".txt", ".md"))
+            ):
+                seen.remove(doc.root_id)
+                return None
+        change = self._document_change(doc)
+        if change is None:
+            seen.remove(doc.root_id)
+        elif known.get(doc.root_id) != change.source_revision:
+            return change
+        return None
 
     def _upserts(self, known: dict[str, str], seen: set[str]) -> Iterator[Upsert]:
-        for doc in self._content_docs(known, seen):
-            if isinstance(doc, File) and not self.context.full:
-                if self._unchanged(doc, known):
-                    continue
-                # A zero-byte replacement still needs a conditional read before deletion.
-                if (
-                    doc.size == 0
-                    and doc.root_id not in known
-                    and doc.title.lower().endswith((".txt", ".md"))
-                ):
-                    seen.remove(doc.root_id)
-                    continue
-            change = self._document_change(doc)
-            if change is None:
-                seen.remove(doc.root_id)
-            elif known.get(doc.root_id) != change.source_revision:
+        for doc in self._scan(seen):
+            if change := self._listed_change(doc, known, seen):
                 yield change
 
     def _deletes(self, known: dict[str, str], seen: set[str]) -> Iterator[Delete]:
@@ -399,17 +403,19 @@ class Snapshot(Connector[SettingsT, ScopeT]):
             raise ValueError("file_source_empty")
 
     def _batches(
-        self, changes: Iterable[Upsert | Delete], batcher: ContentBatcher
+        self, changes: Iterable[Upsert | Delete | None], batcher: ContentBatcher
     ) -> Iterator[ContentBatch]:
         # Hand over slow downloads before the worker deadline, even below max_rows.
         due = monotonic() + 60
         for change in changes:
-            row = batcher.encode(change)
-            if batcher.oversized(row) and isinstance(change, Upsert):
-                row = batcher.encode(replace(change, sections=[Section(text="\0")]))
-            if not batcher.fits(row):
-                yield ContentBatch(changes=batcher.take()[1], cursor=uuid4().hex)
-            batcher.add(row)
+            # A completed file block can advance the cursor without producing rows.
+            if change is not None:
+                row = batcher.encode(change)
+                if batcher.oversized(row) and isinstance(change, Upsert):
+                    row = batcher.encode(replace(change, sections=[Section(text="\0")]))
+                if not batcher.fits(row):
+                    yield ContentBatch(changes=batcher.take()[1], cursor=uuid4().hex)
+                batcher.add(row)
             if batcher.full or monotonic() >= due:
                 due = monotonic() + 60
                 yield ContentBatch(changes=batcher.take()[1], cursor=uuid4().hex)

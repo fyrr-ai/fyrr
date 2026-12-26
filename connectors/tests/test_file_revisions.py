@@ -32,18 +32,29 @@ def folder(request, monkeypatch):
     items = {}
     graph = library_files()[ITEM]
     blanks = set()
+    invalid = set()
     offset = "2026-03-01T02:00:00-08:00"
 
     def populate(
-        count, name="Úvod 東京.md", version="9", link=URL + "/guide", *, blank=(), local=False
+        count,
+        name="Úvod 東京.md",
+        version="9",
+        link=URL + "/guide",
+        *,
+        blank=(),
+        bad=(),
+        blank_version="9",
+        local=False,
     ):
+        invalid.clear()
+        invalid.update(map(str, bad))
         blanks.clear()
         blanks.update(map(str, blank))
         items.clear()
         for n in range(1, count + 1):
             key = str(n)
             title = name if n == 1 else f"{n}.txt"
-            tag = version if n == 1 else "9"
+            tag = version if n == 1 else blank_version if key in blanks else "9"
             if provider == "box":
                 item = dict(BOX, id=key, name=title, file_version={"id": tag}, size=1)
             elif provider == "dropbox":
@@ -115,7 +126,8 @@ def folder(request, monkeypatch):
             calls.append(("download", key))
             if self.headers["Authorization"] in denied:
                 return self.send_json(403, {})
-            self.send_json(200, b" " if key in blanks else b"x", headers)
+            body = b"\xff" if key in invalid else b" " if key in blanks else b"x"
+            self.send_json(200, body, headers)
 
     with Serving(Handler) as server:
         settings = dict(api_endpoint=server.endpoint, access_token={"env": "PRIMARY"})
@@ -248,3 +260,84 @@ def test_resume_past_request_limit(folder):
             ("delete", last),
         ]
         assert calls.count("/2.0/folders/42/items") == 20
+
+
+@pytest.mark.parametrize("folder", ["box"], indirect=True)
+@pytest.mark.parametrize("case", ["changed", "mixed", "slow", "blank-only"])
+def test_resume_without_indexed_text(folder, case, monkeypatch):
+    _, populate, source, known, calls, _ = folder
+    count = _http.MAX_PAGES + 1
+    cursor = None
+    quarantined = []
+
+    def sync():
+        nonlocal cursor
+        for batch in source().content(cursor):
+            cursor = batch.cursor
+            assert len(cursor.encode()) <= MAX_CURSOR_BYTES
+            for row in batch.changes.to_pylist():
+                root = row["root_id"]
+                if row["op"] == "delete":
+                    del known[root]
+                elif row["source_revision"].startswith("invalid:"):
+                    quarantined.append(root)
+                else:
+                    known[root] = row["source_revision"]
+
+    if case == "changed":
+        # The first run's pending documents all turn blank before commit.
+        populate(count)
+        with pytest.raises(ValueError, match="invalid_page"):
+            sync()
+        pending = len(known)
+        populate(count, version="8", blank_version="8", blank=range(1, pending + 1))
+        for _ in range(2):
+            with pytest.raises(ValueError, match="invalid_page"):
+                sync()
+            assert "box:42:1" in known
+        sync()
+        assert len(known) == count - pending and "box:42:1" not in known
+        assert calls.count("/2.0/folders/42/items") == 22
+        populate(count, version="7", blank_version="8", blank=range(2, pending + 1))
+        sync()
+        assert "box:42:1" in known
+    elif case == "mixed":
+        bad = [1, *range(90, count, 100)]
+        populate(count, blank=range(1, count), bad=bad)
+        with pytest.raises(ValueError, match="invalid_page"):
+            sync()
+        sync()
+        assert quarantined == [f"box:42:{n}" for n in bad]
+        assert set(known) == {f"box:42:{count}"}
+        populate(count, version="8", blank=range(2, count), bad=bad[1:])
+        sync()
+        assert "box:42:1" in known
+    elif case == "slow":
+        populate(2600, blank=range(1, 2601))
+        monkeypatch.setattr(_snapshot, "monotonic", lambda: len(calls) * 0.05)
+        batches = source().content(None)
+        batch = next(batches)
+        assert not batch.changes.num_rows and 60 <= len(calls) * 0.05 < 75
+        batches.close()
+        cursor = batch.cursor
+        sync()
+        assert ("download", "1") not in calls
+        # Each walk fits in 75 seconds on its own, but not together.
+        populate(900, blank=range(1, 901))
+        known.update({f"box:42:{n}": "old" for n in range(1, 901)})
+        batches = source().content(None)
+        batch = next(batches)
+        assert not batch.changes.num_rows and len(calls) * 0.05 < 75
+        batches.close()
+        cursor = batch.cursor
+        sync()
+        assert not known and calls.count(("download", "1")) == 1
+    else:
+        populate(1, blank=[1])
+        sync()
+        first = cursor
+        populate(2, blank=[1, 2])
+        sync()
+        assert cursor and cursor != first and not known
+        sync()
+        assert len(calls) == 1

@@ -10,10 +10,10 @@ from itertools import count, islice
 from typing import Self
 
 from ._profiles import Principal
-from ._snapshot import Document, File, Grant, SyncedSnapshot
-from .arrow import document_changes
+from ._snapshot import MAX_KNOWN, Document, File, Grant, SyncedSnapshot
+from .arrow import Delete, Upsert, document_changes
 from .config import ConfigError, Secret
-from .connector import ContentBatch, ScopeT, SettingsT
+from .connector import ContentBatch, ContentBatcher, ScopeT, SettingsT, _scan_batches
 from .validate import MAX_CURSOR_BYTES
 
 
@@ -147,10 +147,10 @@ class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
         return {root: Grant(current[root], tuple(sorted(users))) for root, users in grants.items()}
 
 
-# One SHA-256 digest and a comma per block, under 13 KiB for 100,000 files.
-_BLANK_BLOCK = 512
-_BLANK_PREFIX = "blank:"
-_MAX_BLOCKS = (MAX_CURSOR_BYTES - len(_BLANK_PREFIX)) // 65
+# Two independent walks of 100,000 entries fit in the 16 KiB cursor.
+_BLOCK = 416
+_PREFIX = "files:"
+_MAX_BLOCKS = (MAX_CURSOR_BYTES - len(_PREFIX)) // (2 * 33)
 
 
 class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
@@ -159,7 +159,6 @@ class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
     _reconcile_revisions = True
     _scan_failures = frozenset({"invalid_page"})
     _primary: ExitStack | None = None
-    _blanks: list[str] | None = None
     _read_errors: tuple[type[Exception], ...] = (ValueError,)
 
     def _session(self, resource):
@@ -168,83 +167,138 @@ class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
             return nullcontext(self._primary.enter_context(resource))
         return resource
 
-    def _roots(self, known: dict[str, str]) -> set[str]:
-        if self._blanks:
-            # The second walk can only delete indexed files. Downloading new
-            # blank files again could exhaust the budget before confirmation.
-            return self._walk(lambda: known, indexed_only=True)
-        return super()._roots(known)
-
-    def _digest(self, files: list[File]) -> str:
-        digest = hashlib.sha256()
-        for file in files:
-            digest.update(file.stamp(self._fixed_readers, self.context.limits).encode())
-        return digest.hexdigest()
-
-    def _content_docs(self, known: dict[str, str], seen: set[str]) -> Iterator[Document | File]:
+    def _blocks(
+        self,
+        known: dict[str, str],
+        seen: set[str],
+        saved: list[str],
+        missing: set[str] | None = None,
+    ) -> Iterator[Upsert | None]:
         docs = self._scan(seen)
-        if self._blanks is None:
-            yield from docs
-            return
-        # A blank file has no indexed revision. Group by listing position,
-        # but hash only unindexed blanks so a retry can skip a mixed block.
         for block in count():
-            group: Iterator[Document | File] = islice(docs, _BLANK_BLOCK)
-            if block < len(self._blanks) and self._blanks[block]:
-                # Buffer only groups with a prior proof. An edit, move or
-                # shortening invalidates the group before we skip any file.
+            group: Iterator[Document | File] = islice(docs, _BLOCK)
+            digest = hashlib.blake2b(digest_size=16)
+            skip = set()
+            if block < len(saved) and saved[block]:
+                # A request limit can cut a block short. Find the exact prefix
+                # of files without durable upserts before reusing any of it.
                 buffered = list(group)
-                if not buffered:
-                    return
-                candidates = [d for d in buffered if isinstance(d, File) and d.root_id not in known]
-                if self._digest(candidates) == self._blanks[block]:
-                    for doc in buffered:
-                        if not isinstance(doc, File) or doc.root_id in known:
-                            yield doc
-                    continue
+                for doc in buffered:
+                    if not isinstance(doc, File) or (
+                        missing is not None and doc.root_id not in missing
+                    ):
+                        continue
+                    if self._unchanged(doc, known):
+                        continue
+                    skip.add(doc.root_id)
+                    digest.update(doc.stamp(self._fixed_readers, self.context.limits).encode())
+                    if digest.hexdigest() == saved[block]:
+                        break
+                else:
+                    digest = hashlib.blake2b(digest_size=16)
+                    skip.clear()
+                    saved[block] = ""
                 group = iter(buffered)
-            blanks = []
+            advanced = False
             size = 0
             for doc in group:
                 size += 1
-                yield doc
-                # _upserts removes a listed root from seen only for blank text.
-                if isinstance(doc, File) and doc.root_id not in known and doc.root_id not in seen:
-                    blanks.append(doc)
-            if blanks and block < _MAX_BLOCKS:
-                self._blanks.extend([""] * (block + 1 - len(self._blanks)))
-                self._blanks[block] = self._digest(blanks)
-            if size < _BLANK_BLOCK:
+                if missing is not None and doc.root_id not in missing:
+                    continue
+                if doc.root_id in skip:
+                    seen.remove(doc.root_id)
+                    continue
+                change = self._listed_change(doc, known, seen)
+                if change and missing is None:
+                    yield change
+                if not isinstance(doc, File) or block >= _MAX_BLOCKS:
+                    continue
+                # Save an invalid file only after handing its quarantine row
+                # to the batcher. It can never confirm a deletion.
+                quarantined = (
+                    change
+                    and doc.root_id not in known
+                    and change.source_revision.startswith("invalid:")
+                )
+                if doc.root_id not in seen or quarantined:
+                    digest.update(doc.stamp(self._fixed_readers, self.context.limits).encode())
+                    if block >= len(saved):
+                        saved.extend([""] * (block + 1 - len(saved)))
+                    saved[block] = digest.hexdigest()
+                    advanced = True
+            if advanced:
+                yield None
+            if size < _BLOCK:
+                del saved[block + 1 :]
+                while saved and not saved[-1]:
+                    saved.pop()
                 return
+
+    def _confirm(
+        self, known: dict[str, str], missing: set[str], saved: list[str]
+    ) -> Iterator[Delete | None]:
+        confirmed: set[str] = set()
+        for _ in self._blocks(known, confirmed, saved, missing):
+            yield None
+        saved.clear()
+        for root in self._deletable(missing - confirmed):
+            yield Delete(root_id=root)
 
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
         if self.context.full:
             yield from super().content(cursor)
             return
-        self._blanks = []
-        if cursor and cursor.startswith(_BLANK_PREFIX):
-            saved = cursor.removeprefix(_BLANK_PREFIX).split(",")
-            if len(saved) <= _MAX_BLOCKS and all(
-                not s or re.fullmatch("[a-f0-9]{64}", s) for s in saved
+        first: list[str] = []
+        second: list[str] = []
+        if cursor and cursor.startswith(_PREFIX):
+            walks = [
+                part.split(",") if part else [] for part in cursor.removeprefix(_PREFIX).split(":")
+            ]
+            if len(walks) == 2 and all(
+                len(walk) <= _MAX_BLOCKS
+                and all(not s or re.fullmatch("[a-f0-9]{32}", s) for s in walk)
+                for walk in walks
             ):
-                self._blanks = saved
+                first, second = walks
+
+        def checkpoint() -> str:
+            return _PREFIX + ",".join(first) + ":" + ",".join(second)
+
+        def save_progress() -> Iterator[ContentBatch]:
+            if first or second or (cursor and cursor.startswith(_PREFIX)):
+                updated = checkpoint()
+                if updated != cursor:
+                    yield ContentBatch(changes=document_changes([]), cursor=updated)
+
+        def scan() -> Iterator[ContentBatch]:
+            known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
+            seen: set[str] = set()
+            batcher = ContentBatcher(self.context.limits)
+            yield from _scan_batches(
+                self._batches(self._blocks(known, seen, first), batcher), batcher, cursor
+            )
+            if first and (missing := known.keys() - seen):
+                # Each walk may fit the worker deadline only on its own.
+                yield from save_progress()
+                yield from self._batches(self._confirm(known, missing, second), batcher)
+            else:
+                second.clear()
+                yield from self._batches(self._deletes(known, seen), batcher)
+
         with ExitStack() as stack:
-            if self._blanks:
+            if first or second:
                 self._primary = stack
             try:
-                for batch in super().content(cursor):
-                    if self._blanks:
-                        cursor = _BLANK_PREFIX + ",".join(self._blanks)
-                        batch = replace(batch, cursor=cursor)
-                    yield batch
+                for batch in scan():
+                    cursor = checkpoint() if first or second else batch.cursor
+                    yield replace(batch, cursor=cursor)
             except ValueError as error:
-                if str(error) == "invalid_page" and self._blanks:
-                    checkpoint = _BLANK_PREFIX + ",".join(self._blanks)
-                    if checkpoint != cursor:
-                        yield ContentBatch(changes=document_changes([]), cursor=checkpoint)
+                if str(error) == "invalid_page":
+                    yield from save_progress()
                 raise
             finally:
-                self._primary = self._blanks = None
+                self._primary = None
+        yield from save_progress()
 
     def _personal_download(self, doc: File) -> bytes | None:
         try:
