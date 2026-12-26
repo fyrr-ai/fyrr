@@ -1776,7 +1776,13 @@ texts = ["header value over 32 KiB", "individual mailbox over 1 KiB"]
 
 [[limit]]
 doc = "docs/connectors/imap.md"
-texts = ["header value over 32 KiB", "individual mailbox over 1 KiB", "A message over 16 MiB with its attachments"]
+texts = [
+  "header value over 32 KiB",
+  "individual mailbox over 1 KiB",
+  "subject exceeds 32 KiB",
+  "Header values can take up to 4 KiB each and 256 KiB across all parts.",
+  "A message over 16 MiB with its attachments",
+]
 
 [[limit]]
 doc = "docs/connectors/outlook.md"

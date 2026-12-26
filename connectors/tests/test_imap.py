@@ -23,7 +23,10 @@ from fyrr_connectors.imap.config import Scope
 
 @pytest.fixture(scope="module")
 def tls(tmp_path_factory):
-    path = tmp_path_factory.mktemp("imap") / "peer.pem"
+    return _tls(tmp_path_factory.mktemp("imap") / "peer.pem")
+
+
+def _tls(path):
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "localhost")])
     now = datetime.now(UTC)
@@ -65,11 +68,7 @@ def _fetch(uid):
     return b"UID FETCH %d (UID FLAGS INTERNALDATE BODY.PEEK[]<0.16777217>)" % uid
 
 
-@pytest.fixture
-def mailbox(monkeypatch, tls):
-    context, ca = tls
-    monkeypatch.setenv("SSL_CERT_FILE", ca)
-    monkeypatch.setenv("FYRR_IMAP_PASSWORD", "test-token")
+def _mailbox(context):
     message = EmailMessage(policy=policy.SMTP)
     message["Subject"] = "Přehled"
     alternative = EmailMessage()
@@ -129,7 +128,16 @@ def mailbox(monkeypatch, tls):
                 if command == b"LOGOUT" or b"{16777218}" in view[command]:
                     return
 
-    with Serving(Handler) as server:
+    return Serving(Handler), views, responses
+
+
+@pytest.fixture
+def mailbox(monkeypatch, tls):
+    context, ca = tls
+    monkeypatch.setenv("SSL_CERT_FILE", ca)
+    monkeypatch.setenv("FYRR_IMAP_PASSWORD", "test-token")
+    server, views, responses = _mailbox(context)
+    with server:
         port = int(server.endpoint.rsplit(":", 1)[1])
 
         settings = {
@@ -242,12 +250,32 @@ def test_read_only_folder(mailbox, monkeypatch):
             Scope.parse({"mailbox": folder})
 
 
+def _mixed_parts(disposition, count):
+    part = b"--x\r\nContent-Disposition: " + disposition + b"\r\n\r\nhi\r\n"
+    return b"Content-Type: multipart/mixed; boundary=x\r\n\r\n" + part * count + b"--x--\r\n"
+
+
 @pytest.mark.parametrize(
     "raw",
     [
         pytest.param(b"broken header\r\n\r\nbody", id="strict"),
         pytest.param(b"Content-Transfer-Encoding: base64\r\n\r\n!!!!", id="base64"),
         pytest.param(b"Content-Type: text/plain; charset=unknown\r\n\r\nhi", id="charset"),
+        pytest.param(b"Content-Type: text/plain" + b";" * 512 + b"\r\n\r\nhi", id="parameters"),
+        pytest.param(b"Content-Type: text/plain" + b"(a)" * 256 + b";\r\n\r\nhi", id="comments"),
+        pytest.param(_mixed_parts(b"inline" + b"(a);" * 128, 16), id="multipart-delimiters"),
+        pytest.param(_mixed_parts(b"inline".ljust(128), 2048), id="multipart-bytes"),
+        pytest.param(_mixed_parts(b"inline".ljust(4096, b"."), 4), id="multipart-lengths"),
+        pytest.param(
+            b"Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n\r\nhi\r\n"
+            b"--x\r\ncOntent-Disposition: inline" + b"\r\n\t;" * 300 + b"\r\n\r\ntext\r\n--x--\r\n",
+            id="folded-disposition",
+        ),
+        pytest.param(
+            b"Content-Transfer-Encoding: 8bit" + b"\r\n " * 1500 + b"\r\n\r\nhi",
+            id="long-encoding",
+        ),
+        pytest.param(b"Subject: " + b"a" * 32769 + b"\r\n\r\nhi", id="long-subject"),
         pytest.param(b"\r\n\xff", id="eight-bit"),
         pytest.param(
             b"Content-Type: text/plain; charset=punycode\r\n\r\n" + b"9" * 22 + b"a", id="overflow"
@@ -468,3 +496,19 @@ def test_delegated_mailbox(mailbox, monkeypatch):
     profiles[0]["user_id"] = "bob"
     with pytest.raises(ConfigError, match="duplicate user ID"):
         scan(known)
+
+
+if __name__ == "__main__":
+    # Serve the same mailbox to scripts/diff-vs-main.
+    import json
+    import sys
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory() as directory:
+        context, ca = _tls(Path(directory) / "peer.pem")
+        server, _, _ = _mailbox(context)
+        with server:
+            port = server.endpoint.rsplit(":", 1)[1]
+            print(json.dumps({"endpoint": port, "ca": ca}), flush=True)
+            sys.stdin.read()
