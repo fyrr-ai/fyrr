@@ -1,13 +1,15 @@
 """Quarantine one file without accepting a failed scan as evidence of deletion."""
 
+import re
 from collections.abc import Callable, Iterator
 from dataclasses import replace
+from itertools import chain
 from uuid import uuid4
 
 from ._item_scan import ItemError
-from ._snapshot import File, SyncedSnapshot
+from ._snapshot import MAX_KNOWN, File, SyncedSnapshot
 from .arrow import Upsert, document_changes
-from .connector import ContentBatch, ContentBatcher, ScopeT, SettingsT
+from .connector import ContentBatch, ContentBatcher, ScopeT, SettingsT, _scan_batches
 from .validate import MAX_CURSOR_BYTES
 
 
@@ -29,19 +31,15 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
         # cursors are plain UUIDs. Until the walk finishes retain unvisited retries.
         sent = (cursor or "").partition(":")[2]
         self._retry_all = self.context.full or sent == "*"
-        if sent == "*" and not self.context.full:
-            # Consume the full retry before reading. Even a retry that hits the
-            # request limit without producing rows must allow incremental progress.
-            sent = ""
-            cursor = uuid4().hex
-            yield ContentBatch(changes=document_changes([]), cursor=cursor)
         self._retry = set(sent.split(",")) if sent else set()
         # A full scan starts without the old cursor. Until it finishes, any
         # unvisited file could have been waiting for a retry.
         if self.context.full:
             self._retry.add("*")
         self._failed: set[str] = set()
-        for batch in super().content(cursor):
+        resume = sent == "*" and not self.context.full
+        batches = self._resume() if resume else super().content(cursor)
+        for batch in batches:
             sent = self._pending()
             if sent:
                 batch = replace(batch, cursor=uuid4().hex + ":" + sent)
@@ -54,11 +52,34 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
 
     def _pending(self) -> str:
         # A UUID takes 32 bytes and each hex stamp adds 65 with its separator.
-        # Retry all files if the reminders would overflow the cursor.
-        if "*" in self._retry or 32 + 65 * len(self._failed) > MAX_CURSOR_BYTES:
+        if "*" in self._retry:
             return "*"
-        pending = ",".join(sorted(self._retry | self._failed))
-        return pending if 33 + len(pending) <= MAX_CURSOR_BYTES else "*"
+        return ",".join(sorted(self._retry | self._failed)[: (MAX_CURSOR_BYTES - 32) // 65])
+
+    def _resume(self) -> Iterator[ContentBatch]:
+        known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
+        seen: set[str] = set()
+        files = self._scan(seen)
+        # Consume the full retry only once the listing delivers a file. Even a
+        # timeout before the first changed row must allow incremental progress.
+        first = next(files, None)
+        batcher = ContentBatcher(self.context.limits)
+        if first is not None:
+            self._retry.clear()
+            cursor = uuid4().hex
+            yield ContentBatch(changes=document_changes([]), cursor=cursor)
+            changes = self._changes(
+                lambda: known, seen, listing=False, indexed_only=False, files=chain((first,), files)
+            )
+            yield from _scan_batches(self._batches(changes, batcher), batcher, cursor)
+            # Keep reminders for unvisited files until the second listing succeeds.
+            for root in known.keys() - seen:
+                stamp = known[root].partition(":")[2]
+                if re.fullmatch(r"[a-f0-9]{64}", stamp):
+                    self._retry.add(stamp)
+            if self._retry:
+                yield ContentBatch(changes=document_changes([]), cursor=uuid4().hex)
+        yield from self._batches(self._deletes(known, seen), batcher)
 
     def _upserts(self, known: dict[str, str], seen: set[str]) -> Iterator[Upsert]:
         yield from self._changes(lambda: known, seen, listing=False, indexed_only=False)
@@ -72,12 +93,14 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
             revisions()[change.root_id] = change.source_revision
         return roots
 
-    def _changes(self, revisions, seen, *, listing: bool, indexed_only: bool) -> Iterator[Upsert]:
+    def _changes(
+        self, revisions, seen, *, listing: bool, indexed_only: bool, files=None
+    ) -> Iterator[Upsert]:
         readable = False
         failure: Exception | None = None
         batcher = ContentBatcher(self.context.limits)
         errors: tuple[type[Exception], ...] = (ValueError, *self._item_errors)
-        for doc in self._scan(seen):
+        for doc in self._scan(seen) if files is None else files:
             assert isinstance(doc, File)
             known = revisions()
             # Even a new file must prove the listing readable before it can

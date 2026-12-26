@@ -61,8 +61,10 @@ Set `include_documents = true` under `[sources.scope]` and install the extra
 
 - **Needs v0.3.0.** If a file cannot be opened, changes during the read or cannot
   be parsed, fyrr puts it in [quarantine](../architecture.md#terms) and continues.
-  The file stays in the listing. The next content sync tries it again even if it
-  has not changed. Quarantine grants no new access.
+  The file stays in the listing. Quarantine grants no new access.
+  The next content sync retries failed files, including up to 251 whose listed
+  version still matches the index. If more fail under the same version, use
+  `--full` to retry them all.
 - If every matching file fails, the run fails before deleting anything. Refused
   credentials, rate limits, outages and incomplete or conflicting listings also
   stop the run.

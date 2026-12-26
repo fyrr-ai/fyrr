@@ -303,22 +303,24 @@ def test_mixed_files(s3, confirming_deletes):
     replies[after] = (412, b"", {})
     [batch] = _fixed(settings, known, full=True).content(None)
     assert batch.changes.to_pylist()[-1]["root_id"] == last["root_id"]
-    if confirming_deletes:
-        # The first listing omits the quarantined object and publishes a new one.
-        replies[LIST] = (200, page.replace("z.txt", "y.txt").encode(), {})
-        replies[after.replace("z.txt", "y.txt")] = good
-    else:
-        replies[GET] = (401, b"", {})
-    interrupted = _fixed(settings, known, full=True).content(None)
-    partial = next(interrupted)
-    if confirming_deletes:
-        replies[LIST] = (401, b"", {})
-    with pytest.raises(ValueError, match="http_failure"):
-        next(interrupted)
+    cursor = None
+    for full in (True, False):
+        if confirming_deletes:
+            # Both scans miss the quarantined object and fail on the second listing.
+            replies[LIST] = (200, page.replace("z.txt", "y.txt").encode(), {})
+            replies[after.replace("z.txt", "y.txt")] = good
+        else:
+            # A download fails on the full scan, then the initial listing fails.
+            replies[GET if full else LIST] = (401, b"", {})
+        with pytest.raises(ValueError, match="http_failure"):
+            for batch in _fixed(settings, known, full=full).content(cursor):
+                cursor = batch.cursor
+                if confirming_deletes and batch.changes.num_rows:
+                    replies[LIST] = (401, b"", {})
     replies[LIST] = (200, page.encode(), {})
     replies[GET] = replies[after] = good
     calls.clear()
-    list(_fixed(settings, known).content(partial.cursor))
+    list(_fixed(settings, known).content(cursor))
     assert after in [path for path, _ in calls]
 
 

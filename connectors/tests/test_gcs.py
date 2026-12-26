@@ -279,6 +279,30 @@ def test_changed_objects(gcs, monkeypatch):
     )
 
 
+def test_retry_limit_after_interrupted_full_scan(gcs, monkeypatch):
+    run, item, page, media, calls, _, settings = gcs
+    names = ["a.txt", *(f"b{i:03}.txt" for i in range(252)), "zz.txt"]
+    page["items"] = [dict(item, name="docs/" + name) for name in names]
+    rows = run()["changes"]
+    known = {row["root_id"]: row["source_revision"] for row in rows}
+    stamps = sorted(row["source_revision"].split(":")[1] for row in rows[1:-1])
+    # Two pages and all but the last download fit. Only the middle 252 fail.
+    monkeypatch.setattr(_http, "MAX_PAGES", 255)
+    media["status"] = 412
+    cursor = None
+    for full in (True, False):
+        calls.clear()
+        with pytest.raises(ValueError, match="invalid_page"):
+            for batch in scan("gcs", settings, SCOPE, known, full=full).content(cursor):
+                cursor = batch.cursor
+        assert len(calls) == 255
+    assert cursor.partition(":")[2].split(",") == stamps[:251]
+    calls.clear()
+    media["status"] = 200
+    list(scan("gcs", settings, SCOPE, known).content(cursor))
+    assert len(calls) == 2 + 251
+
+
 def test_resume_past_request_limit(gcs, monkeypatch):
     *_, settings = gcs
     reads = []
