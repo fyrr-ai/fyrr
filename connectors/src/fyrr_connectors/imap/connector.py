@@ -6,7 +6,7 @@ import ssl
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from email import policy
-from email.message import MIMEPart
+from email.message import EmailMessage, MIMEPart
 from email.parser import BytesParser
 from itertools import pairwise
 from urllib.parse import quote
@@ -17,6 +17,23 @@ from .._snapshot import MAX_ENTRIES, Document
 from .config import Scope, Settings
 
 MAX_BYTES = 16 << 20
+
+
+class _Message(EmailMessage):
+    def set_raw(self, name: str, value: str) -> None:
+        # BytesParser supplies one character per byte, including continuation
+        # lines, before it interprets any part's type or multipart boundary.
+        field = name.lower()
+        if field in (
+            "content-type",
+            "content-disposition",
+            "content-transfer-encoding",
+            "mime-version",
+        ) and (len(value) > 4096 or value.count(";") > 256):
+            raise ValueError("imap_mime_header_limit")
+        if field == "subject" and len(value) > 32 * 1024:
+            raise ValueError("imap_subject_limit")
+        super().set_raw(name, value)
 
 
 class _Session(imaplib.IMAP4_SSL):
@@ -120,7 +137,7 @@ def _render(raw: bytes) -> tuple[str, str]:
     if len(raw) > MAX_BYTES:
         return "(No subject)", "\0"
     try:
-        message = BytesParser(policy=policy.strict).parsebytes(raw)
+        message = BytesParser(_Message, policy=policy.strict).parsebytes(raw)
         title = str(message.get("Subject", "")).strip() or "(No subject)"
         content = _mail.content(_body(message), message)
         # Some codecs can produce lone surrogates even with strict decoding.

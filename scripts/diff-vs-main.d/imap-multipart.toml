@@ -1,0 +1,30 @@
+# Read the same multipart message and HTML message over IMAPS.
+storage = ["local"]
+
+[fixture]
+documents = 2
+env = { FYRR_IMAP_PASSWORD = "test-token" }
+
+[fixture.fake]
+script = "test_imap.py"
+env = { SSL_CERT_FILE = "ca" }
+source = """
+[[sources]]
+id = "mail"
+type = "imap"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+host = "127.0.0.1"
+port = {endpoint}
+username = "ops"
+password = { env = "FYRR_IMAP_PASSWORD" }
+[sources.scope]
+mailbox = "Ops Team"
+"""
+
+[[step]]
+name = "read the mailbox"
+run = ["writer", "sync", "mail", "--kind", "content"]
+want = 0
+snapshot = false
