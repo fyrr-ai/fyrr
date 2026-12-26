@@ -411,6 +411,35 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
         assert!(result.get("structuredContent").is_none(), "{result}");
         result["content"][0]["text"].as_str().unwrap().to_owned()
     };
+    for (query, cap, head_only) in [
+        ("exactneedle", 30, false),
+        ("jehla", 30, true),
+        ("jehla", 1200, false),
+        ("exactnedle", 30, true),
+        ("?!", 30, true),
+    ] {
+        root.embedding.insert_both(query, vector.clone());
+        let args =
+            json!({"query":query,"projects":["public-project"],"limit":1,"excerpt_chars":cap});
+        let answer = body(fresh.call("search", args.clone()));
+        let excerpt = &answer["hits"][0]["excerpt"];
+        assert_eq!(excerpt["start"], 0, "{query}: {answer}");
+        assert_eq!(
+            excerpt.get("head_only"),
+            head_only.then_some(&Value::Bool(true)),
+            "{query}: {excerpt}"
+        );
+        let rendered = compact_text_of(compact.call("search", args), false);
+        assert_eq!(
+            rendered.contains("start of text, no matching words"),
+            head_only,
+            "{query}: {rendered}"
+        );
+        assert!(
+            rendered.contains(excerpt["text"].as_str().unwrap()),
+            "{rendered}"
+        );
+    }
     let search_txt = compact_text_of(
         compact.call(
             "search",

@@ -43,6 +43,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [Claude Code and Codex](docs/connect.md#look-up-earlier-decisions) can look up earlier decisions with sources and dates. [Spec Kit](docs/software-factory.md#look-up-decisions-with-spec-kit) runs the same lookup before specifications and plans.
 - The [sizing guide](docs/sizing.md) covers source limits, revoked access, first import time, memory, disk and monthly costs for a company of 150 people.
 - Search hits and fetched records link to the [exact Slack message](docs/connectors/slack.md), including replies, in HTTP and structured or compact MCP (needs v0.3.0).
+- [Search hits](docs/mcp-tools.md) show `excerpt.head_only` when no query word matches and the record continues beyond the opening passage, so assistants know to call `fetch` (needs v0.3.0).
 - One [Slack source](docs/connectors/slack.md) can read 300 channels. `writer status --sources` shows how many still need their first read.
 - Release downloads include both HTTP clients and the connector SDK with SHA-256 checksums. See [client and SDK versions](docs/upgrades.md#client-and-sdk-versions).
 - Release downloads include MCP Registry and Docker MCP Catalog entries for [searching one local folder](docs/cli.md#fyrr-mcp) with Docker (needs v0.3.0).

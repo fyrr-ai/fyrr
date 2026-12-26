@@ -3219,6 +3219,10 @@
             "format": "uint32",
             "minimum": 0
           },
+          "head_only": {
+            "type": "boolean",
+            "description": "True only when the excerpt shows the beginning and the record continues. No word of the query that found this hit matched the record text after analysis."
+          },
           "highlights": {
             "type": "array",
             "maxItems": 100,

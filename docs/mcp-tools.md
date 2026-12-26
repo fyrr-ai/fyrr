@@ -160,13 +160,24 @@ What `"order": "updated_at"` does depends on the search:
 | `record_uri` | Link to the matching record, when the source provides one (needs v0.3.0). Cite this link or fall back to `source_uri`. |
 | `source_uri`, `source_type`, `title`, `author`, `team`, `project`, `status`, `labels`, `created_at`, `updated_at` | What the source says about the document |
 | `score` | The rank value. Use it only to order the hits of one search. |
-| `excerpt` | `text`, `start` and `end`. The offsets count Unicode codepoints of the record. |
+| `excerpt` | `text`, `start`, `end` and, when only the beginning is shown, `head_only` (needs v0.3.0). The offsets count Unicode codepoints of the record. |
 | `content` | The text of the record, instead of `excerpt`, with `output: "content"` |
 | `query_index` | With `queries`: which query found the hit |
 
 An excerpt is a passage of up to 1200 codepoints, chosen for the words of the query. When
 the namespace has an [analyzer](tuning.md#the-analyzer-of-the-text) with stemming or
 folding, it is chosen for the resulting word forms.
+
+**When `excerpt.head_only` is `true`, call `fetch` before answering from this hit**
+(needs v0.3.0). The excerpt shows the beginning and the record continues.
+No word of the query that found this hit matched the record text after analysis.
+With `queries`, check `query_index` to see which query that was. Pass `source_id`
+and `root_id` without a `window` to read beyond the excerpt.
+
+The same rule applies when only a similar spelling occurs or there are no query
+words, as with a vector alone or a listing with `order: "updated_at"`. The field
+is absent if any word matches or the excerpt contains the entire record.
+In `compact`, look for `start of text, no matching words`.
 
 ### How many hits
 
