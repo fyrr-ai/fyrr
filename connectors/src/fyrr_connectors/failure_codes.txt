@@ -436,6 +436,9 @@ outlook_folder_mismatch
 outlook_message_invalid
 outlook_timestamp_invalid
 outlook_visibility_invalid
+paperless_deletion_unverified
+paperless_document_invalid
+paperless_page_invalid
 postgresql_key_invalid
 postgresql_read_failed
 postgresql_row_invalid

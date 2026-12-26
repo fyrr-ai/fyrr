@@ -50,6 +50,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [Claude Code and Codex](docs/connect.md#look-up-earlier-decisions) can look up earlier decisions with sources and dates. [Spec Kit](docs/software-factory.md#look-up-decisions-with-spec-kit) runs the same lookup before specifications and plans.
 - The [sizing guide](docs/sizing.md) covers source limits, revoked access, first import time, memory, disk and monthly costs for a company of 150 people.
 - [Mattermost](docs/connectors/mattermost.md) indexes threads and conversations in selected public channels with fixed readers (needs v0.3.0).
+- [Paperless-ngx](docs/connectors/paperless-ngx.md) makes scanned documents searchable by their latest OCR text, correspondent, type, tags and date with fixed readers (needs v0.3.0).
 - Search hits and fetched records link to the [exact Slack message](docs/connectors/slack.md), including replies, in HTTP and structured or compact MCP (needs v0.3.0).
 - [Search hits](docs/mcp-tools.md) show `excerpt.head_only` when no query word matches and the record continues beyond the opening passage, so assistants know to call `fetch` (needs v0.3.0).
 - One [Slack source](docs/connectors/slack.md) can read 300 channels. `writer status --sources` shows how many still need their first read.

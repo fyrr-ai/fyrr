@@ -62,6 +62,7 @@ outline = ["requests>=2.32,<3"]
 postgresql = ["psycopg[binary]>=3.3.10,<4"]
 outlook = ["requests>=2.32,<3"]
 outlook-calendar = ["requests>=2.32,<3"]
+paperless-ngx = ["requests>=2.32,<3"]
 rss = ["requests>=2.32,<3"]
 s3 = ["requests>=2.32,<3", "botocore>=1.35,<2"]
 salesforce = ["requests>=2.32,<3"]
@@ -131,6 +132,7 @@ onenote = "fyrr_connectors.bundled:onenote"
 outline = "fyrr_connectors.bundled:outline"
 outlook = "fyrr_connectors.bundled:outlook"
 outlook-calendar = "fyrr_connectors.bundled:outlook_calendar"
+paperless-ngx = "fyrr_connectors.paperless_ngx:provider_info"
 teams = "fyrr_connectors.bundled:teams"
 trello = "fyrr_connectors.bundled:trello"
 web = "fyrr_connectors.bundled:web"

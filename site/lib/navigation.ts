@@ -458,6 +458,11 @@ export const navigation = [
         "Events in one calendar and date range."
       ],
       [
+        "connectors/paperless-ngx.md",
+        "Paperless-ngx",
+        "Scanned documents with OCR text and metadata."
+      ],
+      [
         "connectors/postgresql.md",
         "PostgreSQL",
         "The columns you select from one table or view."
