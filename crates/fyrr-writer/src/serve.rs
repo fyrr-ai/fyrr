@@ -227,6 +227,8 @@ pub(crate) async fn run(
                                 break;
                             }
                             _ => {
+                                // Other clients wait for the next session's scan.
+                                let _ = std::fs::File::create_new(&folder.pending);
                                 stopped = true;
                                 break;
                             }
