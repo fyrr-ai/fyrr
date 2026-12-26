@@ -7,6 +7,81 @@ use super::*;
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 
+#[test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+fn tools_writer_diagnostics_on_storage() {
+    let (config, _root, _) = fixture();
+    let mut server = Mcp::spawn(
+        super::hosts::worker_command(&config).args(["writer", "mcp"]),
+        None,
+    );
+    server.send(json!({"jsonrpc":"2.0","id":9,"method":"tools/list"}));
+    let list = server.read();
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 3);
+    for (name, args) in [
+        (
+            "writer_explain",
+            json!({"person":"test","source":"allowed","root_id":"r0"}),
+        ),
+        ("writer_status", json!({"sync":true})),
+        ("writer_sync", json!({})),
+    ] {
+        assert_eq!(server.call(name, args)["isError"], true);
+    }
+    let status = body(server.call("writer_status", json!({})));
+    assert_eq!(status["sources"]["allowed"]["documents"], 11);
+    assert!(status["sources"]["allowed"]["last_failure"].is_null());
+    for marker in [
+        "HIDDEN_LENGTH_AND_TEXT",
+        "exactneedle",
+        "hidden-label",
+        "hidden-author",
+        "lance_dataset",
+    ] {
+        assert!(!status.to_string().contains(marker));
+    }
+    server.finish(false);
+
+    let loaded = fyrr_core::config::load(&config).unwrap();
+    let directory = super::directory::snapshot(&loaded.config, "file");
+    let snapshot = super::directory::snapshot_config(&config, &directory);
+    let pull = || super::hosts::command(&snapshot, &["writer", "sync", "--directory"]);
+    assert_eq!(pull()["changed"], true);
+    let mut server = Mcp::spawn(
+        super::hosts::worker_command(&snapshot).args(["writer", "mcp"]),
+        None,
+    );
+    fyrr_core::clock::advance(std::time::Duration::from_secs(20 * 60)).unwrap();
+    let old = body(server.call("writer_status", json!({})));
+    assert!(
+        old["directory"]["next"]
+            .as_str()
+            .unwrap()
+            .contains("sync --directory")
+    );
+    assert_eq!(pull()["changed"], false);
+    let fresh = body(server.call("writer_status", json!({})));
+    assert_eq!(
+        fresh["directory"]["last_read_at"],
+        old["directory"]["last_read_at"]
+    );
+    assert_ne!(
+        fresh["directory"]["last_pull_at"],
+        old["directory"]["last_pull_at"]
+    );
+    assert!(fresh["directory"]["next"].is_null(), "{fresh}");
+    for source in ["", "unknown"] {
+        let result = server.call("writer_check", json!({"source":source}));
+        assert_eq!(result["isError"], true);
+        assert!(
+            result["structuredContent"]["next"]
+                .as_str()
+                .unwrap()
+                .contains("writer_status")
+        );
+    }
+}
+
 /// What the reader signs a cursor of the published namespace with.
 async fn cursor_signature(config: &Path, payload: &str) -> String {
     let incarnation = super::hosts::publication(config).await.1.incarnation;

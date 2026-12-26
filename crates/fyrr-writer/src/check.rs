@@ -56,9 +56,21 @@ pub(crate) enum Permission {
 
 #[allow(clippy::print_stdout, clippy::print_stderr)]
 pub(crate) fn run(config: &Config, path: &Path, id: &str) -> ExitCode {
+    let (code, message) = answer(config, path, id);
+    if code == ExitCode::SUCCESS {
+        println!("{message}");
+    } else {
+        eprintln!("{message}");
+    }
+    code
+}
+
+pub(super) fn answer(config: &Config, path: &Path, id: &str) -> (ExitCode, String) {
     let Some(source) = config.sources.iter().find(|source| source.id == id) else {
-        eprintln!("error: no configured source has that ID");
-        return ExitCode::from(exit::USAGE);
+        return (
+            ExitCode::from(exit::USAGE),
+            "error: no configured source has that ID".into(),
+        );
     };
     let (one, many) = match source.provider.as_str() {
         "slack" => ("channel", "channels"),
@@ -66,10 +78,12 @@ pub(crate) fn run(config: &Config, path: &Path, id: &str) -> ExitCode {
         "notion" => ("root page", "root pages"),
         "linear" => ("team", "teams"),
         _ => {
-            eprintln!(
-                "Source check unavailable for this provider. Try fyrr writer sync --dry-run {id}."
+            return (
+                ExitCode::FAILURE,
+                format!(
+                    "Source check unavailable for this provider. Try fyrr writer sync --dry-run {id}."
+                ),
             );
-            return ExitCode::FAILURE;
         }
     };
     let job = Job::Check {
@@ -85,7 +99,7 @@ pub(crate) fn run(config: &Config, path: &Path, id: &str) -> ExitCode {
         .filter(|outcome| outcome.failure().is_none())
         .and_then(worker::Outcome::result_line)
         .and_then(|bytes| serde_json::from_slice(bytes).ok());
-    match report {
+    let message = match report {
         Some(Report::Done { count } | Report::Limited { count }) => {
             let unit = if count == 1 { one } else { many };
             let bound = if matches!(report, Some(Report::Limited { .. })) {
@@ -93,44 +107,34 @@ pub(crate) fn run(config: &Config, path: &Path, id: &str) -> ExitCode {
             } else {
                 ""
             };
-            println!("Credential accepted. Scope: {bound}{count} {unit}.");
-            return ExitCode::SUCCESS;
+            return (ExitCode::SUCCESS, format!("Credential accepted. Scope: {bound}{count} {unit}."));
         }
-        Some(Report::Unsupported) => {
-            eprintln!("Source checks need the matching fyrr-connectors wheel.");
-        }
-        Some(Report::MissingEnvironment) => {
-            eprintln!("Source check failed. Set the environment variable for the main credential.");
-        }
-        Some(Report::StoredCredentialUnavailable) => {
-            eprintln!(
-                "Source check failed. Cannot read the stored credential. Check writer.credentials and the encryption key."
-            );
-        }
+        Some(Report::Unsupported) => "Source checks need the matching fyrr-connectors wheel.".into(),
+        Some(Report::MissingEnvironment) => "Source check failed. Set the environment variable for the main credential.".into(),
+        Some(Report::StoredCredentialUnavailable) => "Source check failed. Cannot read the stored credential. Check writer.credentials and the encryption key.".into(),
         Some(Report::Failed {
             cause,
             code,
             permission,
         }) => {
+            let mut lines = Vec::new();
             if let Some(hint) = cause.hint() {
                 let reason = serde_json::json!(cause);
-                eprintln!(
-                    "Source check failed ({}). {hint}",
-                    reason.as_str().unwrap_or("unknown")
-                );
+                lines.push(format!("Source check failed ({}). {hint}", reason.as_str().unwrap_or("unknown")));
             } else if code.is_none() {
-                eprintln!("Source check failed (unknown). {ADVICE}");
+                lines.push(format!("Source check failed (unknown). {ADVICE}"));
             }
             if let Some(code) = code {
-                eprintln!("Connector error: {}", code.as_str());
+                lines.push(format!("Connector error: {}", code.as_str()));
             }
             if let Some(permission) = permission {
-                eprintln!("Missing permission: {}", serde_json::json!(permission));
+                lines.push(format!("Missing permission: {}", serde_json::json!(permission)));
             }
+            lines.join("\n")
         }
-        _ => eprintln!("Source check failed (unknown). {ADVICE}"),
-    }
-    ExitCode::FAILURE
+        _ => format!("Source check failed (unknown). {ADVICE}"),
+    };
+    (ExitCode::FAILURE, message)
 }
 
 const ADVICE: &str =

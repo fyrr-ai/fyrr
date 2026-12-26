@@ -603,9 +603,9 @@ pub(crate) struct Room {
     pub(crate) asks: mpsc::UnboundedSender<(String, Arc<RoomReply>)>,
     pub(crate) reply: Arc<RoomReply>,
 }
-#[cfg(feature = "writer-support")]
-pub use stdio::serve_folder;
 pub(crate) use stdio::serve_stdio;
+#[cfg(feature = "writer-support")]
+pub use stdio::{serve_diagnostics, serve_folder};
 
 #[cfg(test)]
 use stdio::StdioTransport;

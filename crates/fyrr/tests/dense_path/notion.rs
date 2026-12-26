@@ -338,6 +338,27 @@ fn notion_check_reads_only_root_metadata_before_namespace_creation() {
         false,
         "credential_refused",
     );
+    for (status, cause) in [(401, "credential_refused"), (403, "permission_missing")] {
+        fake.server.call(
+            "fail",
+            json!({"match":{"path":"/pages/"},"status":status,"code":""}),
+        );
+        let mut server = mcp::Mcp::spawn(
+            worker_command(&config)
+                .env("FYRR_TEST_NOTION_TOKEN", &fake.token)
+                .args(["writer", "mcp"]),
+            None,
+        );
+        let response = server.call("writer_check", json!({"source":"notion"}));
+        assert_eq!(response["isError"], true);
+        let message = response["structuredContent"]["message"].as_str().unwrap();
+        assert!(
+            message.contains(cause) && message.contains("check"),
+            "{message}"
+        );
+        assert!(!message.contains("Soukromý") && !message.contains(&fake.token));
+        assert!(!super::namespaces::storage_of(&config).exists());
+    }
     for (status, code, cause) in [
         (403, "", "permission_missing"),
         (404, "", "unknown"),

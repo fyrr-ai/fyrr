@@ -701,6 +701,53 @@ fn tool(
     json!({"name":name,"description":description,"inputSchema":input,"outputSchema":output,"annotations":{"title":title,"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"_meta":{META_SCHEMA_VERSION_KEY:MCP_CONTRACT_VERSION.to_string()}})
 }
 
+/// The separate operator catalog. The reader never registers these tools.
+pub fn writer_tools(allow_explain: bool) -> Value {
+    let tool = |name: &str, description: &str, keys: &[&str], required: &[&str]| {
+        let properties: serde_json::Map<_, _> = keys
+            .iter()
+            .map(|k| (k.to_string(), json!({"type":"string","minLength":1})))
+            .collect();
+        json!({"name":name,"description":description,
+            "annotations":{"readOnlyHint":true,"destructiveHint":false},
+            "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
+    };
+    let mut tools = vec![
+        tool(
+            "config_check",
+            "Validate the writer configuration, installed providers and secret references.",
+            &[],
+            &[],
+        ),
+        tool(
+            "writer_status",
+            "Show source reads, last failures, publication and directory status.",
+            &[],
+            &[],
+        ),
+        tool(
+            "writer_check",
+            "Test one configured source's credentials and scope without syncing.",
+            &["source"],
+            &["source"],
+        ),
+    ];
+    if allow_explain {
+        let mut explain = tool(
+            "writer_explain",
+            "Explain access for the named person. Supply source and root_id together or one exact URL.",
+            &["person", "source", "root_id", "url"],
+            &["person"],
+        );
+        explain["inputSchema"]["oneOf"] = json!([
+            {"required":["source","root_id"],"not":{"required":["url"]}},
+            {"required":["url"],"not":{"anyOf":[{"required":["source"]},{"required":["root_id"]}]}}
+        ]);
+        tools.push(explain);
+    }
+    json!({"tools":tools})
+}
+
 /// The tools/list result, preserving contract order and annotation bytes.
 pub fn tools_list() -> Value {
     json!({"tools":[

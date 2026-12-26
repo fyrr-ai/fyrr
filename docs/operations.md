@@ -14,6 +14,7 @@
 | You want to | Read |
 | --- | --- |
 | Set up alerts | [What to alert on](#what-to-alert-on) |
+| Diagnose a failure from an MCP client | [Writer diagnostics](cli.md#writer-diagnostics) (needs v0.3.0) |
 | Know whether fyrr is healthy | [Monitoring](#monitoring) |
 | Understand a log line | [Log lines](#log-lines) |
 | Look up a metric | [Reader metrics](#reader-metrics), [Writer metrics](#writer-metrics) |

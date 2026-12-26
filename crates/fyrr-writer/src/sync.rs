@@ -819,7 +819,7 @@ fn report_from(outcome: &Outcome, expected: &[SyncKind]) -> SourceReport {
 
 // Both sync modes report once per source. Only a successful, complete
 // reconciliation says anything about how many files matched.
-fn provider_hint(
+pub(crate) fn provider_hint(
     source: &SourceConfig,
     failures: impl Iterator<Item = (Option<&'static str>, ProviderReason)>,
     listing: Option<&KindStats>,

@@ -83,7 +83,7 @@ mod http_reader;
 #[path = "dense_path/harness/incremental_source.rs"]
 mod incremental_source;
 #[path = "dense_path/harness/mcp.rs"]
-mod mcp;
+pub(crate) mod mcp;
 #[path = "dense_path/harness/mirror.rs"]
 mod mirror;
 #[path = "dense_path/harness/namespaces.rs"]

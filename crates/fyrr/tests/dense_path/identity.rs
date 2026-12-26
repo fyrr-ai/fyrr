@@ -68,7 +68,7 @@ async fn identity_explain_agrees_with_fetch_on_storage() {
         "someone-else@example.test",
         1,
     );
-    std::fs::write(&observed, &writer).unwrap();
+    std::fs::write(&observed, format!("{writer}\n[identity.directory]\nprovider='scim'\nissuer='https://issuer.one'\nverified_domains=['example.test']\n")).unwrap();
     let check = async |id: &str, reason: &str| {
         let (head, _) = artifact(&commit).await;
         let mut args = vec!["writer", "explain", "--person", person];
@@ -80,6 +80,25 @@ async fn identity_explain_agrees_with_fetch_on_storage() {
             json!({"source_id":"incremental","root_id":id})
         };
         let report = super::hosts::command(&observed, &args);
+        let mut server = Mcp::spawn(
+            host_command(&observed).args(["writer", "mcp", "--allow-explain"]),
+            None,
+        );
+        server.send(json!({"jsonrpc":"2.0","id":9,"method":"tools/list"}));
+        let golden: Value = serde_json::from_slice(
+            &std::fs::read(common::repo().join("fixtures/mcp/tools-list-writer.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(server.read()["result"], golden);
+        let args = if id.starts_with("test://") {
+            json!({"person":person,"url":id})
+        } else {
+            json!({"person":person,"source":"incremental","root_id":id})
+        };
+        assert_eq!(
+            super::mcp::body(server.call("writer_explain", args)),
+            report
+        );
         let fetched = super::mcp::body(Mcp::open(&worker).call("fetch", selector));
         assert_eq!(
             report["publication_id"],
@@ -92,6 +111,29 @@ async fn identity_explain_agrees_with_fetch_on_storage() {
         assert_eq!(report["identity_generation"], head.identity.generation);
         assert_eq!(report["policy_generation"], head.policy.generation);
         assert_eq!(report["reason"], reason, "{report}");
+        if id == "missing" {
+            assert!(report["next"].as_str().unwrap().contains("root ID"));
+            let unknown = super::mcp::body(server.call(
+                "writer_explain",
+                json!({"person":person,"source":"no-such-source","root_id":id}),
+            ));
+            assert_eq!(unknown["reason"], "unknown");
+            assert!(
+                unknown["next"].as_str().unwrap().contains("writer_status"),
+                "{unknown}"
+            );
+        }
+        if reason == "account_not_linked" {
+            let status = super::mcp::body(server.call("writer_status", json!({})));
+            assert_eq!(status["directory"]["provider"], "scim");
+            assert!(
+                status["directory"]["next"].is_null()
+                    && report["next"].as_str().unwrap().contains("SCIM"),
+                "{report} {}",
+                status["directory"]
+            );
+            assert!(!report.to_string().contains("sync --directory"));
+        }
         assert!(report["next"].as_str().is_some_and(|s| !s.is_empty()));
         assert_eq!(
             fetched["documents"].as_array().unwrap().len(),
@@ -136,6 +178,7 @@ async fn identity_explain_agrees_with_fetch_on_storage() {
     check("článek", "quarantined").await;
     check("missing", "unknown").await;
     check("test://článek", "unknown").await;
+    fyrr_core::clock::advance(std::time::Duration::from_secs(20 * 60)).unwrap();
     check("a", "account_not_linked").await;
     directory.links.push(AccountLink {
         source: "incremental".into(),
