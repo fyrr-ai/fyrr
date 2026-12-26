@@ -264,7 +264,17 @@ impl PreparedReport {
                         if let Some(count) = stats.without_text {
                             parts.push(format!("{count} without text"));
                         }
-                        parts.push(format!("{} quarantined", stats.quarantined));
+                        if stats.quarantined == 0 {
+                            parts.push("0 quarantined".to_owned());
+                        } else {
+                            let reasons = stats
+                                .quarantine_entries
+                                .iter()
+                                .map(|(code, n)| format!("{code}={n}"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            parts.push(format!("{} quarantined ({reasons})", stats.quarantined));
+                        }
                     }
                     SyncKind::Permissions | SyncKind::Members => {
                         parts.push(format!("{} read", kind.kind.as_str()));
@@ -301,7 +311,7 @@ impl PreparedReport {
         enum Head<'a> {
             Content(&'a KindOutcome),
             Zeros {
-                stats: KindStats,
+                stats: &'a KindStats,
                 cache_hits: u64,
                 cache_misses: u64,
                 paid_calls: u64,
@@ -337,7 +347,7 @@ impl PreparedReport {
                     .find(|kind| kind.kind == SyncKind::Content)
                     .map_or(
                         Head::Zeros {
-                            stats: KindStats::default(),
+                            stats: &KindStats::default(),
                             cache_hits: 0,
                             cache_misses: 0,
                             paid_calls: 0,
@@ -782,7 +792,13 @@ fn report_from(outcome: &Outcome, expected: &[SyncKind]) -> SourceReport {
             }
             Outcome::TimedOut(_) => false,
         };
-        if shape_valid && exit_valid {
+        if shape_valid
+            && exit_valid
+            && report
+                .kinds
+                .iter()
+                .all(|kind| kind.stats.valid_quarantine())
+        {
             return report;
         }
     }
@@ -1289,7 +1305,10 @@ pub(crate) fn prepared_report(source: &str, line: &[u8]) -> Option<PreparedRepor
         if kind.error.is_some() {
             (kind.stats, kind.cache_hits, kind.cache_misses, kind.skipped) =
                 (None, None, None, None);
-        } else if kind.stats.is_none() || kind.cache_hits.is_none() || kind.cache_misses.is_none() {
+        } else if !kind.stats.as_ref()?.valid_quarantine()
+            || kind.cache_hits.is_none()
+            || kind.cache_misses.is_none()
+        {
             return None;
         }
     }
@@ -1480,6 +1499,24 @@ mod report_tests {
             json!({"kinds":[kind]})
         };
         assert!(report(json!({"kinds":[read]})).is_some());
+        let mut quarantined = read.clone();
+        quarantined["stats"]["quarantined"] = json!(3);
+        quarantined["stats"]["quarantine_entries"] =
+            json!({"document_oversized": 1, "document_invalid": 2});
+        let payload = serde_json::to_vec(&json!({"kinds":[quarantined]})).unwrap();
+        let parsed = prepared_report("fixture", &payload).unwrap();
+        assert_eq!(
+            parsed.summary(false),
+            "fixture: 0 new or updated, 3 quarantined (document_invalid=2, document_oversized=1)."
+        );
+        for entries in [
+            json!({"private-sentinel-text": 3}),
+            json!({"document_invalid": 1}),
+            json!({"document_invalid": u64::MAX, "document_oversized": 4}),
+        ] {
+            quarantined["stats"]["quarantine_entries"] = entries;
+            assert!(report(json!({"kinds":[quarantined]})).is_none());
+        }
         let mut skipped = read.clone();
         skipped["skipped"] = json!("other");
         for value in [

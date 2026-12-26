@@ -103,6 +103,10 @@ fn embedding_refusals_isolate_documents_on_storage() {
     let report = run(sync);
     assert_eq!(report["stats"]["embedding_text_refused"], 1);
     assert_eq!(report["stats"]["quarantined"], 1);
+    assert_eq!(
+        report["stats"]["quarantine_entries"],
+        json!({"embedding_text_refused": 1})
+    );
     assert_eq!(report["reserved_microusd"], provider.calls() - before);
     run(commit);
     assert_eq!(

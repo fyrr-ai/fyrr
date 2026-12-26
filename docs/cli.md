@@ -291,9 +291,15 @@ A dry run keeps its own report and does not take `--json`.
   `listed_root_ids` counts IDs sent for reconciliation, including repeats.
   A connector can leave out IDs to remove old text.
 - **New or updated** counts the additions and updates the connector sent this run
-  (`upserts`), including any later quarantined. **Quarantined** counts changes the
-  writer set aside. After a commit, check [`writer status --sources`](#status) for
-  the number of published documents.
+  (`upserts`), including any later quarantined. After a commit, check
+  [`writer status --sources`](#status) for the number of published documents.
+- **Quarantined** counts changes the writer set aside this run. When the count
+  is positive, the terminal shows the reasons, for example
+  `2 quarantined (document_invalid=1, document_oversized=1)`. JSON gives the same
+  counts in `stats.quarantine_entries` (needs v0.3.0). The codes mean the document
+  was invalid (`document_invalid`), exceeded a writer limit (`document_oversized`)
+  or contained text the embedding service refused (`embedding_text_refused`).
+  [`writer status --sources`](#status) counts entries across retained reads.
 - **Marked for deletion** means removal from the fyrr index. The source file stays in place.
 
 **Without text** (needs v0.3.0) counts files the content read found empty or
