@@ -2348,7 +2348,7 @@ async fn tools_mcp_follows_a_private_folder_on_storage() {
         // The first successful fetch after recovery must already see the deletion.
         wait_until(
             "recovered folder publication",
-            Duration::from_secs(90), // A killed writer can leave a 60-second lease.
+            Duration::from_secs(30), // Less than the lease that a killed writer leaves.
             Duration::from_millis(25),
             || {
                 let fetched = fetch_note(client);
@@ -2394,8 +2394,8 @@ async fn tools_mcp_follows_a_private_folder_on_storage() {
         );
         second.finish(false);
 
-        // Keep the content lease busy across a shutdown that has to stop its
-        // worker. The same contention must now keep the cached note hidden.
+        // A session that is killed leaves its leases, here `lease` and `head`. The
+        // next one ends them, and hides the cached note until its own scan.
         let stalled = Mcp::spawn(
             command(&notes).env("VIRTUAL_ENV", home.join("stalled")),
             None,
@@ -2413,6 +2413,9 @@ async fn tools_mcp_follows_a_private_folder_on_storage() {
             },
         );
         fs::remove_file(python.with_extension("started")).unwrap();
+        let head = fyrr_writer::lease::LeaseGuard::acquire(&config.config)
+            .await
+            .unwrap();
         if kill {
             // Dropping the client sends SIGKILL and waits for the process.
             drop(stalled);
@@ -2420,16 +2423,9 @@ async fn tools_mcp_follows_a_private_folder_on_storage() {
             stalled.finish(false);
         }
         fs::remove_file(&note).unwrap();
-        second = open_busy();
-        let refused = fetch_note(&mut second);
-        assert!(
-            refused["structuredContent"]["message"]
-                .as_str()
-                .is_some_and(|s| s.contains("scan failed")),
-            "{refused}"
-        );
-        lease.release().await.unwrap();
+        second = open(None);
         wait_recovered(&mut second);
+        assert!(lease.release().await.is_err() && head.release().await.is_err());
         fs::write(&note, "updated").unwrap();
         wait(&mut second, "updated", 1);
     }
