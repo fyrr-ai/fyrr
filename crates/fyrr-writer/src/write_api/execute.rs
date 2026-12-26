@@ -321,7 +321,12 @@ async fn publish_settings(
     // schema change won.
     let policy = writable_policy(config, store.as_ref(), &root, &head).await?;
     if policy.settings != request.settings {
-        return Err(ApiError::NAMESPACE_SETTINGS_FIXED);
+        // The request asks for no setting of an existing namespace: another writer
+        // service added an attribute since. It is checked again when it is sent again.
+        return Err(match existing {
+            Some(_) => ApiError::BUSY,
+            None => ApiError::NAMESPACE_SETTINGS_FIXED,
+        });
     }
     Ok(head)
 }
@@ -654,6 +659,57 @@ mod tests {
             removals.finish().await;
             assert_eq!(store.head(&file).await.is_ok(), begun);
         }
+    }
+
+    /// A request adds an attribute after another writer service added one of its
+    /// own: it asked for no setting, so it is `busy` once and then goes through.
+    #[tokio::test]
+    async fn an_attribute_that_another_service_added_is_no_refusal() {
+        let (mut config, root) = crate::lease::tests::local_config("schema-race");
+        config.namespace.settings.write_api =
+            Some(serde_json::from_value(serde_json::json!({"open": true})).unwrap());
+        config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
+        crate::commit::create(&config).await.unwrap();
+        let head = fyrr_storage::optional_head(&config).await.unwrap().unwrap();
+        let (writes, mut queue) = crate::commit::Queue::new();
+        let (write, _reply) = crate::commit::direct::tests::write(&config, &head.incarnation);
+        assert!(writes.send(write).is_ok());
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        crate::commit::direct(&config, &mut queue, false, &stop, &|| false)
+            .await
+            .unwrap();
+        let schema = SchemaAccess {
+            scheduler: crate::scheduler::Scheduler::new("schema-race"),
+            stop: Default::default(),
+        };
+        let mut answers = Vec::new();
+        for other in ["tag", "title"] {
+            let answer = async {
+                let (existing, settings) = resolve_namespace(&config, None).await?;
+                let head = existing.ok_or(ApiError::UNAVAILABLE)?.0;
+                let body = parsed(
+                    br#"{"upserts":[{"id":"a","text":"text","title":"title"}]}"#,
+                    true,
+                )?;
+                let (added, settings, body) = added_attributes(&head, settings, body).await?;
+                let request = check(&config, Some(&head), settings, added, body, "rev-a").await?;
+                let theirs = [(
+                    other.to_owned(),
+                    fyrr_core::attributes::AttributeType::String,
+                )]
+                .into();
+                add_inferred(&schema, &config, &head, &theirs).await?;
+                publish_settings(&schema, &request, Some(head)).await
+            };
+            answers.push(
+                answer
+                    .await
+                    .map(drop)
+                    .map_err(|ApiError(status, code)| (status, code)),
+            );
+        }
+        assert_eq!(answers, [Err((503, "busy")), Ok(())]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// The rows of a large body are checked off the runtime: a task beside the

@@ -115,6 +115,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   account can be linked to one person only.
 - `writer sync` for synchronized readers, `writer commit`, `writer serve` and the write API refuse a changed [`identity.hashing_key`](docs/identity.md#the-two-keys) with `hashing_key_mismatch`. [Upgrade all writers together](docs/upgrades.md#upgrade-step-by-step). The first commit upgrading identity 3.0 to 3.1 cannot detect a key changed at the same time.
 - Unknown API keys trigger at most one storage read per second per writer process.
+- With two writer services, a write that adds an attribute gets `503 busy` instead of `409 namespace_settings_fixed` when the other service added one first.
 - A slow upload no longer holds up complete writes. If a later write to the same document goes ahead, the late upload gets `503 busy` with `Retry-After: 1`.
 - A reader whose namespace does not exist reports `namespace_unavailable`
   instead of `storage_unavailable` and says what to do. An HTTP reader that
