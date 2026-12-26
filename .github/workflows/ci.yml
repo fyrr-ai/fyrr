@@ -346,7 +346,7 @@ jobs:
 
       # mbx only schedules the cases here (`mbx reserve`); nothing compiles.
       - name: Install mbx
-        uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1
+        uses: jdx/mr-boxington-action@b150db08a5c8bee93ac1dd6a04088a542b425718 # v1
         with:
           version: ${{ steps.mbx.outputs.version }}
           backend: local
@@ -479,7 +479,7 @@ jobs:
 
       - name: Shared Cargo compilation cache
         if: github.event_name != 'pull_request' && github.event_name != 'merge_group' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')
-        uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1
+        uses: jdx/mr-boxington-action@b150db08a5c8bee93ac1dd6a04088a542b425718 # v1
         with:
           version: ${{ steps.mbx.outputs.version }}
           backend: github
@@ -565,7 +565,7 @@ jobs:
 
       # mbx only schedules the cases here (`mbx reserve`); nothing compiles.
       - name: Install mbx
-        uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1
+        uses: jdx/mr-boxington-action@b150db08a5c8bee93ac1dd6a04088a542b425718 # v1
         with:
           version: ${{ steps.mbx.outputs.version }}
           backend: local
