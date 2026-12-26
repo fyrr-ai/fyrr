@@ -21,6 +21,11 @@ export const navigation = [
         "architecture.md",
         "How fyrr works",
         "What happens between a sync and a search result, and the words the other pages use."
+      ],
+      [
+        "alternatives.md",
+        "Compare alternatives",
+        "Compare permissions, sources, hosting and prices, then try the same questions in two systems."
       ]
     ]
   ],
