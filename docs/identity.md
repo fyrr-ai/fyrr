@@ -200,6 +200,10 @@ each request. fyrr checks the token against these settings and looks the person 
 | `jwks_url` | required | Where the reader fetches the signing keys. With `keycloak = true` it defaults to `<issuer>/protocol/openid-connect/certs`. |
 | `scope` | `fyrr:read` | The scope that a token must have. |
 | `keycloak` | `false` | Accepts Keycloak's `JWT`/`Bearer` access tokens instead of `at+jwt`. On by default when `issuer` comes from a Keycloak directory. |
+| `profile` | absent | Use `entra` or `okta` for [direct sign-in](#sign-in-with-microsoft-entra-id-or-okta). Incompatible with `keycloak = true` (needs v0.3.0). |
+| `bind_external_id` | `false` | Bind a SCIM user without `subjects` by the profile's immutable ID in `externalId` (needs v0.3.0). |
+| `authorization_server` | absent | Login server advertised to clients. Defaults to `issuer` (needs v0.3.0). |
+| `advertised_scope` | absent | Scope in discovery and the authentication challenge. Defaults to `scope` (needs v0.3.0). |
 
 - **With a Keycloak or SCIM directory**, `issuer` must equal the issuer of the directory,
   which binds every person. `config check` refuses a difference.
@@ -309,7 +313,8 @@ What the identity provider must do:
 
 - **Say how the person signs in.** Map the pairs of `issuer` and `subject` to `subjects` in
   the user extension `urn:fyrr:params:scim:schemas:extension:identity:2.0:User`. The issuer
-  must be `identity.directory.issuer`.
+  must be `identity.directory.issuer`. For [Entra ID and Okta](#sign-in-with-microsoft-entra-id-or-okta),
+  you can use `externalId` instead.
 - **Send `active: false` to disable a person.** Without `active`, a `PUT` keeps what the person
   has, and a new person is active. Disabling a person needs no commit. A new reader process
   sees the change at once. A running MCP session sees it at the next
@@ -362,10 +367,9 @@ answer waits for storage, however long that takes.
 
 ##### Provision from Microsoft Entra ID or Okta
 
-This setup needs v0.3.0. It has been checked against documented requests only.
-A live tenant of each provider still needs testing. Provisioning alone does not
-enable sign-in. Your issuer and the `subjects` mapping above are still required
-for users to sign in.
+This setup needs v0.3.0. Provisioning and [sign-in](#sign-in-with-microsoft-entra-id-or-okta)
+have been checked against documented requests and token shapes only. Tests
+with a live Entra tenant, an Okta developer org, Claude and ChatGPT are still open.
 
 1. Run the writer that commits with the SCIM settings above. Put an HTTPS proxy
    in front of `[writer.serve.admin]` and forward only `/scim/v2/` and its paths.
@@ -378,6 +382,7 @@ for users to sign in.
    - **[Microsoft Entra ID](https://learn.microsoft.com/en-us/entra/identity/app-provisioning/use-scim-to-provision-users-and-groups)**.
      Add a non-gallery enterprise application. In automatic provisioning, enter
      the Tenant URL and Secret Token. Match `userPrincipalName` to `userName`,
+     map `objectId` to `externalId` (replace the example's `mailNickname`),
      map `mail` to `emails[type eq "work"].value` and keep the mapping from
      `IsSoftDeleted` to its inverse, `active`. Include the work address on creation.
      Without a work entry in `emails`, that filter finds no match and a `PATCH`
@@ -386,7 +391,9 @@ for users to sign in.
    - **[Okta](https://developer.okta.com/docs/api/openapi/okta-scim/guides/scim-20/)**.
      Enable SCIM 2.0 with HTTP Header authentication. Match on `userName`.
      Map the app username to `userName` and the primary email to the work
-     address. Enable user creation, updates and deactivation. Use Push Groups
+     address. Check that `externalId` on creation holds the Okta user ID
+     ([`user.getInternalProperty("id")`](https://developer.okta.com/docs/reference/okta-expression-language/)).
+     Enable user creation, updates and deactivation. Use Push Groups
      for group names and membership.
 3. Test the connection and assign one user in a verified domain. Check that the
    provider can find the user again, update the name and set `active` to false.
@@ -394,6 +401,65 @@ for users to sign in.
 The writer accepts booleans and the strings `"true"` and `"false"` in any case
 for `active`. It discards unused standard user attributes such as `roles`, `locale`,
 `password` and the enterprise extension. Unknown attribute names get `400`.
+
+##### Sign in with Microsoft Entra ID or Okta
+
+Use the same provider for provisioning and sign-in (needs v0.3.0). Add one of
+the following tables to the writer and reader **before provisioning**. Replace
+the placeholders and set `identity.directory.issuer` to the same `issuer`.
+Keep the [HTTP reader](http-users.md) behind HTTPS at its public `/mcp` URL.
+
+**Microsoft Entra ID.** Register the API for one tenant and request version 2
+access tokens. Under *Expose an API*, register the exact public MCP URL,
+including `/mcp`, as an Application ID URI. Otherwise a client that sends
+`resource` can get [`AADSTS9010010`](https://claude.com/docs/connectors/building/troubleshooting.md).
+Expose the delegated scope `mcp.access` and grant the client permission to it.
+Use the API application's client ID as the audience. The
+[login server and full scope](https://learn.microsoft.com/en-us/entra/agent-id/secure-mcp-server-with-entra-id)
+are what the client needs. The [access token](https://learn.microsoft.com/en-us/entra/identity-platform/access-token-claims-reference)
+carries the v2 issuer and the short scope.
+
+```toml
+[identity.oidc]
+profile = "entra"
+bind_external_id = true
+issuer = "https://login.microsoftonline.com/<tenant-id>/v2.0"
+jwks_url = "https://login.microsoftonline.com/<tenant-id>/discovery/v2.0/keys"
+audience = "<api-client-id>"
+scope = "mcp.access"
+authorization_server = "https://login.microsoftonline.com/<tenant-id>/oauth21/2026-08"
+advertised_scope = "https://mcp.example.com/mcp/mcp.access"
+```
+
+**Okta.** Use a [custom authorization server](https://developer.okta.com/docs/api/openapi/okta-oauth/guides/overview/)
+with a dedicated API audience. Create the scope and allow it for the client
+and assigned users in an access policy. Use the server's issuer and signing keys.
+
+```toml
+[identity.oidc]
+profile = "okta"
+bind_external_id = true
+issuer = "https://<your-okta-domain>/oauth2/default"
+jwks_url = "https://<your-okta-domain>/oauth2/default/v1/keys"
+audience = "https://mcp.example.com/mcp"
+scope = "fyrr:read"
+```
+
+**Check the connection.** Open `/.well-known/oauth-protected-resource` on
+the reader's public host. Check `authorization_servers` and `scopes_supported`.
+Open the advertised server's discovery document (append
+`/.well-known/openid-configuration`). For [ChatGPT](https://developers.openai.com/plugins/build/auth.md),
+`code_challenge_methods_supported` must include `S256`. Register the client's
+redirect URI with the provider and use authorization code with PKCE.
+
+Sign in as the assigned user and search for a document they can read.
+A `401` means to check the [access token](http-users.md#tokens). For a `503`
+affecting one person, check their active status, verified domain and mapping.
+The profile matches the issuer and the Entra `oid` (GUID) or Okta `uid`
+(20 letters or digits starting with `00u`). Explicit `subjects` take priority
+and must contain that ID. Otherwise the writer uses `externalId` when enabled.
+A `PUT` that omits it keeps the ID. Remove it with `PATCH` or disable the user
+to revoke access. A login or email can be reassigned and cannot identify the user.
 
 #### Snapshot file
 

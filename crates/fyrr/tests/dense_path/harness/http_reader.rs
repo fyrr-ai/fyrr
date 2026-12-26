@@ -93,13 +93,16 @@ impl Issuer {
     }
     pub(super) fn token(&self, subject: &str, patch: Value, header_patch: Value) -> String {
         let mut header = json!({"alg":"RS256","typ":"at+jwt","kid":"good"});
-        for (k, v) in header_patch.as_object().unwrap() {
-            header[k] = v.clone();
-        }
         let now = fyrr_core::clock::now().timestamp();
         let mut claims = json!({"iss":self.url,"aud":"fyrr-http-test","scope":"fyrr:read","sub":subject,"iat":now,"nbf":now-1,"exp":now+86400});
-        for (k, v) in patch.as_object().unwrap() {
-            claims[k] = v.clone();
+        for (object, changes) in [(&mut header, header_patch), (&mut claims, patch)] {
+            for (k, v) in changes.as_object().unwrap() {
+                if v.is_null() && matches!(k.as_str(), "scope" | "typ" | "scp" | "uid" | "oid") {
+                    object.as_object_mut().unwrap().remove(k);
+                } else {
+                    object[k] = v.clone();
+                }
+            }
         }
         let payload = format!(
             "{}.{}",

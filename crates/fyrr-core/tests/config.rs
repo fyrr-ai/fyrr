@@ -253,11 +253,12 @@ fn assert_error(extra: &str, path: &str) {
 #[test]
 fn service_http_urls_require_loopback_ip_literals() {
     let base = format!(
-        "{MINIMAL}\n[identity.oidc]\nissuer='https://issuer.example'\naudience='fyrr'\njwks_url='https://keys.example/jwks'\n[identity.directory]\nendpoint='https://directory.example'\n[reader.http]\nlisten='127.0.0.1:8080'\npublic_url='https://reader.example/mcp'\noperator_credential={{env='FYRR_OPERATOR'}}\n"
+        "{MINIMAL}\n[identity.oidc]\nissuer='https://issuer.example'\naudience='fyrr'\njwks_url='https://keys.example/jwks'\nauthorization_server='https://login.example'\n[identity.directory]\nendpoint='https://directory.example'\n[reader.http]\nlisten='127.0.0.1:8080'\npublic_url='https://reader.example/mcp'\noperator_credential={{env='FYRR_OPERATOR'}}\n"
     );
     assert!(errors(&parse(&base).unwrap()).is_empty());
     for (original, suffix, field) in [
         ("https://issuer.example", "", "identity.oidc"),
+        ("https://login.example", "", "identity.oidc"),
         ("https://keys.example/jwks", "/jwks", "identity.oidc"),
         (
             "https://directory.example",
@@ -2378,6 +2379,18 @@ fn keycloak_directory_derives_oidc_issuer_profile_and_keys() {
         profile.config.identity.oidc.as_ref().unwrap().jwks_url,
         "https://sso.example/realms/acme/protocol/openid-connect/certs"
     );
+    for setting in [
+        "profile = 'entra'",
+        "bind_external_id = true",
+        "advertised_scope = 'two scopes'",
+    ] {
+        assert_error(
+            &format!(
+                "[identity.oidc]\nissuer='https://sso.example'\naudience='fyrr'\nkeycloak=true\n{setting}"
+            ),
+            "identity.oidc",
+        );
+    }
     // Without either, issuer and jwks_url stay required.
     let bare = errors(
         &parse(&format!(

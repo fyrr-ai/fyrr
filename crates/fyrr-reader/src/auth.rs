@@ -2,7 +2,7 @@
 use crate::error::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
-use fyrr_core::config::{ApiKeyRole, Config, OidcConfig, is_api_key_secret};
+use fyrr_core::config::{ApiKeyRole, Config, OidcConfig, OidcProfile, is_api_key_secret};
 use fyrr_core::identity::{ApiKeyGrant, ApiKeysArtifact};
 use jsonwebtoken::{
     Algorithm, DecodingKey, Validation, decode, decode_header,
@@ -161,8 +161,43 @@ struct Claims {
     sub: String,
     exp: i64,
     nbf: Option<i64>,
-    scope: String,
+    scope: Option<String>,
     typ: Option<String>,
+    #[serde(default)]
+    scp: serde_json::Value,
+    #[serde(default)]
+    oid: serde_json::Value,
+    #[serde(default)]
+    uid: serde_json::Value,
+}
+impl Claims {
+    fn subject(&self, oidc: &OidcConfig) -> Option<String> {
+        let has_scope = |s: &str| s.split_whitespace().any(|s| s == oidc.scope);
+        let Some(profile) = oidc.profile else {
+            return (self.scope.as_deref().is_some_and(has_scope)
+                && (!oidc.keycloak || self.typ.as_deref() == Some("Bearer")))
+            .then(|| format!("oidc:{}:{}{}", self.iss.len(), self.iss, self.sub));
+        };
+        // Neither provider's ID token carries delegated scopes. Never
+        // substitute scope, sub (which can be a login), or an email address.
+        if self.typ.is_some() {
+            return None;
+        }
+        let id = match profile {
+            OidcProfile::Entra if has_scope(self.scp.as_str()?) => self.oid.as_str()?,
+            OidcProfile::Okta => {
+                let scopes = self.scp.as_array()?;
+                if !scopes.iter().all(serde_json::Value::is_string)
+                    || !scopes.iter().any(|s| s == &oidc.scope)
+                {
+                    return None;
+                }
+                self.uid.as_str()?
+            }
+            _ => return None,
+        };
+        profile.subject(&self.iss, id)
+    }
 }
 /// How long keys are trusted after a successful fetch.
 const JWKS_VALIDITY: Duration = Duration::from_secs(300);
@@ -438,8 +473,13 @@ impl Authenticator {
             return Err(Unauthorized);
         }
         let header = decode_header(token).map_err(|_| Unauthorized)?;
-        let typ = if self.oidc.keycloak { "JWT" } else { "at+jwt" };
-        if header.alg != Algorithm::RS256 || header.typ.as_deref() != Some(typ) {
+        let typ = match self.oidc.profile {
+            Some(OidcProfile::Okta) => None,
+            Some(OidcProfile::Entra) => Some("JWT"),
+            None if self.oidc.keycloak => Some("JWT"),
+            None => Some("at+jwt"),
+        };
+        if header.alg != Algorithm::RS256 || header.typ.as_deref() != typ {
             return Err(Unauthorized);
         }
         let kid = header
@@ -482,24 +522,11 @@ impl Authenticator {
             || !claims.aud.contains(&self.oidc.audience)
             || claims.sub.is_empty()
             || claims.sub.len() > 512
-            || !claims
-                .scope
-                .split_whitespace()
-                .any(|s| s == self.oidc.scope)
-            || (self.oidc.keycloak && claims.typ.as_deref() != Some("Bearer"))
         {
             return Err(Unauthorized);
         }
-        let key = fyrr_storage::hash_principal(
-            &self.config,
-            "key",
-            &format!(
-                "oidc:{}:{}{}",
-                self.oidc.issuer.len(),
-                self.oidc.issuer,
-                claims.sub
-            ),
-        )?;
+        let subject = claims.subject(&self.oidc).ok_or(Unauthorized)?;
+        let key = fyrr_storage::hash_principal(&self.config, "key", &subject)?;
         Ok(AuthenticatedSubject {
             read_storage: false,
             key,

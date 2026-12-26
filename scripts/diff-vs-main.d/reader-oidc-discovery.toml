@@ -1,0 +1,40 @@
+# An existing OIDC configuration still advertises its issuer and required scope.
+storage = ["local"]
+
+[[expect]]
+match = '^discovery \| answer\.resource: "http://127\.0\.0\.1:\d+/mcp" -> "http://127\.0\.0\.1:\d+/mcp"$'
+why = "The two readers listen on separate ephemeral ports."
+
+[fixture]
+documents = 2
+config = { worker = "# fyrr-test-head-check = held\n" }
+append = """
+[identity.oidc]
+issuer = "https://issuer.invalid"
+audience = "fyrr"
+scope = "docs:read"
+jwks_url = "{unusable_jwks}"
+[reader.http]
+listen = "127.0.0.1:{port}"
+public_url = "http://127.0.0.1:{port}/mcp"
+"""
+
+[[step]]
+name = "start the reader"
+bin = "reader"
+background = "reader"
+run = ["reader", "serve"]
+ready = "/.well-known/oauth-protected-resource"
+snapshot = false
+
+[[step]]
+name = "discovery"
+http = { path = "/.well-known/oauth-protected-resource", want = 200 }
+requests = "local"
+ignore_requests = ['^GET ok dataset\.lance/']
+snapshot = false
+
+[[step]]
+name = "stop the reader"
+stop = "reader"
+snapshot = false

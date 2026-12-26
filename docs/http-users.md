@@ -337,8 +337,14 @@ fyrr serves a request with an access token only if all of this holds:
 | `exp`, `nbf` | `exp` is in the future. `nbf`, if there, is not. No tolerance |
 | `sub` | 1–512 bytes |
 
+With an [Entra ID or Okta profile](identity.md#sign-in-with-microsoft-entra-id-or-okta)
+(needs v0.3.0), two rules change. Entra requires `typ: JWT` in the header and
+a space-separated `scp` string. Okta requires an absent header `typ` and a
+`scp` array of strings. Both require the configured scope in `scp` and use the
+immutable `oid` or `uid` for the lookup. The token must still have a bounded `sub`.
+
 A token that breaks a rule gets `401 unauthorized` with a `WWW-Authenticate` header. If the
-token is valid, but its `iss` and `sub` name no active person in the published directory, the
+token is valid, but its issuer and user ID name no active person in the published directory, the
 answer is `503 authorization_unavailable`.
 
 ### Signing keys

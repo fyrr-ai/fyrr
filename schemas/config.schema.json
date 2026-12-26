@@ -1038,6 +1038,35 @@
           "description": "Accept Keycloak's `JWT`/`Bearer` access-token profile. Defaults to\ntrue when the issuer is taken from a Keycloak directory.",
           "default": false
         },
+        "profile": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OidcProfile"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Accept Entra ID or Okta access tokens and identify users by oid or uid."
+        },
+        "bind_external_id": {
+          "type": "boolean",
+          "description": "Bind SCIM users without explicit subjects to the profile's immutable user ID."
+        },
+        "authorization_server": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Login server advertised to clients. Defaults to issuer."
+        },
+        "advertised_scope": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Scope advertised to clients. Defaults to scope."
+        },
         "issuer": {
           "type": "string",
           "description": "Exact issuer. With a Keycloak directory it defaults to the directory's\nissuer; with a Keycloak or SCIM directory it must equal it.",
@@ -1052,6 +1081,14 @@
         "audience"
       ],
       "description": "OIDC resource-server settings for HTTP MCP."
+    },
+    "OidcProfile": {
+      "type": "string",
+      "enum": [
+        "entra",
+        "okta"
+      ],
+      "description": "Access tokens whose delegated scopes are in `scp`."
     },
     "ApiKeyConfig": {
       "type": "object",

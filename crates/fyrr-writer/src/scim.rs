@@ -980,6 +980,7 @@ impl ScimState {
     fn snapshot(&self, config: &Config) -> Result<DirectorySnapshot> {
         let mut snapshot = crate::directory_pull::base(config, "scim");
         let hasher = Hasher::new(config);
+        let oidc = config.identity.oidc.as_ref();
         snapshot.users.reserve(self.users.len());
         for (id, user) in &self.users {
             let raw = raw_email(user)?;
@@ -1008,12 +1009,16 @@ impl ScimState {
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             let mut subjects = Vec::new();
-            for s in user
-                .get(IDENTITY_EXTENSION)
-                .and_then(|e| e["subjects"].as_array())
-                .into_iter()
-                .flatten()
+            let explicit = user[IDENTITY_EXTENSION]["subjects"].as_array();
+            if explicit.is_none_or(Vec::is_empty)
+                && let Some(oidc) = oidc.filter(|o| o.bind_external_id)
+                && let Some(id) = user["externalId"].as_str()
+                && let Some(subject) = oidc.profile.and_then(|p| p.subject(&oidc.issuer, id))
+                && !text(user, "userName")?.trim().eq_ignore_ascii_case(id)
             {
+                subjects.push(hasher.principal("key", &subject)?);
+            }
+            for s in explicit.into_iter().flatten() {
                 let issuer = text(s, "issuer")?;
                 let subject = text(s, "subject")?;
                 // Stored subjects from a prior issuer are omitted so an issuer
@@ -1021,10 +1026,15 @@ impl ScimState {
                 if Some(issuer) != config.identity.directory.issuer.as_deref() {
                     continue;
                 }
-                subjects.push(
-                    crate::directory::subject_key_with(&hasher, issuer, subject)
-                        .map_err(ScimError::from)?,
-                );
+                if let Some(profile) = oidc.and_then(|o| o.profile) {
+                    if let Some(subject) = profile.subject(issuer, subject) {
+                        subjects.push(hasher.principal("key", &subject)?);
+                    }
+                } else {
+                    subjects.push(crate::directory::subject_key_with(
+                        &hasher, issuer, subject,
+                    )?);
+                }
             }
             snapshot.users.push(DirectoryUser {
                 key,
@@ -1165,9 +1175,9 @@ struct Change {
     before: fyrr_core::publication::GenerationPointer,
     value: Option<Value>,
 }
-pub(crate) async fn mutate(config: &Config, request: Mutation) -> Result<(u16, Value)> {
+pub(crate) async fn mutate(config: &Config, mut request: Mutation) -> Result<(u16, Value)> {
     let held = crate::lease::Held::acquire_unscanned(config).await?;
-    let built = tokio::time::timeout(DEADLINE, build(config, &request, held.lease()))
+    let built = tokio::time::timeout(DEADLINE, build(config, &mut request, held.lease()))
         .await
         .unwrap_or_else(|_| Err(ScimError::new(503, "temporarilyUnavailable")));
     let Change {
@@ -1239,7 +1249,7 @@ fn after_lost_write(
 /// What `request` publishes, read under `lease`.
 async fn build(
     config: &Config,
-    request: &Mutation,
+    request: &mut Mutation,
     lease: &crate::lease::LeaseGuard,
 ) -> Result<Built> {
     let head = lease.head().await?;
@@ -1259,6 +1269,22 @@ async fn build(
         });
     }
     let mut state = ScimState::load(config, current.as_ref()).await?;
+    // Okta omits externalId on replacement. Carry the stored ID into
+    // normalization so the size limit and replay comparison see it too.
+    if request.users
+        && request.method == "PUT"
+        && config
+            .identity
+            .oidc
+            .as_ref()
+            .is_some_and(|o| o.bind_external_id)
+        && let Some(old) = request.id.as_ref().and_then(|id| state.users.get(id))
+        && let Some(id) = old.get("externalId")
+        && let Some(body) = request.body.as_object_mut()
+        && !body.keys().any(|k| k.eq_ignore_ascii_case("externalId"))
+    {
+        body.insert("externalId".into(), id.clone());
+    }
     let value = match apply_mutation(
         &mut state,
         request,

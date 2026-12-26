@@ -649,6 +649,35 @@ pub enum DirectoryProvider {
     None,
 }
 
+/// Access tokens whose delegated scopes are in `scp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum OidcProfile {
+    Entra,
+    Okta,
+}
+
+impl OidcProfile {
+    /// Keep provider IDs separate from ordinary `sub` values, including while
+    /// readers and writers are being reconfigured.
+    pub fn subject(self, issuer: &str, id: &str) -> Option<String> {
+        match self {
+            Self::Entra => {
+                let guid = crate::attributes::format_uuid(crate::attributes::parse_uuid(id)?);
+                Some(format!("oidc-oid:{}:{issuer}{guid}", issuer.len()))
+            }
+            Self::Okta
+                if id.starts_with("00u")
+                    && id.len() == 20
+                    && id.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+            {
+                Some(format!("oidc-uid:{}:{issuer}{id}", issuer.len()))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// OIDC resource-server settings for HTTP MCP.
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -663,6 +692,18 @@ pub struct OidcConfig {
     /// true when the issuer is taken from a Keycloak directory.
     #[serde(default)]
     pub keycloak: bool,
+    /// Accept Entra ID or Okta access tokens and identify users by oid or uid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<OidcProfile>,
+    /// Bind SCIM users without explicit subjects to the profile's immutable user ID.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bind_external_id: bool,
+    /// Login server advertised to clients. Defaults to issuer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_server: Option<String>,
+    /// Scope advertised to clients. Defaults to scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertised_scope: Option<String>,
     /// Exact issuer. With a Keycloak directory it defaults to the directory's
     /// issuer; with a Keycloak or SCIM directory it must equal it.
     #[serde(default)]
@@ -677,6 +718,10 @@ impl fmt::Debug for OidcConfig {
             jwks_url,
             scope,
             keycloak,
+            profile,
+            bind_external_id,
+            authorization_server,
+            advertised_scope,
             issuer,
             audience,
         } = self;
@@ -684,6 +729,13 @@ impl fmt::Debug for OidcConfig {
             .field("jwks_url", &redacted_url(jwks_url))
             .field("scope", scope)
             .field("keycloak", keycloak)
+            .field("profile", profile)
+            .field("bind_external_id", bind_external_id)
+            .field(
+                "authorization_server",
+                &redacted_opt_url(authorization_server),
+            )
+            .field("advertised_scope", advertised_scope)
             .field("issuer", &redacted_url(issuer))
             .field("audience", audience)
             .finish()
