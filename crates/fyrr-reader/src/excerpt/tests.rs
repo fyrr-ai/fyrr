@@ -36,7 +36,7 @@ fn excerpt_cases() {
         "r".repeat(700),
         "z".repeat(700)
     );
-    for (name, text, query, cap, start, expected) in [
+    for (name, text, query, cap, start, expected, head_only) in [
         (
             "unicode offsets",
             unicode,
@@ -44,6 +44,7 @@ fn excerpt_cases() {
             EXCERPT_CODEPOINTS,
             1,
             unicode.chars().skip(1).collect::<String>(),
+            false,
         ),
         (
             "hard cut",
@@ -52,6 +53,7 @@ fn excerpt_cases() {
             EXCERPT_CODEPOINTS,
             1201,
             long[1201..2401].into(),
+            false,
         ),
         (
             "no match prefix",
@@ -60,6 +62,16 @@ fn excerpt_cases() {
             EXCERPT_CODEPOINTS,
             0,
             long[..1200].into(),
+            true,
+        ),
+        (
+            "match longer than the cap",
+            "A café.",
+            "café",
+            3,
+            0,
+            "A c".into(),
+            false,
         ),
         (
             "empty input",
@@ -68,7 +80,9 @@ fn excerpt_cases() {
             EXCERPT_CODEPOINTS,
             0,
             String::new(),
+            false,
         ),
+        ("whole record", "Čaj", "?!", 3, 0, "Čaj".into(), false),
         (
             "right first expansion",
             sentences.as_str(),
@@ -76,6 +90,7 @@ fn excerpt_cases() {
             EXCERPT_CODEPOINTS,
             702,
             format!("Target. {}.", "r".repeat(700)),
+            false,
         ),
         (
             "duplicate terms",
@@ -84,6 +99,7 @@ fn excerpt_cases() {
             6,
             7,
             "a. b.".into(),
+            false,
         ),
     ] {
         let actual = select(text, query, cap);
@@ -93,6 +109,7 @@ fn excerpt_cases() {
                 start,
                 end: start + u32::try_from(expected.chars().count()).unwrap(),
                 text: expected,
+                head_only,
                 highlights: None,
             },
             "{name}"
@@ -245,6 +262,7 @@ fn highlights(
         text: record.chars().skip(start).take(end - start).collect(),
         start: u32::try_from(start).unwrap(),
         end: u32::try_from(end).unwrap(),
+        head_only: false,
         highlights: None,
     };
     config.tokenizer = kind;
@@ -482,6 +500,7 @@ fn highlights_of_every_passage_are_the_tokens_of_the_whole_record() {
                         text: record.chars().skip(start).take(end - start).collect(),
                         start: u32::try_from(start).unwrap(),
                         end: u32::try_from(end).unwrap(),
+                        head_only: false,
                         highlights: None,
                     };
                     terms.highlight(record, &mut excerpt).unwrap();
@@ -614,6 +633,14 @@ fn a_passage_without_a_sentence_window_is_the_one_of_the_fallback() {
 fn a_token_across_a_sentence_edge_is_found() {
     let record = "Ab. Cd. Ef. Gh. Ij. Kl. Dog.\u{a0}cat end.";
     let whitespace = serde_json::json!({"analyzer": {"tokenizer": "whitespace"}});
+    // A no-break space joins "cat" to "Dog." in the record token.
+    for (tail, head_only) in [("More follows.", true), ("Another cat here.", false)] {
+        let record = format!("Dog.\u{a0}cat end. {tail}");
+        let excerpt = select_in(whitespace.clone(), &record, "cat", 13);
+        assert_eq!(excerpt.text, "Dog.\u{a0}cat end.");
+        assert_eq!((excerpt.start, excerpt.end), (0, 13));
+        assert_eq!(excerpt.head_only, head_only, "{record}");
+    }
     let excerpt = select_in(whitespace, record, "dog.\u{a0}cat", 20);
     assert!(excerpt.text.contains("Dog.\u{a0}cat"), "{excerpt:?}");
     assert_ne!(excerpt.start, 0);

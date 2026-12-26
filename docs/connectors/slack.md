@@ -87,6 +87,16 @@ A single message says little, so fyrr keeps related messages together:
 Every message has its author, its time and a link to it. Messages such as "joined the channel"
 are left out.
 
+**Open the matching message (needs v0.3.0).** Cite `record_uri` from the search hit or
+the [fetched record](../mcp-tools.md#fetch). It opens that message, even in a thread.
+`source_uri` opens the start of the conversation or thread. Compact MCP shows the
+message link directly.
+
+Older records keep the conversation or thread link until the writer publishes a
+changed document. To get links for unchanged history too, [index in a fresh
+namespace](../upgrades.md#switch-to-a-fresh-namespace). This reads the history again
+and can incur embedding costs.
+
 Mentions of people show names. A mention of a channel shows its name if the channel is public and
 the connector lists or opens it, or if the source reads it with `fixed` rights. Every other mention
 of a channel reads `#channel` (needs v0.3.0). With `channel_types = ["private_channel"]` the

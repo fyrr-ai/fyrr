@@ -22,7 +22,7 @@
 | Understand an error | [Errors](#errors) |
 | Write a client | [Transport](#transport), [Response metadata](#response-metadata), [Concurrency, deadlines and cancellation](#concurrency-deadlines-and-cancellation), [Schemas and example files](#schemas-and-example-files) |
 
-The tools follow the MCP contract version (currently `4.1`). Every tool definition carries
+The tools follow the MCP contract version (currently `4.2`). Every tool definition carries
 it in `_meta["fyrr/schema_version"]`, and every successful response in the default format
 carries it in `metadata.schema_version`.
 
@@ -55,7 +55,7 @@ The answer lists the best documents first. This one is shortened:
       }
     }
   ],
-  "metadata": {"schema_version": "4.1", "publication_id": "pub-000042", "degraded": []}
+  "metadata": {"schema_version": "4.2", "publication_id": "pub-000042", "degraded": []}
 }
 ```
 
@@ -84,7 +84,7 @@ The answer holds the text of the document in `records`, again shortened:
     }
   ],
   "next_cursor": null,
-  "metadata": {"schema_version": "4.1", "publication_id": "pub-000042", "degraded": []}
+  "metadata": {"schema_version": "4.2", "publication_id": "pub-000042", "degraded": []}
 }
 ```
 
@@ -157,15 +157,27 @@ What `"order": "updated_at"` does depends on the search:
 | --- | --- |
 | `source_id`, [`root_id`](architecture.md#terms) | The document. Pass both to `fetch`. |
 | [`record_id`](architecture.md#terms), `revision` | The record that matched, and its version. Pass both in a `window` of `fetch`. |
+| `record_uri` | Link to the matching record, when the source provides one (needs v0.3.0). Cite this link or fall back to `source_uri`. |
 | `source_uri`, `source_type`, `title`, `author`, `team`, `project`, `status`, `labels`, `created_at`, `updated_at` | What the source says about the document |
 | `score` | The rank value. Use it only to order the hits of one search. |
-| `excerpt` | `text`, `start` and `end`. The offsets count Unicode codepoints of the record. |
+| `excerpt` | `text`, `start`, `end` and, when only the beginning is shown, `head_only` (needs v0.3.0). The offsets count Unicode codepoints of the record. |
 | `content` | The text of the record, instead of `excerpt`, with `output: "content"` |
 | `query_index` | With `queries`: which query found the hit |
 
 An excerpt is a passage of up to 1200 codepoints, chosen for the words of the query. When
 the namespace has an [analyzer](tuning.md#the-analyzer-of-the-text) with stemming or
 folding, it is chosen for the resulting word forms.
+
+**When `excerpt.head_only` is `true`, call `fetch` before answering from this hit**
+(needs v0.3.0). The excerpt shows the beginning and the record continues.
+No word of the query that found this hit matched the record text after analysis.
+With `queries`, check `query_index` to see which query that was. Pass `source_id`
+and `root_id` without a `window` to read beyond the excerpt.
+
+The same rule applies when only a similar spelling occurs or there are no query
+words, as with a vector alone or a listing with `order: "updated_at"`. The field
+is absent if any word matches or the excerpt contains the entire record.
+In `compact`, look for `start of text, no matching words`.
 
 ### How many hits
 
@@ -495,7 +507,10 @@ result, which is not an error.
 
 Each document has the metadata of a hit, `connector_map` (metadata of the connector) and
 `records` with `record_id`, `revision` and `text`. Records come in the order of the
-document, also across pages.
+document, also across pages. Each record can also have its own `record_uri` (needs
+v0.3.0). A window of the same record and revision gives the same link as the hit.
+Use the document's `source_uri` for `fetch` by URI. A record link is for opening
+the source in a browser.
 
 ### Read around a hit
 
@@ -662,7 +677,9 @@ instructions.
 `compact` leaves out empty fields, `record_id`, `revision`, the offsets of excerpts and
 counters that are zero. Keep `structured` when your client parses `structuredContent` or
 passes a `window` to `fetch`. In `compact`, `reader.max_response_bytes` bounds the plain
-text of a `search` reply directly.
+text of a `search` reply directly, including links. Each hit and each fetched record
+shows its own link before the text, or the document URI when there is no record link
+(needs v0.3.0).
 
 ### Repeated JSON members
 
@@ -852,13 +869,12 @@ request that waits for an embedding can give its slot to another.
 
 ### Request IDs
 
-Give every `tools/call` that is still open its own JSON-RPC `id`.
+Within one client, give every `tools/call` that is still open its own JSON-RPC `id`.
 
-- **Over HTTP**, the reader finds the request to cancel by the caller and the `id`.
-  Clients that share an API key or an OIDC subject must use different IDs, for example
-  random ones.
-- **A duplicate over HTTP** can return `invalid_argument`, and cancelling that ID can stop
-  the original call.
+- **Over HTTP**, clients that share an API key or an OIDC subject may use the same IDs at
+  the same time. The reader finds the request to cancel by the caller and the `id`. While
+  several open calls match, `notifications/cancelled` stops none of them. Closing the
+  connection of a call always stops it.
 - **A duplicate over stdio** returns `busy`.
 
 ### Deadlines
@@ -869,9 +885,9 @@ whose deadline passes in the queue reads nothing from storage.
 
 ### Cancelling a request
 
-Send `notifications/cancelled` with `params.requestId`. fyrr drops the work of that
-request. Other requests go on. The last permission check still gets at most one second,
-and if it fails, the response is refused.
+Send `notifications/cancelled` with `params.requestId`. If exactly one open call has that
+caller and `id`, fyrr drops its work. Other requests go on. The last permission check
+still gets at most one second, and if it fails, the response is refused.
 
 ## Schemas and example files
 

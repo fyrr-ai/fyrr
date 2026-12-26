@@ -1,5 +1,6 @@
 //! Pending envelope discovery and preparation gates.
 use super::*;
+use crate::sync::interval;
 use futures::TryStreamExt;
 use fyrr_core::envelope::{RejectionMarker, chain_position};
 use fyrr_core::limits::{MAX_PENDING_CONTENT_BYTES, MAX_PENDING_CONTENT_ENVELOPES};
@@ -80,19 +81,6 @@ impl CommandCache {
     }
 }
 
-fn interval(
-    source: &fyrr_core::config::SourceConfig,
-    kind: SyncKind,
-) -> Option<std::time::Duration> {
-    match kind {
-        SyncKind::Content => Some(source.intervals.content),
-        SyncKind::Permissions => source.intervals.permissions,
-        SyncKind::Members => source.intervals.members,
-        SyncKind::Reconcile => Some(source.intervals.reconcile),
-    }
-    .map(|i| i.as_duration())
-}
-
 /// Where the read that replaces what was rejected of `source` and `kind` starts: the
 /// ID of the rejected envelope and its rejection generation. None once a read of a
 /// newer generation goes on.
@@ -162,6 +150,13 @@ pub(super) async fn idle_until(
         .is_some()
         || !within_interval(&state, interval(source, kind))
     {
+        // Another writer may have completed a read since our last check.
+        // Report it before the next attempt can stall.
+        if config.writer.serve.metrics_listen.is_some()
+            && let Some(at) = last_read_at(&state)
+        {
+            Progress::Complete(at.timestamp_millis()).send(kind);
+        }
         return Ok(None);
     }
     Ok(next_due(source, kind, &state).map(|next| not_due(kind, &state, Some(next))))

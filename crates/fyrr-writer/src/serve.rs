@@ -1,5 +1,6 @@
 //! Optional scheduling; all durable state remains in S3 and the published head.
 pub(crate) mod file;
+mod health;
 mod namespace;
 mod router;
 mod supervisor;
@@ -21,6 +22,8 @@ struct FolderRecovery {
     marker: PathBuf,
     pending: PathBuf,
     scanned: std::sync::Mutex<Option<Instant>>,
+    /// The last session did not end cleanly, and no scan of ours is published yet.
+    recovering: AtomicBool,
 }
 
 impl FolderRecovery {
@@ -40,8 +43,12 @@ impl FolderRecovery {
             *scanned = None;
             let _ = std::fs::File::create_new(&self.marker);
         } else if report.is_some_and(crate::sync::PreparedReport::failed) {
-            // Only sync_busy. Never clear a previous failure on contention.
-            let _ = std::fs::remove_file(&self.pending);
+            // Only sync_busy. Never clear a previous failure on contention. The
+            // worker of a killed session is no healthy peer: it can take a lease
+            // until its signal arrives, and dies without a scan.
+            if !self.recovering.load(Ordering::Acquire) {
+                let _ = std::fs::remove_file(&self.pending);
+            }
         } else if let Some(report) = report
             && report.kinds.iter().flatten().any(|k| {
                 k.kind == fyrr_core::connector::SyncKind::Content
@@ -64,6 +71,7 @@ impl namespace::Observer for FolderRecovery {
         if scanned.is_some_and(|at| at <= began) && self.root.readable() {
             let _ = std::fs::remove_file(&self.pending);
             let _ = std::fs::remove_file(&self.marker);
+            self.recovering.store(false, Ordering::Release);
             *scanned = None;
         }
     }
@@ -95,19 +103,21 @@ pub(crate) async fn run(
             marker: path.with_extension("failed"),
             pending: path.with_extension("pending"),
             scanned: Default::default(),
+            recovering: Default::default(),
         })
     });
     let _session = if let Some(folder) = &recovery {
-        // Only the elected writer reaches here. A surviving marker means its
-        // predecessor may have left a cursor lease without reporting a scan.
+        // Only the elected writer reaches here. A surviving marker means that its
+        // predecessor or that one's worker was killed and may have left a lease.
+        // End it, so that our own scan can start now. If that fails, it runs out.
         let running = path.with_extension("running");
         if running.exists() {
-            std::fs::rename(&running, &folder.marker)
-                .map_err(|_| WriterError::StorageUnavailable)?;
+            folder.recovering.store(true, Ordering::Release);
+            let _ = crate::lease::end_killed(&loaded.config).await;
         }
         // Standby readers can detect our exit before the next election.
         let session =
-            std::fs::File::create_new(running).map_err(|_| WriterError::StorageUnavailable)?;
+            std::fs::File::create(running).map_err(|_| WriterError::StorageUnavailable)?;
         session
             .lock()
             .map_err(|_| WriterError::StorageUnavailable)?;
@@ -155,19 +165,17 @@ pub(crate) async fn run(
     } else {
         None
     };
-    let mut reads = config
-        .writer
-        .serve
-        .metrics_listen
-        .as_ref()
-        .map(|_| crate::telemetry::SourceReads::new(config));
-    let metrics = match &config.writer.serve.metrics_listen {
-        Some(address) => Some(
-            fyrr_reader::metrics::listen(address)
+    let (metrics, reads) = match &config.writer.serve.metrics_listen {
+        Some(address) => {
+            let health = health::Health::new(config);
+            let reads = crate::telemetry::SourceReads::new(config);
+            let router = fyrr_reader::metrics::router().route("/healthz", health.route());
+            let task = fyrr_reader::metrics::listen(address, router)
                 .await
-                .map_err(|_| WriterError::MetricsListenUnavailable)?,
-        ),
-        None => None,
+                .map_err(|_| WriterError::MetricsListenUnavailable)?;
+            (Some(task), Some((reads, health)))
+        }
+        None => (None, None),
     };
     let (writes, intake) = tokio::sync::mpsc::unbounded_channel();
     let scheduler = crate::scheduler::Scheduler::new(&config.namespace.name);
@@ -189,38 +197,42 @@ pub(crate) async fn run(
                 timeout,
                 &stopped,
                 &heads,
-                |i, report| {
-                    if let (Some(reads), Some(report)) = (&mut reads, report) {
-                        reads.observe(i, report, fyrr_core::clock::now());
-                    }
-                    if let Some(folder) = &folder {
-                        folder.observe(report);
-                    }
+                supervisor::Observer {
+                    metrics: reads,
+                    folder: folder.as_deref(),
                 },
             );
             if let Some(folder) = &folder {
-                // Let the local scan release its lease. Record a missing report
-                // before dropping the worker so its leftover lease cannot be
-                // mistaken for healthy contention on restart.
+                // Let the local scan release its lease. `running` outlives a
+                // worker that we stop and a recovery without a published scan,
+                // so that the next session recovers.
                 let until = Instant::now() + Duration::from_secs(2);
+                let mut stopped = false;
                 for mut worker in running {
-                    let report = loop {
+                    loop {
                         match worker.poll() {
                             Ok(None) if Instant::now() < until => {
                                 std::thread::sleep(crate::worker::POLL);
                             }
                             Ok(Some(outcome)) => {
-                                break outcome
+                                let report = outcome
                                     .result_line()
                                     .and_then(|line| crate::sync::prepared_report("folder", line));
+                                folder.observe(report.as_ref());
+                                break;
                             }
-                            _ => break None,
+                            _ => {
+                                // Other clients wait for the next session's scan.
+                                let _ = std::fs::File::create_new(&folder.pending);
+                                stopped = true;
+                                break;
+                            }
                         }
-                    };
-                    folder.observe(report.as_ref());
+                    }
                 }
-                // Every worker has now reported or been recorded as failed.
-                let _ = std::fs::remove_file(path.with_extension("running"));
+                if !stopped && !folder.recovering.load(Ordering::Acquire) {
+                    let _ = std::fs::remove_file(path.with_extension("running"));
+                }
             }
         })
     });

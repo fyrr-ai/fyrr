@@ -74,6 +74,16 @@ pub(crate) fn source_json(
     })
 }
 
+pub(crate) fn interval(source: &SourceConfig, kind: SyncKind) -> Option<Duration> {
+    match kind {
+        SyncKind::Content => Some(source.intervals.content),
+        SyncKind::Permissions => source.intervals.permissions,
+        SyncKind::Members => source.intervals.members,
+        SyncKind::Reconcile => Some(source.intervals.reconcile),
+    }
+    .map(|i| i.as_duration())
+}
+
 /// A prepared sync's report of one source: what its worker sends and the
 /// parent reads ([`prepared_report`]) and prints ([`PreparedReport::printed`]).
 #[derive(Debug, Serialize, Deserialize)]
@@ -256,6 +266,9 @@ impl PreparedReport {
                     SyncKind::Permissions | SyncKind::Members => {
                         parts.push(format!("{} read", kind.kind.as_str()));
                     }
+                }
+                if let Some(skipped) = &stats.skipped_projects {
+                    parts.push(format!("{} {skipped}", kind.kind.as_str()));
                 }
             }
         }
@@ -789,6 +802,14 @@ fn provider_hint(
     for (code, reason) in failures {
         unavailable |= matches!(code, None | Some("source_unavailable"));
         let hint = match (local, reason) {
+            (_, ProviderReason::JsonlLine(line)) if source.provider == "jsonl" => {
+                return Some(format!(
+                    "Source {id}: check line {line} of the JSON Lines export."
+                ));
+            }
+            (_, _) if source.provider == "jsonl" && code == Some("file_source_empty") => Some(
+                "The JSON Lines file is missing or empty. Check scope.path and replace the file with a complete export.",
+            ),
             (true, ProviderReason::NotFound) if code == Some("source_unavailable") => Some(
                 "A folder was not found, so check that each entry in scope.paths points to an existing folder.",
             ),
@@ -881,6 +902,9 @@ fn print_report(plan: &Plan<'_>, report: &SourceReport) {
             kind.kind.as_str(),
             stats.cursor_advanced
         );
+        if let Some(skipped) = &stats.skipped_projects {
+            println!("  {skipped}");
+        }
         if let Some(error) = &kind.error {
             println!("  {:<12} error: {error}", kind.kind.as_str());
         }
@@ -1064,7 +1088,7 @@ async fn sync_source(
         .err();
         reports.push(KindReport {
             kind,
-            stats: checker.stats,
+            stats: checker.finish(&source.provider),
             error,
             embedding_calls,
         });
@@ -1185,6 +1209,17 @@ fn prepared_outcome(
         .find(|kind| kind.kind == SyncKind::Reconcile && kind.skipped.is_none() && !failed)
         .and_then(|kind| kind.stats.as_ref());
     messages.extend(provider_hint(source, failures, listing));
+    if kinds.iter().any(|kind| {
+        kind.stats
+            .as_ref()
+            .and_then(|stats| stats.skipped_projects.as_ref())
+            .is_some_and(|skipped| skipped.configuration_error)
+    }) {
+        messages.push(format!(
+            "Source {} has no supported Jira project. Check the source scope or use fixed readers.",
+            source.id
+        ));
+    }
     if let Some(hint) = kinds
         .iter()
         .filter_map(|kind| kind.error)

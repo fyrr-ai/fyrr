@@ -132,6 +132,45 @@ macro_rules! leased {
 }
 leased!(ServingHead, fyrr_core::connector::CursorState);
 
+/// Ends the live lease of the document at `path`, if there is one, as if it ran
+/// out now: `UNIX_EPOCH` would say that its holder gave it back. Only for a
+/// caller that knows that the holder is gone or about to end.
+async fn end<D: Leased>(store: &dyn ObjectStore, path: &Path) -> Result<()> {
+    let object = match store.get(path).await {
+        Ok(object) => object,
+        Err(object_store::Error::NotFound { .. }) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let version = version_of(&object.meta);
+    let mut document: D =
+        fyrr_storage::parse_stored(&object.bytes().await?, StorageError::PublicationInvalid)?;
+    rewritten::<D>(document.schema_version())?;
+    let now = fyrr_core::clock::now();
+    if let Some(lease) = document.lease()
+        && lease.expires_at > now
+    {
+        lease.expires_at = now;
+        cas_put(store, path, &document, PutMode::Update(version)).await?;
+    }
+    Ok(())
+}
+
+/// [`end`]s what a killed folder session and its worker held: the lease of the
+/// namespace and those of the cursors. The caller holds the folder's lock, which
+/// admits one writer. The worker outlives its session by the time its signal takes,
+/// so it can still take a lease after this.
+pub(crate) async fn end_killed(config: &Config) -> Result<()> {
+    let (store, root) = namespace_store(config)?;
+    end::<ServingHead>(store.as_ref(), &root.clone().join("head.json")).await?;
+    for source in &config.sources {
+        for kind in fyrr_core::connector::SyncKind::ALL {
+            let path = crate::sync_lease::cursor_path(&root, &source.id, kind);
+            end::<fyrr_core::connector::CursorState>(store.as_ref(), &path).await?;
+        }
+    }
+    Ok(())
+}
+
 /// A document held under its lease: as it was last written, the version a write
 /// must replace, and the instant its stored expiry is counted from. That instant
 /// is taken before the write that stored the expiry, not at its answer, so the

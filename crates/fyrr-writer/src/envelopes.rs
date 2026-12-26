@@ -60,6 +60,11 @@ async fn source_reads(
                     "last_read_at": state.as_ref().map(|s| s.updated_at),
                     "age_ms": state.as_ref().map(|s| (now - s.updated_at).num_milliseconds().max(0)),
                 });
+                if let Some(skipped) = crate::batch::SkippedProjects::read(
+                    &source.provider, kind, state.as_ref().and_then(|s| s.cursor.as_deref()),
+                ) {
+                    read["skipped_projects"] = serde_json::json!(skipped);
+                }
                 if source.provider == "github" && kind == SyncKind::Permissions
                     && let Some(interval) = source.intervals.permissions
                 {
@@ -493,6 +498,13 @@ async fn source_status(
             "quarantine_history": if incomplete {"incomplete"} else {"complete"},
             "quarantine_entries": (!incomplete || !counts.is_empty()).then_some(counts),
         });
+        if let Some(skipped) = crate::batch::SkippedProjects::read(
+            &source.provider,
+            kind,
+            cursor.as_ref().and_then(|s| s.cursor.as_deref()),
+        ) {
+            row["skipped_projects"] = json!(skipped);
+        }
         // Slack prefixes its large-workspace cursor with U<count>:. Never
         // display the cursor itself, even when the provider returns junk.
         if source.provider == "slack"

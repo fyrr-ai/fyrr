@@ -67,7 +67,7 @@ def test_jira_bad_cursor_rejected(value):
         Cursor.decode(value, "scope")
 
 
-def test_jira_cursor_contains_only_numeric_progress_and_hashes():
+def test_jira_cursor_round_trips_progress_and_bounded_project_counts():
     state = Cursor("2:" + "f" * 64, updated=1, step=2, start=3, full=4)
     assert Cursor.decode(state.encode(), "f" * 64) == state
     assert Cursor.decode(state.encode(), "e" * 64) == Cursor("2:" + "e" * 64)
@@ -75,6 +75,17 @@ def test_jira_cursor_contains_only_numeric_progress_and_hashes():
     assert "position" not in state.encode()
     state.position = 101
     assert Cursor.decode(state.encode(), "f" * 64) == state
+    state.projects = {1: "", 2: "public_browse"}
+    assert Cursor.decode(state.encode(), "f" * 64) == state
+    state.projects = dict.fromkeys(range(1, 2001), "team_managed")
+    assert Cursor.decode(state.encode(), "f" * 64) == state
+    state.projects = dict.fromkeys(range(1, 20001), "team_managed")
+    state.moves = {303: 2}
+    overflow = Cursor.decode(state.encode(), "f" * 64)
+    assert overflow.full == state.full and not overflow.projects
+    assert overflow.moves == state.moves and overflow.counts == {"team_managed": 20000}
+    state.moves = dict.fromkeys(range(1, 20001), 2)
+    assert Cursor.decode(state.encode(), "f" * 64).refresh_moves
     binding = IssueBinding(1, 2, True, (("role", "10"), ("group", "g1")))
     assert IssueBinding.from_revision(binding.revision("a" * 64)) == binding
 

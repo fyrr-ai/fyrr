@@ -897,6 +897,8 @@ export interface SearchHit {
   /** Revision token of the record. */
   revision: string;
   source_uri: string;
+  /** Direct link to this record, when available. */
+  record_uri?: string | null;
   source_type: string;
   title: string | null;
   author: string | null;
@@ -923,6 +925,8 @@ export interface Excerpt {
   text: string;
   start: number;
   end: number;
+  /** True only when the excerpt shows the beginning and the record continues. No word of the query that found this hit matched the record text after analysis. */
+  head_only?: boolean;
   /** With `fields.highlights`: the `[start, end)` ranges of the tokens that match the query, as the index analyzer cuts and reduces them, in the codepoints `start` and `end` count. */
   highlights?: number[][];
 }
@@ -1034,6 +1038,8 @@ export interface ServedWindow {
 export interface FetchedRecord {
   record_id: string;
   revision: string;
+  /** Direct link to this record, when available. */
+  record_uri?: string | null;
   text: string;
 }
 

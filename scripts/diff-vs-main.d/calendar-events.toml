@@ -1,0 +1,88 @@
+# The rendered text changes. Listing, personal reads and unchanged scans cost the same.
+storage = ["local"]
+
+[fixture]
+documents = 0
+publish = false
+env = { FYRR_TEST_PRIMARY = "primary", FYRR_TEST_READER = "reader" }
+
+[fixture.fake]
+script = "fake_calendars.py"
+request_log = true
+source = """
+[[sources]]
+id = "google"
+type = "google-calendar"
+permissions = "sync"
+intervals = { permissions = "15m", members = "15m" }
+[sources.settings]
+api_endpoint = "{endpoint}"
+access_token = { env = "FYRR_TEST_PRIMARY" }
+[[sources.settings.profiles]]
+user_id = "reader"
+access_token = { env = "FYRR_TEST_READER" }
+[sources.scope]
+calendar_id = "team@example.org"
+
+[[sources]]
+id = "outlook"
+type = "outlook-calendar"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+api_endpoint = "{endpoint}"
+access_token = { env = "FYRR_TEST_PRIMARY" }
+[sources.scope]
+owner_id = "33333333-3333-4333-8333-333333333333"
+calendar_id = "AAMk+/A="
+start_date = "2026-03-01"
+end_date = "2026-04-01"
+"""
+
+[[step]]
+name = "read google"
+run = ["writer", "sync", "google", "--kind", "content"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "read outlook"
+run = ["writer", "sync", "outlook", "--kind", "content"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "publish the events"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "check the reader with a personal event link"
+run = ["writer", "sync", "google", "--kind", "permissions", "--kind", "members"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "rescan google"
+run = ["writer", "sync", "google", "--kind", "content", "--kind", "reconcile"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "rescan outlook"
+run = ["writer", "sync", "outlook", "--kind", "content", "--kind", "reconcile"]
+want = 0
+snapshot = false
+
+[[expect]]
+match = '^read google \| report\[0\]: (.*"text_bytes": )50(.*"text_bytes": )50(.*) -> (?:\1)80(?:\2)80\3$'
+why = "The Google recurrence rule adds 30 bytes."
+
+[[expect]]
+match = '^read outlook \| report\[0\]: (.*"text_bytes": )70(.*"text_bytes": )70(.*) -> (?:\1)76(?:\2)76\3$'
+why = "The Outlook location adds six bytes."
+
+[[expect]]
+match = '^publish the events \| state\.rows\.outlook/outlook-calendar:33333333-3333-4333-8333-333333333333:AAMk\+/A=:E1: \["sha256:[a-f0-9]+ 55488754db9f"\] -> \["sha256:[a-f0-9]+ 750241034912"\]$'
+why = "The published Outlook event includes its location."

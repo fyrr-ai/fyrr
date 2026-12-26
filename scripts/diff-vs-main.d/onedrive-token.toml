@@ -8,6 +8,7 @@ env = { FYRR_TEST_ONEDRIVE = "synthetic" }
 
 [fixture.fake]
 script = "test_onedrive.py"
+request_log = true
 source = """
 [[sources]]
 id = "docs"
@@ -37,3 +38,11 @@ want = 0
 name = "check the file again"
 run = ["writer", "sync", "docs", "--kind", "content", "--kind", "reconcile"]
 want = 0
+
+[[expect]]
+match = '^check the file again \| provider_requests\.(checks|downloads): 3 -> 0$'
+why = "Content and both reconcile walks skip the download and the subsequent parent and version check."
+
+[[expect]]
+match = '^check the file again \| (request GET ok dataset\.lance/_indices/\{uuid\}/bitmap_page_lookup\.lance: 2 -> 4|request GET ok dataset\.lance/data/\{hex\}\.lance: 3 -> 6|requests by kind GET dataset\.lance: 9 -> 14)$'
+why = "Reconcile reads the published revisions once for both walks, replacing two downloads and two item checks per unchanged file."

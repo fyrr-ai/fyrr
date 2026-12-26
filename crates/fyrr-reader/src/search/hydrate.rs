@@ -13,6 +13,7 @@ use serde_json::Value;
 #[derive(Clone)]
 struct RowMetadata {
     common: fyrr_core::connector::DocumentMetadata,
+    record_uri: Option<String>,
     revision: String,
     bytes: u64,
     attributes: Option<HitAttributes>,
@@ -51,6 +52,8 @@ struct RenderedHits {
 /// `fetch` returns. The writer's private state is skipped unread.
 #[derive(serde::Deserialize)]
 struct StoredRow {
+    #[serde(rename = "_fyrr_record_uri")]
+    record_uri: Option<String>,
     #[serde(rename = "_fyrr_record_revision")]
     revision: String,
     #[serde(rename = "_fyrr_text_utf8_bytes")]
@@ -552,6 +555,7 @@ impl PreparedReader {
                 *row_id,
                 RowMetadata {
                     common,
+                    record_uri: stored.record_uri,
                     revision: stored.revision,
                     bytes: stored.bytes,
                     attributes: (!returned.is_empty())
@@ -663,6 +667,7 @@ impl PreparedReader {
             let record = candidate.record.ok_or(StorageUnavailable)?;
             let RowMetadata {
                 common: metadata,
+                record_uri,
                 revision,
                 bytes: length,
                 attributes,
@@ -739,6 +744,7 @@ impl PreparedReader {
                 record_id: record,
                 revision,
                 source_uri: metadata.source_uri,
+                record_uri,
                 source_type: metadata.source_type,
                 title: metadata.title,
                 author: metadata.author,

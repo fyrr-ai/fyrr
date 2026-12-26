@@ -298,16 +298,21 @@ impl Preparation<'_> {
         // A completed read, even one that found nothing, moves the schedule and
         // is the record of the source's last read.
         state.updated_at = fyrr_core::clock::now();
+        if kind == SyncKind::Reconcile && stats.listing_complete {
+            state.last_complete_listing = Some(state.updated_at);
+        }
         lease.write(state.clone()).await?;
         let next_due = state::next_due(source, kind, &state);
         let Some(cache) = &*embedding else {
             return Ok(KindOutcome {
-                last_read_at: kind.is_authorization().then_some(state.updated_at),
+                last_read_at: (kind != SyncKind::Reconcile || stats.listing_complete)
+                    .then_some(state.updated_at),
                 next_due,
                 ..KindOutcome::read(kind, stats)
             });
         };
         Ok(KindOutcome {
+            last_read_at: Some(state.updated_at),
             cache_hits: Some(cache.hits),
             cache_misses: Some(cache.misses),
             paid_calls: cache.stats.embedding_calls,
@@ -319,6 +324,15 @@ impl Preparation<'_> {
     }
 }
 
+// Partial listings also advance the schedule.
+fn last_read_at(state: &CursorState) -> Option<chrono::DateTime<chrono::Utc>> {
+    if state.kind == SyncKind::Reconcile {
+        state.last_complete_listing
+    } else {
+        Some(state.updated_at)
+    }
+}
+
 /// A kind that is not due, and when the schedule makes it due again.
 fn not_due(
     kind: SyncKind,
@@ -327,7 +341,7 @@ fn not_due(
 ) -> KindOutcome {
     KindOutcome {
         skipped: Some(crate::sync::Skipped::IntervalNotDue),
-        last_read_at: kind.is_authorization().then_some(state.updated_at),
+        last_read_at: last_read_at(state),
         next_due,
         ..KindOutcome::read(kind, KindStats::default())
     }
@@ -559,6 +573,9 @@ impl Preparation<'_> {
             policy,
             errors,
             async |mut batch, stats| {
+                if self.config.writer.serve.metrics_listen.is_some() {
+                    crate::worker::Progress::Batch.send(self.kind);
+                }
                 if self.source.provider == "linear" && batch.cursor.end.starts_with("linear:") {
                     self.confirm_linear(&batch.cursor.end).await?;
                 }
@@ -636,7 +653,7 @@ impl Preparation<'_> {
         // replaces a rejected generation: it alone consumes the rejection
         // markers. Any other members read writes nothing beyond its parts.
         self.members_end(&held, state, context).await?;
-        Ok(checker.stats)
+        Ok(checker.finish(&self.source.provider))
     }
 
     /// The end of a members read: the whole snapshot it held is written only

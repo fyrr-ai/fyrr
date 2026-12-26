@@ -127,6 +127,12 @@ started=$SECONDS
 build fyrr-reader "$READER"
 build fyrr "$FULL"
 log "both images built in $((SECONDS - started))s"
+server_name="$(jq -er '.name | select(length > 0)' server.json)"
+for image in "$READER" "$FULL"; do
+  label="$(docker image inspect -f '{{index .Config.Labels "io.modelcontextprotocol.server.name"}}' "$image")"
+  [[ "$label" == "$server_name" ]] || die "$image: MCP server label '$label' does not match server.json ('$server_name')"
+  echo "ok   $image MCP server label matches server.json"
+done
 if [[ -n "$BINARIES" ]]; then
   # The images ship the supplied files, byte for byte.
   for pair in "$READER fyrr-reader" "$FULL fyrr"; do

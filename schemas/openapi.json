@@ -3,7 +3,7 @@
   "info": {
     "title": "fyrr HTTP API",
     "version": "4.2",
-    "description": "The /v1/ routes of the reader (query, fetch, aggregate, recall, prewarm, report, list) and of the writer (documents, write-key, freeze, delete), and `/metrics` of the optional metrics listener. The query and fetch bodies follow MCP contract 4.1."
+    "description": "The /v1/ routes of the reader (query, fetch, aggregate, recall, prewarm, report, list) and of the writer (documents, write-key, freeze, delete), and `/metrics` of the optional metrics listener. The query and fetch bodies follow MCP contract 4.2."
   },
   "tags": [
     {
@@ -3082,6 +3082,13 @@
           "source_uri": {
             "type": "string"
           },
+          "record_uri": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Direct link to this record, when available."
+          },
           "source_type": {
             "type": "string"
           },
@@ -3211,6 +3218,10 @@
             "type": "integer",
             "format": "uint32",
             "minimum": 0
+          },
+          "head_only": {
+            "type": "boolean",
+            "description": "True only when the excerpt shows the beginning and the record continues. No word of the query that found this hit matched the record text after analysis."
           },
           "highlights": {
             "type": "array",
@@ -3623,6 +3634,13 @@
           },
           "revision": {
             "type": "string"
+          },
+          "record_uri": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Direct link to this record, when available."
           },
           "text": {
             "type": "string"

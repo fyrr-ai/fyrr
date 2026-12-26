@@ -26,7 +26,10 @@ class _Event(Document):
     def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
         row = super().upsert(readers, limit)
         # A new event version needs fresh proof even if the rendered text is unchanged.
-        revision = hashlib.sha256((row.source_revision + self.change_key).encode()).hexdigest()
+        # Republish even timed events without a location once on upgrade.
+        revision = hashlib.sha256(
+            ("v2:" + row.source_revision + self.change_key).encode()
+        ).hexdigest()
         return replace(row, source_revision=revision)
 
 
@@ -48,6 +51,7 @@ def _event(item: dict, scope: Scope, start: str, end: str) -> Document | None:
         case {
             "changeKey": str(key),
             "subject": (str() | None) as subject,
+            "isAllDay": bool(all_day),
             "body": {"contentType": "text" | "html" as kind, "content": str(content)},
             "webLink": str(link),
         }:
@@ -67,6 +71,17 @@ def _event(item: dict, scope: Scope, start: str, end: str) -> Document | None:
         return None
     body = text(content) if kind == "html" else content
     span = f"{first}Z to {last}Z"
+    if all_day:
+        span += "\nAll day"
+    location = item.get("location")
+    if location is not None:
+        if not isinstance(location, dict):
+            raise ValueError("outlook_calendar_event_invalid")
+        place = location.get("displayName")
+        if place is not None and not isinstance(place, str):
+            raise ValueError("outlook_calendar_event_invalid")
+        if place and place.strip():
+            span += "\n" + place.strip()
     return _Event(
         change_key=key,
         root_id=f"outlook-calendar:{scope.owner_id}:{scope.calendar_id}:{item['id']}",
@@ -93,7 +108,7 @@ class OutlookCalendar(GraphSnapshot[Scope]):
             "startDateTime": start + "Z",
             "endDateTime": end + "Z",
             "$select": "id,changeKey,type,isCancelled,isDraft,sensitivity,"
-            "subject,start,end,body,webLink",
+            "subject,start,end,body,webLink,location,isAllDay",
             "$top": "25",
         }
         seen: set[str] = set()

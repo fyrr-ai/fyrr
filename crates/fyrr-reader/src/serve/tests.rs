@@ -822,7 +822,8 @@ async fn http_admission_queue_waits_bounds_and_cancels_cleanly() {
     );
     drop((w1, w2));
 
-    // 5. HTTP MCP admission via `admit_http_mcp` rejects duplicate IDs while queued and wakes on cancel.
+    // 5. HTTP MCP admission via `admit_http_mcp` admits a second client's equal ID, cancels
+    //    neither while both are open, and wakes the one left on cancel.
     let token = CancellationToken::new();
     let id = RequestId::Number(42);
     let timing_mcp = call(5000).timing(Instant::now(), token.clone());
@@ -836,10 +837,22 @@ async fn http_admission_queue_waits_bounds_and_cancels_cleanly() {
     }
     assert_eq!(service.waiters.available_permits(), 1);
     let dup_timing = call(5000).timing(Instant::now(), CancellationToken::new());
-    let dup = service
-        .admit_http_mcp(Some("usr:alice"), id.clone(), Arc::default(), &dup_timing)
-        .await;
-    assert_eq!(dup.err(), Some(InvalidArgument));
+    {
+        let mut dup = Box::pin(service.admit_http_mcp(
+            Some("usr:alice"),
+            id.clone(),
+            Arc::default(),
+            &dup_timing,
+        ));
+        tokio::select! {
+            biased;
+            res = &mut dup => panic!("an equal ID should queue, too: {:?}", res.err()),
+            () = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+        service.cancel("usr:alice", &id);
+        assert!(!token.is_cancelled() && !dup_timing.cancelled.is_cancelled());
+    }
+    assert!(dup_timing.cancelled.is_cancelled() && !token.is_cancelled());
     service.cancel("usr:alice", &id);
     assert_eq!(mcp_wait.await.err(), Some(Cancelled));
     assert_eq!(service.waiters.available_permits(), 2);

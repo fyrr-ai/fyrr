@@ -48,14 +48,14 @@ The host sends ``ready`` first; the worker then sends one request at a time:
     ``started``. The worker then sends ``next`` once per batch and gets a
     batch (``H``, or ``B`` and ``A``), ``done``, ``failed`` or ``oversize``.
     ``failed`` always has a closed ``cause`` and includes ``code`` only for
-    errors listed in `runtime.FAILURE_CODES`.
+    errors listed in `runtime.FAILURE_CODES`. A JSON Lines error appends its line number.
     While a ``next`` runs, the provider may call back: the host sends
     ``lookup_revisions`` or ``next_revisions`` and blocks for the worker's
     ``revisions`` or ``error`` reply. A worker that enforces grants bound to
     content revisions advertises ``revision_proofs`` in the run request.
 
-Replies and failures are closed codes: no exception text and no
-provider-supplied value ever crosses the socket, only contract data. When the
+Failures carry closed codes and at most a JSON Lines line number.
+No exception text crosses the socket. When the
 worker ends the conversation (it shuts its side of the socket down) the host
 closes the generator, so its cleanup runs, and exits.
 """
@@ -76,6 +76,7 @@ from typing import Any
 from . import runtime
 from .arrow import CONTRACT_KEY, VERSION_KEY
 from .config import ConfigError
+from .jsonl import InvalidLine
 
 #: Bumped when the frame layout or the messages change incompatibly.
 PROTOCOL_VERSION = 3
@@ -145,6 +146,8 @@ def _failure(error: BaseException) -> dict[str, str]:
             error = error.__context__
         code = runtime.failure_code(error)
         cause = _cause(error, code)
+        if type(error) is InvalidLine and type(error.number) is int:
+            code = f"{code}_{error.number}"
     except Exception:
         # A provider exception can itself raise on attribute access.
         return {"t": "failed", "cause": "other"}

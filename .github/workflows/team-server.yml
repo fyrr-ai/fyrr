@@ -8,6 +8,7 @@ on:
       - "scripts/check-team-chat"
       - "scripts/team-chat-model.py"
       - "scripts/team-keycloak"
+      - "scripts/team-ldap"
       - "examples/quickstart/handbook/**"
       - "examples/quickstart/payroll/**"
       - ".github/workflows/team-server.yml"
@@ -111,8 +112,11 @@ jobs:
   keycloak:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    strategy:
+      matrix:
+        login: [local, ldap]
     env:
-      COMPOSE_PROJECT_NAME: team-login
+      COMPOSE_PROJECT_NAME: team-login-${{ matrix.login }}
     defaults:
       run:
         working-directory: examples/team-server
@@ -120,7 +124,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: ../../scripts/check-team-login
+      - run: ../../scripts/check-team-login "${{ matrix.login }}"
       - if: always()
         run: docker compose down -v
 

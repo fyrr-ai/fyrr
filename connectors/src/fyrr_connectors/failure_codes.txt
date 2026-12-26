@@ -41,6 +41,7 @@ box_item_invalid
 box_marker_invalid
 box_page_invalid
 box_size_mismatch
+box_tree_limit
 clickup_page_invalid
 clickup_scope_mismatch
 clickup_task_invalid
@@ -62,6 +63,7 @@ confluence_pages_invalid
 confluence_permission_invalid
 confluence_permission_limit
 confluence_site_mismatch
+discord_history_unverified
 discord_id_invalid
 discord_member_invalid
 discord_message_content_required
@@ -202,7 +204,6 @@ google_chat_message_invalid
 google_chat_page_invalid
 google_chat_space_invalid
 google_chat_token_invalid
-google_drive_admin_email_required
 google_drive_aggregate_limit
 google_drive_batch_limit
 google_drive_cursor_invalid
@@ -212,9 +213,10 @@ google_drive_file_changed
 google_drive_fixed_reads_no_permissions
 google_drive_listing_invalid
 google_drive_no_readable_items
-google_drive_owners_required
+google_drive_owner_invalid
 google_drive_service_account_invalid
 google_drive_shared_with_me_requires_fixed_permissions
+google_drive_sync_requires_directory_delegation
 graph_next_link_invalid
 graph_profile_mismatch
 graph_response_invalid
@@ -300,7 +302,6 @@ jira_policy_member_limit
 jira_project_changed_during_read
 jira_project_identity_mismatch
 jira_project_invalid
-jira_public_browse_refused
 jira_published_visibility_stale
 jira_rate_header_invalid
 jira_rate_limited
@@ -330,6 +331,7 @@ jira_tenant_identity_mismatch
 jira_timestamp_invalid
 jira_transient_failure
 jira_transport_failure
+jsonl_invalid_line
 linear_graphql_error
 linear_issue_invalid
 linear_issue_team_mismatch

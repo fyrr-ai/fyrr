@@ -16,7 +16,9 @@ These rules hold for every route:
   and `/write-key` also need `[namespace.write_api]`.
 - **Credential.** Send one header `Authorization: Bearer <token>` with an
   [API key](identity.md#identityapi_keys). Where a section says so, the access token of an
-  OIDC user works too. `GET /metrics` needs no credential. With
+  OIDC user works too. `GET /metrics` and the writer's
+  [`GET /healthz`](operations.md#check-source-reads-with-an-uptime-checker) (needs v0.3.0)
+  need no credential. Keep the metrics listener on a private network. With
   [`public_read`](reader-writer.md#public-queries), neither does a search of the configured
   namespace, and the reader refuses every other namespace.
 - **Form of the header.** Upper and lower case do not matter in `Bearer`, and one space

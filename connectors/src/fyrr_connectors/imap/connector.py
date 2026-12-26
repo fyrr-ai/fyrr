@@ -19,17 +19,28 @@ from .config import Scope, Settings
 MAX_BYTES = 16 << 20
 
 
-class _HeaderLimit(Exception):
+class _StructureLimit(Exception):
     pass
 
 
 def _parse(raw: bytes) -> EmailMessage:
-    # BytesParser creates one instance per part. All parts share these limits.
+    # All parts share these limits. The root counts as the first part.
+    parts = 1
     remaining_bytes = 256 * 1024
     remaining_marks = 4096
     remaining_cost = 1 << 26
 
     class Message(EmailMessage):
+        depth = 1
+
+        def attach(self, payload) -> None:
+            nonlocal parts
+            parts += 1
+            payload.depth = self.depth + 1
+            if parts > 4096 or payload.depth > 16:
+                raise _StructureLimit
+            super().attach(payload)
+
         def set_raw(self, name: str, value: str) -> None:
             nonlocal remaining_bytes, remaining_marks, remaining_cost
             # Each character represents one byte, including continuation lines.
@@ -43,15 +54,15 @@ def _parse(raw: bytes) -> EmailMessage:
                 # Account for the parser's work on each value separately.
                 cost = len(value) ** 2
                 if len(value) > min(4096, remaining_bytes) or cost > remaining_cost:
-                    raise _HeaderLimit
+                    raise _StructureLimit
                 marks = value.count(";") + value.count("(")
                 if marks > min(256, remaining_marks):
-                    raise _HeaderLimit
+                    raise _StructureLimit
                 remaining_bytes -= len(value)
                 remaining_marks -= marks
                 remaining_cost -= cost
             if field == "subject" and len(value) > 32 * 1024:
-                raise _HeaderLimit
+                raise _StructureLimit
             super().set_raw(name, value)
 
     return BytesParser(Message, policy=policy.strict).parsebytes(raw)

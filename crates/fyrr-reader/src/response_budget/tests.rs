@@ -367,7 +367,10 @@ fn a_json_answer_is_sized_by_its_body() {
     let mut whole_compact = out.clone();
     fit_response(&mut whole_compact, compact_size, Sent::McpCompact).unwrap();
     assert_eq!(whole_compact, out);
-    let asymmetric = output(&[10, FLOOR], 6);
+    let mut asymmetric = output(&[10, FLOOR], 6);
+    for hit in &mut asymmetric.hits {
+        hit.record_uri = Some(format!("https://example.test/{}/", hit.root_id));
+    }
     let asym_size = sent_compact_len(&asymmetric);
     for max in [asym_size - 1, asym_size / 2, asym_size / 4] {
         let mut cut = asymmetric.clone();
@@ -378,6 +381,17 @@ fn a_json_answer_is_sized_by_its_body() {
             "{max}"
         );
         assert!(sent_compact_len(&cut) <= max, "{max}");
+        let rendered = crate::serve::compact::format_search(&cut);
+        let links: Vec<_> = rendered
+            .lines()
+            .filter(|line| line.starts_with("https://"))
+            .collect();
+        let kept: Vec<_> = cut
+            .hits
+            .iter()
+            .map(|hit| hit.record_uri.as_deref().unwrap())
+            .collect();
+        assert_eq!(links, kept);
     }
     let mut impossible = output(&[2], 1);
     assert_eq!(

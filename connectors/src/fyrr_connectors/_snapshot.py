@@ -41,6 +41,7 @@ from .validate import (
 MAX_ENTRIES = 100_000
 # A replaced document stays in the index until two walks miss it.
 MAX_KNOWN = 2 * MAX_ENTRIES
+BATCH_SECONDS = 60
 
 
 @dataclass(frozen=True)
@@ -103,14 +104,19 @@ class File(_Entry):
 
     version: str
     size: int | None  # None when the service cannot deliver the original bytes.
-    read: Callable[[], bytes]
+    read: Callable[[], bytes | None]
 
     def stamp(self, readers: tuple[str, ...], limits: Limits) -> str:
         inputs = [
             EXTRACTION_VERSION,
             self.version,
             self.size,
-            [getattr(self, field.name) for field in fields(_Entry)],
+            [
+                _instant("metadata.updated_at", self.updated_at)
+                if field.name == "updated_at"
+                else getattr(self, field.name)
+                for field in fields(_Entry)
+            ],
             sorted(readers),
             limits.document_max_bytes,
             limits.max_bytes,
@@ -340,23 +346,30 @@ class Snapshot(Connector[SettingsT, ScopeT]):
                 return field + len(json.dumps(prior, ensure_ascii=False).encode()) <= left
         return True
 
+    def _listed_change(
+        self, doc: Document | File, known: dict[str, str], seen: set[str]
+    ) -> Upsert | None:
+        if isinstance(doc, File) and not self.context.full:
+            if self._unchanged(doc, known):
+                return None
+            # A zero-byte replacement still needs a conditional read before deletion.
+            if (
+                doc.size == 0
+                and doc.root_id not in known
+                and doc.title.lower().endswith((".txt", ".md"))
+            ):
+                seen.remove(doc.root_id)
+                return None
+        change = self._document_change(doc)
+        if change is None:
+            seen.remove(doc.root_id)
+        elif known.get(doc.root_id) != change.source_revision:
+            return change
+        return None
+
     def _upserts(self, known: dict[str, str], seen: set[str]) -> Iterator[Upsert]:
         for doc in self._scan(seen):
-            if isinstance(doc, File) and not self.context.full:
-                if self._unchanged(doc, known):
-                    continue
-                # A zero-byte replacement still needs a conditional read before deletion.
-                if (
-                    doc.size == 0
-                    and doc.root_id not in known
-                    and doc.title.lower().endswith((".txt", ".md"))
-                ):
-                    seen.remove(doc.root_id)
-                    continue
-            change = self._document_change(doc)
-            if change is None:
-                seen.remove(doc.root_id)
-            elif known.get(doc.root_id) != change.source_revision:
+            if change := self._listed_change(doc, known, seen):
                 yield change
 
     def _deletes(self, known: dict[str, str], seen: set[str]) -> Iterator[Delete]:
@@ -391,19 +404,30 @@ class Snapshot(Connector[SettingsT, ScopeT]):
             raise ValueError("file_source_empty")
 
     def _batches(
-        self, changes: Iterable[Upsert | Delete], batcher: ContentBatcher
+        self,
+        changes: Iterable[Upsert | Delete | tuple[Upsert, Callable[[], None]] | None],
+        batcher: ContentBatcher,
     ) -> Iterator[ContentBatch]:
         # Hand over slow downloads before the worker deadline, even below max_rows.
-        due = monotonic() + 60
+        due = monotonic() + BATCH_SECONDS
         for change in changes:
-            row = batcher.encode(change)
-            if batcher.oversized(row) and isinstance(change, Upsert):
-                row = batcher.encode(replace(change, sections=[Section(text="\0")]))
-            if not batcher.fits(row):
-                yield ContentBatch(changes=batcher.take()[1], cursor=uuid4().hex)
-            batcher.add(row)
+            # Blank files advance the cursor without producing rows.
+            added = None
+            if isinstance(change, tuple):
+                change, added = change
+            if change is not None:
+                row = batcher.encode(change)
+                if batcher.oversized(row) and isinstance(change, Upsert):
+                    row = batcher.encode(replace(change, sections=[Section(text="\0")]))
+                if not batcher.fits(row):
+                    yield ContentBatch(changes=batcher.take()[1], cursor=uuid4().hex)
+                batcher.add(row)
+                # A size flush above belongs to the preceding checkpoint. A
+                # full batch below must already cover its last quarantine row.
+                if added:
+                    added()
             if batcher.full or monotonic() >= due:
-                due = monotonic() + 60
+                due = monotonic() + BATCH_SECONDS
                 yield ContentBatch(changes=batcher.take()[1], cursor=uuid4().hex)
         if batcher:
             yield ContentBatch(changes=batcher.take()[1], cursor=uuid4().hex)
@@ -440,7 +464,7 @@ class SyncedSnapshot(Snapshot[SettingsT, ScopeT]):
         """
         raise NotImplementedError
 
-    _primary_reads: dict[str, Callable[[], bytes]] | None = None
+    _primary_reads: dict[str, Callable[[], bytes | None]] | None = None
 
     def _access_revisions(self) -> dict[str, str]:
         # A newly eligible reader must not see an older (possibly redacted)

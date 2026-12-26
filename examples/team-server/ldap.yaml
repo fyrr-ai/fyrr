@@ -1,0 +1,14 @@
+services:
+  keycloak:
+    environment:
+      LDAP_BIND_PASSWORD: ${LDAP_BIND_PASSWORD:?}
+    volumes:
+      - ./ldap-realm.json:/opt/keycloak/data/import/team-realm.json:ro
+      - ./truststores:/opt/keycloak/conf/truststores:ro
+  keycloak-init:
+    environment:
+      IDP: ldap
+  writer:
+    depends_on:
+      keycloak-init:
+        condition: service_completed_successfully

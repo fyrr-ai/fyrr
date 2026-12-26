@@ -48,8 +48,9 @@ prefixes = ["/guide/", "/reference/"]
 ```
 
 - Give the path to one XML sitemap or an index of sitemaps. Both can be gzip files
-  (`.gz`). Use absolute URLs in the XML. Set `prefixes = ["/"]` for the whole site.
-- Only pages under the given prefixes count. Child sitemaps and redirect targets
+  (`.gz`). Use absolute URLs in the XML. An index can name sitemaps with a query string,
+  such as `/sitemap.xml?page=2`. Set `prefixes = ["/"]` for the whole site.
+- Only pages under the given prefixes count, and none with a query string. Child sitemaps and redirect targets
   must also be under those prefixes, on the same origin. The connector follows up to
   five redirects per listed address. Two addresses that lead to the same path give
   one document with the final address. Page paths can include spaces and
@@ -104,9 +105,11 @@ and a redirect the [sitemap scan](#follow-a-sitemap) cannot follow. The next con
 sync retries the page even if it has not changed. With `fixed`, readers keep the
 last good version.
 
-A quarantined sitemap page may have redirected to another address before.
-Reconciliation reports an incomplete listing. Deletions based on an omitted
-address or a `Disallow` rule in `robots.txt` wait for a complete scan.
+A sitemap page that answers `403` or with a redirect the scan cannot follow may have
+redirected to another address before. Until it is readable or leaves the sitemap,
+reconciliation reports an incomplete listing, and deletions based on an omitted
+address or a `Disallow` rule in `robots.txt` wait. A page that answers `200` without
+readable HTML, such as a PDF, holds up nothing.
 Content sync still removes a page when two passes confirm
 `404`, `410` or a robots directive such as `noindex` at that address.
 

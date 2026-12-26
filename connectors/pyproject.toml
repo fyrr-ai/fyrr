@@ -24,6 +24,7 @@ github = ["requests>=2.32,<3", "PyJWT[crypto]>=2.10,<3"]
 slack = ["requests>=2.32,<3"]
 jira = ["requests>=2.32,<3"]
 jira-dc = ["requests>=2.32,<3"]
+jsonl = ["idna>=3.10,<4"]
 airtable = ["requests>=2.32,<3"]
 asana = ["requests>=2.32,<3"]
 azure-blob = ["requests>=2.32,<3"]
@@ -78,6 +79,7 @@ zulip = ["requests>=2.32,<3"]
 # Bundled connectors register like any external provider.
 [project.entry-points."fyrr.connectors"]
 local-files = "fyrr_connectors.bundled:local_files"
+jsonl = "fyrr_connectors.bundled:jsonl"
 airtable = "fyrr_connectors.bundled:airtable"
 asana = "fyrr_connectors.bundled:asana"
 azure-blob = "fyrr_connectors.bundled:azure_blob"

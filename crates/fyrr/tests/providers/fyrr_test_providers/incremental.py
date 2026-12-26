@@ -288,6 +288,7 @@ class ContentOnly(Connector):
     Scope = FixtureScope
     data = Incremental.data
     gate = Incremental.gate
+    record_revisions = Incremental.record_revisions
     content = Incremental.content
 
 

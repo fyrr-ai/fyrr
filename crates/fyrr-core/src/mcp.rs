@@ -40,7 +40,7 @@ pub use recall::*;
 pub use search::*;
 
 /// The MCP tool schema version, reported in tool `_meta` and every response.
-pub const MCP_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(4, 1);
+pub const MCP_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(4, 2);
 
 /// `tools/list` must stay within this many bytes of compact JSON. The five
 /// array operators of `filter` took it from 16 KiB to 17 KiB, the `aggregate`
@@ -246,7 +246,10 @@ fn search_description() -> String {
         "Search the authorized corpus (lexical and dense). Only documents the caller may \
          read are returned; an empty result is not an error. \
          Excerpts are passages of up to {EXCERPT_CODEPOINTS} codepoints with \
-         record_id, revision and offsets usable as a fetch window. Filters match exactly; \
+         record_id, revision and offsets usable as a fetch window. \
+         If excerpt.head_only is true, the record continues and no word of the query that \
+         found this hit matched the text. Call fetch without \
+         a window before answering from this hit. Filters match exactly; \
          an unknown value gives no hits. A hit holds the tokens of phrase.text adjacent \
          and in order; phrase needs the namespace's fts_positions. queries replaces query; \
          limit is per query (default/max 20), interleaved by rank then query index and deduplicated. \
@@ -262,6 +265,8 @@ fn search_description_compact() -> String {
         "Search the authorized corpus (lexical and dense). Only documents the caller may \
          read are returned; an empty result is not an error. \
          Excerpts are passages of up to {EXCERPT_CODEPOINTS} codepoints. \
+         'start of text, no matching words' means the record continues and no word of the query \
+         that found this hit matched the text. Call fetch before answering from it. \
          Filters match exactly; an unknown value gives no hits. A hit holds the tokens of \
          phrase.text adjacent and in order; phrase needs the namespace's fts_positions. \
          queries replaces query; limit is per query (default/max 20), interleaved by rank \

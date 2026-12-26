@@ -25,7 +25,7 @@
 # Output: DIR/fyrr-V/ with LICENSE and NOTICE, the full and reader-only
 # binaries, CLI wheel, clients, SDK and Spec Kit ZIP, schemas and MCP fixtures (with
 # LICENSE and NOTICE), the OpenAPI description (fyrr-openapi-V.json), the image
-# archives, manifest.txt and SHA256SUMS. The new directory is assembled and
+# archives, MCP listings, manifest.txt and SHA256SUMS. The new directory is assembled and
 # verified beside the old one and replaces it only when complete, so a failed
 # rebuild leaves the previous bundle as it was.
 # Binaries and image archives carry the build host's platform (linux-x86_64
@@ -223,6 +223,14 @@ if ((IMAGES)); then
   log "packaging and testing both images from the release binaries with scripts/images"
   "$ROOT/scripts/images" --binaries "$BINARIES" >"$LOGS/images.log" 2>&1 || { tail -n 30 "$LOGS/images.log"; die "scripts/images failed (log: ${LOGS#"$ROOT"/}/images.log)"; }
   image_tag="$(worktree_image_tag)"
+  # Both listings launch the full multi-arch image. Docker also needs the source revision.
+  jq -e --arg version "$VERSION" '
+    .version = $version | .packages[0].identifier |= sub(":[^:]+$"; ":" + $version)
+  ' server.json >"$DIR/server.json"
+  image="$(jq -er '.packages[0].identifier' "$DIR/server.json")"
+  sed -e "s|@IMAGE@|$image|" -e "s|@COMMIT@|$COMMIT|" docker/mcp-server.yaml.in >"$DIR/server.yaml"
+  # Docker's archived generator drops longLived, restarting indexing on every tool call.
+  jq -e -f docker/mcp-catalog.jq "$DIR/server.json" >"$DIR/catalog.yaml"
   docker image save "fyrr:$image_tag" | gzip >"$DIR/fyrr-image-$VERSION-$PLATFORM.tar.gz"
   docker image save "fyrr-reader:$image_tag" | gzip >"$DIR/fyrr-reader-image-$VERSION-$PLATFORM.tar.gz"
   image_row="images  pass  fyrr-image-$VERSION-$PLATFORM.tar.gz fyrr-reader-image-$VERSION-$PLATFORM.tar.gz ($(cat "$ROOT/target/images/sizes.txt" | tr '\n' ';'))"

@@ -30,6 +30,8 @@ def fixture(work, marker):
         "type": "singleInstance",
         "isCancelled": False,
         "isDraft": False,
+        "isAllDay": False,
+        "location": {"displayName": "Conference room"},
         "sensitivity": "normal",
         "subject": "Quarterly planning",
         "start": {"dateTime": "2026-03-10T09:00:00.0000000", "timeZone": "UTC"},

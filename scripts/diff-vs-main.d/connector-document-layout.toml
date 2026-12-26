@@ -175,3 +175,7 @@ why = "The same main binary reads the auxiliary index three or four times on app
 [[expect]]
 match = '^(?:commit 2 \| requests by kind GET dataset\.lance: (?:103 -> 104|104 -> 103)|commit 3 \| requests by kind GET dataset\.lance: (?:120 -> 121|121 -> 120))$'
 why = "The append total includes the single variable auxiliary index read (#1098)."
+
+[[expect]]
+match = '^(?:count [123]|project filter [123]|search [12]|fetch [12]|old URI 2) \| answer\.metadata\.schema_version: "4\.1" -> "4\.2"$'
+why = "The reader advertises the additive record_uri field even for documents without a record link."

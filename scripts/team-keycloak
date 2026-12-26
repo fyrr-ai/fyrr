@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Common setup for the two disposable team-server tests.
 prepare_login() {
-  FYRR_HOST=$1 SSO_HOST=sso.localhost COMPANY_DOMAIN=example.test IDP=google ./setup-keycloak
+  FYRR_HOST=$1 SSO_HOST=sso.localhost COMPANY_DOMAIN=example.test IDP=${2:-google} ./setup-keycloak
 
   # The released binaries use public roots. Only in this test, share Keycloak's
   # loopback for the directory and JWKS. Sign in and search through Caddy.
-  sed -i 's/^IDP_CLIENT_ID=$/IDP_CLIENT_ID=local/;s/^IDP_CLIENT_SECRET=$/IDP_CLIENT_SECRET=local/;s/keycloak.yaml$/keycloak.yaml:local.yaml/' .env
+  sed -i 's/^IDP_CLIENT_ID=$/IDP_CLIENT_ID=local/;s/^IDP_CLIENT_SECRET=$/IDP_CLIENT_SECRET=local/;/^COMPOSE_FILE=/s/$/:local.yaml/' .env
   # Bind only to loopback without relying on Compose 2.24.4's !override.
   echo FYRR_PORT=127.0.0.1:19443 >> .env
   cat > local.yaml <<'YAML'

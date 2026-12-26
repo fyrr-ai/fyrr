@@ -17,14 +17,21 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Added
 
+- [Compare alternatives](docs/alternatives.md) covers permissions, hosting, prices and a side-by-side trial.
 - [Open WebUI](docs/team-chat.md) adds browser chat to the team server with a shared key or each person's Keycloak login.
+- [Test your own questions](docs/team-server.md#test-your-own-questions) on the team server to check search rankings and verify that a second person cannot find or fetch a restricted page.
 - The [offline setup](docs/network.md#run-offline) indexes and searches local notes with preloaded images and a model file.
 - [`writer explain`](docs/cli.md#explain-access) shows why a person cannot see a document and what to check next on the writer host (needs v0.3.0).
 - [Microsoft Entra ID and Okta sign-in](docs/identity.md#sign-in-with-microsoft-entra-id-or-okta) can match access tokens to SCIM users by immutable ID (needs v0.3.0).
 - [SCIM provisioning](docs/identity.md#scim) accepts the documented Microsoft Entra ID and Okta requests, including changes without `If-Match` (needs v0.3.0).
 - HTTP readers can show a public [setup page](docs/connect.md#the-team-setup-page) with the server address, Claude connector links and instructions for each assistant (needs v0.3.0).
-- The [team server](docs/team-login.md) can import a Keycloak realm for Google Workspace or Microsoft Entra ID sign-in.
+- The [team server](docs/team-login.md) can import a Keycloak realm for Google Workspace, Microsoft Entra ID or [LDAP and Active Directory](docs/team-login.md#ldap-or-active-directory) sign-in.
+- [Box](docs/connectors/box.md#scope) can index a folder tree or the whole account with `include_subfolders = true` (needs v0.3.0).
+- [SMB](docs/connectors/smb.md#read-a-tree-needs-v030) can index a folder tree or a whole share with `include_subfolders = true` (needs v0.3.0).
+- [Google Drive](docs/connectors/google-drive.md) sources with fixed readers can index files and folders shared with a service account without domain-wide delegation (needs v0.3.0).
 - [Microsoft 365 sources](docs/connectors/README.md#microsoft-365-app-registration-needs-v030) with fixed readers can renew Graph tokens during a scan using an app registration, except for OneNote.
+- The [JSON Lines connector](docs/connectors/jsonl.md) imports exported documents from one file with fixed readers and links hits to the original pages.
+- [Google Calendar](docs/connectors/google-calendar.md#documents) results open the event and show how it repeats. [Outlook Calendar](docs/connectors/outlook-calendar.md#documents) shows the location and marks all-day events. The first content sync after upgrading to v0.3.0 republishes every event once. With `permissions = "sync"`, run `fyrr writer sync && fyrr writer commit` to publish the events and their rights together.
 - The [web connector](docs/connectors/web.md#follow-a-sitemap) can find new pages from a sitemap and respects `robots.txt` for both sitemaps and explicit paths.
 - [GitLab issues and merge requests](docs/connectors/gitlab.md#issues-and-merge-requests) can include searchable comments and replies with links back to GitLab when you set `comments = true`.
 - [Confluence Cloud](docs/connectors/confluence.md#footer-comments-needs-v030) can index footer comments and replies with their page.
@@ -36,13 +43,18 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - Select [Notion pages](docs/connectors/notion.md#setup) by link and [Linear teams](docs/connectors/linear.md#setup) by key (needs v0.3.0).
 - Search the 30 newest comments and replies on each [Linear issue](docs/connectors/linear.md#documents) and follow a result to the comment (needs v0.3.0).
 - [Claude Code and Codex](docs/connect.md#look-up-earlier-decisions) can look up earlier decisions with sources and dates. [Spec Kit](docs/software-factory.md#look-up-decisions-with-spec-kit) runs the same lookup before specifications and plans.
-- The [sizing guide](docs/sizing.md) shows which sources fit a company of 150 people and how long revoked access can last.
+- The [sizing guide](docs/sizing.md) covers source limits, revoked access, first import time, memory, disk and monthly costs for a company of 150 people.
+- Search hits and fetched records link to the [exact Slack message](docs/connectors/slack.md), including replies, in HTTP and structured or compact MCP (needs v0.3.0).
+- [Search hits](docs/mcp-tools.md) show `excerpt.head_only` when no query word matches and the record continues beyond the opening passage, so assistants know to call `fetch` (needs v0.3.0).
 - One [Slack source](docs/connectors/slack.md) can read 300 channels. `writer status --sources` shows how many still need their first read.
 - Release downloads include both HTTP clients and the connector SDK with SHA-256 checksums. See [client and SDK versions](docs/upgrades.md#client-and-sdk-versions).
+- Release downloads include MCP Registry and Docker MCP Catalog entries for [searching one local folder](docs/cli.md#fyrr-mcp) with Docker (needs v0.3.0).
+- [Uptime checkers](docs/operations.md#check-source-reads-with-an-uptime-checker) can use `GET /healthz` on the writer metrics listener to detect stalled source reads (needs v0.3.0).
 - The [reader metrics](docs/operations.md#how-often-do-searches-find-nothing) count tool calls by outcome, including searches that return no hits.
 - [`uvx fyrr mcp FOLDER`](docs/deployment.md#run-a-folder-with-uvx) runs without Docker on Linux x86-64 and aarch64, including WSL2 (needs v0.3.0).
 - [`fyrr mcp FOLDER`](docs/cli.md#fyrr-mcp) serves a private folder over stdio with offline keyword search and follows changes (needs v0.3.0).
 - Writers can sync and publish text for keyword search without an embedding service. Omit `[embedding]` when you create the namespace (needs v0.3.0).
+- [Compare keyword and hybrid search](docs/local-cache.md#when-to-add-a-model) on Czech notes with a repeatable local benchmark (needs v0.3.0).
 - Readers can serve keyword-only namespaces (manifest 7.0, policy 6.0) without an embedding service. Namespaces with vectors keep their existing formats.
 
 ### Changed
@@ -51,9 +63,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [Local files](docs/connectors/local-files.md#documents) with `metadata = true` are searchable by file name. The first sync after the upgrade republishes only files whose text gains the name.
 - [S3](docs/connectors/s3.md) and [Nextcloud](docs/connectors/nextcloud.md) skip unchanged indexed files during content sync. The first run after the update reads every file again to record its version. With `permissions = "sync"`, updated files are hidden from the first content commit until the next successful permissions sync. Permission checks still download files as each reader.
 - [Google Cloud Storage](docs/connectors/gcs.md), [Azure Blob Storage](docs/connectors/azure-blob.md) and [SMB](docs/connectors/smb.md) skip unchanged indexed files during content sync. The first run after upgrade reads every file once more. With `permissions = "sync"`, run permissions sync after the content commit to restore access.
+- [Box](docs/connectors/box.md), [Dropbox](docs/connectors/dropbox.md), [OneDrive](docs/connectors/onedrive.md) and [SharePoint libraries](docs/connectors/sharepoint.md) skip unchanged indexed files during content sync. The first run after upgrade reads every file once more. With `permissions = "sync"`, run permissions sync after the content commit to restore access.
 - HTTP readers now allow 120 requests per minute per user or key and 1,200 per reader by default. [Group limits](docs/reader-writer.md#request-limits) apply only when configured. The log names the limit behind a `429`.
 - `reader search` lists hits on a terminal and keeps JSON for pipes and `--json`. Set `RUST_LOG=debug` to see `authorization_cache` counts.
 - The examples, Helm chart and `fyrr mcp FOLDER` enable [search without accents](docs/tuning.md#the-analyzer-of-the-text) for new namespaces. Existing namespaces keep their setting. If you copy a new example over an old configuration, `writer status` warns when `namespace.analyzer.ascii_folding` differs.
+- [Jira](docs/connectors/jira.md#permissions) with `permissions = "sync"` skips team-managed, service and publicly browsable projects. Each run and `writer status` show counts by reason (needs v0.3.0).
 - `writer status` shows a table on terminals and keeps JSON for pipes and `--json`. Use `--sources` for content read times, published document counts, skipped entries and unlinked account counts.
 - [`writer sync`](docs/cli.md#sync-sources) summarizes each source on a terminal and keeps JSON for pipes and `--json`. Only a complete listing gives a total.
 - `writer sync` and `reader search` suggest fixes for first-run errors, and `writer sync` names a local source whose file patterns match nothing.
@@ -69,12 +83,20 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - Local storage works in a directory whose path holds an accent or one of
   `%#~*?[]{}`. `writer namespace create` failed there with
   `conditional_put_unsupported`.
+- [IMAP](docs/connectors/imap.md#documents) quarantines messages with more than 16 MIME levels, counting the message itself as level 1.
+- [IMAP](docs/connectors/imap.md#documents) quarantines messages with more than 4,096 MIME parts, including the message itself.
 - [IMAP](docs/connectors/imap.md#documents) quarantines messages with oversized MIME headers or subjects and continues scanning the mailbox.
 - [IMAP](docs/connectors/imap.md#documents) and [Gmail](docs/connectors/gmail.md#documents) now index the HTML text when the plain text is blank. Together with [Outlook](docs/connectors/outlook.md#documents), they index sender and recipient names and addresses (except `Bcc`) and the sent date. Results use the time of receipt. After upgrading to v0.3.0, the next content sync republishes affected messages once and embeds them again in vector namespaces.
 - Web and OneNote quarantine unreadable pages, sync the rest and retry those pages on the next run (needs v0.3.0).
+- [Intercom](docs/connectors/intercom.md#documents) keeps scanning when a title, timestamp or pagination link is missing and quarantines articles without a URL. It skips translated articles and removes indexed copies if the default language does not confirm publication and an empty audience list.
+- [Miro](docs/connectors/miro.md#documents) keeps scanning when optional timestamps or page counts are missing and quarantines items with missing data or sticky notes with missing content.
+- S3, Google Cloud Storage, Azure Blob Storage, Nextcloud and SMB quarantine unreadable files and retry them on the next content sync. Unsafe names are never requested, including SMB names with characters U+007F through U+009F (needs v0.3.0).
+- [S3](docs/connectors/s3.md#synchronized-access) syncs permissions and members for the rest of the bucket while an archived object awaits restoration (needs v0.3.0).
 - HubSpot, Azure DevOps, Discourse, MediaWiki and ServiceNow quarantine unreadable items and retry them on the next scan (needs v0.3.0).
+- [GitHub](docs/connectors/github.md#documents) indexes issues with plain string labels and files whose tree entry omits the size or whose blob reports a null size.
 - For repositories selected by numeric ID, the [GitHub connector](docs/connectors/github.md#permissions) clears permissions for removed files and excluded issues and pull requests on the next permissions sync.
 - [Jira](docs/connectors/jira.md#documents) rechecks issues missing from the catch-up search and removes those that moved out of scope during the sync.
+- [Discord](docs/connectors/discord.md#limits) keeps indexed messages when the bot loses **Read Message History** and Discord returns an empty list.
 - The [Slack connector](docs/connectors/slack.md#documents) shows the names of public
   channels in mentions, also of those outside the source. Other channels read `#channel`,
   unless a source with `fixed` rights includes them. Published messages follow within one
@@ -100,15 +122,18 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - When the namespace holds the directory of another provider, the `409` of a SCIM change
   and the log now say so (`directory_of_another_provider`).
 - SCIM `PATCH` returns `400 invalidValue` when asked to remove a user's `active` attribute.
+- SCIM filters find users and groups whose name contains `"` or `\`.
 - `config check` warns about a `sync` source of public pages when people sign in: its one
   account can be linked to one person only.
 - `writer sync` for synchronized readers, `writer commit`, `writer serve` and the write API refuse a changed [`identity.hashing_key`](docs/identity.md#the-two-keys) with `hashing_key_mismatch`. [Upgrade all writers together](docs/upgrades.md#upgrade-step-by-step). The first commit upgrading identity 3.0 to 3.1 cannot detect a key changed at the same time.
 - Unknown API keys trigger at most one storage read per second per writer process.
+- With two writer services, a write that adds an attribute gets `503 busy` instead of `409 namespace_settings_fixed` when the other service added one first.
 - A slow upload no longer holds up complete writes. If a later write to the same document goes ahead, the late upload gets `503 busy` with `Retry-After: 1`.
 - A reader whose namespace does not exist reports `namespace_unavailable`
   instead of `storage_unavailable` and says what to do. An HTTP reader that
   waits for the first content names the namespace on stderr. The reader-only
   build names a local storage root that does not exist.
+- Over HTTP, MCP clients that share a key or a sign-in can use the same request ID at the same time. The second call used to fail with `invalid_argument`.
 
 ### Added
 

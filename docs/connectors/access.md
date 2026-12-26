@@ -223,9 +223,10 @@ With five profiles, a permissions run and a members run together read the source
 24 times: 2 runs × 2 passes × 6 accounts. For a large source or a strict API
 quota, choose longer intervals or a smaller scope.
 
-On S3, Nextcloud, Google Cloud Storage, Azure Blob Storage and SMB (needs v0.3.0),
-content sync skips unchanged indexed files. If a run stops, the next run lists
-the source again and skips files the writer has already recorded. Use `--full`
+On S3, Nextcloud, Google Cloud Storage, Azure Blob Storage, SMB, Box, Dropbox,
+OneDrive and SharePoint libraries, content sync skips unchanged indexed files
+(needs v0.3.0). If a run stops, the next run lists the source again and skips files
+the writer has already recorded. Use `--full`
 to read them again if the service changed the bytes without changing the listed version.
 
 Permissions and members runs still download each current indexed file as each
@@ -235,17 +236,23 @@ five can read 20 times.
 
 The daily `reconcile` run checks the listing twice. S3 and Nextcloud read unchanged
 indexed files once to find those that no longer contain text. Google Cloud Storage,
-Azure Blob Storage and SMB use the writer's revisions to skip unchanged files.
-When a personal download fails on one of these three services, the main account
+Azure Blob Storage, SMB, Box, Dropbox, OneDrive and SharePoint libraries use
+the writer's revisions to skip unchanged files.
+When a personal download fails on one of these seven services, the main account
 checks the file once per pass. If it also fails, the run stops and published rights stay
 in place. A failure confined to one profile in both passes excludes only that reader.
+For an [SMB tree](smb.md#read-a-tree-needs-v030) or a [Box tree](box.md#scope),
+an access denial for one profile excludes that reader only from the denied file
+or subfolder. The main account does not repeat that read.
 
-For Google Cloud Storage and Azure Blob Storage the connector limits each account
-to 10,000 requests per pass, including listing pages and retries. Hitting this limit stops
-a permissions or members run. A normal content sync can resume on the next run.
+For Google Cloud Storage, Azure Blob Storage, Box, Dropbox, OneDrive and SharePoint,
+each scan may make 10,000 requests, including listing pages, redirects and retries.
+Hitting this limit stops a permissions or members run. A normal content sync can
+resume on the next run.
 A `--full` run downloads every file again, so it must fit in one pass. With pages
-of 1,000 files and no retries, that leaves room for 9,990 downloads. Use smaller
-prefixes for larger sources that need full reads or synchronized permissions.
+of 1,000 files and one request per download, that leaves room for 9,990 downloads.
+Use smaller folders or prefixes for larger sources that need full reads or
+synchronized permissions.
 
 ## How each connector does it
 

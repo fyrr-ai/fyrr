@@ -1,5 +1,7 @@
 """Permission layer proofs at the batch boundary, with the stateful transport."""
 
+import json
+
 import pytest
 
 from fyrr_connectors.arrow import rows_to_json
@@ -54,13 +56,19 @@ def allowed(record, groups, cloud, user):
 @pytest.mark.parametrize(
     "holder", [{"type": "anyone"}, {"type": "public"}, {"type": "unknown_portal_holder"}]
 )
-def test_jira_public_refused_unknown_holder_under_restricted(jira, jira_index, holder):
+def test_jira_skips_public_projects_and_grants_nothing_for_unknown_holders(
+    jira, jira_index, holder
+):
     jira_index.mode = "sync"
     jira.schemes[1] = [{"permission": "BROWSE_PROJECTS", "holder": holder}]
     jira.issue(101)
     if holder["type"] != "unknown_portal_holder":
-        with pytest.raises(ValueError, match="public_browse_refused"):
-            readers(jira_index)
+        assert not jira_index.sync()
+        assert not jira_index.listing()
+        records, cursor = readers(jira_index)
+        assert not any(d.readers or d.containers for d in records.values())
+        skipped = json.loads(cursor)["skipped_projects"]
+        assert skipped["public_browse"] == 1 and skipped["configuration_error"]
     else:
         records, _ = readers(jira_index)
         assert not allowed(next(iter(records.values())), tokens(jira_index), jira.cloud, "U001")
@@ -144,20 +152,66 @@ def test_jira_membership_exception_never_reads_static_unsecured_issue(jira, jira
     assert not any(path == "/issue/202" for _, path, _ in jira.requests)
 
 
-def test_jira_removed_project_is_emptied_without_failing_other_project(jira, jira_index):
+@pytest.mark.parametrize("change", ["removed", "team_managed", "public_browse"])
+def test_jira_project_is_emptied_without_failing_other_project(jira, jira_index, change):
     jira_index.mode = "sync"
     jira.project(2)
+    jira.browse(1, {"type": "reporter"})
     jira.issue(101)
     jira.issue(202, project=2)
     jira_index.scope = {"projects": [1, 2]}
     jira_index.sync()
-    del jira.projects[1]
-    batches = list(jira_index.run("permissions"))
+    first, cursor = readers(jira_index)
+    assert any(t.startswith("usr:") for t in first[f"jira:{jira.cloud}:issue:101"].readers)
+    jira.clock += 900
+    if change == "removed":
+        del jira.projects[1]
+    elif change == "team_managed":
+        jira.projects[1]["simplified"] = True
+    else:
+        jira.browse(1, {"type": "public"})
+    batches = list(jira_index.run("permissions", cursor))
     grants = {g.container_id: g.readers for b in batches for g in b.container_grants}
     assert grants["jira:" + jira.cloud + ":project:1"] == ()
     assert grants["jira:" + jira.cloud + ":project:2"]
     old = next(d for b in batches for d in b.documents if d.root_id.endswith(":101"))
     assert not old.readers and not old.containers
+
+
+@pytest.mark.parametrize("scope", [{"projects": [1, 2]}, {"jql": "status != Closed"}])
+@pytest.mark.parametrize("change", ["team_managed", "public_browse"])
+@pytest.mark.parametrize("selection", ["present", "missing", "missing_full"])
+def test_jira_moved_issue_loses_direct_readers_before_content(
+    jira, jira_index, scope, change, selection
+):
+    jira_index.mode = "sync"
+    jira_index.scope = scope
+    jira.project(2)
+    jira.user("U002")
+    jira.browse(1, {"type": "reporter"})
+    jira.browse(2, {"type": "assignee"})
+    for identity in (101, 202, 303):
+        jira.issue(identity, assignee=jira.users["U002"])
+    jira_index.sync()
+    jira.edit(303, project={"id": "2"})
+    jira.clock += 901
+    first, cursor = readers(jira_index)
+    root = f"jira:{jira.cloud}:issue:303"
+    assert any(t.endswith(":U002") for t in first[root].readers)
+    if selection != "present":
+        if "jql" in scope:
+            jira.edit(303, status={"name": "Closed"})
+        else:
+            jira.archive(303)
+    if change == "team_managed":
+        jira.projects[2]["simplified"] = True
+    else:
+        jira.browse(2, {"type": "public"})
+    jira.clock += 901
+    latest, cursor = readers(jira_index, None if selection == "missing_full" else cursor)
+    assert not latest[root].readers and not latest[root].containers
+    if "projects" in scope or selection != "missing_full":
+        assert json.loads(cursor)["skipped_projects"][change] == 1
 
 
 def test_jira_permission_rotation_does_not_mask_membership_revocation(jira, jira_index):

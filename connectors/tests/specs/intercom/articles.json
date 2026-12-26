@@ -1,0 +1,175 @@
+{
+  "source": "https://raw.githubusercontent.com/intercom/Intercom-OpenAPI/5b910908fe227659f32c6c986b3944c04043e3a8/descriptions/2.19/api.intercom.io.yaml",
+  "fetched": "2026-12-26",
+  "license": "MIT (see LICENSE)",
+  "operations": [
+    "GET /help_center/collections/{collection_id}",
+    "GET /articles"
+  ],
+  "components": {
+    "schemas": {
+      "collection": {
+        "type": "object",
+        "properties": {
+          "type": {"type": "string", "enum": ["collection"]},
+          "id": {"type": "string"},
+          "workspace_id": {"type": "string"},
+          "name": {"type": "string"},
+          "description": {"type": "string", "nullable": true},
+          "created_at": {"type": "integer", "format": "date-time"},
+          "updated_at": {"type": "integer", "format": "date-time"},
+          "url": {"type": "string", "nullable": true},
+          "icon": {"type": "string", "nullable": true},
+          "order": {"type": "integer"},
+          "default_locale": {"type": "string"},
+          "translated_content": {"nullable": true, "$ref": "#/components/schemas/group_translated_content"},
+          "parent_id": {"type": "string", "nullable": true},
+          "help_center_id": {"type": "integer", "nullable": true}
+        }
+      },
+      "group_translated_content": {
+        "type": "object",
+        "nullable": true,
+        "properties": {
+          "type": {"type": "string", "nullable": true, "enum": [null, "group_translated_content"]},
+          "cs": {"$ref": "#/components/schemas/group_content"},
+          "de": {"$ref": "#/components/schemas/group_content"},
+          "en": {"$ref": "#/components/schemas/group_content"}
+        }
+      },
+      "group_content": {
+        "type": "object",
+        "nullable": true,
+        "properties": {
+          "type": {"type": "string", "enum": [null, "group_content"], "nullable": true},
+          "name": {"type": "string"},
+          "description": {"type": "string"}
+        }
+      },
+      "article_list": {
+        "type": "object",
+        "properties": {
+          "type": {"type": "string", "enum": ["list"]},
+          "pages": {"$ref": "#/components/schemas/pages_link"},
+          "total_count": {"type": "integer"},
+          "data": {"type": "array", "items": {"$ref": "#/components/schemas/article_list_item"}}
+        }
+      },
+      "pages_link": {
+        "type": "object",
+        "properties": {
+          "type": {"type": "string", "enum": ["pages"]},
+          "page": {"type": "integer"},
+          "next": {"type": "string", "format": "uri", "nullable": true},
+          "prev": {"type": "string", "format": "uri", "nullable": true},
+          "per_page": {"type": "integer"},
+          "total_pages": {"type": "integer"}
+        }
+      },
+      "article_list_item": {
+        "type": "object",
+        "properties": {
+          "type": {"type": "string", "enum": ["article"], "default": "article"},
+          "id": {"type": "string"},
+          "workspace_id": {"type": "string"},
+          "content_id": {"type": "string"},
+          "title": {"type": "string"},
+          "description": {"type": "string", "nullable": true},
+          "body": {"type": "string", "nullable": true},
+          "body_markdown": {"type": "string", "nullable": true},
+          "author_id": {"type": "integer"},
+          "state": {"type": "string", "enum": ["published", "draft"], "default": "draft"},
+          "created_at": {"type": "integer", "format": "date-time"},
+          "updated_at": {"type": "integer", "format": "date-time"},
+          "has_unpublished_changes": {"type": "boolean"},
+          "draft_updated_at": {"type": "integer", "format": "date-time", "nullable": true},
+          "url": {"type": "string", "nullable": true},
+          "parent_ids": {"type": "array", "items": {"type": "integer"}},
+          "audience_ids": {"type": "array", "nullable": true, "items": {"type": "integer"}},
+          "ai_chatbot_availability": {"type": "boolean"},
+          "ai_copilot_availability": {"type": "boolean"},
+          "ai_sales_agent_availability": {"type": "boolean"},
+          "created_by_id": {"type": "integer", "nullable": true},
+          "updated_by_id": {"type": "integer", "nullable": true},
+          "exclude_from_article_suggestions": {"type": "boolean"},
+          "help_center_audience": {"type": "string", "nullable": true, "enum": ["everyone", "all_users", "all_visitors", "all_leads", "all_visitors_and_leads", "restricted"]},
+          "scheduled_publish_at": {"type": "integer", "format": "date-time", "nullable": true},
+          "scheduled_unpublish_at": {"type": "integer", "format": "date-time", "nullable": true},
+          "default_locale": {"type": "string"},
+          "translated_content": {"nullable": true, "$ref": "#/components/schemas/article_translated_content"},
+          "tags": {"$ref": "#/components/schemas/tags"},
+          "folder_id": {"type": "integer", "nullable": true}
+        }
+      },
+      "article_translated_content": {
+        "type": "object",
+        "nullable": true,
+        "properties": {
+          "type": {"type": "string", "enum": [null, "article_translated_content"], "nullable": true},
+          "cs": {"$ref": "#/components/schemas/article_content"},
+          "de": {"$ref": "#/components/schemas/article_content"},
+          "en": {"$ref": "#/components/schemas/article_content"}
+        }
+      },
+      "article_content": {
+        "type": "object",
+        "nullable": true,
+        "properties": {
+          "type": {"type": "string", "enum": [null, "article_content"], "nullable": true},
+          "content_id": {"type": "string"},
+          "title": {"type": "string"},
+          "description": {"type": "string"},
+          "body": {"type": "string"},
+          "body_markdown": {"type": "string", "nullable": true},
+          "author_id": {"type": "integer"},
+          "state": {"type": "string", "enum": ["published", "draft"]},
+          "created_at": {"type": "integer", "format": "date-time"},
+          "updated_at": {"type": "integer", "format": "date-time"},
+          "has_unpublished_changes": {"type": "boolean"},
+          "draft_updated_at": {"type": "integer", "format": "date-time", "nullable": true},
+          "url": {"type": "string"},
+          "audience_ids": {"type": "array", "nullable": true, "items": {"type": "integer"}},
+          "ai_chatbot_availability": {"type": "boolean"},
+          "ai_copilot_availability": {"type": "boolean"},
+          "ai_sales_agent_availability": {"type": "boolean"},
+          "created_by_id": {"type": "integer", "nullable": true},
+          "updated_by_id": {"type": "integer", "nullable": true}
+        }
+      },
+      "tags": {
+        "type": "object",
+        "properties": {
+          "type": {"type": "string", "enum": ["tag.list"]},
+          "tags": {"type": "array", "items": {"$ref": "#/components/schemas/tag"}}
+        }
+      },
+      "tag": {
+        "type": "object",
+        "properties": {
+          "type": {"type": "string"},
+          "id": {"type": "string"},
+          "name": {"type": "string"},
+          "archived": {"type": "boolean"},
+          "applied_at": {"type": "integer", "format": "timestamp", "nullable": true},
+          "applied_by": {"type": "object", "nullable": true, "allOf": [{"$ref": "#/components/schemas/reference"}]}
+        }
+      },
+      "reference": {
+        "type": "object",
+        "properties": {
+          "type": {"type": "string"},
+          "id": {"type": "string", "nullable": true}
+        }
+      },
+      "error": {
+        "type": "object",
+        "required": ["type", "errors"],
+        "properties": {
+          "type": {"type": "string"},
+          "request_id": {"type": "string", "nullable": true, "format": "uuid"},
+          "errors": {"type": "array", "items": {"properties": {"code": {"type": "string"}, "message": {"type": "string", "nullable": true}, "data": {"type": "object", "nullable": true, "additionalProperties": true}}, "required": ["code"]}}
+        }
+      }
+    }
+  }
+}

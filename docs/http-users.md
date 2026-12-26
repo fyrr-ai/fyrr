@@ -133,7 +133,12 @@ rest, so that key gets `401`. It warns on stderr and lists the key in `api_keys_
 
 ## Sign-in with Keycloak
 
-For a new server, [the Compose example](team-login.md) imports a realm for Google Workspace or Microsoft Entra ID. For an existing realm, follow the steps below.
+For a new server, [the Compose example](team-login.md) imports a realm for Google
+Workspace, Microsoft Entra ID, [LDAP or Active Directory](team-login.md#ldap-or-active-directory).
+We tested login, group removal, account locking and deletion, and an
+[outage](team-login.md#ldap-changes-and-outages) with disposable OpenLDAP.
+We did not test Active Directory or its nested groups live.
+For an existing realm, follow the steps below.
 
 You create three objects in Keycloak and write about ten lines of configuration. A writer
 reads the people, and a reader answers them behind a TLS proxy. Every user then connects
@@ -313,8 +318,10 @@ curl https://fyrr.example.com/mcp \
 | `429 rate_limited` for many people | A shared allowance is exhausted | Check `limit=group` or `limit=reader` in the [reader log](reader-writer.md#request-limits) (needs v0.3.0) |
 | `503 authorization_unavailable` for one user | fyrr does not know the user yet, the account is disabled, or it has no verified address in `verified_domains` | Correct the account, then run `fyrr writer sync --directory`. `fyrr writer status` shows the published directory |
 | The same for two users with one address | The realm allows *Duplicate emails*. An address that several enabled accounts have verified belongs to nobody | Give each account its own address. Disabling the others lets the last one sign in, but does not link its accounts at the sources |
-| The same for a user from LDAP whose address looks right | Keycloak does not mark the address as verified | Turn on *Trust Email* for the LDAP provider, or let an administrator mark it |
+| The same for a user from LDAP whose address looks right | Keycloak does not mark the address as verified | Turn on *Trust Email* only for company-controlled addresses, or let an administrator verify them |
 | The same for a user from LDAP whom Keycloak lists | Keycloak cannot store the user, for example because two people in LDAP have one address, or a local account has it. While one import fails, other new people from LDAP can be missing too | Give each their own address. A sign-in or *Sync all users* on the LDAP provider stores the others, and the next read finds them |
+| LDAP sign-in fails and searches return `503 authorization_unavailable` | Keycloak cannot reach the directory | Check the connection, certificate and search bases under **User federation**. Retry after the [next directory read](team-login.md#ldap-changes-and-outages) |
+| LDAP sign-in fails but an existing token can still return `200` after access was removed | The directory rejects the bind account, so removals cannot take effect | Correct the bind password under **User federation → company** and check access after the next successful directory read |
 | `503 authorization_unavailable` for everybody | The reader could not fetch the signing keys | Check that the reader reaches `identity.oidc.jwks_url` |
 | `403 host_mismatch`, and `http refused code=host_mismatch` in the reader's log | The proxy does not pass the public `Host` | Set `proxy_set_header Host $host` |
 | `403 invalid_argument` | The request has an `Origin` header | Do not call `/mcp` from a web page. The reader refuses all browsers |

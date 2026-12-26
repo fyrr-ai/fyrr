@@ -44,6 +44,53 @@ impl Limits {
     }
 }
 
+/// Only counts and a configuration signal may leave the Jira cursor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SkippedProjects {
+    team_managed: u32,
+    service: u32,
+    public_browse: u32,
+    pub configuration_error: bool,
+}
+
+impl std::fmt::Display for SkippedProjects {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "skipped projects ({} team-managed, {} service, {} public){}",
+            self.team_managed,
+            self.service,
+            self.public_browse,
+            if self.configuration_error {
+                " — no supported Jira project in scope"
+            } else {
+                ""
+            }
+        )
+    }
+}
+
+impl SkippedProjects {
+    pub(crate) fn read(provider: &str, kind: SyncKind, cursor: Option<&str>) -> Option<Self> {
+        #[derive(serde::Deserialize)]
+        struct Counts {
+            skipped_projects: SkippedProjects,
+        }
+        if provider != "jira" {
+            return None;
+        }
+        let mut cursor = cursor?;
+        if kind == SyncKind::Reconcile {
+            // Listing cursors start with the listing ID and part.
+            cursor = cursor.splitn(3, ':').nth(2)?;
+        }
+        serde_json::from_str::<Counts>(cursor)
+            .ok()
+            .map(|c| c.skipped_projects)
+    }
+}
+
 /// What one sync kind produced; counts only, never values.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,6 +106,8 @@ pub(crate) struct KindStats {
     pub quarantined: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding_text_refused: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_projects: Option<SkippedProjects>,
     pub permission_documents: u64,
     pub container_grants: u64,
     pub users: u64,
@@ -134,6 +183,12 @@ impl BatchChecker {
             listing: None,
             stats: KindStats::default(),
         }
+    }
+
+    pub(crate) fn finish(mut self, provider: &str) -> KindStats {
+        self.stats.skipped_projects =
+            SkippedProjects::read(provider, self.kind, self.cursor.as_deref());
+        self.stats
     }
 
     /// Checks one batch: `header` is the contract JSON (content rows

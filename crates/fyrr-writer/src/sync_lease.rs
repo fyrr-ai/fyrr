@@ -516,6 +516,7 @@ pub fn initial_cursor(config: &Config, source: &str, kind: SyncKind) -> CursorSt
         updated_at: chrono::DateTime::UNIX_EPOCH,
         lease: None,
         last: None,
+        last_complete_listing: None,
         completed_generation: 0,
     }
 }

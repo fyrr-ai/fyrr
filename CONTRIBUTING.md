@@ -258,6 +258,18 @@ them, and `--isolated simulated --only onedrive` against one. The result
 `SIMULATED` proves what Fyrr does with these answers, not how the provider
 behaves, and never counts as verified. A new stand-in is one module there.
 Prefer a server of the connector tests or a public emulator over new code.
+
+To check a stand-in against a published API description, follow
+[`test_miro.py`](connectors/tests/test_miro.py). Check the licence first.
+If it forbids copying, explain that in the pull request and stop. Otherwise
+keep only the response schemas you use, their exact URL, the fetch date and
+the licence in `connectors/tests/specs/<provider>/`. Validate both stand-ins
+offline. Run the connector with each optional field omitted and each nullable
+field set to `null`, one at a time. Check the indexed text, safe default or
+quarantine. Explain any scan failure in the test. Missing evidence of access
+must grant nobody access. The result stays `SIMULATED` because the test never
+contacts the service.
+
 Run one group with `--isolated storage`, `--isolated knowledge`,
 `--isolated gitlab`, `--isolated discourse` or `--isolated zulip`. GitLab CE removes and
 restores a Reporter on a private project. Discourse moves a topic between
@@ -499,6 +511,7 @@ anything that moves image size also need `scripts/ci --images`.
 | `scripts/check-chart` | Lints and renders the Helm chart and checks its versions. Needs no image, Docker or cluster; `scripts/images` runs it too. |
 | `scripts/bench-write [--storage local\|fixture\|s3]` | Measures write latency and write-to-searchable time of the real HTTP path: p50, p90 and p99 per batch size, object-store operations per write, and the fragment and index-segment counts. Results go in [docs/investigations/write-latency.md](docs/investigations/write-latency.md). |
 | `scripts/eval-retrieval` | Checks [judged passages and held-out vector recall](docs/investigations/retrieval-evaluation.md) over HTTP with two reader keys on local storage. |
+| `scripts/bench-keyword-hybrid` | Compares [keyword and hybrid search](docs/local-cache.md#when-to-add-a-model) with the local cache model and Czech and English queries. |
 | `scripts/bench-filtered-recall` | Measures the recall@10 of filtered vector search on the real HTTP path, for filters that keep 50%, 10%, 1% and 0.1% of the rows with values spread evenly and clustered by partition, against the exact scan. Results go in [docs/performance.md](docs/performance.md#dense-search-under-a-request-filter). |
 | `scripts/bench-fts-positions` | Builds the full-text index of the same corpus without and with token positions on the real writer and measures the growth in bytes. Results go in [docs/tuning.md](docs/tuning.md#the-size-of-the-positions). |
 | `scripts/images` | Builds, tests and measures both images. It compiles the binaries in the pinned builder stage, or packages existing ones with `--binaries DIR`. |
@@ -623,6 +636,17 @@ archives retain checkout-owned tags, recorded as `image_tag` in the
 platform's manifest. Bare binaries use the host ABI; their measured runtime
 requirements are recorded in the same manifest (see
 [downloadable binaries](docs/deployment.md#downloadable-binaries)).
+
+With images, `scripts/release` writes two listings for the same full image.
+After GHCR has both architectures, the tag workflow submits `server.json`
+to the MCP Registry using GitHub OIDC. A registry failure leaves the release
+intact. Rerunning the job skips an identical listing.
+Use the release's `catalog.yaml` to test `search` and `fetch` in Docker Desktop.
+It keeps one container running so indexing can finish between calls.
+The submission file `server.yaml` pins the source commit.
+[Docker's archived generator](https://github.com/docker/mcp-registry/blob/main/CONTRIBUTING.md)
+drops `longLived`. Before submitting, confirm Docker's submission process
+and check that the generated catalog sets `registry.fyrr.longLived` to `true`.
 
 Each platform packages its full binary in a `fyrr` wheel for glibc 2.34 or
 newer, including when you pass `--no-packages`. The wheel takes its version

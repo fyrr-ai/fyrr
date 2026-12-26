@@ -1,0 +1,461 @@
+"""Count requests across retries and delegated scans of folders with stable file IDs."""
+
+import json
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from fake_http import KeepAliveHandler, Serving
+from file_scans import scan
+from test_box import FILE as BOX
+from test_dropbox import DOWNLOAD, FOLDER, LIST, file
+from test_sharepoint import DRIVE, DRIVES, ITEM, LIBRARY, SITE, SITE_PATH, URL, USERS, library_files
+from test_sharepoint import LIST as PAGES
+
+from fyrr_connectors import _delegated, _http, _snapshot
+from fyrr_connectors.validate import MAX_CURSOR_BYTES
+
+SCOPES = {
+    "box": {"folder_id": "42"},
+    "dropbox": {"folder_path": FOLDER},
+    "onedrive": LIBRARY,
+    "sharepoint": {"site_id": SITE, "library": LIBRARY},
+}
+
+
+@pytest.fixture(params=SCOPES)
+def folder(request, monkeypatch):
+    provider = request.param
+    monkeypatch.setenv("PRIMARY", "primary")
+    monkeypatch.setenv("PERSONAL", "personal")
+    calls = []
+    denied = set()
+    items = {}
+    graph = library_files()[ITEM]
+    blanks = set()
+    invalid = set()
+    offset = "2026-03-01T02:00:00-08:00"
+
+    def populate(
+        count,
+        name="Úvod 東京.md",
+        version="9",
+        link=URL + "/guide",
+        *,
+        blank=(),
+        bad=(),
+        blocked=0,
+        other_version="9",
+        local=False,
+    ):
+        invalid.clear()
+        invalid.update(map(str, bad))
+        blanks.clear()
+        blanks.update(map(str, blank))
+        items.clear()
+        for n in range(1, count + 1):
+            key = str(n)
+            title = name if n == 1 else f"{n}.txt"
+            tag = version if n == 1 else other_version
+            if provider == "box":
+                item = dict(BOX, id=key, name=title, file_version={"id": tag}, size=1)
+            elif provider == "dropbox":
+                item = file(title, id="id:" + key, rev=tag * 64, size=1)
+            else:
+                item = dict(
+                    graph,
+                    id=key,
+                    name=title,
+                    size=1,
+                    eTag=tag,
+                    webUrl=link if n == 1 else URL + f"/{n}",
+                )
+                if n <= blocked:
+                    item.update({"malware": {}} if n % 2 else {"size": 20 << 20})
+            if local and provider != "dropbox":
+                item["modified_at" if provider == "box" else "lastModifiedDateTime"] = offset
+            items[key] = item
+
+    class Handler(KeepAliveHandler):
+        def listed(self, key):
+            item = items[key]
+            if provider != "dropbox" and self.headers["Authorization"] == "Bearer personal":
+                field = "modified_at" if provider == "box" else "lastModifiedDateTime"
+                return {**item, field: offset}
+            return item
+
+        def do_POST(self):
+            body = self.read_body()
+            if self.path == DOWNLOAD:
+                key = json.loads(self.headers["Dropbox-API-Arg"])["path"][3:]
+                return self.download(key, {"Dropbox-API-Result": json.dumps(items[key])})
+            assert self.path.startswith(LIST)
+            self.page(int(json.loads(body).get("cursor", 0)))
+
+        def do_GET(self):
+            url = urlsplit(self.path)
+            path = url.path
+            if path.endswith("/content"):
+                return self.download(path.split("/")[-2])
+            calls.append(path)
+            if path == "/v1.0/me":
+                return self.send_json(200, {"id": USERS["alice"], "accountEnabled": True})
+            if path == SITE_PATH:
+                return self.send_json(200, {"id": SITE, "webUrl": URL})
+            if path == DRIVES:
+                return self.send_json(200, {"value": [DRIVE]})
+            if path == PAGES:
+                return self.send_json(200, {"value": []})
+            if path.endswith(("/items", "/children")):
+                return self.page(int(parse_qs(url.query).get("marker", [0])[0]))
+            self.send_json(200, self.listed(path.split("/")[-1]))
+
+        def page(self, start):
+            end = min(start + 1000, len(items))
+            entries = [self.listed(str(n)) for n in range(start + 1, end + 1)]
+            more = end < len(items)
+            if provider == "box":
+                page = dict(entries=entries, next_marker=str(end) if more else None)
+            elif provider == "dropbox":
+                calls.append(self.path)
+                page = dict(entries=entries, cursor=str(end), has_more=more)
+            else:
+                page = {"value": entries}
+                if more:
+                    path = urlsplit(self.path).path
+                    page["@odata.nextLink"] = f"{server.endpoint}{path}?marker={end}"
+            self.send_json(200, page)
+
+        def download(self, key, headers=None):
+            calls.append(("download", key))
+            if key in denied:
+                return self.send_json(400, {})
+            if self.headers["Authorization"] in denied:
+                return self.send_json(403, {})
+            body = b"\xff" if key in invalid else b" " if key in blanks else b"x"
+            self.send_json(200, body, headers)
+
+    with Serving(Handler) as server:
+        settings = dict(api_endpoint=server.endpoint, access_token={"env": "PRIMARY"})
+        known = {}
+
+        def source(readers=("grp:testkit",), **kwargs):
+            calls.clear()
+            if not readers:
+                settings["profiles"] = [
+                    dict(user_id=USERS["alice"], access_token={"env": "PERSONAL"})
+                ]
+            return scan(provider, settings, SCOPES[provider], known, readers=readers, **kwargs)
+
+        yield provider, populate, source, known, calls, denied
+
+
+def test_file_revisions(folder, monkeypatch):
+    provider, populate, source, known, calls, denied = folder
+    lists = 4 if provider == "sharepoint" else 1
+    graph = provider in ("onedrive", "sharepoint")
+    read = 2 if graph else 1
+    populate(1)
+
+    def content(**kwargs):
+        return [
+            row for batch in source(**kwargs).content(None) for row in batch.changes.to_pylist()
+        ]
+
+    [first] = content(readers=[])
+    root = first["root_id"]
+    known[root] = first["source_revision"]
+    assert not content(readers=[]) and len(calls) == lists
+    for _ in range(2):
+        [grant] = next(source([]).permissions(None)).documents
+        assert grant.readers
+    assert len(calls) == 2 * (2 * lists + graph + read)
+    assert calls.count(("download", "1")) == 2
+    populate(1, local=True)
+    assert not content(readers=[]) and len(calls) == lists
+    denied.add("Bearer personal")
+    assert not next(source([]).permissions(None)).documents[0].readers
+    denied.add("Bearer primary")
+    with pytest.raises(ValueError, match="http_failure"):
+        next(source([]).permissions(None))
+    denied.clear()
+    assert not content(readers=[], full=True)
+    assert len(calls) == lists + read
+    # Permissions can run before the first content sync after an upgrade.
+    legacy = {
+        "box": "9-48425d2e45a1dbaa24a417673aa860b148a64217bdc52affb6f082bba552340b",
+        "dropbox": "9" * 64 + ":96d137c57c1e6274f0e1e2f45c5ae2753409fcb9a39cdd985c66fbdef674e1ee",
+        "onedrive": "ccd87e0499b59cd23d17cfa856967cf0e2687d287e0ec66a6f3981aa84a2c56e",
+        "sharepoint": "753d62472d408a4b223886626c6620f6135830bfbc580a7525cd6e16f98f42c1",
+    }[provider]
+    known[root] = legacy
+    [grant] = next(source([]).permissions(None)).documents
+    assert grant.permission_revision.startswith(f"fyrr:proof:v1:{legacy}:")
+    assert content(readers=[]) == [first] and len(calls) == lists + read
+    known[root] = first["source_revision"]
+    [fixed] = content()
+    assert fixed["readers"] == ["grp:testkit"] and len(calls) == lists + read
+    known[root] = fixed["source_revision"]
+    [other] = content(readers=["grp:other"])
+    assert other["readers"] == ["grp:other"] and len(calls) == lists + read
+    with monkeypatch.context() as patch:
+        patch.setattr(_snapshot, "EXTRACTION_VERSION", "next")
+        assert content() and len(calls) == lists + read
+    edits = [dict(version="8"), dict(version="8", name="New name.md")]
+    if graph:
+        edits.append(dict(edits[-1], link=URL + "/new"))
+    # A new sibling is fetched once and stays untouched during the edits.
+    populate(2)
+    [sibling] = content()
+    known[sibling["root_id"]] = sibling["source_revision"]
+    for edit in edits:
+        populate(2, **edit)
+        [change] = content()
+        assert change["root_id"] == root and len(calls) == lists + read
+        known[root] = change["source_revision"]
+
+
+def test_resume_past_request_limit(folder):
+    provider, populate, source, known, calls, _ = folder
+    count = _http.MAX_PAGES + 1
+    populate(count)
+    cursor = None
+
+    def sync():
+        nonlocal cursor
+        for batch in source().content(cursor):
+            cursor = batch.cursor
+            known.update(
+                zip(
+                    batch.changes["root_id"].to_pylist(),
+                    batch.changes["source_revision"].to_pylist(),
+                    strict=True,
+                )
+            )
+
+    # Graph needs a metadata check after every download, so it takes three runs.
+    for _ in range(2 if provider in ("onedrive", "sharepoint") else 1):
+        before = len(known)
+        with pytest.raises(ValueError, match="invalid_page"):
+            sync()
+        assert len(calls) == _http.MAX_PAGES and before < len(known) < count
+    sync()
+    assert len(known) == count
+    listing = list(source().listing(None))
+    assert listing[-1].complete and sum(len(batch.root_ids) for batch in listing) == count
+    assert not any(isinstance(call, tuple) for call in calls)
+
+    if provider == "box":
+        # No content row can carry progress until after 10,000 whitespace files.
+        known.clear()
+        cursor = None
+        populate(count, blank=range(1, count))
+        with pytest.raises(ValueError, match="invalid_page"):
+            sync()
+        assert not known and cursor and len(cursor.encode()) <= MAX_CURSOR_BYTES
+        sync()
+        last = f"box:42:{count}"
+        assert set(known) == {last}
+        sync()
+        assert not any(isinstance(call, tuple) for call in calls)
+        # One formerly blank file gains text. The last file disappears.
+        populate(count - 1, version="8", blank=range(2, count))
+        rows = [r for batch in source().content(cursor) for r in batch.changes.to_pylist()]
+        assert [(r["op"], r["root_id"]) for r in rows] == [
+            ("upsert", "box:42:1"),
+            ("delete", last),
+        ]
+        assert calls.count("/2.0/folders/42/items") == 20
+
+
+@pytest.mark.parametrize(
+    ("folder", "case"),
+    [("box", case) for case in ("changed", "mixed", "quarantined", "slow", "blank-only", "full")]
+    + [
+        ("onedrive", "blocked"),
+        ("sharepoint", "blocked"),
+        ("onedrive", "refused"),
+        ("onedrive", "many-refused"),
+        ("onedrive", "replay-limit"),
+        ("box", "replay-timeout"),
+    ],
+    indirect=["folder"],
+)
+def test_resume_without_indexed_text(folder, case, monkeypatch):
+    provider, populate, source, known, calls, denied = folder
+    count = _http.MAX_PAGES + 1
+    cursor = None
+    quarantined = []
+    refused = set()
+
+    def sync():
+        nonlocal cursor
+        for batch in source().content(cursor):
+            cursor = batch.cursor
+            assert len(cursor.encode()) <= MAX_CURSOR_BYTES
+            for row in batch.changes.to_pylist():
+                root = row["root_id"]
+                if row["op"] == "delete":
+                    del known[root]
+                elif row["source_revision"].startswith("invalid:"):
+                    quarantined.append(root)
+                elif root not in refused:
+                    # A writer-side embedding refusal leaves no durable revision.
+                    known[root] = row["source_revision"]
+
+    if case == "blocked":
+        populate(count, blocked=count - 1)
+        with pytest.raises(ValueError, match="invalid_page"):
+            sync()
+        assert len(calls) == _http.MAX_PAGES and not known
+        sync()
+        assert len(quarantined) == len(set(quarantined)) == count - 1
+        assert len(known) == 1 and ("download", str(count)) in calls
+        sync()
+        assert len(calls) == 11 + 3 * (provider == "sharepoint")
+    elif case == "full":
+        populate(257)
+        sync()
+        prior = range(1, 257)
+        populate(257, version="8", other_version="8", bad=prior)
+        denied.add("257")
+        with pytest.raises(ValueError, match="http_failure"):
+            sync()
+        assert len(quarantined) == 256
+        denied.clear()
+        sync()
+        assert len(quarantined) == 256
+        assert [c for c in calls if isinstance(c, tuple)] == [("download", "257")]
+    elif case in ("refused", "many-refused"):
+        many = case == "many-refused"
+        count = count if many else 6001
+        files = range(5, 134) if many else [5]
+        refused.update(f"onedrive:b!docs:{n}" for n in files)
+        populate(count, blank=set(range(1, count)) - set(files))
+        if many:
+            known["onedrive:b!docs:5"] = "old"
+            with pytest.raises(ValueError, match="invalid_page"):
+                sync()
+        with pytest.raises(ValueError, match="invalid_page"):
+            sync()
+        sync()
+        assert f"onedrive:b!docs:{count}" in known
+        if many:
+            assert known["onedrive:b!docs:5"] == "old"
+        sync()
+        assert [c for c in calls if isinstance(c, tuple)] == [("download", str(n)) for n in files]
+    elif case in ("replay-limit", "replay-timeout"):
+        slow = case == "replay-timeout"
+        n = 600 if slow else 5100
+        # Fit the mandatory checkpoint but drop the optional readable mask.
+        monkeypatch.setattr(_delegated, "MAX_CURSOR_BYTES", 160 if slow else 900)
+        bad = [*range(1, n), n + 1]
+        root = f"box:42:{n}" if slow else f"onedrive:b!docs:{n}"
+        refused.add(root)
+        populate(n + 1, bad=bad)
+        if not slow:
+            with pytest.raises(ValueError, match="invalid_page"):
+                sync()
+        sync()
+        assert not known and len(quarantined) == n
+        refused.clear()
+        # Extend the group while recovering the refused text, with the
+        # optional mask still missing. Only a new quarantine changes the IDs.
+        if slow:
+            populate(n + 3, bad=[*bad, n + 3])
+            monkeypatch.setattr(_snapshot, "monotonic", lambda: len(calls) * 0.2)
+            batches = source().content(cursor)
+            batch = next(batches)
+            batches.close()
+            assert not batch.changes.num_rows and 60 <= len(calls) * 0.2 < 75
+            cursor = batch.cursor
+        else:
+            populate(n + 2, bad=bad, blank=[n + 2])
+            with pytest.raises(ValueError, match="invalid_page"):
+                sync()
+            assert len(calls) == _http.MAX_PAGES
+        sync()
+        assert root in known and ("download", "1") not in calls
+        assert len(quarantined) == n + slow
+        if slow:
+            assert f"box:42:{n + 2}" in known and len(calls) * 0.2 < 75
+        sync()
+        assert not any(isinstance(call, tuple) for call in calls)
+    elif case == "changed":
+        # The first run's pending documents all turn blank before commit.
+        populate(count)
+        with pytest.raises(ValueError, match="invalid_page"):
+            sync()
+        pending = len(known)
+        populate(count, version="8", other_version="8", blank=range(1, pending + 1))
+        for _ in range(2):
+            with pytest.raises(ValueError, match="invalid_page"):
+                sync()
+            assert "box:42:1" in known
+        sync()
+        assert len(known) == count - pending and "box:42:1" not in known
+        assert calls.count("/2.0/folders/42/items") == 22
+        populate(count, version="7", other_version="8", blank=range(2, pending + 1))
+        sync()
+        assert "box:42:1" in known
+    elif case == "mixed":
+        bad = [1, *range(90, count, 100)]
+        populate(count, blank=range(1, count), bad=bad)
+        with pytest.raises(ValueError, match="invalid_page"):
+            sync()
+        sync()
+        assert quarantined == [f"box:42:{n}" for n in bad]
+        assert set(known) == {f"box:42:{count}"}
+        populate(count, version="8", blank=range(2, count), bad=bad[1:])
+        sync()
+        assert "box:42:1" in known
+    elif case == "quarantined":
+        # A bad replacement keeps the last published text. A blank one
+        # still needs a second read, even in the same checkpoint block.
+        bad = range(1, 9990)
+        prior = {f"box:42:{n}": "old" for n in bad}
+        known.update(prior)
+        known["box:42:9990"] = "old"
+        populate(count, version="8", other_version="8", blank=range(1, 9991), bad=bad)
+        with pytest.raises(ValueError, match="invalid_page"):
+            sync()
+        sync()
+        assert quarantined == list(prior)
+        assert len(known) == count - 1 and prior.items() <= known.items()
+        assert "box:42:9990" not in known and calls.count(("download", "9990")) == 1
+        sync()
+        assert len(calls) == 11 and quarantined == list(prior)
+        populate(count, version="7", other_version="8", blank=range(2, 9991), bad=bad[1:])
+        sync()
+        assert known["box:42:1"] != "old"
+        assert quarantined == list(prior)
+    elif case == "slow":
+        # One block alone takes longer than the 75-second worker deadline.
+        populate(600, blank=range(1, 601))
+        monkeypatch.setattr(_snapshot, "monotonic", lambda: len(calls) * 0.2)
+        batches = source().content(None)
+        batch = next(batches)
+        assert not batch.changes.num_rows and 60 <= len(calls) * 0.2 < 75
+        batches.close()
+        cursor = batch.cursor
+        sync()
+        assert ("download", "1") not in calls and len(calls) * 0.2 < 75
+        # Each walk fits in 75 seconds on its own, but not together.
+        monkeypatch.setattr(_snapshot, "monotonic", lambda: len(calls) * 0.05)
+        populate(900, blank=range(1, 901))
+        known.update({f"box:42:{n}": "old" for n in range(1, 901)})
+        batches = source().content(None)
+        batch = next(batches)
+        assert not batch.changes.num_rows and len(calls) * 0.05 < 75
+        batches.close()
+        cursor = batch.cursor
+        sync()
+        assert not known and calls.count(("download", "1")) == 1
+    else:
+        populate(1, blank=[1])
+        sync()
+        first = cursor
+        populate(2, blank=[1, 2])
+        sync()
+        assert cursor and cursor != first and not known
+        sync()
+        assert len(calls) == 1

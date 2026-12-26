@@ -50,6 +50,9 @@ pub struct SearchHit {
     /// Revision token of the record.
     pub revision: String,
     pub source_uri: String,
+    /// Direct link to this record, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_uri: Option<String>,
     pub source_type: String,
     pub title: Option<String>,
     pub author: Option<String>,
@@ -83,6 +86,9 @@ pub struct Excerpt {
     pub text: String,
     pub start: u32,
     pub end: u32,
+    /// True only when the excerpt shows the beginning and the record continues. No word of the query that found this hit matched the record text after analysis.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub head_only: bool,
     /// `[start, end)` ranges of the tokens that match the query, with `fields.highlights`; offsets as `start` and `end`, at most `MAX_HIGHLIGHTS`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
@@ -131,6 +137,9 @@ pub struct FetchedDocument {
 pub struct FetchedRecord {
     pub record_id: String,
     pub revision: String,
+    /// Direct link to this record, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_uri: Option<String>,
     pub text: String,
 }
 

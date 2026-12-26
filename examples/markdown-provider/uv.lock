@@ -38,6 +38,7 @@ requires-dist = [
     { name = "botocore", marker = "extra == 's3'", specifier = ">=1.35,<2" },
     { name = "defusedxml", marker = "extra == 'documents'", specifier = ">=0.7,<1" },
     { name = "google-auth", marker = "extra == 'google-drive'", specifier = ">=2.40,<3" },
+    { name = "idna", marker = "extra == 'jsonl'", specifier = ">=3.10,<4" },
     { name = "jsonschema", marker = "extra == 'testkit'", specifier = ">=4.23,<5" },
     { name = "openpyxl", marker = "extra == 'documents'", specifier = ">=3.1,<4" },
     { name = "openpyxl", marker = "extra == 'google-drive'", specifier = ">=3.1,<4" },
@@ -100,7 +101,7 @@ requires-dist = [
     { name = "requests", marker = "extra == 'zulip'", specifier = ">=2.32,<3" },
     { name = "smbprotocol", marker = "extra == 'smb'", specifier = ">=1.15,<2" },
 ]
-provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "airtable", "asana", "azure-blob", "azure-devops", "bitbucket", "bookstack", "box", "clickup", "coda", "confluence", "confluence-dc", "discord", "discourse", "dropbox", "dynamics-365", "gcs", "gitbook", "gitlab", "gmail", "google-calendar", "google-chat", "guru", "hubspot", "imap", "intercom", "linear", "mediawiki", "miro", "monday", "nextcloud", "onedrive", "onenote", "outline", "postgresql", "outlook", "outlook-calendar", "rss", "s3", "salesforce", "servicenow", "sharepoint", "smb", "snowflake", "teams", "trello", "web", "youtrack", "zendesk", "zoom", "zulip"]
+provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "jsonl", "airtable", "asana", "azure-blob", "azure-devops", "bitbucket", "bookstack", "box", "clickup", "coda", "confluence", "confluence-dc", "discord", "discourse", "dropbox", "dynamics-365", "gcs", "gitbook", "gitlab", "gmail", "google-calendar", "google-chat", "guru", "hubspot", "imap", "intercom", "linear", "mediawiki", "miro", "monday", "nextcloud", "onedrive", "onenote", "outline", "postgresql", "outlook", "outlook-calendar", "rss", "s3", "salesforce", "servicenow", "sharepoint", "smb", "snowflake", "teams", "trello", "web", "youtrack", "zendesk", "zoom", "zulip"]
 
 [package.metadata.requires-dev]
 dev = [

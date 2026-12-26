@@ -1,0 +1,40 @@
+# Compare the two-page board scan and its provider requests on complete answers.
+storage = ["local"]
+
+[fixture]
+documents = 0
+publish = false
+env = { FYRR_TEST_MIRO = "synthetic" }
+
+[fixture.fake]
+script = "test_miro.py"
+request_log = true
+source = """
+[[sources]]
+id = "board"
+type = "miro"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+api_endpoint = "{endpoint}"
+access_token = { env = "FYRR_TEST_MIRO" }
+[sources.scope]
+board_id = "abc="
+"""
+
+[[step]]
+name = "read the board"
+run = ["writer", "sync", "board", "--kind", "content"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "publish the note"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "check the unchanged board"
+run = ["writer", "sync", "board", "--kind", "content"]
+want = 0

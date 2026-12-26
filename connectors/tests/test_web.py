@@ -554,7 +554,7 @@ def test_public_revisions(site):
 
 def test_sitemap_snapshots(site, monkeypatch):
     _, replies, calls, origin = site
-    index, child = "/index.xml", "/docs/map.xml.gz"
+    index, child = "/index.xml", "/docs/map.xml.gz?page=1"
     escaped = "/docs/%C4%8Das%20dnes"
     root = "web:/docs/čas dnes"
     html = {"Content-Type": "text/html"}
@@ -625,7 +625,7 @@ def test_sitemap_snapshots(site, monkeypatch):
     replies["/docs/gone"] = (410, b"", {})
     del replies["/docs/missing"]
     # An unreadable new entry cannot cancel direct evidence of removal.
-    replies["/docs/pdf"] = 200, b"pdf", {"Content-Type": "application/pdf"}
+    replies["/docs/pdf"] = 403, b"", {}
     for body, headers in (
         (b'<meta name="robots" content="noindex">', html),
         (b"page", {**html, "X-Robots-Tag": "noindex"}),
@@ -634,7 +634,15 @@ def test_sitemap_snapshots(site, monkeypatch):
         replies[child] = sitemap("old", "pdf", "gone", "missing", "removed")
         rows = [r for b in scan().content(cursor) for r in b.changes.to_pylist()]
         assert {r["root_id"] for r in rows if r["op"] == "delete"} == known.keys() - {root}
+    # A page that answered without readable text hides no redirect: what is not listed is gone.
+    replies[child] = sitemap("old", "pdf")
+    for body, headers in ((b"pdf", {"Content-Type": "application/pdf"}), (b"\0", html)):
+        replies["/docs/pdf"] = 200, body, headers
+        rows = [r for b in scan().content(cursor) for r in b.changes.to_pylist()]
+        assert {r["root_id"] for r in rows if r["op"] == "delete"} == known.keys() - {root}
+        assert next(scan().listing(None)).complete
     calls.clear()
+    downloads.clear()
     replies[child] = sitemap("old", "new", "gone", "missing")
     sync()
     assert set(known) == {root, "web:/docs/new"}
@@ -699,6 +707,66 @@ def test_sitemap_snapshots(site, monkeypatch):
         replies[child] = sitemap("old", "new")
         assert next(scan().listing(None)).root_ids == ["web:/docs/new", "web:/docs/old"]
         replies[child] = sitemap("old")
+
+    # Rules match the query however either side spells it, and an escaped delimiter is no delimiter.
+    replies["/docs/old"] = 200, b"old", html
+    listed = replies[index][1]
+    for rule, query, refused in (
+        ("č", "%c4%8d", True),
+        ("a?b", "a?b", True),
+        ("a?b", "a%3Fb", False),
+        ("a?b", "a-b", False),
+        ("a%2Fb", "a%252Fb", False),
+        ("", "č%", False),
+    ):
+        replies["/robots.txt"] = 200, f"User-agent: *\nDisallow: /*?page={rule}$".encode(), {}
+        replies[index] = 200, listed.replace(b"?page=1", f"?page={query}".encode()), {}
+        sent = child.replace("1", query.replace("č%", "%C4%8D%25"))
+        replies[sent] = replies[child]
+        calls.clear()
+        if refused:
+            with pytest.raises(ValueError, match="web_sitemap_invalid"):
+                next(scan().content(cursor))
+            assert [p for p, _, _ in calls] == ["/robots.txt", index]
+        else:
+            list(scan().content(cursor))
+            assert sent in [p for p, _, _ in calls]
+
+
+def test_page_found_only_by_the_confirming_walk_is_read_again(site, monkeypatch):
+    _, replies, _, origin = site
+    now = 1767225600
+    monkeypatch.setattr(time, "time", lambda: now)
+    html = {"Content-Type": "text/html"}
+    entries = "".join(f"<url><loc>{origin}/{name}</loc></url>" for name in ("news", "alias"))
+    replies["/map"] = 200, f"<urlset>{entries}</urlset>".encode(), {}
+    replies["/news"] = 200, b"news", html
+    replies["/alias"] = redirect = 302, b"", {"Location": "/target"}
+    known, cursor, text = {}, None, b"first"
+    # The server compares only dates, and the edit is older than the scan that missed it.
+    replies["/target"] = lambda headers: (
+        (304, b"", {}) if "If-Modified-Since" in headers else (200, text, html)
+    )
+
+    def sync():
+        nonlocal cursor
+        texts = {}
+        for batch in _source(origin, {"sitemap": "/map", "prefixes": ["/"]}, known).content(cursor):
+            cursor = batch.cursor
+            for row in batch.changes.to_pylist():
+                assert row["op"] == "upsert"
+                texts[row["root_id"]] = row["sections"][0]["text"]
+                if texts[row["root_id"]] != "\0":
+                    known[row["root_id"]] = row["source_revision"]
+        return texts
+
+    assert sync() == {"web:/news": "/news\n\nnews", "web:/target": "/target\n\nfirst"}
+    now, text = now + 3600, b"edited"
+    replies["/alias"] = [(200, b"pdf", {"Content-Type": "application/pdf"}), redirect]
+    assert sync() == {"web:/alias": "\0"}
+    now += 3600
+    replies["/alias"] = redirect
+    assert sync() == {"web:/target": "/target\n\nedited"}
 
 
 @pytest.mark.parametrize(

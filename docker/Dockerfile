@@ -70,7 +70,8 @@ COPY LICENSE NOTICE /usr/share/doc/fyrr/
 # distroless :nonroot runs as uid 65532.
 USER 65532:65532
 LABEL org.opencontainers.image.source="https://github.com/fyrr-ai/fyrr" \
-      org.opencontainers.image.licenses="Apache-2.0"
+      org.opencontainers.image.licenses="Apache-2.0" \
+      io.modelcontextprotocol.server.name="io.github.fyrr-ai/fyrr"
 ENTRYPOINT ["/usr/local/bin/fyrr"]
 CMD ["--help"]
 
@@ -90,6 +91,7 @@ COPY docker/fyrr-entrypoint /usr/local/bin/fyrr-entrypoint
 USER 10001:10001
 WORKDIR /home/fyrr
 LABEL org.opencontainers.image.source="https://github.com/fyrr-ai/fyrr" \
-      org.opencontainers.image.licenses="Apache-2.0"
+      org.opencontainers.image.licenses="Apache-2.0" \
+      io.modelcontextprotocol.server.name="io.github.fyrr-ai/fyrr"
 ENTRYPOINT ["/usr/local/bin/fyrr-entrypoint"]
 CMD ["--help"]

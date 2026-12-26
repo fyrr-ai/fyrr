@@ -3,10 +3,11 @@
 > **In short**
 >
 > - A connector copies documents, and who may read them, from one service into
->   fyrr. There are 57 of them, listed [below](#all-connectors).
+>   fyrr. There are 58 of them, listed [below](#all-connectors).
 > - To add one, install it, give it a read-only credential, describe it in
 >   `fyrr.toml`, then sync and commit.
-> - Your service is not here? [Write a provider](authoring.md) in Python.
+> - For other services, [import a JSON Lines file](jsonl.md) (needs v0.3.0) or
+>   [write a provider](authoring.md) in Python.
 
 ## Add a source
 
@@ -24,7 +25,8 @@ project. The steps are the same for every connector.
    Name every extra you need in one command, because uv removes the others. The
    contributors' `scripts/doctor` removes them too. With a downloaded binary,
    [install the wheel](../deployment.md#downloadable-binaries) instead. The `fyrr`
-   image already has every connector, and `local-files` needs no extra.
+   image already has every connector. For JSON Lines, use the `jsonl` extra.
+   `local-files` needs no extra.
 
 2. **Create a credential** at the service that can only read. Put it into the
    writer's environment. The configuration names the variable, never the value:
@@ -111,16 +113,17 @@ supports `fixed`.
 | Connector | `type` | Reads | Rights with `sync` | Tested |
 | --- | --- | --- | --- | --- |
 | [Azure Blob Storage](azure-blob.md) | `azure-blob` | Files under one container prefix | Profiles | Simulated |
-| [Box](box.md) | `box` | Files in one folder | Profiles | Daily |
+| [Box](box.md) | `box` | Files in a folder or tree | Profiles | Daily |
 | [Dropbox](dropbox.md) | `dropbox` | Files in one folder | Profiles | Simulated |
 | [Google Cloud Storage](gcs.md) | `gcs` | Files under one bucket prefix | Profiles | Simulated |
 | [Google Drive](google-drive.md) | `google-drive` | Docs, Sheets, Slides and uploaded files | Imported | Simulated |
+| [JSON Lines](jsonl.md) (needs v0.3.0) | `jsonl` | One file of exported documents | Fixed readers only | Local file tests |
 | [Local files](local-files.md) | `local-files` | Files in directories on the writer's host | Linux accounts you list | Daily |
 | [Nextcloud](nextcloud.md) | `nextcloud` | Files in one folder | Profiles | Daily |
 | [OneDrive](onedrive.md) | `onedrive` | Files in one folder | Profiles | Simulated |
 | [S3](s3.md) | `s3` | Files under one bucket prefix | Profiles | Reads daily, on a compatible server |
 | [SharePoint](sharepoint.md) | `sharepoint` | Pages of one site, and a library folder | Profiles | Simulated |
-| [SMB](smb.md) | `smb` | Files in one folder of an encrypted share | Profiles | Daily |
+| [SMB](smb.md) | `smb` | Files in a folder or tree on an encrypted share | Profiles | Daily |
 
 ### Documents and wikis
 

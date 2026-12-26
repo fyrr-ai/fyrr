@@ -43,7 +43,11 @@ search result opens the board at that item.
 | --- | --- |
 | `source_type` | The kind of item, such as `miro-sticky-note` |
 | `project` | The board ID |
-| `updated_at` | When the item last changed |
+| `updated_at` | When the item last changed, if Miro supplies it |
+
+With v0.3.0, an item without `data` or a sticky note without `content` goes
+into quarantine. The scan continues and retries the item on the next run.
+If a whole page lacks `data`, the scan fails because the list may be incomplete.
 
 ## Limits
 

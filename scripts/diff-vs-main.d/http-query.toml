@@ -136,6 +136,15 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200
 snapshot = false
 
 [[step]]
+name = "excerpts from similar spellings"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "documnt", retrieval = "lexical", query_fuzziness = 1, limit = 2, output = "excerpt", excerpt_chars = 12, consistency = "strong", deadline_ms = 120000 } }
+snapshot = false
+
+[[expect]]
+match = '^excerpts from similar spellings \| answer\.hits: (\[\{.*?"excerpt": \{"end": \d+, )(.*?"excerpt": \{"end": \d+, )(.*\}\]) -> \1"head_only": true, \2"head_only": true, \3$'
+why = "Both hits match only by spelling. The excerpts show the start of the text."
+
+[[step]]
 name = "list the second of the readable documents"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { order_by = [{ field = "root_id", direction = "desc" }], offset = 1, limit = 1, output = "metadata", deadline_ms = 120000 } }
 snapshot = false

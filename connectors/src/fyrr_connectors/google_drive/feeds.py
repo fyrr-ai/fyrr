@@ -1,6 +1,9 @@
 """Feeds: what is read as whom, where each feed stands, and what is in scope.
 
-A feed is one user's Drive (`u:<digest of the address>`, only the files that user owns) or one
+A fixed source without owners follows the service account's own changes
+and each joined drive's changes. Its own feed includes direct shares from
+drives it has not joined. Otherwise a feed is
+one user's Drive (`u:<digest of the address>`, only the files that user owns) or one
 shared drive (`d:<id>`, read through one member), so every file belongs to
 exactly one feed. With `scope.shared_with_me` a user's feed also takes the
 files of other owners, unless that owner's own feed reports them; such a file
@@ -55,7 +58,7 @@ def rank(drive: dict[str, Any]) -> int:
 @dataclass(frozen=True)
 class Feed:
     key: str
-    #: The user the feed is read as.
+    #: The user the feed is read as. Empty for the service account itself.
     subject: str
     drive_id: str | None = None
     #: The shared drive's name, used as the source project.
@@ -66,6 +69,9 @@ class Feed:
     #: `peers`: users whose own feed takes the files they own.
     shared: bool = False
     peers: frozenset[str] = frozenset()
+    #: Direct shares may come from drives the service account is not a member of.
+    shared_drives: frozenset[str] = frozenset()
+    joined_drives: frozenset[str] = frozenset()
     #: Of a shared drive under `sync`: its first user with the highest `rank`,
     #: and that rank.
     editor: str = ""
@@ -85,8 +91,10 @@ class Feed:
         """Whether this feed reports `file`."""
         if self.drive_id is not None:
             return file.get("driveId") == self.drive_id
-        if file.get("driveId"):
-            return False
+        if drive := file.get("driveId"):
+            return drive not in self.joined_drives and (
+                ALL_DRIVES in self.shared_drives or drive in self.shared_drives
+            )
         if file.get("ownedByMe"):
             return self.owned
         owners = {str(owner.get("emailAddress", "")).lower() for owner in file.get("owners", [])}
@@ -94,7 +102,12 @@ class Feed:
 
     def corpus(self) -> dict[str, Any]:
         if self.drive_id is None:
-            return {"corpora": "user"}
+            params = {"corpora": "user"}
+            if self.shared_drives:
+                params.update(
+                    corpora="allDrives", includeItemsFromAllDrives="true", supportsAllDrives="true"
+                )
+            return params
         return {
             "corpora": "drive",
             "driveId": self.drive_id,
@@ -240,6 +253,8 @@ def discover(
     """The feeds of the scope, in a stable order. A shared drive is read
     through the first user who lists it."""
     users = sorted({user.strip().lower() for user in users})
+    if "" in users:
+        raise ValueError("google_drive_listing_invalid")
     feeds = [
         Feed(
             key=f"u:{_digest(user)}",
@@ -251,6 +266,9 @@ def discover(
         for user in users
         if scope.my_drive or scope.shared_with_me
     ]
+    service_account = client.service_account_email if not sync and not users else None
+    if service_account:
+        users = [""]
     wanted = set(scope.shared_drives)
     drives: dict[str, Feed] = {}
     fields = f"id,name,{CAPABILITIES}" if sync else "id,name"
@@ -258,7 +276,7 @@ def discover(
         pages = client.pages(
             user, "drives", pageSize=PAGE_SIZE, fields=f"nextPageToken,drives({fields})"
         )
-        for page in _available(pages, f"u:{_digest(user)}", refused):
+        for page in _available(pages, f"u:{_digest(user)}", None if service_account else refused):
             for drive in page.get("drives", []):
                 if ALL_DRIVES in wanted or drive["id"] in wanted:
                     feed = drives.setdefault(
@@ -272,18 +290,33 @@ def discover(
                     )
                     if rank(drive) > feed.rank:
                         drives[drive["id"]] = replace(feed, editor=user, rank=rank(drive))
+    if service_account:
+        feeds.append(
+            Feed(
+                key=f"u:{_digest(service_account)}",
+                subject="",
+                owned=False,
+                shared=scope.my_drive or scope.shared_with_me,
+                shared_drives=frozenset(wanted),
+                joined_drives=frozenset(drives),
+            )
+        )
     return feeds + [drives[drive_id] for drive_id in sorted(drives)]
 
 
 def _query(feed: Feed, mime_types: Iterable[str], parent: str | None = None) -> str:
     kinds = " or ".join(f"mimeType = '{mime}'" for mime in sorted(mime_types))
+    if not feed.subject and feed.drive_id is None and parent is None:
+        # Outside joined drives only the shared folder itself may be listed.
+        kinds += f" or (mimeType = '{FOLDER}' and sharedWithMe)"
     clauses = ["trashed = false", f"({kinds})"]
     if parent is not None:
         clauses.append(f"'{parent}' in parents")
-    elif feed.drive_id is None and not feed.shared:
-        clauses.append("'me' in owners")
-    elif feed.drive_id is None and not feed.owned:
-        clauses.append("not 'me' in owners")
+    elif feed.drive_id is None and feed.subject:
+        if not feed.shared:
+            clauses.append("'me' in owners")
+        elif not feed.owned:
+            clauses.append("not 'me' in owners")
     return " and ".join(clauses)
 
 
@@ -390,6 +423,7 @@ def pages(
     A feed without a token is listed in full first. A bare `removed` entry is
     left to the full-ID listing: it cannot be told from one user losing
     access or from a move between feeds."""
+    drive_field = "driveId," if feed.joined_drives else ""
     relisted = False
     while True:
         if feed.key not in cursor.feeds:
@@ -402,9 +436,11 @@ def pages(
                 pageSize=PAGE_SIZE,
                 includeRemoved="true",
                 supportsAllDrives="true",
-                includeItemsFromAllDrives="true" if feed.drive_id else "false",
+                includeItemsFromAllDrives="true"
+                if feed.drive_id or feed.shared_drives
+                else "false",
                 fields="nextPageToken,newStartPageToken,"
-                f"changes(removed,changeType,fileId,file({fields}))",
+                f"changes(removed,changeType,{drive_field}fileId,file({fields}))",
                 **({"driveId": feed.drive_id} if feed.drive_id else {}),
             ):
                 following = body.get("nextPageToken")
@@ -419,6 +455,16 @@ def pages(
                         raise ValueError("google_drive_listing_invalid")
                     kind = change.get("changeType", "file")
                     if kind == "drive" and "file" not in change and "fileId" not in change:
+                        # Rejoining can restore files removed by reconciliation
+                        # without any file changes in the drive's own log.
+                        if feed.joined_drives and change.get("driveId") in feed.joined_drives:
+                            key = f"d:{change['driveId']}"
+                            # Keep pending changes, including trash omitted by the listing.
+                            if key in cursor.feeds:
+                                cursor.starts[key] = cursor.feeds.pop(key)
+                            if cursor.listing and cursor.listing[0] == key:
+                                cursor.starts[key] = cursor.listing[1]
+                                cursor.listing = None
                         continue
                     if kind != "file":
                         raise ValueError("google_drive_listing_invalid")

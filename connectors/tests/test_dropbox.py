@@ -176,7 +176,7 @@ def test_optional_documents(dropbox, monkeypatch):
     entry.update(file("Notes.DOCX"), size=len(download["data"]))
     with monkeypatch.context() as patch:
         patch.setattr(sys, "executable", "/bin/false")
-        with pytest.raises(ValueError, match="document_worker_failed"):
+        with pytest.raises(RuntimeError, match="document_worker_failed"):
             run(documents=True)
     assert not run("reconcile", documents=True)["root_ids"]
 

@@ -81,7 +81,19 @@ pub(crate) fn format_search_hit(rank: usize, hit: &SearchHit) -> String {
     if let Some(query_index) = hit.query_index {
         let _ = write!(out, ", q={query_index}");
     }
+    if hit
+        .excerpt
+        .as_ref()
+        .is_some_and(|excerpt| excerpt.head_only)
+    {
+        out.push_str(", start of text, no matching words");
+    }
     out.push(')');
+    let _ = write!(
+        out,
+        "\n{}",
+        hit.record_uri.as_deref().unwrap_or(&hit.source_uri)
+    );
 
     let body = hit
         .content
@@ -205,10 +217,8 @@ fn format_fetched_document(out: &mut String, doc: &FetchedDocument) {
         );
     }
     for record in &doc.records {
-        if !record.text.is_empty() {
-            out.push_str("\n\n");
-            out.push_str(&record.text);
-        }
+        let uri = record.record_uri.as_deref().unwrap_or(&doc.source_uri);
+        let _ = write!(out, "\n\n{uri}\n{}", record.text);
     }
 }
 
@@ -339,6 +349,7 @@ mod tests {
                 .into(),
             revision: "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
                 .into(),
+            record_uri: None,
             source_uri: format!("file:///notes/{root}"),
             source_type: "local-files".into(),
             title: title.map(str::to_owned),
@@ -356,6 +367,7 @@ mod tests {
                 text: text.into(),
                 start: 0,
                 end: u32::try_from(text.chars().count()).unwrap(),
+                head_only: false,
                 highlights: None,
             }),
             content: None,
@@ -398,8 +410,8 @@ mod tests {
         assert_eq!(result.is_error, Some(false));
         assert!(result.structured_content.is_none());
         let text = result.content[0].as_text().unwrap().text.as_str();
-        assert!(text.contains("[1] docs/storage-costs.md | Storage request costs | 2026-12-18 (source=notes)\nAn object store bills every request."));
-        assert!(text.contains("[2] čtení/průkaz.md | Průvodce zálohou | 2026-12-18 (source=notes, author=Eva, labels=ops,backup, q=1)\nObnova dat."));
+        assert!(text.contains("[1] docs/storage-costs.md | Storage request costs | 2026-12-18 (source=notes)\nfile:///notes/docs/storage-costs.md\nAn object store bills every request."));
+        assert!(text.contains("[2] čtení/průkaz.md | Průvodce zálohou | 2026-12-18 (source=notes, author=Eva, labels=ops,backup, q=1)\nfile:///notes/čtení/průkaz.md\nObnova dat."));
         assert!(text.contains(
             "truncated: hits_dropped=2, text_dropped=1; degraded: dense; stale_version: true"
         ));
@@ -441,6 +453,7 @@ mod tests {
                 records: vec![FetchedRecord {
                     record_id: "r0".into(),
                     revision: "rev1".into(),
+                    record_uri: None,
                     text: "Hello world.".into(),
                 }],
             }],

@@ -3,12 +3,14 @@
 import hashlib
 import sys
 from dataclasses import asdict
+from http.client import HTTPMessage
 from itertools import product
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from documents import pdf, word
-from fake_http import JsonHandler, Serving, WorldAdapter
+from fake_http import Answer, JsonHandler, Serving, WorldAdapter
+from file_scans import check_quarantine, only_quarantined
 
 from fyrr_connectors import _http, _snapshot, runtime, testkit
 from fyrr_connectors.config import ConfigError
@@ -44,7 +46,7 @@ LAST = (
 
 
 def _serve(calls):
-    replies = {
+    replies: dict[str | tuple[str, str], Answer] = {
         LIST: (200, FIRST.encode(), {}),
         NEXT: (200, LAST.encode(), {}),
         GET: (200, BODY, {"ETag": '"abc-2"'}),
@@ -52,8 +54,12 @@ def _serve(calls):
 
     class Handler(JsonHandler):
         def do_POST(self):
-            assert self.path == "/fake/replace"
             self.read_body()
+            if self.path == "/fake/request_log":
+                paths = [path for path, _ in calls]
+                calls.clear()
+                return self.send_json(200, {"result": paths})
+            assert self.path == "/fake/replace"
             replies[GET] = (200, b"x" * len(BODY), {"ETag": '"abc-2"'})
             self.send_json(200, {"result": True})
 
@@ -69,7 +75,7 @@ def _serve(calls):
 def s3(monkeypatch):
     for name in ("KEY", "SECRET", "TOKEN"):
         monkeypatch.setenv("FYRR_TEST_S3_" + name, "synthetic-" + name)
-    calls = []
+    calls: list[tuple[str, HTTPMessage]] = []
     server, replies = _serve(calls)
     with server:
         settings = {**SETTINGS, "api_endpoint": server.endpoint}
@@ -230,16 +236,16 @@ def test_incomplete_download(s3, reply):
 
 
 def test_quarantine(s3):
-    run, replies, calls, _ = s3
+    _, replies, calls, settings = s3
     replies[GET] = (200, b"\xff" * len(BODY), {"ETag": '"abc-2"'})
-    [invalid] = run()["changes"]
+    invalid = only_quarantined("s3", settings, SCOPE)
     assert invalid["sections"] == [{"text": "\0"}]
     large = LAST.replace(
         f"<Size>{len(BODY)}", f"<Size>{testkit.DEFAULT_LIMITS.document_max_bytes + 1}"
     )
     replies[NEXT] = (200, large.encode(), {})
     calls.clear()
-    [oversized] = run()["changes"]
+    oversized = only_quarantined("s3", settings, SCOPE)
     assert oversized["sections"] == invalid["sections"]
     assert oversized["root_id"] == invalid["root_id"]
     assert [path for path, _ in calls] == [LIST, NEXT]
@@ -258,6 +264,89 @@ def test_scope_and_origin():
     for origin in ("https://user@example.com", "https://example.com/path", "https://host\n"):
         with pytest.raises(ConfigError, match="api_endpoint"):
             Settings.parse({**SETTINGS, "api_endpoint": origin})
+
+
+def test_mixed_files(s3):
+    run, replies, calls, settings = s3
+    before, after = ("/example/Team%20%2B/" + name for name in ("a.txt", "z.txt"))
+    replies[before] = replies[after] = replies[GET]
+    item = LAST[LAST.index("<Contents>") : LAST.index("</ListBucketResult>")]
+    entries = "".join(
+        item.replace("sub/Úvod #?%.MD", name)
+        for name in ("a.txt", "bad/../x.md", "sub/Úvod #?%.MD", "z.txt")
+    )
+    page = (
+        START.replace("KeyCount>1", "KeyCount>4")
+        + "<IsTruncated>false</IsTruncated>"
+        + entries
+        + "</ListBucketResult>"
+    )
+    replies[LIST] = (200, page.encode(), {})
+    good = replies[GET]
+    replies[GET] = (412, b"", {})
+    check_quarantine(
+        "s3",
+        settings,
+        SCOPE,
+        calls,
+        [LIST, before, GET, after],
+        lambda: replies.update({GET: good}),
+        lambda: replies.update({GET: (412, b"", {})}),
+    )
+    replies[GET] = (403, b"<Error><Code>AccessDenied</Code></Error>", {})
+    assert run()["changes"][2]["sections"] == [{"text": "\0"}]
+    for body in (b"", b"<Error><Code>InvalidAccessKeyId</Code></Error>"):
+        replies[GET] = (403, body, {})
+        with pytest.raises(ValueError, match="http_failure"):
+            run()
+
+
+@pytest.mark.parametrize("interrupted_full", [True, False])
+def test_failed_downloads_do_not_block_new_files(s3, interrupted_full):
+    run, replies, calls, settings = s3
+    base = "/example/Team%20%2B/"
+    blocked = [f"b{i:02}.txt" for i in range(25)]
+    names = ["a.txt", *blocked]
+    good = replies[GET]
+    replies.update(dict.fromkeys((base + name for name in names), good))
+
+    def listing():
+        item = LAST[LAST.index("<Contents>") : LAST.index("</ListBucketResult>")]
+        page = START.replace("KeyCount>1", f"KeyCount>{len(names)}")
+        page += "<IsTruncated>false</IsTruncated>"
+        page += "".join(item.replace("sub/Úvod #?%.MD", name) for name in names)
+        replies[LIST] = (200, (page + "</ListBucketResult>").encode(), {})
+
+    listing()
+    known = {row["root_id"]: row["source_revision"] for row in run()["changes"]}
+    cursor = None
+
+    def sync(*, full=False):
+        nonlocal cursor
+        calls.clear()
+        changes = []
+        for batch in _fixed(settings, known, full=full).content(None if full else cursor):
+            cursor = batch.cursor
+            changes.extend(batch.changes.to_pylist())
+        return changes
+
+    if not interrupted_full:
+        replies.update(dict.fromkeys((base + name for name in blocked), (412, b"", {})))
+        assert len(sync(full=True)) == len(blocked)
+    else:
+        # Publish one changed row before the full scan stops.
+        replies[base + "a.txt"] = (200, b"x" * len(BODY), good[2])
+    error: Answer = (400, b"<Error><Code>KMS.DisabledException</Code></Error>", {})
+    replies.update(dict.fromkeys((base + name for name in blocked), error))
+    with pytest.raises(ValueError, match="http_failure"):
+        sync(full=interrupted_full)
+    assert cursor is not None
+    names.append("z.txt")
+    replies[base + "z.txt"] = good
+    listing()
+    [added] = sync()
+    assert added["source_uri"].endswith("/z.txt")
+    assert [path for path, _ in calls] == [LIST, base + "z.txt"]
 
 
 def test_documents(s3, monkeypatch):
@@ -347,6 +436,7 @@ def test_reader_revisions(s3, monkeypatch):
         )
 
     # Permissions can run before the first content sync after an upgrade.
+    archived: Answer = (403, b"<Error><Code>InvalidObjectState</Code></Error>", {})
     legacy = "da9f4fecabb5ed29407ac87152fbf5f321d13342638f55f300b81156d45800b5"
     revisions["legacy"] = {two: legacy}
     view(primary, "abc-2")
@@ -354,6 +444,11 @@ def test_reader_revisions(s3, monkeypatch):
     assert len(grant.readers) == 2 and grant.permission_revision.startswith(
         f"fyrr:proof:v1:{legacy}:"
     )
+    replies[primary, GET] = (412, b"", {})
+    with pytest.raises(ValueError, match="s3_object_changed"):
+        next(scan("legacy").permissions(None))
+    replies[primary, GET] = archived
+    assert not next(scan("legacy").permissions(None)).documents[0].readers
     view(primary, "new")
     assert not next(scan("legacy").permissions(None)).documents[0].readers
     del revisions["legacy"]
@@ -392,12 +487,37 @@ def test_reader_revisions(s3, monkeypatch):
             replies["alice", GET] = (status, b"", headers)
             with pytest.raises(ValueError, match=error):
                 next(scan("new").permissions(None))
-    for status in (409, 412, 423, 403):
-        body = b"<Error><Code>InvalidObjectState</Code></Error>" if status == 403 else b""
-        replies["alice", GET] = (status, body, {})
+    for status in (409, 412, 423):
+        replies["alice", GET] = (status, b"", {})
         with pytest.raises(ValueError, match="s3_object_changed"):
             next(scan("new").permissions(None))
+
+    # The second object moves to archive without a new ETag. Bob loses the first.
+    for account in (primary, "alice", "bob"):
+        replies[account, GET] = archived
+    replies["bob", LIST] = (200, FIRST.encode(), {})
+    calls.clear()
+    assert not list(scan("new").content(None))
+    assert [path for path, _ in calls] == [LIST, NEXT]
+    [batch] = scan("new").permissions(None)
+    assert {d.root_id: d.readers for d in batch.documents} == {
+        one: ("usr:profile:docs:alice",),
+        two: (),
+    }
+    assert [user.id for user in next(scan("new").members(None)).users] == ["profile:docs:alice"]
+
+    del replies["bob", LIST]
+    for account in (primary, "bob"):
+        view(account, "new")
+    [batch] = scan("new").permissions(None)
+    assert {d.root_id: d.readers for d in batch.documents} == {
+        one: ("usr:profile:docs:alice", "usr:profile:docs:bob"),
+        two: ("usr:profile:docs:bob",),
+    }
     view("alice", "new")
+    replies["alice", NEXT] = archived
+    with pytest.raises(ValueError, match="s3_object_changed"):
+        next(scan("new").permissions(None))
     incomplete = LAST.replace(f"<Size>{len(BODY)}</Size>", "")
     replies["alice", NEXT] = (200, incomplete.encode(), {})
     with pytest.raises(ValueError, match="s3_page_invalid"):
@@ -454,8 +574,11 @@ def test_reader_revisions(s3, monkeypatch):
     assert not calls
 
 
-def test_resume_past_request_limit(s3, monkeypatch):
+@pytest.mark.parametrize("full", [False, True])
+def test_resume_past_request_limit(s3, monkeypatch, full):
     *_, settings = s3
+    if full:
+        monkeypatch.setattr(_http, "MAX_PAGES", 3)
     count = _http.MAX_PAGES + 1
     reads = []
     lists = []
@@ -487,12 +610,12 @@ def test_resume_past_request_limit(s3, monkeypatch):
     monkeypatch.setattr(_http, "session", lambda headers: session)
     # One slow download must reach the writer even before the batch fills.
     monkeypatch.setattr(_snapshot, "monotonic", lambda: 61 if reads else 0)
-    known = {}
+    known: dict[str, str] = {}
     cursor = None
 
-    def sync():
+    def sync(*, full=False):
         nonlocal cursor
-        for batch in _fixed(settings, known).content(cursor):
+        for batch in _fixed(settings, known, full=full).content(cursor):
             if cursor is None:
                 assert batch.changes.num_rows == len(reads) == 1
             cursor = batch.cursor
@@ -505,7 +628,7 @@ def test_resume_past_request_limit(s3, monkeypatch):
             )
 
     with pytest.raises(ValueError, match="invalid_page"):
-        sync()
+        sync(full=full)
     assert len(lists) + len(reads) == _http.MAX_PAGES
     assert len(known) == len(reads)
     sync()

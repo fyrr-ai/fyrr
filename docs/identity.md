@@ -336,6 +336,8 @@ namespace. Change the token wherever `readers` names it.
 **Lists** take `startIndex`, `count` up to 1,000, and `eq` filters on `userName` (users
 only), `displayName`, `id` or `externalId`. Sorting and bulk operations are not supported.
 With v0.3.0, you can also find users by `emails.value` or `emails[type eq "work"].value`.
+Also with v0.3.0, a name that contains `"` or `\` is found with these escaped as in JSON.
+If another name equals the text as you sent it, that one is found instead.
 To omit the member list, add `excludedAttributes=members` to a group list or a single
 group read. Other projections are not supported.
 

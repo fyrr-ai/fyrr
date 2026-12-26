@@ -32,8 +32,10 @@ struct RequestTiming {
     deadline: Instant,
     cancelled: CancellationToken,
 }
+/// The open calls of a caller and request ID. Over HTTP several clients of one
+/// caller number their requests on their own, so an ID can name more than one.
 type CancellationRegistry =
-    Arc<std::sync::Mutex<std::collections::HashMap<(String, RequestId), CancellationToken>>>;
+    Arc<std::sync::Mutex<std::collections::HashMap<(String, RequestId), Vec<CancellationToken>>>>;
 /// Stdio reserves at arrival, before SDK tasks can reorder calls. A refusal
 /// must reach the handler too, so it cannot try to admit the call a second time.
 type StdioAdmission = Option<Arc<Admitted>>;
@@ -103,13 +105,12 @@ impl Admitted {
         key: (String, RequestId),
         token: CancellationToken,
     ) -> Result<Arc<Self>> {
-        {
-            let mut active = registry.lock().map_err(|_| AuthorizationUnavailable)?;
-            let std::collections::hash_map::Entry::Vacant(entry) = active.entry(key.clone()) else {
-                return Err(InvalidArgument);
-            };
-            entry.insert(token.clone());
-        }
+        registry
+            .lock()
+            .map_err(|_| AuthorizationUnavailable)?
+            .entry(key.clone())
+            .or_default()
+            .push(token.clone());
         Ok(Arc::new(Self {
             claims,
             key,
@@ -129,9 +130,9 @@ impl Admitted {
         Self::register(registry, claims, key, token)
     }
 
-    /// HTTP MCP admission: registers the request ID first so duplicates fail
-    /// immediately and `notifications/cancelled` wakes a queued caller, then
-    /// waits in the bounded admission queue up to `MAX_ADMISSION_WAIT`.
+    /// HTTP MCP admission: registers the request ID first so
+    /// `notifications/cancelled` wakes a queued caller, then waits in the
+    /// bounded admission queue up to `MAX_ADMISSION_WAIT`.
     async fn admit_waiting(
         slots: &Arc<tokio::sync::Semaphore>,
         waiters: &Arc<tokio::sync::Semaphore>,
@@ -152,8 +153,13 @@ impl Admitted {
 impl Drop for Admitted {
     fn drop(&mut self) {
         self.token.cancel();
-        if let Ok(mut registry) = self.registry.lock() {
-            registry.remove(&self.key);
+        if let Ok(mut registry) = self.registry.lock()
+            && let Some(open) = registry.get_mut(&self.key)
+        {
+            open.retain(|token| !token.is_cancelled());
+            if open.is_empty() {
+                registry.remove(&self.key);
+            }
         }
     }
 }

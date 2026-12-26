@@ -50,7 +50,7 @@ The answer holds the hits, best first, and `metadata` about the request:
     }
   ],
   "metadata": {
-    "schema_version": "4.1",
+    "schema_version": "4.2",
     "publication_id": "pub-000042",
     "committed_at": "2026-09-30T10:01:30Z",
     "degraded": [],
@@ -69,6 +69,9 @@ The answer holds the hits, best first, and `metadata` about the request:
 
 - **`root_id`** with `source_id` names the document. **`record_id`** names the matching
   *record*: a long document is stored as several records.
+- **`record_uri`** opens the matching record when the source provides a link (needs
+  v0.3.0). Otherwise cite **`source_uri`**, the document link. Pass `source_uri` to
+  [`fetch` by URI](mcp-tools.md#fetch). Each fetched record can have its own `record_uri`.
 - **`score`** orders the hits of one answer. Do not compare it between requests.
 - **`degraded`** names a part of the search that failed, such as `dense` when the query
   could not be embedded. The hits then come from the other part.
@@ -187,6 +190,19 @@ fields.
 `lexical_score` is the score from the words, and `distance` is the distance between the
 vectors. A hit that the word search did not find has no `lexical_score`. A hit that the
 vector search did not find has no `distance`. The final `score` is always there.
+
+### When the excerpt shows the beginning
+
+If `excerpt.head_only` is `true` (needs v0.3.0), the excerpt shows the beginning
+and the record continues. No word of the query that found this hit matched the
+record text after analysis. With several queries, `query_index` identifies that
+query, including after [fusion](#fuse-several-searches). Use `fetch` to read on.
+You get this flag even without requesting highlights.
+
+The same rule applies when `query_fuzziness` found only similar spellings or there
+are no query words, as with a vector alone or a listing with `order: "updated_at"`.
+The field is absent if the excerpt contains the entire record or any word matches,
+even when the excerpt cuts the matching word short.
 
 ### Highlights
 

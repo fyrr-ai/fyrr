@@ -79,9 +79,13 @@ impl McpService {
     pub(crate) fn is_closed(&self) -> bool {
         self.sender.is_closed()
     }
+    /// Cancels the open call `id` of `subject`. With several, it cannot tell which
+    /// client asks: they go on, and each ends when its client disconnects.
     pub(crate) fn cancel(&self, subject: &str, id: &RequestId) {
         if let Ok(registry) = self.cancellations.lock()
-            && let Some(token) = registry.get(&(subject.to_owned(), id.clone()))
+            && let Some([token]) = registry
+                .get(&(subject.to_owned(), id.clone()))
+                .map(Vec::as_slice)
         {
             token.cancel();
         }

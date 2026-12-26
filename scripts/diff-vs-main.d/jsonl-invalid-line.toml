@@ -1,0 +1,36 @@
+# The host can report the line number of a broken export, never its contents.
+storage = ["local"]
+
+[fixture]
+sources = false
+append = """
+[[sources]]
+id = "tickets"
+type = "jsonl"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.scope]
+path = "tickets.jsonl"
+"""
+
+[[step]]
+name = "cut export"
+files = { "tickets.jsonl" = """{"id":"1","text":"edit"}
+{"id":"2","text":"private""" }
+run = ["writer", "sync", "tickets", "--dry-run", "--kind", "content"]
+want = { head = 1 }
+snapshot = false
+ignore_messages = ["^warning: "]
+
+[[expect]]
+match = '^cut export \| messages\[0\]: .*no installed connector provider.* -> "Source tickets: check line 2 of the JSON Lines export\."$'
+why = "The new provider diagnoses the cut line without showing it."
+required = true
+
+[[expect]]
+match = '^cut export \| (exit: 78 -> 1|messages\[1\]: "sync: 1 configuration error\(s\); nothing ran" -> -|report: \[\] -> -)$'
+why = "The source now passes configuration and fails in the dry run."
+
+[[expect]]
+match = '^cut export \| report\[\d\]: - -> "(  content +batches=0 upserts=0 deletes=0 sections=0 text_bytes=0 oversized=0 cursor_advanced=false|  content +error: the provider failed: jsonl_invalid_line|dry run: .*|source tickets \(provider jsonl [0-9.]+\): FAILED)"$'
+why = "The dry run reports the failed source and no batches."

@@ -21,6 +21,11 @@ export const navigation = [
         "architecture.md",
         "How fyrr works",
         "What happens between a sync and a search result, and the words the other pages use."
+      ],
+      [
+        "alternatives.md",
+        "Compare alternatives",
+        "Compare permissions, sources, hosting and prices, then try the same questions in two systems."
       ]
     ]
   ],
@@ -376,6 +381,11 @@ export const navigation = [
         "connectors/jira-dc.md",
         "Jira Data Center",
         "Issues in one project of your own server."
+      ],
+      [
+        "connectors/jsonl.md",
+        "JSON Lines",
+        "Exported documents in one file for a fixed group of readers."
       ],
       [
         "connectors/linear.md",

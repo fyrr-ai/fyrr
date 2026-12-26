@@ -297,6 +297,13 @@ def _name_words(value: str) -> str:
     return re.sub(r"[\s_-]+", " ", value.lower()).strip()
 
 
+def _composed(name: str) -> str:
+    """macOS writes an accent in a name as a character of its own; a query does not.
+    Letters that normalization takes apart, such as Devanagari क़, stay as they are."""
+    composed = unicodedata.normalize("NFC", name)
+    return min(name, composed, key=lambda text: len(text.encode("utf-8", "replace")))
+
+
 def _prepend_name(change: Upsert, name: str, limit: int) -> Upsert:
     """Keep the original text if adding the name would exceed the text limit."""
     prefix = f"{name}\n\n"
@@ -698,7 +705,7 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                     # Delete any old revision after a complete walk, like a missing file.
                     found.remove(root)
                     continue
-                stem = path.stem if settings.metadata else None
+                stem = _composed(path.stem) if settings.metadata else None
                 if (
                     text is not None
                     and path.suffix.lower() in _MARKDOWN

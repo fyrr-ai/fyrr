@@ -101,6 +101,8 @@ values = [{ at = "recall", format = ".1%" }, { at = "other_a_recall", format = "
 [price]
 get = 0.0000004
 put = 0.000005
+# OpenAI text-embedding-3-small, standard price per million tokens on 2026-12-26.
+embedding_million = 0.02
 # On-demand eu-west-1 prices that docs/investigations/query-10m-s3.md states
 # for its cost estimate: r6id.4xlarge per hour, EBS gp3 and S3 Standard per
 # GB-month, NAT gateway per GB processed, CloudWatch per metric-month.
@@ -142,6 +144,10 @@ texts = ["30 seconds before retrying the same page."]
 [[limit]]
 doc = "docs/connectors/confluence-dc.md"
 texts = ["16 MiB, the connector retries the same offset with half as many pages"]
+
+[[limit]]
+doc = "docs/connectors/jira.md"
+texts = ["the 16 KiB cursor limit"]
 
 [[limit]]
 doc = "docs/connectors/linear.md"
@@ -214,6 +220,63 @@ texts = [
   "lets the request wait up to 2 s.",
 ]
 
+[results."docs/assets/keyword-hybrid.json"]
+date = "date"
+commit = "checkout"
+hardware = "machine.cpu"
+storage = "storage"
+corpus = "notes"
+
+[[figure]]
+doc = "docs/local-cache.md"
+results = "docs/assets/keyword-hybrid.json"
+row = "counts.exact"
+text = "| Names, codes and exact words | {} / {} | {} / {} | {} / {} | {} / {} |"
+values = [
+  "keyword_off.first", "keyword_off.top3", "keyword_on.first", "keyword_on.top3",
+  "hybrid_off.first", "hybrid_off.top3", "hybrid_on.first", "hybrid_on.top3",
+]
+
+[[figure]]
+doc = "docs/local-cache.md"
+results = "docs/assets/keyword-hybrid.json"
+row = "counts.accented"
+text = "| Czech terms with accents | {} / {} | {} / {} | {} / {} | {} / {} |"
+values = [
+  "keyword_off.first", "keyword_off.top3", "keyword_on.first", "keyword_on.top3",
+  "hybrid_off.first", "hybrid_off.top3", "hybrid_on.first", "hybrid_on.top3",
+]
+
+[[figure]]
+doc = "docs/local-cache.md"
+results = "docs/assets/keyword-hybrid.json"
+row = "counts.unaccented"
+text = "| The same terms without accents | {} / {} | {} / {} | {} / {} | {} / {} |"
+values = [
+  "keyword_off.first", "keyword_off.top3", "keyword_on.first", "keyword_on.top3",
+  "hybrid_off.first", "hybrid_off.top3", "hybrid_on.first", "hybrid_on.top3",
+]
+
+[[figure]]
+doc = "docs/local-cache.md"
+results = "docs/assets/keyword-hybrid.json"
+row = "counts.paraphrase"
+text = "| Czech questions in other words | {} / {} | {} / {} | {} / {} | {} / {} |"
+values = [
+  "keyword_off.first", "keyword_off.top3", "keyword_on.first", "keyword_on.top3",
+  "hybrid_off.first", "hybrid_off.top3", "hybrid_on.first", "hybrid_on.top3",
+]
+
+[[figure]]
+doc = "docs/local-cache.md"
+results = "docs/assets/keyword-hybrid.json"
+row = "counts.english"
+text = "| The same questions in English | {} / {} | {} / {} | {} / {} | {} / {} |"
+values = [
+  "keyword_off.first", "keyword_off.top3", "keyword_on.first", "keyword_on.top3",
+  "hybrid_off.first", "hybrid_off.top3", "hybrid_on.first", "hybrid_on.top3",
+]
+
 [[requirement]]
 doc = "docs/local-cache.md"
 texts = ["[Bekko A25M Q8_0 (137 MB)]"]
@@ -270,6 +333,32 @@ doc = "docs/team-login.md"
 results = "docs/assets/team-login-run.json"
 text = "after {} seconds from disabling the account"
 values = ["refusal"]
+
+[results."docs/assets/team-ldap-run.json"]
+date = "date"
+commit = "commit"
+hardware = "hardware"
+storage = "storage"
+corpus = "documents"
+values = { group = "group_removal_seconds.value", accounts = "lock_and_delete_seconds.value", outage = "outage_seconds.value" }
+
+[[figure]]
+doc = "docs/team-login.md"
+results = "docs/assets/team-ldap-run.json"
+text = "Payroll disappeared after {} seconds"
+values = ["group"]
+
+[[figure]]
+doc = "docs/team-login.md"
+results = "docs/assets/team-ldap-run.json"
+text = "both tokens after {} seconds"
+values = ["accounts"]
+
+[[figure]]
+doc = "docs/team-login.md"
+results = "docs/assets/team-ldap-run.json"
+text = "existing token after {} seconds"
+values = ["outage"]
 
 [results."docs/assets/team-server-run.json"]
 date = "date"
@@ -377,10 +466,6 @@ texts = [
   "1–512 UTF-8 bytes each: one document.",
   "1–16384 UTF-8 bytes: the",
 ]
-
-[[limit]]
-doc = "docs/sizing.md"
-texts = ["separate 16 MiB members limit"]
 
 [[limit]]
 doc = "docs/connectors/google-drive.md"
@@ -609,6 +694,139 @@ values = [
 doc = "docs/performance.md"
 text = "| `contains` with one term over 3,000,000 rows in one segment, no other filter | {} MiB |"
 values = [{ expr = "(16 * 2**20 + 3_000_000 * (160 + 10 * 1)) / 2**20", format = ".0f" }]
+
+# --- docs/sizing.md ---------------------------------------------------------
+
+[results."docs/assets/sizing-run.json"]
+date = "date"
+commit = "commit"
+hardware = "hardware"
+storage = "storage"
+corpus = "documents"
+
+[results."docs/assets/sizing-run.json".values]
+documents = "reader.count"
+seconds = "import_seconds"
+writer_rss = "writer.peak_rss_mib"
+reader_rss = "reader.peak_rss_mib"
+store = "writer.store_bytes"
+mirror = "reader.mirror_bytes"
+
+[[figure]]
+doc = "docs/sizing.md"
+results = "docs/assets/sizing-run.json"
+text = "{} documents in {} seconds"
+values = ["documents", { at = "seconds", format = ".2f" }]
+
+[[figure]]
+doc = "docs/sizing.md"
+results = "docs/assets/sizing-run.json"
+text = "| Writer, 2 threads, 1 job | {} MiB | {} MiB in the local store |"
+values = [
+  { at = "writer_rss", format = ".1f" },
+  { at = "store", format = ".1f", scale = 0.00000095367431640625 },
+]
+
+[[figure]]
+doc = "docs/sizing.md"
+results = "docs/assets/sizing-run.json"
+text = "| Reader, initially empty mirror | {} MiB | {} MiB in the mirror |"
+values = [
+  { at = "reader_rss", format = ".1f" },
+  { at = "mirror", format = ".1f", scale = 0.00000095367431640625 },
+]
+
+[[figure]]
+doc = "docs/sizing.md"
+results = "docs/assets/sizing-run.json"
+row = "requests.slack"
+text = "| Slack, 300 public channels, 15 messages each from one author, no threads | {} | {} | {} | {} |"
+values = ["content", "permissions", "members", "reconcile"]
+
+[[figure]]
+doc = "docs/sizing.md"
+results = "docs/assets/sizing-run.json"
+row = "requests.github"
+text = "| GitHub, 200 repositories, one README and 150 collaborators each, no issues or pull requests | {} | {} | {} | {} |"
+values = ["content", "permissions", "members", "reconcile"]
+
+[[figure]]
+doc = "docs/sizing.md"
+results = "docs/assets/sizing-run.json"
+row = "requests.jira"
+text = "| Jira Cloud, 1,000 issues without comments or a JQL filter | {} | {} | {} | {} |"
+values = ["content", "permissions", "members", "reconcile"]
+
+[[figure]]
+doc = "docs/sizing.md"
+results = "docs/assets/sizing-run.json"
+row = "requests.drive"
+text = "| Google Drive, 10,000 Docs, one manager, no groups, including Directory calls | {} | {} | {} | {} |"
+values = ["content", "permissions", "members", "reconcile"]
+
+[[limit]]
+doc = "docs/sizing.md"
+texts = ["separate 16 MiB members limit", "Reader checks every 30 seconds"]
+
+[[example]]
+doc = "docs/sizing.md"
+texts = ["512 bytes of repetitive English text", "1% of documents need new vectors daily"]
+
+[[derived]]
+doc = "docs/sizing.md"
+text = "${} for storage requests**"
+values = [
+  { expr = "(172800 + 129600) * get + 43200 * put + 2880 * 100 * (put + get) + 13080 * (4 * put + 9 * get) + 2880 * 4 * 14 * get", format = ".2f" },
+]
+
+[[derived]]
+doc = "docs/sizing.md"
+text = "charges ${} per 1,000 GET or HEAD requests and ${} per 1,000 PUT"
+values = [{ expr = "1000 * get", format = ".4f" }, { expr = "1000 * put", format = ".3f" }]
+
+[[derived]]
+doc = "docs/sizing.md"
+text = "reads and 43,200 lists | ${} |"
+values = [{ expr = "(172800 + 129600) * get + 43200 * put", format = ".3f" }]
+
+[[derived]]
+doc = "docs/sizing.md"
+text = "2,880 × (100 writes + 100 reads) | ${} |"
+values = [{ expr = "2880 * 100 * (put + get)", format = ".3f" }]
+
+[[derived]]
+doc = "docs/sizing.md"
+text = "× ${} per pass | ${} |"
+values = [
+  { expr = "4 * put + 9 * get", format = ".7f" },
+  { expr = "(3 * (360 + 360 + 720 + 2880) + 4 * 30) * (4 * put + 9 * get)", format = ".3f" },
+]
+
+[[derived]]
+doc = "docs/sizing.md"
+text = "(3 reads × 4 kinds + policy + manifest) | ${} |"
+values = [{ expr = "2880 * 4 * (3 * 4 + 2) * get", format = ".3f" }]
+
+[[derived]]
+doc = "docs/sizing.md"
+text = "costs ${} per million input tokens at the standard rate"
+values = [{ expr = "embedding_million", format = ".2f" }]
+
+[[derived]]
+doc = "docs/sizing.md"
+text = "60,500 × 200 × ${} ÷ 1,000,000 = **${}**"
+values = [
+  { expr = "embedding_million", format = ".2f" },
+  { expr = "60500 * 200 * embedding_million / 1e6", format = ".3f" },
+]
+
+[[derived]]
+doc = "docs/sizing.md"
+text = "30 × (605 × 200 + 150 × 10 × 10) × ${} ÷ 1,000,000 ≈ **${}**"
+values = [
+  { expr = "embedding_million", format = ".2f" },
+  { expr = "30 * (605 * 200 + 150 * 10 * 10) * embedding_million / 1e6", format = ".2f" },
+]
 
 # --- docs/storage-costs.md -------------------------------------------------
 # A month is 30 days: 2,592,000 seconds, 43,200 minutes, 720 hours. A
@@ -1789,6 +2007,16 @@ doc = "docs/connectors/outlook.md"
 texts = ["name or address over 1 KiB"]
 
 [[limit]]
+doc = "docs/connectors/jsonl.md"
+texts = [
+  "up to 512 bytes",
+  "to 4,096 bytes",
+  "1 GiB per file",
+  "16 MiB per line",
+  "8 MiB by default",
+]
+
+[[limit]]
 doc = "docs/connectors/local-files.md"
 texts = [
   "such as one over 512 bytes or with a control character",
@@ -1824,7 +2052,11 @@ texts = ["with up to 16 KiB of text"]
 
 [[limit]]
 doc = "docs/connectors/smb.md"
-texts = ["A file over 16 MiB or `writer.document_max_bytes`"]
+texts = [
+  "A file over 16 MiB or `writer.document_max_bytes`",
+  "per read of at most 64 KiB",
+  "File addresses longer than 4,096 bytes after URL encoding",
+]
 
 [[limit]]
 doc = "docs/connectors/snowflake.md"

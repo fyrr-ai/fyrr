@@ -186,6 +186,14 @@ def test_message_body(mailbox):
     first, _ = content.documents[0]["body"]["changes"]
     assert first["sections"] == [{"text": "(No subject)\n\nTo: Hana <hana@x.org>\n\nBody"}]
 
+    # The container, the text and the attachments total 4,096 parts.
+    raw = b"Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n\r\nBody\r\n"
+    raw += b"--x\r\nContent-Disposition: attachment\r\n\r\nfile\r\n" * 4094 + b"--x--\r\n"
+    responses[_fetch(7)] = _literal(b"UID 7 FLAGS () ", raw)
+    content = testkit.run_sync("imap", "content", settings=settings, scope=SCOPE)
+    first, _ = content.documents[0]["body"]["changes"]
+    assert first["sections"] == [{"text": "(No subject)\n\nBody"}]
+
     damaged = _part("text/html", "broken")
     damaged.set_payload(b"\xff")
     for message, expected in bodies(_part, _multipart, damaged):
@@ -267,6 +275,12 @@ def _mixed_parts(disposition, count):
         pytest.param(_mixed_parts(b"inline".ljust(128), 2048), id="multipart-bytes"),
         pytest.param(_mixed_parts(b"inline".ljust(4096, b"."), 4), id="multipart-lengths"),
         pytest.param(
+            b"Content-Type: multipart/mixed; boundary=x\r\n\r\n"
+            + b"--x\r\n\r\n" * 4096
+            + b"--x--\r\n",
+            id="multipart-count",
+        ),
+        pytest.param(
             b"Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n\r\nhi\r\n"
             b"--x\r\ncOntent-Disposition: inline" + b"\r\n\t;" * 300 + b"\r\n\r\ntext\r\n--x--\r\n",
             id="folded-disposition",
@@ -280,7 +294,7 @@ def _mixed_parts(disposition, count):
         pytest.param(
             b"Content-Type: text/plain; charset=punycode\r\n\r\n" + b"9" * 22 + b"a", id="overflow"
         ),
-        pytest.param(b"Content-Type: message/rfc822\r\n\r\n" * 1500, id="nested"),
+        pytest.param(b"Content-Type: message/rfc822\r\n\r\n" * 16 + b"\r\nBody", id="nested"),
         pytest.param(b"Subject: =?unicode-escape?Q?=5Cud800?=\r\n\r\nhi", id="subject"),
         pytest.param(
             b"Content-Type: text/plain; charset=unicode-escape\r\n\r\n\\ud800", id="surrogate"
@@ -380,6 +394,14 @@ def test_mailbox_in_use(mailbox, changes, uids):
 
 def test_size_limit(mailbox):
     settings, _, responses = mailbox
+
+    def check(raw, expected):
+        responses[_fetch(7)] = _literal(b"UID 7 FLAGS () ", raw)
+        content = testkit.run_sync("imap", "content", settings=settings, scope=SCOPE)
+        first, second = content.documents[0]["body"]["changes"]
+        assert first["sections"] == [{"text": expected}]
+        assert second["sections"] == [{"text": "(No subject)\n\nB & C"}]
+
     head = (
         b"Subject: Big\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nshort\r\n"
         b"--b\r\nContent-Disposition: attachment\r\n\r\n"
@@ -387,11 +409,14 @@ def test_size_limit(mailbox):
     for size, expected in ((16 << 20, "Big\n\nshort"), ((16 << 20) + 1, "\0")):
         raw = head.ljust(size - 7, b"x") + b"\r\n--b--"
         assert len(raw) == size
-        responses[_fetch(7)] = _literal(b"UID 7 FLAGS () ", raw)
-        content = testkit.run_sync("imap", "content", settings=settings, scope=SCOPE)
-        first, second = content.documents[0]["body"]["changes"]
-        assert first["sections"] == [{"text": expected}]
-        assert second["sections"] == [{"text": "(No subject)\n\nB & C"}]
+        check(raw, expected)
+
+    leaf = message = _part("text/plain", "Přehled")
+    for _ in range(15):
+        message = _multipart("mixed", message)
+    check(message.as_bytes(), "(No subject)\n\nPřehled")
+    leaf.set_payload(b"line\r\n" * 350_000)
+    check(_multipart("mixed", message).as_bytes(), "\0")
 
 
 def test_delegated_mailbox(mailbox, monkeypatch):

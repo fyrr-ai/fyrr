@@ -47,6 +47,20 @@ def policy_token(cloud, project, level=None, target=None):
     return "grp:" + policy_id(cloud, project, level, target)
 
 
+def browse_scheme(client, project):
+    scheme = client.call(f"/project/{project}/permissionscheme", params={"expand": "permissions"})
+    scheme_id = number(scheme.get("id"))
+    grants = scheme.get("permissions")
+    if not isinstance(grants, list):
+        raise ValueError("jira_policy_catalog_invalid")
+    rules = [g["holder"] for g in grants if g.get("permission") == "BROWSE_PROJECTS"]
+    if len(rules) > MAX_ENTRIES:
+        raise ValueError("jira_holders_invalid")
+    if any(not isinstance(h, dict) or not isinstance(h.get("type"), str) for h in rules):
+        raise ValueError("jira_holder_invalid")
+    return scheme_id, rules
+
+
 @dataclass
 class PolicyGraph:
     client: Client
@@ -198,9 +212,6 @@ class PolicyGraph:
                     values.update(self.logged_in())
                 else:
                     values.update(self.logged_in(parameter))
-            elif kind in ("anyone", "public"):
-                if issue is None and holders is self.rules.get(project):
-                    raise ValueError("jira_public_browse_refused")
             elif kind in DYNAMIC:
                 if issue is None:
                     continue
@@ -223,18 +234,11 @@ class PolicyGraph:
             # Unsupported legitimate holder kinds contribute nobody.
         return values
 
-    def project(self, project):
+    def project(self, project, browse):
         if project in self.rules:
             return
-        scheme = self.client.call(
-            f"/project/{project}/permissionscheme", params={"expand": "permissions"}
-        )
+        scheme_id, rules = browse
         security_id, raw_levels = _security_scheme(self.client, project)
-        scheme_id = number(scheme.get("id"))
-        grants = scheme.get("permissions")
-        if not isinstance(grants, list):
-            raise ValueError("jira_policy_catalog_invalid")
-        rules = [g["holder"] for g in grants if g.get("permission") == "BROWSE_PROJECTS"]
         self.rules[project] = rules
         self.static[project] = self.holders(project, rules)
         levels: dict[int, list[dict[str, Any]]] = {
@@ -290,7 +294,6 @@ class PolicyGraph:
         key = policy_id(self.settings.cloud_id, project, level, target)
         if key in self.audiences:
             return self.audiences[key]
-        self.project(project)
         values = set(self.static[project])
         if level is not None:
             values.intersection_update(self.level_static.get((project, level), set()))
@@ -304,7 +307,6 @@ class PolicyGraph:
 
     def issue_readers(self, issue):
         project = number(issue["fields"]["project"]["id"])
-        self.project(project)
         browse = self.holders(project, self.rules[project], issue)
         security = issue["fields"].get("security")
         level = number(security["id"]) if security else None
@@ -352,19 +354,12 @@ class PolicyGraph:
 
     def finish(self):
         for project, (scheme, security) in self.associations.items():
-            fresh_scheme = self.client.call(
-                f"/project/{project}/permissionscheme", params={"expand": "permissions"}
-            )
+            fresh_scheme, rules = browse_scheme(self.client, project)
             fresh_security_id, fresh_levels = _security_scheme(self.client, project)
             if (
-                number(fresh_scheme.get("id")) != scheme
+                fresh_scheme != scheme
                 or fresh_security_id != security
-                or [
-                    g["holder"]
-                    for g in fresh_scheme.get("permissions", [])
-                    if g.get("permission") == "BROWSE_PROJECTS"
-                ]
-                != self.rules[project]
+                or rules != self.rules[project]
                 or {number(i.get("id")) for i in fresh_levels} != set(self.levels[project])
             ):
                 raise ValueError("jira_policy_association_changed")

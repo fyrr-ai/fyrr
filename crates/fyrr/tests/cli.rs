@@ -715,14 +715,14 @@ mod providers {
                 "the provider supports only these connection types: fixed",
             ),
             (
-                "\n[[sources]]\nid = \"x\"\ntype = \"google-drive\"\npermissions = \"fixed\"\nreaders = [\"grp:x\"]\n[sources.settings]\nservice_account = { env = \"KEY\" }\n[sources.scope]\nowners = []\n".to_owned(),
+                "\n[[sources]]\nid = \"x\"\ntype = \"google-drive\"\npermissions = \"fixed\"\nreaders = [\"grp:x\"]\n[sources.settings]\nservice_account = { env = \"KEY\" }\n[sources.scope]\nowners = [\" \"]\n".to_owned(),
                 "sources[0].scope.owners",
-                "required with permissions = \"fixed\"",
+                "owner addresses cannot be blank",
             ),
             (
                 "\n[[sources]]\nid = \"x\"\ntype = \"google-drive\"\npermissions = \"sync\"\n[sources.intervals]\npermissions = \"30m\"\n[sources.settings]\nservice_account = { env = \"KEY\" }\n[sources.scope]\nshared_with_me = true\n".to_owned(),
                 "sources[0].settings.admin_email",
-                "required with permissions = \"sync\"",
+                "required with permissions = \"sync\": reading the directory needs domain-wide delegation",
             ),
             (
                 "\n[[sources]]\nid = \"x\"\ntype = \"google-drive\"\npermissions = \"sync\"\n[sources.intervals]\npermissions = \"30m\"\n[sources.settings]\nservice_account = { env = \"KEY\" }\n[sources.scope]\nshared_with_me = true\n".to_owned(),
@@ -801,6 +801,9 @@ folder_id = "guides""#;
         // A public connector gives one account, which a directory links to one person: it
         // says so to people who sign in, unless the source is `fixed` or reads as people.
         let oidc = "[identity.oidc]\nissuer = \"https://sso.example\"\naudience = \"fyrr\"\njwks_url = \"https://sso.example/certs\"\n";
+        let drive = r#"type = "google-drive"
+[sources.settings]
+service_account = { env = "KEY" }"#;
         let web = "type = \"web\"\nsettings = { api_endpoint = \"https://example.com\" }\nscope = { paths = [\"/\"] }";
         let zendesk =
             "type = \"zendesk\"\nsettings = { api_endpoint = \"https://acme.zendesk.com\"";
@@ -814,6 +817,7 @@ folder_id = "guides""#;
             (oidc, sync, &tickets, false),
             (oidc, fixed, web, false),
             ("", sync, web, false),
+            ("", fixed, drive, false),
         ] {
             let path = sandbox.input(
                 "fyrr.toml",

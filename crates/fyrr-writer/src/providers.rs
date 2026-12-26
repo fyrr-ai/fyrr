@@ -350,23 +350,28 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
             }
         }
         if source.provider == "google-drive" {
-            // The rules of `GoogleDrive.__init__`, which no config schema can hold.
-            let empty = |value: Option<&Value>| match value {
-                None | Some(Value::Null) => true,
-                Some(Value::String(text)) => text.is_empty(),
-                Some(Value::Array(items)) => items.is_empty(),
-                Some(_) => false,
-            };
-            if sync && empty(source.settings.get("admin_email")) {
+            // Mirror GoogleDrive._connect and feed discovery.
+            let admin = source.settings.get("admin_email").and_then(Value::as_str);
+            if sync && admin.is_none_or(|email| email.trim().is_empty()) {
                 issues.push(Issue::error(
                     at("settings.admin_email"),
-                    "required with permissions = \"sync\"",
+                    "required with permissions = \"sync\": reading the directory needs domain-wide delegation",
                 ));
             }
-            if !sync && empty(source.scope.get("owners")) {
+            if source
+                .scope
+                .get("owners")
+                .and_then(Value::as_array)
+                .is_some_and(|owners| {
+                    owners
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|owner| owner.trim().is_empty())
+                })
+            {
                 issues.push(Issue::error(
                     at("scope.owners"),
-                    "required with permissions = \"fixed\": whose Drive to read",
+                    "owner addresses cannot be blank",
                 ));
             }
             if sync && source.scope.get("shared_with_me") == Some(&Value::Bool(true)) {

@@ -9,6 +9,7 @@ storage = ["local"]
 documents = 2
 
 [fixture.fake]
+request_log = true
 script = "google_drive/fake_drive.py"
 env = { FYRR_TEST_GDRIVE_KEY = "service_account" }
 source = """

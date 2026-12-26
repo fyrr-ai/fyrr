@@ -32,6 +32,7 @@ ServiceNow reads knowledge articles, incidents and comments.
 Snowflake reads selected columns of one view.
 Zendesk reads public Help Center articles or tickets and public replies.
 PostgreSQL reads selected columns from one table or view.
+JSON Lines reads one export with fixed readers.
 S3 reads files under one bucket prefix.
 SMB reads files in one encrypted share folder.
 Salesforce reads selected records and fields.
@@ -52,8 +53,24 @@ from __future__ import annotations
 
 from typing import Any
 
+from .jsonl import Jsonl
 from .local_files import LocalFiles
 from .provider import provider_info
+
+
+def jsonl() -> dict[str, Any]:
+    from importlib.util import find_spec
+
+    if find_spec("idna") is None:
+        raise ImportError("the jsonl provider needs the fyrr-connectors[jsonl] extra")
+    return provider_info(
+        name="jsonl",
+        connector=Jsonl,
+        min_sdk_version="0.1.5",
+        connection_types=("fixed",),
+        description="Documents from one JSON Lines export",
+        revision_orders=False,
+    )
 
 
 def local_files() -> dict[str, Any]:

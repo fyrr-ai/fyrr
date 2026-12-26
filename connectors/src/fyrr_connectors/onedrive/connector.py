@@ -1,18 +1,19 @@
 """Direct files in one OneDrive folder."""
 
-import hashlib
 import re
 from collections.abc import Iterator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from urllib.parse import urlsplit
 
 from .. import _http
-from .._files import FORMATS, file_text, require_documents
+from .._delegated import CheckpointedFiles
+from .._files import FORMATS, require_documents
 from .._graph import pages
-from .._graph_access import GraphSnapshot
-from .._snapshot import Document
-from ..arrow import Upsert
+from .._graph_access import GraphSnapshot, TokenSettings
+from .._snapshot import File
+from ..connector import ScopeT
 from .config import GRAPH_ID, Scope, Settings, canonical_drive_id
 
 _DOWNLOAD = re.compile(
@@ -125,68 +126,59 @@ def _fetch(api, path, size, limit, *, _retry):
     return _read(api, path, _retry, size, limit)
 
 
-@dataclass(frozen=True)
-class _Document(Document):
-    etag: str
-
-    def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
-        row = super().upsert(readers, limit)
-        # A new eTag needs fresh proof even if the extracted text hasn't changed.
-        revision = hashlib.sha256((row.source_revision + self.etag).encode()).hexdigest()
-        return replace(row, source_revision=revision)
+def _confirm(api, path: str, scope: Scope, file: _File) -> None:
+    # The item ID survives moves. Recheck its parent and version after download.
+    if _file(api.get(path, params=_FIELDS), scope) != file:
+        raise ValueError("onedrive_file_changed")
 
 
-def folder_files(api, scope: Scope, document_limit: int, listed) -> Iterator[tuple[_File, str]]:
-    """Read direct children and recheck membership after each download."""
-    base = f"/v1.0/drives/{scope.drive_id}/items"
-    limit = min(_http.MAX_RESPONSE, document_limit)
-    listed(0)
-    for item in pages(api, f"{base}/{scope.folder_id}/children", params=_FIELDS):
-        listed(1)
-        file = _file(item, scope)
-        if file is None:
-            continue
-        path = f"{base}/{file.identity}"
-        text = "\0"  # Quarantine infected and oversized files and invalid UTF-8.
-        # SharePoint can rewrite a file on download, so its bytes need not match its size.
-        # Microsoft can refuse the download of a file it marked as malware.
-        data = None
-        if not file.malware and file.size <= limit:
-            data = _fetch(api, f"{path}/content", file.size, limit)
-        if data is not None:
-            if file.name.lower().endswith(FORMATS):
-                text = file_text(file.name, data, limit)
-            else:
-                try:
-                    text = data.decode("utf-8-sig")
-                except UnicodeDecodeError:
-                    text = "\0"
-        # The item ID survives moves. Recheck its parent and version after download.
-        current = api.get(path, params=_FIELDS)
-        if _file(current, scope) != file:
-            raise ValueError("onedrive_file_changed")
-        if text.strip():
-            yield file, text
+class _GraphFile(File):
+    def download(self, limit: int) -> bytes | None:
+        # Even a file that cannot be downloaded needs its metadata confirmed.
+        return self.read()
 
 
-class OneDrive(GraphSnapshot[Scope]):
+def _download(api, path: str, scope: Scope, file: _File, limit: int) -> bytes | None:
+    # SharePoint can rewrite a file on download, so its bytes need not match its size.
+    data = None
+    if not file.malware and file.size <= limit:
+        data = _fetch(api, f"{path}/content", file.size, limit)
+    _confirm(api, path, scope, file)
+    return data
+
+
+class GraphFiles(GraphSnapshot[ScopeT], CheckpointedFiles[TokenSettings, ScopeT]):
+    def _folder_files(self, api, scope: Scope, site: str | None = None) -> Iterator[File]:
+        base = f"/v1.0/drives/{scope.drive_id}/items"
+        limit = min(_http.MAX_RESPONSE, self.context.limits.document_max_bytes)
+        prefix = f"sharepoint:{site}:file" if site else "onedrive"
+        self._listed(0)
+        for item in pages(api, f"{base}/{scope.folder_id}/children", params=_FIELDS):
+            self._listed(1)
+            file = _file(item, scope)
+            if file is None:
+                continue
+            path = f"{base}/{file.identity}"
+            yield _GraphFile(
+                root_id=f"{prefix}:{scope.drive_id}:{file.identity}",
+                source_type="sharepoint-file" if site else "onedrive-file",
+                source_uri=file.url,
+                title=file.name,
+                project=site or scope.folder_id,
+                updated_at=file.updated,
+                version=file.etag,
+                size=None if file.malware else file.size,
+                read=partial(_download, api, path, scope, file, limit),
+            )
+
+
+class OneDrive(GraphFiles[Scope]):
     Settings = Settings
     Scope = Scope
 
-    def documents(self) -> Iterator[Document]:
+    def documents(self) -> Iterator[File]:
         scope = self.context.scope
         if scope.include_documents:
             require_documents()
-        with self._client() as api:
-            limit = self.context.limits.document_max_bytes
-            for file, text in folder_files(api, scope, limit, self._listed):
-                yield _Document(
-                    etag=file.etag,
-                    root_id=f"onedrive:{scope.drive_id}:{file.identity}",
-                    source_type="onedrive-file",
-                    source_uri=file.url,
-                    title=file.name,
-                    text=text,
-                    project=scope.folder_id,
-                    updated_at=file.updated,
-                )
+        with self._session(self._client()) as api:
+            yield from self._folder_files(api, scope)

@@ -1,0 +1,16 @@
+{
+  "date": "2026-12-26",
+  "fyrr_version": "0.2.0",
+  "commit": "463dec70db22b3281253f3c05afc2c7323b3f15a",
+  "docker_compose": "5.7.0",
+  "keycloak": "26.7.5",
+  "openldap": "2.4.57",
+  "hardware": "Linux amd64, Intel Core i9-12900H",
+  "storage": "Local Docker volumes",
+  "corpus": "examples/quickstart/handbook and payroll",
+  "documents": 5,
+  "method": "scripts/check-team-login ldap with LDAPS and a private CA. Search with the same PKCE access tokens. Time from membership removal to four hits instead of five, then from a lock and deletion in one ldapmodify to HTTP 503 for both accounts. Stop LDAP, try a new login and poll the remaining account for HTTP 503. Poll at one-second intervals.",
+  "group_removal_seconds": {"value": 20, "n": 1},
+  "lock_and_delete_seconds": {"value": 59, "n": 1},
+  "outage_seconds": {"value": 31, "n": 1}
+}

@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from documents import pdf, word
 from fake_http import JsonHandler, Serving, WorldAdapter
-from file_scans import check_content, scan
+from file_scans import check_content, check_quarantine, only_quarantined, scan
 
 from fyrr_connectors import _http, _snapshot, testkit
 from fyrr_connectors.config import ConfigError
@@ -43,6 +43,8 @@ def gcs(monkeypatch):
             calls.append((url.path, query))
             if url.path == LIST:
                 return self.send_json(200, page if "pageToken" in query else first, page_headers)
+            if url.path.endswith(("docs%2Fa.txt", "docs%2Fzz.txt")):
+                return self.send_json(200, BODY)
             if url.path.startswith(f"/download{LIST}/"):
                 return self.send_json(media["status"], media["data"], media["headers"])
             self.send_json(404, {})
@@ -138,23 +140,62 @@ def test_incomplete_scan(gcs, target, patch, error):
 
 
 def test_quarantine(gcs):
-    run, item, _, media, calls, _, _ = gcs
+    _, item, _, media, calls, _, settings = gcs
     item.update(name="docs/z.txt", size="1")
     media["data"] = b"\xff"
-    [invalid] = run()["changes"]
+    invalid = only_quarantined("gcs", settings, SCOPE)
     assert invalid["sections"] == [{"text": "\0"}]
     item["contentEncoding"] = "gzip"
     media["data"] = b"A"
     calls.clear()
-    [encoded] = run()["changes"]
+    encoded = only_quarantined("gcs", settings, SCOPE)
     assert encoded["sections"] == [{"text": "\0"}]
     assert all(path == LIST for path, _ in calls)
     del item["contentEncoding"]
     item["size"] = str(testkit.DEFAULT_LIMITS.document_max_bytes + 1)
     calls.clear()
-    [large] = run()["changes"]
+    large = only_quarantined("gcs", settings, SCOPE)
     assert large["root_id"] == invalid["root_id"] and large["sections"] == [{"text": "\0"}]
     assert all(path == LIST for path, _ in calls)
+
+
+@pytest.mark.parametrize("name", ["docs/b\0.md", "docs/b%2fother.md", "docs/b\ud800.md"])
+def test_mixed_files(gcs, name):
+    run, item, page, media, calls, _, settings = gcs
+    page["items"] = [
+        dict(item, name="docs/a.txt"),
+        dict(item, name=name),
+        item,
+        dict(item, name="docs/zz.txt"),
+    ]
+    media["headers"]["X-Goog-Generation"] = "124"
+    expected = [
+        LIST,
+        LIST,
+        f"/download{LIST}/docs%2Fa.txt",
+        DOWNLOAD,
+        f"/download{LIST}/docs%2Fzz.txt",
+    ]
+    check_quarantine(
+        "gcs",
+        settings,
+        SCOPE,
+        calls,
+        expected,
+        lambda: media.update(headers={}),
+        lambda: media.update(headers={"X-Goog-Generation": "124"}),
+    )
+    media.update(status=403, data={})
+    assert run()["changes"][2]["sections"] == [{"text": "\0"}]
+    media["data"] = {"error": {"errors": [{"reason": "forbidden"}]}}
+    assert run()["changes"][2]["sections"] == [{"text": "\0"}]
+    for reasons in (["rateLimitExceeded"], ["accountDisabled"], ["forbidden", "accountDisabled"]):
+        media["data"] = {"error": {"errors": [{"reason": reason} for reason in reasons]}}
+        with pytest.raises(ValueError, match="http_failure"):
+            run()
+    media["status"] = 401
+    with pytest.raises(ValueError, match="http_failure"):
+        run()
 
 
 def test_optional_documents(gcs):
@@ -177,7 +218,7 @@ def test_optional_documents(gcs):
     for ext in ("xlsx", "PPTX", "docx"):
         item.update(name=f"docs/file.{ext}", size="3")
         media["data"] = b"bad"
-        [change] = run(documents=True)["changes"]
+        change = only_quarantined("gcs", settings, dict(SCOPE, include_documents=True))
         assert change["sections"] == [{"text": "\0"}]
     media["data"] = word("")
     item["size"] = str(len(media["data"]))
@@ -213,6 +254,10 @@ def test_changed_objects(gcs, monkeypatch):
     [listing] = scan("gcs", settings, SCOPE, known).listing(None)
     assert listing.complete and list(listing.root_ids) == list(known)
     assert [path for path, _ in calls] == [LIST] * 4
+    item["name"] = "docs/new/../unsafe.md"
+    with pytest.raises(ValueError, match="gcs_object_invalid"):
+        next(scan("gcs", settings, SCOPE, known).listing(None))
+    item["name"] = NAME
     edit()
     media["data"] = b" " * len(BODY)
     calls.clear()
@@ -232,6 +277,90 @@ def test_changed_objects(gcs, monkeypatch):
         edit,
         lambda: item.update(name="docs/新 name.md"),
     )
+
+
+def test_retry_limit_leaves_room_for_new_files(gcs, monkeypatch):
+    *_, settings = gcs
+    names = ["a", *(f"b{i:03}" for i in range(252))]
+    listings = iter(())
+    pages = 1
+    generation = "1"
+    data = b"x"
+    denied = False
+    reads = []
+
+    def answer(request):
+        url = urlsplit(request.url)
+        if url.path != LIST:
+            reads.append(url.path)
+            if denied and "docs%2Fb" in url.path:
+                return 412, b"", {}
+            return 200, data, {}
+        number = int(parse_qs(url.query).get("pageToken", ["1"])[0])
+        page = {"kind": "storage#objects"}
+        if number < pages:
+            page["nextPageToken"] = str(number + 1)
+        else:
+            page["items"] = [
+                dict(
+                    bucket="example",
+                    name=f"docs/{name}.txt",
+                    generation=generation if name.startswith("b") else "1",
+                    size="1",
+                )
+                for name in next(listings, names)
+            ]
+        return 200, page, {}
+
+    session = _http.session()
+    session.mount(settings["api_endpoint"], WorldAdapter(answer))
+    monkeypatch.setattr(_http, "session", lambda headers: session)
+    known = {}
+    cursor = None
+
+    def sync(*, full=False):
+        nonlocal cursor
+        reads.clear()
+        changes = []
+        source = scan("gcs", settings, SCOPE, known, full=full)
+        for batch in source.content(None if full else cursor):
+            cursor = batch.cursor
+            changes.extend(batch.changes.to_pylist())
+        return changes
+
+    known.update((row["root_id"], row["source_revision"]) for row in sync())
+    denied = True
+    assert len(sync(full=True)) == 252
+    assert len(sync()) == len(reads) == 251
+    # Only b000 is missing until deletion confirmation. The other retries succeed.
+    denied = False
+    listings = iter([names[:1] + names[2:], names])
+    assert not sync() and len(reads) == 250
+    data = b"y"
+    [restored] = sync()
+    assert restored["source_uri"].endswith("/b000.txt")
+    assert len(reads) == 1 and reads[0].endswith("docs%2Fb000.txt")
+
+    data = b"x"
+    denied = True
+    assert len(sync(full=True)) == 252
+    # The last request goes to a saved retry. The next pass must reach z.
+    pages = 9999
+    names.append("z")
+    with pytest.raises(ValueError, match="invalid_page"):
+        sync()
+    assert len(reads) == 1 and "docs%2Fb" in reads[0]
+    [added] = sync()
+    assert added["source_uri"].endswith("/z.txt")
+    assert len(reads) == 1 and reads[0].endswith("docs%2Fz.txt")
+
+    # Changed versions need no cursor space, even with more than 251 failures.
+    known[added["root_id"]] = added["source_revision"]
+    pages = 1
+    generation = "2"
+    assert len(sync()) == len(reads) == 252
+    denied = False
+    assert len(sync()) == len(reads) == 252
 
 
 def test_resume_past_request_limit(gcs, monkeypatch):

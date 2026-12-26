@@ -1,0 +1,55 @@
+# A direct file, a folder and a web link. Count each account's listing and downloads.
+storage = ["local"]
+
+[fixture]
+documents = 0
+publish = false
+env = { FYRR_BOX_TOKEN = "synthetic", FYRR_BOX_ALICE = "alice" }
+
+[fixture.fake]
+script = "test_box.py"
+request_log = true
+source = """
+[[sources]]
+id = "docs"
+type = "box"
+permissions = "sync"
+[sources.intervals]
+permissions = "5m"
+members = "5m"
+[sources.settings]
+api_endpoint = "{endpoint}"
+access_token = { env = "FYRR_BOX_TOKEN" }
+[[sources.settings.profiles]]
+user_id = "alice"
+access_token = { env = "FYRR_BOX_ALICE" }
+[sources.scope]
+folder_id = "42"
+"""
+
+[[step]]
+name = "read only direct files"
+run = ["writer", "sync", "docs", "--kind", "content"]
+want = 0
+
+[[step]]
+name = "publish the file"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "skip unchanged content and verify access"
+run = ["writer", "sync", "docs", "--kind", "content", "--kind", "permissions"]
+want = 0
+
+[[step]]
+name = "publish access"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "reconcile unchanged files"
+run = ["writer", "sync", "docs", "--kind", "reconcile"]
+want = 0
