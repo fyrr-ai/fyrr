@@ -1974,6 +1974,14 @@ doc = "docs/connectors/dropbox.md"
 texts = ["A file over 16 MiB or `writer.document_max_bytes`"]
 
 [[limit]]
+doc = "docs/connectors/forgejo.md"
+texts = ["16 MiB download limit"]
+
+[[limit]]
+doc = "docs/connectors/gitea.md"
+texts = ["16 MiB download limit"]
+
+[[limit]]
 doc = "docs/connectors/gcs.md"
 texts = ["objects over 16 MiB or `writer.document_max_bytes`"]
 

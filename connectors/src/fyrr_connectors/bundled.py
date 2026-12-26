@@ -85,7 +85,14 @@ def local_files() -> dict[str, Any]:
 
 
 def _cloud_info(
-    name, class_name, description, *, fixed_first=False, dependencies=("requests",), orders=False
+    name,
+    class_name,
+    description,
+    *,
+    fixed_first=False,
+    fixed_only=False,
+    dependencies=("requests",),
+    orders=False,
 ):
     # Configuration modules depend only on the SDK and standard library. Package
     # exports resolve the real connector only when a worker opens the source.
@@ -102,13 +109,21 @@ def _cloud_info(
         config = import_module("." + module + ".config", __package__)
     except ModuleNotFoundError as error:
         raise ImportError(f"the {name} provider needs the fyrr-connectors[{name}] extra") from error
+    connection_types = (
+        ["fixed"] if fixed_only else ["fixed", "sync"] if fixed_first else ["sync", "fixed"]
+    )
+    sync_kinds = (
+        ["content", "reconcile"]
+        if fixed_only
+        else ["content", "permissions", "members", "reconcile"]
+    )
     return {
         "schema_version": PROVIDER_CONTRACT_VERSION,
         "name": name,
         "description": description,
         "min_sdk_version": "0.1.0",
-        "connection_types": ["fixed", "sync"] if fixed_first else ["sync", "fixed"],
-        "sync_kinds": ["content", "permissions", "members", "reconcile"],
+        "connection_types": connection_types,
+        "sync_kinds": sync_kinds,
         "revision_orders": orders,
         "connector": f"fyrr_connectors.{module}.connector:{class_name}",
         "config_schema": {
@@ -220,6 +235,15 @@ def dynamics_365() -> dict[str, Any]:
     ) | {"min_sdk_version": "0.1.4"}
 
 
+def forgejo() -> dict[str, Any]:
+    return _cloud_info(
+        "forgejo",
+        "Forgejo",
+        "Forgejo issues, pull requests and repository files with fixed readers",
+        fixed_only=True,
+    ) | {"min_sdk_version": "0.1.5"}
+
+
 def gcs() -> dict[str, Any]:
     return _cloud_info(
         "gcs", "GCS", "Google Cloud Storage objects under one prefix", fixed_first=True
@@ -230,6 +254,15 @@ def gitbook() -> dict[str, Any]:
     return _cloud_info(
         "gitbook", "GitBook", "Pages in one GitBook space at its active revision", fixed_first=True
     ) | {"min_sdk_version": "0.1.4"}
+
+
+def gitea() -> dict[str, Any]:
+    return _cloud_info(
+        "gitea",
+        "Gitea",
+        "Gitea issues, pull requests and repository files with fixed readers",
+        fixed_only=True,
+    ) | {"min_sdk_version": "0.1.5"}
 
 
 def gitlab() -> dict[str, Any]:

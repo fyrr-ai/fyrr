@@ -313,9 +313,19 @@ export const navigation = [
         "Active accounts in Dataverse."
       ],
       [
+        "connectors/forgejo.md",
+        "Forgejo",
+        "Issues, pull requests, reviews and branch files in one repository."
+      ],
+      [
         "connectors/gitbook.md",
         "GitBook",
         "Pages in one space."
+      ],
+      [
+        "connectors/gitea.md",
+        "Gitea",
+        "Issues, pull requests, reviews and branch files in one repository."
       ],
       [
         "connectors/github.md",

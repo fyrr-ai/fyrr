@@ -1,0 +1,160 @@
+{
+  "license": "MIT (see LICENSE)",
+  "projection": "Gitea REST API v1 response fields exercised by the provider and its fixtures.",
+  "responses": {
+    "GET /api/v1/repos/{owner}/{repo}": "repository",
+    "GET /api/v1/repos/{owner}/{repo}/issues": "issue[]",
+    "GET /api/v1/repos/{owner}/{repo}/issues/{index}/comments": "comment[]",
+    "GET /api/v1/repos/{owner}/{repo}/pulls/{index}/reviews": "pull-review[]",
+    "GET /api/v1/repos/{owner}/{repo}/pulls/{index}/reviews/{id}/comments": "pull-review-comment[]",
+    "GET /api/v1/repos/{owner}/{repo}/branches/{branch}": "branch",
+    "GET /api/v1/repos/{owner}/{repo}/git/trees/{sha}": "git-tree",
+    "GET /api/v1/repos/{owner}/{repo}/git/blobs/{sha}": "git-blob"
+  },
+  "components": {
+    "schemas": {
+      "repository": {
+        "type": "object",
+        "required": ["id", "full_name", "html_url"],
+        "properties": {
+          "id": {"type": "integer", "format": "int64"},
+          "full_name": {"type": "string"},
+          "html_url": {"type": "string", "format": "uri"},
+          "default_branch": {"type": "string"},
+          "empty": {"type": "boolean"},
+          "has_issues": {"type": "boolean"},
+          "has_pull_requests": {"type": "boolean"},
+          "private": {"type": "boolean"},
+          "archived": {"type": "boolean"}
+        }
+      },
+      "nullable-user": {
+        "type": "object",
+        "nullable": true,
+        "required": ["id", "login"],
+        "properties": {
+          "id": {"type": "integer", "format": "int64"},
+          "login": {"type": "string"},
+          "full_name": {"type": "string"}
+        }
+      },
+      "pull-meta": {
+        "type": "object",
+        "nullable": true,
+        "properties": {
+          "merged": {"type": "boolean"},
+          "merged_at": {"type": "string", "format": "date-time", "nullable": true},
+          "draft": {"type": "boolean"},
+          "html_url": {"type": "string", "format": "uri"}
+        }
+      },
+      "issue": {
+        "type": "object",
+        "required": ["id", "number", "title", "state", "html_url", "updated_at"],
+        "properties": {
+          "id": {"type": "integer", "format": "int64"},
+          "number": {"type": "integer", "format": "int64"},
+          "title": {"type": "string"},
+          "body": {"type": "string", "nullable": true},
+          "state": {"type": "string"},
+          "html_url": {"type": "string", "format": "uri"},
+          "updated_at": {"type": "string", "format": "date-time"},
+          "comments": {"type": "integer", "format": "int64"},
+          "user": {"$ref": "#/components/schemas/nullable-user"},
+          "pull_request": {"$ref": "#/components/schemas/pull-meta"}
+        }
+      },
+      "comment": {
+        "type": "object",
+        "required": ["id", "body", "created_at"],
+        "properties": {
+          "id": {"type": "integer", "format": "int64"},
+          "body": {"type": "string"},
+          "created_at": {"type": "string", "format": "date-time"},
+          "html_url": {"type": "string", "format": "uri"},
+          "issue_url": {"type": "string", "format": "uri"},
+          "pull_request_url": {"type": "string", "format": "uri"},
+          "user": {"$ref": "#/components/schemas/nullable-user"}
+        }
+      },
+      "pull-review": {
+        "type": "object",
+        "required": ["id", "state"],
+        "properties": {
+          "id": {"type": "integer", "format": "int64"},
+          "body": {"type": "string", "nullable": true},
+          "state": {"type": "string"},
+          "submitted_at": {"type": "string", "format": "date-time", "nullable": true},
+          "html_url": {"type": "string", "format": "uri"},
+          "pull_request_url": {"type": "string", "format": "uri"},
+          "comments_count": {"type": "integer", "format": "int64"},
+          "user": {"$ref": "#/components/schemas/nullable-user"}
+        }
+      },
+      "pull-review-comment": {
+        "type": "object",
+        "required": ["id", "body", "created_at"],
+        "properties": {
+          "id": {"type": "integer", "format": "int64"},
+          "body": {"type": "string"},
+          "created_at": {"type": "string", "format": "date-time"},
+          "html_url": {"type": "string", "format": "uri"},
+          "pull_request_url": {"type": "string", "format": "uri"},
+          "pull_request_review_id": {"type": "integer", "format": "int64"},
+          "path": {"type": "string"},
+          "user": {"$ref": "#/components/schemas/nullable-user"}
+        }
+      },
+      "branch": {
+        "type": "object",
+        "required": ["name", "commit"],
+        "properties": {
+          "name": {"type": "string"},
+          "commit": {
+            "type": "object",
+            "required": ["id"],
+            "properties": {"id": {"type": "string"}}
+          }
+        }
+      },
+      "git-tree": {
+        "type": "object",
+        "required": ["sha", "truncated", "tree"],
+        "properties": {
+          "sha": {"type": "string"},
+          "page": {"type": "integer"},
+          "total_count": {"type": "integer"},
+          "truncated": {"type": "boolean"},
+          "tree": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["path", "sha", "type", "mode"],
+              "properties": {
+                "path": {"type": "string"},
+                "sha": {"type": "string"},
+                "type": {"type": "string"},
+                "mode": {"type": "string"},
+                "size": {"type": "integer", "format": "int64"}
+              }
+            }
+          }
+        }
+      },
+      "git-blob": {
+        "type": "object",
+        "required": ["sha", "encoding", "content"],
+        "properties": {
+          "sha": {"type": "string"},
+          "encoding": {"type": "string", "nullable": true},
+          "content": {"type": "string", "nullable": true},
+          "size": {"type": "integer", "format": "int64"}
+        }
+      },
+      "basic-error": {
+        "type": "object",
+        "properties": {"message": {"type": "string"}}
+      }
+    }
+  }
+}
