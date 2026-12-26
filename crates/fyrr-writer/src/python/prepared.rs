@@ -218,7 +218,9 @@ impl Preparation<'_> {
             state.cursor = (!old.is_empty()).then(|| old.to_owned());
             lease.write(state.clone()).await?;
         }
-        if full {
+        // A full file walk starts at the beginning even with a cursor. Carry
+        // earlier retries until the walk reaches their files.
+        if full && !(kind == SyncKind::Content && file_access(source)) {
             state.cursor = None;
         }
         // The first permissions read of a source that was `fixed` ends the reader list
@@ -380,29 +382,31 @@ fn linear_bindings(cursor: &str) -> impl Iterator<Item = (&str, &str)> {
         .filter_map(|entry| entry.split_once(':'))
 }
 
+/// Delegated file scans can leave retries under a published stamp.
+fn file_access(source: &fyrr_core::config::SourceConfig) -> bool {
+    source.permissions == fyrr_core::config::PermissionsMode::Sync
+        && matches!(
+            source.provider.as_str(),
+            "nextcloud"
+                | "s3"
+                | "gcs"
+                | "azure-blob"
+                | "smb"
+                | "dropbox"
+                | "onedrive"
+                | "sharepoint"
+        )
+        && (source.provider != "sharepoint" || source.scope.get("library").is_some())
+        && source
+            .settings
+            .get("profiles")
+            .and_then(|v| v.as_array())
+            .is_some_and(|p| !p.is_empty())
+}
+
 impl Preparation<'_> {
-    /// Delegated file scans can leave retries under a published stamp.
     fn file_access(&self) -> bool {
-        self.kind.is_authorization()
-            && self.source.permissions == fyrr_core::config::PermissionsMode::Sync
-            && matches!(
-                self.source.provider.as_str(),
-                "nextcloud"
-                    | "s3"
-                    | "gcs"
-                    | "azure-blob"
-                    | "smb"
-                    | "dropbox"
-                    | "onedrive"
-                    | "sharepoint"
-            )
-            && (self.source.provider != "sharepoint" || self.source.scope.get("library").is_some())
-            && self
-                .source
-                .settings
-                .get("profiles")
-                .and_then(|v| v.as_array())
-                .is_some_and(|p| !p.is_empty())
+        self.kind.is_authorization() && file_access(self.source)
     }
 
     /// Only a new Linear key needs the other kinds' bindings. A team may

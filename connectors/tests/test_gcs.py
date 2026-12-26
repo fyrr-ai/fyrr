@@ -354,9 +354,11 @@ def test_retry_limit_leaves_room_for_new_files(gcs, monkeypatch):
     assert added["source_uri"].endswith("/z.txt")
     assert len(reads) == 1 and reads[0].endswith("docs%2Fz.txt")
 
-    # Changed versions need no cursor space, even with more than 251 failures.
     known[added["root_id"]] = added["source_revision"]
     pages = 1
+    assert len(sync()) == len(reads) == 251
+
+    # Changed versions need no cursor space, even with more than 251 failures.
     generation = "2"
     assert len(sync()) == len(reads) == 252
     denied = False
@@ -435,13 +437,13 @@ def _serve(calls, failures):
             user = self.headers["Authorization"].removeprefix("Bearer ")
             calls.append(self.path)
             generation = "122" if user == "bob" else "123"
+            retry = self.server.mode in ("retry", "single_retry")
             if self.path.startswith("/download/"):
-                if (
-                    self.server.mode == "retry"
-                    and self.path.startswith(DOWNLOAD)
-                    and user == "primary"
-                ):
-                    return self.send_json(423, {})
+                if retry and self.path.startswith(DOWNLOAD):
+                    if user == "primary":
+                        return self.send_json(423, {})
+                    if user == "alice":
+                        generation = "122"
                 if self.server.mode == "lock_before_bob":
                     if user == "alice":
                         return self.send_json(403, {})
@@ -458,6 +460,8 @@ def _serve(calls, failures):
             page = {"kind": "storage#objects", "items": [item]}
             if self.server.mode in ("pair", "retry"):
                 page["items"].append(dict(item, name="docs/zz.txt"))
+            if retry and user == "alice":
+                item["generation"] = "122"
             if self.server.mode == "removed":
                 item["name"] = "docs/placeholder.bin"
             if self.server.mode == "incomplete":
@@ -467,6 +471,43 @@ def _serve(calls, failures):
             self.send_json(200, page)
 
     return Serving(Handler, mode="")
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_access_during_content_retry(monkeypatch, interrupt):
+    monkeypatch.setenv("PRIMARY", "primary")
+    monkeypatch.setenv("ALICE", "reader")
+    failures = {}
+    with _serve([], failures) as server:
+        settings = dict(
+            api_endpoint=server.endpoint,
+            access_token={"env": "PRIMARY"},
+            profiles=[dict(user_id="alice", access_token={"env": "ALICE"})],
+        )
+        known = {}
+
+        def source(**kwargs):
+            return scan("gcs", settings, SCOPE, known, readers=[], **kwargs)
+
+        [row] = next(source().content(None)).changes.to_pylist()
+        known[row["root_id"]] = row["source_revision"]
+        server._http.mode = "retry"
+        cursor = list(source(full=True).content(None))[-1].cursor
+        monkeypatch.setattr(_snapshot, "BATCH_SECONDS", 0)
+        retry = source().content(cursor)
+        if interrupt:
+            # The first download still returns 423. The next stops the walk.
+            failures["primary"] = 401
+            with pytest.raises(ValueError, match="http_failure"):
+                for batch in retry:
+                    cursor = batch.cursor
+            failures.clear()
+        else:
+            cursor = next(retry).cursor
+        permissions = next(source(related_cursors=[cursor]).permissions(None))
+        members = next(source(related_cursors=[cursor]).members(None))
+        assert not permissions.documents[0].readers and not members.users
+        list(retry)
 
 
 def test_reader_generations(monkeypatch):
@@ -504,8 +545,9 @@ def test_reader_generations(monkeypatch):
         assert [user.id for user in run("members").users] == ["profile:docs:alice"]
         pending = ["a" * 32 + ":" + change["source_revision"].partition(":")[2]]
         failures["primary"] = 423
-        assert not run(related_cursors=pending).documents[0].readers
-        assert not run("members", related_cursors=pending).users
+        for cursors in (pending, ["verify-all-files"]):
+            assert not run(related_cursors=cursors).documents[0].readers
+            assert not run("members", related_cursors=cursors).users
         failures["primary"] = 401
         with pytest.raises(ValueError, match="http_failure"):
             run(related_cursors=pending)

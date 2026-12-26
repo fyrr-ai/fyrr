@@ -526,6 +526,7 @@ class SyncedSnapshot(Snapshot[SettingsT, ScopeT]):
         # version while the content sync is behind or a replacement is quarantined.
         current = {}
         pending = _pending_stamps(self.context.related_cursors)
+        verify_all = "verify-all-files" in self.context.related_cursors
         batcher = ContentBatcher(self.context.limits)
         for doc in self._scan(set()):
             if isinstance(doc, File) and self.context.next_revisions is not None:
@@ -533,7 +534,7 @@ class SyncedSnapshot(Snapshot[SettingsT, ScopeT]):
                 # proves the bytes independently, even on a stamp hit.
                 known = self._known.get(doc.root_id, "")
                 if doc.matches(known, (), self.context.limits):
-                    if pending and known.partition(":")[2] in pending:
+                    if verify_all or (pending and known.partition(":")[2] in pending):
                         change = self._retry_revision(doc)
                         if change is None or change.source_revision != known:
                             continue

@@ -127,6 +127,30 @@ name = "verify members with a pending download"
 run = ["writer", "sync", "docs", "--kind", "members"]
 want = 0
 
+[[step]]
+name = "publish the available object"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "verify permissions without a readable content cursor"
+storage = [{ do = "replace", target = 'cursors/docs-content\.json$', bytes = "invalid" }]
+fake = [{ op = "single_retry", args = {} }]
+run = ["writer", "sync", "docs", "--kind", "permissions"]
+want = 0
+
+[[step]]
+name = "verify members without a readable content cursor"
+run = ["writer", "sync", "docs", "--kind", "members"]
+want = 0
+
+[[step]]
+name = "publish the removed object permissions"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
 # Read the published stamps once when the first eligible file turns up.
 # A later page failure still incurs the five GETs. Empty, ineligible-only and
 # Document-only walks and failures before the first eligible file add none.
@@ -155,7 +179,7 @@ match = '^scan unchanged content and verify profiles \| (request GET ok cursors/
 why = "File permissions read the content cursor and need no container grant lookup."
 
 [[expect]]
-match = '^verify permissions with a pending download \| (request GET ok cursors/docs-content\.json: 0 -> 1|requests by kind GET cursors: 1 -> 2|(request GET ok|requests by kind GET) head\.json: 5 -> 4|request GET ok identity/2-\{hex\}\.json: 1 -> 0|requests by kind GET identity: 1 -> 0)$'
+match = '^verify permissions (with a pending download|without a readable content cursor) \| (request GET ok cursors/docs-content\.json: 0 -> 1|requests by kind GET cursors: 1 -> 2|(request GET ok|requests by kind GET) head\.json: 5 -> 4|request GET ok identity/2-\{hex\}\.json: 1 -> 0|requests by kind GET identity: 1 -> 0)$'
 why = "File permissions read the content cursor and need no container grant lookup."
 
 [[expect]]
@@ -165,3 +189,19 @@ why = "The listed reconcile ID marks the source pending. The read uses the conte
 [[expect]]
 match = '^verify (permissions|members) with a pending download \| provider_requests\.downloads: 8 -> 6$'
 why = "In each pass one primary retry replaces the two profile downloads for that object."
+
+[[expect]]
+match = '^verify (permissions|members) without a readable content cursor \| provider_requests\.downloads: 4 -> 2$'
+why = "Both passes check the primary download before comparing profiles. The other object has left the listing."
+
+[[expect]]
+match = '^record a pending download \| (?:report\[0\]: (.*"batches": )2(.*"batches": )2(.*) -> \1[1]\2[1]\3|state\.status\.pending_envelopes: 2 -> 1|(?:request GET ok|requests by kind GET) head\.json: 6 -> 5|request PUT ok cursors/docs-content\.json: 5 -> 4|requests by kind PUT cursors: 5 -> 4|request PUT ok envelopes/env:docs/content/4/0\.json: 1 -> 0|requests by kind PUT envelopes: 2 -> 1)$'
+why = "The batch reporting the file also saves its retry stamp."
+
+[[expect]]
+match = '^commit the full read \| (?:report\[0\]: (.*"env:docs/content/3/0"), "env:docs/content/4/0"(.*) -> \1\2|request GET ok envelopes/env:docs/content/4/0\.json: 1 -> 0|requests by kind GET envelopes: 2 -> 1)$'
+why = "One content envelope carries the retry."
+
+[[expect]]
+match = '^(?:record a pending download|commit the full read|verify (?:permissions|members) (?:with a pending download|without a readable content cursor)|publish the (?:available object|removed object permissions)) \| state\.(?:history: (.*) env:docs/content/4/0(.*) -> \1\2|objects: (.*), "envelopes/env:docs/content/4/0\.json"(.*) -> \3\4|status\.envelopes: (?:10 -> 9|12 -> 11|13 -> 12|15 -> 14|16 -> 15))$'
+why = "The object list and publication history omit the separate retry envelope."

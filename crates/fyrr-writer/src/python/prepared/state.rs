@@ -268,6 +268,7 @@ impl Preparation<'_> {
         // Content of this source counts only on the chain from its cursor: an
         // envelope that no cursor write confirmed never publishes.
         let read_chain = unlisted || !own_content.is_empty();
+        let mut fallback = None;
         let content = if self.kind != SyncKind::Content
             && (read_chain || (head.content.is_some() && self.file_access()))
         {
@@ -279,7 +280,11 @@ impl Preparation<'_> {
             .await
             {
                 // A broken content chain holds its content, not another read.
-                Err(WriterError::CursorInvalid) if unlisted && !self.file_access() => None,
+                Err(WriterError::CursorInvalid) if self.file_access() => {
+                    fallback = Some("verify-all-files".to_owned());
+                    None
+                }
+                Err(WriterError::CursorInvalid) if unlisted => None,
                 state => state?,
             }
         } else {
@@ -312,7 +317,7 @@ impl Preparation<'_> {
             }
         }
         Ok(Pending {
-            content_cursor: content.and_then(|state| state.cursor),
+            content_cursor: content.and_then(|state| state.cursor).or(fallback),
             source_pending,
             content_paths,
             confirmed_waits: (cursor.last.as_ref())
@@ -574,6 +579,35 @@ impl Preparation<'_> {
 mod tests {
     use super::*;
     use crate::scratch::index::Evidence;
+
+    #[test]
+    fn file_access_uses_providers_with_download_retries() {
+        let mut source: fyrr_core::config::SourceConfig =
+            serde_json::from_value(serde_json::json!({
+                "id": "docs", "type": "sharepoint", "permissions": "sync",
+                "settings": {"profiles": [{}]}
+            }))
+            .unwrap();
+        assert!(!file_access(&source));
+        source.scope.insert("library".into(), serde_json::json!({}));
+        for provider in [
+            "nextcloud",
+            "s3",
+            "gcs",
+            "azure-blob",
+            "smb",
+            "dropbox",
+            "onedrive",
+            "sharepoint",
+            "box",
+        ] {
+            source.provider = provider.to_owned();
+            assert_eq!(file_access(&source), provider != "box", "{provider}");
+        }
+        source.provider = "gcs".into();
+        source.settings.clear();
+        assert!(!file_access(&source));
+    }
 
     #[tokio::test]
     async fn command_cache_discards_bodies_when_head_identity_changes() {

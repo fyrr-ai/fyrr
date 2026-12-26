@@ -30,17 +30,29 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
         # New and changed files already differ from the published revisions.
         pending = (cursor or "").partition(":")[2]
-        self._retry = set(pending.split(",")) if pending else set()
+        self._defer = pending.endswith(":defer") and not self.context.full
+        self._retry = set(pending.removesuffix(":defer").split(",")) if pending else set()
         self._failed: set[str] = set()
-        if self._retry:
-            # Spend retries before the walk so a timeout or request limit
-            # cannot keep new files behind the same downloads on every run.
-            cursor = uuid4().hex
-            yield ContentBatch(changes=document_changes([]), cursor=cursor)
-        yield from super().content(cursor)
-        if self._failed:
-            end = uuid4().hex + ":" + ",".join(sorted(self._failed))
-            yield ContentBatch(changes=document_changes([]), cursor=end)
+
+        def save(stamps: set[str]) -> str:
+            return uuid4().hex + (":" + ",".join(sorted(stamps)) if stamps else "")
+
+        saved = None if self._defer else self._retry.copy()
+        try:
+            for batch in super().content(None):
+                saved = self._retry | self._failed
+                yield replace(batch, cursor=save(saved)) if saved else batch
+        except Exception:
+            # An interrupted retry must leave room for new files on the next
+            # pass. Access scans still need every pending stamp during it.
+            remaining = self._retry | self._failed
+            if pending and remaining and not self._defer and not self.context.full:
+                end = save(remaining) + ":defer"
+                yield ContentBatch(changes=document_changes([]), cursor=end)
+            raise
+        # Only a complete walk can retire stamps for files no longer listed.
+        if saved != self._failed:
+            yield ContentBatch(changes=document_changes([]), cursor=save(self._failed))
 
     def _upserts(self, known: dict[str, str], seen: set[str]) -> Iterator[Upsert]:
         yield from self._changes(lambda: known, seen, listing=False, indexed_only=False)
@@ -66,9 +78,12 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
             if indexed_only and (readable or not known) and doc.root_id not in known:
                 continue
             stamp = known[doc.root_id].partition(":")[2] if self._unchanged(doc, known) else ""
-            if stamp and (listing or (not self.context.full and stamp not in retries)):
+            if stamp and (
+                listing or self._defer or (not self.context.full and stamp not in retries)
+            ):
                 # Deletion confirmation can find a file the first walk never tried.
-                if listing and stamp in retries and len(self._failed) < _MAX_RETRIES:
+                if stamp in retries:
+                    retries.remove(stamp)
                     self._failed.add(stamp)
                 readable = True
                 continue
@@ -83,7 +98,6 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
                     skipped = doc.root_id, doc.version
                 seen.remove(doc.root_id)
                 continue
-            retries.discard(stamp)
             try:
                 change = self._document_change(doc)
             except errors as error:
@@ -95,6 +109,7 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
                     raise
                 failure = error.with_traceback(None)
                 change = self._document_change(replace(doc, size=None))
+            retries.discard(stamp)
             if change is None:
                 readable = True
                 seen.remove(doc.root_id)
@@ -111,7 +126,7 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
                 if accepted:
                     readable = True
                 else:
-                    if stamp and len(self._failed) < _MAX_RETRIES:
+                    if stamp and len(retries) + len(self._failed) < _MAX_RETRIES:
                         self._failed.add(stamp)
                     if isinstance(doc, BlockedFile):
                         failure = doc.error

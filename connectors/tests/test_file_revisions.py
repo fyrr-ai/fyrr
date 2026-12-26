@@ -257,7 +257,7 @@ def test_file_revisions(folder, monkeypatch):
 
 
 @pytest.mark.parametrize("folder", ["dropbox", "onedrive", "sharepoint"], indirect=True)
-def test_access_rechecks_pending_downloads(folder):
+def test_access_rechecks_pending_downloads(folder, monkeypatch):
     provider, populate, source, known, calls, denied = folder
     populate(3)
     for batch in source([]).content(None):
@@ -273,6 +273,12 @@ def test_access_rechecks_pending_downloads(folder):
 
     assert grants() == [False, False, True]
     assert calls.count(("download", "3")) == 2
+    monkeypatch.setattr(_snapshot, "BATCH_SECONDS", 0)
+    retry = source([]).content(cursor)
+    cursor = next(retry).cursor
+    assert grants() == [False, False, True]
+    for batch in retry:
+        cursor = batch.cursor
     denied.clear()
     assert grants() == [True, True, True]
     assert [calls.count(("download", str(i))) for i in (1, 2, 3)] == [4, 4, 2]
