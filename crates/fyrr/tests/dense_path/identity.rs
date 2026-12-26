@@ -80,6 +80,25 @@ async fn identity_explain_agrees_with_fetch_on_storage() {
             json!({"source_id":"incremental","root_id":id})
         };
         let report = super::hosts::command(&observed, &args);
+        let mut server = Mcp::spawn(
+            host_command(&observed).args(["writer", "mcp", "--allow-explain"]),
+            None,
+        );
+        server.send(json!({"jsonrpc":"2.0","id":9,"method":"tools/list"}));
+        let golden: Value = serde_json::from_slice(
+            &std::fs::read(common::repo().join("fixtures/mcp/tools-list-writer.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(server.read()["result"], golden);
+        let args = if id.starts_with("test://") {
+            json!({"person":person,"url":id})
+        } else {
+            json!({"person":person,"source":"incremental","root_id":id})
+        };
+        assert_eq!(
+            super::mcp::body(server.call("writer_explain", args)),
+            report
+        );
         let fetched = super::mcp::body(Mcp::open(&worker).call("fetch", selector));
         assert_eq!(
             report["publication_id"],

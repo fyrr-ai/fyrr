@@ -4,7 +4,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::process::Child;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub(super) struct Mcp {
+pub(crate) struct Mcp {
     child: Child,
     output: std::sync::mpsc::Receiver<std::io::Result<String>>,
     next: u64,
@@ -39,7 +39,7 @@ impl Mcp {
             log,
         )
     }
-    pub(super) fn spawn(command: &mut Command, log: Option<&Path>) -> Self {
+    pub(crate) fn spawn(command: &mut Command, log: Option<&Path>) -> Self {
         static NEXT_LOG: AtomicU64 = AtomicU64::new(0);
         let stderr_log = log.map(Path::to_owned).unwrap_or_else(|| {
             crate::common::target_tmp().join(format!(
@@ -126,7 +126,7 @@ impl Mcp {
     pub(super) fn pid(&self) -> u32 {
         self.child.id()
     }
-    pub(super) fn call(&mut self, name: &str, args: Value) -> Value {
+    pub(crate) fn call(&mut self, name: &str, args: Value) -> Value {
         self.next += 1;
         let id = self.next;
         self.send(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}}));

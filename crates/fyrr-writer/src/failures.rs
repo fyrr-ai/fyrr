@@ -1,8 +1,8 @@
 //! Best-effort diagnostics on the writer host. Never part of a cursor,
 //! a publication, the retry schedule or the health check.
-use crate::WriterError;
 use crate::sync::{PreparedReport, ProviderCause};
 use crate::worker::Diagnostic;
+use crate::{ProviderReason, WriterError};
 use chrono::{DateTime, Utc};
 use fyrr_core::config::{Config, SourceConfig};
 use fyrr_core::connector::SyncKind;
@@ -38,17 +38,24 @@ impl Failure {
         at: DateTime<Utc>,
         retry_at: Option<DateTime<Utc>>,
     ) -> Self {
-        let (code, cause) = report
+        let (mut code, cause) = report
             .and_then(PreparedReport::failure)
             .map_or((Code::Worker(fallback), None), |(code, cause)| {
                 (Code::Writer(code), cause)
             });
-        let kind = report
+        let failed = report
             .and_then(|report| report.kinds.as_deref())
             .unwrap_or_default()
             .iter()
-            .find(|k| k.error.is_some())
-            .map(|k| k.kind);
+            .find(|k| k.error.is_some());
+        // WriterError serializes as just its code. Use the existing worker
+        // diagnostic to retain the host's independent, closed classification.
+        if let Some(kind) = failed
+            && matches!(code, Code::Writer(WriterError::ProviderFailure))
+            && !kind.reason.is_other()
+        {
+            code = Code::Worker(Diagnostic::ProviderDetail(None, kind.reason));
+        }
         let micros = |time: DateTime<Utc>| {
             DateTime::from_timestamp_micros(time.timestamp_micros()).unwrap_or(time)
         };
@@ -57,7 +64,7 @@ impl Failure {
             cause,
             at: micros(at),
             retry_at: retry_at.map(micros),
-            kind,
+            kind: failed.map(|k| k.kind),
         }
     }
 
@@ -110,10 +117,25 @@ fn read(path: &Path) -> Option<Failure> {
 
 pub(crate) fn status(config: &Config, source: &SourceConfig) -> Option<serde_json::Value> {
     let failure = read(&path(config, source)?)?;
-    Some(serde_json::json!({
-        "code": failure.code(), "cause": failure.cause,
-        "at": failure.at, "retry_at": failure.retry_at,
-    }))
+    let (code, cause) = failure.codes();
+    let mut result = serde_json::json!({
+        "code":code, "cause":cause, "at":failure.at, "retry_at":failure.retry_at,
+    });
+    let next = match failure.code {
+        Code::Worker(d @ (Diagnostic::TimedOut | Diagnostic::InvalidSource)) => Some(d.to_string()),
+        _ if code == "provider_failure" => {
+            let reason = match failure.code {
+                Code::Worker(Diagnostic::ProviderDetail(_, reason)) => reason,
+                _ => ProviderReason::Other,
+            };
+            crate::sync::provider_hint(source, std::iter::once((cause, reason)), None)
+        }
+        _ => fyrr_storage::code_hint(code, None),
+    };
+    if let Some(next) = next {
+        result["next"] = next.into();
+    }
+    Some(result)
 }
 
 enum Update {

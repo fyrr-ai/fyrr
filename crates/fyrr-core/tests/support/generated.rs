@@ -597,6 +597,10 @@ fn published_files(arrow: &Value) -> Vec<GeneratedFile> {
             contents: pretty(&openapi()),
         },
         GeneratedFile {
+            path: "fixtures/mcp/tools-list-writer.json".into(),
+            contents: pretty(&fyrr_core::mcp::writer_tools(true)),
+        },
+        GeneratedFile {
             path: "fixtures/mcp/tools-list.json".into(),
             contents: pretty(&tools_list()),
         },

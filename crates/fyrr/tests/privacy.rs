@@ -583,6 +583,15 @@ mod providers {
             ));
             let path = sandbox.input(&format!("{name}.toml"), &config);
             let path = path.to_str().expect("path");
+            let mut server = crate::dense_path::mcp::Mcp::spawn(
+                sandbox
+                    .configured_command(path.as_ref(), ["writer", "mcp"])
+                    .env("NOTION_SENTINEL_TOKEN", &secret),
+                Some(&sandbox.output().join("mcp.stderr")),
+            );
+            let result = server.call("config_check", serde_json::json!({}));
+            assert_eq!(result["isError"], !valid);
+            assert!(sentinels.found_in(&result.to_string()).is_empty());
             for command in ["check", "show"] {
                 let output = sandbox.run(
                     ["--config", path, "config", command],

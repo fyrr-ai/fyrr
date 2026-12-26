@@ -157,7 +157,9 @@ fn main() -> ExitCode {
             fyrr_reader::cli::run(command, &cli.config)
         }
         #[cfg(feature = "writer")]
-        Command::Writer(command) => fyrr_writer::cli::run(command, &cli.config),
+        Command::Writer(command) => {
+            fyrr_writer::cli::run(command, &cli.config, |loaded| config_issues(loaded, false))
+        }
         #[cfg(not(feature = "writer"))]
         Command::Writer { .. } => {
             eprintln!(
@@ -261,11 +263,7 @@ fn report(issues: &[Issue]) -> usize {
         .count()
 }
 
-fn config_check(path: &Path, no_env: bool) -> ExitCode {
-    let loaded = match load(path) {
-        Ok(loaded) => loaded,
-        Err(code) => return code,
-    };
+fn config_issues(loaded: &LoadedConfig, no_env: bool) -> Vec<Issue> {
     let mut issues = loaded.validate();
     // Only the HTTP reader needs a way to authenticate callers, so this is not
     // a validation error: the writer publishes identity from the same file.
@@ -293,6 +291,16 @@ fn config_check(path: &Path, no_env: bool) -> ExitCode {
         issues.extend(loaded.missing_secrets(&ProcessEnvironment));
         issues.extend(loaded.api_key_secret_issues(&ProcessEnvironment));
     }
+    issues
+}
+
+fn config_check(path: &Path, no_env: bool) -> ExitCode {
+    let loaded = match load(path) {
+        Ok(loaded) => loaded,
+        Err(code) => return code,
+    };
+    #[cfg_attr(not(feature = "writer"), allow(unused_mut))]
+    let mut issues = config_issues(&loaded, no_env);
     // Sources against their installed connector providers.
     #[cfg(feature = "writer")]
     match fyrr_writer::check_providers(&loaded.config) {
