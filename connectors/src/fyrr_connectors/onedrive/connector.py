@@ -66,9 +66,9 @@ def _identity(item, scope: Scope, folder: str) -> str | None:
         ):
             return None
         if isinstance(item.get("folder"), dict):
-            if item.get("file") is not None or "error" in item:
+            if item.get("file") is not None or (scope.include_subfolders and "error" in item):
                 raise ItemError("onedrive_item_invalid")
-            if not scope.include_subfolders:
+            if not scope.include_subfolders and "error" not in item:
                 return None
     match item:
         case {
@@ -397,10 +397,13 @@ class GraphFiles(
         return delegate
 
     def _children(self, api, base: str, scope: Scope, folder: str) -> Iterator[tuple[dict, str]]:
-        for item in pages(api, f"{base}/{folder}/children", params=_FIELDS):
+        limit = ValueError("onedrive_tree_limit") if scope.include_subfolders else None
+        for item in pages(
+            api, f"{base}/{folder}/children", params=_FIELDS, entry_limit_error=limit
+        ):
             self._listed(1)
-            if scope.include_subfolders and (self._entries or 0) > _http.MAX_ENTRIES:
-                raise ValueError("onedrive_tree_limit")
+            if limit and (self._entries or 0) > _http.MAX_ENTRIES:
+                raise limit
             identity = _identity(item, scope, folder)
             if identity is not None:
                 yield item, identity
@@ -428,33 +431,53 @@ class GraphFiles(
         if not scope.include_subfolders:
             yield from self._children(api, base, scope, root)
             return
-        if self._primary_reads is not None:
-            self._parents = {}
         pending = deque([(root, 0, expected)])
-        visited = {root}
-        folders = 1
+        folders = {root}
+        parents: dict[str, str] = {}
         while pending:
             folder, depth, expected = pending.popleft()
             before = self._entries or 0
             for item, identity in self._children(api, base, scope, folder):
-                if identity in visited or identity.lower() == "root":
+                if identity in folders or identity.lower() == "root":
                     raise ValueError("onedrive_item_invalid")
-                visited.add(identity)
                 if item.get("folder") is not None:
-                    if not isinstance(item["folder"], dict) or any(
-                        item.get(k) is not None for k in ("remoteItem", "deleted", "package")
+                    if (
+                        identity in parents
+                        or not isinstance(item["folder"], dict)
+                        or any(
+                            item.get(k) is not None for k in ("remoteItem", "deleted", "package")
+                        )
                     ):
                         raise ValueError("onedrive_item_invalid")
-                    folders += 1
-                    if depth >= MAX_DEPTH or folders > _http.MAX_PAGES:
+                    folders.add(identity)
+                    if depth >= MAX_DEPTH or len(folders) > _http.MAX_PAGES:
                         raise ValueError("onedrive_tree_limit")
                     pending.append((identity, depth + 1, _child_count(item["folder"])))
-                else:
-                    if self._parents is not None:
-                        self._parents.setdefault(folder, set()).add(identity)
+                    continue
+                # A missing facet can hide an entire subtree, not just one file.
+                if not isinstance(item.get("file"), dict):
+                    raise ValueError("onedrive_item_invalid")
+                # A move can list one file twice. Check readers at its last location.
+                first = identity not in parents
+                parents[identity] = folder
+                if first:
                     yield item, identity
-            if expected is not None and (self._entries or 0) - before != expected:
-                raise ValueError("graph_response_invalid")
+            count = (self._entries or 0) - before
+            if expected is not None and count != expected:
+                # The parent's count can predate an edit in this folder.
+                info = api.get(f"{base}/{folder}", params={"$select": "id,folder"})
+                if (
+                    not isinstance(info, dict)
+                    or "error" in info
+                    or info.get("id") != folder
+                    or not isinstance(info.get("folder"), dict)
+                    or _child_count(info["folder"]) != count
+                ):
+                    raise ValueError("graph_response_invalid")
+        if self._primary_reads is not None:
+            self._parents = {}
+            for identity, folder in parents.items():
+                self._parents.setdefault(folder, set()).add(identity)
 
     def _folder_files(self, api, scope: Scope, site: str | None = None) -> Iterator[File]:
         base = f"/v1.0/drives/{scope.drive_id}/items"

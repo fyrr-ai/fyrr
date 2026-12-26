@@ -349,6 +349,68 @@ def test_tree_moves_and_profiles(graph, provider):
     assert sync() == [("delete", "nested")]
 
 
+@pytest.mark.parametrize("provider", ["onedrive", "sharepoint"])
+@pytest.mark.parametrize("event", ["missing", "denied", "add", "move"])
+def test_tree_changes_during_scan(graph, provider, event):
+    files = graph.responses
+    files.update(library_files())
+    files[LIST] = {"value": []}
+    library = dict(LIBRARY, include_subfolders=True)
+    scope = library if provider == "onedrive" else {"site_id": SITE, "library": library}
+    base = ITEM.rsplit("/", 1)[0]
+    parent = files[ITEM]["parentReference"]
+    child = dict(id="sub", folder={"childCount": 1}, parentReference=parent)
+    files[CHILDREN]["value"].append(child)
+    nested = dict(files[ITEM], id="nested", parentReference=dict(parent, id="sub"))
+    files[base + "/nested"] = nested
+    files[base + "/nested/content"] = files[ITEM + "/content"]
+    files[base + "/sub/children"] = {"value": [nested]}
+    known = {}
+
+    def source():
+        return scan(provider, graph.source["settings"], scope, known, readers=())
+
+    [batch] = source().content(None)
+    known.update((row["root_id"], row["source_revision"]) for row in batch.changes.to_pylist())
+    assert len(known) == 2 and not any(path == base + "/sub" for path, _ in graph.calls)
+    if event in ("missing", "denied"):
+        del child["folder"]
+        if event == "denied":
+            child["error"] = {"code": "accessDenied"}
+        for walk in (source().content, source().listing, source().permissions):
+            with pytest.raises(ValueError, match="onedrive_item_invalid"):
+                next(walk(None))
+        return
+
+    graph.calls.clear()
+    if event == "add":
+        added = dict(nested, id="added")
+        files[base + "/sub/children"]["value"].append(added)
+        files[base + "/added"] = added
+        files[base + "/added/content"] = files[ITEM + "/content"]
+        files[base + "/sub"] = dict(child, folder={"childCount": 2})
+        [row] = [r for batch in source().content(None) for r in batch.changes.to_pylist()]
+        assert row["root_id"].endswith(":added")
+    else:
+        # The file appeared under two parents during the primary walk.
+        child["folder"]["childCount"] = 2
+        moved = dict(files[ITEM], parentReference=nested["parentReference"])
+        files[base + "/sub/children"]["value"].append(moved)
+        files[ITEM] = moved
+        assert not list(source().content(None))
+    for token, uid in USERS.items():
+        graph.views[token]["/v1.0/me"] = {"id": uid, "accountEnabled": True}
+        graph.views[token][CHILDREN] = {"value": [child]}
+    [grants] = source().permissions(None)
+    readers = {doc.root_id.split(":")[-1]: doc.readers for doc in grants.documents}
+    assert len(readers["nested"]) == 2
+    checks = [q for path, q in graph.calls if path == base + "/sub"]
+    if event == "add":
+        assert not readers["01ABC"] and checks == [{"$select": ["id,folder"]}] * 3
+    else:
+        assert not checks and sum(path == ITEM + "/content" for path, _ in graph.calls) == 4
+
+
 def test_refuse_unverified_library_before_download(graph):
     for drives in (
         [{**DRIVE, "id": "other"}],

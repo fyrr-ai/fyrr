@@ -88,7 +88,9 @@ class AppToken:
         return token
 
 
-def pages(client, path: str, *, params=None) -> Iterator[dict]:
+def pages(
+    client, path: str, *, params=None, entry_limit_error: ValueError | None = None
+) -> Iterator[dict]:
     from ._http import MAX_ENTRIES, entries
 
     origin = urlsplit(client.origin)
@@ -108,7 +110,7 @@ def pages(client, path: str, *, params=None) -> Iterator[dict]:
         items = entries(data.get("value"), ValueError("graph_response_invalid"))
         count += len(items)
         if count > MAX_ENTRIES:
-            raise ValueError("graph_response_invalid")
+            raise entry_limit_error or ValueError("graph_response_invalid")
         # Graph pages some collections, such as mail, by the number of items to skip. New ones
         # at the front move the end of a page to the start of the next. A whole page that
         # comes again is no such shift.

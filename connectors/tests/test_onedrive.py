@@ -198,6 +198,7 @@ def test_reject_incomplete_scan(graph, monkeypatch):
         {"name": "bad\x85.txt"},
         {"name": ""},
         {"file": None},
+        {"file": None, "folder": {}, "error": {"code": "accessDenied"}},
         {"webUrl": "https://example.org/" + "a" * 4096},
     ):
         calls.clear()
@@ -292,14 +293,30 @@ def test_tree_membership_and_bounds(graph, monkeypatch):
             patch.setattr(module, name, maximum - 1)
             with pytest.raises(ValueError, match="onedrive_tree_limit"):
                 run(scope=scope)
+    with monkeypatch.context() as patch:
+        patch.setattr(_http, "MAX_ENTRIES", 1)
+        with pytest.raises(ValueError, match="onedrive_tree_limit"):
+            run(scope=scope)
+        with pytest.raises(ValueError, match="graph_response_invalid"):
+            run()
     child["folder"] = {"childCount": 2}
-    with pytest.raises(ValueError, match="graph_response_invalid"):
-        run(scope=scope)
+    for fresh in (
+        child,
+        dict(child, id="other", folder={"childCount": 1}),
+        dict(child, folder={}),
+        dict(child, folder={"childCount": True}),
+    ):
+        calls.clear()
+        responses[BASE + "/sub"] = fresh
+        with pytest.raises(ValueError, match="graph_response_invalid"):
+            run(scope=scope)
+        assert calls == [CHILDREN, sub, BASE + "/sub"]
     child["folder"] = {"childCount": 1}
     for change in (
         {"id": "folder"},
         {"id": "../other"},
         {"id": "root"},
+        {"error": {"code": "accessDenied"}},
         {"file": {}},
         {"folder": "invalid"},
         {"parentReference": {"driveId": "other", "id": "sub"}},
