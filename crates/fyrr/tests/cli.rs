@@ -417,7 +417,12 @@ fn writer_sync_rejects_dry_run_with_due_before_loading_config() {
 #[test]
 fn writer_directory_sync_rejects_connector_only_options() {
     let missing = config_arg(&common::target_tmp().join("does-not-exist.toml"));
-    for flags in [&["--full"][..], &["--jobs", "2"], &["--jobs", "4"]] {
+    for flags in [
+        &["--full"][..],
+        &["--jobs", "2"],
+        &["--jobs", "4"],
+        &["--json"],
+    ] {
         let mut command = vec!["--config", &missing, "writer", "sync", "--directory"];
         command.extend_from_slice(flags);
         let output = fyrr(&command, false);

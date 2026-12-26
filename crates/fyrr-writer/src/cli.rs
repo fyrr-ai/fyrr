@@ -27,7 +27,7 @@ pub enum WriterCommand {
     /// Sync all configured sources, or the named ones, into prepared envelopes.
     Sync {
         /// Pull the configured canonical directory instead of connector sources.
-        #[arg(long, conflicts_with_all = ["sources", "kinds", "full", "dry_run", "due", "jobs"])]
+        #[arg(long, conflicts_with_all = ["sources", "kinds", "full", "dry_run", "due", "jobs", "json"])]
         directory: bool,
         /// Source IDs; all configured sources when omitted.
         sources: Vec<String>,
@@ -39,6 +39,9 @@ pub enum WriterCommand {
         /// Incompatible with --due.
         #[arg(long, conflicts_with = "due")]
         dry_run: bool,
+        /// Print JSON even on a terminal.
+        #[arg(long, conflicts_with = "dry_run")]
+        json: bool,
         /// A sync kind to run (repeatable): content, permissions, members or
         /// reconcile. Default: every kind the provider implements and the
         /// source's connection type uses.
@@ -311,6 +314,7 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                 sources,
                 full,
                 dry_run,
+                json,
                 kinds,
                 timeout,
                 jobs,
@@ -335,7 +339,8 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                 if *dry_run {
                     sync::dry_run(loaded, &options)
                 } else {
-                    sync::prepared(loaded, &options, *full, *due)
+                    let summary = std::io::stdout().is_terminal() && !json;
+                    sync::prepared(loaded, &options, *full, *due, summary)
                 }
             }
             WriterCommand::Keys => runtime_command(runtime, crate::keys::publish(config)),
