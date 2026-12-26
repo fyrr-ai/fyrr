@@ -159,13 +159,22 @@ def linear(monkeypatch):
 def test_team_issues(linear):
     run, calls, _, _ = linear
     inline = {**COMMENT, "issueId": None}
-    issue = {**ISSUE, "comments": comments(REPLY, inline)}
+    issue = {
+        **ISSUE,
+        "comments": comments(REPLY, inline),
+        "creator": {"displayName": "Zoë"},
+        "assignee": {"displayName": "佐藤"},
+        "priorityLabel": "Urgent",
+    }
     pages = [page(issue, more=True, cursor="opaque+/="), page(SECOND), page(team=OTHER)]
     content = run("content", *pages, teams=(TEAM, OTHER))
     first, second = content.documents[0]["body"]["changes"]
     assert first["root_id"] == "linear:issue:" + ISSUE["id"]
     assert first["readers"] == ["grp:eng"]
+    assert first["attributes"] == ["type=issue", "priority=Urgent", "assignee=佐藤"]
+    assert second["attributes"] == ["type=issue"]
     assert first["metadata"] == {
+        "author": "Zoë",
         "source_type": "linear-issue",
         "source_uri": ISSUE["url"],
         "title": "ENG-7 Hledání",
@@ -188,6 +197,9 @@ def test_team_issues(linear):
     ]
     assert all(
         req["query"].lstrip().startswith("query ")
+        and "creator { displayName }" in req["query"]
+        and "assignee { displayName }" in req["query"]
+        and "priorityLabel" in req["query"]
         and "team(id: $team)" in req["query"]
         and "comments(first: 30, orderBy: createdAt, includeArchived: false)" in req["query"]
         and "first: $first, after: $after, includeArchived: false, includeSubTeams: false"
@@ -351,6 +363,7 @@ def test_delegated_issues(linear, monkeypatch):
     views = {
         "same": [page(ISSUE)],
         "absent": [page()],
+        "different_assignee": [page({**ISSUE, "assignee": {"displayName": "Eve"}})],
         "hidden_reply": [page({**ISSUE, "comments": comments(COMMENT)})],
         "changed": [page({**ISSUE, "description": "redacted"})],
         "partial": [

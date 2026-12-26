@@ -89,9 +89,21 @@ class _Entry:
 @dataclass(frozen=True)
 class Document(_Entry):
     text: str
+    _: KW_ONLY
+    author: str | None = None
+    attributes: tuple[str, ...] = ()
 
     def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
-        return self._upsert(self.text, readers, limit)
+        change = self._upsert(self.text, readers, limit)
+        # Display names follow the next edit. A rename alone must neither
+        # republish a snapshot nor invalidate the proof of its revision.
+        if self.author or self.attributes:
+            return replace(
+                change,
+                metadata=replace(change.metadata, author=self.author),
+                attributes=self.attributes,
+            )
+        return change
 
 
 # Bump when decoding or document extraction changes.

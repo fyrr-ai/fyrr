@@ -16,13 +16,13 @@
 | Narrow a search by project, date or attribute | [Filters](#filters) |
 | List documents in an order, or visit all of them | [Ordering a listing](#ordering-a-listing), [Paging and scanning](#paging-and-scanning) |
 | Read a document, or more text around a hit | [`fetch`](#fetch) |
-| See which projects, authors and source types exist | [`list_filters`](#list_filters) |
+| See which projects, authors, source types and connector attributes exist | [`list_filters`](#list_filters) |
 | Count documents | [`aggregate`](#aggregate) |
 | Choose the reply format, or tell the agent when to search | [Reply formats](#reply-formats), [Instructions for the agent](#instructions-for-the-agent) |
 | Understand an error | [Errors](#errors) |
 | Write a client | [Transport](#transport), [Response metadata](#response-metadata), [Concurrency, deadlines and cancellation](#concurrency-deadlines-and-cancellation), [Schemas and example files](#schemas-and-example-files) |
 
-The tools follow the MCP contract version (currently `4.2`). Every tool definition carries
+The tools follow the MCP contract version (currently `4.3`). Every tool definition carries
 it in `_meta["fyrr/schema_version"]`, and every successful response in the default format
 carries it in `metadata.schema_version`.
 
@@ -55,7 +55,7 @@ The answer lists the best documents first. This one is shortened:
       }
     }
   ],
-  "metadata": {"schema_version": "4.2", "publication_id": "pub-000042", "degraded": []}
+  "metadata": {"schema_version": "4.3", "publication_id": "pub-000042", "degraded": []}
 }
 ```
 
@@ -84,7 +84,7 @@ The answer holds the text of the document in `records`, again shortened:
     }
   ],
   "next_cursor": null,
-  "metadata": {"schema_version": "4.2", "publication_id": "pub-000042", "degraded": []}
+  "metadata": {"schema_version": "4.3", "publication_id": "pub-000042", "degraded": []}
 }
 ```
 
@@ -140,6 +140,26 @@ value that does not exist matches nothing and is not an error. Ask
 **Documents written over the [write API](http-write.md)** have no author, project, date or
 connector labels. So `projects`, `authors`, `updated_after`, `updated_before` and `attributes`
 find none of them. Use `filter` with your own [attributes](tuning.md#namespaceattributes).
+
+### Shared connector attributes (needs v0.3.0)
+
+To list high-priority issues assigned to Ada, ask `search` for
+
+```json
+{"order":"updated_at","attributes":[{"key":"assignee","values":["Ada"]},{"key":"priority","values":["High"]}]}
+```
+
+| Key | Values |
+| --- | --- |
+| `assignee` | Jira and Linear display names or GitHub logins. Any assignee can match. Unassigned issues omit the key. |
+| `priority` | The priority name in Jira or Linear. |
+| `type` | Jira issue type, Linear `issue`, GitHub issue type (default `issue`) or `pull request`. |
+| `project_name` | Confluence space name or key, GitLab project name or single-project path, or Zulip channel name. Use `projects` for the numeric ID except for GitLab groups. |
+| `project_id` | Numeric GitLab project ID for a group source. The path still works in `projects`. |
+
+Names match exactly. Two people with the same display name both match. Use
+`sources` to narrow the search. New fields appear on new or edited documents.
+A space or channel rename alone leaves the indexed name unchanged until the next edit.
 
 ### Newest first
 
@@ -558,8 +578,8 @@ are signed with the identity hashing key (HMAC-SHA256).
 
 ## `list_filters`
 
-Lists the values that you can pass to `projects`, `source_types` and `authors`, each with
-the number of documents the caller may read.
+Lists the values that you can pass to `projects`, `source_types`, `authors` and
+`attributes` (attributes need v0.3.0). Each count includes only documents the caller may read.
 
 | Argument | Meaning |
 | --- | --- |
@@ -569,13 +589,16 @@ the number of documents the caller may read.
 {
   "projects": {"status": "values", "values": [{"value": "ENG", "count": 412}]},
   "source_types": {"status": "values", "values": []},
-  "authors": {"status": "too_many", "values": []}
+  "authors": {"status": "too_many", "values": []},
+  "attributes": {"priority": {"status": "values", "values": [{"value": "High", "count": 3}]}}
 }
 ```
 
 - Each list holds at most 64 values, sorted by their bytes. With more, `status` is
   `too_many` and the list is empty.
-- Documents without a value are not counted.
+- `attributes` lists the first 16 keys in byte order. If there are more,
+  `attributes_truncated` is true. The 64-value limit applies separately to each key.
+- Each document counts once per distinct value. Missing values do not count.
 - If the caller can read more than `reader.filter_count_max_rows` rows, the answer is
   `scan_limit_exceeded` and holds no counts. fyrr counts rows here before it joins the
   records of a document. This tool has no filter to narrow, so raise the setting.

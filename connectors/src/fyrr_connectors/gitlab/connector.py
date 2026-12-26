@@ -7,6 +7,8 @@ from datetime import UTC, date, datetime
 from urllib.parse import parse_qs, urlsplit
 
 from .. import _http
+from .._filters import attributes
+from .._filters import name as field_name
 from .._snapshot import Document, Grant, SyncedSnapshot
 from .._snapshot_http import client
 from ..arrow import Delete, Upsert
@@ -170,18 +172,26 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
             scope = self.context.scope
             for info, name, feeds in self._projects(client):
                 project = info["id"]
+                labels = attributes(
+                    project_id=str(project) if scope.group_id is not None else None,
+                    project_name=field_name(info, "name"),
+                )
+                if scope.project_id is not None and (
+                    path := field_name(info, "path_with_namespace")
+                ):
+                    labels += attributes(project_name=path)
                 for feed in feeds:
                     path = f"/api/v4/projects/{project}/{feed}"
                     params = {"scope": "all", "order_by": "created_at", "sort": "asc"}
                     if feed == "issues":
                         params["confidential"] = "false"
                     for item in self._items(client, path, **params):
-                        if doc := self._document(client, item, feed, project, name):
+                        if doc := self._document(client, item, feed, project, name, labels):
                             yield doc
                 if (scope.prose or scope.code) and (
                     self.context.permissions == "fixed" or _syncable(info)
                 ):
-                    yield from files(client, info, name, scope, self._items)
+                    yield from files(client, info, name, scope, self._items, labels)
 
     def _upserts(self, known: dict[str, str], seen: set[str]) -> Iterator[Upsert]:
         self._blank: set[str] = set()
@@ -266,7 +276,9 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
         if totals.get("X-Total", count) != count or totals.get("X-Total-Pages", page) not in pages:
             raise ValueError("gitlab_paging_invalid")
 
-    def _document(self, client, item, feed: str, project: int, name: str) -> Document | None:
+    def _document(
+        self, client, item, feed: str, project: int, name: str, labels: tuple[str, ...]
+    ) -> Document | None:
         issue = feed == "issues"
         for key in ("project_id",) if issue else ("project_id", "target_project_id"):
             if type(item.get(key)) is not int or item[key] != project:
@@ -294,6 +306,11 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
         ):
             raise ValueError("gitlab_response_invalid")
         kind = "issue" if issue else "merge-request"
+        # Issue-only walks have no project detail request.
+        if not labels:
+            path, separator, _ = urlsplit(url).path.strip("/").partition("/-/")
+            if separator:
+                labels = attributes(project_name=path)
         return _Conversation(
             f"gitlab:project:{project}:{kind}:{identity}",
             f"gitlab-{kind}",
@@ -301,6 +318,9 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
             title,
             description or "",
             project=name,
+            author=field_name(item.get("author"), "username")
+            or field_name(item.get("author"), "name"),
+            attributes=labels,
             status=state,
             updated_at=_timestamp(item.get("updated_at")),
             comments=(lambda: self._comments(client, item, feed))

@@ -987,25 +987,71 @@ impl PreparedReader {
         Ok(metadata)
     }
     pub async fn list_filters(&mut self, args: &ListFiltersInput) -> Result<ListFiltersOutput> {
+        use arrow_array::{ListArray, StringArray};
+        use fyrr_core::limits::mcp::MAX_ATTRIBUTE_FILTERS;
+
+        fn count(map: &mut BTreeMap<String, u64>, value: &str) {
+            if map.len() <= LIST_FILTERS_MAX_VALUES {
+                match map.get_mut(value) {
+                    Some(count) => *count += 1,
+                    None => {
+                        map.insert(value.to_owned(), 1);
+                    }
+                }
+            }
+        }
+
         args.validate().map_err(|_| InvalidArgument)?;
         let mut counts: [BTreeMap<String, u64>; 3] = Default::default();
-        let columns = ["project", "source_type", "author"];
+        let mut attributes = BTreeMap::<String, BTreeMap<String, u64>>::new();
+        let mut attributes_truncated = false;
+        let columns = ["project", "source_type", "author", "attributes"];
         let metadata = self
             .scan_documents(None, &columns, |batch, rows| {
                 for (map, column) in counts.iter_mut().zip(columns) {
                     let values = strings(batch, column)?;
-                    for row in rows {
-                        if values.is_null(*row) || map.len() > LIST_FILTERS_MAX_VALUES {
+                    for &row in rows {
+                        if values.is_valid(row) {
+                            count(map, values.value(row));
+                        }
+                    }
+                }
+                let lists: &ListArray = column(batch, "attributes", PublicationRowsInvalid)?;
+                let labels = lists
+                    .values()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or(PublicationRowsInvalid)?;
+                let mut seen = HashSet::new();
+                for &row in rows {
+                    if lists.is_null(row) {
+                        continue;
+                    }
+                    seen.clear();
+                    let offsets = lists.value_offsets();
+                    for i in offsets[row] as usize..offsets[row + 1] as usize {
+                        let label = labels.value(i);
+                        if !seen.insert(label) {
                             continue;
                         }
-                        // A value counted before is not copied again.
-                        let value = values.value(*row);
-                        match map.get_mut(value) {
-                            Some(count) => *count += 1,
-                            None => {
-                                map.insert(value.to_owned(), 1);
-                            }
+                        let (key, value) = label.split_once('=').ok_or(PublicationRowsInvalid)?;
+                        if let Some(map) = attributes.get_mut(key) {
+                            count(map, value);
+                            continue;
                         }
+                        // Retain the same keys in any scan order. A dropped key
+                        // can never move back into the first set.
+                        if attributes.len() == MAX_ATTRIBUTE_FILTERS {
+                            attributes_truncated = true;
+                            if attributes
+                                .last_key_value()
+                                .is_some_and(|(last, _)| key > last.as_str())
+                            {
+                                continue;
+                            }
+                            attributes.pop_last();
+                        }
+                        count(attributes.entry(key.to_owned()).or_default(), value);
                     }
                 }
                 Ok(())
@@ -1032,6 +1078,11 @@ impl PreparedReader {
             projects: values(projects),
             source_types: values(source_types),
             authors: values(authors),
+            attributes: attributes
+                .into_iter()
+                .map(|(key, map)| (key, values(map)))
+                .collect(),
+            attributes_truncated,
             metadata,
         })
     }

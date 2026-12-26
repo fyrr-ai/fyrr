@@ -5,6 +5,7 @@ import json
 import unicodedata
 from datetime import datetime
 
+from .._filters import attributes, name
 from ..arrow import Location, Metadata, Section
 from ..validate import MAX_LABELS, MAX_METADATA_VALUE_BYTES
 from .adf import ADFError, text
@@ -43,6 +44,18 @@ def byline(comment):
     if not name:
         return "unknown:"
     return f"{name} (customer):" if author.get("accountType") == "customer" else f"{name}:"
+
+
+def issue_attributes(issue) -> tuple[str, ...]:
+    fields = issue["fields"]
+    return (
+        "jira.key=" + issue["key"],
+        *attributes(
+            type=name(fields.get("issuetype"), "name"),
+            priority=name(fields.get("priority"), "name"),
+            assignee=name(fields.get("assignee"), "displayName"),
+        ),
+    )
 
 
 def document(identity, project, issue, comments, context, targets=(), dynamic=False, groups=()):

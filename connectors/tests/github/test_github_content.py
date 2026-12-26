@@ -18,7 +18,9 @@ from fyrr_connectors.provider import provider_info
 
 
 def test_issues_prs_prose_and_metadata(github, index):
-    github.topic(body="Issue body.")
+    github.topic(
+        body="Issue body.", assignees=[{"login": "a"}, {"login": "b"}], type={"name": "Bug"}
+    )
     github.comment(body="Issue comment.")
     github.topic(kind="pr", number=2, body="PR body.")
     github.comment(kind="pr", number=2, body="PR discussion.")
@@ -31,6 +33,9 @@ def test_issues_prs_prose_and_metadata(github, index):
     )
     changes = index.sync()
     assert len(changes) == 3
+    attrs = {c["metadata"]["source_type"]: c["attributes"] for c in changes.values()}
+    assert attrs["github-issue"] == ["type=Bug", "assignee=a", "assignee=b"]
+    assert attrs["github-pr"] == ["type=pull request"]
     combined = "\n".join(
         section["text"] for change in changes.values() for section in change["sections"]
     )

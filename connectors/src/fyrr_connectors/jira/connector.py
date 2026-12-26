@@ -317,7 +317,7 @@ class Jira(Connector[Settings, Scope]):
                 ),
                 metadata=meta,
                 sections=sections,
-                attributes=("jira.key=" + issue["key"],),
+                attributes=render.issue_attributes(issue),
                 readers=self.context.readers if self.context.permissions == "fixed" else (),
             )
             encoded = ContentBatcher.encode(change)

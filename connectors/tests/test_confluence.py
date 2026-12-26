@@ -100,13 +100,23 @@ def sync(monkeypatch):
 
 def test_confluence_pages(sync):
     settings, replies, requests, _ = sync
-    scope = {"spaces": [42, 73]}
+    scope = {"spaces": [42, 73], "space_names": [{"id": 73, "name": "Příručky"}]}
 
     def run(kind):
         return testkit.run_sync("confluence", kind, settings=settings, scope=scope)
 
     responses = [
-        ([page(1)], {"next": NEXT}, {"Link": f'<{NEXT}>; rel="next", <{BASE}>; rel="base"'}),
+        (
+            [
+                {
+                    **page(1),
+                    "authorId": "account:123",
+                    "_links": {"webui": "/spaces/ENG/pages/1/Guide"},
+                }
+            ],
+            {"next": NEXT},
+            {"Link": f'<{NEXT}>; rel="next", <{BASE}>; rel="base"'},
+        ),
         ([page(2)], {}, {"Link": f'<{BASE}>; rel="base"'}),
         ([page(3, 73)], {}, {}),
     ]
@@ -122,6 +132,9 @@ def test_confluence_pages(sync):
     roots = [f"confluence:{CLOUD}:page:{i}" for i in (1, 2, 3)]
     assert [row["root_id"] for row in changes] == roots
     assert [row["metadata"]["project"] for row in changes] == ["42", "42", "73"]
+    assert changes[0]["metadata"]["author"] == "account:123"
+    assert changes[0]["attributes"] == ["project_name=ENG"]
+    assert changes[2]["attributes"] == ["project_name=Příručky"]
     assert changes[0]["readers"] == ["grp:testkit"]
     assert changes[0]["sections"][0]["text"] == "Návod\n\nPříliš 🦊"
     assert changes[0]["metadata"]["source_uri"] == BASE + "/pages/viewpage.action?pageId=1"

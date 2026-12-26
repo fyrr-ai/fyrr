@@ -94,6 +94,9 @@ issue gets a new key or moves to another project.
 | `status`, `labels` | From the issue |
 | `created_at`, `updated_at` | From the issue |
 
+**[Search filters](../mcp-tools.md#shared-connector-attributes-needs-v030) (needs v0.3.0).** Filter issues by `type`, `priority` and the assignee's display name (`assignee`).
+The `jira.key` filter still accepts the issue key.
+
 A document has a section for each of these:
 
 - **The issue's fields:** the key with the summary, the description, status, type, priority,

@@ -50,7 +50,7 @@ The answer holds the hits, best first, and `metadata` about the request:
     }
   ],
   "metadata": {
-    "schema_version": "4.2",
+    "schema_version": "4.3",
     "publication_id": "pub-000042",
     "committed_at": "2026-09-30T10:01:30Z",
     "degraded": [],

@@ -56,7 +56,7 @@ snapshot = false
 
 [[step]]
 name = "search 1"
-http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture", limit = 1, output = "metadata", fields = { scores = true } } }
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture", limit = 2, output = "metadata", fields = { scores = true } } }
 snapshot = false
 
 [[step]]
@@ -108,7 +108,7 @@ snapshot = false
 
 [[step]]
 name = "search 2"
-http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture", limit = 1, output = "metadata", fields = { scores = true } } }
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture", limit = 2, output = "metadata", fields = { scores = true } } }
 snapshot = false
 
 [[step]]
@@ -124,6 +124,11 @@ snapshot = false
 [[step]]
 name = "project filter 2"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/aggregate", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { filter = { field = "project", op = "eq", value = "blue" }, aggregations = [{ op = "count" }] } }
+snapshot = false
+
+[[step]]
+name = "list readable filters"
+http = { method = "POST", path = "/mcp", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", id = 1, method = "tools/call", params = { name = "list_filters", arguments = {} } } }
 snapshot = false
 
 [[step]]
@@ -177,5 +182,17 @@ match = '^(?:commit 2 \| requests by kind GET dataset\.lance: (?:103 -> 104|104 
 why = "The append total includes the single variable auxiliary index read (#1098)."
 
 [[expect]]
-match = '^(?:count [123]|project filter [123]|search [12]|fetch [12]|old URI 2) \| answer\.metadata\.schema_version: "4\.1" -> "4\.2"$'
-why = "The reader advertises the additive record_uri field even for documents without a record link."
+match = '^(?:count [123]|project filter [123]|search [12]|fetch [12]|old URI 2) \| answer\.metadata\.schema_version: "4\.2" -> "4\.3"$'
+why = "The response version includes connector attribute counts in list_filters."
+
+[[expect]]
+match = '^list readable filters \| answer\.result\.structuredContent\.metadata\.schema_version: "4\.2" -> "4\.3"$'
+why = "list_filters publishes MCP 4.3."
+
+[[expect]]
+match = '^list readable filters \| answer\.result\.structuredContent\.attributes\.test\.label\.(status: - -> "values"|values: - -> \[\{"count": 1, "value": "A"\}, \{"count": 1, "value": "B"\}\])$'
+why = "Each readable document contributes its label once, including the two-record document."
+
+[[expect]]
+match = '^list readable filters \| answer\.result\.content: .* -> .*attributes.*test\.label.*$'
+why = "The text block repeats structuredContent, including the new counts and per-run timings."

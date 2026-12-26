@@ -114,6 +114,9 @@ exclude = ["acme/sandbox", "acme/archive-*"]
 | `created_at` | When it was opened | Not set |
 | `updated_at` | When it or a comment last changed | When the last commit was made |
 
+**[Search filters](../mcp-tools.md#shared-connector-attributes-needs-v030) (needs v0.3.0).** Filter by any assigned login (`assignee`) and by `type` (the issue type,
+`issue` if unset, or `pull request`). GitHub has no standard priority on these records.
+
 - **A comment starts with its author** and their tie to the repository, such as
   `ada (member):`. So a search for a person finds what they wrote, and an agent can tell an
   outsider (`none`) from somebody who belongs to the project. The tie comes from GitHub. It

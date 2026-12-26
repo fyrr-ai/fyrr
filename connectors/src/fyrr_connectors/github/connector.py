@@ -222,6 +222,7 @@ class GitHub(Connector[Settings, Scope]):
             root_id=root,
             source_revision=rendered.revision,
             metadata=rendered.metadata,
+            attributes=rendered.attributes,
             sections=rendered.sections,
             readers=self.context.readers if self.context.permissions == "fixed" else (),
         )

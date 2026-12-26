@@ -26,8 +26,16 @@ class Settings(ConfigModel):
                 raise ConfigError(f"settings.{field}", "unexpected whitespace")
 
 
+class SpaceName(ConfigModel):
+    id: int = setting(description="Numeric space ID")
+    name: str = setting(description="Space name for search")
+
+
 class Scope(ConfigModel):
     spaces: list[int] = setting(description="Numeric space IDs", min_items=1, max_items=256)
+    space_names: list[SpaceName] = setting(
+        description="Names for selected spaces", default_factory=list, max_items=256
+    )
     comments: bool = setting(description="Include footer comments and replies", default=False)
 
     account_ids: list[str] = setting(
@@ -37,6 +45,11 @@ class Scope(ConfigModel):
     )
 
     def __post_init__(self):
+        if len({s.id for s in self.space_names}) != len(self.space_names) or any(
+            s.id not in self.spaces or not s.name.strip() or len(s.name.encode()) > 384
+            for s in self.space_names
+        ):
+            raise ConfigError("scope.space_names", "expected one name per selected space ID")
         try:
             accounts = {account_id(key) for key in self.account_ids}
         except ValueError:

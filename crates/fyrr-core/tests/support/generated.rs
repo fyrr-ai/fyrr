@@ -340,7 +340,7 @@ fn openapi() -> Value {
         "openapi": "3.1.0",
         "info": {
             "title": "fyrr HTTP API",
-            "version": "4.2",
+            "version": "4.3",
             "description": format!("The /v1/ routes of the reader (query, fetch, aggregate, recall, prewarm, report, list) and of \
                 the writer (documents, write-key, freeze, delete), and `/metrics` of the optional metrics listener. The query and fetch bodies follow \
                 MCP contract {MCP_CONTRACT_VERSION}."),

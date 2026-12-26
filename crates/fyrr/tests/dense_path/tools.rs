@@ -35,6 +35,11 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
         counts["source_types"]["values"],
         json!([{"value":"test.doc","count":10}])
     );
+    let labels = counts["attributes"]["test.label"]["values"]
+        .as_array()
+        .unwrap();
+    assert_eq!(labels.len(), 10);
+    assert_eq!(labels.last().unwrap(), &json!({"value":"split","count":1}));
     assert!(!counts.to_string().contains("hidden-"));
     assert!(
         counts["metadata"]["telemetry"]["filter_rows_scanned"]
@@ -1644,7 +1649,11 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
                 .map(|section| json!({"text": body, "readers": null,
                                      "location": {"kind": "heading", "label": format!("t{section}")}}))
                 .collect();
-            json!({"id": format!("d{n:02}"), "text": body, "readers": readers, "title": "t",
+            let mut attributes = vec![format!("test.label=t{n}"), "assignee=Řehoř".into(), "assignee=Řehoř".into()];
+            if n == 1 {
+                attributes.extend((0..16).map(|i| format!("z{i:02}=extra")));
+            }
+            json!({"id": format!("d{n:02}"), "text": body, "readers": readers, "title": "t", "attributes":attributes,
                    "sections": sections,
                    "author": "Ada", "updated_at": format!("2026-09-{:02}T12:00:00+00:00", 10 + n % 3),
                    "project": (n % 5 != 0).then_some("web"),
@@ -1754,6 +1763,24 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
             json!([{"value": "web", "count": web}])
         };
         assert_eq!(listed["projects"]["values"], expected, "{name}");
+        let labels = &listed["attributes"]["test.label"];
+        match name {
+            "all" => {
+                assert_eq!(labels, &json!({"status":"too_many","values":[]}));
+                assert_eq!(listed["attributes_truncated"], true);
+                assert_eq!(listed["attributes"].as_object().unwrap().len(), 16);
+                assert!(listed["attributes"]["z14"].is_null());
+                assert_eq!(
+                    listed["attributes"]["assignee"]["values"],
+                    json!([{"value":"Řehoř","count":100}])
+                );
+            }
+            "none" => assert_eq!(listed["attributes"], json!({})),
+            _ => assert_eq!(
+                labels["values"].as_array().unwrap().len(),
+                (0..100).filter(|n| holds(*n)).count()
+            ),
+        }
         // The rows of a `search` are still those of its caller.
         let searched = body(
             reader

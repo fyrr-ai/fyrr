@@ -47,6 +47,9 @@ topic, or `Zulip message <id>`, and the text is the message as plain text.
 | `project` | The channel's number |
 | `updated_at` | When the message was last edited, or sent |
 
+**[Search filters](../mcp-tools.md#shared-connector-attributes-needs-v030) (needs v0.3.0).** Use `project_name` for the channel name at the last message edit, or
+`projects` for the channel number. A rename alone does not rewrite the messages.
+
 One request reads 100 messages, and one channel may have up to 100,000. Each permissions
 run and each members run reads the whole history twice, so allow enough time. If Zulip
 limits how much of the history can be read, as some plans do, the scan fails.

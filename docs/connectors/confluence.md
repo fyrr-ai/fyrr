@@ -58,6 +58,12 @@ selected space.
 | `status` | `current` |
 | `updated_at` | When the current version was created |
 
+**[Search filters](../mcp-tools.md#shared-connector-attributes-needs-v030) (needs v0.3.0).** Use the page creator's Atlassian account ID in `authors`. Filter by `project_name`
+with the space key in the page link. To use a full name instead, set
+`space_names = [{ id = 42, name = "Engineering" }]` under `[sources.scope]` for
+a space in `spaces`. The page list omits full names. Changes to these names
+apply on the next page edit without a separate lookup.
+
 Macros are not expanded, and linked content is not read. A page that is archived, or that
 the service account can no longer open, is removed.
 

@@ -125,6 +125,14 @@ host = "commit"
 run = ["writer", "commit"]
 
 [[expect]]
+match = '^commit the second syncs \| (request GET ok dataset\.lance/data/\{hex\}\.lance: 86 -> 87|requests by kind GET dataset\.lance: 188 -> 189)$'
+why = "The new Jira attributes grow the Lance file by 281 bytes, adding one data GET on commit and none on search (#1889)."
+
+[[expect]]
+match = '^publish the new audience \| (request GET ok dataset\.lance/data/\{hex\}\.lance: 20 -> 21|requests by kind GET dataset\.lance: 76 -> 77)$'
+why = "The 281 extra bytes of Jira attributes in the Lance file add one data GET on permissions publication and none on search (#1889)."
+
+[[expect]]
 match = '^commit the second syncs \| (request GET ok dataset\.lance/(data|_indices)/\S+|requests by kind GET dataset\.lance): \d+ -> \d+$'
 why = "the envelopes of a commit step read the stored state once, not once each (#1096): a few data pages fewer or more, read in one scan, and the index pages it looks up in another order"
 

@@ -1,6 +1,7 @@
 """Read each selected team's active issues through Linear's GraphQL API."""
 
 import hashlib
+import json
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
@@ -10,6 +11,7 @@ from typing import Self
 
 from .. import _http
 from .._delegated import DelegatedSnapshot
+from .._filters import attributes, name
 from .._http import entries
 from .._profiles import Principal
 from .._snapshot import MAX_KNOWN, Document
@@ -27,6 +29,9 @@ query TeamIssues($team: String!, $after: String, $first: Int!) {
     issues(first: $first, after: $after, includeArchived: false, includeSubTeams: false) {
       nodes {
         id identifier title description url updatedAt
+        creator { displayName }
+        assignee { displayName }
+        priorityLabel
         team { id }
         project { name }
         state { name }
@@ -118,15 +123,20 @@ def _comments(connection, issue: str) -> Iterator[str]:
 @dataclass(frozen=True)
 class _Issue(Document):
     binding: str
+    known: str | None
 
     def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
         change = super().upsert(readers, limit)
-        if not self.binding:
-            return change
-        return replace(change, source_revision=self.binding + change.source_revision)
+        revision = self.binding + change.source_revision
+        # The primary and each personal account must prove the same fields.
+        # Existing revisions have no such fields until the issue changes.
+        if self.known != revision:
+            data = json.dumps([change.source_revision, self.author, self.attributes])
+            revision = self.binding + hashlib.sha256(data.encode()).hexdigest()
+        return replace(change, source_revision=revision)
 
 
-def _issue(node, team: str, binding: str) -> Document:
+def _issue(node, team: str, binding: str, known: dict[str, str]) -> Document:
     if _field(node.get("team"), "id") != team:
         raise ValueError("linear_issue_team_mismatch")
     identity, url = _field(node, "id"), _field(node, "url")
@@ -144,6 +154,13 @@ def _issue(node, team: str, binding: str) -> Document:
     parts.extend(_comments(node.get("comments"), identity))
     return _Issue(
         binding=binding,
+        known=known.get(f"linear:issue:{identity}"),
+        author=name(node.get("creator"), "displayName"),
+        attributes=attributes(
+            type="issue",
+            priority=name(node, "priorityLabel"),
+            assignee=name(node.get("assignee"), "displayName"),
+        ),
         root_id=f"linear:issue:{identity}",
         source_type="linear-issue",
         source_uri=url,
@@ -242,6 +259,7 @@ class Linear(DelegatedSnapshot[Settings, Scope]):
         delegate = super()._delegate(profile)
         delegate._resolved = self._resolved
         delegate._personal = True
+        delegate._known = self._known
         return delegate
 
     def _upserts(self, known: dict[str, str], seen: set[str]) -> Iterator[Upsert]:
@@ -365,7 +383,7 @@ class Linear(DelegatedSnapshot[Settings, Scope]):
                         case _:
                             raise ValueError("linear_page_invalid")
                     for node in nodes:
-                        yield _issue(node, team, binding)
+                        yield _issue(node, team, binding, getattr(self, "_known", {}))
                     if after is None:
                         break
                     seen.add(after)

@@ -121,7 +121,7 @@ pub mod mcp {
     pub const MAX_REGEX_BYTES: usize = 512;
     /// Bytes the compiled program of a `matches` filter may take.
     pub const MAX_REGEX_PROGRAM_BYTES: usize = 256 * 1024;
-    pub(crate) const MAX_ATTRIBUTE_FILTERS: usize = 16;
+    pub const MAX_ATTRIBUTE_FILTERS: usize = 16;
     /// Rows an `exact` search may scan: those that pass the filter and the
     /// caller's permissions. Each is read as a stored vector, so the scan costs
     /// the rows times twice the dimensions in bytes. Set from that estimate, not
