@@ -7,48 +7,37 @@
 <meta name="robots" content="noindex">
 <style>
 /*BASE*/
-  /* Two pictures from one chart. Default: the README banner, 1280×520, logo and line at the centre.
-     ?og: the link preview (og:image), 1200×630, the compass rose at the centre and the logo in a corner. */
+  /* Two pictures from one chart, the compass rose at the centre and the logo in a corner. Default: the README
+     banner, 1280×520. ?og: the link preview (og:image), 1200×630. */
   html { --w: 1280px; --h: 520px; }
   html.og { --w: 1200px; --h: 630px; }
   html, body { width: var(--w); height: var(--h); overflow: hidden; }
   .banner { position: relative; width: var(--w); height: var(--h); overflow: hidden; }
-  .banner__map { position: absolute; inset: 0; }
-  .banner__map canvas { display: block; width: 100%; height: 100%; image-rendering: pixelated; image-rendering: crisp-edges; }
+  .banner canvas { display: block; width: 100%; height: 100%; image-rendering: pixelated; image-rendering: crisp-edges; }
   .banner__labels { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
-  /* no frame: the chart darkens softly towards the centre, and each line sits on paper like the site's titles */
-  .banner__shade { position: absolute; inset: 0; background: radial-gradient(ellipse 30% 40% at 50% 50%, #000 0 45%, #000d 62%, transparent 100%); }
-  .banner__copy { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); display: flex; flex-direction: column; align-items: center; gap: 18px; text-align: center; white-space: nowrap; }
-  .banner__logo svg { display: block; height: 124px; width: auto; color: var(--fg); }
-  .banner__line { margin-top: 10px; font-size: 16px; line-height: 34px; letter-spacing: .1em; text-transform: uppercase; color: var(--fg); }
-  .banner__line span { padding: 7px 10px; background: var(--paper); }
-  .og .banner__shade, .og .banner__line { display: none; }
-  .og .banner__copy { left: 0; top: 0; transform: none; padding: 22px 30px 18px; background: var(--paper); }
-  .og .banner__logo svg { height: 92px; }
+  .banner__logo { position: absolute; left: 0; top: 0; padding: 22px 30px 18px; background: var(--paper); color: var(--fg); }
+  .banner__logo svg { display: block; height: 92px; width: auto; }
 </style>
 </head>
 <body>
 <div class="banner">
-  <div class="banner__map" aria-hidden="true"><canvas id="map"></canvas><div class="banner__shade"></div><div class="banner__labels" id="map-labels"></div></div>
-  <div class="banner__copy" id="copy">
-    <div class="banner__logo"><!--LOGO--></div>
-    <p class="banner__line"><span>Serverless context layer for software factories and AI agents</span><br><span>No database · Just a bucket</span></p>
-  </div>
+  <canvas id="map"></canvas>
+  <div class="banner__labels" id="map-labels"></div>
+  <div class="banner__logo" id="logo"><!--LOGO--></div>
 </div>
 <!--SCRIPTS-->
 <script>
 (async function () {
   'use strict';
   await document.fonts.ready;
-  var canvas = document.getElementById('map'), bounds = canvas.getBoundingClientRect(), copy = document.getElementById('copy').getBoundingClientRect();
-  var og = document.documentElement.className === 'og';
+  var canvas = document.getElementById('map'), logo = document.getElementById('logo'), w = canvas.clientWidth, h = canvas.clientHeight, r = h * 0.23;
   var state = await createChart(canvas, {
-    seed: 1570, roseAt: og ? [0.5, 0.5] : [0.88, 0.3], roseSize: og ? 0.2 : 0.07, labelHost: document.getElementById('map-labels'), ships: 6, lighthouses: 5,
+    seed: 1570, roseAt: [0.5, 0.5], roseSize: 0.2, labelHost: document.getElementById('map-labels'), ships: 5, lighthouses: 5,
     limits: { lands: 4, isles: 6, capes: 1, bays: 2, ports: 2, seas: 2 },
-    avoid: [[copy.left - bounds.left - 24, copy.top - bounds.top - 24, copy.width + 48, copy.height + 48]]
+    avoid: [[0, 0, logo.offsetWidth + 24, logo.offsetHeight + 24], [w / 2 - r, h / 2 - r, 2 * r, 2 * r]]   /* no name on the logo or the rose */
   });
   startLive(state);
-  document.documentElement.dataset.ready = 'true';   /* scripts/render-banner.mjs waits for this */
+  document.documentElement.dataset.ready = 'true';   /* scripts/render-pictures.mjs waits for this */
 })();
 </script>
 </body>

@@ -1,0 +1,33 @@
+{
+  "date": "2026-12-26",
+  "fyrr_version": "0.2.1 plus the changes on main up to `commit` and pull request #2084 (`fyrr search`), built with the bench profile",
+  "commit": "482a1ec71",
+  "hardware": "Linux amd64, Intel Core i9-12900H",
+  "storage": "Local directory",
+  "corpus": "EnterpriseRAG-Bench (MIT): the files of a made-up company, exported from nine apps",
+  "documents": 20000,
+  "embeddings": "Bekko A25M Q8_0 on the CPU, the llama.cpp server of examples/local-cache/compose.yaml",
+  "recording": {
+    "file": "docs/assets/demo.gif",
+    "method": "Everything a real shell printed, with its times, drawn by xterm.js. Played at the speed it ran.",
+    "search": "`fyrr search` on the index in a local directory",
+    "search_ms": {
+      "median": 14,
+      "min": 10,
+      "max": 130,
+      "method": "The times on the screen, with the embedding of the words. The first search after the start took the longest, the next slowest 21 ms."
+    },
+    "agent": "Claude Code 2.1.355 with Sonnet 5.6, fyrr as an MCP server over HTTP",
+    "question": "Why did we run out of GPUs in us-east in January 2025? Two sentences, just ticket IDs as sources."
+  },
+  "download": {
+    "method": "Local setup of examples/local-cache/compose.yaml: the unique compressed layers of the linux/amd64 images and the model file. Excludes Docker, the agent and its language model.",
+    "fyrr_manifest": "sha256:6196d3813136c0e5cc9d92efcf57dafe1f0d497a8410b86e7562bf0bc9bc7997",
+    "fyrr_bytes": 214020877,
+    "llama_cpp_manifest": "sha256:dbcf1f91916faa03ddc8cba0e8bf2e1fe295079c246a9c90be301bcab28df051",
+    "llama_cpp_bytes": 316123347,
+    "bekko_bytes": 137000384,
+    "duplicate_layer_bytes": 32,
+    "total_bytes": 667144576
+  }
+}
