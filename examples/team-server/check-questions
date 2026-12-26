@@ -46,7 +46,7 @@ def parse_case(line):
     document = case["document"] if forbidden else case["expect"]
     if document != document.strip():
         raise CheckError("remove whitespace around the document")
-    if re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*://", document):
+    if re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*:", document):
         lookup = {"uri": document}
     else:
         source, _, root = document.partition("/")
@@ -75,14 +75,15 @@ def post(url, token, route, body):
         raise CheckError(f"{route} failed or returned invalid JSON") from exc
 
     meta = result.get("metadata") if isinstance(result, dict) else None
+    items = "hits" if route == "query" else "documents"
     if (
         not isinstance(meta, dict)
         or meta.get("degraded") != []
         or meta.get("stale_version") is not False
-        # Metadata-only hits omit all text, even when the ranking is complete.
+        # Metadata-only hits and paged documents can both omit text.
         or type(meta.get("omitted_bytes")) is not int
         or meta["omitted_bytes"] < 0
-        or (not result.get("hits") and meta["omitted_bytes"] != 0)
+        or (not result.get(items) and meta["omitted_bytes"] != 0)
         or result.get("truncated") is not None
         or "error" in result
     ):
@@ -111,15 +112,15 @@ def check(url, question, forbidden, lookup, token):
             rank = i
 
     if forbidden:
-        result = post(url, token, "fetch", lookup)
-        if (
-            not isinstance(result.get("documents"), list)
-            or "next_cursor" not in result
-            or result["next_cursor"] is not None
-        ):
-            raise CheckError("invalid or incomplete fetch response")
-        if rank or result["documents"]:
+        if rank:
             return "exposed"
+        result = post(url, token, "fetch", lookup)
+        if not isinstance(result.get("documents"), list):
+            raise CheckError("invalid fetch response")
+        if result["documents"]:
+            return "exposed"
+        if "next_cursor" not in result or result["next_cursor"] is not None:
+            raise CheckError("incomplete fetch response")
         return "hidden"
     if rank == 1:
         return "first"
