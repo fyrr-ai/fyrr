@@ -107,8 +107,9 @@ Set `include_documents = true` under `[sources.scope]` and install the extra
   revision or a full scan stops early, use `--full` to check them all.
 - fyrr skips the download and quarantines names with slashes, backslashes, control
   characters, spaces at either end or a percent-encoded dot, slash, backslash or
-  percent sign. It checks `path_lower` one character at a time, mapping `Σ` to `σ`
-  and `İ` to `i`. A file whose path matches only after Unicode case folding goes
+  percent sign. It checks `path_lower` using Dropbox's Unicode 4.1 simple lowercase
+  mappings. For example, `Σ` maps to `σ`, `İ` to `i` and `ẞ` stays unchanged.
+  A file whose path matches only after Unicode case folding goes
   into quarantine. A mismatch after case folding stops the scan.
 - If every matching file fails, the run stops before deleting anything. Refused
   credentials, rate limits, outages and incomplete or conflicting listings also

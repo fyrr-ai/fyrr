@@ -701,7 +701,16 @@ def test_tree_readers(tree):
             next(source(sync=True).permissions(None))
 
 
-@pytest.mark.parametrize(("name", "lower"), [("ΠΕΛΑΤΗΣ", "πελατησ"), ("İK", "ik")])
+@pytest.mark.parametrize(
+    ("name", "lower"),
+    [
+        ("ΠΕΛΑΤΗΣ", "πελατησ"),
+        ("İK", "ik"),
+        ("STRAẞE", "straẞe"),
+        ("ӀꙊ", "ӀꙊ"),
+        ("ႠɁ", "ⴀʔ"),
+    ],
+)
 def test_tree_path_lower(tree, name, lower):
     source, scope, known, pages, downloads, _, calls = tree
     del scope["folder_path"]

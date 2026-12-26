@@ -7,6 +7,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import replace
 from functools import partial
 from typing import Self
+from unicodedata import ucd_3_2_0
 from uuid import uuid4
 
 from .. import _http
@@ -27,8 +28,24 @@ MAX_DEPTH = 100
 
 
 def _dropbox_lower(path: str) -> str:
-    # Dropbox lowercases each character independently, including Σ and İ.
-    return "".join("i" if c == "İ" else c.lower() for c in path)
+    # Dropbox uses Unicode 4.1 simple lowercase (UnicodeData.txt, field 13).
+    if path.isascii():
+        return path.lower()
+    # Dotted I and capital glottal stop have different modern mappings.
+    path = path.replace("İ", "i").replace("\u0241", "\u0294")
+    old = ucd_3_2_0.category
+    result = []
+    for c in path:
+        lower = c.lower()
+        # Keep mappings present in Unicode 3.2 plus the 4.0 and 4.1 additions.
+        if (
+            lower != c
+            and "Cn" in (old(c), old(lower))
+            and not re.fullmatch(r"[ȻȽϷϹϺӶ\u10a0-\u10c5\u2c00-\u2c2e\u2c80-\u2ce2𐐦𐐧]", c)
+        ):
+            lower = c
+        result.append(lower)
+    return "".join(result)
 
 
 def _items(api, folder: str, scope: Scope, listed) -> Iterator[dict]:
