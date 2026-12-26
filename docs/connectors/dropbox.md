@@ -142,3 +142,12 @@ With `include_subfolders = true` (needs v0.3.0), a denial for one file or
 subfolder leaves that person's other files visible. If Dropbox gives a reader
 [traversal rights only](https://docs.dropboxapi.com/dropbox-api/docs/file-access),
 fyrr checks their access to folders below it and skips files directly inside it.
+
+At the same path, a mounted shared folder can have a different local `id` in
+each account. If either account reports a `shared_folder_id`, both must report
+the same one. For other folders, fyrr compares the local IDs.
+
+If either listing omits `no_access` or `traverse_only`, or `sharing_info` is absent
+or null, the reader gets no files directly inside that folder. Unless Dropbox
+denies access, fyrr still checks for shared subfolders. This works even when
+each account has its own private parent folder at the same path.

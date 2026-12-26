@@ -7,7 +7,7 @@ import pytest
 from fake_http import KeepAliveHandler, Serving
 from file_scans import scan
 from test_box import FILE as BOX
-from test_dropbox import DOWNLOAD, FOLDER, LIST, file
+from test_dropbox import DOWNLOAD, FOLDER, LIST, file, metadata
 from test_sharepoint import DRIVE, DRIVES, ITEM, LIBRARY, SITE, SITE_PATH, URL, USERS, library_files
 from test_sharepoint import LIST as PAGES
 
@@ -89,7 +89,7 @@ def folder(request, monkeypatch):
             body = self.read_body()
             if self.path == DOWNLOAD:
                 key = json.loads(self.headers["Dropbox-API-Arg"])["path"][3:]
-                return self.download(key, {"Dropbox-API-Result": json.dumps(items[key])})
+                return self.download(key, {"Dropbox-API-Result": json.dumps(metadata(items[key]))})
             assert self.path.startswith(LIST)
             self.page(int(json.loads(body).get("cursor", 0)))
 

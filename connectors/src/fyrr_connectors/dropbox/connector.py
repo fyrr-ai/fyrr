@@ -4,7 +4,7 @@ import json
 import re
 from collections import deque
 from collections.abc import Iterable, Iterator
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Self
 from unicodedata import ucd_3_2_0
@@ -132,9 +132,33 @@ def _unsafe(folder: str, item: dict) -> bool:
     )
 
 
-def _child(folder: str, item: dict) -> tuple[str, str, bool, bool]:
+@dataclass(frozen=True)
+class _Folder:
+    identity: str
+    shared_id: str | None
+    private: bool
+    denied: bool | None
+    limited: bool | None
+
+    @property
+    def readable(self) -> bool:
+        return self.denied is False and self.limited is False
+
+    def matches(self, other: "_Folder") -> bool:
+        # A mount has a local ID per account and one shared ID across accounts.
+        if self.shared_id is not None or other.shared_id is not None:
+            return self.shared_id == other.shared_id
+        # Two private parents at the same path can lead to the same shared child.
+        return self.identity == other.identity or (self.private and other.private)
+
+
+def _child(folder: str, item: dict) -> tuple[str, _Folder]:
     name, identity, lower = item.get("name"), item.get("id"), item.get("path_lower")
-    sharing = item.get("sharing_info", {})
+    info = item.get("sharing_info")
+    sharing = {} if info is None else info
+    if not isinstance(sharing, dict):
+        raise ValueError("dropbox_entry_invalid")
+    shared = sharing.get("shared_folder_id")
     if (
         not isinstance(name, str)
         or name.strip() in ("", ".", "..")
@@ -142,12 +166,17 @@ def _child(folder: str, item: dict) -> tuple[str, str, bool, bool]:
         or not re.fullmatch(r"id:[A-Za-z0-9_-]+", identity)
         or not isinstance(lower, str)
         or _unsafe(folder, item)
-        or not isinstance(sharing, dict)
-        or not isinstance(sharing.get("no_access", False), bool)
-        or not isinstance(sharing.get("traverse_only", False), bool)
+        or ("no_access" in sharing and not isinstance(sharing["no_access"], bool))
+        or ("traverse_only" in sharing and not isinstance(sharing["traverse_only"], bool))
+        or (
+            shared is not None
+            and (not isinstance(shared, str) or not re.fullmatch(r"[-_0-9a-zA-Z:]+", shared))
+        )
     ):
         raise ValueError("dropbox_entry_invalid")
-    return identity, lower, sharing.get("no_access", False), sharing.get("traverse_only", False)
+    return lower, _Folder(
+        identity, shared, info is None, sharing.get("no_access"), sharing.get("traverse_only")
+    )
 
 
 def _document(api, folder: str, item: dict, read) -> File:
@@ -239,7 +268,7 @@ class Dropbox(CheckpointedFiles[Settings, Scope], FileScan[Settings, Scope]):
     Scope = Scope
 
     _scan_failures = CheckpointedFiles._scan_failures | {"dropbox_tree_limit"}
-    _personal: set[str] | None = None
+    _personal: dict[str, _Folder | None] | None = None
     _reading_content = False
     _resuming: dict[str, str] | None = None
 
@@ -323,7 +352,7 @@ class Dropbox(CheckpointedFiles[Settings, Scope], FileScan[Settings, Scope]):
     def _files(self, api) -> Iterator[tuple[str, dict]]:
         scope = self.context.scope
         root = scope.folder_path or ""
-        self._paths = {_dropbox_lower(root)}
+        self._paths: dict[str, _Folder | None] = {_dropbox_lower(root): None}
         visited: set[str] = set()
         pending = deque([(root, 0, False)])
         while pending:
@@ -347,18 +376,24 @@ class Dropbox(CheckpointedFiles[Settings, Scope], FileScan[Settings, Scope]):
                     path = item.get("path_lower")
                     if not isinstance(path, str) or path not in self._personal:
                         continue
-                identity, lower, denied, limited = _child(folder, item)
-                if identity in visited or lower in self._paths:
+                lower, child = _child(folder, item)
+                if child.identity in visited or lower in self._paths:
                     raise ValueError("dropbox_entry_invalid")
-                if self._personal is None and (limited or denied):
-                    raise ValueError("dropbox_folder_unreadable")
-                if denied:
-                    continue
                 if depth >= MAX_DEPTH or len(self._paths) >= _http.MAX_PAGES:
                     raise ValueError("dropbox_tree_limit")
-                visited.add(identity)
-                self._paths.add(lower)
-                pending.append((f"{folder}/{item['name']}", depth + 1, limited))
+                # Even a skipped folder can conflict with a later page.
+                visited.add(child.identity)
+                self._paths[lower] = child
+                traverse_only = False
+                if self._personal is None:
+                    if child.denied or child.limited:
+                        raise ValueError("dropbox_folder_unreadable")
+                else:
+                    primary = self._personal[lower]
+                    if child.denied or primary is None or not primary.matches(child):
+                        continue
+                    traverse_only = not (child.readable and primary.readable)
+                pending.append((f"{folder}/{item['name']}", depth + 1, traverse_only))
 
     def documents(self) -> Iterator[File]:
         scope = self.context.scope

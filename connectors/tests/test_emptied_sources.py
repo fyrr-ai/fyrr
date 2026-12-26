@@ -108,7 +108,7 @@ SOURCES = {
         {"folder_path": "/docs"},
         {
             "/2/files/list_folder": lambda filled: {
-                "entries": [{".tag": "folder"}] if filled else [],
+                "entries": [{".tag": "folder", "id": "id:one", "name": "one"}] if filled else [],
                 "cursor": "end",
                 "has_more": False,
             }
