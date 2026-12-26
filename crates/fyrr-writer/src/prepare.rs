@@ -245,6 +245,34 @@ pub(crate) async fn content(
     Ok(quarantined)
 }
 
+/// Upper bound on embedding requests for one content batch, without retries:
+/// splits into pages and chunks as a real sync does, with no cache hits or
+/// deduplication.
+pub(crate) fn embedding_calls(
+    config: &Config,
+    source: &fyrr_core::config::SourceConfig,
+    changes: Vec<DocumentChange>,
+) -> u64 {
+    if config.embedding.omitted
+        || config.embedding.endpoint.is_empty()
+        || config.embedding.spend.is_none()
+    {
+        return 0;
+    }
+    let batch_size = u64::from(config.embedding.batch_size.max(1));
+    let judged = changes
+        .into_iter()
+        .map(|change| ContentChange::Write(Judged::new(config, source, change), None))
+        .collect();
+    let Ok(pages) = pages(config, source, judged) else {
+        return 0;
+    };
+    pages
+        .iter()
+        .map(|page| (page::section_texts(config, page).len() as u64).div_ceil(batch_size))
+        .sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -847,5 +875,127 @@ mod tests {
         );
         state.sequence = u64::MAX - 1;
         next_id(&config, &state, SyncKind::Content, "docs").unwrap();
+    }
+
+    #[test]
+    fn embedding_calls_counts_split_texts_and_skips_quarantined_or_unpaid() {
+        let doc = |op: ChangeOp, text: &str, vector: Option<Vec<f32>>| DocumentChange {
+            op,
+            root_id: "doc-1".into(),
+            source_revision: (op == ChangeOp::Upsert).then(|| "r1".into()),
+            revision_order: None,
+            expected_prior_revision: None,
+            permission_revision: None,
+            readers: vec!["grp:team".into()],
+            containers: Vec::new(),
+            metadata: (op == ChangeOp::Upsert).then(|| fyrr_core::connector::DocumentMetadata {
+                source_uri: "https://example.test/doc-1".into(),
+                source_type: "page".into(),
+                title: Some("Doc".into()),
+                author: None,
+                team: None,
+                project: None,
+                status: None,
+                labels: Vec::new(),
+                created_at: None,
+                updated_at: None,
+                connector_map: None,
+            }),
+            attributes: Vec::new(),
+            sections: if op == ChangeOp::Upsert {
+                vec![fyrr_core::connector::Section {
+                    text: text.into(),
+                    location: None,
+                    readers: None,
+                    vector,
+                }]
+            } else {
+                Vec::new()
+            },
+        };
+        let config_for = |extra: &str| {
+            fyrr_core::config::parse(&format!(
+                "[namespace]\nname='test'\n[storage]\nuri='file:///unused'\n\
+                 {extra}\n\
+                 [[sources]]\nid='docs'\ntype='local-files'\npermissions='fixed'\nreaders=['grp:team']\n"
+            ))
+            .unwrap()
+            .config
+        };
+        let split_text = "ž".repeat(10_000);
+        assert!(split_text.len() > crate::chunk::MAX_BYTES);
+
+        let batch_one = config_for(
+            "[embedding]\nendpoint='http://127.0.0.1:9/v1'\nbatch_size=1\n\
+             spend={limit_microusd=100,max_call_microusd=10}",
+        );
+        assert_eq!(
+            embedding_calls(
+                &batch_one,
+                &batch_one.sources[0],
+                vec![doc(ChangeOp::Upsert, &split_text, None)]
+            ),
+            2
+        );
+
+        let batch_two = config_for(
+            "[embedding]\nendpoint='http://127.0.0.1:9/v1'\nbatch_size=2\n\
+             spend={limit_microusd=100,max_call_microusd=10}",
+        );
+        assert_eq!(
+            embedding_calls(
+                &batch_two,
+                &batch_two.sources[0],
+                vec![doc(ChangeOp::Upsert, &split_text, None)]
+            ),
+            1
+        );
+
+        // Deletes, pre-computed vectors, and quarantined oversized documents make no calls.
+        let mut small_limit = batch_one.clone();
+        small_limit.writer.document_max_bytes = fyrr_core::units::ByteSize::bytes(1_000);
+        assert_eq!(
+            embedding_calls(
+                &small_limit,
+                &small_limit.sources[0],
+                vec![doc(ChangeOp::Upsert, &split_text, None)]
+            ),
+            0
+        );
+        assert_eq!(
+            embedding_calls(
+                &batch_one,
+                &batch_one.sources[0],
+                vec![
+                    doc(ChangeOp::Delete, "", None),
+                    doc(
+                        ChangeOp::Upsert,
+                        "short",
+                        Some(vec![1.0; batch_one.embedding.vector_dimensions() as usize]),
+                    ),
+                ]
+            ),
+            0
+        );
+
+        // Without a paid service, no embedding calls are priced.
+        let unpaid = config_for("[embedding]\nendpoint='http://127.0.0.1:9/v1'");
+        assert_eq!(
+            embedding_calls(
+                &unpaid,
+                &unpaid.sources[0],
+                vec![doc(ChangeOp::Upsert, &split_text, None)]
+            ),
+            0
+        );
+        let keyword_only = config_for("");
+        assert_eq!(
+            embedding_calls(
+                &keyword_only,
+                &keyword_only.sources[0],
+                vec![doc(ChangeOp::Upsert, &split_text, None)]
+            ),
+            0
+        );
     }
 }

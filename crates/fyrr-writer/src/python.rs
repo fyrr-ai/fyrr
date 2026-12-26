@@ -72,6 +72,7 @@ pub(crate) async fn run_kind(
     source_json: &str,
     kind: SyncKind,
     checker: &mut BatchChecker,
+    mut on_batch: impl FnMut(fyrr_core::connector::ConnectorBatch),
 ) -> Result<(), Diagnostic> {
     let mut host = kind_host(spare, credentials)
         .await
@@ -88,7 +89,10 @@ pub(crate) async fn run_kind(
         checker,
         driver::RowPolicy::Optional,
         driver::ErrMap::DRY_RUN,
-        async |_, _| Ok(()),
+        async |batch, _| {
+            on_batch(batch);
+            Ok(())
+        },
     )
     .await
 }

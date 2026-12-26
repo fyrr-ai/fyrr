@@ -33,7 +33,9 @@ project. The steps are the same for every connector.
    export FYRR_ASANA_TOKEN="…"
    ```
 
-3. **Describe the source.** The connector's page has a block to copy:
+3. **Describe the source.** Start with one space, project or folder so the first sync
+   finishes quickly and you can check what it reads and costs. The connector's page has a
+   block to copy:
 
    ```toml
    [[sources]]
@@ -54,7 +56,9 @@ project. The steps are the same for every connector.
    steps](access.md#set-it-up): an encryption key, two intervals and accounts that
    belong to people. [Who can read synced documents](access.md) helps you choose.
 
-4. **Try it.** A dry run reads the source and writes nothing:
+4. **Try it.** A dry run reads the source and writes nothing. On a terminal it ends with
+   how many documents and how much text it read, and with a paid embedding service an
+   upper price for embeddings without retries:
 
    ```console
    $ fyrr config check
@@ -63,6 +67,7 @@ project. The steps are the same for every connector.
      content      batches=1 upserts=2 deletes=0 sections=2 text_bytes=121 oversized=0 cursor_advanced=true
      reconcile    batches=1 root_ids=2 complete=true cursor_advanced=true
    dry run: 1 source(s) passed, 0 failed
+   2 documents, 121 B of text
    ```
 
 5. **Publish.** Readers find the documents after the commit:
@@ -72,8 +77,16 @@ project. The steps are the same for every connector.
    ```
 
 6. **Keep it up to date.** `fyrr writer serve` repeats the sync and the commit, by
-   default every 15 minutes for each source. [Scheduling](../deployment.md#scheduling)
-   shows cron instead.
+   default every 15 minutes for each source. It commits prepared batches after each
+   `writer.commit.coalescing_timer` (default 60 seconds), so documents become searchable
+   before a long first sync ends. [Scheduling](../deployment.md#scheduling) shows cron
+   instead.
+
+7. **Widen the scope later.** Once the first scope looks right, add more spaces, projects
+   or folders and run `fyrr writer sync asana-ops --full` once so the source reads from
+   the start. Unchanged documents are not written again. A smaller read is never treated
+   as the complete list of a source; documents that leave a narrowed scope are removed
+   only after the next complete listing (`intervals.reconcile`, once a day by default).
 
 If a step says only that the provider failed, [find out why](#when-a-connector-fails).
 
