@@ -361,6 +361,41 @@ fn dense_reader_and_namespace_paths_keep_identity_and_query_values_private() {
 }
 
 #[test]
+fn connect_requires_readers_and_consent_before_sign_in() {
+    let sandbox = Sandbox::new("privacy-connect");
+    let mut markers = Sentinels::new();
+    let reader = format!("grp:{}", markers.mark("reader"));
+    let config = sandbox.input("connect.toml", &format!(
+        "[namespace]\nname='notes'\n[storage]\nuri='file://{}/store'\n[embedding]\nendpoint='http://127.0.0.1:9/v1'\n[identity]\nhashing_key={{env='FYRR_IDENTITY_KEY'}}\nencryption_key={{env='CONNECT_KEY'}}\n", sandbox.output().display()));
+    let mut args = vec![
+        "writer",
+        "connect",
+        "onedrive",
+        "--client-id",
+        "11111111-2222-3333-4444-555555555555",
+        "--no-browser",
+    ];
+    for (extra, status, message) in [
+        (vec![], 2, "--reader"),
+        (vec!["--reader", &reader], 1, "Files.Read"),
+    ] {
+        args.extend(extra);
+        let output = sandbox.configured(&config, &args, &[("CONNECT_KEY", &"ab".repeat(32))]);
+        assert_clean(&markers, &output, &sandbox, "connect");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.stdout.is_empty() && !stderr.contains("/authorize"));
+        let (status, message) = if cfg!(feature = "writer") {
+            (status, message)
+        } else {
+            (69, "reader-only")
+        };
+        assert_eq!(output.status.code(), Some(status), "{stderr}");
+        assert!(stderr.contains(message), "{stderr}");
+    }
+    assert!(!sandbox.output().join("store").exists());
+}
+
+#[test]
 fn secrets_from_the_environment_are_never_printed() {
     let mut sentinels = Sentinels::new();
     let values: Vec<(String, String)> = SECRET_VARS

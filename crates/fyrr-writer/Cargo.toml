@@ -15,6 +15,7 @@ arrow-ipc.workspace = true
 arrow-schema.workspace = true
 arrow-select.workspace = true
 async-trait.workspace = true
+base64.workspace = true
 chrono.workspace = true
 clap.workspace = true
 fyrr-core.workspace = true
