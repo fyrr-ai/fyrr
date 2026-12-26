@@ -118,6 +118,8 @@ class FakeDrive:
         drive["grants"].append(_grant(role=role, **permission))
         if permission["type"] == "user":
             drive["members"].add(permission["emailAddress"])
+            if permission["emailAddress"] == SERVICE_ACCOUNT:
+                self.logs.setdefault(SERVICE_ACCOUNT, []).append(drive_id)
 
     def leave(self, drive_id: str, permission_id: str) -> None:
         drive = self.drives[drive_id]
@@ -465,6 +467,8 @@ class FakeDrive:
         return params.get("driveId", subject)
 
     def _change(self, subject: str, file_id: str, fields: str) -> dict[str, Any]:
+        if file_id in self.drives:
+            return _asked({"changeType": "drive", "driveId": file_id}, fields.partition("file(")[0])
         file = self.files.get(file_id)
         if file is None or not self._visible(subject, file):
             return {"changeType": "file", "fileId": file_id, "removed": True}

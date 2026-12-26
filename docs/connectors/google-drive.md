@@ -102,7 +102,7 @@ Each file is one document. Its ID is the Drive file ID.
 | --- | --- |
 | `source_type` | `google-doc`, `google-sheet`, `google-slides`, or `google-drive-` with `pdf`, `docx`, `xlsx` or `pptx` |
 | `author` | The owner's e-mail address, or that of whoever changed the file last |
-| `project` | The shared drive's name when reading through a delegated member |
+| `project` | The shared drive's name when the service account or delegated user is a member |
 | `created_at`, `updated_at` | When the file was created and last changed |
 
 - **Docs** are split at their headings.

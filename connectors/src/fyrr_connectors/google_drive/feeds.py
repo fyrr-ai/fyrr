@@ -423,6 +423,7 @@ def pages(
     A feed without a token is listed in full first. A bare `removed` entry is
     left to the full-ID listing: it cannot be told from one user losing
     access or from a move between feeds."""
+    drive_field = "driveId," if feed.joined_drives else ""
     relisted = False
     while True:
         if feed.key not in cursor.feeds:
@@ -439,7 +440,7 @@ def pages(
                 if feed.drive_id or feed.shared_drives
                 else "false",
                 fields="nextPageToken,newStartPageToken,"
-                f"changes(removed,changeType,fileId,file({fields}))",
+                f"changes(removed,changeType,{drive_field}fileId,file({fields}))",
                 **({"driveId": feed.drive_id} if feed.drive_id else {}),
             ):
                 following = body.get("nextPageToken")
@@ -454,6 +455,14 @@ def pages(
                         raise ValueError("google_drive_listing_invalid")
                     kind = change.get("changeType", "file")
                     if kind == "drive" and "file" not in change and "fileId" not in change:
+                        # Rejoining can restore files removed by reconciliation
+                        # without any file changes in the drive's own log.
+                        if feed.joined_drives and change.get("driveId") in feed.joined_drives:
+                            key = f"d:{change['driveId']}"
+                            cursor.feeds.pop(key, None)
+                            cursor.starts.pop(key, None)
+                            if cursor.listing and cursor.listing[0] == key:
+                                cursor.listing = None
                         continue
                     if kind != "file":
                         raise ValueError("google_drive_listing_invalid")

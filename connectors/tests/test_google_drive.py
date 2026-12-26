@@ -74,11 +74,20 @@ def test_files_shared_with_the_service_account(monkeypatch: pytest.MonkeyPatch) 
             (r["root_id"], r["op"]) for b in trashed.documents for r in b["body"]["changes"]
         ] == [("new", "delete")]
 
+        # Reconciliation removes the document without advancing the content cursor.
+        drive.leave("archive", f"p-{SERVICE_ACCOUNT}")
+        left = run("reconcile")
+        assert left.documents[-1]["body"]["complete"]
+        assert "old" not in {r for b in left.documents for r in b["body"]["root_ids"]}
+        drive.join("archive", type="user", emailAddress=SERVICE_ACCOUNT)
+        restored = run(cursor=trashed.cursor)
+        assert [r for b in restored.documents for r in b["body"]["changes"]] == [edits["old"]]
+
         # Drive reports the newly shared folder alone, not its existing children.
         drive.put("later", owner=owner, mime=FOLDER)
         drive.put("child", b"Child", owner=owner, parent="later")
         drive.share("later", type="user", emailAddress=SERVICE_ACCOUNT)
-        added = run(cursor=trashed.cursor)
+        added = run(cursor=restored.cursor)
         assert [r["root_id"] for b in added.documents for r in b["body"]["changes"]] == ["child"]
 
         drive.unshare("direct", f"p-{SERVICE_ACCOUNT}")
