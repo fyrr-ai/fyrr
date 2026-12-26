@@ -76,7 +76,7 @@ class Jsonl(Snapshot[NoConfig, Scope]):
                 # Check the decoded host while keeping the original link for hits.
                 decoded = unquote(url.hostname, errors="strict")
                 host = idna.encode(decoded, uts46=True).removesuffix(b".")
-                if re.fullmatch(rb"[0-9]+|0[xX][0-9a-fA-F]+", host.rsplit(b".", 1)[-1]):
+                if re.fullmatch(rb"[0-9]+|0[xX][0-9a-fA-F]*", host.rsplit(b".", 1)[-1]):
                     IPv4Address(host.decode())
         else:
             uri = f"urn:fyrr:{self.context.source_id}:{quote(root, safe='')}"

@@ -95,6 +95,7 @@ def test_export(tmp_path):
         b'{"id":"2","text":"x","url":"https://tickets.example/%2"}\n',
         b'{"id":"2","text":"x","url":"http://999.1.1.1/"}\n',
         b'{"id":"2","text":"x","url":"http://0x100000000/4711"}\n',
+        b'{"id":"2","text":"x","url":"http://tickets.0x/4711"}\n',
         b'{"id":"2","text":"x","updated_at":"2024-03-01"}\n',
         b'{"id":"2","text":"\\ud800"}\n',
         b'{"id":"2","text":"\xff"}\n',
