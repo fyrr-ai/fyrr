@@ -44,6 +44,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - Search hits and fetched records link to the [exact Slack message](docs/connectors/slack.md), including replies, in HTTP and structured or compact MCP (needs v0.3.0).
 - One [Slack source](docs/connectors/slack.md) can read 300 channels. `writer status --sources` shows how many still need their first read.
 - Release downloads include both HTTP clients and the connector SDK with SHA-256 checksums. See [client and SDK versions](docs/upgrades.md#client-and-sdk-versions).
+- Release downloads include MCP Registry and Docker MCP Catalog entries for [searching one local folder](docs/cli.md#fyrr-mcp) with Docker (needs v0.3.0).
 - The [reader metrics](docs/operations.md#how-often-do-searches-find-nothing) count tool calls by outcome, including searches that return no hits.
 - [`uvx fyrr mcp FOLDER`](docs/deployment.md#run-a-folder-with-uvx) runs without Docker on Linux x86-64 and aarch64, including WSL2 (needs v0.3.0).
 - [`fyrr mcp FOLDER`](docs/cli.md#fyrr-mcp) serves a private folder over stdio with offline keyword search and follows changes (needs v0.3.0).

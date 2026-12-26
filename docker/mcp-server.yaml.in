@@ -1,0 +1,33 @@
+name: fyrr
+image: "@IMAGE@"
+type: server
+meta:
+  category: search
+  tags:
+    - search
+    - filesystem
+about:
+  title: Fyrr
+  description: Search and fetch documents from one local folder offline, with read-only access.
+  icon: https://github.com/fyrr-ai.png?size=200
+source:
+  project: https://github.com/fyrr-ai/fyrr
+  commit: "@COMMIT@"
+  dockerfile: docker/Dockerfile
+run:
+  command:
+    - mcp
+    - /data
+  volumes:
+    - "{{fyrr.folder}}:/data:ro"
+  disableNetwork: true
+config:
+  description: Choose the folder to search.
+  parameters:
+    type: object
+    properties:
+      folder:
+        type: string
+        description: Absolute path to an existing folder readable by container UID 10001.
+    required:
+      - folder

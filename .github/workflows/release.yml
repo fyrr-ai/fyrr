@@ -321,6 +321,40 @@ jobs:
           done
           gh release edit "$TAG" --draft=false
 
+  mcp:
+    name: publish to the MCP Registry
+    needs: publish
+    if: github.event_name == 'push' && needs.publish.result == 'success'
+    # The registry is in preview. An outage must not fail the release.
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify the published listing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          source scripts/lib.sh
+          ensure_tool mcp-publisher 0
+          gh release download "$TAG" --dir listing --pattern SHA256SUMS --pattern server.json
+          cd listing
+          grep -Fxq "$(sha256sum server.json)" SHA256SUMS
+          "$TOOLS_DIR/mcp-publisher/mcp-publisher" validate server.json
+
+      - name: Publish after both architectures are available on GHCR
+        run: |
+          publisher=target/tools/mcp-publisher/mcp-publisher
+          "$publisher" login github-oidc
+          "$publisher" publish --skip-existing listing/server.json
+
   registries:
     name: publish ${{ matrix.package }}
     needs: publish
