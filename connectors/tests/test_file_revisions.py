@@ -74,6 +74,7 @@ def folder(request, monkeypatch):
             if local and provider != "dropbox":
                 item["modified_at" if provider == "box" else "lastModifiedDateTime"] = offset
             items[key] = item
+        return items
 
     class Handler(KeepAliveHandler):
         def listed(self, key):
@@ -97,6 +98,10 @@ def folder(request, monkeypatch):
             if path.endswith("/content"):
                 return self.download(path.split("/")[-2])
             calls.append(path)
+            if path.endswith("/children"):
+                for status in (401, 403):
+                    if ("folder", status) in denied:
+                        return self.send_json(status, {})
             if path == "/v1.0/me":
                 return self.send_json(200, {"id": USERS["alice"], "accountEnabled": True})
             if path == SITE_PATH:
@@ -111,7 +116,7 @@ def folder(request, monkeypatch):
 
         def page(self, start):
             end = min(start + 1000, len(items))
-            entries = [self.listed(str(n)) for n in range(start + 1, end + 1)]
+            entries = [self.listed(key) for key in list(items)[start:end]]
             more = end < len(items)
             if provider == "box":
                 page = dict(entries=entries, next_marker=str(end) if more else None)
@@ -127,6 +132,9 @@ def folder(request, monkeypatch):
 
         def download(self, key, headers=None):
             calls.append(("download", key))
+            for entry in denied:
+                if isinstance(entry, tuple) and entry[0] == key:
+                    return self.send_json(entry[1], {}, {"Retry-After": "0"})
             if key in denied:
                 return self.send_json(400, {})
             if self.headers["Authorization"] in denied:
@@ -212,6 +220,197 @@ def test_file_revisions(folder, monkeypatch):
         [change] = content()
         assert change["root_id"] == root and len(calls) == lists + read
         known[root] = change["source_revision"]
+
+
+@pytest.mark.parametrize("folder", ["onedrive", "sharepoint"], indirect=True)
+def test_graph_quarantine(folder, monkeypatch):
+    provider, populate, source, known, calls, denied = folder
+    lists = 4 if provider == "sharepoint" else 1
+    items = populate(3)
+    cursor = None
+
+    def sync(full=False):
+        nonlocal cursor
+        rows = []
+        for batch in source([], full=full).content(None if full else cursor):
+            cursor = batch.cursor
+            rows.extend(batch.changes.to_pylist())
+        return rows
+
+    first, middle, last = sync()
+    assert len(calls) == lists + 6
+    known.update((row["root_id"], row["source_revision"]) for row in (first, middle, last))
+    assert not sync() and len(calls) == lists
+    items["2"]["eTag"] = "new"
+    items["3"]["eTag"] = "edited"
+    denied.add(("2", 404))
+    bad, edited = sync()
+    assert bad["root_id"] == middle["root_id"] and bad["source_revision"].startswith("invalid:")
+    assert not bad["readers"] and bad["permission_revision"] == "fyrr:require-proof:v1"
+    assert edited["root_id"] == last["root_id"] and edited["sections"][0]["text"] != "\0"
+    known[edited["root_id"]] = edited["source_revision"]
+    assert set(next(source([]).listing(None)).root_ids) == known.keys()
+    grants = next(source([]).permissions(None)).documents
+    assert {g.root_id for g in grants if g.readers} == {first["root_id"], last["root_id"]}
+    for status in (400, 403, 410, 412, 423):
+        denied.clear()
+        denied.add(("2", status))
+        assert sync() == [bad] and len(calls) == lists + 1
+    denied.clear()
+    [restored] = sync()
+    assert restored["root_id"] == middle["root_id"] and restored["sections"][0]["text"] != "\0"
+    assert len(calls) == lists + 2
+    known[restored["root_id"]] = restored["source_revision"]
+    denied.add(("2", 404))
+    assert sync(full=True) == [bad]
+    assert sync() == [bad]
+    denied.clear()
+    assert not sync() and len(calls) == lists + 2
+    assert not sync() and len(calls) == lists
+
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    for status in (401, 429, 503):
+        denied.clear()
+        denied.add(("2", status))
+        with pytest.raises(ValueError, match=r"http_failure|rate_limited|transient_failure"):
+            sync(full=True)
+    for status in (401, 403):
+        denied.clear()
+        denied.add(("folder", status))
+        with pytest.raises(ValueError, match="http_failure"):
+            sync()
+        assert len(calls) == lists
+
+
+@pytest.mark.parametrize("folder", ["onedrive", "sharepoint"], indirect=True)
+@pytest.mark.parametrize("flush", [False, True])
+def test_graph_repeated_failure_keeps_missing_files(folder, flush, monkeypatch):
+    _, populate, source, known, calls, denied = folder
+    items = populate(3)
+    cursor = None
+
+    def sync(full=False):
+        nonlocal cursor
+        for batch in source(full=full).content(None if full else cursor):
+            cursor = batch.cursor
+            yield from batch.changes.to_pylist()
+
+    known.update((row["root_id"], row["source_revision"]) for row in sync())
+    denied.add(("2", 404))
+    [bad] = sync(full=True)
+    assert bad["source_revision"].startswith("invalid:")
+    del items["1"], items["3"]
+    if flush:
+        monkeypatch.setattr(_snapshot, "BATCH_SECONDS", 0)
+    for _ in range(2):
+        rows = []
+        with pytest.raises(ValueError, match="http_failure"):
+            rows.extend(sync())
+        assert rows == [bad] and ("download", "2") in calls
+    denied.clear()
+    deletes = list(sync())
+    assert ("download", "2") in calls
+    assert {row["root_id"] for row in deletes if row["op"] == "delete"} == known.keys() - {
+        bad["root_id"]
+    }
+
+
+@pytest.mark.parametrize("folder", ["onedrive", "sharepoint"], indirect=True)
+@pytest.mark.parametrize("case", ["facets", "names", "ignored"])
+def test_graph_listing_changes(folder, case):
+    _, populate, source, known, calls, _ = folder
+    items = populate(3)
+
+    def sync():
+        return [r for batch in source().content(None) for r in batch.changes.to_pylist()]
+
+    known.update((row["root_id"], row["source_revision"]) for row in sync())
+    if case == "facets":
+        items["2"]["folder"] = {}
+        with pytest.raises(ValueError, match="onedrive_item_invalid"):
+            sync()
+        items["2"]["file"] = None
+        [gone] = sync()
+        assert gone["op"] == "delete" and gone["root_id"].endswith(":2")
+    elif case == "names":
+        names = ["invoice%2F2024.txt", "　議事録.txt"]
+        for key, name in enumerate(names, 1):
+            items[str(key)].update(name=name, eTag="changed")
+        assert [row["sections"][0]["text"] for row in sync()] == [n + "\n\nx" for n in names]
+    else:
+        populate(2, name="IMG%2F1.png")["2"]["name"] = "unused/path.png"
+        rows = sync()
+        assert {row["root_id"] for row in rows if row["op"] == "delete"} == known.keys()
+        assert not any(isinstance(c, tuple) for c in calls)
+
+
+@pytest.mark.parametrize("folder", ["onedrive", "sharepoint"], indirect=True)
+def test_graph_unreadable_listing(folder):
+    _, populate, source, known, calls, denied = folder
+    items = populate(2, name="../hidden.md")
+    denied.add(("2", 404))
+    known["absent"] = "old"
+    batches = source().content(None)
+    rows = next(batches).changes.to_pylist()
+    assert len(rows) == 2 and all(r["sections"][0]["text"] == "\0" for r in rows)
+    assert ("download", "1") not in calls
+    with pytest.raises(ValueError, match="http_failure"):
+        for batch in batches:
+            assert not batch.changes.num_rows
+    with pytest.raises(ValueError, match="http_failure"):
+        list(source().listing(None))
+    items["1"]["name"] = "Čtení 東京.md"
+    denied.clear()
+    items["2"]["id"] = "1"
+    with pytest.raises(ValueError, match="invalid_snapshot"):
+        list(source().content(None))
+
+
+@pytest.mark.parametrize("folder", ["onedrive", "sharepoint"], indirect=True)
+def test_graph_retries_fully_flushed_quarantine(folder, monkeypatch):
+    _, populate, source, known, calls, denied = folder
+    populate(1)
+    [old] = next(source().content(None)).changes.to_pylist()
+    known[old["root_id"]] = old["source_revision"]
+    # Neither the replacement nor the new file has a published listing stamp.
+    populate(2, version="new")
+    denied.update({("1", 404), ("2", 404)})
+    monkeypatch.setattr(_snapshot, "BATCH_SECONDS", 0)
+    cursor = None
+    rows = []
+    with pytest.raises(ValueError, match="http_failure"):
+        for batch in source().content(None):
+            cursor = batch.cursor
+            rows.extend(batch.changes.to_pylist())
+    assert len(rows) == 2 and all(r["source_revision"].startswith("invalid:") for r in rows)
+    denied.clear()
+    rows = [r for batch in source().content(cursor) for r in batch.changes.to_pylist()]
+    assert len(rows) == 2 and all(r["sections"][0]["text"] != "\0" for r in rows)
+    assert [c for c in calls if isinstance(c, tuple)] == [("download", "1"), ("download", "2")]
+
+
+@pytest.mark.parametrize("folder", ["onedrive", "sharepoint"], indirect=True)
+def test_graph_resume_download_failure(folder, monkeypatch):
+    provider, populate, source, known, calls, denied = folder
+    populate(4, blank=[1])
+    denied.add(("2", 412))
+    monkeypatch.setattr(_http, "MAX_PAGES", 4 + 3 * (provider == "sharepoint"))
+    cursor = None
+    with pytest.raises(ValueError, match="invalid_page"):
+        for batch in source().content(cursor):
+            cursor = batch.cursor
+            assert batch.changes.num_rows == 1
+    assert cursor
+    monkeypatch.setattr(_http, "MAX_PAGES", 10)
+    for batch in source().content(cursor):
+        cursor = batch.cursor
+        for row in batch.changes.to_pylist():
+            known[row["root_id"]] = row["source_revision"]
+    assert len(known) == 2 and ("download", "2") not in calls
+    denied.clear()
+    rows = [r for batch in source().content(cursor) for r in batch.changes.to_pylist()]
+    assert len(rows) == 1 and rows[0]["root_id"].endswith(":2")
+    assert [c for c in calls if isinstance(c, tuple)] == [("download", "2")]
 
 
 def test_resume_past_request_limit(folder):

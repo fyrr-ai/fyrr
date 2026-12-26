@@ -7,10 +7,12 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from urllib.parse import unquote, urlsplit
 
+from .._file_scan import BlockedFile
 from .._files import require_documents
 from .._graph import pages
 from .._html import text
 from .._http import entries
+from .._item_scan import ItemError
 from .._snapshot import Document, File
 from ..arrow import Upsert
 from ..onedrive.connector import GraphFiles
@@ -191,6 +193,13 @@ class SharePoint(GraphFiles[Scope]):
             ):
                 raise ValueError("sharepoint_library_invalid")
             for file in self._folder_files(api, library, site):
-                if not _path(file.source_uri, site).startswith(prefix):
-                    raise ValueError("sharepoint_file_invalid")
+                try:
+                    if not isinstance(file, BlockedFile) and not _path(
+                        file.source_uri, site
+                    ).startswith(prefix):
+                        raise ValueError
+                except ValueError:
+                    file = BlockedFile(
+                        file.root_id, file.source_type, ItemError("sharepoint_file_invalid")
+                    )
                 yield file

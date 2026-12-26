@@ -235,8 +235,11 @@ def test_site_library_and_pages(graph):
     [_, doc] = graph.run("content", scope).documents[0]["body"]["changes"]
     assert doc["sections"] == [{"text": "Guide.DOCX\n\nČtení 東京"}]
     file.update(name="Notes.md", webUrl=URL + "-other/Notes.md")
-    with pytest.raises(ValueError, match="sharepoint_file_invalid"):
-        graph.run("reconcile", LIBRARY)
+    graph.calls.clear()
+    [same, blocked] = graph.run("content", LIBRARY).documents[0]["body"]["changes"]
+    assert same == page and blocked["root_id"] == item["root_id"]
+    assert blocked["sections"] == [{"text": "\0"}]
+    assert graph.calls[-1][0] == CHILDREN
 
 
 def test_refuse_unverified_library_before_download(graph):

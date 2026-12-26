@@ -2,18 +2,23 @@
 
 import re
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
+from uuid import uuid4
 
 from .. import _http
-from .._delegated import CheckpointedFiles
+from .._delegated import _PREFIX, CheckpointedFiles
+from .._file_scan import _MAX_RETRIES, BlockedFile, FileScan
 from .._files import FORMATS, require_documents
 from .._graph import pages
 from .._graph_access import GraphSnapshot, TokenSettings
-from .._snapshot import File
-from ..connector import ScopeT
+from .._item_scan import ItemError
+from .._snapshot import Document, File
+from ..arrow import Upsert, _instant, document_changes
+from ..connector import ContentBatch, ContentBatcher, ScopeT
+from ..validate import MAX_CURSOR_BYTES, MAX_URI_BYTES, check_text
 from .config import GRAPH_ID, Scope, Settings, canonical_drive_id
 
 _DOWNLOAD = re.compile(
@@ -24,6 +29,18 @@ _FIELDS = {
     "$select": "id,name,file,folder,package,remoteItem,deleted,parentReference,"
     "size,eTag,webUrl,lastModifiedDateTime,malware"
 }
+
+
+def _check_download(location: str) -> None:
+    if (
+        not isinstance(location, str)
+        or not _DOWNLOAD.fullmatch(location)
+        or re.search(r"[\x00-\x1f\x7f-\x9f]|%(?![0-9a-fA-F]{2})", location)
+    ):
+        raise ItemError("invalid_download_redirect")
+    path = unquote(urlsplit(location).path)
+    if re.search(r"[\\\x00-\x1f\x7f]", path) or set(path.split("/")) & {".", ".."}:
+        raise ItemError("invalid_download_redirect")
 
 
 @dataclass(frozen=True)
@@ -37,34 +54,42 @@ class _File:
     malware: bool
 
 
-def _file(item, scope: Scope) -> _File | None:
-    if not isinstance(item, dict) or "error" in item:
-        raise ValueError("onedrive_item_invalid")
-    for facet in ("remoteItem", "deleted", "folder", "package"):
-        if isinstance(item.get(facet), dict):
-            return None
-        if item.get(facet) is not None:
-            raise ValueError("onedrive_item_invalid")
+def _identity(item, scope: Scope) -> str | None:
+    if isinstance(item, dict):
+        for facet in ("remoteItem", "deleted", "folder", "package"):
+            if isinstance(item.get(facet), dict):
+                if facet == "folder" and item.get("file") is not None:
+                    raise ItemError("onedrive_item_invalid")
+                if "error" not in item:
+                    return None
     match item:
         case {
             "id": str(identity),
-            "name": str(name),
-            "file": dict(),
             "parentReference": {"driveId": str(drive), "id": scope.folder_id},
-        } if (
-            canonical_drive_id(drive) == scope.drive_id
-            and re.fullmatch(GRAPH_ID, identity)
-            and name.strip()
-            and "\0" not in name
-        ):
-            pass
-        case _:
-            raise ValueError("onedrive_item_invalid")
+        } if canonical_drive_id(drive) == scope.drive_id and re.fullmatch(GRAPH_ID, identity):
+            return identity
+    # Without a stable root in the requested folder the listing cannot prove absence.
+    raise ItemError("onedrive_item_invalid")
+
+
+def _file(item, scope: Scope, identity: str) -> _File | None:
+    name = item.get("name")
+    if (
+        "error" in item
+        or any(item.get(k) is not None for k in ("remoteItem", "deleted", "folder", "package"))
+        or not isinstance(item.get("file"), dict)
+        or not isinstance(name, str)
+        or not name
+    ):
+        raise ItemError("onedrive_item_invalid")
     if not (
         name.lower().endswith((".txt", ".md"))
         or (scope.include_documents and name.lower().endswith(FORMATS))
     ):
         return None
+    # Graph addresses the file by ID. A percent escape in a name is literal.
+    if re.search(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff/\\]", name):
+        raise ItemError("onedrive_item_invalid")
     match item:
         case {
             "size": int(size),
@@ -74,16 +99,17 @@ def _file(item, scope: Scope) -> _File | None:
         } if not isinstance(size, bool) and size >= 0 and etag.strip():
             pass
         case _:
-            raise ValueError("onedrive_metadata_invalid")
+            raise ItemError("onedrive_metadata_invalid")
     try:
+        check_text("webUrl", url, MAX_URI_BYTES)
         link = urlsplit(url)
+        _ = link.port
         updated = datetime.fromisoformat(modified)
         if link.scheme != "https" or not link.hostname or link.username is not None:
             raise ValueError
-        if updated.tzinfo is None:
-            raise ValueError
+        _instant("updated_at", updated)
     except ValueError:
-        raise ValueError("onedrive_metadata_invalid") from None
+        raise ItemError("onedrive_metadata_invalid") from None
     # Graph marks an infected file with any non-null value, also an empty object.
     malware = item.get("malware") is not None
     return _File(identity, name, size, etag, url, updated, malware)
@@ -108,13 +134,14 @@ def _read(api, path, retry, size, limit, *, anonymous=None):
             chunked = "chunked" in headers.get("Transfer-Encoding", "").lower()
             # Such a body ends where the connection does, so a cut one looks complete.
             if not chunked and "Content-Length" not in headers and len(data) != size:
-                raise ValueError("onedrive_size_mismatch")
+                raise ItemError("onedrive_size_mismatch")
             return data
+        if anonymous is not None and response.status_code == 401:
+            raise ItemError("http_failure")
         if anonymous is not None or response.status_code != 302:
             return _http.json_response(response, retry, ValueError, _http.MAX_RESPONSE)
         location = response.headers.get("Location", "")
-    if not _DOWNLOAD.fullmatch(location):
-        raise ValueError("invalid_download_redirect")
+    _check_download(location)
     # Never send Graph credentials, cookies or .netrc credentials to a signed URL.
     with _http.session() as anonymous:
         anonymous.auth = lambda request: request
@@ -128,8 +155,9 @@ def _fetch(api, path, size, limit, *, _retry):
 
 def _confirm(api, path: str, scope: Scope, file: _File) -> None:
     # The item ID survives moves. Recheck its parent and version after download.
-    if _file(api.get(path, params=_FIELDS), scope) != file:
-        raise ValueError("onedrive_file_changed")
+    item = api.get(path, params=_FIELDS)
+    if _identity(item, scope) != file.identity or _file(item, scope, file.identity) != file:
+        raise ItemError("onedrive_file_changed")
 
 
 class _GraphFile(File):
@@ -147,21 +175,183 @@ def _download(api, path: str, scope: Scope, file: _File, limit: int) -> bytes | 
     return data
 
 
-class GraphFiles(GraphSnapshot[ScopeT], CheckpointedFiles[TokenSettings, ScopeT]):
+class GraphFiles(
+    GraphSnapshot[ScopeT], FileScan[TokenSettings, ScopeT], CheckpointedFiles[TokenSettings, ScopeT]
+):
+    _item_statuses = FileScan._item_statuses | {400, 413, 422, 451}
+    _failure: ValueError | None = None
+    _accepted = False
+    _resume: dict[str, str] | None = None
+
+    def content(self, cursor: str | None) -> Iterator[ContentBatch]:
+        # Keep FileScan's failed stamps on every batch, including a partial
+        # flush before an error. A grouped checkpoint alone cannot distinguish
+        # a failed full read from an unchanged published file.
+        pending = ""
+        if cursor and ":" in cursor and not cursor.startswith(_PREFIX):
+            pending, _, checkpoint = cursor.partition(":")[2].partition(":")
+            cursor = checkpoint or None
+        self._retry = {s for s in pending.split(",") if re.fullmatch("[0-9a-f]{64}", s)}
+        self._failed = set()
+
+        def save(stamps: set[str]) -> str:
+            if not stamps:
+                return cursor or uuid4().hex
+            saved = uuid4().hex + ":" + ",".join(sorted(stamps))
+            if (
+                cursor
+                and cursor.startswith(_PREFIX)
+                and len(saved) + 1 + len(cursor) <= MAX_CURSOR_BYTES
+            ):
+                return saved + ":" + cursor
+            return saved
+
+        saved = self._retry.copy()
+        try:
+            for batch in CheckpointedFiles.content(self, cursor):
+                cursor = batch.cursor
+                saved = self._retry | self._failed
+                yield replace(batch, cursor=save(saved))
+        except ValueError as error:
+            # A full or timed batch can cover the entire unreadable folder.
+            # Retry it from the start instead of resuming past the last failure.
+            if error is self._failure and cursor and cursor.startswith(_PREFIX):
+                cursor = None
+                yield ContentBatch(changes=document_changes([]), cursor=save(saved))
+            raise
+        # Only a complete walk can retire retries for files no longer listed.
+        if saved != self._failed:
+            yield ContentBatch(changes=document_changes([]), cursor=save(self._failed))
+
+    def _listed_change(self, doc, known, seen, *, listing=False) -> Upsert | None:
+        root = doc.root_id
+        prior = known.get(root, "")
+        stamp = (
+            prior.partition(":")[2] if isinstance(doc, File) and self._unchanged(doc, known) else ""
+        )
+        pending = stamp and stamp in getattr(self, "_retry", ())
+        if stamp and listing and (pending or stamp in getattr(self, "_failed", ())):
+            self._failed.add(stamp)
+            return None
+        if stamp and (listing or (not self.context.full and not pending)):
+            self._accepted = True
+            return None
+        if (
+            not listing
+            and not self.context.full
+            and isinstance(doc, File)
+            and doc.size == 0
+            and root not in known
+            and doc.title.lower().endswith((".txt", ".md"))
+        ):
+            seen.remove(root)
+            return None
+        retry = False
+        try:
+            change = self._document_change(doc)
+        except ValueError as error:
+            if not isinstance(doc, File) or not (
+                isinstance(error, ItemError)
+                or (
+                    str(error) == "http_failure"
+                    and getattr(error, "status", 0) in self._item_statuses
+                    and not getattr(error, "transient", False)
+                )
+            ):
+                raise
+            self._failure = error.with_traceback(None)
+            change = self._document_change(replace(doc, read=lambda: None))
+            retry = True
+        if pending:
+            self._retry.discard(stamp)
+            self._failed.discard(stamp)
+        if change is None:
+            seen.remove(root)
+            if stamp:
+                known[root] = ""
+            return None
+        if change.sections[0].text == "\0":
+            if isinstance(doc, BlockedFile):
+                self._failure = doc.error
+            if stamp and len(self._failed) < _MAX_RETRIES:
+                self._failed.add(stamp)
+            extract = (
+                doc.title.lower().endswith(FORMATS)
+                and isinstance(doc, File)
+                and doc.size is not None
+                and doc.size <= min(_http.MAX_RESPONSE, self.context.limits.document_max_bytes)
+            )
+            if not listing and not self.context.full and (retry or extract):
+                # Checkpoint like a writer refusal. Resume past the failed read
+                # on interruption, but retry it after the walk completes.
+                return replace(
+                    change, source_revision=change.source_revision.replace("invalid:", "retry:")
+                )
+        elif not self._accepted:
+            batcher = ContentBatcher(self.context.limits)
+            row = batcher.encode(change)
+            self._accepted = not batcher.oversized(row) and self._fits_preparation(row, known)
+        return change if change.source_revision != prior else None
+
+    def _blocks(self, known, seen, saved, missing=None):
+        if missing is None:
+            self._accepted, self._failure = False, None
+        # A resumed prefix can contain the only readable file in the folder.
+        self._resume = known if self._position else None
+        for result in super()._blocks(known, seen, saved, missing):
+            if isinstance(result, tuple):
+                row, added = result
+                if row.source_revision.startswith("retry:"):
+                    result = (
+                        replace(
+                            row, source_revision=row.source_revision.replace("retry:", "invalid:")
+                        ),
+                        added,
+                    )
+            yield result
+        self._resume = None
+        if missing is None and seen and not self._accepted:
+            self._failure = self._failure or ValueError("no_readable_items")
+            raise self._failure
+
+    def _changes(self, revisions, seen, *, listing: bool, indexed_only: bool) -> Iterator[Upsert]:
+        # Full reads and reconcile can include SharePoint pages alongside files.
+        self._accepted, self._failure = False, None
+        for doc in self._scan(seen):
+            if listing and isinstance(doc, Document):
+                self._accepted = self._accepted or self._readable(doc)
+                continue
+            known = revisions()
+            if indexed_only and self._accepted and doc.root_id not in known:
+                continue
+            if change := self._listed_change(doc, known, seen, listing=listing):
+                yield change
+        if seen and not self._accepted:
+            raise self._failure or ValueError("no_readable_items")
+
     def _folder_files(self, api, scope: Scope, site: str | None = None) -> Iterator[File]:
         base = f"/v1.0/drives/{scope.drive_id}/items"
         limit = min(_http.MAX_RESPONSE, self.context.limits.document_max_bytes)
         prefix = f"sharepoint:{site}:file" if site else "onedrive"
+        kind = "sharepoint-file" if site else "onedrive-file"
         self._listed(0)
         for item in pages(api, f"{base}/{scope.folder_id}/children", params=_FIELDS):
             self._listed(1)
-            file = _file(item, scope)
+            identity = _identity(item, scope)
+            if identity is None:
+                continue
+            root = f"{prefix}:{scope.drive_id}:{identity}"
+            try:
+                file = _file(item, scope, identity)
+            except ItemError as error:
+                yield BlockedFile(root, kind, error)
+                continue
             if file is None:
                 continue
             path = f"{base}/{file.identity}"
-            yield _GraphFile(
-                root_id=f"{prefix}:{scope.drive_id}:{file.identity}",
-                source_type="sharepoint-file" if site else "onedrive-file",
+            doc = _GraphFile(
+                root_id=root,
+                source_type=kind,
                 source_uri=file.url,
                 title=file.name,
                 project=site or scope.folder_id,
@@ -170,6 +360,17 @@ class GraphFiles(GraphSnapshot[ScopeT], CheckpointedFiles[TokenSettings, ScopeT]
                 size=None if file.malware else file.size,
                 read=partial(_download, api, path, scope, file, limit),
             )
+            if (
+                self._resume
+                and (self._retry or not self._accepted)
+                and self._unchanged(doc, self._resume)
+            ):
+                stamp = self._resume[root].partition(":")[2]
+                if stamp in self._retry:
+                    self._failed.add(stamp)
+                else:
+                    self._accepted = True
+            yield doc
 
 
 class OneDrive(GraphFiles[Scope]):
