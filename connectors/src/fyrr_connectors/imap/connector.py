@@ -27,10 +27,11 @@ def _parse(raw: bytes) -> EmailMessage:
     # BytesParser creates one instance per part. All parts share these limits.
     remaining_bytes = 256 * 1024
     remaining_marks = 4096
+    remaining_cost = 1 << 26
 
     class Message(EmailMessage):
         def set_raw(self, name: str, value: str) -> None:
-            nonlocal remaining_bytes, remaining_marks
+            nonlocal remaining_bytes, remaining_marks, remaining_cost
             # Each character represents one byte, including continuation lines.
             field = name.lower()
             if field in (
@@ -39,13 +40,16 @@ def _parse(raw: bytes) -> EmailMessage:
                 "content-transfer-encoding",
                 "mime-version",
             ):
-                if len(value) > min(4096, remaining_bytes):
+                # Account for the parser's work on each value separately.
+                cost = len(value) ** 2
+                if len(value) > min(4096, remaining_bytes) or cost > remaining_cost:
                     raise _HeaderLimit
                 marks = value.count(";") + value.count("(")
                 if marks > min(256, remaining_marks):
                     raise _HeaderLimit
                 remaining_bytes -= len(value)
                 remaining_marks -= marks
+                remaining_cost -= cost
             if field == "subject" and len(value) > 32 * 1024:
                 raise _HeaderLimit
             super().set_raw(name, value)

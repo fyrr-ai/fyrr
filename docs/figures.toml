@@ -1779,8 +1779,8 @@ doc = "docs/connectors/imap.md"
 texts = [
   "header value over 32 KiB",
   "individual mailbox over 1 KiB",
-  "subject over 32 KiB",
-  "structured MIME header values over 4 KiB each or 256 KiB across all parts",
+  "subject exceeds 32 KiB",
+  "Header values can take up to 4 KiB each and 256 KiB across all parts.",
   "A message over 16 MiB with its attachments",
 ]
 

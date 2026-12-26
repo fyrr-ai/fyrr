@@ -63,8 +63,16 @@ For these fields, fyrr skips a header value over 32 KiB or a list with
 more than 1,024 entries. It skips an individual mailbox over 1 KiB (name
 included) or with a run of 64 commas, periods or semicolons.
 
-With v0.3.0, fyrr quarantines messages with a subject over 32 KiB or
-structured MIME header values over 4 KiB each or 256 KiB across all parts.
+With v0.3.0, fyrr quarantines a message if its subject exceeds 32 KiB or
+if it exceeds any of the following limits for `Content-Type`,
+`Content-Disposition`, `Content-Transfer-Encoding` and `MIME-Version`.
+The limits include continuation lines.
+
+- Header values can take up to 4 KiB each and 256 KiB across all parts.
+- Semicolons and opening parentheses count together, up to 256 per value
+  and 4,096 across all parts.
+- The sum of the squared byte lengths of these values across all parts
+  must not exceed 67,108,864.
 
 | Field | Value |
 | --- | --- |

@@ -264,7 +264,8 @@ def _mixed_parts(disposition, count):
         pytest.param(b"Content-Type: text/plain" + b";" * 512 + b"\r\n\r\nhi", id="parameters"),
         pytest.param(b"Content-Type: text/plain" + b"(a)" * 256 + b";\r\n\r\nhi", id="comments"),
         pytest.param(_mixed_parts(b"inline" + b"(a);" * 128, 16), id="multipart-delimiters"),
-        pytest.param(_mixed_parts(b"inline".ljust(4096), 64), id="multipart-bytes"),
+        pytest.param(_mixed_parts(b"inline".ljust(128), 2048), id="multipart-bytes"),
+        pytest.param(_mixed_parts(b"inline".ljust(4096, b"."), 4), id="multipart-lengths"),
         pytest.param(
             b"Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n\r\nhi\r\n"
             b"--x\r\ncOntent-Disposition: inline" + b"\r\n\t;" * 300 + b"\r\n\r\ntext\r\n--x--\r\n",
