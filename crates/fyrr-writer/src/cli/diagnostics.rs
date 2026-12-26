@@ -2,7 +2,7 @@
 use super::{Explain, build_runtime, warn_fixed_settings, with_namespace_settings};
 use crate::{WriterError, check};
 use clap::Parser;
-use fyrr_core::config::{self, Config, Issue, LoadedConfig, Severity};
+use fyrr_core::config::{self, Config, DirectoryProvider, Issue, LoadedConfig, Severity};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::ExitCode;
@@ -89,6 +89,10 @@ fn call(
         let result = json!({"message":message});
         return if code == ExitCode::SUCCESS {
             Ok(result)
+        } else if code == ExitCode::from(fyrr_core::exit::USAGE) {
+            Err(
+                json!({"message":message,"next":"Check the configured source IDs with `writer_status`."}),
+            )
         } else {
             Err(result)
         };
@@ -122,7 +126,7 @@ async fn read(mut loaded: LoadedConfig, selector: Option<Explain>) -> crate::Res
     let config = &loaded.config;
     let mut status = crate::envelopes::status(config, true).await?;
     warn_fixed_settings(&loaded, &config.namespace_settings(), &mut status);
-    // Keep diagnostic counts and configured sources, never storage paths,
+    // Keep diagnostic counts and source IDs, never storage paths,
     // free-form index names, or details of historical identity inputs.
     if let Some(fields) = status.as_object_mut() {
         fields.retain(|key, _| {
@@ -139,6 +143,9 @@ async fn read(mut loaded: LoadedConfig, selector: Option<Explain>) -> crate::Res
                     | "quarantine"
                     | "quarantine_period"
                     | "blocked_sources"
+                    | "unsynced_sources"
+                    | "kept_reader_sources"
+                    | "recovery"
                     | "retired_sources_configured"
                     | "fragments"
                     | "fixed_settings_differ"
@@ -150,6 +157,13 @@ async fn read(mut loaded: LoadedConfig, selector: Option<Explain>) -> crate::Res
 }
 
 fn hints(config: &Config, status: &mut Value) {
+    if let Some(gate) = status.get("recovery")
+        && gate["accepted_at"].is_null()
+    {
+        status["next"] = json!(
+            "Recovery gate closed. Resolve each pending reason and read the listed rights again on the copy. Run `fyrr writer commit`, then check `fyrr writer status`."
+        );
+    }
     for source in &config.sources {
         let row = &mut status["sources"][&source.id];
         if row["last_failure"].is_null()
@@ -162,10 +176,22 @@ fn hints(config: &Config, status: &mut Value) {
             );
         }
     }
+    if !matches!(
+        config.identity.directory.provider,
+        DirectoryProvider::Keycloak | DirectoryProvider::Snapshot
+    ) {
+        return;
+    }
     let directory = &mut status["directory"];
-    if let Some(at) = directory["last_read_at"]
-        .as_str()
-        .and_then(|s| s.parse::<chrono::DateTime<chrono::Utc>>().ok())
+    if let Some(at) = ["last_read_at", "last_pull_at"]
+        .into_iter()
+        .filter_map(|field| {
+            directory[field]
+                .as_str()?
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .ok()
+        })
+        .max()
         && (fyrr_core::clock::now() - at)
             .num_milliseconds()
             .max(0)
@@ -173,7 +199,7 @@ fn hints(config: &Config, status: &mut Value) {
             > config.identity.directory.sync_interval.as_millis()
     {
         directory["next"] = json!(
-            "Directory snapshot older than its sync interval. Refresh the directory input, then run `fyrr writer sync --directory`."
+            "No recent directory pull recorded on this host. Check the directory input, then run `fyrr writer sync --directory`."
         );
     }
 }

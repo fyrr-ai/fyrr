@@ -3,7 +3,7 @@ use super::{grants, input};
 use crate::{Result, WriterError, apply, commit, io};
 use arrow_array::BooleanArray;
 use futures::TryStreamExt;
-use fyrr_core::config::{Config, PermissionsMode};
+use fyrr_core::config::{Config, DirectoryProvider, PermissionsMode};
 use fyrr_core::connector::{API_SOURCE_ID, SyncKind};
 use fyrr_core::directory::DirectorySnapshot;
 use fyrr_core::envelope::{DocumentIntent, EnvelopePayload};
@@ -276,10 +276,14 @@ async fn denied(
         |_, person| linked |= person.as_deref() == Some(key),
     )?;
     if !linked {
-        return Ok((
-            "account_not_linked",
-            "Check the source account, email and directory link. After fixing the directory run `fyrr writer sync --directory`.",
-        ));
+        let next = match config.identity.directory.provider {
+            DirectoryProvider::Scim => "Check SCIM provisioning and the source account mapping.",
+            DirectoryProvider::None => "Check the source account and its verified email.",
+            DirectoryProvider::Keycloak | DirectoryProvider::Snapshot => {
+                "Check the source account, email and directory link. After fixing the directory run `fyrr writer sync --directory`."
+            }
+        };
+        return Ok(("account_not_linked", next));
     }
     let tokens = apply::SourceTokens::new(config, &hasher, source);
     if readers.is_empty() {

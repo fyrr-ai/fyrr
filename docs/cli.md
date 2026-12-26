@@ -474,8 +474,13 @@ fyrr writer status
 `--json` for JSON. For routine monitoring, leave out `--sources`. Only this flag
 scans the published documents and reads extra cursors and identity snapshots.
 
-In JSON, `directory.last_read_at` gives the read time of the published directory
-snapshot or `null` if unknown. Under `sources`, look up the source ID from your configuration.
+In JSON, `directory.last_read_at` is the read time of the published directory
+snapshot, or `null` if unknown. A pull that finds no changes leaves it alone.
+For Keycloak and snapshot files, `directory.last_pull_at` gives the last successful
+pull on this host, even if nothing changed. This local record can disappear.
+To see it, run status as the writer user with the same `TMPDIR`.
+
+Under `sources`, look up the source ID from your configuration.
 
 - `last_read_at` and `age_ms` give the last completed content read, including one
   that found nothing. `content_read` is `completed`, `never` if no completion is
@@ -549,7 +554,11 @@ Over SSH, prefix the command with `ssh -T HOST` and run it in the Compose direct
 - `config_check` counts sources, errors and warnings. Run `fyrr config check`
   locally for details that might include private paths or identifiers.
 - `writer_status` returns the [source status](#status) and known next steps.
-  A late read alone cannot prove that the writer stopped.
+  For Keycloak and snapshot files, it checks the newer of the published read
+  and the last recorded pull against the sync interval. SCIM receives changes
+  directly. A late read alone cannot prove that the writer stopped.
+  On a copy with a closed [recovery gate](#open-the-recovery-gate-of-a-copy),
+  check `recovery.pending` for the rights that still need to be read.
 - `writer_check` takes a `source` ID and runs the same credential and scope
   check as `fyrr writer check`. It can contact the source.
 

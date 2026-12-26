@@ -68,7 +68,7 @@ async fn identity_explain_agrees_with_fetch_on_storage() {
         "someone-else@example.test",
         1,
     );
-    std::fs::write(&observed, &writer).unwrap();
+    std::fs::write(&observed, format!("{writer}\n[identity.directory]\nprovider='scim'\nissuer='https://issuer.one'\nverified_domains=['example.test']\n")).unwrap();
     let check = async |id: &str, reason: &str| {
         let (head, _) = artifact(&commit).await;
         let mut args = vec!["writer", "explain", "--person", person];
@@ -111,6 +111,17 @@ async fn identity_explain_agrees_with_fetch_on_storage() {
         assert_eq!(report["identity_generation"], head.identity.generation);
         assert_eq!(report["policy_generation"], head.policy.generation);
         assert_eq!(report["reason"], reason, "{report}");
+        if reason == "account_not_linked" {
+            let status = super::mcp::body(server.call("writer_status", json!({})));
+            assert_eq!(status["directory"]["provider"], "scim");
+            assert!(
+                status["directory"]["next"].is_null()
+                    && report["next"].as_str().unwrap().contains("SCIM"),
+                "{report} {}",
+                status["directory"]
+            );
+            assert!(!report.to_string().contains("sync --directory"));
+        }
         assert!(report["next"].as_str().is_some_and(|s| !s.is_empty()));
         assert_eq!(
             fetched["documents"].as_array().unwrap().len(),
@@ -155,6 +166,7 @@ async fn identity_explain_agrees_with_fetch_on_storage() {
     check("článek", "quarantined").await;
     check("missing", "unknown").await;
     check("test://článek", "unknown").await;
+    fyrr_core::clock::advance(std::time::Duration::from_secs(20 * 60)).unwrap();
     check("a", "account_not_linked").await;
     directory.links.push(AccountLink {
         source: "incremental".into(),

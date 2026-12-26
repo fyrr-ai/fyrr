@@ -1716,6 +1716,22 @@ async fn identity_storage_inputs_credentials_missing_key_and_rotation_are_fail_c
         String::from_utf8_lossy(&result.stderr)
     );
     assert_clean(&sentinels, &result, &sandbox, "published directory user");
+    // Omit both sources. Their warning lists must name only source IDs.
+    let text = std::fs::read_to_string(&config).unwrap();
+    let omitted = sandbox.input("omitted.toml", text.split_once("[[sources]]").unwrap().0);
+    {
+        let mut server = crate::dense_path::mcp::Mcp::spawn(
+            &mut sandbox.configured_command(&omitted, ["writer", "mcp"]),
+            Some(&sandbox.output().join("mcp.stderr")),
+        );
+        let status = server.call("writer_status", json!({}));
+        assert!(sentinels.found_in(&status.to_string()).is_empty());
+        assert!(document.found_in(&status.to_string()).is_empty());
+        assert_eq!(status["isError"], false);
+        let report = &status["structuredContent"];
+        assert_eq!(report["unsynced_sources"], json!(["incremental"]));
+        assert_eq!(report["kept_reader_sources"], json!(["secret-source"]));
+    }
     // The reader's metrics listener, scraped after a query by namespace path
     // with an API key, carries no namespace, query, key or document value.
     const TAIL: &str = "Zk9Qm3Xw7Vb1Nc5Hd2Fg8Jt4Ls6Pr0Ay";

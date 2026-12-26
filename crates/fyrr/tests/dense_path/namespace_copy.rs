@@ -722,6 +722,14 @@ async fn a_copy_of_synchronized_rights_opens_closed_on_local_storage() {
         assert_eq!(fetch(to, "allowed", "0.txt").as_array().unwrap().len(), 1);
     };
     closed(&to);
+    let mut server = super::mcp::Mcp::spawn(
+        super::hosts::worker_command(&to).args(["writer", "mcp"]),
+        None,
+    );
+    let report = super::mcp::body(server.call("writer_status", json!({})));
+    assert_eq!(report["recovery"], status(&to)["recovery"]);
+    assert!(report["next"].as_str().unwrap().contains("pending"));
+    server.finish(false);
     // A commit and maintenance in new processes keep the gate and what it
     // carried.
     success(&to, &["writer", "commit"]);
