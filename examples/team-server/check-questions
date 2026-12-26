@@ -50,7 +50,7 @@ def parse_case(line):
         lookup = {"uri": document}
     else:
         source, _, root = document.partition("/")
-        if not source or not root:
+        if not re.fullmatch(r"_api|[a-z0-9][a-z0-9_-]{0,62}", source) or not root:
             raise CheckError("use source_id/root_id or a document link")
         lookup = {"source_id": source, "root_id": root}
 

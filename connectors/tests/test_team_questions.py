@@ -127,3 +127,7 @@ def test_incomplete_or_failed_requests_never_count_as_hidden(tmp_path):
     assert "query HTTP 206" in run.stdout
     assert "fetch HTTP 503" in run.stdout
     assert run.stdout.splitlines()[-1].endswith("0 missing, 0 hidden, 0 exposed, 15 error")
+
+    run, _ = run_cases(tmp_path, [dict(denied, document="./staff/42")], [])
+    assert run.returncode == 1
+    assert "error - use source_id/root_id or a document link" in run.stdout

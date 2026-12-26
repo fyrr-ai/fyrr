@@ -100,7 +100,10 @@ own checks. Keep it private. Write one JSON object per line, in UTF-8.
   file and command arguments. For your own server, use its HTTPS address
   and namespace. Omit `SSL_CERT_FILE` for a publicly trusted certificate.
 - Use the exact `source_uri` link or `source_id/root_id` from a
-  [search hit](http-search.md). A match ranks `first` or `top five`
+  [search hit](http-search.md). A link must start with a URI scheme
+  such as `https://`, `file://` or `urn:`. For a write API document
+  without a scheme, use `_api/<id>`.
+- A match ranks `first` or `top five`
   (places two through five). Otherwise the script reports `missing`.
 - With `"expect":"nothing"`, name the forbidden page in `document`.
   Other hits are fine. The page must be absent from all returned hits
