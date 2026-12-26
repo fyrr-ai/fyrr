@@ -767,6 +767,49 @@ def test_an_interrupted_split_retries_each_message_independently(
         assert ("Reply." in visible) == (restart != "refused reply")
 
 
+@pytest.mark.parametrize(
+    ("channels", "change", "full"),
+    [(65, "edit", False), (1, "edit", True), (10, "append", False)],
+)
+def test_a_split_keeps_a_refused_edit_apart_from_later_changes(
+    slack, slack_index, channels, change, full
+):
+    for n in range(2, channels + 1):
+        slack.channel(f"C{n:03}", f"room-{n}")
+    slack_index.mode = "sync"
+    slack.channels["C001"].update(is_private=True)
+    messages = ["Healthy.", "Before.", "Parent."]
+    if change == "append":
+        messages = ["Parent.", "Healthy.", "Before."]
+    stamps = {text: slack.post(text=text)["ts"] for text in messages}
+    slack_index.sync()
+    slack.edit("C001", stamps["Before."], "Refused.")
+    slack_index.refused.add("Refused.")
+    slack.post(text="Reply.", thread=stamps["Parent."])
+    slack_index.sync()
+    slack_index.sync()
+
+    expected = ["Parent.", "Reply."]
+    if change == "append":
+        slack.post(text="New.")
+        slack.post(text="Next.", seconds=200)
+        expected += ["Healthy.", "New.", "Next."]
+    else:
+        slack.edit("C001", stamps["Healthy."], "Updated.")
+        expected.append("Updated.")
+    if full:
+        slack_index.cursor = None
+    for _ in range(3):
+        slack_index.sync()
+        assert sorted(bodies(slack_index.published).split()) == sorted(expected)
+        if change == "append":
+            assert any(
+                bodies({key: doc}).split() == ["New.", "Next."]
+                for key, doc in slack_index.published.items()
+            )
+        slack_index.cursor = None
+
+
 @pytest.mark.parametrize("refuse_parent", [False, True])
 def test_a_split_keeps_each_neighbor_and_revisits_the_refused_one(
     slack, slack_index, refuse_parent

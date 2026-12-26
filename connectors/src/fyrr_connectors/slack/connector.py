@@ -366,6 +366,25 @@ class Slack(Connector[Settings, Scope]):
                         old = self._change(channel, "window", start, parts)
                         if self.known.get(old.root_id) != old.source_revision:
                             self.split.add(old.root_id)
+            # A refused edit can be left between published windows after a
+            # split. Cursor anchors can include it or be absent on a full read.
+            # Only a published revision can put it back in a conversation.
+            edits = [
+                m
+                for m in messages
+                if m.edited is not None and m.thread is None and m.eligible and m.ts not in isolated
+            ]
+            if edits and (published or known_threads):
+                bounds = []
+                for start, _ in own:
+                    key = root(self.identity.workspace, channel.id, "window", start)
+                    if (end := published_end(self.known.get(key, ""))) is not None:
+                        bounds.append((start, end))
+                covered = merged(bounds)
+                for item in edits:
+                    i = bisect_right(covered, item.ts, key=lambda span: span[0])
+                    if not i or item.ts > covered[i - 1][1]:
+                        isolated[item.ts] = self._rendered(item)
             for item in build(messages, own, self._rendered, isolated):
                 built[item.start] = item.end
                 ledger[item.start] = [item.start, item.end]
