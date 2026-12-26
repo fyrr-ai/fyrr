@@ -33,6 +33,7 @@ REPLY = {
 @pytest.fixture
 def discord(monkeypatch):
     monkeypatch.setenv("FYRR_DISCORD_TOKEN", "test-token")
+    probes = []
     responses = {
         PATH: CHANNEL,
         "/api/v10/applications/@me": {"flags": 1 << 19},
@@ -59,9 +60,13 @@ def discord(monkeypatch):
                 if query.pop("limit", None) != ["100"] or query.keys() - {"before"}:
                     return self.send_json(400, {})
                 key = query.get("before", [None])[0]
+            elif key.startswith(f"{PATH}/messages/"):
+                probes.append(key)
             if key not in responses:
                 return self.send_json(404, {})
             result = responses[key]
+            if isinstance(result, tuple):
+                return self.send_json(*result)
             self.send_json(200, next(result) if hasattr(result, "__next__") else result)
 
     with Serving(Handler) as server:
@@ -91,7 +96,7 @@ def discord(monkeypatch):
                 readers=["grp:ops"] if user_ids is None else [],
             )
 
-        yield sync, responses
+        yield sync, responses, probes
 
 
 def test_discord_scope():
@@ -109,7 +114,7 @@ def test_discord_scope():
 
 
 def test_channel_messages(discord):
-    sync, _ = discord
+    sync, responses, probes = discord
     first, reply = sync("content").documents[0]["body"]["changes"]
     roots = ["discord:123:456:103", "discord:123:456:9"]
     assert [first["root_id"], reply["root_id"]] == roots
@@ -127,6 +132,15 @@ def test_channel_messages(discord):
     }
     listing = sync("reconcile").documents[-1]["body"]
     assert listing["complete"] and listing["root_ids"] == roots
+
+    # Even a system message proves the bot can read history.
+    responses[None] = [{**POST, "type": 6}]
+    responses["103"] = []
+    [batch] = sync("content", known={roots[0]: "old"})
+    assert batch.changes.to_pylist()[0]["op"] == "delete"
+    responses[None] = []
+    assert not list(sync("content", known={}))
+    assert not probes
 
 
 @pytest.mark.parametrize(
@@ -147,14 +161,78 @@ def test_channel_messages(discord):
     ],
 )
 def test_incomplete_listing_fails(discord, key, response, error):
-    sync, responses = discord
+    sync, responses, _ = discord
     responses[key] = response
     with pytest.raises(ValueError, match=f"^discord_{error}$"):
         sync("reconcile")
 
 
+@pytest.mark.parametrize("kind", ["content", "reconcile"])
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (200, POST),
+        (403, {"code": 50013}),
+        (404, {"code": 10008}),
+        (404, {"code": 10003}),
+        (404, {"code": "10008"}),
+        (404, b"not JSON"),
+        (404, b'{"code":10008,"message":NaN}'),
+        (404, b'{"code":10003,"code":10008}'),
+        (404, b'{"code":10008,"message":"\xed\xa0\x80"}'),
+        (401, {}),
+        (429, {}),
+        (503, {"code": 10008}),
+    ],
+)
+def test_empty_history(discord, kind, status, body):
+    sync, responses, probes = discord
+    known = {"discord:123:456:103": "old", "discord:123:456:9": "old"}
+    probe = f"{PATH}/messages/103"
+    responses[probe] = status, body
+    responses[None] = []
+    if status == 404 and body == {"code": 10008}:
+        [batch] = sync(kind, known=known)
+        if kind == "content":
+            assert [(r["op"], r["root_id"]) for r in batch.changes.to_pylist()] == [
+                ("delete", root) for root in known
+            ]
+        else:
+            assert batch.complete and not batch.root_ids
+    else:
+        batches = []
+        with pytest.raises(ValueError, match=r"^discord_history_unverified$"):
+            batches.extend(sync(kind, known=known))
+        assert not batches
+    assert probes == [probe]
+
+
+@pytest.mark.parametrize("kind", ["content", "reconcile"])
+@pytest.mark.parametrize("status", [None, 403, 404])
+def test_empty_history_after_scope_change(discord, kind, status):
+    sync, responses, probes = discord
+    responses[None] = []
+    # A full batch from the old scope sorts before the current channel.
+    known = {f"discord:123:44:{i + 1}": "old" for i in range(testkit.DEFAULT_LIMITS.max_rows)}
+    known["discord:11:456:300"] = "old"
+    probe = f"{PATH}/messages/301"
+    if status is not None:
+        known["discord:123:456:301"] = "current"
+        responses[probe] = status, {"code": 10008}
+    if status == 403:
+        with pytest.raises(ValueError, match=r"^discord_history_unverified$"):
+            next(sync(kind, known=known))
+    elif kind == "content":
+        rows = [r for batch in sync(kind, known=known) for r in batch.changes.to_pylist()]
+        assert {r["root_id"] for r in rows if r["op"] == "delete"} == set(known)
+    else:
+        [batch] = sync(kind, known=known)
+        assert batch.complete and not batch.root_ids
+    assert probes == ([] if status is None else [probe])
+
+
 def test_effective_channel_history(discord):
-    sync, responses = discord
+    sync, responses, _ = discord
     guild = "/api/v10/guilds/123"
     view, history = str(1 << 10), str(1 << 16)
     responses[guild] = {
