@@ -14,6 +14,43 @@
 
 ## Setup
 
+### Browser sign-in
+
+**Needs v0.3.0.** For a work or school account, connect a top-level folder
+in your own drive. The writer needs an existing namespace and
+[`identity.encryption_key`](../cli.md#store-a-credential).
+
+1. [Register an app](https://learn.microsoft.com/en-us/graph/auth-register-app-v2)
+   in Microsoft Entra for accounts in any organizational directory. Under API
+   permissions keep only Microsoft Graph **delegated** `Files.Read`.
+2. In the [manifest](https://learn.microsoft.com/en-us/graph/api/resources/publicclientapplication?view=graph-rest-1.0)
+   set `publicClient.redirectUris` to `["http://127.0.0.1/callback"]`.
+   [Use the manifest for HTTP loopback](https://learn.microsoft.com/en-us/entra/identity-platform/reply-url#prefer-127001-over-localhost).
+   fyrr picks a free port and uses authorization code with PKCE (S256).
+   Do not create a client secret.
+3. Set `CLIENT_ID` to the Application (client) ID. Choose the [fixed readers](access.md)
+   who may read **all** indexed files in this folder.
+
+   ```sh
+   fyrr writer connect onedrive --client-id "$CLIENT_ID" --reader grp:engineering
+   ```
+
+4. Confirm the permission, sign in and pick a folder. **Over SSH**, add
+   `--no-browser`. From your laptop, run the printed `ssh -N -L` command
+   with the writer host in place of `HOST`. Leave it running while you open
+   the printed link locally. If five minutes pass, restart with the new port.
+5. Copy the output into `fyrr.toml`, merging the mapping into any existing
+   `[writer.credentials]` table. [Try it and publish it](README.md#add-a-source).
+   Before expiry, repeat with the same folder to replace its token. Keep the
+   existing block and restart the writer.
+
+Compared with [manual setup](#manual-setup), registration takes extra time once.
+Each subsequent login replaces copying a token and looking up two IDs.
+Both routes still need a sync and commit. Time to the first searchable file
+has not been measured on a live tenant.
+
+### Manual setup
+
 1. Get a delegated Microsoft Graph token of an account that can open the folder. Put it
    into `FYRR_ONEDRIVE_TOKEN` in the writer's environment. It needs this permission:
    - [`Files.Read`](https://learn.microsoft.com/en-us/graph/permissions-reference#filesread)

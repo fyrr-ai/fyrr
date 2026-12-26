@@ -336,6 +336,15 @@ pub(crate) async fn credential_put(
     name: &str,
     from: &str,
 ) -> Result<serde_json::Value> {
+    credential_put_from(config, name, from, &ProcessEnvironment).await
+}
+
+pub(crate) async fn credential_put_from(
+    config: &Config,
+    name: &str,
+    from: &str,
+    environment: &dyn fyrr_core::config::Environment,
+) -> Result<serde_json::Value> {
     if name.is_empty()
         || name.len() > 256
         || from.len() > 256
@@ -344,7 +353,7 @@ pub(crate) async fn credential_put(
         return Err(WriterError::CredentialReferenceInvalid);
     }
     let secret = SecretRef { env: from.into() }
-        .resolve(&ProcessEnvironment)
+        .resolve(environment)
         .map_err(|_| WriterError::CredentialUnavailable)?;
     crate::lease::LeaseGuard::with_unscanned(config, |lease| async move {
         async {
