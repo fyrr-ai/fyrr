@@ -60,9 +60,12 @@ def _download(api, path, *, _retry, **kwargs):
             except ValueError:
                 # A gateway can deny access without an S3 XML error body.
                 code = None
+            conditional = "If-Match" in kwargs.get("headers", {})
             if code == "InvalidObjectState":
+                if conditional:
+                    return None, response.headers
                 raise ItemError("s3_object_changed")
-            if code == "AccessDenied" and "If-Match" in kwargs.get("headers", {}):
+            if code == "AccessDenied" and conditional:
                 raise ItemError("http_failure")
             raise _ForbiddenError("http_failure")
         if response.status_code in (409, 412, 423):
@@ -143,8 +146,10 @@ def _objects(api, scope: Scope, listed) -> Iterator[tuple[str, str, int]]:
         params["continuation-token"] = token
 
 
-def _read(api, path: str, etag: str, size: int) -> bytes:
+def _read(api, path: str, etag: str, size: int) -> bytes | None:
     body, headers = _download(api, path, headers={"If-Match": etag})
+    if body is None:
+        return None
     if headers.get("ETag") != etag or len(body) != size:
         raise ItemError("s3_object_changed")
     return body

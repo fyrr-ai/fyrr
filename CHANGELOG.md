@@ -90,6 +90,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [Intercom](docs/connectors/intercom.md#documents) keeps scanning when a title, timestamp or pagination link is missing and quarantines articles without a URL. It skips translated articles and removes indexed copies if the default language does not confirm publication and an empty audience list.
 - [Miro](docs/connectors/miro.md#documents) keeps scanning when optional timestamps or page counts are missing and quarantines items with missing data or sticky notes with missing content.
 - S3, Google Cloud Storage, Azure Blob Storage, Nextcloud and SMB quarantine unreadable files and retry them on the next content sync. Unsafe names are never requested, including SMB names with characters U+007F through U+009F (needs v0.3.0).
+- [S3](docs/connectors/s3.md#synchronized-access) syncs permissions and members for the rest of the bucket while an archived object awaits restoration (needs v0.3.0).
 - HubSpot, Azure DevOps, Discourse, MediaWiki and ServiceNow quarantine unreadable items and retry them on the next scan (needs v0.3.0).
 - [GitHub](docs/connectors/github.md#documents) indexes issues with plain string labels and files whose tree entry omits the size or whose blob reports a null size.
 - For repositories selected by numeric ID, the [GitHub connector](docs/connectors/github.md#permissions) clears permissions for removed files and excluded issues and pull requests on the next permissions sync.
