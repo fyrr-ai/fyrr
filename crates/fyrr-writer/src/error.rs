@@ -11,6 +11,7 @@ pub enum ProviderReason {
     CredentialRefused,
     PermissionMissing,
     RateLimited,
+    JsonlLine(u32),
     #[default]
     #[serde(other)]
     Other,
@@ -38,7 +39,7 @@ impl ProviderReason {
             Self::RateLimited => {
                 "The provider rate limit was reached, so wait before retrying the sync."
             }
-            Self::Other => return None,
+            Self::JsonlLine(_) | Self::Other => return None,
         })
     }
 }
@@ -169,6 +170,7 @@ writer_errors! {
     EnvelopeInvalid => ("envelope_invalid", false),
     HeadCasFailed => ("head_cas_failed", false),
     IdentityGenerationOverflow => ("identity_generation_overflow", false),
+    JsonlInvalidLine => ("jsonl_invalid_line", false),
     LeaseEpochOverflow => ("lease_epoch_overflow", false),
     LeaseInvalid => ("lease_invalid", false),
     LeaseLost => ("lease_lost", false),

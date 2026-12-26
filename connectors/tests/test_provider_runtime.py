@@ -60,6 +60,7 @@ BUNDLED = [
     "intercom",
     "jira",
     "jira-dc",
+    "jsonl",
     "linear",
     "local-files",
     "mediawiki",
@@ -120,7 +121,7 @@ def test_bundled_connectors_are_installed_providers() -> None:
         for entry in discovered["providers"]
         if entry["info"]["connection_types"] == ["fixed"]
     }
-    assert not fixed_only
+    assert fixed_only == {"jsonl"}
     # Only Google Drive states a revision order (#915).
     ordered = {
         entry["entry_point"]
@@ -352,7 +353,7 @@ def test_no_connector_sends_a_credential_to_another_machine_unencrypted() -> Non
             else:
                 accepted = re.search(field["pattern"], origin) is not None
             assert accepted is allowed, (name, origin)
-    assert without == ["imap", "local-files", "postgresql", "smb"]
+    assert without == ["imap", "jsonl", "local-files", "postgresql", "smb"]
     with pytest.raises(ValueError, match="invalid_api_endpoint"), client("http://example.org", {}):
         pass
     with client("http://LOCALHOST:8080", {}):  # A host name has no case.

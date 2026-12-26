@@ -330,6 +330,7 @@ jira_tenant_identity_mismatch
 jira_timestamp_invalid
 jira_transient_failure
 jira_transport_failure
+jsonl_invalid_line
 linear_graphql_error
 linear_issue_invalid
 linear_issue_team_mismatch

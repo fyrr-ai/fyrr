@@ -783,6 +783,14 @@ fn provider_hint(
     for (code, reason) in failures {
         unavailable |= matches!(code, None | Some("source_unavailable"));
         let hint = match (local, reason) {
+            (_, ProviderReason::JsonlLine(line)) if source.provider == "jsonl" => {
+                return Some(format!(
+                    "Source {id}: check line {line} of the JSON Lines export."
+                ));
+            }
+            (_, _) if source.provider == "jsonl" && code == Some("file_source_empty") => Some(
+                "The JSON Lines file is missing or empty. Check scope.path and replace the file with a complete export.",
+            ),
             (true, ProviderReason::NotFound) if code == Some("source_unavailable") => Some(
                 "A folder was not found, so check that each entry in scope.paths points to an existing folder.",
             ),
