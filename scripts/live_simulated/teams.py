@@ -5,6 +5,7 @@ https://learn.microsoft.com/en-us/graph/api/channel-list-allmembers
 https://learn.microsoft.com/en-us/graph/api/channel-list-messages
 """
 
+import json
 from urllib.parse import quote
 
 from ._graph import IDS, graph
@@ -70,3 +71,36 @@ def fixture(work, marker):
         },
         denied=(403, "Forbidden"),
     )
+
+
+def check_thread(cli, hits, marker):
+    [hit] = hits
+    messages = [
+        {
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "live-connectors", "version": "1"},
+            },
+        },
+        {"method": "notifications/initialized"},
+        {
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "fetch",
+                "arguments": {"uri": hit["source_uri"]},
+            },
+        },
+    ]
+    stdin = "".join(json.dumps(dict(m, jsonrpc="2.0")) + "\n" for m in messages)
+    result = cli("reader", "serve", stdin=stdin.encode())
+    document = json.loads(result.splitlines()[-1])["result"]["structuredContent"]["documents"][0]
+    byline = "Indexer · 2026-03-01T10:00:00.395Z\n"
+    if byline + marker not in hit["content"] or [r["text"] for r in document["records"]] != [
+        byline + marker,
+        byline + "Thanks",
+    ]:
+        raise AssertionError("missing Teams message author or time")

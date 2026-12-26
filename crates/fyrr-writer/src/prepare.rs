@@ -81,21 +81,22 @@ fn record_uri<'a>(
     let (uri, _) = location.label.as_deref()?.split_once(" · ")?;
     let source = &change.metadata.as_ref()?.source_uri;
     if provider == "teams" {
-        let path = source
-            .split('?')
-            .next()?
-            .strip_prefix("https://teams.microsoft.com/l/message/")?;
-        let (channel, _) = path.split_once('/')?;
-        let id = uri
-            .strip_prefix("https://teams.microsoft.com/l/message/")?
-            .strip_prefix(channel)?
-            .strip_prefix('/')?
-            .split('?')
-            .next()?;
-        return (!id.is_empty()
-            && id.bytes().all(|b| b.is_ascii_digit())
-            && !uri.contains(['#', '\\'])
-            && !uri.contains(char::is_whitespace))
+        // Graph may escape the same channel differently on a post and a reply.
+        let channel = |url: &str| {
+            let path = url
+                .strip_prefix("https://teams.microsoft.com/")?
+                .split('?')
+                .next()?;
+            let (_, id) = path.strip_prefix("l/message/")?.split_once('/')?;
+            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let decoded = object_store::path::Path::from_url_path(path).ok()?;
+            decoded.parent()
+        };
+        return (!uri.contains(['#', '\\'])
+            && !uri.contains(char::is_whitespace)
+            && channel(source)? == channel(uri)?)
         .then_some(uri);
     }
     if provider != "slack" {

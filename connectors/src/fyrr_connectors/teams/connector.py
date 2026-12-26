@@ -41,12 +41,23 @@ def _card_text(node) -> Iterator[str]:
                 value, str
             ):
                 yield value
-            elif key in ("body", "items", "columns", "facts", "inlines", "sections"):
+            elif key in (
+                "body",
+                "items",
+                "columns",
+                "facts",
+                "inlines",
+                "sections",
+                "rows",
+                "cells",
+            ):
                 yield from _card_text(value)
             elif key in ("actions", "buttons") and isinstance(value, list):
                 for action in value:
                     if isinstance(action, dict) and isinstance(action.get("title"), str):
                         yield action["title"]
+                    if isinstance(action, dict) and action.get("type") == "Action.ShowCard":
+                        yield from _card_text(action.get("card"))
 
 
 def _cards(item: dict) -> Iterator[str]:
@@ -56,8 +67,9 @@ def _cards(item: dict) -> Iterator[str]:
         return
     for attachment in attachments:
         match attachment:
-            case {"contentType": str(kind), "content": str(content)} if kind.startswith(
-                "application/vnd.microsoft.card."
+            case {"contentType": str(kind), "content": str(content)} if (
+                kind.startswith("application/vnd.microsoft.card.")
+                or kind == "application/vnd.microsoft.teams.card.o365connector"
             ):
                 try:
                     yield from _card_text(json.loads(content))
@@ -70,6 +82,7 @@ class _Message:
     created: datetime
     modified: datetime
     label: str
+    title: str
     body: str
 
 
@@ -130,9 +143,16 @@ def _message(item: dict, scope: Scope, parent: str | None = None) -> _Message | 
     body = "\n".join(filter(None, [body, *_cards(item)]))
     if subject and subject.strip():
         body = subject.strip() + ("\n\n" + body if body else "")
-    label = f"{url} · {author or 'unknown'} · {created}"
-    body = body.encode("utf-8", "replace").decode() if body.strip() else label
-    return _Message(_timestamp(created), _timestamp(modified), label, body)
+    byline = f"{author or 'unknown'} · {created}"
+    body = body.encode("utf-8", "replace").decode()
+    title = body.strip().partition("\n")[0] or f"Teams message {identity}"
+    return _Message(
+        _timestamp(created),
+        _timestamp(modified),
+        f"{url} · {byline}",
+        title,
+        f"{byline}\n{body}" if body.strip() else byline,
+    )
 
 
 @dataclass(frozen=True)
@@ -147,20 +167,64 @@ class _Thread(Document):
         return replace(change, sections=self.sections, source_revision=digest.hexdigest())
 
 
-def _thread(api, path, scope: Scope, post: dict, limit: int) -> _Thread | None:
+def _posts(api, path: str):
+    expanded = True
+    top = 50
+
+    def get_page(target, *, params):
+        nonlocal expanded, top
+        # A normal continuation is opaque. On overflow keep its token byte for
+        # byte, changing only the page size and, as a last resort, expansion.
+        if expanded:
+            try:
+                return api.get(target, params=params)
+            except ValueError as error:
+                if str(error) != "response_limit":
+                    raise
+        path, _, query = target.partition("?")
+        keep = []
+        for field in query.split("&"):
+            key, _, value = field.partition("=")
+            if unquote(key) == "$top":
+                if not re.fullmatch(r"[1-9][0-9]?", unquote(value)):
+                    raise ValueError("graph_next_link_invalid")
+                top = min(50, int(unquote(value)))
+            elif field and unquote(key) != "$expand":
+                keep.append(field)
+        target = path + ("?" + "&".join(keep) if keep else "")
+        # Resume expansion after a post whose replies had to be read separately.
+        top = top // 2 if expanded else 50
+        while top:
+            try:
+                expanded = True
+                return api.get(target, params={"$top": str(top), "$expand": "replies"})
+            except ValueError as error:
+                if str(error) != "response_limit":
+                    raise
+                top //= 2
+        expanded = False
+        return api.get(target, params={"$top": "1"})
+
+    for post in pages(api, path, params={"$top": "50", "$expand": "replies"}, get_page=get_page):
+        yield post, expanded
+
+
+def _thread(api, path, scope: Scope, post: dict, expanded: bool, limit: int) -> _Thread | None:
     first = _message(post, scope)
     if first is None:
         return None
     parent = post["id"]
-    page = {"value": post.get("replies")}
-    for key in ("@odata.nextLink", "@odata.count", "@odata.deltaLink"):
-        if "replies" + key in post:
-            page[key] = post["replies" + key]
+    page = None
+    if expanded:
+        page = {"value": post.get("replies")}
+        for key in ("@odata.nextLink", "@odata.count", "@odata.deltaLink"):
+            if "replies" + key in post:
+                page[key] = post["replies" + key]
     messages = [first]
     modified = first.modified
     size = len(first.body.encode())
     seen = set()
-    for reply in pages(api, f"{path}/{parent}/replies", first=page):
+    for reply in pages(api, f"{path}/{parent}/replies", first=page, params={"$top": "50"}):
         message = _message(reply, scope, parent)
         if reply["id"] in seen:
             raise ValueError("teams_message_invalid")
@@ -191,7 +255,7 @@ def _thread(api, path, scope: Scope, post: dict, limit: int) -> _Thread | None:
         root_id=f"teams:{scope.team_id.lower()}:{channel}:{parent}",
         source_type="teams-message",
         source_uri=post["webUrl"],
-        title=first.body.strip().partition("\n")[0] or f"Teams message {parent}",
+        title=first.title,
         text="",
         sections=sections,
         project=channel,
@@ -224,6 +288,7 @@ class Teams(GraphSnapshot[Scope]):
             yield scope
             return
         seen = set()
+        found = False
         for item in pages(api, path, params={"$select": "id,membershipType"}):
             channel = item.get("id")
             kind = item.get("membershipType")
@@ -231,21 +296,24 @@ class Teams(GraphSnapshot[Scope]):
                 not isinstance(channel, str)
                 or not channel
                 or channel in seen
-                or kind not in ("standard", "private", "shared")
+                or kind not in ("standard", "private", "shared", "unknownFutureValue")
             ):
                 raise ValueError("teams_channel_invalid")
             seen.add(channel)
             if kind == "standard":
+                found = True
                 yield Scope.parse({"team_id": scope.team_id, "channel_id": channel})
+        if not found:
+            raise ValueError("teams_channel_invalid")
 
     def documents(self) -> Iterator[Document]:
         base = f"/v1.0/teams/{self.context.scope.team_id.lower()}/channels"
         with self._client() as api:
             for scope in self._channels(api, base):
                 path = f"{base}/{scope.channel_id}/messages"
-                for post in pages(api, path, params={"$top": "50", "$expand": "replies"}):
+                for post, expanded in _posts(api, path):
                     if thread := _thread(
-                        api, path, scope, post, self.context.limits.document_max_bytes
+                        api, path, scope, post, expanded, self.context.limits.document_max_bytes
                     ):
                         yield thread
 

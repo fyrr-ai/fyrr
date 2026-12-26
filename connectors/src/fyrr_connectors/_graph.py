@@ -94,6 +94,7 @@ def pages(
     *,
     params=None,
     first: dict | None = None,
+    get_page=None,
     entry_limit_error: ValueError | None = None,
 ) -> Iterator[dict]:
     from ._http import MAX_ENTRIES, entries
@@ -101,10 +102,10 @@ def pages(
     origin = urlsplit(client.origin)
     seen: set[str] = set()
     previous: list[dict] = []
-    count = expected = 0
+    count = retained = expected = 0
     target = path
     while True:
-        data = first if first is not None else client.get(target, params=params)
+        data = first if first is not None else (get_page or client.get)(target, params=params)
         first = None
         if not isinstance(data, dict) or data.keys() & {
             "error",
@@ -128,8 +129,9 @@ def pages(
         # comes again is no such shift.
         moved = next((n for n in range(1, len(previous)) if previous[-n:] == items[:n]), 0)
         previous, items = items or previous, items[moved:]
+        retained += len(items)
         if "@odata.nextLink" not in data:
-            if count < expected:
+            if retained < expected:
                 raise ValueError("graph_response_invalid")
             yield from items
             return

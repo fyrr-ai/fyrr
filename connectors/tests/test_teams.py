@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 import pytest
 from fake_http import JsonHandler, Serving
 
-from fyrr_connectors import runtime, testkit
+from fyrr_connectors import _http, runtime, testkit
 from fyrr_connectors.config import ConfigError
 
 TEAM = "c5016ea0-d0a7-42db-aa67-463aea143149"
@@ -163,11 +163,12 @@ def test_channel_posts_and_replies(teams):
     assert [row["root_id"] for row in changes] == roots
     assert all(row["readers"] == ["grp:ops"] for row in changes)
     post, bot, deleted_account = changes[0]["sections"]
-    assert post["text"] == "Přehled\n\n修正 & 🦊"
-    assert bot["text"] == "<OK>"
+    assert post["text"] == f"Jiří · {STAMP}\nPřehled\n\n修正 & 🦊"
+    assert bot["text"] == f"Liška 🦊 · {STAMP}\n<OK>"
     for index, (section, author, identity) in enumerate(
         [(post, "Jiří", "7"), (bot, "Liška 🦊", "81"), (deleted_account, "unknown", "83")]
     ):
+        assert section["text"].startswith(f"{author} · {STAMP}\n")
         assert section["location"] == {
             "kind": "message",
             "label": f"{message(identity)['webUrl']} · {author} · {STAMP}",
@@ -272,6 +273,7 @@ def test_whole_team(monkeypatch):
                             *[dict(id=c, membershipType="standard") for c in channels],
                             dict(id="19:p@thread.tacv2", membershipType="private"),
                             dict(id="19:s@thread.tacv2", membershipType="shared"),
+                            dict(id="19:u@thread.tacv2", membershipType="unknownFutureValue"),
                         ]
                     },
                 )
@@ -340,7 +342,8 @@ def test_whole_team(monkeypatch):
 
 def test_thread_quarantine_and_deletion(teams):
     sync, _ = teams
-    limits = replace(testkit.DEFAULT_LIMITS, document_max_bytes=72)
+    bylines = sum(len(f"{name} · {STAMP}\n".encode()) for name in ("Jiří", "Liška 🦊", "unknown"))
+    limits = replace(testkit.DEFAULT_LIMITS, document_max_bytes=72 + bylines)
     for size, quarantined in [(9, False), (10, True)]:
         first, other = sync(
             "content", limits=limits, body={"contentType": "text", "content": "🦊" * size}
@@ -351,7 +354,9 @@ def test_thread_quarantine_and_deletion(teams):
     assert len(change["sections"]) == 2 and change["metadata"]["updated_at"] == STAMP
 
 
-@pytest.mark.parametrize("kind", ["adaptive", "hero", "thumbnail"])
+@pytest.mark.parametrize(
+    "kind", ["adaptive", "hero", "thumbnail", "o365connector", "table", "show-card"]
+)
 def test_card_post(teams, kind):
     card = {"title": "Rozvrh 🦊", "text": "明日"}
     if kind == "adaptive":
@@ -366,16 +371,136 @@ def test_card_post(teams, kind):
                 }
             ]
         }
+    content_type = "application/vnd.microsoft.card." + kind
+    if kind == "o365connector":
+        content_type = "application/vnd.microsoft.teams.card.o365connector"
+        card = {"title": "Rozvrh 🦊", "sections": [{"text": "明日"}]}
+    if kind in ("table", "show-card"):
+        content_type = "application/vnd.microsoft.card.adaptive"
+        table = {"type": "Table", "rows": [{"cells": [{"items": [card]}]}]}
+        card = {"body": [table]}
+        if kind == "show-card":
+            card = {"actions": [{"type": "Action.ShowCard", "card": card}]}
     post = dict(
         subject=None,
         body={"contentType": "html", "content": '<attachment id="1"></attachment>'},
-        attachments=[
-            {"contentType": "application/vnd.microsoft.card." + kind, "content": json.dumps(card)}
-        ],
+        attachments=[{"contentType": content_type, "content": json.dumps(card)}],
     )
     row = teams[0]("content", post=post).documents[0]["body"]["changes"][0]
     assert row["metadata"]["title"] == "Rozvrh 🦊"
-    assert row["sections"][0]["text"] == "Rozvrh 🦊\n明日"
+    assert row["sections"][0]["text"] == f"Jiří · {STAMP}\nRozvrh 🦊\n明日"
+
+
+def test_image_post_title(teams):
+    post = dict(subject=None, body={"contentType": "html", "content": "<img>"})
+    row = teams[0]("content", post=post).documents[0]["body"]["changes"][0]
+    assert row["metadata"]["title"] == "Teams message 7"
+
+
+@pytest.mark.parametrize("broken", ["empty", "no-standard", "channels", "replies"])
+def test_incomplete_team_cannot_reconcile(monkeypatch, broken):
+    monkeypatch.setenv("FYRR_TEAMS_PRIMARY", "primary")
+
+    class Handler(JsonHandler):
+        def do_GET(self):
+            url = urlsplit(self.path)
+            link = server.endpoint + url.path + "?$skiptoken=next"
+            if url.path == BASE.rsplit("/", 1)[0]:
+                private = dict(id="19:p@thread.tacv2", membershipType="private")
+                if broken in ("empty", "no-standard"):
+                    return self.send_json(200, {"value": [] if broken == "empty" else [private]})
+                standard = dict(id=CHANNEL, membershipType="standard")
+                if broken == "channels":
+                    if url.query == "$skiptoken=next":
+                        return self.send_json(200, {"value": [private]})
+                    return self.send_json(
+                        200,
+                        {"value": [standard, private], "@odata.count": 3, "@odata.nextLink": link},
+                    )
+                return self.send_json(200, {"value": [standard]})
+            if url.path == PATH and broken == "replies":
+                post = dict(message("7"), replies=[message("81", "7"), message("82", "7")])
+                post["replies@odata.count"] = 3
+                post["replies@odata.nextLink"] = link.replace("?", "/7/replies?")
+                return self.send_json(200, {"value": [post]})
+            if url.path == PATH + "/7/replies":
+                return self.send_json(200, {"value": [message("82", "7")]})
+            self.send_json(200, {"value": []})
+
+    with (
+        Serving(Handler) as server,
+        pytest.raises(ValueError, match=r"teams_channel_invalid|graph_response_invalid"),
+    ):
+        testkit.run_sync(
+            "teams",
+            "reconcile",
+            scope={"team_id": TEAM},
+            settings={
+                "api_endpoint": server.endpoint,
+                "access_token": {"env": "FYRR_TEAMS_PRIMARY"},
+            },
+        )
+
+
+def test_large_expanded_pages(monkeypatch):
+    monkeypatch.setenv("FYRR_TEAMS_PRIMARY", "primary")
+    monkeypatch.setattr(_http, "MAX_RESPONSE", 2048)
+    calls = []
+
+    class Handler(JsonHandler):
+        def do_GET(self):
+            url = urlsplit(self.path)
+            query = parse_qs(url.query)
+            link = server.endpoint + url.path + "?$skiptoken=next%2B"
+            calls.append((url.path, query))
+            if url.path == PATH + "/8/replies":
+                if "$skiptoken" in query:
+                    return self.send_json(200, {"value": [message("82", "8")]})
+                return self.send_json(200, {"value": [message("81", "8")], "@odata.nextLink": link})
+            if "$skiptoken" not in query and query.get("$top") == ["25"]:
+                return self.send_json(
+                    200,
+                    {
+                        "value": [dict(message("7"), replies=[])],
+                        "@odata.nextLink": link + "&%24top=25&%24expand=replies",
+                    },
+                )
+            if query == {"$skiptoken": ["next+"], "$top": ["1"]}:
+                return self.send_json(
+                    200,
+                    {
+                        "value": [message("8")],
+                        "@odata.nextLink": server.endpoint + PATH + "?$skiptoken=last&$top=1",
+                    },
+                )
+            if query == {"$skiptoken": ["last"], "$top": ["50"], "$expand": ["replies"]}:
+                return self.send_json(200, {"value": [dict(message("9"), replies=[])]})
+            self.send_json(200, {"value": [dict(message("8"), replies=[message("81", "8")] * 5)]})
+
+    with Serving(Handler) as server:
+        result = testkit.run_sync(
+            "teams",
+            "content",
+            scope={"team_id": TEAM, "channel_id": CHANNEL},
+            settings={
+                "api_endpoint": server.endpoint,
+                "access_token": {"env": "FYRR_TEAMS_PRIMARY"},
+            },
+        )
+    changes = result.documents[0]["body"]["changes"]
+    assert [row["root_id"] for row in changes] == [f"{ROOT}:{i}" for i in ("7", "8", "9")]
+    assert len(changes[1]["sections"]) == 3
+    assert [int(q["$top"][0]) for path, q in calls if path == PATH] == [
+        50,
+        25,
+        25,
+        12,
+        6,
+        3,
+        1,
+        1,
+        50,
+    ]
 
 
 if __name__ == "__main__":

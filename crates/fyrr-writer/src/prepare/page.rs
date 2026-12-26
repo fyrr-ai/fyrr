@@ -938,7 +938,7 @@ mod tests {
                 {"text": "reply", "location": {"kind": "message", "label": format!("{uri}/81?parentMessageId=7 · B · time")}}
             ]
         })).unwrap();
-        let reply = thread.sections.pop().unwrap();
+        let mut reply = thread.sections.pop().unwrap();
         let mut cache =
             WriterEmbedding::open_shared(&config, "docs", Arc::default(), Arc::default()).unwrap();
         let mut replacement = Judged::new(&config, &source, thread.clone());
@@ -962,6 +962,22 @@ mod tests {
             record_uri("teams", &thread, &reply),
             Some(format!("{uri}/81?parentMessageId=7").as_str())
         );
+        let plain =
+            "https://teams.microsoft.com/l/message/19:abc@thread.tacv2/81?parentMessageId=7";
+        for (link, expected) in [
+            (plain, Some(plain)),
+            (
+                "https://teams.microsoft.com/l/message/19:other@thread.tacv2/81",
+                None,
+            ),
+            (
+                "https://teams.microsoft.com/l/message/%2F19:abc@thread.tacv2/81",
+                None,
+            ),
+        ] {
+            reply.location.as_mut().unwrap().label = Some(format!("{link} · B · time"));
+            assert_eq!(record_uri("teams", &thread, &reply), expected);
+        }
         std::fs::remove_dir_all(storage).ok();
     }
 
