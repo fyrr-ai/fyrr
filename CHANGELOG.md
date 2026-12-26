@@ -54,6 +54,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - `reader search` lists hits on a terminal and keeps JSON for pipes and `--json`. Set `RUST_LOG=debug` to see `authorization_cache` counts.
 - The examples, Helm chart and `fyrr mcp FOLDER` enable [search without accents](docs/tuning.md#the-analyzer-of-the-text) for new namespaces. Existing namespaces keep their setting. If you copy a new example over an old configuration, `writer status` warns when `namespace.analyzer.ascii_folding` differs.
 - `writer status` shows a table on terminals and keeps JSON for pipes and `--json`. Use `--sources` for content read times, published document counts, skipped entries and unlinked account counts.
+- [`writer sync`](docs/cli.md#sync-sources) summarizes each source on a terminal and keeps JSON for pipes and `--json`. Only a complete listing gives a total.
 - `writer sync` and `reader search` suggest fixes for first-run errors, and `writer sync` names a local source whose file patterns match nothing.
 - The documentation says [which `dense_weight` to choose](docs/tuning.md#which-weight-to-choose) for questions in one language or in several.
 - `writer sync` distinguishes missing folders from denied access and suggests fixes for authentication, permission and rate-limit failures. Install the matching `fyrr-connectors` wheel with the writer.

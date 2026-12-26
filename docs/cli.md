@@ -200,7 +200,7 @@ fyrr reader search "refund policy" --limit 5 --output metadata
 | `writer namespace delete [--export DIR] [--delete-data NAME]` | Without a flag, prints the plan. With one, deletes the namespace and all its data. [Details](#delete-a-namespace). |
 | `writer namespace list [--prefix P] [--page-size N [--cursor C]]` | Prints the names of the namespaces in the storage root. [Details](#create-freeze-and-list-namespaces). |
 | `writer check SOURCE` | Tests the connection and counts what one source can see before the first sync (needs v0.3.0). [Details](#check-a-source). |
-| `writer sync [SOURCES…] [--kind KIND]… [--full] [--dry-run] [--due] [--jobs N] [--timeout DURATION]` | Reads the sources and prepares what changed. Runs `--jobs` (default `4`, 1–256) sources at once and stops a worker after `--timeout` (default `10m`). [Details](#sync-sources). |
+| `writer sync [SOURCES…] [--kind KIND]… [--full] [--dry-run] [--due] [--jobs N] [--timeout DURATION] [--json]` | Reads the sources and prepares what changed. Runs `--jobs` (default `4`, 1–256) sources at once and stops a worker after `--timeout` (default `10m`). [Details](#sync-sources). |
 | `writer sync --directory [--timeout DURATION]` | Reads the users and groups of the configured directory and publishes them. [Details](#sync-the-directory). |
 | `writer commit [--stage-timings]` | Publishes what the syncs prepared. [Details](#commit). |
 | `writer commit --receipt ENVELOPE_ID` | Prints which publication applied an envelope. Writes nothing. [Details](#look-up-a-receipt). |
@@ -248,6 +248,21 @@ fyrr writer sync asana-ops --timeout 1h         # a large first load
 A sync reads the sources, checks and embeds what changed, and stores it as envelopes.
 Readers see nothing until [`writer commit`](#commit) publishes it. Each source runs in a
 worker process of its own (`fyrr writer __worker` in the process list).
+
+**On a terminal (needs v0.3.0),** each source gets one line, for example
+`notes: 3 found, 2 new or updated, 0 quarantined.`
+Pipe the output or add `--json` (needs v0.3.0) for one JSON line per source.
+A dry run keeps its own report and does not take `--json`.
+
+- **Found** counts what the connector listed in scope (`listed_root_ids`). Only a
+  complete listing gives a total. A run that reads only changes omits it.
+- **New or updated** counts the additions and updates the connector sent this run
+  (`upserts`), including any later quarantined. **Quarantined** counts changes the
+  writer set aside. After a commit, check [`writer status --sources`](#status) for
+  the number of published documents.
+
+An unchanged file or a scan without text can be listed without an update.
+For a scan, add a text layer with OCR and sync again.
 
 The namespace must exist: run [`writer namespace create`](#create-freeze-and-list-namespaces)
 once before the first sync. A dry run works without it.

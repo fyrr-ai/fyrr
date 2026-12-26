@@ -39,6 +39,9 @@ pub enum WriterCommand {
         /// Incompatible with --due.
         #[arg(long, conflicts_with = "due")]
         dry_run: bool,
+        /// Print JSON even on a terminal.
+        #[arg(long, conflicts_with = "dry_run")]
+        json: bool,
         /// A sync kind to run (repeatable): content, permissions, members or
         /// reconcile. Default: every kind the provider implements and the
         /// source's connection type uses.
@@ -311,6 +314,7 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                 sources,
                 full,
                 dry_run,
+                json,
                 kinds,
                 timeout,
                 jobs,
@@ -335,7 +339,8 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                 if *dry_run {
                     sync::dry_run(loaded, &options)
                 } else {
-                    sync::prepared(loaded, &options, *full, *due)
+                    let summary = std::io::stdout().is_terminal() && !json;
+                    sync::prepared(loaded, &options, *full, *due, summary)
                 }
             }
             WriterCommand::Keys => runtime_command(runtime, crate::keys::publish(config)),

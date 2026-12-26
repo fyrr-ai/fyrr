@@ -2078,6 +2078,72 @@ async fn tools_fuzzy_checks_follow_the_grant_on_storage() {
     assert!(stdout.contains("1 passed; 0 failed"), "{stdout}");
 }
 
+#[test]
+#[ignore = "real executable and local storage; scripts/ci"]
+fn tools_sync_summarizes_each_source_only_on_a_terminal() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let sources = root.join("sources");
+    std::fs::write(sources.join("tajná poznámka.md"), "private text").unwrap();
+    std::fs::write(sources.join("empty.txt"), "").unwrap();
+    std::fs::write(sources.join("invalid.txt"), [0xff]).unwrap();
+    let text = common::without_embedding(&std::fs::read_to_string(&config).unwrap());
+    std::fs::write(&config, text).unwrap();
+    success(&config, &["writer", "namespace", "create"]);
+
+    let terminal = |args: &[&str]| {
+        let output = Command::new("python3")
+            .args([
+                "-c",
+                "import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))",
+            ])
+            .arg(common::binary())
+            .arg("--config")
+            .arg(&config)
+            .args(["writer", "sync"])
+            .args(args)
+            .env("VIRTUAL_ENV", common::repo().join("connectors/.venv"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", report(&output));
+        // The pseudo-terminal also captures the fixed-permissions warnings.
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with("warning: "))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let mut lines = terminal(&[]);
+    lines.sort();
+    assert_eq!(
+        lines,
+        [
+            "allowed: 3 found, 2 new or updated, 1 quarantined.",
+            "denied: 3 found, 2 new or updated, 1 quarantined.",
+        ]
+    );
+    assert_eq!(
+        terminal(&["allowed", "--kind", "content"]),
+        ["allowed: 1 new or updated, 1 quarantined."]
+    );
+    let piped = success(
+        &config,
+        &["writer", "sync", "allowed", "--kind", "content", "--full"],
+    );
+    let forced = terminal(&["allowed", "--kind", "content", "--full", "--json"]);
+    assert_eq!(forced.len(), 1);
+    assert_eq!(serde_json::from_str::<Value>(&forced[0]).unwrap(), piped);
+    for marker in [
+        "tajná",
+        "private text",
+        "empty.txt",
+        "invalid.txt",
+        sources.to_str().unwrap(),
+    ] {
+        assert!(!forced[0].contains(marker));
+    }
+}
+
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn tools_mcp_follows_a_private_folder_on_storage() {

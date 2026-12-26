@@ -220,7 +220,51 @@ impl PreparedReport {
             .is_none_or(|kinds| kinds.iter().any(|kind| kind.error.is_some()))
     }
 
-    /// What `writer sync` prints: the content kind's fields first (zeros
+    fn summary(&self, worker_failed: bool) -> String {
+        let mut parts = Vec::new();
+        if worker_failed {
+            parts.push("worker failed".to_owned());
+        }
+        if let Some(error) = self.error {
+            parts.push(format!("failed ({error})"));
+        }
+        let kinds = self.kinds.as_deref().unwrap_or_default();
+        for kind in kinds.iter().filter(|kind| kind.skipped.is_none()) {
+            if let Some(error) = kind.error {
+                parts.push(format!("{} failed ({error})", kind.kind.as_str()));
+            } else if let Some(stats) = &kind.stats {
+                match kind.kind {
+                    SyncKind::Reconcile if stats.listing_complete && !worker_failed => {
+                        parts.insert(0, format!("{} found", stats.listed_root_ids));
+                    }
+                    SyncKind::Reconcile => parts.push("listing incomplete".to_owned()),
+                    SyncKind::Content => {
+                        parts.push(format!("{} new or updated", stats.upserts));
+                        if stats.deletes > 0 {
+                            parts.push(format!("{} marked for deletion", stats.deletes));
+                        }
+                        parts.push(format!("{} quarantined", stats.quarantined));
+                    }
+                    SyncKind::Permissions | SyncKind::Members => {
+                        parts.push(format!("{} read", kind.kind.as_str()));
+                    }
+                }
+            }
+        }
+        if parts.is_empty() {
+            parts.push(
+                if kinds.is_empty() {
+                    "nothing to read"
+                } else {
+                    "nothing due"
+                }
+                .to_owned(),
+            );
+        }
+        format!("{}: {}.", self.source_id, parts.join(", "))
+    }
+
+    /// What `writer sync` prints as JSON: the content kind's fields first (zeros
     /// without one), the source, whether a kind or the worker failed and each kind.
     #[cfg(test)]
     fn printed(self) -> String {
@@ -905,6 +949,7 @@ pub(crate) fn prepared(
     options: &SyncOptions<'_>,
     full: bool,
     due: bool,
+    summary: bool,
 ) -> ExitCode {
     let Ok(selected) = resolve_sources(&loaded.config, options.sources) else {
         eprintln!("error: source_invalid");
@@ -946,14 +991,21 @@ pub(crate) fn prepared(
         |index, outcome| {
             let source = sources[index];
             if let Ok(outcome) = &outcome
-                && let Some((line, report_failed, errors)) =
+                && let Some((report, report_failed, errors)) =
                     prepared_outcome(source, &loaded.config, outcome)
             {
                 failed |= report_failed;
-                println!("{line}");
+                let line = if summary {
+                    // A rights-only retry must not hide the first worker's failure.
+                    let retry = kinds[index] != options.kinds;
+                    report.summary(retry || (report_failed && !report.failed()))
+                } else {
+                    report.printed_with(report_failed)
+                };
                 for error in errors {
                     eprintln!("{error}");
                 }
+                println!("{line}");
                 return None;
             }
             failed = true;
@@ -966,6 +1018,9 @@ pub(crate) fn prepared(
                 eprintln!("error: worker_failure");
             }
             kinds[index] = unread_rights(source, &kinds[index]);
+            if summary && kinds[index].is_empty() {
+                println!("{}: worker failed.", source.id);
+            }
             (!kinds[index].is_empty()).then(|| prepare(source, &kinds[index]))
         },
     );
@@ -976,13 +1031,13 @@ pub(crate) fn prepared(
     }
 }
 
-/// The JSON line `writer sync` prints for `outcome`, whether the worker or any
+/// The report `writer sync` prints for `outcome`, whether the worker or any
 /// kind in its report failed, and the lines about it for stderr.
 fn prepared_outcome(
     source: &SourceConfig,
     config: &Config,
     outcome: &Outcome,
-) -> Option<(String, bool, Vec<String>)> {
+) -> Option<(PreparedReport, bool, Vec<String>)> {
     let worker_failed = outcome.failure().is_some();
     let report = prepared_report(&source.id, outcome.result_line()?)?;
     let failed = worker_failed || report.failed();
@@ -1004,7 +1059,7 @@ fn prepared_outcome(
     {
         messages.push(format!("Source {}: {hint}", source.id));
     }
-    Some((report.printed_with(worker_failed), failed, messages))
+    Some((report, failed, messages))
 }
 
 // The provider shares its worker process. Treat the result channel as untrusted:
@@ -1313,7 +1368,7 @@ mod report_tests {
             status: std::process::ExitStatus::from_raw(0),
             result: payload.clone(),
         };
-        let (ok_line, ok_failed, messages) =
+        let (ok_report, ok_failed, messages) =
             prepared_outcome(&config.sources[0], &config, &ok).unwrap();
         assert!(!ok_failed);
         assert!(
@@ -1321,16 +1376,16 @@ mod report_tests {
                 .iter()
                 .any(|message| message.contains("matched no files"))
         );
-        assert_eq!(value(ok_line)["failed"], false);
+        assert_eq!(value(ok_report.printed_with(ok_failed))["failed"], false);
 
         let nonzero = Outcome::Exited {
             status: std::process::ExitStatus::from_raw(1 << 8),
             result: payload,
         };
-        let (fail_line, fail_flag, messages) =
+        let (fail_report, fail_flag, messages) =
             prepared_outcome(&config.sources[0], &config, &nonzero).unwrap();
         assert!(fail_flag);
         assert!(messages.is_empty());
-        assert_eq!(value(fail_line)["failed"], true);
+        assert_eq!(value(fail_report.printed_with(fail_flag))["failed"], true);
     }
 }
