@@ -110,7 +110,12 @@ class File(_Entry):
             EXTRACTION_VERSION,
             self.version,
             self.size,
-            [getattr(self, field.name) for field in fields(_Entry)],
+            [
+                _instant("metadata.updated_at", self.updated_at)
+                if field.name == "updated_at"
+                else getattr(self, field.name)
+                for field in fields(_Entry)
+            ],
             sorted(readers),
             limits.document_max_bytes,
             limits.max_bytes,
@@ -340,8 +345,11 @@ class Snapshot(Connector[SettingsT, ScopeT]):
                 return field + len(json.dumps(prior, ensure_ascii=False).encode()) <= left
         return True
 
+    def _content_docs(self, known: dict[str, str], seen: set[str]) -> Iterator[Document | File]:
+        return self._scan(seen)
+
     def _upserts(self, known: dict[str, str], seen: set[str]) -> Iterator[Upsert]:
-        for doc in self._scan(seen):
+        for doc in self._content_docs(known, seen):
             if isinstance(doc, File) and not self.context.full:
                 if self._unchanged(doc, known):
                     continue

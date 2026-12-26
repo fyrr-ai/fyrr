@@ -12,6 +12,7 @@ from test_sharepoint import DRIVE, DRIVES, ITEM, LIBRARY, SITE, SITE_PATH, URL, 
 from test_sharepoint import LIST as PAGES
 
 from fyrr_connectors import _http, _snapshot
+from fyrr_connectors.validate import MAX_CURSOR_BYTES
 
 SCOPES = {
     "box": {"folder_id": "42"},
@@ -30,8 +31,14 @@ def folder(request, monkeypatch):
     denied = set()
     items = {}
     graph = library_files()[ITEM]
+    blanks = set()
+    offset = "2026-03-01T02:00:00-08:00"
 
-    def populate(count, name="Úvod 東京.md", version="9", link=URL + "/guide"):
+    def populate(
+        count, name="Úvod 東京.md", version="9", link=URL + "/guide", *, blank=(), local=False
+    ):
+        blanks.clear()
+        blanks.update(map(str, blank))
         items.clear()
         for n in range(1, count + 1):
             key = str(n)
@@ -50,9 +57,18 @@ def folder(request, monkeypatch):
                     eTag=tag,
                     webUrl=link if n == 1 else URL + f"/{n}",
                 )
+            if local and provider != "dropbox":
+                item["modified_at" if provider == "box" else "lastModifiedDateTime"] = offset
             items[key] = item
 
     class Handler(KeepAliveHandler):
+        def listed(self, key):
+            item = items[key]
+            if provider != "dropbox" and self.headers["Authorization"] == "Bearer personal":
+                field = "modified_at" if provider == "box" else "lastModifiedDateTime"
+                return {**item, field: offset}
+            return item
+
         def do_POST(self):
             body = self.read_body()
             if self.path == DOWNLOAD:
@@ -77,11 +93,11 @@ def folder(request, monkeypatch):
                 return self.send_json(200, {"value": []})
             if path.endswith(("/items", "/children")):
                 return self.page(int(parse_qs(url.query).get("marker", [0])[0]))
-            self.send_json(200, items[path.split("/")[-1]])
+            self.send_json(200, self.listed(path.split("/")[-1]))
 
         def page(self, start):
             end = min(start + 1000, len(items))
-            entries = [items[str(n)] for n in range(start + 1, end + 1)]
+            entries = [self.listed(str(n)) for n in range(start + 1, end + 1)]
             more = end < len(items)
             if provider == "box":
                 page = dict(entries=entries, next_marker=str(end) if more else None)
@@ -99,7 +115,7 @@ def folder(request, monkeypatch):
             calls.append(("download", key))
             if self.headers["Authorization"] in denied:
                 return self.send_json(403, {})
-            self.send_json(200, b"x", headers)
+            self.send_json(200, b" " if key in blanks else b"x", headers)
 
     with Serving(Handler) as server:
         settings = dict(api_endpoint=server.endpoint, access_token={"env": "PRIMARY"})
@@ -137,6 +153,8 @@ def test_file_revisions(folder, monkeypatch):
         assert grant.readers
     assert len(calls) == 2 * (2 * lists + graph + read)
     assert calls.count(("download", "1")) == 2
+    populate(1, local=True)
+    assert not content(readers=[]) and len(calls) == lists
     denied.add("Bearer personal")
     assert not next(source([]).permissions(None)).documents[0].readers
     denied.add("Bearer primary")
@@ -208,3 +226,25 @@ def test_resume_past_request_limit(folder):
     listing = list(source().listing(None))
     assert listing[-1].complete and sum(len(batch.root_ids) for batch in listing) == count
     assert not any(isinstance(call, tuple) for call in calls)
+
+    if provider == "box":
+        # No content row can carry progress until after 10,000 whitespace files.
+        known.clear()
+        cursor = None
+        populate(count, blank=range(1, count))
+        with pytest.raises(ValueError, match="invalid_page"):
+            sync()
+        assert not known and cursor and len(cursor.encode()) <= MAX_CURSOR_BYTES
+        sync()
+        last = f"box:42:{count}"
+        assert set(known) == {last}
+        sync()
+        assert not any(isinstance(call, tuple) for call in calls)
+        # One formerly blank file gains text. The last file disappears.
+        populate(count - 1, version="8", blank=range(2, count))
+        rows = [r for batch in source().content(cursor) for r in batch.changes.to_pylist()]
+        assert [(r["op"], r["root_id"]) for r in rows] == [
+            ("upsert", "box:42:1"),
+            ("delete", last),
+        ]
+        assert calls.count("/2.0/folders/42/items") == 20

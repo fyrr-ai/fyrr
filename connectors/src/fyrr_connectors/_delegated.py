@@ -1,15 +1,20 @@
 """Intersect complete per-principal reads with the primary and indexed revisions."""
 
+import hashlib
+import re
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, replace
+from itertools import count, islice
 from typing import Self
 
 from ._profiles import Principal
-from ._snapshot import File, Grant, SyncedSnapshot
+from ._snapshot import Document, File, Grant, SyncedSnapshot
+from .arrow import document_changes
 from .config import ConfigError, Secret
-from .connector import ScopeT, SettingsT
+from .connector import ContentBatch, ScopeT, SettingsT
+from .validate import MAX_CURSOR_BYTES
 
 
 class PublicSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
@@ -142,19 +147,104 @@ class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
         return {root: Grant(current[root], tuple(sorted(users))) for root, users in grants.items()}
 
 
+# One SHA-256 digest and a comma per block, under 13 KiB for 100,000 files.
+_BLANK_BLOCK = 512
+_BLANK_PREFIX = "blank:"
+_MAX_BLOCKS = (MAX_CURSOR_BYTES - len(_BLANK_PREFIX)) // 65
+
+
 class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
     """Distinguish a personal denial from an unreadable file on the primary account."""
 
     _reconcile_revisions = True
     _scan_failures = frozenset({"invalid_page"})
     _primary: ExitStack | None = None
+    _blanks: list[str] | None = None
     _read_errors: tuple[type[Exception], ...] = (ValueError,)
 
     def _session(self, resource):
-        # Keep the primary account's conditional reads usable until the profiles finish.
+        # Profiles and the last buffered block can read files after the listing closes.
         if self._primary is not None:
             return nullcontext(self._primary.enter_context(resource))
         return resource
+
+    def _roots(self, known: dict[str, str]) -> set[str]:
+        if self._blanks:
+            # The second walk can only delete indexed files. Downloading new
+            # blank files again could exhaust the budget before confirmation.
+            return self._walk(lambda: known, indexed_only=True)
+        return super()._roots(known)
+
+    def _digest(self, files: list[File]) -> str:
+        digest = hashlib.sha256()
+        for file in files:
+            digest.update(file.stamp(self._fixed_readers, self.context.limits).encode())
+        return digest.hexdigest()
+
+    def _content_docs(self, known: dict[str, str], seen: set[str]) -> Iterator[Document | File]:
+        docs = self._scan(seen)
+        if self._blanks is None:
+            yield from docs
+            return
+        # A blank file has no indexed revision. Group by listing position,
+        # but hash only unindexed blanks so a retry can skip a mixed block.
+        for block in count():
+            group: Iterator[Document | File] = islice(docs, _BLANK_BLOCK)
+            if block < len(self._blanks) and self._blanks[block]:
+                # Buffer only groups with a prior proof. An edit, move or
+                # shortening invalidates the group before we skip any file.
+                buffered = list(group)
+                if not buffered:
+                    return
+                candidates = [d for d in buffered if isinstance(d, File) and d.root_id not in known]
+                if self._digest(candidates) == self._blanks[block]:
+                    for doc in buffered:
+                        if not isinstance(doc, File) or doc.root_id in known:
+                            yield doc
+                    continue
+                group = iter(buffered)
+            blanks = []
+            size = 0
+            for doc in group:
+                size += 1
+                yield doc
+                # _upserts removes a listed root from seen only for blank text.
+                if isinstance(doc, File) and doc.root_id not in known and doc.root_id not in seen:
+                    blanks.append(doc)
+            if blanks and block < _MAX_BLOCKS:
+                self._blanks.extend([""] * (block + 1 - len(self._blanks)))
+                self._blanks[block] = self._digest(blanks)
+            if size < _BLANK_BLOCK:
+                return
+
+    def content(self, cursor: str | None) -> Iterator[ContentBatch]:
+        if self.context.full:
+            yield from super().content(cursor)
+            return
+        self._blanks = []
+        if cursor and cursor.startswith(_BLANK_PREFIX):
+            saved = cursor.removeprefix(_BLANK_PREFIX).split(",")
+            if len(saved) <= _MAX_BLOCKS and all(
+                not s or re.fullmatch("[a-f0-9]{64}", s) for s in saved
+            ):
+                self._blanks = saved
+        with ExitStack() as stack:
+            if self._blanks:
+                self._primary = stack
+            try:
+                for batch in super().content(cursor):
+                    if self._blanks:
+                        cursor = _BLANK_PREFIX + ",".join(self._blanks)
+                        batch = replace(batch, cursor=cursor)
+                    yield batch
+            except ValueError as error:
+                if str(error) == "invalid_page" and self._blanks:
+                    checkpoint = _BLANK_PREFIX + ",".join(self._blanks)
+                    if checkpoint != cursor:
+                        yield ContentBatch(changes=document_changes([]), cursor=checkpoint)
+                raise
+            finally:
+                self._primary = self._blanks = None
 
     def _personal_download(self, doc: File) -> bytes | None:
         try:
