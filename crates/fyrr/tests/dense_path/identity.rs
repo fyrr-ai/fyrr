@@ -111,6 +111,18 @@ async fn identity_explain_agrees_with_fetch_on_storage() {
         assert_eq!(report["identity_generation"], head.identity.generation);
         assert_eq!(report["policy_generation"], head.policy.generation);
         assert_eq!(report["reason"], reason, "{report}");
+        if id == "missing" {
+            assert!(report["next"].as_str().unwrap().contains("root ID"));
+            let unknown = super::mcp::body(server.call(
+                "writer_explain",
+                json!({"person":person,"source":"no-such-source","root_id":id}),
+            ));
+            assert_eq!(unknown["reason"], "unknown");
+            assert!(
+                unknown["next"].as_str().unwrap().contains("writer_status"),
+                "{unknown}"
+            );
+        }
         if reason == "account_not_linked" {
             let status = super::mcp::body(server.call("writer_status", json!({})));
             assert_eq!(status["directory"]["provider"], "scim");

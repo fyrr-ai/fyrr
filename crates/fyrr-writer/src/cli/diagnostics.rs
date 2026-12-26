@@ -160,9 +160,16 @@ fn hints(config: &Config, status: &mut Value) {
     if let Some(gate) = status.get("recovery")
         && gate["accepted_at"].is_null()
     {
-        status["next"] = json!(
+        let confirm = gate["pending"].as_array().is_some_and(|pending| {
+            pending.iter().any(|item| {
+                item["entry"] == "directory" && item["reason"] == "awaiting_confirmation"
+            })
+        });
+        status["next"] = if confirm {
+            "Recovery gate closed. Verify that SCIM has provisioned all users and groups again on the copy. Only then run `fyrr writer namespace recovery confirm --directory`. Check `fyrr writer status` for other pending reads."
+        } else {
             "Recovery gate closed. Resolve each pending reason and read the listed rights again on the copy. Run `fyrr writer commit`, then check `fyrr writer status`."
-        );
+        }.into();
     }
     for source in &config.sources {
         let row = &mut status["sources"][&source.id];

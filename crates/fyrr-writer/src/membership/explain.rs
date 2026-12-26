@@ -309,7 +309,10 @@ async fn denied(
 // damaged link cannot prove anything about older documents.
 async fn absent(config: &Config, head: &ServingHead, source: &str, id: &str) -> Result<Answer> {
     if !config.sources.iter().any(|s| s.id == source) {
-        return Ok(UNKNOWN);
+        return Ok((
+            "unknown",
+            "Check the configured source IDs with `writer_status` or `fyrr writer status --sources`.",
+        ));
     }
     let kind = SyncKind::Content;
     let taken = commit::taken(config, head).await?;
