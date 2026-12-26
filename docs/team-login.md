@@ -1,7 +1,8 @@
 # Company sign-in with Keycloak
 
-Use Google Workspace or Microsoft Entra ID to search the [team server](team-server.md).
-Every eligible person can read the sample handbook. Only members of the
+Use Google Workspace, Microsoft Entra ID or [your directory](#ldap-or-active-directory)
+to search the [team server](team-server.md). Members of the `team` group
+can read the sample handbook. Only members of the
 Keycloak group `finance` can also find `payroll/salaries.md`.
 
 Start with sample files and a fresh Compose project. This single-host example
@@ -30,9 +31,9 @@ export FYRR_HOST=fyrr.example.com SSO_HOST=sso.example.com COMPANY_DOMAIN=exampl
 
 ## Register one company login
 
-Use the exact web redirect address
-`https://sso.example.com/realms/team/broker/company/endpoint` for either
-provider. The [realm](../examples/team-server/team-realm.json) trusts the
+For Google and Microsoft, use the exact web redirect address
+`https://sso.example.com/realms/team/broker/company/endpoint`.
+The [realm](../examples/team-server/team-realm.json) trusts the
 provider's email addresses. Only admit employees whose email your company
 controls. Restrict app assignment to them, including in tenants with guests.
 
@@ -63,13 +64,54 @@ IDP=google ./setup-keycloak
 IDP=microsoft TENANT_ID=11111111-2222-3333-4444-555555555555 ./setup-keycloak
 ```
 
+### LDAP or Active Directory
+
+People enter their directory password in Keycloak. Only Keycloak talks to
+LDAP. You need `jq` and an account with **read-only** access to people,
+their account status and group membership. Restrict both search bases to
+employees and groups you trust. Keycloak treats `mail` as verified. Your
+company must control it and give each person a unique address.
+
+Keycloak verifies the certificate and host name. For a private CA,
+export `LDAP_CA` with the path to its PEM certificate before setup.
+Keycloak adds it to its
+[truststore](https://www.keycloak.org/server/keycloak-truststore).
+For StartTLS, replace the first export below with
+`export LDAP_URL=ldap://ldap.example.com:389 LDAP_STARTTLS=true`.
+Plain LDAP is refused.
+
+```bash
+export LDAP_URL=ldaps://ldap.example.com:636
+export LDAP_USERS_DN='ou=People,dc=example,dc=com'
+export LDAP_GROUPS_DN='ou=Groups,dc=example,dc=com'
+export LDAP_BIND_DN='cn=fyrr,ou=Services,dc=example,dc=com'
+IDP=ldap ./setup-keycloak
+```
+
+- **OpenLDAP** uses `inetOrgPerson` with `uid`, `givenName`, `sn` and `mail`.
+  Groups are `groupOfNames` with member DNs in `member`. The user filter
+  excludes accounts with `pwdAccountLockedTime`. Check that your password
+  policy sets it and the bind account can see it. A password change alone
+  does not revoke a token.
+- **Active Directory** needs `export LDAP_VENDOR=ad` before setup. Sign in
+  with `sAMAccountName`. The [mapper](../examples/team-server/ldap.jq)
+  uses `objectGUID` and reads the disabled flag in `userAccountControl` on
+  each lookup. It searches `group` entries recursively with
+  `LDAP_MATCHING_RULE_IN_CHAIN`, so membership through a nested group
+  counts. Include the parent groups in the group search base.
+
+Use unique group names (`cn`) across the search base. The mapper matches
+them to top-level Keycloak groups. The sample expects `team` and `finance`.
+LDAP users get no default group. Manage membership in the directory only.
+
 ## Start the server
 
 The [setup script](../examples/team-server/setup-keycloak) replaces the
 sample key grants in `fyrr.toml`, generates secrets and selects the
-[Compose overlay](../examples/team-server/keycloak.yaml) in `.env`. Fill
-`IDP_CLIENT_ID` and `IDP_CLIENT_SECRET` in that file with the provider's
-values in single quotes. Keep it private and back it up with the index.
+[Compose overlay](../examples/team-server/keycloak.yaml) in `.env`. For LDAP,
+fill `LDAP_BIND_PASSWORD` in that file. For Google or Microsoft, fill
+`IDP_CLIENT_ID` and `IDP_CLIENT_SECRET`. Enclose the values in single
+quotes. Keep the file private and back it up with the index.
 
 ```bash
 docker compose config --quiet
@@ -81,7 +123,22 @@ Open `https://sso.example.com/admin/` as `bootstrap` with
 `KC_BOOTSTRAP_ADMIN_PASSWORD` from `.env`. Create a permanent administrator,
 test it and remove the temporary one. Switch to **team**. Keycloak
 [skips existing realms](https://www.keycloak.org/server/importExport).
-Change provider credentials in **Identity providers → company** after import.
+After import, change credentials in **User federation → company** for LDAP
+or **Identity providers → company** for Google and Microsoft.
+
+For LDAP, Keycloak imports users before the first writer starts. To grant
+a different group access, open **Groups** in **team**. If the group is
+missing, open **User federation → company → Mappers → groups** and sync
+LDAP groups to Keycloak. Open the group and copy its UUID from the address
+bar. Prefix it with `grp:keycloak:` in that source’s `readers` in `fyrr.toml`.
+For example, the sample payroll source uses the following grant.
+
+```toml
+readers = ["grp:keycloak:e3512596-f9d7-4964-bc51-4391200755df"]
+```
+
+After changing `readers`, run `docker compose up -d --force-recreate --no-deps writer`
+and check both result sets after the next source sync.
 
 The `fyrr-directory` service account has `realm-management`'s `view-users`
 role. Only the writer uses it. The public `fyrr-mcp` client uses PKCE
@@ -110,8 +167,9 @@ claude mcp add --scope user --transport http --client-id fyrr-mcp fyrr https://f
 
 Open `/mcp`, authenticate with the company provider and ask for the backup
 procedure. The [Claude Code callback](https://code.claude.com/docs/en/mcp)
-is `http://localhost/callback` with a port chosen at login. For a second
-person, sign in once, then add them to **Users → Groups → Join group →
+is `http://localhost/callback` with a port chosen at login. Choose a second
+person who belongs to `finance` in LDAP. For Google or Microsoft, have
+them sign in once, then add them to **Users → Groups → Join group →
 finance** in the team realm. Ask each person to search for salaries.
 
 Use `https://fyrr.example.com/mcp` and client ID `fyrr-mcp` without a secret.
@@ -139,6 +197,36 @@ The writer pulls the directory every `30s`. Allow another `5s` for batching,
 the time to commit and up to two `5s` reader checks. Retry a first
 `503 authorization_unavailable`. If it persists, check **Enabled**, **Email
 verified**, the domain and [directory errors](http-users.md#6-troubleshooting).
+
+### LDAP changes and outages
+
+Remove membership, lock the account or delete it in the directory.
+Keycloak reads membership and account status without a user cache.
+No administrator action in Keycloak is needed.
+
+The [test](../scripts/check-team-login) used OpenLDAP, a private CA,
+three directory users and five documents. In [one LDAPS run](assets/team-ldap-run.json)
+we kept the original access tokens and made these changes.
+
+- **Remove a user from `finance`.** Payroll disappeared after 20 seconds.
+  The handbook stayed visible.
+- **Lock that user and delete another.** The reader refused both tokens after 59 seconds
+  with `503 authorization_unavailable`. The first pull reported
+  `directory_pull_incomplete` and the next published the removal.
+- **Stop LDAP.** Keycloak showed an authentication error (HTTP 400) and
+  issued no login code. The reader refused the remaining user's
+  existing token after 31 seconds with the same `503`.
+
+Times depend on the directory and sync schedule. Until an update succeeds,
+previous grants can still work. Check the LDAP connection in **User
+federation → company** and retry after the next pull. For urgent removal,
+[block access immediately](security.md#end-access-at-once).
+
+We ran the same checks over LDAPS and StartTLS with direct OpenLDAP
+group membership. We did not run Active Directory or test nested groups
+and Windows account flags live.
+
+### Google and Microsoft
 
 **Disabling someone at Google or Microsoft alone leaves their Keycloak
 account active.** Block them there, then disable their account in **team →

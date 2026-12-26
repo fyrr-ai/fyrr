@@ -4,7 +4,14 @@ set -euo pipefail
 shopt -s inherit_errexit
 : "${COMPOSE_PROJECT_NAME:?use a fresh Compose project}"
 source "$(dirname "$0")/team-keycloak"
-prepare_login localhost
+mode=${1:-local}
+password=$(openssl rand -hex 32)
+if [[ $mode == ldap ]]; then
+  source "$(dirname "$0")/team-ldap"
+  prepare_ldap "$password"
+else
+  prepare_login localhost
+fi
 docker compose up --wait
 docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt ./root.crt
 
@@ -23,14 +30,19 @@ cookies=$(mktemp)
 trap 'rm -f "$cookies"' EXIT
 
 login() {
-  local user=$1 password verifier challenge action code redirect=$3
-  password=$(openssl rand -hex 32)
-  create_user "$user" "$2" "$password"
+  local user=$1 verifier challenge action code status redirect=$2
   verifier=$(openssl rand -hex 32)
   challenge=$(printf %s "$verifier" | openssl dgst -sha256 -binary | openssl base64 | tr '+/' '-_' | tr -d '=')
   action=$(req -f -c "$cookies" "$oidc/auth?client_id=fyrr-mcp&response_type=code&scope=openid%20email%20profile%20fyrr:read&code_challenge=$challenge&code_challenge_method=S256&redirect_uri=$redirect" |
     sed -n '/id="kc-form-login"/s/.*action="\([^"]*\)".*/\1/p' | sed 's/\&amp;/\&/g')
   test -n "$action"
+  if [[ ${3:-} == denied ]]; then
+    status=$(req --max-time 40 -b "$cookies" -d "username=$user&password=$password" "$action" -o failed.html -w '%{http_code}')
+    echo "Directory unavailable, login POST returned $status"
+    [[ $status == 200 || $status == 400 ]]
+    grep -Eq 'Invalid username or password|Unexpected error when handling authentication request' failed.html
+    return
+  fi
   code=$(req -f -b "$cookies" -d "username=$user&password=$password" "$action" -o /dev/null -w '%{redirect_url}' |
     sed -n 's/.*[?&]code=\([^&]*\).*/\1/p')
   test -n "$code"
@@ -44,13 +56,26 @@ query() {
       https://localhost:19443/v1/namespaces/team/query -o result.json -w '%{http_code}'
 }
 check_documents() {
-  test "$(query "$1")" = 200
+  test "$(query "$1")" = 200 || return 1
   jq -e --argjson expected "$2" '([.hits[] | .source_id + "/" + .root_id] | sort) == $expected' result.json
 }
+wait_for_denial() {
+  until [[ $(query "$1") == 503 ]]; do
+    (( SECONDS < 120 ))
+    sleep 1
+  done
+  jq -e '.error == "authorization_unavailable"' result.json
+  echo "$2 denied after $SECONDS seconds"
+}
+
 handbook='["handbook/backup.md","handbook/deploys.md","handbook/discussion.md","handbook/ticket.md"]'
 SECONDS=0
-ada=$(login ada '[]' http://localhost:8787/callback)
-grace=$(login grace '["/finance"]' http://127.0.0.1:41234/callback)
+if [[ $mode == local ]]; then
+  create_user ada '[]' "$password"
+  create_user grace '["/finance"]' "$password"
+fi
+ada=$(login ada http://localhost:8787/callback)
+grace=$(login grace http://127.0.0.1:41234/callback)
 until [[ $(query "$ada") == 200 ]]; do
   (( SECONDS < 120 ))
   sleep 1
@@ -64,15 +89,14 @@ done
 check_documents "$grace" "$(jq -c '. + ["payroll/salaries.md"]' <<< "$handbook")"
 (( SECONDS < 120 ))
 
+if [[ $mode == ldap ]]; then
+  check_ldap "$ada" "$grace" "$handbook"
+  exit
+fi
 uid=$(admin 'users?username=grace' | jq -er '.[0].id')
 SECONDS=0
 admin "users/$uid" -X PUT -d '{"enabled":false}'
-until [[ $(query "$grace") == 503 ]]; do
-  (( SECONDS < 120 ))
-  sleep 1
-done
-echo "Refused the same token after $SECONDS seconds"
-jq -e '.error == "authorization_unavailable"' result.json
+wait_for_denial "$grace" "Disabled account"
 check_documents "$ada" "$handbook"
 
 # Caddy still reports healthy while the replacement Keycloak starts.

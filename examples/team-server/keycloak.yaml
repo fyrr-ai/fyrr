@@ -56,6 +56,11 @@ services:
         # On later starts the temporary administrator may already be gone.
         [[ $$scopes == *'"offline_access"'* ]] || exit 0
         trap 'echo "Check bootstrap access or hide offline_access manually. See docs/team-login.md." >&2' ERR
+        if [[ $${IDP:-} == ldap ]]; then
+          # The 0.2 writer needs the user count to agree with the first listing.
+          provider=$$(kcadm get components -r team --user bootstrap -q type=org.keycloak.storage.UserStorageProvider --fields id --format csv --noquotes)
+          kcadm create "user-storage/$${provider:?}/sync?action=triggerFullSync" -r team --user bootstrap -o
+        fi
         id=$$(kcadm get client-scopes -r team --user bootstrap --fields name,id --format csv --noquotes |
           sed -n 's/^offline_access,//p')
         kcadm update "client-scopes/$${id:?}" -r team --user bootstrap -s 'attributes."include.in.openid.provider.metadata"=false'

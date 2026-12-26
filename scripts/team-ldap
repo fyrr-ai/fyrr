@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# OpenLDAP accepts writes only over its local Unix socket.
+change_ldap() {
+  docker compose exec -T ldap ldapmodify -Q -Y EXTERNAL -H ldapi:/// "$@"
+}
+
+prepare_ldap() {
+  local password=$1 bind_password user
+  export LDAP_USERS_DN=ou=people,dc=example,dc=test LDAP_GROUPS_DN=ou=groups,dc=example,dc=test
+  export LDAP_BIND_DN=cn=reader,dc=example,dc=test
+  if FYRR_HOST=localhost SSO_HOST=sso.localhost COMPANY_DOMAIN=example.test IDP=ldap \
+      LDAP_STARTTLS=false LDAP_URL=ldap://ldap ./setup-keycloak; then
+    echo "Accepted plaintext LDAP" >&2
+    exit 1
+  fi
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=ca -keyout ca.key -out ca.pem 2>/dev/null
+  openssl req -new -newkey rsa:2048 -nodes -subj /CN=ldap -keyout ldap.key 2>/dev/null |
+    openssl x509 -req -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 \
+      -extfile <(echo subjectAltName=DNS:ldap) -out ldap.pem
+  if [[ ${LDAP_STARTTLS:-} == true ]]; then
+    LDAP_CA=ca.pem LDAP_URL=ldap://ldap prepare_login localhost ldap
+  else
+    LDAP_CA=ca.pem LDAP_URL=ldaps://ldap prepare_login localhost ldap
+  fi
+  bind_password=$(openssl rand -hex 32)
+  echo "LDAP_BIND_PASSWORD=$bind_password" >> .env
+  cat >> local.yaml <<'YAML'
+  ldap:
+    image: osixia/openldap@sha256:18742e9c449c9c1afe129d3f2f3ee15fb34cc43e5f940a20f3399728f41d7c28
+    entrypoint: [slapd, -d, "0", -h, "ldapi:/// ldaps:/// ldap:///", -f, /slapd.conf]
+    volumes:
+      - ./slapd.conf:/slapd.conf:ro
+      - ./ldap.key:/ldap.key:ro
+      - ./ldap.pem:/ldap.pem:ro
+      - ./ca.pem:/ca.pem:ro
+    healthcheck:
+      test: ["CMD", "ldapwhoami", "-Q", "-Y", "EXTERNAL", "-H", "ldapi:///"]
+      interval: 1s
+      retries: 20
+YAML
+  cat > slapd.conf <<EOF_CONF
+include /etc/ldap/schema/core.schema
+include /etc/ldap/schema/cosine.schema
+include /etc/ldap/schema/inetorgperson.schema
+include /etc/ldap/schema/ppolicy.schema
+modulepath /usr/lib/ldap
+moduleload back_mdb
+moduleload ppolicy
+TLSCertificateFile /ldap.pem
+TLSCertificateKeyFile /ldap.key
+TLSCACertificateFile /ca.pem
+security simple_bind=128
+authz-regexp "^gidNumber=0[+]uidNumber=0,cn=peercred,cn=external,cn=auth$" "cn=admin,dc=example,dc=test"
+database mdb
+directory /tmp
+suffix "dc=example,dc=test"
+rootdn "cn=admin,dc=example,dc=test"
+access to attrs=userPassword by anonymous auth by * none
+access to * by dn.exact="$LDAP_BIND_DN" read by * none
+overlay ppolicy
+EOF_CONF
+  docker compose up --wait ldap
+  {
+    cat <<LDIF
+dn: dc=example,dc=test
+objectClass: domain
+dc: example
+
+dn: $LDAP_BIND_DN
+objectClass: organizationalRole
+objectClass: simpleSecurityObject
+cn: reader
+userPassword: $bind_password
+
+dn: $LDAP_USERS_DN
+objectClass: organizationalUnit
+ou: people
+
+dn: $LDAP_GROUPS_DN
+objectClass: organizationalUnit
+ou: groups
+LDIF
+    for user in ada grace linus; do
+      cat <<LDIF
+
+dn: uid=$user,$LDAP_USERS_DN
+objectClass: inetOrgPerson
+uid: $user
+cn: $user Test
+givenName: $user
+sn: Test
+mail: $user@example.test
+userPassword: $password
+LDIF
+    done
+    cat <<LDIF
+
+dn: cn=team,$LDAP_GROUPS_DN
+objectClass: groupOfNames
+cn: team
+member: uid=ada,$LDAP_USERS_DN
+member: uid=grace,$LDAP_USERS_DN
+member: uid=linus,$LDAP_USERS_DN
+
+dn: cn=finance,$LDAP_GROUPS_DN
+objectClass: groupOfNames
+cn: finance
+member: uid=grace,$LDAP_USERS_DN
+member: $LDAP_BIND_DN
+LDIF
+  } | change_ldap -a
+}
+
+check_ldap() {
+  local ada=$1 grace=$2 handbook=$3 linus
+  linus=$(login linus http://localhost:8787/callback)
+  check_documents "$linus" "$handbook"
+  SECONDS=0
+  change_ldap <<LDIF
+dn: cn=finance,$LDAP_GROUPS_DN
+changetype: modify
+delete: member
+member: uid=grace,$LDAP_USERS_DN
+LDIF
+  until check_documents "$grace" "$handbook" >/dev/null; do
+    (( SECONDS < 120 ))
+    sleep 1
+  done
+  echo "Payroll hidden after $SECONDS seconds"
+
+  SECONDS=0
+  change_ldap <<LDIF
+dn: uid=grace,$LDAP_USERS_DN
+changetype: modify
+add: pwdAccountLockedTime
+pwdAccountLockedTime: 000001010000Z
+
+dn: uid=linus,$LDAP_USERS_DN
+changetype: delete
+LDIF
+  wait_for_denial "$grace" "Locked account"
+  wait_for_denial "$linus" "Deleted account"
+  check_documents "$ada" "$handbook"
+
+  docker compose stop ldap
+  SECONDS=0
+  login ada http://localhost:8787/callback denied
+  wait_for_denial "$ada" "Existing token during outage"
+}
