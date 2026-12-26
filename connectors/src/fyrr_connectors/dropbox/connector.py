@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from functools import partial
 
 from .. import _http
-from .._delegated import DelegatedFiles
+from .._delegated import CheckpointedFiles
 from .._files import FORMATS, require_documents
 from .._http import MAX_RESPONSE, entries
 from .._snapshot import File
@@ -139,7 +139,7 @@ class _File(File):
         return f"{self.version}:{digest}"
 
 
-class Dropbox(DelegatedFiles[Settings, Scope]):
+class Dropbox(CheckpointedFiles[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 

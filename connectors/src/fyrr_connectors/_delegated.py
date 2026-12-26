@@ -149,6 +149,45 @@ class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
         return {root: Grant(current[root], tuple(sorted(users))) for root, users in grants.items()}
 
 
+class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
+    """Distinguish a personal denial from an unreadable file on the primary account."""
+
+    _reconcile_revisions = True
+    _scan_failures = frozenset({"invalid_page"})
+    _primary: ExitStack | None = None
+    _read_errors: tuple[type[Exception], ...] = (ValueError,)
+
+    def _session(self, resource):
+        # Profiles and the last buffered block can read files after the listing closes.
+        if self._primary is not None:
+            return nullcontext(self._primary.enter_context(resource))
+        return resource
+
+    def _personal_download(self, doc: File) -> bytes | None:
+        try:
+            return super()._personal_download(doc)
+        except self._read_errors as error:
+            if (
+                str(error) not in self._scan_failures
+                and self._primary_reads is not None
+                and doc.root_id in self._primary_reads
+                and doc.root_id not in self._verified
+            ):
+                self._verified.add(doc.root_id)
+                raise _CheckPrimary(self._primary_reads[doc.root_id]) from error
+            raise
+
+    def access(self) -> dict[str, Grant]:
+        with ExitStack() as stack:
+            self._primary = stack
+            self._primary_reads = {}
+            self._verified: set[str] = set()
+            try:
+                return super().access()
+            finally:
+                self._primary = self._primary_reads = None
+
+
 # Two 16-byte stamps, a 12-byte digest of quarantined IDs and at most
 # one bit per file fit 100,000 entries in the 16 KiB cursor with Base85.
 _BLOCK = 8192
@@ -183,19 +222,8 @@ def _decode(walk: str) -> list[_Proof]:
     return [_Proof(b[:16], b[16:28], int.from_bytes(b[28:], "little")) for b in blocks]
 
 
-class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
-    """Distinguish a personal denial from an unreadable file on the primary account."""
-
-    _reconcile_revisions = True
-    _scan_failures = frozenset({"invalid_page"})
-    _primary: ExitStack | None = None
-    _read_errors: tuple[type[Exception], ...] = (ValueError,)
-
-    def _session(self, resource):
-        # Profiles and the last buffered block can read files after the listing closes.
-        if self._primary is not None:
-            return nullcontext(self._primary.enter_context(resource))
-        return resource
+class CheckpointedFiles(DelegatedFiles[SettingsT, ScopeT]):
+    """Resume a folder walk across batches, including files with no published text."""
 
     def _blocks(
         self,
@@ -412,27 +440,3 @@ class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
             finally:
                 self._primary = None
         yield from save_progress()
-
-    def _personal_download(self, doc: File) -> bytes | None:
-        try:
-            return super()._personal_download(doc)
-        except self._read_errors as error:
-            if (
-                str(error) not in self._scan_failures
-                and self._primary_reads is not None
-                and doc.root_id in self._primary_reads
-                and doc.root_id not in self._verified
-            ):
-                self._verified.add(doc.root_id)
-                raise _CheckPrimary(self._primary_reads[doc.root_id]) from error
-            raise
-
-    def access(self) -> dict[str, Grant]:
-        with ExitStack() as stack:
-            self._primary = stack
-            self._primary_reads = {}
-            self._verified: set[str] = set()
-            try:
-                return super().access()
-            finally:
-                self._primary = self._primary_reads = None

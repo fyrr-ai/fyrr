@@ -8,7 +8,7 @@ from functools import partial
 from urllib.parse import urlsplit
 
 from .. import _http
-from .._delegated import DelegatedFiles
+from .._delegated import CheckpointedFiles
 from .._files import FORMATS, require_documents
 from .._graph import pages
 from .._graph_access import GraphSnapshot, TokenSettings
@@ -147,7 +147,7 @@ def _download(api, path: str, scope: Scope, file: _File, limit: int) -> bytes | 
     return data
 
 
-class GraphFiles(GraphSnapshot[ScopeT], DelegatedFiles[TokenSettings, ScopeT]):
+class GraphFiles(GraphSnapshot[ScopeT], CheckpointedFiles[TokenSettings, ScopeT]):
     def _folder_files(self, api, scope: Scope, site: str | None = None) -> Iterator[File]:
         base = f"/v1.0/drives/{scope.drive_id}/items"
         limit = min(_http.MAX_RESPONSE, self.context.limits.document_max_bytes)

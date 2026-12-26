@@ -6,7 +6,7 @@ from datetime import datetime
 from functools import partial
 
 from .. import _http
-from .._delegated import DelegatedFiles
+from .._delegated import CheckpointedFiles
 from .._files import FORMATS, require_documents
 from .._http import MAX_RESPONSE, entries
 from .._snapshot import File
@@ -153,7 +153,7 @@ def _document(api, folder: str, item: dict) -> File:
     )
 
 
-class Box(DelegatedFiles[Settings, Scope]):
+class Box(CheckpointedFiles[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
