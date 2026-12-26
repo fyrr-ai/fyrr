@@ -334,6 +334,17 @@ def test_tree_moves_and_profiles(graph, provider):
     files[deep]["value"].append(nested)
     assert sync() == [("upsert", "nested")]
     assert len(known) == len(suffixes)
+    # A duplicate can match childCount while hiding the other indexed file.
+    [branch] = files[sub]["value"]
+    branch["folder"] = {"childCount": 2}
+    files[deep] = {"value": [shared, shared]}
+    with pytest.raises(ValueError, match="onedrive_item_invalid"):
+        next(source().content(None))
+    link = settings["api_endpoint"] + deep + "?page=2"
+    files[deep] = [{"value": [shared], "@odata.nextLink": link}, {"value": [shared]}] * 2
+    with pytest.raises(ValueError, match="onedrive_item_invalid"):
+        next(source().listing(None))
+    branch["folder"] = {}
     del files[deep]
     for code in ("http_failure", "graph_response_invalid"):
         with pytest.raises(ValueError, match=code):

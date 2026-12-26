@@ -457,6 +457,8 @@ class GraphFiles(
                 # A missing facet can hide an entire subtree, not just one file.
                 if not isinstance(item.get("file"), dict):
                     raise ValueError("onedrive_item_invalid")
+                if parents.get(identity) == folder:
+                    raise ValueError("onedrive_item_invalid")
                 # A move can list one file twice. Check readers at its last location.
                 first = identity not in parents
                 parents[identity] = folder
