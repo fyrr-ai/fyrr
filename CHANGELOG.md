@@ -122,6 +122,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   instead of `storage_unavailable` and says what to do. An HTTP reader that
   waits for the first content names the namespace on stderr. The reader-only
   build names a local storage root that does not exist.
+- Over HTTP, MCP clients that share a key or a sign-in can use the same request ID at the same time. The second call used to fail with `invalid_argument`.
 
 ### Added
 

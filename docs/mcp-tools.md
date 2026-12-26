@@ -858,13 +858,12 @@ request that waits for an embedding can give its slot to another.
 
 ### Request IDs
 
-Give every `tools/call` that is still open its own JSON-RPC `id`.
+Within one client, give every `tools/call` that is still open its own JSON-RPC `id`.
 
-- **Over HTTP**, the reader finds the request to cancel by the caller and the `id`.
-  Clients that share an API key or an OIDC subject must use different IDs, for example
-  random ones.
-- **A duplicate over HTTP** can return `invalid_argument`, and cancelling that ID can stop
-  the original call.
+- **Over HTTP**, clients that share an API key or an OIDC subject may use the same IDs at
+  the same time. The reader finds the request to cancel by the caller and the `id`. While
+  several open calls match, `notifications/cancelled` stops none of them. Closing the
+  connection of a call always stops it.
 - **A duplicate over stdio** returns `busy`.
 
 ### Deadlines
@@ -875,9 +874,9 @@ whose deadline passes in the queue reads nothing from storage.
 
 ### Cancelling a request
 
-Send `notifications/cancelled` with `params.requestId`. fyrr drops the work of that
-request. Other requests go on. The last permission check still gets at most one second,
-and if it fails, the response is refused.
+Send `notifications/cancelled` with `params.requestId`. If exactly one open call has that
+caller and `id`, fyrr drops its work. Other requests go on. The last permission check
+still gets at most one second, and if it fails, the response is refused.
 
 ## Schemas and example files
 
