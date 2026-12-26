@@ -4,11 +4,53 @@
 >
 > - A [provider](../architecture.md#terms) teaches fyrr to read one more service. It is
 >   an ordinary Python package with one class that yields documents.
-> - Start with the [complete small provider](#a-complete-small-provider) below, and
->   [try it](#try-it) with a dry run that writes nothing.
+> - Start with [`examples/markdown-provider`](../../examples/markdown-provider) and
+>   [test it locally](#start-with-the-markdown-provider). You need no service or account.
 > - Decide early [who may read the documents](#permissions-and-identity) and how fyrr
 >   learns that one is [gone](#deletes-and-returns). Mistakes there show text to the
 >   wrong people.
+
+## Start with the Markdown provider
+
+The example turns two Markdown files into searchable documents. Install
+[uv](https://docs.astral.sh/uv/getting-started/installation/) and the system
+`tzdata` package on Linux. Start in the repository root.
+
+```sh
+cd examples/markdown-provider
+uv sync --locked
+```
+
+Follow one file through the provider.
+
+1. [`pyproject.toml`](../../examples/markdown-provider/pyproject.toml) registers
+   `markdown-dir` and installs the SDK and its test kit from this checkout.
+   [`provider_info()`](../../examples/markdown-provider/src/fyrr_provider_markdown/__init__.py)
+   tells the SDK to use `MarkdownConnector`.
+2. In [`connector.py`](../../examples/markdown-provider/src/fyrr_provider_markdown/connector.py),
+   `content()` calls `_document()` for
+   [`guides/restore.md`](../../examples/markdown-provider/tests/data/guides/restore.md).
+   Its relative path becomes the document ID. The two headings label two sections.
+3. [`test_provider.py`](../../examples/markdown-provider/tests/test_provider.py) copies
+   the files to a temporary directory and runs `testkit.run_sync` on it.
+   `testkit.assert_golden` compares the batches with
+   [`content.json`](../../examples/markdown-provider/tests/golden/content.json).
+
+For your own connector, give the entry point and provider the same new name.
+Map each item from your source to an [`Upsert`](#documents). Use a sample
+response with invented data in your [test](#tests-with-golden-files) so it
+needs no credentials.
+
+Run the test below. It checks both documents and prints `1 passed`. To see
+what it catches, change `# Checks` in `tests/data/guides/restore.md` to
+`# Safety checks` and rerun it. Expect `output differs` because the section
+label and revision changed. Undo the edit and run it again.
+
+```sh
+uv run --locked pytest tests/test_provider.py::test_content_matches_the_golden_output
+```
+
+## Provider reference
 
 | You want to | Read |
 | --- | --- |
