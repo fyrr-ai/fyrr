@@ -874,9 +874,9 @@ whose deadline passes in the queue reads nothing from storage.
 
 ### Cancelling a request
 
-Send `notifications/cancelled` with `params.requestId`. fyrr drops the work of that
-request. Other requests go on. The last permission check still gets at most one second,
-and if it fails, the response is refused.
+Send `notifications/cancelled` with `params.requestId`. If exactly one open call has that
+caller and `id`, fyrr drops its work. Other requests go on. The last permission check
+still gets at most one second, and if it fails, the response is refused.
 
 ## Schemas and example files
 
