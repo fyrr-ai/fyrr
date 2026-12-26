@@ -58,9 +58,9 @@ project. The steps are the same for every connector.
    steps](access.md#set-it-up): an encryption key, two intervals and accounts that
    belong to people. [Who can read synced documents](access.md) helps you choose.
 
-4. **Try it.** A dry run reads the source and writes nothing. On a terminal it ends with
-   how many documents and how much text it read, and with a paid embedding service an
-   upper price for embeddings without retries:
+4. **Try it.** A dry run reads the source and writes nothing. On a terminal (needs v0.3.0)
+   it ends with how many documents and how much text it read, and with a paid embedding
+   service an upper price for embeddings without retries:
 
    ```console
    $ fyrr config check
@@ -79,16 +79,15 @@ project. The steps are the same for every connector.
    ```
 
 6. **Keep it up to date.** `fyrr writer serve` repeats the sync and the commit, by
-   default every 15 minutes for each source. It commits prepared batches after each
-   `writer.commit.coalescing_timer` (default 60 seconds), so documents become searchable
-   before a long first sync ends. [Scheduling](../deployment.md#scheduling) shows cron
-   instead.
+   default every 15 minutes for each source. It commits what is ready after each
+   `writer.commit.coalescing_timer`, so documents become searchable before a long first
+   sync ends. [Scheduling](../deployment.md#scheduling) shows cron instead.
 
 7. **Widen the scope later.** Once the first scope looks right, add more spaces, projects
    or folders and run `fyrr writer sync asana-ops --full` once so the source reads from
    the start. Unchanged documents are not written again. A smaller read is never treated
-   as the complete list of a source; documents that leave a narrowed scope are removed
-   only after the next complete listing (`intervals.reconcile`, once a day by default).
+   as the complete list of a source; documents that leave a narrowed scope are removed at
+   the latest after the next complete listing (`intervals.reconcile`, once a day by default).
 
 If a step says only that the provider failed, [find out why](#when-a-connector-fails).
 

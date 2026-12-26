@@ -956,15 +956,22 @@ fn format_usd_limit(microusd: u64) -> String {
     format!("${}.{trimmed}", format_thousands(dollars))
 }
 
+/// Upper bound on model-check requests per source before embedding text:
+/// `embeddings/models`, then `models`, then a probe embedding.
+const MODEL_CHECK_CALLS: u64 = 3;
+
 fn dry_run_summary(config: &Config, reports: &[SourceReport]) -> Option<String> {
     let mut has_content = false;
     let mut documents = 0u64;
     let mut text_bytes = 0u64;
-    let mut embedding_calls = 0u64;
+    let mut total_calls = Some(0u64);
+    let mut per_source_calls = Vec::with_capacity(reports.len());
     for report in reports {
         if report.error.is_some() {
             return None;
         }
+        let mut source_has_content = false;
+        let mut source_calls = Some(0u64);
         for kind in &report.kinds {
             if kind.kind != SyncKind::Content {
                 continue;
@@ -972,10 +979,16 @@ fn dry_run_summary(config: &Config, reports: &[SourceReport]) -> Option<String> 
             if kind.error.is_some() {
                 return None;
             }
+            source_has_content = true;
             has_content = true;
             documents = documents.saturating_add(kind.stats.upserts);
             text_bytes = text_bytes.saturating_add(kind.stats.text_bytes);
-            embedding_calls = embedding_calls.saturating_add(kind.embedding_calls);
+            source_calls = source_calls.and_then(|calls| calls.checked_add(kind.embedding_calls));
+        }
+        if source_has_content {
+            let calls = source_calls.and_then(|calls| calls.checked_add(MODEL_CHECK_CALLS));
+            per_source_calls.push(calls);
+            total_calls = total_calls.and_then(|total| total.checked_add(calls?));
         }
     }
     if !has_content {
@@ -994,19 +1007,35 @@ fn dry_run_summary(config: &Config, reports: &[SourceReport]) -> Option<String> 
     let spend = if config.embedding.omitted || config.embedding.endpoint.is_empty() {
         None
     } else {
-        config.embedding.spend.as_ref()
+        config
+            .embedding
+            .spend
+            .as_ref()
+            .filter(|spend| spend.max_call_microusd > 1)
     };
     let Some(spend) = spend else {
         return Some(base);
     };
-    match embedding_calls.checked_mul(spend.max_call_microusd) {
-        Some(cost) if cost <= spend.limit_microusd => Some(format!(
+    let per_source_limit = spend.limit_microusd / reports.len() as u64;
+    let source_over = per_source_calls.iter().any(|calls| {
+        calls
+            .and_then(|calls| calls.checked_mul(spend.max_call_microusd))
+            .is_none_or(|cost| cost > per_source_limit)
+    });
+    match total_calls.and_then(|calls| calls.checked_mul(spend.max_call_microusd)) {
+        Some(cost) if cost <= spend.limit_microusd && !source_over => Some(format!(
             "{base}, at most {} for embeddings (without retries)",
             format_usd_upper(cost)
         )),
-        Some(cost) => Some(format!(
+        Some(cost) if cost > spend.limit_microusd => Some(format!(
             "{base}, at most {} for embeddings (without retries)\nwarning: this is above embedding.spend.limit_microusd ({})",
             format_usd_upper(cost),
+            format_usd_limit(spend.limit_microusd)
+        )),
+        Some(cost) => Some(format!(
+            "{base}, at most {} for embeddings (without retries)\nwarning: a source is above its share ({}) of embedding.spend.limit_microusd ({})",
+            format_usd_upper(cost),
+            format_usd_limit(per_source_limit),
             format_usd_limit(spend.limit_microusd)
         )),
         None => Some(format!(
@@ -1609,15 +1638,41 @@ mod report_tests {
         };
         let paid = config_for(
             "[embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
-             spend={limit_microusd=100000,max_call_microusd=10000}",
+             spend={limit_microusd=150000,max_call_microusd=10000}",
         );
+        // Includes up to 3 model-check requests per source.
         assert_eq!(
             dry_run_summary(&paid, &[content(1_180, 4_000_000, 8, None)]).as_deref(),
-            Some("1,180 documents, 4 MB of text, at most $0.08 for embeddings (without retries)")
+            Some("1,180 documents, 4 MB of text, at most $0.11 for embeddings (without retries)")
         );
         assert_eq!(
             dry_run_summary(&paid, &[content(1, 99, 10, None)]).as_deref(),
-            Some("1 document, 99 B of text, at most $0.10 for embeddings (without retries)")
+            Some("1 document, 99 B of text, at most $0.13 for embeddings (without retries)")
+        );
+        // Warns when one source exceeds its even share even if the total fits.
+        let split_limit = config_for(
+            "[embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
+             spend={limit_microusd=120000,max_call_microusd=10000}",
+        );
+        assert_eq!(
+            dry_run_summary(
+                &split_limit,
+                &[content(4, 200, 4, None), content(1, 50, 1, None)]
+            )
+            .as_deref(),
+            Some(
+                "5 documents, 250 B of text, at most $0.11 for embeddings (without retries)\n\
+                 warning: a source is above its share ($0.06) of embedding.spend.limit_microusd ($0.12)"
+            )
+        );
+        // Local examples set max_call_microusd = 1 and omit the price.
+        let local_model = config_for(
+            "[embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
+             spend={limit_microusd=100000,max_call_microusd=1}",
+        );
+        assert_eq!(
+            dry_run_summary(&local_model, &[content(2, 1_500, 8, None)]).as_deref(),
+            Some("2 documents, 2 KB of text")
         );
         let unpaid = config_for("[embedding]\nendpoint='http://127.0.0.1:9/v1'");
         assert_eq!(
@@ -1637,7 +1692,7 @@ mod report_tests {
         assert_eq!(
             dry_run_summary(&low_limit, &[content(2, 99, 2, None)]).as_deref(),
             Some(
-                "2 documents, 99 B of text, at most $0.01 for embeddings (without retries)\n\
+                "2 documents, 99 B of text, at most $0.02 for embeddings (without retries)\n\
                  warning: this is above embedding.spend.limit_microusd ($0.005)"
             )
         );
