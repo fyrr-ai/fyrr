@@ -668,6 +668,42 @@ def test_sitemap_snapshots(site, monkeypatch):
         replies[child] = sitemap("old")
 
 
+@pytest.mark.parametrize("destination", ["http://[bad", "/login", None])
+def test_failed_sitemap_redirect_keeps_indexed_page(site, destination):
+    _, replies, _, origin = site
+    scope = {"sitemap": "/map", "prefixes": ["/docs/"]}
+    entries = "".join(
+        f"<url><loc>{origin}/docs/{name}</loc></url>" for name in ("guide", "prior", "news")
+    )
+    replies["/map"] = 200, f"<urlset>{entries}</urlset>".encode(), {}
+    html = {"Content-Type": "text/html"}
+    replies["/docs/guide"] = 301, b"", {"Location": "/docs/guide/"}
+    replies["/docs/guide/"] = replies["/docs/news"] = 200, b"original", html
+    replies["/docs/prior"] = 200, b"prior", html
+    first, checkpoint = _source(origin, scope, {}).content(None)
+    known = {row["root_id"]: row["source_revision"] for row in first.changes.to_pylist()}
+    assert set(known) == {"web:/docs/guide/", "web:/docs/prior", "web:/docs/news"}
+
+    replies["/docs/news"] = 200, b"updated", html
+    if destination:
+        # A previously indexed path now redirects to the same failed destination.
+        replies["/docs/prior"] = replies["/docs/guide"]
+        replies["/docs/guide/"] = 302, b"", {"Location": destination}
+    else:
+        replies["/docs/guide"] = 403, b"", {}
+    batches = _source(origin, scope, known).content(checkpoint.cursor)
+    changes = [r for batch in batches for r in batch.changes.to_pylist()]
+    failed = "web:/docs/guide/" if destination else "web:/docs/guide"
+    assert [(r["op"], r["root_id"]) for r in changes] == [
+        ("upsert", failed),
+        ("upsert", "web:/docs/news"),
+    ]
+    assert changes[0]["sections"][0]["text"] == "\0"
+    [listing] = _source(origin, scope, known).listing(None)
+    assert listing.complete == bool(destination)
+    assert {failed, "web:/docs/prior"} <= set(listing.root_ids)
+
+
 def test_public_destination_checked_for_each_request(monkeypatch):
     calls = []
 

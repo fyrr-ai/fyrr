@@ -67,8 +67,9 @@ until both accounts confirm access to the indexed version.
 
 Each page takes up to two requests before retries. A scan may make 10,000 requests.
 The scan fails if every page goes into quarantine, Graph refuses the token, or a
-rate limit or outage persists. An incomplete list, a duplicate ID or a page listed
-under the wrong section also stops the scan because deletions would be unsafe.
+rate limit or outage persists. The page list must be complete for safe deletions.
+A duplicate ID, a page in the wrong section or a null title or modification date
+in the list stops the scan.
 
 ## Synchronized access
 

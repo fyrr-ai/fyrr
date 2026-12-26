@@ -79,6 +79,13 @@ def _download(api, path, *, _retry):
         return _body(raw, response.headers)
 
 
+def _ignore_location(response, **kwargs):
+    # Even with redirects disabled, Requests parses Location to prepare the next request.
+    # Graph redirects are errors. Classify them by status before parsing any target.
+    if response.is_redirect:
+        del response.headers["Location"]
+
+
 class OneNote(GraphSnapshot[Scope]):
     Settings = Settings
     Scope = Scope
@@ -92,6 +99,7 @@ class OneNote(GraphSnapshot[Scope]):
         readable: bool | None = None
         failure = ValueError("no_readable_items")
         with client(settings.api_endpoint, settings.headers()) as api:
+            api.session.hooks["response"].append(_ignore_location)
             for page in pages(api, path, params=_PARENT):
                 identity, title, modified = _metadata(page, section)
                 detail = f"{base}/pages/{quote(identity, safe='')}"

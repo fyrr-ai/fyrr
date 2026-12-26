@@ -103,8 +103,14 @@ and a redirect the [sitemap scan](#follow-a-sitemap) cannot follow. The next con
 sync retries the page even if it has not changed. With `fixed`, readers keep the
 last good version.
 
-The scan fails if all pages to index go into quarantine, the site rejects the
-request with `401`, or a rate limit or outage persists. Each page to index must:
+If a sitemap page fails at an address outside the index, it may have redirected
+to a different address before. Until a scan can identify the pages, fyrr keeps
+the other updates, reports an incomplete listing and holds back deletions.
+
+For a page request, `403` puts the page in quarantine. Apart from `404` and `410`,
+other `4xx` errors stop the scan because the site may be rejecting all requests.
+The scan also fails if every page to index goes into quarantine or an outage
+persists. Each page to index must:
 
 - answer with status 200;
 - be `text/html` in UTF-8, uncompressed, and at most 16 MiB;

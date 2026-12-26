@@ -10,7 +10,7 @@ from io import StringIO
 
 from .._delegated import PublicSnapshot
 from .._html import _Article
-from .._snapshot import Document
+from .._snapshot import MAX_KNOWN, Document
 from ..arrow import document_changes
 from ..connector import ContentBatch
 from ..validate import MAX_CURSOR_BYTES
@@ -105,7 +105,8 @@ def _checkpoint(stamp, validators):
     # fall back to the scan date, just like pages without a validator.
     remaining = MAX_CURSOR_BYTES - len(stamp)
     lines = [stamp]
-    for path, value in validators.items():
+    # Reserve space for required retries before optional validators.
+    for path, value in sorted(validators.items(), key=lambda item: bool(item[1])):
         line = f"\n{path}\t{value}"
         size = len(line.encode())
         if size > remaining and not value:
@@ -176,6 +177,9 @@ class Web(PublicSnapshot[Settings, Scope]):
             for batch in super().content(None):
                 changed = True
                 yield batch
+            # A missing destination may need a full read when its alias recovers.
+            if self._unresolved and self._known.keys() - self._seen:
+                return
             # Only a complete walk can acknowledge a newer lastmod with unchanged text.
             advance = changed or not self._since or self._site.earliest_checked < now
             updated = _checkpoint(f"{prefix}{full}:{now}" if advance else date, self._updated)
@@ -185,21 +189,48 @@ class Web(PublicSnapshot[Settings, Scope]):
             self._since = None
 
     def _upserts(self, known, seen):
+        self._unresolved = False
         self._known = known
         yield from super()._upserts(known, seen)
         # A second walk for deletes can see newer text than the upsert walk.
         self._updated = self._checked
+
+    def _deletes(self, known, seen):
+        if not self._unresolved:
+            yield from super()._deletes(known, seen)
+
+    def _deletable(self, missing):
+        # The confirmation walk can lose a redirect too.
+        if not self._unresolved:
+            yield from super()._deletable(missing)
+
+    def listing(self, cursor):
+        self._unresolved = False
+        roots = self._roots({}) | self._roots({})
+        yield from self.listing_batches(cursor, sorted(roots), lambda: not self._unresolved)
 
     def _scan(self, seen):
         self._seen = seen
         self._checked: dict[str, str] = {}
         yield from super()._scan(seen)
 
+    def _hold_redirects(self, chain):
+        # Reconcile only needs the revision view on a failed page.
+        if not hasattr(self, "_known"):
+            self._known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
+        for hop in chain[:-1]:
+            self._checked[hop] = ""
+            if "web:" + hop in self._known:
+                self._seen.add("web:" + hop)
+
     def documents(self) -> Iterator[Document]:
         readable: bool | None = None
         failure = ValueError("no_readable_items")
         with closing(self._site.pages(self._known if self._since else {}, self._since)) as pages:
-            for path, status, headers, data in pages:
+            for chain, status, headers, data in pages:
+                path = chain[-1]
+                if status is None and self._checked.get(path) == "":
+                    self._hold_redirects(chain)
                 if data is None or status in (404, 410):
                     continue
                 if status == 304:
@@ -230,6 +261,11 @@ class Web(PublicSnapshot[Settings, Scope]):
                 else:
                     # An empty validator forces a fresh read even with an old lastmod.
                     self._checked[path] = ""
+                    if self.context.scope.sitemap:
+                        self._hold_redirects(chain)
+                        # An unknown path could have redirected to any missing root.
+                        if doc.root_id not in self._known:
+                            self._unresolved = True
                 yield doc
         if readable is False:
             raise failure

@@ -241,18 +241,21 @@ class Site:
             return status, fields, bytes(body)
 
     def fetch(self, path, kind, visited, modified=None):
-        start = path
-        chain = set()
+        chain = []
         for _ in range(6):
             if path in chain:
                 break
-            chain.add(path)
+            chain.append(path)
             name = encoded(path)
             allowed = kind == "robots" or next(
                 (allow for _, allow, pattern in self.rules if fnmatchcase(name, pattern)),
                 True,
             )
-            if path in visited or not allowed:
+            if path in visited:
+                # A second alias can join a chain that already failed.
+                visited.update(chain)
+                return chain, None, {}, None
+            if not allowed:
                 if kind == "page":
                     return None
                 raise ValueError("web_sitemap_invalid")
@@ -266,7 +269,7 @@ class Site:
                 if modified is not None:
                     if modified < self.since:
                         visited.update(chain)
-                        return path, 304, {}, b""
+                        return chain, 304, {}, b""
                     self.earliest_checked = min(self.earliest_checked, modified)
                 validator = self.validators.get(path) or formatdate(self.since - 1, usegmt=True)
             try:
@@ -280,10 +283,10 @@ class Site:
                 ):
                     raise
                 visited.update(chain)
-                return path, 0, {}, error.with_traceback(None)
+                return chain, 0, {}, error.with_traceback(None)
             if status in (200, 304) or status >= 400:
                 visited.update(chain)
-                return path, status, headers, data
+                return chain, status, headers, data
             if kind == "page" and not self.scope.sitemap:
                 break
             try:
@@ -300,8 +303,8 @@ class Site:
             modified = None
         if kind != "page":
             raise ValueError("http_failure")
-        # No final address was established. Other listed hops still need a result.
-        return start, 0, {}, ValueError("http_failure")
+        visited.update(chain)
+        return chain, 0, {}, ValueError("http_failure")
 
     def _map(self, path, pages, *, index=True):
         _, _, _, data = self.fetch(path, "map", set())
