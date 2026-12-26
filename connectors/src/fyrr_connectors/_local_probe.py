@@ -93,17 +93,20 @@ def read(
 
 if __name__ == "__main__":
     uid, gid, groups, limit, metadata, markdown, files = json.load(sys.stdin)
-    if (
-        uid <= 0
-        or os.getresuid() != (uid, uid, uid)
-        or os.getresgid() != (gid, gid, gid)
-        or not set(os.getgroups()).issubset(groups)
-    ):
+    if uid <= 0 or not set(os.getgroups()).issubset(groups):
         sys.exit(1)
-    # A Python binary with file capabilities could bypass file ACLs.
-    status = Path("/proc/self/status").read_text()
-    if int(next(line.split()[1] for line in status.splitlines() if line.startswith("CapEff:")), 16):
-        sys.exit(1)
+    if sys.platform == "darwin":
+        if (os.getuid(), os.geteuid(), os.getgid(), os.getegid()) != (uid, uid, gid, gid):
+            sys.exit(1)
+    else:
+        if os.getresuid() != (uid, uid, uid) or os.getresgid() != (gid, gid, gid):
+            sys.exit(1)
+        # A Linux Python binary with file capabilities could bypass file ACLs.
+        status = Path("/proc/self/status").read_text()
+        if int(
+            next(line.split()[1] for line in status.splitlines() if line.startswith("CapEff:")), 16
+        ):
+            sys.exit(1)
     for name, extract in files:
         try:
             revision, body, _ = read(Path(name), limit, extract, metadata, markdown)

@@ -1260,8 +1260,8 @@ def test_binary_extraction_is_opt_in_and_bounded(tmp_path, monkeypatch) -> None:
 def test_kernel_read_requires_the_published_file_and_configured_uid(monkeypatch, tmp_path) -> None:
     import sys
 
-    if sys.platform != "linux":
-        pytest.skip("local access checks need Linux")
+    if sys.platform not in ("linux", "darwin"):
+        pytest.skip("local access checks need Linux or macOS")
     import os
     import pwd
     import tempfile
@@ -1278,7 +1278,7 @@ def test_kernel_read_requires_the_published_file_and_configured_uid(monkeypatch,
     with pytest.raises(ConfigError, match="duplicate user ID"):
         LocalFilesSettings.parse({"profiles": [profile, profile]})
     with tempfile.TemporaryDirectory(dir="/tmp") as name:
-        parent = Path(name)
+        parent = Path(name).resolve()
         parent.chmod(0o755)
         base = parent / "notes"
         base.mkdir()
@@ -1286,6 +1286,7 @@ def test_kernel_read_requires_the_published_file_and_configured_uid(monkeypatch,
         file = base / "Žluťoučký %.md"
         file.write_text("# Notes\nFirst revision")
         file.chmod(0o644)
+        file = next(base.iterdir())  # Use the spelling returned by the file system.
         (base / "invalid.txt").write_bytes(b"\xff")
         scope = {"paths": [str(base)]}
 
@@ -1334,6 +1335,9 @@ def test_kernel_read_requires_the_published_file_and_configured_uid(monkeypatch,
         assert first_grants[file.name][0] == ("usr:" + user,)
         assert first_grants[file.name][1].startswith(f"fyrr:proof:v1:{file_rev}:")
         assert first_grants["invalid.txt"][0] == ()
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "platform", "darwin")
+            assert grants() == first_grants
         # A permissions sync before the content upgrade must still prove the published v1.
         legacy, _, _ = _local_probe.read(file, LIMITS.document_max_bytes, False, True, True)
         assert legacy != file_rev
@@ -1373,7 +1377,10 @@ def test_kernel_read_requires_the_published_file_and_configured_uid(monkeypatch,
         file.unlink()
         assert {k: v[0] for k, v in grants().items()} == none
         scope["include_documents"] = True
-        for name in ("office.docx", os.fsdecode(b"caf\xe9.docx")):
+        names = ["office.docx"]
+        if sys.platform == "linux":  # APFS requires valid UTF-8.
+            names.append(os.fsdecode(b"caf\xe9.docx"))
+        for name in names:
             doc = base / name
             doc.write_bytes(word("First edition"))
             doc.chmod(0o644)

@@ -721,10 +721,9 @@ thread_local! {
 }
 
 /// The bytes of the file at `path` when it is a regular file, at most
-/// `limit`. The path is resolved once, to an `O_PATH` descriptor that opens
-/// nothing for reading; only the inode it pins, once it is a regular file,
-/// is opened, through that descriptor. A FIFO put at the path meanwhile is
-/// never opened, so a writer waiting on it is not woken.
+/// `limit`. On Linux open the pinned regular inode through O_PATH.
+/// On Darwin reject special files before opening, open nonblocking in
+/// case of a concurrent replacement, then verify and read the same fd.
 fn regular_file(
     path: &std::path::Path,
     limit: u64,
@@ -732,15 +731,26 @@ fn regular_file(
     use SnapshotUnverified::{Missing, NotAFile, TooLarge, Unreadable};
     use rustix::fs::{FileType, Mode, OFlags};
     use std::io::Read;
+    #[cfg(target_os = "linux")]
     use std::os::fd::AsRawFd;
-    let pin =
-        rustix::fs::open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).map_err(|errno| {
-            if errno == rustix::io::Errno::NOENT {
-                Missing
-            } else {
-                Unreadable
-            }
-        })?;
+    let failure = |errno| {
+        if errno == rustix::io::Errno::NOENT {
+            Missing
+        } else {
+            Unreadable
+        }
+    };
+    #[cfg(target_os = "macos")]
+    let flags = {
+        let stat = rustix::fs::stat(path).map_err(failure)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            return Err(NotAFile);
+        }
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY
+    };
+    #[cfg(target_os = "linux")]
+    let flags = OFlags::PATH;
+    let pin = rustix::fs::open(path, flags | OFlags::CLOEXEC, Mode::empty()).map_err(failure)?;
     let stat = rustix::fs::fstat(&pin).map_err(|_| Unreadable)?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
         return Err(NotAFile);
@@ -749,6 +759,9 @@ fn regular_file(
     if let Some(pinned) = PINNED.with_borrow_mut(Option::take) {
         pinned();
     }
+    #[cfg(target_os = "macos")]
+    let file = std::fs::File::from(pin);
+    #[cfg(target_os = "linux")]
     let file = std::fs::File::open(format!("/proc/self/fd/{}", pin.as_raw_fd()))
         .map_err(|_| Unreadable)?;
     let mut bytes = Vec::new();
@@ -1710,6 +1723,17 @@ mod tests {
         ));
     }
 
+    fn make_fifo(path: &std::path::Path) {
+        assert!(
+            std::process::Command::new("mkfifo")
+                .args(["-m", "600"])
+                .arg(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
     /// A pull under the namespace lease refuses a provider it does not read,
     /// and ends a read that outlasts its timeout.
     #[tokio::test]
@@ -1723,12 +1747,7 @@ mod tests {
         );
         // A pipe without a writer: the read waits until one opens it.
         let path = root.join("snapshot.fifo");
-        rustix::fs::mkfifoat(
-            rustix::fs::CWD,
-            &path,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-        )
-        .unwrap();
+        make_fifo(&path);
         config.identity.directory.provider = DirectoryProvider::Snapshot;
         config.identity.directory.snapshot_file = Some(path.clone());
         let pulled = pull_until(&config, std::time::Duration::from_millis(20), None).await;
@@ -1745,12 +1764,7 @@ mod tests {
         let (mut config, root) = crate::lease::tests::local_config("snapshot-blocking");
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("snapshot.fifo");
-        rustix::fs::mkfifoat(
-            rustix::fs::CWD,
-            &path,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-        )
-        .unwrap();
+        make_fifo(&path);
         config.identity.directory.snapshot_file = Some(path.clone());
         let bytes = fyrr_core::write_contract(&base(&config, "snapshot"));
         let writer = std::thread::spawn(move || {
@@ -1799,12 +1813,7 @@ mod tests {
         assert_eq!(snapshot_built_at(&config).await, Ok(snapshot.built_at));
 
         let path = root.join("snapshot.fifo");
-        rustix::fs::mkfifoat(
-            rustix::fs::CWD,
-            &path,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-        )
-        .unwrap();
+        make_fifo(&path);
         config.identity.directory.snapshot_file = Some(path.clone());
         let writer = std::thread::spawn(move || {
             std::fs::OpenOptions::new()
@@ -1842,12 +1851,7 @@ mod tests {
         let path = root.join("snapshot.json");
         std::fs::write(&path, fyrr_core::write_contract(&pinned)).unwrap();
         let fifo = root.join("snapshot.fifo");
-        rustix::fs::mkfifoat(
-            rustix::fs::CWD,
-            &fifo,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-        )
-        .unwrap();
+        make_fifo(&fifo);
         let mut sent = base(&config, "snapshot");
         sent.built_at = pinned.built_at + chrono::TimeDelta::seconds(1);
         let bytes = fyrr_core::write_contract(&sent);
