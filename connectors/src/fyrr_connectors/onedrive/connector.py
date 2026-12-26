@@ -2,7 +2,7 @@
 
 import re
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
@@ -18,7 +18,7 @@ from .._graph import pages
 from .._graph_access import GraphSnapshot, TokenSettings
 from .._item_scan import ItemError
 from .._profiles import Principal
-from .._snapshot import Document, File
+from .._snapshot import Document, File, Grant
 from ..arrow import Upsert, _instant, document_changes
 from ..connector import ContentBatch, ContentBatcher, ScopeT
 from ..validate import MAX_CURSOR_BYTES, MAX_URI_BYTES, check_text
@@ -219,7 +219,7 @@ def _denied(error: ValueError) -> bool:
 
 
 def _download(
-    api, path: str, scope: Scope, file: _File, limit: int, personal: bool
+    api, path: str, scope: Scope, file: _File, limit: int, unavailable: Callable[[], None] | None
 ) -> bytes | None:
     # SharePoint can rewrite a file on download, so its bytes need not match its size.
     data = None
@@ -228,7 +228,12 @@ def _download(
             data = _fetch(api, f"{path}/content", file.size, limit)
         _confirm(api, path, scope, file)
     except ValueError as error:
-        if personal and _denied(error):
+        if (
+            unavailable is not None
+            and getattr(error, "status", None) in (403, 404, 423, 451)
+            and not getattr(error, "transient", False)
+        ):
+            unavailable()
             return None
         raise
     return data
@@ -241,6 +246,7 @@ class GraphFiles(
     _scan_failures = CheckpointedFiles._scan_failures | {"onedrive_tree_limit"}
     _parents: dict[str, set[str]] | None = None
     _personal: dict[str, set[str]] | None = None
+    _unavailable: Callable[[str], None] | None = None
     _failure: ValueError | None = None
     _accepted = False
     _resume: dict[str, str] | None = None
@@ -328,6 +334,7 @@ class GraphFiles(
             self._retry.discard(stamp)
             self._failed.discard(stamp)
         if change is None:
+            self._accepted = True
             seen.remove(root)
             if stamp:
                 known[root] = ""
@@ -372,7 +379,7 @@ class GraphFiles(
                     )
             yield result
         self._resume = None
-        if missing is None and seen and not self._accepted:
+        if missing is None and seen and not self._accepted and not self._without_text():
             self._failure = self._failure or ValueError("no_readable_items")
             raise self._failure
 
@@ -391,9 +398,35 @@ class GraphFiles(
         if seen and not self._accepted:
             raise self._failure or ValueError("no_readable_items")
 
+    def access(self) -> dict[str, Grant]:
+        unavailable: set[str] = set()
+        self._unavailable = unavailable.add
+        try:
+            grants = super().access()
+        finally:
+            self._unavailable = None
+        for root in unavailable:
+            grants.pop(root, None)
+        return grants
+
+    def _check_primary(self, root: str) -> None:
+        # Check each denied file once, outside the profile's error handler
+        # and before the primary session closes. Legacy reads already ran.
+        if self._primary_reads and root in self._primary_reads and root not in self._verified:
+            self._verified.add(root)
+            read = self._primary_reads[root]
+
+            def check(exc_type, *_):
+                if exc_type is None:
+                    read()
+
+            assert self._primary is not None
+            self._primary.push(check)
+
     def _delegate(self, profile: Principal) -> Self:
         delegate = super()._delegate(profile)
         delegate._personal = self._parents
+        delegate._unavailable = self._check_primary
         return delegate
 
     def _children(self, api, base: str, scope: Scope, folder: str) -> Iterator[tuple[dict, str]]:
@@ -505,7 +538,15 @@ class GraphFiles(
                 updated_at=file.updated,
                 version=file.etag,
                 size=None if file.malware else file.size,
-                read=partial(_download, api, path, scope, file, limit, self._personal is not None),
+                read=partial(
+                    _download,
+                    api,
+                    path,
+                    scope,
+                    file,
+                    limit,
+                    partial(self._unavailable, root) if self._unavailable else None,
+                ),
             )
             if (
                 self._resume
