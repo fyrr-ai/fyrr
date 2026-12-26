@@ -460,6 +460,12 @@ impl Authenticator {
             })),
         })
     }
+    /// Bind this handle to a single resource, keeping the shared signing
+    /// keys and refresh limits. Both audience checks use the same pin.
+    pub(crate) fn for_resource(mut self, resource: &reqwest::Url) -> Self {
+        resource.as_str().clone_into(&mut self.oidc.audience);
+        self
+    }
     pub(crate) async fn authenticate(&self, token: &str) -> Result<AuthenticatedSubject> {
         self.verify(token, true).await
     }

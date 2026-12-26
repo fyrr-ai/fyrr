@@ -81,8 +81,11 @@ pub(super) fn page(
         (true, false) => {
             "Use the address above and your API key as the bearer token in the Responses API. The ChatGPT app needs company login."
         }
-        (false, _) => {
-            "ChatGPT needs a reader with its own search and fetch format. Ask your administrator for the ChatGPT reader address, then add it as an OAuth connector."
+        (false, true) => {
+            "For deep research and company knowledge, add <code>/chatgpt</code> to the MCP address above, select OAuth and sign in. Ask your administrator to check the token audience if sign-in fails."
+        }
+        (false, false) => {
+            "For the Responses API, add <code>/chatgpt</code> to the MCP address above and use your API key as the bearer token. The ChatGPT app needs company login."
         }
     };
     let query = url::form_urlencoded::Serializer::new(String::new())

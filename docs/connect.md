@@ -337,40 +337,46 @@ It exits nonzero when the reader cannot serve.
 
 ## ChatGPT
 
-ChatGPT's connectors (deep research, company knowledge and the Responses API) call only a
-`search` and a `fetch` of [their own shape](mcp-tools.md#chatgpt-connectors). Run a
-separate reader for them, beside the one that your other agents use.
+**One HTTP reader for Claude and ChatGPT (needs v0.3.0).** Keep
+`reader.http.public_url = "https://fyrr.example.com/mcp"` and the default
+`structured` format or `compact`. Give Claude that address. For deep research
+and company knowledge, add `https://fyrr.example.com/mcp/chatgpt` as an OAuth
+connector in ChatGPT. It offers [ChatGPT's search and fetch](mcp-tools.md#chatgpt-connectors).
+Both addresses share access rules, caches and rate limits. A live ChatGPT
+workspace trial is still pending, including whether ordinary chats can use `/mcp`.
 
-1. Copy the configuration of your HTTP reader and change these keys. ChatGPT reaches the
-   reader over the internet, so `public_url` must be a public HTTPS address of its own:
+1. Forward both paths and their login metadata through your public HTTPS proxy.
+   The reader itself speaks plain HTTP. The metadata paths are
+   `/.well-known/oauth-protected-resource/mcp` and
+   `/.well-known/oauth-protected-resource/mcp/chatgpt`.
+2. Configure [company login](http-users.md) to issue ChatGPT an access token
+   with the full `https://fyrr.example.com/mcp/chatgpt` address in `aud`.
+   Claude's tokens still need `identity.oidc.audience`. Use your own host in both addresses.
+   If that setting already names the ChatGPT address, the reader leaves the second
+   path off to keep the two audiences separate.
+3. Sign in and ask about a document you can read. ChatGPT can cite its `url`
+   when the source has an HTTP or HTTPS address. The Responses API can also
+   use a reader [API key](identity.md#identityapi_keys) as the bearer token.
 
-   ```toml
-   [reader]
-   mcp_format = "chatgpt"
+**On 0.2**, run a separate HTTP reader for ChatGPT with its own public HTTPS
+address. Copy your reader configuration and change these settings. This setup
+also keeps working on 0.3.
 
-   [reader.http]
-   listen = "0.0.0.0:8080"
-   public_url = "https://chatgpt.fyrr.example.com/mcp"
-   ```
+```toml
+[reader]
+mcp_format = "chatgpt"
 
-   The listener speaks plain HTTP. Put a proxy with TLS in front of it, as for [any reader
-   over HTTP](http-users.md#3-start-the-writer-and-the-reader).
+[reader.http]
+listen = "0.0.0.0:8080"
+public_url = "https://chatgpt.fyrr.example.com/mcp"
+```
 
-2. In ChatGPT, add a connector with that URL as its MCP server and OAuth as its
-   authentication. The reader points ChatGPT to the company login at
-   `/.well-known/oauth-protected-resource` ([HTTP login and users](http-users.md)).
-3. Sign in. Each user reads only what their own account may read.
+Use that reader's `/mcp` address in ChatGPT with OAuth and its configured audience.
 
-The Responses API can pass an [API key](identity.md#identityapi_keys) of the reader as the
-bearer token instead.
-
-**To check it,** ask a question whose answer is in your documents. ChatGPT cites a result
-by its `url`, which is present when the source of the document is an `http` or `https`
-address.
-
-**If it does not work,** check that the address is reachable from the internet, then use
-the [table for HTTP readers](#if-an-http-reader-does-not-work). If ChatGPT finds no usable
-tools, check that this reader has `mcp_format = "chatgpt"`.
+**If it does not work,** check that ChatGPT can reach the address from the
+internet. If it finds no usable tools, check the path and the reader version.
+For a login failure, check the token audience and the
+[table for HTTP readers](#if-an-http-reader-does-not-work).
 
 ## Open WebUI
 

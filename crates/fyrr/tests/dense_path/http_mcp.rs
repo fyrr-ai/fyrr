@@ -706,11 +706,109 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
     cited["readers"] = json!(["usr:u0"]);
     cited["title"] = json!("Příručka záloh");
     cited["uri"] = json!("https://docs.example.test/zálohy?část=1");
-    let (worker, _, root, _) =
+    let (worker, commit, root, mut snapshot) =
         fixture_with_documents(&issuer.url, Backend::selected(), vec![cited]).await;
     let query = "zálohy obnova";
     root.embedding
         .insert_both(query, root.embedding.vector(text));
+    let id = document_id("incremental", "cited");
+    let mut reader = Reader::start_appended(&worker, &root, |address, base| {
+        format!("\n[identity.oidc]\nissuer='{0}'\naudience='{base}/mcp'\njwks_url='{0}/jwks'\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\nuser_requests_per_minute=4\n", issuer.url)
+    }).await;
+    let token = |subject, path: &str| {
+        issuer.token(
+            subject,
+            json!({"aud":format!("{}{path}", reader.base)}),
+            json!({}),
+        )
+    };
+    let paths = ["/mcp", "/mcp/chatgpt"];
+    for (path, wrong, tools, args) in [
+        (paths[1], paths[0], tools_list(), json!({"id": id})),
+        (
+            paths[0],
+            paths[1],
+            fyrr_core::mcp::tools_list(),
+            json!({"source_id":"incremental","root_id":"cited"}),
+        ),
+    ] {
+        let rpc = async |token: &str, method: &str, params| {
+            reader.rpc_at(path, token, 1, method, params).await
+        };
+        let challenge = rpc(&token("subject-0", wrong), "tools/list", json!({})).await;
+        assert_eq!(challenge.status(), 401, "{path}");
+        let metadata = format!("{}/.well-known/oauth-protected-resource{path}", reader.base);
+        assert!(
+            challenge.headers()["www-authenticate"]
+                .to_str()
+                .unwrap()
+                .contains(&format!("resource_metadata=\"{metadata}\""))
+        );
+        let info: Value = reader
+            .client
+            .get(metadata)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(info["resource"], format!("{}{path}", reader.base));
+        assert_eq!(info["authorization_servers"], json!([issuer.url]));
+        let owner = token("subject-0", path);
+        let listed = rpc(&owner, "tools/list", json!({}))
+            .await
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(listed["result"], tools);
+        let fetch = async |subject| {
+            let response = rpc(
+                &token(subject, path),
+                "tools/call",
+                json!({"name":"fetch","arguments":args}),
+            )
+            .await;
+            assert_eq!(response.status(), 200);
+            response.json::<Value>().await.unwrap()["result"].clone()
+        };
+        let found = fetch("subject-0").await;
+        let denied = fetch("subject-1").await;
+        if path == "/mcp" {
+            assert_eq!(
+                found["structuredContent"]["documents"][0]["records"][0]["text"],
+                text
+            );
+            assert_eq!(denied["structuredContent"]["documents"], json!([]));
+        } else {
+            assert_eq!(found["structuredContent"]["text"], text);
+            assert_eq!(denied["structuredContent"]["code"], "invalid_argument");
+        }
+    }
+    // Two requests per path exhaust one user's allowance across both.
+    for path in paths {
+        assert_eq!(
+            reader
+                .rpc_at(path, &token("subject-0", path), 2, "tools/list", json!({}))
+                .await
+                .status(),
+            429
+        );
+    }
+    snapshot.users[1].active = false;
+    publish_directory(&commit, &root, &mut snapshot);
+    for path in paths {
+        assert_eq!(
+            reader
+                .rpc_at(path, &token("subject-1", path), 3, "tools/list", json!({}))
+                .await
+                .status(),
+            503
+        );
+    }
+    reader.stop().await;
+
+    // A dedicated ChatGPT reader still serves that format on /mcp.
     std::fs::write(
         &worker,
         std::fs::read_to_string(&worker).unwrap().replace_exactly(
@@ -725,7 +823,7 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
         format!("\n[identity.oidc]\nissuer='{0}'\naudience='fyrr-http-test'\njwks_url='{0}/jwks'\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\nmetrics_listen='{metrics}'\n", issuer.url)
     }).await;
     let owner = issuer.token("subject-0", json!({}), json!({}));
-    let other = issuer.token("subject-1", json!({}), json!({}));
+    let other = issuer.token("subject-2", json!({}), json!({}));
     let listed: Value = reader
         .rpc(&owner, 1, "tools/list", json!({}))
         .await
@@ -734,7 +832,6 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
         .unwrap();
     assert_eq!(listed["result"], tools_list());
 
-    let id = document_id("incremental", "cited");
     let url = "https://docs.example.test/z%C3%A1lohy?%C4%8D%C3%A1st=1";
     let found = reader
         .call(&owner, 2, "search", json!({"query": query}))
