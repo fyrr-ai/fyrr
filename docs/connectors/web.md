@@ -105,8 +105,9 @@ sync retries the page even if it has not changed. With `fixed`, readers keep the
 last good version.
 
 A quarantined sitemap page may have redirected to another address before.
-Reconciliation reports an incomplete listing, so a missing address alone cannot
-delete a document. Content sync still removes a page when two passes confirm
+Reconciliation reports an incomplete listing. Deletions based on an omitted
+address or a `Disallow` rule in `robots.txt` wait for a complete scan.
+Content sync still removes a page when two passes confirm
 `404`, `410` or a robots directive such as `noindex` at that address.
 
 For a page request, `403` puts the page in quarantine. Apart from `404` and `410`,

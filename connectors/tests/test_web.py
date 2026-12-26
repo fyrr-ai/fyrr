@@ -4,7 +4,7 @@ import gzip
 import socket
 import time
 from dataclasses import asdict
-from itertools import product
+from itertools import permutations, product
 from urllib.parse import quote
 
 import pytest
@@ -192,10 +192,10 @@ def test_sitemap_paths(site):
 def test_sitemap_redirect_limit_is_per_entry(site):
     _, replies, calls, origin = site
     scope = {"sitemap": "/map", "prefixes": ["/docs/"]}
-    for i in range(6):
+    for i in range(7):
         replies[f"/docs/{i}"] = 301, b"", {"Location": f"/docs/{i + 1}"}
-    replies["/docs/6"] = 200, b"final", {"Content-Type": "text/html"}
-    for order in ((5, 0), (0, 5)):
+    replies["/docs/7"] = 200, b"final", {"Content-Type": "text/html"}
+    for order in permutations((0, 1, 2)):
         calls.clear()
         entries = "".join(f"<url><loc>{origin}/docs/{i}</loc></url>" for i in order)
         replies["/map"] = 200, f"<urlset>{entries}</urlset>".encode(), {}
@@ -203,9 +203,12 @@ def test_sitemap_redirect_limit_is_per_entry(site):
         rows = [r for batch in batches for r in batch.changes.to_pylist()]
         assert {r["root_id"]: r["sections"][0]["text"] for r in rows} == {
             "web:/docs/0": "\0",
-            "web:/docs/6": "/docs/6\n\nfinal",
+            "web:/docs/1": "\0",
+            "web:/docs/7": "/docs/7\n\nfinal",
         }
         assert [p for p, _, _ in calls].count("/docs/5") == 1
+        [listing] = _source(origin, scope, {}).listing(None)
+        assert listing.root_ids == ["web:/docs/0", "web:/docs/1", "web:/docs/7"]
 
 
 def test_sitemap_refresh(site, monkeypatch):

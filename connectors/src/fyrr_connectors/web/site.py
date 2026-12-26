@@ -304,7 +304,8 @@ class Site:
             modified = None
         else:
             # Only the starting address exhausted its redirect allowance.
-            chain = chain[:1]
+            if kind == "page":
+                return chain[:1], 0, {}, ValueError("http_failure")
         if kind != "page":
             raise ValueError("http_failure")
         visited[chain[-1]] = None
