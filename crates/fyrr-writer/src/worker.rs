@@ -584,6 +584,91 @@ pub(crate) fn send(bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Before the final JSON object, tags in 0x80..=0x93 identify the event
+/// and kind. A completion carries its UTC milliseconds before the tag.
+/// Each nibble travels as 0xf0..=0xff so even a short nonblocking write
+/// cannot consume a byte of the final JSON or of the next notification.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Progress {
+    Scheduled,
+    Batch,
+    Complete(i64),
+    Failed,
+    Saved,
+}
+
+impl Progress {
+    pub(crate) fn send(self, kind: SyncKind) {
+        use rustix::net::{SendFlags, send};
+        let mut frame = [0; 17];
+        let tag = match self {
+            Self::Scheduled => 0x80,
+            Self::Batch => 0x84,
+            Self::Complete(at) => {
+                for (pair, byte) in frame
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(at.to_be_bytes())
+                {
+                    *pair = [0xf0 | byte >> 4, 0xf0 | byte];
+                }
+                0x88
+            }
+            Self::Failed => 0x8c,
+            Self::Saved => 0x90,
+        };
+        frame[16] = tag | kind as u8;
+        let bytes = if matches!(self, Self::Complete(_)) {
+            &frame[..]
+        } else {
+            &frame[16..]
+        };
+        let guard = RESULT_CHANNEL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(stream) = guard.as_ref() {
+            let _ = send(stream, bytes, SendFlags::DONTWAIT | SendFlags::NOSIGNAL);
+        }
+    }
+}
+
+/// A timestamp can span reads. Keep only the last 16 nibbles and one
+/// event per kind, regardless of the number of batches.
+#[derive(Debug, Default)]
+pub(crate) struct ProgressBuffer {
+    timestamp: i64,
+    pub(crate) events: [Option<Progress>; 4],
+}
+
+impl ProgressBuffer {
+    fn consume<'a>(&mut self, mut bytes: &'a [u8]) -> &'a [u8] {
+        while let Some((&code, rest)) = bytes.split_first() {
+            let event = match code & !3 {
+                0x80 => Progress::Scheduled,
+                0x84 => Progress::Batch,
+                0x88 => Progress::Complete(self.timestamp),
+                0x8c => Progress::Failed,
+                0x90 => Progress::Saved,
+                0xf0..=0xff => {
+                    self.timestamp = (self.timestamp << 4) | i64::from(code & 15);
+                    bytes = rest;
+                    continue;
+                }
+                _ => break,
+            };
+            // One poll can see both a cursor write and a later batch or
+            // failure. Only completion supersedes the saved position.
+            let slot = &mut self.events[usize::from(code & 3)];
+            if !matches!(slot, Some(Progress::Saved)) || matches!(event, Progress::Complete(_)) {
+                *slot = Some(event);
+            }
+            bytes = rest;
+        }
+        bytes
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum Outcome {
     Exited { status: ExitStatus, result: Vec<u8> },
@@ -613,6 +698,7 @@ pub(crate) struct Running {
     descendants: BTreeMap<u32, u64>,
     stream: UnixStream,
     result: Vec<u8>,
+    pub(crate) progress: Option<ProgressBuffer>,
     invalid: bool,
     eof: bool,
     group_stopped: bool,
@@ -652,6 +738,7 @@ impl Running {
             descendants: BTreeMap::new(),
             stream,
             result: Vec::new(),
+            progress: matches!(job, Job::Sync { prepare: true, .. }).then(ProgressBuffer::default),
             invalid: false,
             eof: false,
             group_stopped: false,
@@ -686,10 +773,19 @@ impl Running {
                     self.eof = true;
                     break;
                 }
-                Ok(count) if self.result.len() + count <= RESULT_MAX_BYTES => {
-                    self.result.extend_from_slice(&buffer[..count]);
+                Ok(count) => {
+                    let mut bytes = &buffer[..count];
+                    if self.result.is_empty()
+                        && let Some(events) = &mut self.progress
+                    {
+                        bytes = events.consume(bytes);
+                    }
+                    if self.result.len() + bytes.len() > RESULT_MAX_BYTES {
+                        self.invalid = true;
+                    } else {
+                        self.result.extend_from_slice(bytes);
+                    }
                 }
-                Ok(_) => self.invalid = true,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) => return Err(error),
             }
@@ -990,6 +1086,7 @@ mod tests {
             descendants: BTreeMap::new(),
             stream,
             result: Vec::new(),
+            progress: None,
             invalid: false,
             eof: false,
             group_stopped: false,
@@ -1040,6 +1137,7 @@ time.sleep(60)
             descendants: BTreeMap::new(),
             stream,
             result: Vec::new(),
+            progress: None,
             invalid: false,
             eof: false,
             group_stopped: false,
@@ -1147,6 +1245,7 @@ os.kill(os.getpid(), signal.SIGKILL)
                 descendants: BTreeMap::new(),
                 stream,
                 result: Vec::new(),
+                progress: None,
                 invalid: false,
                 eof: false,
                 group_stopped: false,
@@ -1233,6 +1332,7 @@ os.kill(os.getpid(), signal.SIGKILL)
             descendants: BTreeMap::new(),
             stream,
             result: Vec::new(),
+            progress: None,
             invalid: false,
             eof: false,
             group_stopped: false,
@@ -1297,6 +1397,7 @@ os.kill(os.getpid(), signal.SIGKILL)
             descendants: BTreeMap::new(),
             stream,
             result: Vec::new(),
+            progress: None,
             invalid: false,
             eof: false,
             group_stopped: false,

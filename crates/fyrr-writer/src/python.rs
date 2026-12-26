@@ -21,7 +21,7 @@ use fyrr_core::connector::SyncKind;
 use crate::batch::BatchChecker;
 use crate::secrets::Credentials;
 use crate::sync::{KindOutcome, PreparedReport};
-use crate::worker::Diagnostic;
+use crate::worker::{Diagnostic, Progress};
 use host::Host;
 
 pub(crate) use failure_code::FailureCode;
@@ -193,11 +193,16 @@ pub(crate) fn prepared_sync(
             .find(&source.provider)
             .and_then(|p| p.info.as_ref())
             .ok_or(WriterError::ProviderInvalid)?;
-        let kinds = crate::providers::select_kinds(
-            crate::providers::default_kinds(info, source),
-            requested,
-        )
-        .0;
+        let defaults = crate::providers::default_kinds(info, source);
+        let monitored = loaded.config.writer.serve.metrics_listen.is_some();
+        if monitored {
+            // Even a content-only source must signal that discovery
+            // succeeded before its first read can hang.
+            for &kind in &defaults {
+                Progress::Scheduled.send(kind);
+            }
+        }
+        let kinds = crate::providers::select_kinds(defaults, requested).0;
         let permission_stream = info.sync_kinds.contains(&SyncKind::Permissions);
         let revision_orders = info.revision_orders;
         let mut spare = Some(host);
@@ -211,11 +216,19 @@ pub(crate) fn prepared_sync(
                 permission_stream,
                 revision_orders,
             };
-            reports.push(
+            let outcome =
                 prepared_kind(loaded, source_id, run, &mut cache, &mut spare, credentials)
                     .await
-                    .unwrap_or_else(|error| KindOutcome::failed(kind, error)),
-            );
+                    .unwrap_or_else(|error| KindOutcome::failed(kind, error));
+            if monitored {
+                // A later kind can hang before the final report arrives.
+                if let Some(at) = outcome.last_read_at {
+                    Progress::Complete(at.timestamp_millis()).send(kind);
+                } else if outcome.skipped.is_none() {
+                    Progress::Failed.send(kind);
+                }
+            }
+            reports.push(outcome);
         }
         Ok::<PreparedReport, WriterError>(PreparedReport {
             source_id: source_id.to_owned(),
