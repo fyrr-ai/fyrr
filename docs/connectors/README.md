@@ -168,7 +168,7 @@ supports `fixed`.
 | [Google Chat](google-chat.md) | `google-chat` | Text messages in one named space | Profiles | Simulated |
 | [IMAP](imap.md) | `imap` | Messages in one mailbox | Profiles | Daily |
 | [Mattermost](mattermost.md) (needs v0.3.0) | `mattermost` | Threads and conversations in one public channel | Fixed readers only | Simulated |
-| [Microsoft Teams](teams.md) | `teams` | Posts and replies in one channel | Profiles | Simulated |
+| [Microsoft Teams](teams.md) | `teams` | One channel or all standard channels of a team (needs v0.3.0) | Profiles for one channel | Simulated |
 | [Outlook](outlook.md) | `outlook` | Messages in one mail folder | Profiles | Simulated |
 | [Outlook Calendar](outlook-calendar.md) | `outlook-calendar` | Events in one calendar and date range | Profiles | Simulated |
 | [Slack](slack.md) | `slack` | Conversations and threads in public and private channels | Imported | Simulated |

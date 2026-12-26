@@ -3,9 +3,9 @@
 https://learn.microsoft.com/en-us/graph/api/channel-get
 https://learn.microsoft.com/en-us/graph/api/channel-list-allmembers
 https://learn.microsoft.com/en-us/graph/api/channel-list-messages
-https://learn.microsoft.com/en-us/graph/api/chatmessage-list-replies
 """
 
+import json
 from urllib.parse import quote
 
 from ._graph import IDS, graph
@@ -61,17 +61,46 @@ def fixture(work, marker):
         "email": "alice@example.com",
         "tenantId": TENANT,
     }
-    page = {"$top": "50"}
+    thread = dict(_message(post, marker), replies=[_message(reply, "Thanks", post)])
     return graph(
         {"team_id": TEAM, "channel_id": CHANNEL},
         {
             base: ({"$select": "id,tenantId,membershipType"}, channel),
             base + "/allMembers": ({}, {"@odata.count": 1, "value": [member]}),
-            base + "/messages": (page, {"@odata.count": 1, "value": [_message(post, marker)]}),
-            f"{base}/messages/{post}/replies": (
-                page,
-                {"@odata.count": 1, "value": [_message(reply, "Thanks", post)]},
-            ),
+            base + "/messages": ({"$top": "50", "$expand": "replies"}, {"value": [thread]}),
         },
         denied=(403, "Forbidden"),
     )
+
+
+def check_thread(cli, hits, marker):
+    [hit] = hits
+    messages = [
+        {
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "live-connectors", "version": "1"},
+            },
+        },
+        {"method": "notifications/initialized"},
+        {
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "fetch",
+                "arguments": {"uri": hit["source_uri"]},
+            },
+        },
+    ]
+    stdin = "".join(json.dumps(dict(m, jsonrpc="2.0")) + "\n" for m in messages)
+    result = cli("reader", "serve", stdin=stdin.encode())
+    document = json.loads(result.splitlines()[-1])["result"]["structuredContent"]["documents"][0]
+    byline = "Indexer · 2026-03-01T10:00:00.395Z\n"
+    if byline + marker not in hit["content"] or [r["text"] for r in document["records"]] != [
+        byline + marker,
+        byline + "Thanks",
+    ]:
+        raise AssertionError("missing Teams message author or time")

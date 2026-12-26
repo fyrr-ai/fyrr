@@ -229,9 +229,15 @@ def exercise(
 
     rights = ["--kind", "permissions"] + (["--kind", "members"] if name in GROUPED else [])
 
-    def cli(*args):
+    def cli(*args, stdin=None):
         process = subprocess.run(
-            [binary, *args], env=env, cwd=work, capture_output=True, timeout=100, check=True
+            [binary, *args],
+            env=env,
+            cwd=work,
+            input=stdin,
+            capture_output=True,
+            timeout=100,
+            check=True,
         )
         return process.stdout
 
@@ -273,6 +279,10 @@ def exercise(
             raise AssertionError("expected document missing")
 
     visible()
+    if name == "teams" and revoke:
+        from live_simulated.teams import check_thread
+
+        check_thread(cli, hits(), query)
     identity("outsider", "usr:outsider")
     cli("writer", "commit")
     if hits():

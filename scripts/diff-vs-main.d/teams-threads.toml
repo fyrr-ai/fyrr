@@ -1,0 +1,56 @@
+storage = ["local"]
+
+[fixture]
+documents = 1
+env = { FYRR_TEST_TEAMS_TOKEN = "synthetic-only" }
+
+[fixture.fake]
+script = "test_teams.py"
+source = """
+[[sources]]
+id = "teams"
+type = "teams"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+access_token = { env = "FYRR_TEST_TEAMS_TOKEN" }
+api_endpoint = "{endpoint}"
+[sources.scope]
+team_id = "c5016ea0-d0a7-42db-aa67-463aea143149"
+channel_id = "19:abc@thread.tacv2"
+"""
+
+[[step]]
+name = "read a post with a reply"
+run = ["writer", "sync", "teams", "--kind", "content"]
+snapshot = false
+want = 0
+
+[[step]]
+name = "publish the thread"
+host = "commit"
+run = ["writer", "commit"]
+snapshot_parts = ["rows"]
+want = 0
+
+[[step]]
+name = "unchanged content"
+run = ["writer", "sync", "teams", "--kind", "content"]
+snapshot = false
+want = 0
+
+[[expect]]
+match = '^read a post with a reply \| report\[0\]: .*"sections": 2, "text_bytes": 54, "upserts": 2, .* -> .*"sections": 2, "text_bytes": 100, "upserts": 1, '
+why = "One thread replaces two documents and includes the author and time of each message."
+
+[[expect]]
+match = '^publish the thread \| state\.rows\.teams/teams:[^ ]+:7: \["sha256:.* -> \["sha256:'
+why = "The post also holds the reply."
+
+[[expect]]
+match = '^publish the thread \| state\.rows\.teams/teams:[^ ]+:7:81: \["sha256:.* -> -$'
+why = "The reply has no separate root."
+
+[[expect]]
+match = '^publish the thread \| (request GET ok dataset\.lance/data/\{hex\}\.lance: 18 -> 13|requests by kind GET dataset\.lance: 60 -> 55)$'
+why = "One fewer root to commit."

@@ -399,6 +399,8 @@ impl PageRows {
                 revision.drain(.."retire:".len());
                 Some("empty")
             }
+            // A replacement may omit a deleted reply. Never retain the old thread.
+            ("teams", Some(_)) if change.expected_prior_revision.is_some() => Some("empty"),
             ("jira", Some(revision)) if revision.contains('!') => {
                 *revision = revision.replacen('!', ":", 1);
                 Some("restrictions_changed")
@@ -919,6 +921,64 @@ mod tests {
             staged.sort();
             assert_eq!(staged, later);
         }
+    }
+
+    #[tokio::test]
+    async fn a_quarantined_teams_thread_retires_the_deleted_reply() {
+        let (config, storage) = crate::lease::tests::local_config("teams");
+        let source =
+            serde_json::from_value(serde_json::json!({"id": "docs", "type": "teams"})).unwrap();
+        let uri = "https://teams.microsoft.com/l/message/19%3Aabc%40thread.tacv2";
+        let mut thread: DocumentChange = serde_json::from_value(serde_json::json!({
+            "op": "upsert", "root_id": "thread", "source_revision": "new",
+            "expected_prior_revision": "with-reply",
+            "metadata": {"source_uri": format!("{uri}/7"), "source_type": "teams-message"},
+            "sections": [
+                {"text": "post", "location": {"kind": "message", "label": format!("{uri}/7 · A · time")}},
+                {"text": "reply", "location": {"kind": "message", "label": format!("{uri}/81?parentMessageId=7 · B · time")}}
+            ]
+        })).unwrap();
+        let mut reply = thread.sections.pop().unwrap();
+        let mut cache =
+            WriterEmbedding::open_shared(&config, "docs", Arc::default(), Arc::default()).unwrap();
+        let mut replacement = Judged::new(&config, &source, thread.clone());
+        assert_eq!(replacement.verdict, None);
+        replacement.verdict = Some(WriterError::EmbeddingTextRefused.as_str());
+        let changes = vec![ContentChange::Write(replacement, None)];
+        let (payload, rows) = stage(&config, &source, changes, &None, &mut cache, true, &[])
+            .await
+            .unwrap();
+        assert!(rows.is_none());
+        assert_eq!(payload.quarantined.len(), 1);
+        assert_eq!(payload.documents.len(), 1);
+        let delete = &payload.documents[0];
+        assert_eq!(delete.root_id, "thread");
+        assert_eq!(delete.intent, DocumentIntent::Delete);
+        assert_eq!(
+            delete.expected_prior_revision.as_deref(),
+            Some("with-reply")
+        );
+        assert_eq!(
+            record_uri("teams", &thread, &reply),
+            Some(format!("{uri}/81?parentMessageId=7").as_str())
+        );
+        let plain =
+            "https://teams.microsoft.com/l/message/19:abc@thread.tacv2/81?parentMessageId=7";
+        for (link, expected) in [
+            (plain, Some(plain)),
+            (
+                "https://teams.microsoft.com/l/message/19:other@thread.tacv2/81",
+                None,
+            ),
+            (
+                "https://teams.microsoft.com/l/message/%2F19:abc@thread.tacv2/81",
+                None,
+            ),
+        ] {
+            reply.location.as_mut().unwrap().label = Some(format!("{link} · B · time"));
+            assert_eq!(record_uri("teams", &thread, &reply), expected);
+        }
+        std::fs::remove_dir_all(storage).ok();
     }
 
     /// A local-files document is read by the source's readers alone: one

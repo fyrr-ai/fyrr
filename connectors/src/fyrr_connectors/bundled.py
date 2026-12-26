@@ -422,7 +422,10 @@ def snowflake() -> dict[str, Any]:
 
 def teams() -> dict[str, Any]:
     return _cloud_info(
-        "teams", "Teams", "Posts and replies in one Microsoft Teams channel", fixed_first=True
+        "teams",
+        "Teams",
+        "Threads in one Microsoft Teams channel or all standard channels",
+        fixed_first=True,
     ) | {"min_sdk_version": "0.1.4"}
 
 
