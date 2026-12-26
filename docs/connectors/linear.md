@@ -73,6 +73,8 @@ edited and deleted comments even when the issue's `updated_at` stays the same.
 
 **[Search filters](../mcp-tools.md#shared-connector-attributes-needs-v030) (needs v0.3.0).** Use the creator's display name in `authors`. Filter by the assignee's display
 name (`assignee`), the priority label (`priority`) or `type` set to `issue`.
+Renaming the creator or assignee alone leaves the indexed name unchanged until
+the next issue edit. Access checks use their account IDs.
 
 ## Limits
 

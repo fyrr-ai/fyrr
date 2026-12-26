@@ -598,6 +598,8 @@ Lists the values that you can pass to `projects`, `source_types`, `authors` and
   `too_many` and the list is empty.
 - `attributes` lists the first 16 keys in byte order. If there are more,
   `attributes_truncated` is true. The 64-value limit applies separately to each key.
+- The list skips attribute values above the 384-byte UTF-8 limit for `search`
+  before counting keys or values. It never shortens them.
 - Each document counts once per distinct value. Missing values do not count.
 - If the caller can read more than `reader.filter_count_max_rows` rows, the answer is
   `scan_limit_exceeded` and holds no counts. fyrr counts rows here before it joins the

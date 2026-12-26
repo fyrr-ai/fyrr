@@ -110,6 +110,7 @@ def conversation(
     limit: int,
     *,
     by_id: bool = False,
+    known: str | None = None,
 ) -> Rendered:
     uri = f"https://github.com/{repo.name}/{'pull' if ref.kind == 'pr' else 'issues'}/{ref.number}"
     title = text(parent.get("title"), min(limit, 4096))
@@ -197,13 +198,15 @@ def conversation(
     if not isinstance(assignees, list):
         assignees = [parent.get("assignee")]
     logins = sorted({login for user in assignees if (login := field_name(user, "login"))})
-    return replace(
-        rendered,
-        attributes=attributes(type=kind)
-        + tuple(
-            label for login in logins[: MAX_ATTRIBUTES - 1] for label in attributes(assignee=login)
-        ),
+    filters = attributes(type=kind) + tuple(
+        label for login in logins[: MAX_ATTRIBUTES - 1] for label in attributes(assignee=login)
     )
+    # Keep a pre-attribute revision until the conversation changes. From
+    # then on, assignments and type can change even at the same updated_at.
+    revision = rendered.revision
+    if known != revision:
+        revision = hashlib.sha256(json.dumps([revision, filters]).encode()).hexdigest()
+    return replace(rendered, revision=revision, attributes=filters)
 
 
 def _literal_title(lines: list[str], title: str) -> bool:

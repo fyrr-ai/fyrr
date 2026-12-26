@@ -988,7 +988,7 @@ impl PreparedReader {
     }
     pub async fn list_filters(&mut self, args: &ListFiltersInput) -> Result<ListFiltersOutput> {
         use arrow_array::{ListArray, StringArray};
-        use fyrr_core::limits::mcp::MAX_ATTRIBUTE_FILTERS;
+        use fyrr_core::limits::mcp::{MAX_ATTRIBUTE_FILTER_VALUE_BYTES, MAX_ATTRIBUTE_FILTERS};
 
         fn count(map: &mut BTreeMap<String, u64>, value: &str) {
             if map.len() <= LIST_FILTERS_MAX_VALUES {
@@ -1035,6 +1035,9 @@ impl PreparedReader {
                             continue;
                         }
                         let (key, value) = label.split_once('=').ok_or(PublicationRowsInvalid)?;
+                        if value.len() > MAX_ATTRIBUTE_FILTER_VALUE_BYTES {
+                            continue;
+                        }
                         if let Some(map) = attributes.get_mut(key) {
                             count(map, value);
                             continue;

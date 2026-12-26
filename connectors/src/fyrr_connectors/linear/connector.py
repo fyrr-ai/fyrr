@@ -29,9 +29,9 @@ query TeamIssues($team: String!, $after: String, $first: Int!) {
     issues(first: $first, after: $after, includeArchived: false, includeSubTeams: false) {
       nodes {
         id identifier title description url updatedAt
-        creator { displayName }
-        assignee { displayName }
-        priorityLabel
+        creator { id displayName }
+        assignee { id displayName }
+        priority priorityLabel
         team { id }
         project { name }
         state { name }
@@ -124,14 +124,15 @@ def _comments(connection, issue: str) -> Iterator[str]:
 class _Issue(Document):
     binding: str
     known: str | None
+    proof: tuple[str | None, str | None, float | None]
 
     def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
         change = super().upsert(readers, limit)
         revision = self.binding + change.source_revision
-        # The primary and each personal account must prove the same fields.
-        # Existing revisions have no such fields until the issue changes.
+        # Prove identities and priority, never mutable display names. Older
+        # issues acquire these fields on their next edit.
         if self.known != revision:
-            data = json.dumps([change.source_revision, self.author, self.attributes])
+            data = json.dumps([change.source_revision, self.proof])
             revision = self.binding + hashlib.sha256(data.encode()).hexdigest()
         return replace(change, source_revision=revision)
 
@@ -155,6 +156,11 @@ def _issue(node, team: str, binding: str, known: dict[str, str]) -> Document:
     return _Issue(
         binding=binding,
         known=known.get(f"linear:issue:{identity}"),
+        proof=(
+            _field(node["creator"], "id") if node.get("creator") is not None else None,
+            _field(node["assignee"], "id") if node.get("assignee") is not None else None,
+            node.get("priority"),
+        ),
         author=name(node.get("creator"), "displayName"),
         attributes=attributes(
             type="issue",

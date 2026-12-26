@@ -18,7 +18,7 @@ from fyrr_connectors.provider import provider_info
 
 
 def test_issues_prs_prose_and_metadata(github, index):
-    github.topic(
+    issue = github.topic(
         body="Issue body.", assignees=[{"login": "a"}, {"login": "b"}], type={"name": "Bug"}
     )
     github.comment(body="Issue comment.")
@@ -60,6 +60,15 @@ def test_issues_prs_prose_and_metadata(github, index):
     )
     assert index.sync() == {}
     assert index.listing() == set(changes)
+    issue["assignees"].reverse()
+    assert index.sync() == {}
+    # Neither the assignment nor the type edit advances updated_at.
+    issue["assignees"] = [{"login": "c"}]
+    [assigned] = index.sync().values()
+    assert assigned["attributes"] == ["type=Bug", "assignee=c"]
+    issue["type"] = {"name": "Task"}
+    [retyped] = index.sync().values()
+    assert retyped["attributes"] == ["type=Task", "assignee=c"]
 
 
 def test_comments_name_their_author_and_association(github, index):
@@ -553,7 +562,9 @@ def valid_document_revisions(renderer):
         return renderer.file(repo, file_ref, source.encode(), None, 1 << 16).revision
 
     return {
-        "multibyte-title": renderer.conversation(repo, ref, topic, [inline], 1 << 16).revision,
+        "multibyte-title": renderer.conversation(
+            repo, ref, topic, [inline], 1 << 16, known=PINNED_REVISIONS["multibyte-title"]
+        ).revision,
         "heading-trailing-spaces": file("a.md", "Intro.\n# Title  \nText."),
         "long-path-label": file("\u00e9" * 300 + ".md", "Text."),
     }

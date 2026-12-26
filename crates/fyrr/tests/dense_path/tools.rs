@@ -1651,6 +1651,8 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
                 .collect();
             let mut attributes = vec![format!("test.label=t{n}"), "assignee=Řehoř".into(), "assignee=Řehoř".into()];
             if n == 1 {
+                attributes.push(format!("long={}", "é".repeat(193)));
+                attributes.push(format!("long={}", "é".repeat(192)));
                 attributes.extend((0..16).map(|i| format!("z{i:02}=extra")));
             }
             json!({"id": format!("d{n:02}"), "text": body, "readers": readers, "title": "t", "attributes":attributes,
@@ -1769,7 +1771,11 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
                 assert_eq!(labels, &json!({"status":"too_many","values":[]}));
                 assert_eq!(listed["attributes_truncated"], true);
                 assert_eq!(listed["attributes"].as_object().unwrap().len(), 16);
-                assert!(listed["attributes"]["z14"].is_null());
+                assert!(listed["attributes"]["z13"].is_null());
+                assert_eq!(
+                    listed["attributes"]["long"]["values"],
+                    json!([{"value":"é".repeat(192),"count":1}])
+                );
                 assert_eq!(
                     listed["attributes"]["assignee"]["values"],
                     json!([{"value":"Řehoř","count":100}])

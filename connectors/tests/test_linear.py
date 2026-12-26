@@ -162,8 +162,9 @@ def test_team_issues(linear):
     issue = {
         **ISSUE,
         "comments": comments(REPLY, inline),
-        "creator": {"displayName": "Zoë"},
-        "assignee": {"displayName": "佐藤"},
+        "creator": {"id": TEAM, "displayName": "Zoë"},
+        "assignee": {"id": OTHER, "displayName": "佐藤"},
+        "priority": 1,
         "priorityLabel": "Urgent",
     }
     pages = [page(issue, more=True, cursor="opaque+/="), page(SECOND), page(team=OTHER)]
@@ -197,9 +198,9 @@ def test_team_issues(linear):
     ]
     assert all(
         req["query"].lstrip().startswith("query ")
-        and "creator { displayName }" in req["query"]
-        and "assignee { displayName }" in req["query"]
-        and "priorityLabel" in req["query"]
+        and "creator { id displayName }" in req["query"]
+        and "assignee { id displayName }" in req["query"]
+        and "priority priorityLabel" in req["query"]
         and "team(id: $team)" in req["query"]
         and "comments(first: 30, orderBy: createdAt, includeArchived: false)" in req["query"]
         and "first: $first, after: $after, includeArchived: false, includeSubTeams: false"
@@ -301,6 +302,45 @@ def test_team_scope():
             Scope.parse({"team_ids": teams})
 
 
+@pytest.mark.parametrize("mode", ["fixed", "sync"])
+def test_display_rename_keeps_index_and_grants(linear, monkeypatch, mode):
+    _, _, settings, replies = linear
+    source = {
+        "source_id": "eng",
+        "provider": "linear",
+        "permissions": mode,
+        "settings": settings,
+        "scope": {"team_ids": [TEAM]},
+        "limits": asdict(testkit.DEFAULT_LIMITS),
+    }
+    if mode == "fixed":
+        source["readers"] = ["grp:eng"]
+    else:
+        monkeypatch.setenv("FYRR_TEST_PROFILE", "personal")
+        settings["profiles"] = [{"user_id": "alice", "api_key": {"env": "FYRR_TEST_PROFILE"}}]
+    issue = {
+        **ISSUE,
+        "creator": {"id": TEAM, "displayName": "Creator"},
+        "assignee": {"id": OTHER, "displayName": "Assignee"},
+    }
+    replies.append(page(issue))
+    [initial] = runtime.open_connector(source).content(None)
+    [row] = initial.changes.to_pylist()
+
+    def scan():
+        pages = iter([[(row["root_id"], row["source_revision"])]])
+        return runtime.open_connector(source, revision_view=(None, lambda: next(pages, [])))
+
+    issue["creator"]["displayName"] = "New name"
+    issue["assignee"]["displayName"] = "New assignee name"
+    if mode == "sync":
+        replies.extend([page(issue)] * 4)
+        [grant] = next(scan().permissions(None)).documents
+        assert grant.readers == ("usr:profile:eng:alice",)
+    replies.append(page(issue))
+    assert not list(scan().content(initial.cursor))
+
+
 def test_delegated_issues(linear, monkeypatch):
     _, calls, settings, replies = linear
     profiles = []
@@ -363,7 +403,7 @@ def test_delegated_issues(linear, monkeypatch):
     views = {
         "same": [page(ISSUE)],
         "absent": [page()],
-        "different_assignee": [page({**ISSUE, "assignee": {"displayName": "Eve"}})],
+        "different_assignee": [page({**ISSUE, "assignee": {"id": OTHER, "displayName": "Eve"}})],
         "hidden_reply": [page({**ISSUE, "comments": comments(COMMENT)})],
         "changed": [page({**ISSUE, "description": "redacted"})],
         "partial": [
