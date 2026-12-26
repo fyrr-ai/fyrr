@@ -897,6 +897,8 @@ export interface SearchHit {
   /** Revision token of the record. */
   revision: string;
   source_uri: string;
+  /** Direct link to this record, when available. */
+  record_uri?: string | null;
   source_type: string;
   title: string | null;
   author: string | null;
@@ -1034,6 +1036,8 @@ export interface ServedWindow {
 export interface FetchedRecord {
   record_id: string;
   revision: string;
+  /** Direct link to this record, when available. */
+  record_uri?: string | null;
   text: string;
 }
 

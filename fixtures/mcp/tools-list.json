@@ -529,6 +529,12 @@
                 "source_uri": {
                   "type": "string"
                 },
+                "record_uri": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "source_type": {
                   "type": "string"
                 },
@@ -645,7 +651,7 @@
             "properties": {
               "schema_version": {
                 "type": "string",
-                "const": "4.1"
+                "const": "4.2"
               },
               "publication_id": {
                 "type": "string"
@@ -781,7 +787,7 @@
         "openWorldHint": false
       },
       "_meta": {
-        "fyrr/schema_version": "4.1"
+        "fyrr/schema_version": "4.2"
       }
     },
     {
@@ -1096,6 +1102,12 @@
                       "revision": {
                         "type": "string"
                       },
+                      "record_uri": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
                       "text": {
                         "type": "string"
                       }
@@ -1143,7 +1155,7 @@
             "properties": {
               "schema_version": {
                 "type": "string",
-                "const": "4.1"
+                "const": "4.2"
               },
               "publication_id": {
                 "type": "string"
@@ -1282,7 +1294,7 @@
         "openWorldHint": false
       },
       "_meta": {
-        "fyrr/schema_version": "4.1"
+        "fyrr/schema_version": "4.2"
       }
     },
     {
@@ -1415,7 +1427,7 @@
             "properties": {
               "schema_version": {
                 "type": "string",
-                "const": "4.1"
+                "const": "4.2"
               },
               "publication_id": {
                 "type": "string"
@@ -1553,7 +1565,7 @@
         "openWorldHint": false
       },
       "_meta": {
-        "fyrr/schema_version": "4.1"
+        "fyrr/schema_version": "4.2"
       }
     },
     {
@@ -1801,7 +1813,7 @@
             "properties": {
               "schema_version": {
                 "type": "string",
-                "const": "4.1"
+                "const": "4.2"
               },
               "publication_id": {
                 "type": "string"
@@ -1937,7 +1949,7 @@
         "openWorldHint": false
       },
       "_meta": {
-        "fyrr/schema_version": "4.1"
+        "fyrr/schema_version": "4.2"
       }
     }
   ]

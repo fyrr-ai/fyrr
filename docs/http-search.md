@@ -50,7 +50,7 @@ The answer holds the hits, best first, and `metadata` about the request:
     }
   ],
   "metadata": {
-    "schema_version": "4.1",
+    "schema_version": "4.2",
     "publication_id": "pub-000042",
     "committed_at": "2026-09-30T10:01:30Z",
     "degraded": [],
@@ -69,6 +69,9 @@ The answer holds the hits, best first, and `metadata` about the request:
 
 - **`root_id`** with `source_id` names the document. **`record_id`** names the matching
   *record*: a long document is stored as several records.
+- **`record_uri`** opens the matching record when the source provides a link (needs
+  v0.3.0). Otherwise cite **`source_uri`**, the document link. Pass `source_uri` to
+  [`fetch` by URI](mcp-tools.md#fetch). Each fetched record can have its own `record_uri`.
 - **`score`** orders the hits of one answer. Do not compare it between requests.
 - **`degraded`** names a part of the search that failed, such as `dense` when the query
   could not be embedded. The hits then come from the other part.
