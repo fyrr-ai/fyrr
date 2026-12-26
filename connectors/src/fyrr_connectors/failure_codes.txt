@@ -62,6 +62,7 @@ confluence_pages_invalid
 confluence_permission_invalid
 confluence_permission_limit
 confluence_site_mismatch
+discord_history_unverified
 discord_id_invalid
 discord_member_invalid
 discord_message_content_required

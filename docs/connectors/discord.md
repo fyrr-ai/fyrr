@@ -51,8 +51,11 @@ Each message with text is one document with the ID
 
 ## Limits
 
-- **Keep the bot's Read Message History permission.** Without it, Discord can answer with an
-  empty history, and the next sync then removes the messages from fyrr.
+- If Discord returns an empty history, fyrr checks one previously indexed message
+  before removing any (needs v0.3.0). Only Discord's **Unknown Message** response
+  confirms the deletion. Otherwise the sync fails with `discord_history_unverified`
+  and keeps all indexed messages. Check that the bot has **Read Message History**
+  in the channel, then retry the sync.
 - Without Message Content Intent, Discord hides the text of messages. The scan then fails
   and removes nothing. [The reason](README.md#when-a-connector-fails) is
   `discord_message_content_required`.

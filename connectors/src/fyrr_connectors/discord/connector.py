@@ -37,13 +37,14 @@ def _channel(client, scope: Scope) -> dict:
     return channel
 
 
-def _messages(client, scope: Scope) -> Iterator[dict]:
+def _messages(client, scope: Scope, listed) -> Iterator[dict]:
     _channel(client, scope)
     params = {"limit": str(_LIMIT)}
     before = 1 << 64
     while True:
         page = client.get(f"/api/v10/channels/{scope.channel_id}/messages", params=params)
         items = entries(page, ValueError("discord_page_invalid"))
+        listed(len(items))
         if not items:
             return
         if len(items) > _LIMIT:
@@ -201,12 +202,43 @@ class Discord(SyncedSnapshot[Settings, Scope]):
             readers = tuple(_readers(client, self.context.scope))
         return {root: Grant(revision, readers) for root, revision in current.items()}
 
+    def _of_files(self, root: str) -> bool:
+        # Use the snapshot's empty scan check, but Discord can confirm a deletion.
+        return False
+
+    def _deletable(self, missing: set[str]) -> Iterator[str]:
+        for index, root in enumerate(super()._deletable(missing)):
+            if self._emptied and index == 0:
+                self._confirm_empty(root)
+            yield root
+
+    def _confirm_empty(self, root: str) -> None:
+        # Without Read Message History the list can be empty, but a single
+        # message request must explicitly report Unknown Message.
+        scope = self.context.scope
+        identity = _snowflake(root.removeprefix(f"discord:{scope.guild_id}:{scope.channel_id}:"))
+        path = f"/api/v10/channels/{scope.channel_id}/messages/{identity}"
+        error = ValueError("discord_history_unverified")
+        try:
+            with (
+                self._client() as client,
+                _http.response(client.session, "GET", client.origin + path) as response,
+            ):
+                if response.status_code != 404:
+                    raise error
+                data = _http.decode_json(_http.read_body(response, 64 << 10, error), error)
+        except (OSError, RecursionError):
+            raise error from None
+        code = data.get("code") if isinstance(data, dict) else None
+        if type(code) is not int or code != 10008:
+            raise error
+
     def documents(self) -> Iterator[Document]:
         scope = self.context.scope
         channel_url = f"https://discord.com/channels/{scope.guild_id}/{scope.channel_id}"
         checked_intent = False
         with self._client() as client:
-            for item in _messages(client, scope):
+            for item in _messages(client, scope, self._listed):
                 kind, flags = item.get("type"), item.get("flags", 0)
                 if type(kind) is not int or type(flags) is not int or flags < 0:
                     raise ValueError("discord_message_invalid")
