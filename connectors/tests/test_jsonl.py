@@ -27,13 +27,19 @@ def source(path, published):
 
 def test_export(tmp_path):
     path = tmp_path / "staré lístky.jsonl"
-    path.write_text('{"id":"1","text":"old"}\n{"id":"2","text":"gone"}\n{"id":"3","text":"same"}\n')
+    encoded = "https://%D9%85%D8%AB%D8%A7%D9%8424.example/4711"
+    punycode = "https://xn--24-btdp0kd.example/4711"
+    path.write_text(
+        f'{{"id":"1","text":"old","url":"{encoded}"}}\n'
+        f'{{"id":"2","text":"gone","url":"{punycode}"}}\n'
+        '{"id":"3","text":"same"}\n'
+    )
     result = testkit.run_sync(
         "jsonl", "content", source_id="tickets", readers=["grp:support"], scope={"path": str(path)}
     )
-    published = {
-        row["root_id"]: row["source_revision"] for row in result.documents[0]["body"]["changes"]
-    }
+    initial = result.documents[0]["body"]["changes"]
+    assert [row["metadata"]["source_uri"] for row in initial[:2]] == [encoded, punycode]
+    published = {row["root_id"]: row["source_revision"] for row in initial}
     path.write_text(
         '{"id":"1","text":"Příliš 🦊","title":"Tiskárna","project":"IT","status":"open",'
         '"url":"https://tickets.example/1","updated_at":"2024-03-01T10:00:00+01:00"}\r\n'
@@ -88,6 +94,7 @@ def test_export(tmp_path):
         b'{"id":"badescape","text":"toner invalid","url":"https://%zz/123"}\n',
         b'{"id":"2","text":"x","url":"https://tickets.example/%2"}\n',
         b'{"id":"2","text":"x","url":"http://999.1.1.1/"}\n',
+        b'{"id":"2","text":"x","url":"http://0x100000000/4711"}\n',
         b'{"id":"2","text":"x","updated_at":"2024-03-01"}\n',
         b'{"id":"2","text":"\\ud800"}\n',
         b'{"id":"2","text":"\xff"}\n',

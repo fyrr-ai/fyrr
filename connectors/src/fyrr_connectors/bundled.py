@@ -59,6 +59,10 @@ from .provider import provider_info
 
 
 def jsonl() -> dict[str, Any]:
+    from importlib.util import find_spec
+
+    if find_spec("idna") is None:
+        raise ImportError("the jsonl provider needs the fyrr-connectors[jsonl] extra")
     return provider_info(
         name="jsonl",
         connector=Jsonl,

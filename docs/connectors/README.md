@@ -25,7 +25,8 @@ project. The steps are the same for every connector.
    Name every extra you need in one command, because uv removes the others. The
    contributors' `scripts/doctor` removes them too. With a downloaded binary,
    [install the wheel](../deployment.md#downloadable-binaries) instead. The `fyrr`
-   image already has every connector. Neither `local-files` nor `jsonl` needs an extra.
+   image already has every connector. For JSON Lines, use the `jsonl` extra.
+   `local-files` needs no extra.
 
 2. **Create a credential** at the service that can only read. Put it into the
    writer's environment. The configuration names the variable, never the value:

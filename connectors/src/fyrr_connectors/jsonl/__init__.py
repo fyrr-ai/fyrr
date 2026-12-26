@@ -71,14 +71,12 @@ class Jsonl(Snapshot[NoConfig, Scope]):
                 if IPv6Address(url.hostname).scope_id is not None:
                     raise ValueError
             else:
+                import idna
+
                 # Check the decoded host while keeping the original link for hits.
-                host = unquote(url.hostname, errors="strict").encode("idna").removesuffix(b".")
-                if len(host) > 253 or not all(
-                    re.fullmatch(rb"[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?", label)
-                    for label in host.split(b".")
-                ):
-                    raise ValueError
-                if host.rsplit(b".", 1)[-1].isdigit():
+                decoded = unquote(url.hostname, errors="strict")
+                host = idna.encode(decoded, uts46=True).removesuffix(b".")
+                if re.fullmatch(rb"[0-9]+|0[xX][0-9a-fA-F]+", host.rsplit(b".", 1)[-1]):
                     IPv4Address(host.decode())
         else:
             uri = f"urn:fyrr:{self.context.source_id}:{quote(root, safe='')}"
