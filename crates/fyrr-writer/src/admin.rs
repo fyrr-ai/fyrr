@@ -700,11 +700,7 @@ async fn read_resources(
                     "externalid" => "externalId",
                     _ => return Err(ScimError::new(400, "invalidFilter")),
                 };
-                resources.retain(|v| {
-                    v[field]
-                        .as_str()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(expected))
-                });
+                crate::scim::filter_field(&mut resources, field, expected);
             }
             _ => return Err(ScimError::new(400, "invalidValue")),
         }
