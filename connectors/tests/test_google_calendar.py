@@ -81,7 +81,7 @@ def test_calendar(calendar, monkeypatch):
         {**EVENT, "id": "copy1", "privateCopy": True},
     ]
     last["items"] = [
-        EVENT | {"recurrence": ["RRULE:FREQ=WEEKLY;BYDAY=MO", "EXDATE;VALUE=DATE:20260309"]},
+        EVENT | {"recurrence": ["EXDATE;VALUE=DATE:20260309", "RRULE:FREQ=WEEKLY;BYDAY=MO"]},
         EVENT
         | {
             "id": "event123_20260316",
@@ -117,6 +117,13 @@ def test_calendar(calendar, monkeypatch):
         "https:///empty",
         "https://user@host/",
         "https://[",
+        "https://bad|host/event",
+        "https://bad%7Chost/event",
+        "https://host/event%2",
+        "https://999.1.1.1/event",
+        "https://host/event name",
+        "https://host/\\event",
+        "https://host:0/event",
         "https://host/" + "a" * 4096,
     ):
         last["items"] = [EVENT | {"htmlLink": link}]

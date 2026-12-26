@@ -80,7 +80,8 @@ You can search for the location when the invitation names one. Events that last 
 say `All day` below the times.
 
 The first content sync after the upgrade republishes every event once. With
-`permissions = "sync"`, run a permissions sync after the content commit to restore access.
+`permissions = "sync"`, run `fyrr writer sync && fyrr writer commit` to publish the events
+and their rights together.
 
 ## Synchronized access
 

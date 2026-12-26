@@ -5,7 +5,10 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from datetime import date, datetime
-from urllib.parse import quote, urlsplit
+from ipaddress import IPv4Address, IPv6Address
+from urllib.parse import quote, unquote, urlsplit
+
+import idna
 
 from .._delegated import DelegatedSnapshot
 from .._html import text
@@ -38,16 +41,25 @@ def _link(value, fallback: str) -> str:
         check_text("htmlLink", value, MAX_URI_BYTES)
         url = urlsplit(value)
         if (
-            url.scheme in ("https", "http")
-            and url.hostname
-            and url.username is None
-            and url.port != 0
-            and not re.search(r"[\s\\]", value)
+            url.scheme not in ("https", "http")
+            or not url.hostname
+            or url.username is not None
+            or url.port == 0
+            or re.search(r"[\s\\]|%(?![0-9a-fA-F]{2})", value)
         ):
-            return value
+            return fallback
+        if url.netloc.startswith("["):
+            if IPv6Address(url.hostname).scope_id is not None:
+                return fallback
+        else:
+            host = idna.encode(unquote(url.hostname, errors="strict"), uts46=True).removesuffix(
+                b"."
+            )
+            if re.fullmatch(rb"[0-9]+|0[xX][0-9a-fA-F]*", host.rsplit(b".", 1)[-1]):
+                IPv4Address(host.decode())
+        return value
     except ValueError:
-        pass
-    return fallback
+        return fallback
 
 
 def _when(value: dict) -> str:
@@ -74,6 +86,7 @@ def _event(item: dict, calendar: str, url: str) -> Document | None:
         details = text(item.get("description", ""))
         location = item.get("location", "").strip()
         rules = entries(item.get("recurrence", []), ValueError(), str)
+        rules = sorted(rules, key=lambda rule: not rule.startswith("RRULE:"))
         repeats = "\n".join(rule.removeprefix("RRULE:") for rule in rules)
         if repeats:
             repeats = "Repeats: " + repeats

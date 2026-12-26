@@ -66,7 +66,8 @@ Search for `weekly` to find rules such as `Repeats: FREQ=WEEKLY;BYDAY=MO` (every
 The series also lists any dates Google excludes from the rule.
 
 The first content sync after the upgrade republishes every event once. With
-`permissions = "sync"`, run a permissions sync after the content commit to restore access.
+`permissions = "sync"`, run `fyrr writer sync && fyrr writer commit` to publish the events
+and their rights together.
 
 ## Limits
 
