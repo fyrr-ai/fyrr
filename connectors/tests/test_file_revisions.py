@@ -136,6 +136,8 @@ def folder(request, monkeypatch):
 
         def download(self, key, headers=None):
             calls.append(("download", key))
+            if (self.headers["Authorization"], key) in denied:
+                return self.send_json(404, {})
             for entry in denied:
                 if isinstance(entry, tuple) and entry[0] == key:
                     if entry[1] == "short":
@@ -252,6 +254,28 @@ def test_file_revisions(folder, monkeypatch):
     assert not list(repeat.content(checkpoint.cursor))
     assert repeat._without_text() == 1
     assert len(calls) == lists
+
+
+@pytest.mark.parametrize("folder", ["dropbox", "onedrive", "sharepoint"], indirect=True)
+def test_access_rechecks_pending_downloads(folder):
+    provider, populate, source, known, calls, denied = folder
+    populate(3)
+    for batch in source([]).content(None):
+        known.update((r["root_id"], r["source_revision"]) for r in batch.changes.to_pylist())
+    denied.update({("Bearer primary", "1"), ("Bearer primary", "2")})
+    cursor = list(source([], full=True).content(None))[-1].cursor
+    if provider != "dropbox":
+        cursor += ":files3:::0"
+
+    def grants():
+        reader = source([], related_cursors=[cursor])
+        return [bool(g.readers) for g in next(reader.permissions(None)).documents]
+
+    assert grants() == [False, False, True]
+    assert calls.count(("download", "3")) == 2
+    denied.clear()
+    assert grants() == [True, True, True]
+    assert [calls.count(("download", str(i))) for i in (1, 2, 3)] == [4, 4, 2]
 
 
 @pytest.mark.parametrize("folder", ["onedrive", "sharepoint"], indirect=True)

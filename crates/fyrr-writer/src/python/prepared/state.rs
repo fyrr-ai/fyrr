@@ -196,12 +196,16 @@ pub(super) type Kept = (String, fyrr_storage::Held<PreparedEnvelope>);
 /// failure to look it up.
 enum Body {
     Kept(Kept),
+    /// The listed ID alone rules out comparing permissions with published rows.
+    Pending,
     /// The command's index could not be asked for it.
     Failed(WriterError),
     Read(std::result::Result<fyrr_storage::Held<PreparedEnvelope>, fyrr_storage::StorageError>),
 }
 
 pub(super) struct Pending {
+    /// The same content cursor that confirmed the pending revision chain.
+    pub(super) content_cursor: Option<String>,
     /// Whether an envelope of the source, of any kind but members, which change
     /// no row, is in the log and no publication applied or rejected it. A
     /// members read or a listing reads no log to tell.
@@ -263,10 +267,33 @@ impl Preparation<'_> {
             .await?;
         // Content of this source counts only on the chain from its cursor: an
         // envelope that no cursor write confirmed never publishes.
-        if unlisted || !own_content.is_empty() {
+        let read_chain = unlisted || !own_content.is_empty();
+        let content = if self.kind != SyncKind::Content
+            && (read_chain || (head.content.is_some() && self.file_access()))
+        {
+            match crate::sync_lease::CursorLease::peek(
+                self.config,
+                &self.source.id,
+                SyncKind::Content,
+            )
+            .await
+            {
+                // A broken content chain holds its content, not another read.
+                Err(WriterError::CursorInvalid) if unlisted && !self.file_access() => None,
+                state => state?,
+            }
+        } else {
+            None
+        };
+        if read_chain {
+            let state = if self.kind == SyncKind::Content {
+                Some(&cursor)
+            } else {
+                content.as_ref()
+            };
             let on_chain = self
                 .chain_content(
-                    &cursor,
+                    state,
                     unlisted,
                     (store.as_ref(), &root),
                     index,
@@ -285,6 +312,7 @@ impl Preparation<'_> {
             }
         }
         Ok(Pending {
+            content_cursor: content.and_then(|state| state.cursor),
             source_pending,
             content_paths,
             confirmed_waits: (cursor.last.as_ref())
@@ -326,6 +354,15 @@ impl Preparation<'_> {
         // A run of them is read at once, as the committer reads envelopes,
         // those this command kept from its index; each is then taken in
         // listing order.
+        let file_permissions = self.kind == SyncKind::Permissions && self.file_access();
+        let pending_by_id = |path: &Path| {
+            file_permissions
+                && crate::commit::envelope_id_of(path)
+                    .and_then(chain_position)
+                    .is_some_and(|at| {
+                        matches!(at.kind, SyncKind::Permissions | SyncKind::Reconcile)
+                    })
+        };
         let mut rest = objects.as_slice();
         while !rest.is_empty() {
             let (run, after) = rest.split_at(crate::commit::read_run(rest));
@@ -342,6 +379,10 @@ impl Preparation<'_> {
                 futures::future::join_all(run.iter().zip(kept).map(|(object, kept)| async move {
                     match kept {
                         Ok(Some(kept)) => Body::Kept(kept),
+                        // File permissions need the content chain and only the
+                        // presence of other pending changes. Keep checking
+                        // stamps for every body already read by this command.
+                        Ok(None) if pending_by_id(&object.location) => Body::Pending,
                         Ok(None) => {
                             Body::Read(fyrr_storage::Held::read(store, &object.location).await)
                         }
@@ -355,6 +396,10 @@ impl Preparation<'_> {
                     let stamp = stamp(object)?;
                     let path = object.location.clone();
                     let (held, put_stamp) = match body {
+                        Body::Pending => {
+                            source_pending = true;
+                            continue;
+                        }
                         Body::Failed(error) => return Err(error),
                         Body::Kept((old, held)) => {
                             if old != stamp {
@@ -427,34 +472,21 @@ impl Preparation<'_> {
     /// listing showed is read by ID and added to `own_content`.
     async fn chain_content(
         &self,
-        cursor: &CursorState,
+        state: Option<&CursorState>,
         unlisted: bool,
         (store, root): (&dyn ObjectStore, &Path),
         index: &crate::scratch::index::Index,
         published: &crate::commit::Taken,
         own_content: &mut Vec<OwnContent>,
     ) -> Result<std::collections::BTreeSet<String>> {
-        let state = if self.kind == SyncKind::Content {
-            Some(cursor.clone())
-        } else {
-            match crate::sync_lease::CursorLease::peek(
-                self.config,
-                &self.source.id,
-                SyncKind::Content,
-            )
-            .await
-            {
-                // A broken content chain holds its content, not another read.
-                Err(WriterError::CursorInvalid) if unlisted => None,
-                state => state?,
-            }
-        };
         let links: BTreeMap<_, _> = own_content
             .iter()
             .map(|(_, id, previous, ..)| (id.clone(), previous.clone()))
             .collect();
         let mut on_chain = std::collections::BTreeSet::new();
-        let mut next = state.and_then(|state| state.last).map(|last| last.id);
+        let mut next = state
+            .and_then(|state| state.last.as_ref())
+            .map(|last| last.id.clone());
         while let Some(id) = next.take() {
             // Nothing before one that a publication took is pending.
             if published.contains(&id) || !on_chain.insert(id.clone()) {

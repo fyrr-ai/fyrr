@@ -8,7 +8,9 @@ from fyrr_connectors import _snapshot, runtime, testkit
 from fyrr_connectors.arrow import rows_to_json
 
 
-def scan(provider, settings, scope, known, *, readers=("grp:testkit",), full=False):
+def scan(
+    provider, settings, scope, known, *, readers=("grp:testkit",), full=False, related_cursors=()
+):
     source = dict(
         source_id="docs",
         provider=provider,
@@ -17,6 +19,7 @@ def scan(provider, settings, scope, known, *, readers=("grp:testkit",), full=Fal
         permissions="fixed" if readers else "sync",
         readers=readers,
         full=full,
+        related_cursors=related_cursors,
         limits=asdict(testkit.DEFAULT_LIMITS),
     )
     batches = iter([list(known.items())])

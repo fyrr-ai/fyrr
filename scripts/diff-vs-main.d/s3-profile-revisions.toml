@@ -50,3 +50,7 @@ name = "publish access"
 host = "commit"
 run = ["writer", "commit"]
 want = 0
+
+[[expect]]
+match = '^check the indexed object for each profile \| (request GET ok cursors/bucket-content\.json: 2 -> 3|requests by kind GET cursors: 4 -> 5|(request GET ok|requests by kind GET) head\.json: 16 -> 15)$'
+why = "File permissions read the content cursor and need no container grant lookup."

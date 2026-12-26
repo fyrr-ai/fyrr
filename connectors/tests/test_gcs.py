@@ -424,7 +424,7 @@ def _serve(calls, failures):
         def do_POST(self):
             self.read_body()
             if self.path == "/fake/request_log":
-                downloads = sum(path.startswith(DOWNLOAD) for path in calls)
+                downloads = sum(path.startswith("/download/") for path in calls)
                 result = {"downloads": downloads, "lists": len(calls) - downloads}
                 calls.clear()
                 return self.send_json(200, {"result": result})
@@ -435,7 +435,13 @@ def _serve(calls, failures):
             user = self.headers["Authorization"].removeprefix("Bearer ")
             calls.append(self.path)
             generation = "122" if user == "bob" else "123"
-            if self.path.startswith(DOWNLOAD):
+            if self.path.startswith("/download/"):
+                if (
+                    self.server.mode == "retry"
+                    and self.path.startswith(DOWNLOAD)
+                    and user == "primary"
+                ):
+                    return self.send_json(423, {})
                 if self.server.mode == "lock_before_bob":
                     if user == "alice":
                         return self.send_json(403, {})
@@ -450,6 +456,8 @@ def _serve(calls, failures):
                 return self.send_json(403, {})
             item = dict(bucket="example", name=NAME, size=str(len(BODY)), generation=generation)
             page = {"kind": "storage#objects", "items": [item]}
+            if self.server.mode in ("pair", "retry"):
+                page["items"].append(dict(item, name="docs/zz.txt"))
             if self.server.mode == "removed":
                 item["name"] = "docs/placeholder.bin"
             if self.server.mode == "incomplete":
@@ -479,8 +487,8 @@ def test_reader_generations(monkeypatch):
         )
         known = {}
 
-        def run(kind="permissions"):
-            connector = scan("gcs", settings, SCOPE, known, readers=[])
+        def run(kind="permissions", **kwargs):
+            connector = scan("gcs", settings, SCOPE, known, readers=[], **kwargs)
             return next(getattr(connector, kind)(None))
 
         [change] = run("content").changes.to_pylist()
@@ -494,6 +502,15 @@ def test_reader_generations(monkeypatch):
         assert len(calls) == 10 + 6
         assert sum(p.startswith(DOWNLOAD) for p in calls) == 6
         assert [user.id for user in run("members").users] == ["profile:docs:alice"]
+        pending = ["a" * 32 + ":" + change["source_revision"].partition(":")[2]]
+        failures["primary"] = 423
+        assert not run(related_cursors=pending).documents[0].readers
+        assert not run("members", related_cursors=pending).users
+        failures["primary"] = 401
+        with pytest.raises(ValueError, match="http_failure"):
+            run(related_cursors=pending)
+        failures.clear()
+        assert run(related_cursors=pending).documents == [grant]
         legacy = "123-d33e2828bdc94752f3a40da6a8505458d89040236d2727b82c0b2760b292ae94"
         known[change["root_id"]] = legacy
         assert run().documents[0].permission_revision.startswith(f"fyrr:proof:v1:{legacy}:")

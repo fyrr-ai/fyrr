@@ -381,6 +381,30 @@ fn linear_bindings(cursor: &str) -> impl Iterator<Item = (&str, &str)> {
 }
 
 impl Preparation<'_> {
+    /// Delegated file scans can leave retries under a published stamp.
+    fn file_access(&self) -> bool {
+        self.kind.is_authorization()
+            && self.source.permissions == fyrr_core::config::PermissionsMode::Sync
+            && matches!(
+                self.source.provider.as_str(),
+                "nextcloud"
+                    | "s3"
+                    | "gcs"
+                    | "azure-blob"
+                    | "smb"
+                    | "dropbox"
+                    | "onedrive"
+                    | "sharepoint"
+            )
+            && (self.source.provider != "sharepoint" || self.source.scope.get("library").is_some())
+            && self
+                .source
+                .settings
+                .get("profiles")
+                .and_then(|v| v.as_array())
+                .is_some_and(|p| !p.is_empty())
+    }
+
     /// Only a new Linear key needs the other kinds' bindings. A team may
     /// have no issues, so even the entire revision view cannot supply them.
     async fn linear_cursors(&self, cursor: Option<&str>, full: bool) -> Result<Vec<String>> {
@@ -530,6 +554,10 @@ impl Preparation<'_> {
                 .linear_cursors(state.cursor.as_deref(), context.full)
                 .await?
                 .into();
+        } else if self.file_access()
+            && let Some(cursor) = &pending.content_cursor
+        {
+            source["related_cursors"] = serde_json::json!([cursor]);
         }
         let source_json = source.to_string();
         // shortcut: a members snapshot is held whole until the provider read
@@ -553,7 +581,11 @@ impl Preparation<'_> {
                         self.config,
                         &self.source.id,
                         dataset.clone(),
-                        recovering.map(|r| r.grants.clone()),
+                        // These snapshots emit only document permissions. No container
+                        // grants are needed to compare their rows with the publication.
+                        recovering
+                            .map(|r| r.grants.clone())
+                            .or_else(|| self.file_access().then(Default::default)),
                     )
                     .await?,
                 )

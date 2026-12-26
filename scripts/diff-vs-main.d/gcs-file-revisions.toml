@@ -93,6 +93,40 @@ host = "commit"
 run = ["writer", "commit"]
 want = 0
 
+[[step]]
+name = "read two objects"
+fake = [{ op = "pair", args = {} }]
+run = ["writer", "sync", "docs", "--kind", "content"]
+want = 0
+
+[[step]]
+name = "publish both objects"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "record a pending download"
+fake = [{ op = "retry", args = {} }]
+run = ["writer", "sync", "docs", "--kind", "content", "--full"]
+want = 0
+
+[[step]]
+name = "commit the full read"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "verify permissions with a pending download"
+run = ["writer", "sync", "docs", "--kind", "permissions"]
+want = 0
+
+[[step]]
+name = "verify members with a pending download"
+run = ["writer", "sync", "docs", "--kind", "members"]
+want = 0
+
 # Read the published stamps once when the first eligible file turns up.
 # A later page failure still incurs the five GETs. Empty, ineligible-only and
 # Document-only walks and failures before the first eligible file add none.
@@ -115,3 +149,19 @@ why = "The first profile encounters the failure and the primary account confirms
 [[expect]]
 match = '^shared lock after a personal denial \| provider_requests\.(lists|downloads): 4 -> 5$'
 why = "On the second pass the first profile detects the lock before the primary account checks again."
+
+[[expect]]
+match = '^scan unchanged content and verify profiles \| (request GET ok cursors/docs-content\.json: 1 -> 2|requests by kind GET cursors: 2 -> 3|(request GET ok|requests by kind GET) head\.json: 10 -> 9|request GET ok identity/2-\{hex\}\.json: 1 -> 0|requests by kind GET identity: 1 -> 0)$'
+why = "File permissions read the content cursor and need no container grant lookup."
+
+[[expect]]
+match = '^verify permissions with a pending download \| (request GET ok cursors/docs-content\.json: 0 -> 1|requests by kind GET cursors: 1 -> 2|(request GET ok|requests by kind GET) head\.json: 5 -> 4|request GET ok identity/2-\{hex\}\.json: 1 -> 0|requests by kind GET identity: 1 -> 0)$'
+why = "File permissions read the content cursor and need no container grant lookup."
+
+[[expect]]
+match = '^(shared read failure|shared lock after a personal denial) \| (request GET ok cursors/docs-content\.json: 0 -> 1|requests by kind GET cursors: 1 -> 2|request GET ok envelopes/env:docs/reconcile/1/0\.json: 1 -> 0|requests by kind GET envelopes: 1 -> 0)$'
+why = "The listed reconcile ID marks the source pending. The read uses the content cursor in place of the reconcile body."
+
+[[expect]]
+match = '^verify (permissions|members) with a pending download \| provider_requests\.downloads: 8 -> 6$'
+why = "In each pass one primary retry replaces the two profile downloads for that object."

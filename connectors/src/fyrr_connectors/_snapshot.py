@@ -480,6 +480,18 @@ def _readers(access: dict[str, Grant]) -> set[str]:
     return {reader for grant in access.values() for reader in grant.readers}
 
 
+def _pending_stamps(cursors: tuple[str, ...]) -> set[str]:
+    pending: set[str] = set()
+    for cursor in cursors:
+        # Dropbox stores the common stamp prefix once. Graph can append
+        # a files3 checkpoint after the comma-separated retry list.
+        prefix, _, tail = cursor.partition(":")
+        if tail and prefix != "files3":
+            tag = "dbx:" if prefix == "dbx" else ""
+            pending.update(tag + stamp for stamp in tail.partition(":")[0].split(","))
+    return pending
+
+
 class SyncedSnapshot(Snapshot[SettingsT, ScopeT]):
     """Complete direct grants, separate from content and any fixed audience."""
 
@@ -493,26 +505,49 @@ class SyncedSnapshot(Snapshot[SettingsT, ScopeT]):
 
     _primary_reads: dict[str, Callable[[], bytes | None]] | None = None
 
+    def _retry_revision(self, doc: File) -> Upsert | None:
+        from ._file_scan import FileScan
+
+        assert isinstance(self, FileScan)
+        errors: tuple[type[Exception], ...] = (ValueError, *self._item_errors)
+        try:
+            return self._document_change(doc)
+        except errors as error:
+            # Only a per-file failure can leave the rest of the scan intact.
+            if getattr(error, "transient", False) or (
+                not isinstance(error, self._item_errors)
+                and getattr(error, "status", 0) not in self._item_statuses
+            ):
+                raise
+            return None
+
     def _access_revisions(self) -> dict[str, str]:
         # A newly eligible reader must not see an older (possibly redacted)
         # version while the content sync is behind or a replacement is quarantined.
         current = {}
+        pending = _pending_stamps(self.context.related_cursors)
         batcher = ContentBatcher(self.context.limits)
         for doc in self._scan(set()):
-            legacy = False
             if isinstance(doc, File) and self.context.next_revisions is not None:
                 # The primary list must still name the indexed version. Each profile
                 # proves the bytes independently, even on a stamp hit.
                 known = self._known.get(doc.root_id, "")
                 if doc.matches(known, (), self.context.limits):
-                    current[doc.root_id] = known
-                    if self._primary_reads is not None:
-                        self._primary_reads[doc.root_id] = doc.read
+                    if pending and known.partition(":")[2] in pending:
+                        change = self._retry_revision(doc)
+                        if change is None or change.source_revision != known:
+                            continue
+                    else:
+                        current[doc.root_id] = known
+                        if self._primary_reads is not None:
+                            self._primary_reads[doc.root_id] = doc.read
+                        continue
+                elif doc.legacy(known):
+                    change = self._document_change(doc, legacy=True)
+                else:
                     continue
-                if not doc.legacy(known):
-                    continue
-                legacy = True
-            change = self._document_change(doc, legacy=legacy)
+            else:
+                change = self._document_change(doc)
             if change is None or change.sections[0].text == "\0":
                 continue
             if not batcher.oversized(batcher.encode(change)):

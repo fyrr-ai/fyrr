@@ -58,3 +58,7 @@ name = "force a read after a same-size replacement with the same ETag"
 fake = [{ op = "replace", args = {} }]
 run = ["writer", "sync", "docs", "--full"]
 want = 0
+
+[[expect]]
+match = '^check both profiles \| (request GET ok cursors/docs-content\.json: 0 -> 1|requests by kind GET cursors: 1 -> 2|(request GET ok|requests by kind GET) head\.json: 6 -> 5|request GET ok identity/2-\{hex\}\.json: 1 -> 0|requests by kind GET identity: 1 -> 0)$'
+why = "File permissions read the content cursor and need no container grant lookup."
