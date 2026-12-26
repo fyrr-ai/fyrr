@@ -180,7 +180,10 @@ def test_jira_project_is_emptied_without_failing_other_project(jira, jira_index,
 
 @pytest.mark.parametrize("scope", [{"projects": [1, 2]}, {"jql": "status != Closed"}])
 @pytest.mark.parametrize("change", ["team_managed", "public_browse"])
-def test_jira_moved_issue_loses_direct_readers_before_content(jira, jira_index, scope, change):
+@pytest.mark.parametrize("selection", ["present", "missing", "missing_full"])
+def test_jira_moved_issue_loses_direct_readers_before_content(
+    jira, jira_index, scope, change, selection
+):
     jira_index.mode = "sync"
     jira_index.scope = scope
     jira.project(2)
@@ -195,14 +198,20 @@ def test_jira_moved_issue_loses_direct_readers_before_content(jira, jira_index, 
     first, cursor = readers(jira_index)
     root = f"jira:{jira.cloud}:issue:303"
     assert any(t.endswith(":U002") for t in first[root].readers)
+    if selection != "present":
+        if "jql" in scope:
+            jira.edit(303, status={"name": "Closed"})
+        else:
+            jira.archive(303)
     if change == "team_managed":
         jira.projects[2]["simplified"] = True
     else:
         jira.browse(2, {"type": "public"})
     jira.clock += 901
-    latest, cursor = readers(jira_index, cursor)
+    latest, cursor = readers(jira_index, None if selection == "missing_full" else cursor)
     assert not latest[root].readers and not latest[root].containers
-    assert json.loads(cursor)["skipped_projects"][change] == 1
+    if "projects" in scope or selection != "missing_full":
+        assert json.loads(cursor)["skipped_projects"][change] == 1
 
 
 def test_jira_permission_rotation_does_not_mask_membership_revocation(jira, jira_index):

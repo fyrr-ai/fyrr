@@ -186,6 +186,9 @@ class Jira(Connector[Settings, Scope]):
         # A published binding can name a project outside the current JQL.
         # Reading it to revoke grants never brings it back into scope.
         projects = self.state.projects
+        if self.context.permissions == "fixed":
+            projects.clear()
+            return None
         for project in self.in_scope:
             if project in self.skipped:
                 projects[project] = self.skipped[project]
@@ -196,7 +199,9 @@ class Jira(Connector[Settings, Scope]):
             elif project in self.projects:
                 projects.setdefault(project, "")
         counts = Counter(projects.values())
-        if len(projects) == counts[""]:
+        # Beyond the cursor limit keep the last complete counts as a floor.
+        counts |= self.state.counts
+        if counts.total() == counts[""]:
             if self.scope.projects:
                 projects.clear()
             return None
@@ -384,6 +389,7 @@ class Jira(Connector[Settings, Scope]):
         found = issues.candidates(self, lower, upper)
         if full and not reached:
             state.projects.clear()
+            state.counts.clear()
         self.in_scope.update(state.projects)
         if self.context.permissions == "sync":
             # Projects without a match supply no text to confirm. Check their
@@ -663,6 +669,7 @@ class Jira(Connector[Settings, Scope]):
         lower = 0 if full else since
         if full:
             self.state.projects.clear()
+            self.state.counts.clear()
         self.in_scope.update(self.state.projects)
 
         def due(identity, hint):
@@ -677,12 +684,12 @@ class Jira(Connector[Settings, Scope]):
             for identity, hint in found.items()
             if due(identity, hint) or _binding(hint)[0] not in projects
         }
-        # A permission read may have followed a move before content did.
-        # Recheck the new project's issues even outside the update window.
-        if not full and not members and self.ids:
-            for project in self.skipped:
-                if not self.state.projects.get(project):
-                    candidates.update(issues.candidates(self, extra=f"project = {project}"))
+        if self.state.refresh_moves and not full:
+            # More moves than the cursor could hold. Rebind the published
+            # issues once, independently of the search window.
+            for identity in self.ids:
+                candidates.setdefault(identity, None)
+        self.state.refresh_moves = False
         rotated = rotation(
             self.ids, self.state.marker, upper - self.state.step if self.state.step else 900
         )
@@ -691,15 +698,23 @@ class Jira(Connector[Settings, Scope]):
         # A policy change must revoke direct users now, not on the next rotation.
         if self.state.policies != before_hash or self.state.holder_types != holder_types:
             self._access_revoked(graph, descriptors, projects, candidates, holder_types)
-        documents = self._access_documents(graph, candidates, lower, due)
-        for identity, binding in descriptors.items():
-            if binding and binding.project in self.gone:
-                documents[identity] = DocumentPermission(
-                    root_id=self._root(identity),
-                    permission_revision=digest(["gone"]),
-                    readers=(),
-                    containers=(),
-                )
+        documents = self._access_documents(
+            graph, candidates, lower, due, {} if members else descriptors
+        )
+        skipped = self._skipped()
+        if not members:
+            # A full read has no previous permission cursor to rely on.
+            # Account for every published issue, even outside the new JQL.
+            all_skipped = full and skipped and skipped["configuration_error"]
+            for identity, binding in descriptors.items():
+                if (
+                    all_skipped
+                    or (full and identity not in documents)
+                    or (binding and binding.project in self.gone)
+                    or self.state.moves.get(identity) in self.gone
+                ):
+                    documents[identity] = self._revoked(identity)
+                    self.state.moves.pop(identity, None)
         # A project that answers again after a 404 is not gone.
         if not self._projects_held() or self.gone & self.projects.keys():
             raise ValueError("jira_project_changed_during_read")
@@ -712,7 +727,7 @@ class Jira(Connector[Settings, Scope]):
         self.state.step = self.client.now
         self.state.policies = graph.membership_hash()
         self.state.holder_types = holder_types
-        self.end = self.state.encode(self._skipped())
+        self.end = self.state.encode(skipped)
         return (
             tuple(documents.values()),
             tuple(grants),
@@ -725,6 +740,8 @@ class Jira(Connector[Settings, Scope]):
         and the audiences of the published bindings in `graph`; the ones gone are
         noted."""
         bound = {b.project for b in descriptors.values() if b}
+        self.state.moves = {i: p for i, p in self.state.moves.items() if i in descriptors}
+        bound.update(self.state.moves.values())
         projects = set(self.scope.projects) | bound
         if self.scope.jql:
             # Also check a destination which content has not bound yet.
@@ -803,7 +820,15 @@ class Jira(Connector[Settings, Scope]):
                     )
                 )
 
-    def _access_documents(self, graph, candidates, lower, due):
+    def _revoked(self, identity):
+        return DocumentPermission(
+            root_id=self._root(identity),
+            permission_revision=digest(["gone"]),
+            readers=(),
+            containers=(),
+        )
+
+    def _access_documents(self, graph, candidates, lower, due, descriptors):
         """The permissions of the issues of `candidates`, each read canonically,
         and of those changed meanwhile, until a read finds none changed."""
         observed: dict[int, str] = {}
@@ -811,11 +836,17 @@ class Jira(Connector[Settings, Scope]):
         documents = {}
         for _ in range(3):
             for identity, issue, comments in self._readings(candidates, lower, observed, expected):
+                self.state.moves.pop(identity, None)
                 if issue:
                     if self._restrictions_changed(identity, comments):
                         raise ValueError("jira_published_visibility_stale")
                     targets, dynamic, _groups = self._content_binding(issue, comments)
                     project = number(issue["fields"]["project"]["id"])
+                    # Content may still name the previous project when permissions
+                    # follow a move. Its new readers belong to the destination.
+                    binding = descriptors.get(identity)
+                    if identity in descriptors and (not binding or binding.project != project):
+                        self.state.moves[identity] = project
                     level = render.number_level(issue["fields"])
                     graph.audience(project, level)
                     tokens = {policy_token(self.identity.cloud, project, level)}
@@ -839,12 +870,7 @@ class Jira(Connector[Settings, Scope]):
                         containers=containers,
                     )
                 else:
-                    documents[identity] = DocumentPermission(
-                        root_id=self._root(identity),
-                        permission_revision=digest(["gone"]),
-                        readers=(),
-                        containers=(),
-                    )
+                    documents[identity] = self._revoked(identity)
             catchup = issues.candidates(self, lower, self.client.now)
             late = {
                 identity: item

@@ -146,6 +146,10 @@ doc = "docs/connectors/confluence-dc.md"
 texts = ["16 MiB, the connector retries the same offset with half as many pages"]
 
 [[limit]]
+doc = "docs/connectors/jira.md"
+texts = ["the 16 KiB cursor limit"]
+
+[[limit]]
 doc = "docs/connectors/linear.md"
 texts = ["16 MiB, fyrr retries the same page with half as many issues"]
 

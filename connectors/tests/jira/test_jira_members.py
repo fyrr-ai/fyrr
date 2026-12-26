@@ -156,9 +156,10 @@ def test_jira_jql_skips_projects_only_after_a_successful_read(jira, jira_index):
 def test_jira_skipped_scope_counts_only_current_projects(jira, jira_index, kind):
     jira_index.mode = "sync"
     jira.issue(101)
+    jira.issue(303)
     jira_index.sync()
     jira.project(2, simplified=True)
-    jira.edit(101, project={"id": "2"}, labels=["production"])
+    jira.issue(304, project=2, labels=["production"])
     if kind == "content":
         jira.project(9)
         jira.browse(9, {"type": "public"})
@@ -169,6 +170,9 @@ def test_jira_skipped_scope_counts_only_current_projects(jira, jira_index, kind)
     skipped = json.loads(batch.cursor)["skipped_projects"]
     assert skipped["public_browse"] == int(kind == "content")
     assert skipped["team_managed"] == 1 and skipped["configuration_error"]
+    if kind == "permissions":
+        revoked = {d.root_id for d in batch.documents if not d.readers and not d.containers}
+        assert jira_index.published.keys() <= revoked
 
 
 def test_jira_fixed_all_kinds_make_no_acl_reads(jira, jira_index):

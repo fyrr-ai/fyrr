@@ -181,6 +181,12 @@ Incremental reads update the counts from the last full read. A skipped project
 that becomes supported again is picked up on the next full read, normally within
 12 hours. Use `--full` to read it sooner.
 
+For large JQL selections, fyrr compresses the project list. If it still exceeds
+the 16 KiB cursor limit, incremental reads continue. Counts can lag behind
+changes until the next full read. Permissions track issues that moved ahead of
+their indexed content separately. If those moves alone exceed the limit, the
+next permissions read rechecks published issues. Sync content to catch up.
+
 If a complete read skips every project, it reports `configuration_error: true`.
 **Commit the result** to remove the old readers. Check `projects` or `jql`. To index a
 skipped project, put it in a separate source with `fixed` and choose its readers.
