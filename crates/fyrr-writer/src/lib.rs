@@ -44,6 +44,7 @@ pub mod commit;
 pub mod directory;
 mod embedding;
 mod envelopes;
+mod failures;
 pub mod folder;
 mod keys;
 pub mod lease;

@@ -72,6 +72,9 @@ fn embedding_refusals_isolate_documents_on_storage() {
     let sync = &["writer", "sync"];
     let commit = &["writer", "commit"];
     run(&["writer", "namespace", "create"]);
+    let failure =
+        || run(&["writer", "status", "--sources"])["sources"]["notes"]["last_failure"].clone();
+    assert!(failure().is_null());
     let original = std::fs::read_to_string(&config).unwrap();
     std::fs::write(
         &config,
@@ -92,8 +95,19 @@ fn embedding_refusals_isolate_documents_on_storage() {
     let error: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(error["error"], "source_row_limit");
     assert_eq!(error["paid_calls"], 0);
+    let failed = failure();
+    assert_eq!(failed["code"], "source_row_limit", "{failed}");
+    assert!(failed["cause"].is_null() && failed["retry_at"].is_null());
+    assert!(
+        failed["at"]
+            .as_str()
+            .unwrap()
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .is_ok()
+    );
     std::fs::write(&config, original).unwrap();
     run(sync);
+    assert!(failure().is_null());
     run(commit);
     std::fs::remove_file(notes.join("gone.txt")).unwrap();
     std::fs::write(notes.join("private.txt"), "PRIVATE_TEXT".repeat(500)).unwrap();
@@ -669,6 +683,19 @@ fn a_worker_whose_python_is_gone_logs_why_its_host_did_not_start() {
     std::fs::remove_file(&venv).unwrap();
     hold_until_retry(1, &failed, 60);
     let failed = wait_for_failures(&log, 2);
+    // The local diagnostic is written off the scheduler thread.
+    let reported = wait_until("status sees the retry", REAL_TIME, POLL, || {
+        let status = fixture.run(&["writer", "status", "--sources", "--json"]);
+        let report: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+        let latest = &report["sources"]["fixture"]["last_failure"];
+        (latest["at"] == json!(failed.at))
+            .then(|| latest.clone())
+            .ok_or(report)
+    });
+    assert_eq!(
+        reported,
+        json!({"code":failed.code, "cause":failed.cause, "at":failed.at, "retry_at":failed.retry_at})
+    );
     assert_eq!(
         (
             failed.source.as_str(),

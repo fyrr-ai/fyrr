@@ -94,7 +94,7 @@ pub enum WriterCommand {
     /// Counts are relative to the printed, pinned content_sequence and exact in
     /// a quiescent namespace. Concurrent commits and arrivals can overcount pending work.
     Status {
-        /// Include per-source content, quarantine and account counts. Reads additional storage.
+        /// Include the last failure and content, quarantine and account counts per source. Reads additional storage.
         #[arg(long)]
         sources: bool,
         /// Print JSON even on a terminal.
@@ -688,6 +688,18 @@ fn status_table(report: &serde_json::Value) -> String {
                 "{id:<width$}  {at:<20}  {age:>9}  {:>5}  {accounts:>8}  {skipped}{gap}",
                 row["documents"].to_string()
             );
+            let failure = &row["last_failure"];
+            if let Some(code) = failure["code"].as_str() {
+                let cause = failure["cause"]
+                    .as_str()
+                    .map_or_else(String::new, |c| format!(" ({c})"));
+                let at = failure["at"].as_str().unwrap_or_default();
+                let retry = failure["retry_at"].as_str().unwrap_or("not scheduled");
+                let _ = writeln!(
+                    table,
+                    "  {id} failed at {at}: {code}{cause}, retry: {retry}"
+                );
+            }
             if let Some(count) = row["without_text"].as_u64() {
                 let _ = writeln!(table, "  {id} content: {count} without text");
             }

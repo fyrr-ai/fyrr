@@ -493,6 +493,7 @@ async fn source_status(
         let mut row = json!({
             "content_read": if at.is_some() {"completed"} else if lost {"unknown"} else {"never"},
             "last_read_at": at,
+            "last_failure": crate::failures::status(config, source),
             "age_ms": at.map(|stamp|(now-stamp).num_milliseconds().max(0)),
             "documents":documents,
             "quarantine_history": if incomplete {"incomplete"} else {"complete"},

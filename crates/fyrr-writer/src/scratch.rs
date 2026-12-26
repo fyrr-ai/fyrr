@@ -127,6 +127,12 @@ fn reap_dead_commands(base: &Path, current_scope: Option<&str>) -> Result<()> {
 }
 
 fn base(config: &Config) -> Result<PathBuf> {
+    let base = base_path(config)?;
+    private_base(&base).map_err(|_| ERROR)?;
+    Ok(base)
+}
+
+pub(crate) fn base_path(config: &Config) -> Result<PathBuf> {
     let uid = rustix::process::geteuid().as_raw();
     let base = if let Some(directory) = std::env::var_os("TMPDIR") {
         PathBuf::from(directory)
@@ -137,7 +143,6 @@ fn base(config: &Config) -> Result<PathBuf> {
             .ok_or(ERROR)?
     }
     .join(format!("fyrr-writer-{uid}"));
-    private_base(&base).map_err(|_| ERROR)?;
     Ok(base)
 }
 
