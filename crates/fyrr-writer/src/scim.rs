@@ -190,17 +190,20 @@ pub(crate) fn filter_emails(resources: &mut Vec<Value>, expected: &str, work: bo
     });
 }
 
-/// Keeps the resources whose `field` is `value`: the text of a JSON string (RFC 7644,
-/// 3.4.2.2) or, if none has that, of a client that sends `"` and `\` unescaped.
+/// Keeps the resources whose `field` is `value`: as it is or, if none has that, as the
+/// text of a JSON string (RFC 7644, 3.4.2.2). This order keeps what a client that does
+/// not escape `"` and `\` finds today.
 pub(crate) fn filter_field(resources: &mut Vec<Value>, field: &str, value: &str) {
     let has = |v: &Value, expected: &str| {
         v[field]
             .as_str()
             .is_some_and(|s| s.eq_ignore_ascii_case(expected))
     };
-    let decoded = serde_json::from_str::<String>(&format!("\"{value}\""))
-        .ok()
-        .filter(|decoded| resources.iter().any(|v| has(v, decoded)));
+    let decoded = if value.contains('\\') && !resources.iter().any(|v| has(v, value)) {
+        serde_json::from_str::<String>(&format!("\"{value}\"")).ok()
+    } else {
+        None
+    };
     let expected = decoded.as_deref().unwrap_or(value);
     resources.retain(|v| has(v, expected));
 }
@@ -2086,8 +2089,16 @@ mod tests {
             assert_eq!(eq_filter(input), want, "{input}");
         }
 
-        // A name is found escaped as JSON and as it is, also where that reads as an escape.
-        let names = [r#"The "A" Team"#, r"R\D", r"CORP\finance", "Žofie"];
+        // A name is found escaped as JSON and as it is, also where that reads as an escape
+        // or as another name.
+        let names = [
+            r#"The "A" Team"#,
+            r"R\D",
+            r"CORP\finance",
+            r"Ops\u0041",
+            "OpsA",
+            "Žofie",
+        ];
         for name in names {
             for literal in [json!(name).to_string(), format!("\"{name}\"")] {
                 let mut found: Vec<_> = names.map(|n| json!({"displayName": n})).into();
