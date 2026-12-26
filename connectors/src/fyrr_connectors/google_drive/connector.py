@@ -23,6 +23,7 @@ from urllib.parse import quote
 from google.auth.exceptions import RefreshError
 
 from .._files import file_text, require_documents
+from .._filters import accounts
 from ..arrow import (
     Delete,
     Metadata,
@@ -61,7 +62,7 @@ from .feeds import (
     pages,
 )
 from .listing import Listing
-from .permissions import PERMISSION_FIELDS, principals, readers, revision
+from .permissions import PERMISSION_FIELDS, _principal, principals, readers, revision
 
 #: Bumped when the exported text of an unchanged file would differ; below 100,
 #: as it orders the republished file after its earlier export (`_order`).
@@ -256,7 +257,7 @@ class GoogleDrive(Connector[Settings, Scope]):
             uri = f"https://docs.google.com/{path}/d/{file['id']}/edit"
         people = [*file.get("owners", []), file.get("lastModifyingUser") or {}]
         author = next((who["emailAddress"] for who in people if who.get("emailAddress")), None)
-        return Upsert(
+        change = Upsert(
             root_id=file["id"],
             source_revision=_revision(file),
             # Re-sharing a folder can restore a deleted child at the same Drive version.
@@ -275,6 +276,10 @@ class GoogleDrive(Connector[Settings, Scope]):
             sections=sections,
             readers=() if self._sync else self.context.readers,
         )
+
+        if self._sync:
+            return replace(change, metadata=accounts(change.metadata, _principal(author)))
+        return change
 
     @staticmethod
     def _delete(file: dict[str, Any], revision: str) -> Delete:

@@ -16,6 +16,14 @@ def user_id(cloud, account):
     return "atlassian.net:" + cloud + ":" + account_id(account)
 
 
+def actor_id(cloud: str, account: object) -> str | None:
+    """Optional document metadata has no bearing on the permission snapshot."""
+    try:
+        return user_id(cloud, account)
+    except ValueError:
+        return None
+
+
 @dataclass
 class Directory:
     accounts: dict

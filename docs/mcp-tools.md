@@ -120,6 +120,7 @@ only orders the results of one search. An empty result is not an error.
 | `text_hits` | 0 to the effective `limit`: only this many top hits carry text. See [How much text](#how-much-text). |
 | `sources`, `source_types` | Exact-match filters, 1–64 values of 1–512 UTF-8 bytes each. |
 | `projects`, `authors` | Exact-match filters, 1–64 values of 1–1024 UTF-8 bytes each. |
+| `me` | [Your linked account](#find-your-own-documents-needs-v030) as `author` or `assignee` (needs v0.3.0). |
 | `updated_after`, `updated_before` | RFC 3339 instants of a four-digit year in UTC. Both bounds are exclusive, and `updated_after` must be the earlier one. |
 | `attributes` | 1–16 connector labels as `{ key, values }`, with 1–64 values of 1–384 UTF-8 bytes each. A key has 1–128 lowercase letters, digits, `.`, `_` or `-`, and a hit matches one value of every key. |
 | `exclude` | 1–100 `{ source_id, root_id }` pairs to leave out. |
@@ -140,6 +141,34 @@ value that does not exist matches nothing and is not an error. Ask
 **Documents written over the [write API](http-write.md)** have no author, project, date or
 connector labels. So `projects`, `authors`, `updated_after`, `updated_before` and `attributes`
 find none of them. Use `filter` with your own [attributes](tuning.md#namespaceattributes).
+
+### Find your own documents (needs v0.3.0)
+
+List your assignments, newest first, or search what you wrote.
+
+```json
+{"me":"assignee","order":"updated_at","limit":10}
+```
+
+```json
+{"me":"author","query":"release date"}
+```
+
+`me` matches your [linked source accounts](identity.md#link-source-accounts-to-people)
+within the documents you can already read. It never compares display names.
+Use `sources` to limit the accounts to consider. If you have no linked account
+in that selection, or use an API key, you get `invalid_argument` explaining
+that a person with a linked account is required. The answer lists no sources.
+A linked account with no matching documents gets an empty list.
+
+- Jira, GitHub and [Linear](connectors/linear.md#synchronized-access) support
+  authors and assignees. Any one of several assignees can match.
+- GitLab, Confluence, Google Drive, Notion and Slack support authors.
+  A GitHub commit needs a linked GitHub user. A Slack conversation needs
+  one human author. A missing account ID never matches.
+- Use synchronized permissions and members. After upgrading, old documents
+  join on their next edit or when a full content sync republishes them.
+  Changing a directory link needs no content sync.
 
 ### Shared connector attributes (needs v0.3.0)
 

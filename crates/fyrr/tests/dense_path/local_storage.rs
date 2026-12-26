@@ -608,7 +608,7 @@ async fn a_commit_binds_the_hashing_key_of_a_legacy_identity() {
     visible(false);
     success(&commit, &["writer", "commit"]);
     let (published, upgraded) = directory::artifact(&commit).await;
-    assert_eq!(upgraded.schema_version, fyrr_core::SchemaVersion::new(3, 1));
+    assert_eq!(upgraded.schema_version, fyrr_core::SchemaVersion::new(3, 2));
     let mac = principal_hash(&config, "identity-hashing-key", "v1");
     assert_eq!(
         upgraded.hashing_key_mac.as_deref(),

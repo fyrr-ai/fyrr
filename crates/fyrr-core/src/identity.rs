@@ -15,7 +15,7 @@ use crate::limits::check_id;
 use crate::version::{Contract, SchemaVersion};
 
 /// The identity artifact contract version written by this build.
-pub const IDENTITY_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(3, 1);
+pub const IDENTITY_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(3, 2);
 
 /// The API-keys artifact contract version written by this build.
 pub const API_KEYS_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(1, 0);
@@ -162,6 +162,10 @@ pub struct Principal {
     /// Group memberships, as indexes into the same token dictionary.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<u32>,
+    /// Active linked accounts by source, as indexes into the same token dictionary.
+    /// Operator grants and group memberships never establish ownership.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub accounts: std::collections::BTreeMap<String, Vec<u32>>,
 }
 
 /// A hashed subject mapped to a principal: an issuer-scoped OIDC subject, or
@@ -604,6 +608,18 @@ fn check_principal_tokens(
         }
         prev = Some(token);
     }
+    for (source, accounts) in &principal.accounts {
+        check_id("source", source)?;
+        if !valid_group_membership(
+            &principal.tokens,
+            tokens_ascending,
+            accounts,
+            scratch_tokens,
+            scratch_groups,
+        ) {
+            return Err(format!("principals[{index}]: invalid account indexes"));
+        }
+    }
     if !*groups_invalid
         && !valid_group_membership(
             &principal.tokens,
@@ -809,6 +825,7 @@ mod tests {
 
     fn principal(key: &str) -> Principal {
         Principal {
+            accounts: Default::default(),
             key: key.into(),
             tokens: vec![0],
             groups: Vec::new(),

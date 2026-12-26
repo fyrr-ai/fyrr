@@ -357,6 +357,7 @@ struct DocumentRows<'a> {
     /// A connector document's metadata fields that are typed columns, which
     /// its stored metadata no longer holds.
     typed: serde_json::Map<String, serde_json::Value>,
+    attributes: Vec<String>,
     map: Option<Vec<u8>>,
     section_ids: Vec<String>,
     silent: bool,
@@ -446,7 +447,21 @@ impl<'a> DocumentRows<'a> {
         let source = page.source;
         let permission_stream = page.permission_stream;
         let mut common = change.metadata.clone();
-        let map = common.as_mut().and_then(|m| m.connector_map.take());
+        let mut map = common.as_mut().and_then(|m| m.connector_map.take());
+        let mut attributes = change.attributes.clone();
+        // Keep account IDs out of stored connector metadata. Only the writer
+        // can produce labels with an @ key, outside the connector key alphabet.
+        if source.permissions == PermissionsMode::Sync
+            && let Some(accounts) = map.as_mut().and_then(|m| m.remove("_fyrr_accounts"))
+        {
+            for (role, id) in bounds::account_roles(&accounts) {
+                let token = page.tokens.token(&format!("usr:{id}"))?;
+                attributes.push(format!("@{role}={token}"));
+            }
+            if map.as_ref().is_some_and(|m| m.is_empty()) {
+                map = None;
+            }
+        }
         let mut typed = serde_json::Map::new();
         if page.config.namespace.settings.write_api.is_none()
             && let Some(metadata) = &mut common
@@ -512,6 +527,7 @@ impl<'a> DocumentRows<'a> {
                 change,
                 common,
                 typed,
+                attributes,
                 map,
                 section_ids,
                 silent,
@@ -565,6 +581,7 @@ impl<'a> DocumentRows<'a> {
             change,
             common,
             typed,
+            attributes,
             map,
             section_ids,
             silent,
@@ -718,7 +735,7 @@ impl RowColumns {
                 self.authors.push(common.author.clone());
                 self.updated
                     .push(common.updated_at.map(|t| t.timestamp_micros()));
-                self.attributes.push(change.attributes.clone());
+                self.attributes.push(rows.attributes.clone());
                 if config.namespace.settings.write_api.is_none() {
                     // Connector namespaces never change their schema: the table's
                     // columns are in name order.

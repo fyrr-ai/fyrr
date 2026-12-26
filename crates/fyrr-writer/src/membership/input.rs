@@ -1122,6 +1122,7 @@ mod tests {
             None,
             &mut grants,
             &mut memberships,
+            &mut BTreeMap::new(),
         )
         .await
         .unwrap();

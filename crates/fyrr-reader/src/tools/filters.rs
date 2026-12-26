@@ -1035,7 +1035,7 @@ impl PreparedReader {
                             continue;
                         }
                         let (key, value) = label.split_once('=').ok_or(PublicationRowsInvalid)?;
-                        if value.len() > MAX_ATTRIBUTE_FILTER_VALUE_BYTES {
+                        if key.starts_with('@') || value.len() > MAX_ATTRIBUTE_FILTER_VALUE_BYTES {
                             continue;
                         }
                         if let Some(map) = attributes.get_mut(key) {

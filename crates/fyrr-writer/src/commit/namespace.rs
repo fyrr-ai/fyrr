@@ -24,6 +24,7 @@ pub(crate) fn configured_identity(config: &Config, generation: u64) -> Result<Id
         },
         principals: user
             .map(|key| Principal {
+                accounts: Default::default(),
                 key,
                 tokens: (0..crate::narrow_u32(tokens.len() as u64)).collect(),
                 groups: Vec::new(),

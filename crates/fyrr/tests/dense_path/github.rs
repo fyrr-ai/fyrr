@@ -182,6 +182,26 @@ async fn github_sync_silent_content_and_revoke_on_storage() {
                 .is_empty()
         );
     }
+    let path = root.join("compact.toml");
+    std::fs::write(
+        &path,
+        std::fs::read_to_string(&worker).unwrap().replace_exactly(
+            "[reader]",
+            "[reader]\nmcp_format='compact'",
+            1,
+        ),
+    )
+    .unwrap();
+    let mut compact = super::mcp::Mcp::open(&path);
+    let mine = json!({"me":"author","sources":["github"],"order":"updated_at"});
+    let result = compact.call("search", mine.clone());
+    assert!(
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("github:repo:1:issue:101:1"),
+        "{result}"
+    );
     let fetched = reader.call(
         "fetch",
         json!({"source_id":"github","root_id":"github:repo:1:issue:101:1"}),
@@ -199,6 +219,14 @@ async fn github_sync_silent_content_and_revoke_on_storage() {
         &["--kind", "permissions", "--kind", "members"],
     );
     publish(&commit);
+    let revoked = compact.call("search", mine);
+    assert_eq!(revoked["isError"], true, "{revoked}");
+    assert!(
+        revoked["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("linked account")
+    );
     // A running session reads the head at every request here and answers
     // under the published identity: the revoke reaches it without a new session.
     for (tool, request) in [

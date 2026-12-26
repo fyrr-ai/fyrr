@@ -213,6 +213,17 @@
             "maxItems": 64,
             "minItems": 1
           },
+          "me": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "author",
+              "assignee",
+              null
+            ]
+          },
           "updated_after": {
             "type": [
               "string",

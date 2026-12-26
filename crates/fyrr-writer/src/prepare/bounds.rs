@@ -138,6 +138,20 @@ pub(super) fn weigh(
     }
 }
 
+/// The private connector-map entry consumed by the writer before publication.
+pub(super) fn account_roles(
+    accounts: &serde_json::Value,
+) -> impl Iterator<Item = (&'static str, &str)> {
+    ["author", "assignee"].into_iter().flat_map(move |role| {
+        accounts
+            .get(role)
+            .and_then(|a| a.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(move |account| Some((role, account.as_str()?)))
+    })
+}
+
 pub(super) fn weigh_change(
     config: &Config,
     source: &fyrr_core::config::SourceConfig,
@@ -153,6 +167,15 @@ pub(super) fn weigh_change(
         Some(map) => json_bytes(map)?,
         None => 0,
     };
+    // A short account ID expands to a full token on each record.
+    let account_bytes = change
+        .metadata
+        .as_ref()
+        .and_then(|m| m.connector_map.as_ref())
+        .and_then(|m| m.get("_fyrr_accounts"))
+        .map_or(0, |accounts| {
+            account_roles(accounts).count() as u64 * (TOKEN_BYTES + "@assignee=".len() as u64)
+        });
     let (mut work, mut column) = (1, 0u64);
     if change.op != ChangeOp::Delete {
         work = 0;
@@ -171,7 +194,7 @@ pub(super) fn weigh_change(
             + TOKEN_BYTES * tokens
             + json_bytes(&change.containers)?;
         let fixed = source.permissions == PermissionsMode::Fixed;
-        let attributes = json_bytes(&change.attributes)?;
+        let attributes = json_bytes(&change.attributes)? + account_bytes;
         for section in &change.sections {
             let records = if section.text.is_empty() {
                 0
@@ -204,7 +227,7 @@ pub(super) fn weigh_change(
     }
     Ok((
         work,
-        encoded + work.saturating_mul(record_estimate(config).saturating_add(map)),
+        encoded + work.saturating_mul(record_estimate(config).saturating_add(map + account_bytes)),
         column,
     ))
 }

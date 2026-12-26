@@ -1798,6 +1798,15 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
         format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\nuser_requests_per_minute=100000\n")
     })
     .await;
+    for source in ["allowed", "unknown"] {
+        let request = json!({"me":"author","order":"updated_at","sources":[source]});
+        assert_eq!(
+            reader
+                .post(key("all"), "dense-fixture/query", &request)
+                .await,
+            (400, json!({"error":"me_requires_linked_account"}))
+        );
+    }
     let count = json!([{"op": "count"}]);
     let by =
         |field: &str, op: &str, value: Value| json!({"field": field, "op": op, "value": value});

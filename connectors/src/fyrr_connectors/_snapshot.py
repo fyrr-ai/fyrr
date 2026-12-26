@@ -91,16 +91,24 @@ class Document(_Entry):
     text: str
     _: KW_ONLY
     author: str | None = None
+    author_account: str | None = None
+    assignee_account: str | None = None
     attributes: tuple[str, ...] = ()
 
     def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
+        from ._filters import accounts
+
         change = self._upsert(self.text, readers, limit)
         # Display names follow the next edit. A rename alone must neither
         # republish a snapshot nor invalidate the proof of its revision.
-        if self.author or self.attributes:
+        if self.author or self.attributes or self.author_account or self.assignee_account:
             return replace(
                 change,
-                metadata=replace(change.metadata, author=self.author),
+                metadata=accounts(
+                    replace(change.metadata, author=self.author),
+                    self.author_account,
+                    self.assignee_account,
+                ),
                 attributes=self.attributes,
             )
         return change

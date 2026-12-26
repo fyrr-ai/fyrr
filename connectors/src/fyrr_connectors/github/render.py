@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import quote
 
 from .. import markdown
-from .._filters import attributes
+from .._filters import attributes, numeric_account
 from .._filters import name as field_name
 from ..arrow import Location, Metadata, Section
 from ..local_files import _FRONTMATTER_TITLE, _frontmatter, _strip_inline_comment
@@ -60,6 +60,8 @@ class Rendered:
     sections: list[Section]
     revision: str
     attributes: tuple[str, ...] = ()
+    author: str | None = None
+    assignees: tuple[str | None, ...] = ()
 
 
 def finish(
@@ -206,7 +208,13 @@ def conversation(
     revision = rendered.revision
     if known != revision:
         revision = hashlib.sha256(json.dumps([revision, filters]).encode()).hexdigest()
-    return replace(rendered, revision=revision, attributes=filters)
+    return replace(
+        rendered,
+        revision=revision,
+        attributes=filters,
+        author=numeric_account("github.com", user),
+        assignees=tuple(numeric_account("github.com", item) for item in assignees),
+    )
 
 
 def _literal_title(lines: list[str], title: str) -> bool:
@@ -312,4 +320,9 @@ def file(
             "commit_sha": ref.commit,
         },
     )
-    return finish(metadata, sections, ref.blob, limit)
+    return replace(
+        finish(metadata, sections, ref.blob, limit),
+        author=numeric_account(
+            "github.com", commit.get("author") if isinstance(commit, dict) else None
+        ),
+    )

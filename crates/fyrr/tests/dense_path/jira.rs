@@ -147,15 +147,44 @@ async fn jira_fixed_issues_comments_quarantine_and_reconcile_on_storage() {
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn jira_sync_silent_content_restricted_sections_and_revoke_on_storage() {
     let fake = Fake::start("jira/fake_jira.py");
-    let (worker, commit, _root) = fixture(&fake, SYNC);
-    fake.call("issue",json!({"identity":101,"summary":"fixture document 0","description":null,"status":null,"issuetype":{"id":"1"},"reporter":null}));
+    let (worker, commit, fixture) = fixture(&fake, SYNC);
+    fixture
+        .embedding
+        .insert_both("Jo", fixture.embedding.vector("fixture document 2"));
+    for path in [&worker, &commit] {
+        let config = std::fs::read_to_string(path).unwrap().replace_exactly(
+            "# fyrr-test-group-rows = 2",
+            "# fyrr-test-group-rows = 4",
+            1,
+        );
+        std::fs::write(path, config).unwrap();
+    }
+    fake.call("user", json!({"identity":"U002"}));
+    fake.call("group", json!({"identity":"g1","members":["U001","U002"]}));
+    // Both people can read both issues and have the same display name.
+    let person = |id| json!({"accountId":id,"displayName":"Jo"});
+    for (id, author, assignee) in [(101, "U001", "U002"), (102, "U002", "U001")] {
+        fake.call("issue",json!({"identity":id,"summary":"fixture document 0","description":null,"status":null,"issuetype":{"id":"1"},"reporter":person(author),"assignee":person(assignee)}));
+    }
     fake.call("comment",json!({"issue":101,"identity":201,"body":"fixture document 1","visibility":{"type":"group","identifier":"g1"}}));
-    super::directory::link_account(
-        &worker,
-        "jira",
-        "atlassian.net:11111111-1111-4111-8111-111111111111:U001",
-    )
-    .await;
+    let config = fyrr_core::config::load(&worker).unwrap().config;
+    let mut directory = super::directory::snapshot(&config, "jira-test-directory");
+    for (subject, id) in [("fixture-subject", "U001"), ("other-subject", "U002")] {
+        let user = super::directory::user(&config, subject);
+        directory.links.push(fyrr_core::directory::AccountLink {
+            source: "jira".into(),
+            user: principal_hash(
+                &config,
+                "key",
+                &format!("atlassian.net:11111111-1111-4111-8111-111111111111:{id}"),
+            ),
+            principal: user.key.clone(),
+        });
+        directory.users.push(user);
+    }
+    super::directory::publish_held(&worker, &directory)
+        .await
+        .unwrap();
     synced(
         &worker,
         &[
@@ -170,6 +199,64 @@ async fn jira_sync_silent_content_restricted_sections_and_revoke_on_storage() {
     publish(&commit);
     let root = "jira:11111111-1111-4111-8111-111111111111:issue:101";
     let mut reader = super::mcp::Mcp::open(&worker);
+    let other = worker.with_file_name("other.toml");
+    std::fs::write(
+        &other,
+        std::fs::read_to_string(&worker).unwrap().replace_exactly(
+            "fixture-subject",
+            "other-subject",
+            1,
+        ),
+    )
+    .unwrap();
+    let mut second = super::mcp::Mcp::open(&other);
+    for (client, authored, assigned) in [(&mut reader, 101, 102), (&mut second, 102, 101)] {
+        let visible = super::mcp::body(
+            client.call("search", json!({"authors":["Jo"], "order":"updated_at"})),
+        );
+        assert_eq!(visible["hits"].as_array().unwrap().len(), 2, "{visible}");
+        for (request, expected) in [
+            (json!({"me":"author","order":"updated_at"}), authored),
+            (
+                json!({"me":"assignee","query":"fixture query","sources":["jira"]}),
+                assigned,
+            ),
+        ] {
+            let result = super::mcp::body(client.call("search", request));
+            assert_eq!(
+                result["hits"].as_array().unwrap().len(),
+                1,
+                "{authored} {expected} {result}"
+            );
+            assert_eq!(
+                result["hits"][0]["root_id"],
+                format!("jira:11111111-1111-4111-8111-111111111111:issue:{expected}")
+            );
+        }
+    }
+    let filters = super::mcp::body(reader.call("list_filters", json!({})));
+    assert!(!filters.to_string().contains("tok:"));
+    let unavailable = reader.call(
+        "search",
+        json!({"me":"author","order":"updated_at","sources":["unknown"]}),
+    );
+    assert_eq!(
+        unavailable["structuredContent"]["message"],
+        "me requires a signed-in person with a linked account"
+    );
+    directory.links.pop();
+    directory.built_at = fyrr_core::clock::now();
+    super::directory::publish_held(&worker, &directory)
+        .await
+        .unwrap();
+    let unlinked = second.call(
+        "search",
+        json!({"me":"author","order":"updated_at","sources":["jira"]}),
+    );
+    assert_eq!(
+        unlinked["structuredContent"],
+        unavailable["structuredContent"]
+    );
     for query in ["fixture query", "fixture document 1"] {
         let result = reader.call(
             "search",

@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from itertools import chain
 from operator import itemgetter
 
+from .._filters import accounts
 from .._http import MAX_ENTRIES
 from ..arrow import (
     Delete,
@@ -221,7 +222,9 @@ class GitHub(Connector[Settings, Scope]):
         return Upsert(
             root_id=root,
             source_revision=rendered.revision,
-            metadata=rendered.metadata,
+            metadata=accounts(rendered.metadata, rendered.author, *rendered.assignees)
+            if self.context.permissions == "sync"
+            else rendered.metadata,
             attributes=rendered.attributes,
             sections=rendered.sections,
             readers=self.context.readers if self.context.permissions == "fixed" else (),

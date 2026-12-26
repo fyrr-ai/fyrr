@@ -124,6 +124,10 @@ open.
 
 3. [Connect](access.md#connect-accounts-to-people) `usr:notion:<user_id>` to the person.
 
+[`me` as author](../mcp-tools.md#find-your-own-documents-needs-v030) (needs v0.3.0)
+uses the creator ID. Upgrading keeps existing page revisions and access proofs.
+Older pages join the filter when their content is next published.
+
 What to know before you rely on it:
 
 - A person needs access to the selected page, to every page on the way down, and to the

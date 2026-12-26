@@ -259,6 +259,50 @@ impl PreparedReader {
         embedding_deadline: Instant,
         mut telemetry: Telemetry,
     ) -> Result<SearchOutput> {
+        // Resolve only after admission, against the same identity as the row mask.
+        // An API key has a separate principal with operator grants only.
+        let mut linked;
+        let args = if let Some(role) = args.search.me {
+            if self.current.public {
+                return Err(MeRequiresLinkedAccount);
+            }
+            let principal = self
+                .identity
+                .principal(&self.principal()?)
+                .ok_or(MeRequiresLinkedAccount)?;
+            let values: Vec<_> = principal
+                .accounts
+                .iter()
+                .filter(|(source, _)| {
+                    args.search
+                        .sources
+                        .as_ref()
+                        .is_none_or(|sources| sources.contains(source))
+                        && !self.policy.retired_sources.contains_key(*source)
+                })
+                .flat_map(|(_, indexes)| indexes)
+                .map(|&index| self.identity.tokens[index as usize].clone())
+                .collect();
+            if values.is_empty() {
+                return Err(MeRequiresLinkedAccount);
+            }
+            linked = args.clone();
+            linked
+                .search
+                .attributes
+                .get_or_insert_default()
+                .push(AttributeFilter {
+                    key: match role {
+                        AccountRole::Author => "@author",
+                        AccountRole::Assignee => "@assignee",
+                    }
+                    .into(),
+                    values,
+                });
+            &linked
+        } else {
+            args
+        };
         let lexical;
         let args = if self.manifest.settings.embedding.is_none() && !args.is_listing() {
             lexical = Self::lexical_request(args)?;

@@ -168,7 +168,7 @@ pub(super) fn closed(
             .extend(literal(&config.identity.stdio_readers)?);
     }
     configured.subjects = api_key_bindings(config, &mut grants, &literal)?;
-    set_principals(&mut configured, grants, &BTreeMap::new());
+    set_principals(&mut configured, grants, &BTreeMap::new(), BTreeMap::new());
     // A reader configured with a directory serves only an identity that says
     // it has one; this one binds no directory user.
     configured.directory =

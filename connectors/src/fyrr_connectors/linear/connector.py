@@ -18,7 +18,7 @@ from .._snapshot import MAX_KNOWN, Document
 from .._snapshot_http import client
 from ..arrow import Upsert, document_changes
 from ..connector import ContentBatch, ListingBatch, PermissionBatch, PrincipalBatch
-from .config import KEY, UUID, Scope, Settings
+from .config import KEY, UUID, Profile, Scope, Settings
 
 # Linear multiplies the cost of the nested connection by 50 issues. Keep
 # the newest 30 comments (including replies) within one GraphQL request.
@@ -137,7 +137,7 @@ class _Issue(Document):
         return replace(change, source_revision=revision)
 
 
-def _issue(node, team: str, binding: str, known: dict[str, str]) -> Document:
+def _issue(node, team: str, binding: str, known: dict[str, str]) -> _Issue:
     if _field(node.get("team"), "id") != team:
         raise ValueError("linear_issue_team_mismatch")
     identity, url = _field(node, "id"), _field(node, "url")
@@ -262,7 +262,8 @@ class Linear(DelegatedSnapshot[Settings, Scope]):
         return found
 
     def _delegate(self, profile: Principal) -> Self:
-        delegate = super()._delegate(profile)
+        assert isinstance(profile, Profile)
+        delegate = super()._delegate(replace(profile, linear_user_id=None))  # type: ignore[type-var]
         delegate._resolved = self._resolved
         delegate._personal = True
         delegate._known = self._known
@@ -358,6 +359,11 @@ class Linear(DelegatedSnapshot[Settings, Scope]):
 
     def documents(self) -> Iterator[Document]:
         settings = self.context.settings
+        linked = {
+            p.linear_user_id or p.user_id: self._reader(p).removeprefix("usr:")
+            for p in settings.profiles
+            if p.linear_user_id or UUID.fullmatch(p.user_id)
+        }
         with client(settings.api_endpoint, {"Authorization": settings.api_key.reveal()}) as api:
             resolved = self._teams(api)
             stamps = {key: hashlib.sha256(key.encode()).hexdigest() for key in resolved}
@@ -389,7 +395,12 @@ class Linear(DelegatedSnapshot[Settings, Scope]):
                         case _:
                             raise ValueError("linear_page_invalid")
                     for node in nodes:
-                        yield _issue(node, team, binding, getattr(self, "_known", {}))
+                        issue = _issue(node, team, binding, getattr(self, "_known", {}))
+                        yield replace(
+                            issue,
+                            author_account=linked.get(issue.proof[0] or ""),
+                            assignee_account=linked.get(issue.proof[1] or ""),
+                        )
                     if after is None:
                         break
                     seen.add(after)

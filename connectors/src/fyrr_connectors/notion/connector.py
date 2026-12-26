@@ -19,6 +19,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from .._filters import accounts
 from .._snapshot import Grant, SyncedSnapshot
 from ..arrow import Delete, Metadata, Section, Upsert
 from ..connector import ContentBatch, ContentBatcher, ListingBatch
@@ -239,8 +240,13 @@ class Notion(SyncedSnapshot[Settings, Scope]):
             # Stabilization affects when to read, never who may read.
             fields["source_revision"] = RENDER_FORMAT
             body = json.dumps(fields, default=str, sort_keys=True).encode()
+            creator = page.get("created_by")
+            uid = creator.get("id") if isinstance(creator, Mapping) else None
             change = replace(
                 change,
+                metadata=accounts(
+                    change.metadata, f"notion:{uid}" if isinstance(uid, str) and uid else None
+                ),
                 source_revision=hashlib.sha256(body).hexdigest(),
                 permission_revision="fyrr:require-proof:v1",
             )

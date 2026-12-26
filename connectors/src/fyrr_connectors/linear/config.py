@@ -10,6 +10,11 @@ KEY = re.compile(r"[A-Z][A-Z0-9]{0,31}")
 
 
 class Profile(Principal):
+    linear_user_id: str | None = setting(
+        description="Linear user UUID for author and assignee searches",
+        pattern=f"^{UUID.pattern}$",
+        default=None,
+    )
     api_key: Secret = secret(description="Personal Linear API key environment reference")
 
 
@@ -25,6 +30,9 @@ class Settings(ConfigModel):
     def __post_init__(self):
         if len({p.user_id for p in self.profiles}) != len(self.profiles):
             raise ConfigError("settings.profiles", "duplicate user ID")
+        mapped = [p.linear_user_id or p.user_id for p in self.profiles]
+        if len(set(mapped)) != len(mapped):
+            raise ConfigError("settings.profiles", "duplicate Linear user ID")
         if len({self.api_key, *(p.api_key for p in self.profiles)}) != 1 + len(self.profiles):
             raise ConfigError("settings.profiles", "use a dedicated token for each account")
 

@@ -739,6 +739,17 @@
             "minItems": 1,
             "maxItems": 64
           },
+          "me": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AccountRole"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Match your linked account as author or assignee. Requires a person with a linked account."
+          },
           "updated_after": {
             "anyOf": [
               {
@@ -1013,6 +1024,14 @@
           "asc",
           "desc"
         ]
+      },
+      "AccountRole": {
+        "type": "string",
+        "enum": [
+          "author",
+          "assignee"
+        ],
+        "description": "Which account on the document must belong to the caller."
       },
       "McpTime": {
         "type": "string",

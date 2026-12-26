@@ -492,6 +492,7 @@ Wait for the seconds in `Retry-After` first: 60 after `429` and 1 after `503`.
 
 | Code | Status | What it means | What to do |
 | --- | --- | --- | --- |
+| `me_requires_linked_account` | `400` | [`me`](mcp-tools.md#find-your-own-documents-needs-v030) needs a linked person (needs v0.3.0). | Sign in with a linked account or omit `me`. |
 | `namespace_has_no_vectors` | `400` | A [keyword-only namespace](upgrades.md#namespace-formats) has no vectors (needs v0.3.0). | Search with words and omit vector options. |
 | `invalid_argument` | `400` | The body or an argument is invalid. | Correct the [member](#which-member-failed) that the answer names. |
 | `invalid_argument` | `404` | `{namespace}` is not a [namespace name](#routes). | Correct the name. |

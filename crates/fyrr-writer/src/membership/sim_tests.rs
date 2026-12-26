@@ -224,7 +224,12 @@ impl MembershipHarness {
         artifact.namespace = "sim-membership".into();
         artifact.subjects.clear();
         artifact.principals.clear();
-        set_principals(&mut artifact, user_tokens.clone(), &BTreeMap::new());
+        set_principals(
+            &mut artifact,
+            user_tokens.clone(),
+            &BTreeMap::new(),
+            BTreeMap::new(),
+        );
         Ok((user_tokens, artifact))
     }
 }

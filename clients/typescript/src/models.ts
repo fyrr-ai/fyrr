@@ -55,6 +55,8 @@ export interface QueryRequest {
   projects?: string[] | null;
   /** Authors. */
   authors?: string[] | null;
+  /** Match your linked account as author or assignee. Requires a person with a linked account. */
+  me?: AccountRole | null;
   /** Exclusive lower bound on updated_at (RFC 3339). */
   updated_after?: McpTime | null;
   /** Exclusive upper bound on updated_at (RFC 3339). */
@@ -116,6 +118,9 @@ export interface OrderKey {
 }
 
 export type SortDirection = "asc" | "desc";
+
+/** Which account on the document must belong to the caller. */
+export type AccountRole = "author" | "assignee";
 
 export type McpTime = string;
 

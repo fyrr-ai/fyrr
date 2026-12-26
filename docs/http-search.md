@@ -88,6 +88,7 @@ numbers. A real one has the dimensions of the namespace.
 | Search by words only | [`retrieval: "lexical"`](#retrieval) |
 | Search by vectors only | [`retrieval: "vector"`](#retrieval), or a `vector` without `query` |
 | Compare with every vector instead of using the index | [`exact: true`](mcp-tools.md#search) |
+| Find documents you wrote or issues assigned to you | [`me`](mcp-tools.md#find-your-own-documents-needs-v030) set to `"author"` or `"assignee"` (needs v0.3.0) |
 | Return only some documents | [`filter`](mcp-tools.md#filters), or the shorter `sources`, `projects`, `authors` and dates of [`search`](mcp-tools.md#search) |
 | Require all words, a phrase or a prefix | [Matching tokens](#matching-tokens) |
 | Find misspelled words | [`query_fuzziness`](#misspelled-words) |
@@ -111,6 +112,11 @@ The body takes every argument of the MCP [`search`](mcp-tools.md#search) tool, w
 describes `query`, `queries`, `vector`, `limit`, `output` and the filters. This page
 describes the fields that only the JSON route has, and `phrase`, which both have.
 
+- **Your own documents (needs v0.3.0).** Send `{"me":"assignee","order":"updated_at"}`
+  with an OIDC access token for a [signed-in user](http-users.md).
+  The filter applies to every sub-query. An API key or a person without a linked
+  account in the requested sources gets HTTP `400` with
+  `{"error":"me_requires_linked_account"}`.
 - **HTTP only.** `/mcp` refuses the fields of this page except `phrase`. `fetch` over HTTP
   takes `consistency`, but none of the others.
 - **`null` means the default** for every optional field at the top level of the body.

@@ -317,7 +317,9 @@ def test_display_rename_keeps_index_and_grants(linear, monkeypatch, mode):
         source["readers"] = ["grp:eng"]
     else:
         monkeypatch.setenv("FYRR_TEST_PROFILE", "personal")
-        settings["profiles"] = [{"user_id": "alice", "api_key": {"env": "FYRR_TEST_PROFILE"}}]
+        settings["profiles"] = [
+            {"user_id": "alice", "linear_user_id": TEAM, "api_key": {"env": "FYRR_TEST_PROFILE"}}
+        ]
     issue = {
         **ISSUE,
         "creator": {"id": TEAM, "displayName": "Creator"},
@@ -331,6 +333,10 @@ def test_display_rename_keeps_index_and_grants(linear, monkeypatch, mode):
         pages = iter([[(row["root_id"], row["source_revision"])]])
         return runtime.open_connector(source, revision_view=(None, lambda: next(pages, [])))
 
+    if mode == "sync":
+        assert json.loads(row["connector_map"])["_fyrr_accounts"] == {
+            "author": ["profile:eng:alice"]
+        }
     issue["creator"]["displayName"] = "New name"
     issue["assignee"]["displayName"] = "New assignee name"
     if mode == "sync":

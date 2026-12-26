@@ -7,7 +7,7 @@ from datetime import UTC, date, datetime
 from urllib.parse import parse_qs, urlsplit
 
 from .. import _http
-from .._filters import attributes
+from .._filters import attributes, numeric_account
 from .._filters import name as field_name
 from .._snapshot import Document, Grant, SyncedSnapshot
 from .._snapshot_http import client
@@ -318,6 +318,11 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
             title,
             description or "",
             project=name,
+            author_account=numeric_account(
+                f"gitlab:{urlsplit(client.origin).netloc.lower()}", item.get("author")
+            )
+            if self.context.permissions == "sync"
+            else None,
             author=field_name(item.get("author"), "username")
             or field_name(item.get("author"), "name"),
             attributes=labels,

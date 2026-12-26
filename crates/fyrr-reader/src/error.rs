@@ -62,6 +62,7 @@ errors! {
     IndexRowsInvalid => ("index_rows_invalid", StorageUnavailable),
     InvalidArgument => ("invalid_argument", InvalidArgument),
     MirrorCapacityExhausted => ("mirror_capacity_exhausted", StorageUnavailable),
+    MeRequiresLinkedAccount => ("me_requires_linked_account", InvalidArgument),
     NamespaceHasNoVectors => ("namespace_has_no_vectors", InvalidArgument),
     NamespaceLayoutOld => ("namespace_layout_old", StorageUnavailable),
     // The first head read of an open found none: the writer's code for it.
@@ -131,6 +132,7 @@ impl ReaderError {
             Self::PublicationUnavailable => {
                 "Folder indexing is under way. Retry after the first publication."
             }
+            Self::MeRequiresLinkedAccount => "me requires a signed-in person with a linked account",
             Self::NamespaceHasNoVectors => {
                 "this namespace has no vectors; search with words instead"
             }

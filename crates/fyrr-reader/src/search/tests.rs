@@ -3030,11 +3030,13 @@ fn a_principal_check_refuses_what_the_predicate_refuses() {
     // republishes, even when `directory = true` (e.g. a closed recovery gate).
     legacy.principals = vec![
         fyrr_core::identity::Principal {
+            accounts: Default::default(),
             key: normalized_key,
             tokens: vec![0],
             groups: Vec::new(),
         },
         fyrr_core::identity::Principal {
+            accounts: Default::default(),
             key: legacy_key,
             tokens: vec![1],
             groups: Vec::new(),
@@ -3163,6 +3165,7 @@ async fn a_principal_reads_exactly_the_rows_one_of_its_tokens_reads() {
         let identity = IndexedIdentity::from(IdentityArtifact {
             tokens: tokens.to_vec(),
             principals: vec![Principal {
+                accounts: Default::default(),
                 key: "key:reader".into(),
                 tokens: held.to_vec(),
                 groups: Vec::new(),

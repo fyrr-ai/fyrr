@@ -71,6 +71,7 @@ def _shown(body, users, channels):
 
 @dataclass(frozen=True)
 class Rendered:
+    author_id: str | None
     revision: str
     metadata: Metadata
     sections: tuple[Section, ...]
@@ -140,4 +141,7 @@ def document(identity, channel, kind, anchor, messages, users, channels, limit, 
             default=str,
         ).encode()
     ).hexdigest()
-    return Rendered(revision, metadata, tuple(sections))
+    # Two distinct users can share a display name.
+    actor = kept[0].user
+    unique = all(not item.bot and item.user == actor for item in kept)
+    return Rendered(actor if unique else None, revision, metadata, tuple(sections))

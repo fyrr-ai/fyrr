@@ -408,6 +408,7 @@ async fn a_members_part_of_a_newer_minor_connector_is_read_where_any_is_read() {
         None,
         &mut grants,
         &mut memberships,
+        &mut BTreeMap::new(),
     )
     .await
     .unwrap();

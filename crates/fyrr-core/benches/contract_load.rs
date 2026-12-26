@@ -88,6 +88,7 @@ fn artifact(users: usize) -> IdentityArtifact {
             user_tokens.extend(&user_groups);
             user_tokens.sort_unstable();
             Principal {
+                accounts: Default::default(),
                 key: hashed("key", user),
                 tokens: user_tokens,
                 groups: user_groups,

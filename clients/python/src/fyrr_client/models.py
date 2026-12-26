@@ -59,6 +59,8 @@ class QueryRequest(TypedDict):
     """Project IDs."""
     authors: NotRequired[list[str] | None]
     """Authors."""
+    me: NotRequired[AccountRole | None]
+    """Match your linked account as author or assignee. Requires a person with a linked account."""
     updated_after: NotRequired[McpTime | None]
     """Exclusive lower bound on updated_at (RFC 3339)."""
     updated_before: NotRequired[McpTime | None]
@@ -937,6 +939,10 @@ SearchOrder: TypeAlias = Literal["relevance", "updated_at"]
 
 
 SortDirection: TypeAlias = Literal["asc", "desc"]
+
+
+# Which account on the document must belong to the caller.
+AccountRole: TypeAlias = Literal["author", "assignee"]
 
 
 McpTime: TypeAlias = str

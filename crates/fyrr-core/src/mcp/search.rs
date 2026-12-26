@@ -82,6 +82,9 @@ pub struct SearchInput {
     /// Authors.
     #[schemars(length(min = 1, max = MAX_FILTER_VALUES), inner(length(min = 1, max = MAX_METADATA_VALUE_BYTES)))]
     pub authors: Option<Vec<String>>,
+    /// Match your linked account as author or assignee. Requires a person with a linked account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub me: Option<AccountRole>,
     /// Exclusive lower bound on updated_at (RFC 3339).
     pub updated_after: Option<McpTime>,
     /// Exclusive upper bound on updated_at (RFC 3339).
@@ -100,6 +103,14 @@ pub struct SearchInput {
     /// Deadline in milliseconds; default 10000.
     #[schemars(range(min = 1, max = MAX_DEADLINE_MS))]
     pub deadline_ms: Option<u32>,
+}
+
+/// Which account on the document must belong to the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountRole {
+    Author,
+    Assignee,
 }
 
 /// How much text a hit carries.

@@ -10,6 +10,7 @@ from dataclasses import replace
 from functools import partial
 from heapq import merge, nlargest
 
+from .._filters import accounts
 from .._http import MAX_ENTRIES
 from ..arrow import (
     Delete,
@@ -53,7 +54,7 @@ from .feeds import (
     rotation,
 )
 from .listing import check_channels, listing_ids
-from .permissions import AccessSnapshot, container
+from .permissions import AccessSnapshot, container, user_id
 from .windows import Message, build, merged, signs
 
 #: What a run reads again before the time its cursor names.
@@ -343,7 +344,11 @@ class Slack(Connector[Settings, Scope]):
         return Upsert(
             root_id=identity,
             source_revision=revision,
-            metadata=rendered.metadata,
+            metadata=accounts(
+                rendered.metadata, user_id(self.identity.workspace, rendered.author_id)
+            )
+            if self.context.permissions == "sync" and rendered.author_id
+            else rendered.metadata,
             sections=rendered.sections,
             readers=self.context.readers if self.context.permissions == "fixed" else (),
         )

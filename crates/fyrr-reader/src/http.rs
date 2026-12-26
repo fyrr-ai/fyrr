@@ -1248,7 +1248,9 @@ async fn tool_json(State(state): State<Arc<HttpState>>, request: Request) -> Res
         .await
     {
         Ok(bytes) => return ([(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
-        Err(NamespaceHasNoVectors) => return error(StatusCode::BAD_REQUEST, NamespaceHasNoVectors),
+        Err(code @ (NamespaceHasNoVectors | MeRequiresLinkedAccount)) => {
+            return error(StatusCode::BAD_REQUEST, code);
+        }
         Err(code) => {
             code.log_if_renamed(tool);
             code.mcp_code()

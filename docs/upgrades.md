@@ -43,7 +43,8 @@
    [drops kept readers](#a-writer-of-020-drops-kept-readers).
    **For v0.3.0, upgrade all writers together.** Check [`identity.hashing_key`](identity.md#the-two-keys)
    before starting any new writer. The first commit or directory publication upgrades the
-   identity from 3.0 to 3.1 and cannot detect a key changed at the same time.
+   identity from 3.0 to 3.2 and cannot detect a key changed at the same time.
+   Identity 3.2 adds optional linked account indexes for [`me`](mcp-tools.md#find-your-own-documents-needs-v030). Older readers ignore them.
    The serving head (4.4) carries the same check value so sync workers need no
    extra storage read. Readers of 0.2 keep serving, but a 0.2 writer refuses to commit
    with `newer_release_required`.
