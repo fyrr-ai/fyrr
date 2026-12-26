@@ -1,7 +1,7 @@
 """Intersect complete per-principal reads with the primary and indexed revisions."""
 
+import base64
 import hashlib
-import re
 from collections import defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, nullcontext
@@ -15,7 +15,6 @@ from ._snapshot import MAX_KNOWN, Document, File, Grant, SyncedSnapshot
 from .arrow import Delete, Upsert, document_changes
 from .config import ConfigError, Secret
 from .connector import ContentBatch, ContentBatcher, ScopeT, SettingsT, _scan_batches
-from .validate import MAX_CURSOR_BYTES
 
 
 class PublicSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
@@ -148,10 +147,33 @@ class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
         return {root: Grant(current[root], tuple(sorted(users))) for root, users in grants.items()}
 
 
-# Two independent walks of 100,000 entries fit in the 16 KiB cursor.
-_BLOCK = 416
-_PREFIX = "files:"
-_MAX_BLOCKS = (MAX_CURSOR_BYTES - len(_PREFIX)) // (2 * 33)
+# Two 16-byte stamps, a 12-byte digest of quarantined IDs and at most
+# one bit per file fit 100,000 entries in the 16 KiB cursor with Base85.
+_BLOCK = 8192
+_PREFIX = "files2:"
+_MAX_BLOCKS = (_snapshot.MAX_ENTRIES + _BLOCK - 1) // _BLOCK
+
+
+@dataclass(frozen=True)
+class _Proof:
+    stamps: bytes = b""
+    roots: bytes = b""
+    invalid: int = 0
+
+    def encode(self) -> str:
+        mask = self.invalid.to_bytes((self.invalid.bit_length() + 7) // 8, "little")
+        return base64.b85encode(self.stamps + self.roots + mask).decode()
+
+
+def _decode(walk: str) -> list[_Proof]:
+    if not walk:
+        return []
+    blocks = [base64.b85decode(part) for part in walk.split(",")]
+    if len(blocks) > _MAX_BLOCKS or any(
+        len(b) not in (0, 16) and not 28 < len(b) <= 28 + _BLOCK // 8 for b in blocks
+    ):
+        raise ValueError("invalid_checkpoint")
+    return [_Proof(b[:16], b[16:28], int.from_bytes(b[28:], "little")) for b in blocks]
 
 
 class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
@@ -172,71 +194,89 @@ class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
         self,
         known: dict[str, str],
         seen: set[str],
-        saved: list[str],
+        saved: list[_Proof],
         missing: set[str] | None = None,
     ) -> Iterator[Upsert | None]:
         docs = self._scan(seen)
         for block in count():
             group: Iterator[Document | File] = islice(docs, _BLOCK)
             digest = hashlib.blake2b(digest_size=16)
-            skip = set()
-            if block < len(saved) and saved[block]:
+            roots = hashlib.blake2b(digest_size=12)
+            reported: set[str] = set()
+            invalid = offset = size = 0
+            if block < len(saved) and saved[block].stamps:
+                proof = saved[block]
+                invalid = proof.invalid
                 # A request limit can cut a block short. Find the exact prefix
                 # of files without durable upserts before reusing any of it.
-                buffered = list(group)
-                for doc in buffered:
-                    if not isinstance(doc, File) or (
-                        missing is not None and doc.root_id not in missing
-                    ):
+                buffered: list[File] = []
+                for doc in group:
+                    size += 1
+                    if not isinstance(doc, File):
+                        # Stream SharePoint pages without buffering their text.
+                        if missing is None and (change := self._listed_change(doc, known, seen)):
+                            yield change
+                        continue
+                    if missing is not None and doc.root_id not in missing:
                         continue
                     if self._unchanged(doc, known):
                         continue
-                    skip.add(doc.root_id)
+                    buffered.append(doc)
+                    if invalid & (1 << offset):
+                        reported.add(doc.root_id)
+                        roots.update(doc.root_id.encode() + b"\0")
+                    offset += 1
                     digest.update(doc.stamp(self._fixed_readers, self.context.limits).encode())
-                    if digest.hexdigest() == saved[block]:
+                    if digest.digest() == proof.stamps:
+                        seen.difference_update(
+                            d.root_id for d in buffered if d.root_id not in reported
+                        )
                         break
                 else:
+                    # An edit forces fresh reads. If the same roots are still
+                    # quarantined, do not report those incidents again.
+                    if roots.digest() != proof.roots:
+                        reported.clear()
                     digest = hashlib.blake2b(digest_size=16)
-                    skip.clear()
-                    saved[block] = ""
-                group = iter(buffered)
-            advanced = False
-            size = 0
+                    roots = hashlib.blake2b(digest_size=12)
+                    invalid = offset = 0
+                    saved[block] = _Proof()
+                    size -= len(buffered)
+                    group = iter(buffered)
             for doc in group:
                 size += 1
                 if missing is not None and doc.root_id not in missing:
                     continue
-                if doc.root_id in skip:
-                    seen.remove(doc.root_id)
-                    continue
                 change = self._listed_change(doc, known, seen)
+                quarantined = False
                 if change and missing is None:
-                    yield change
+                    quarantined = change.source_revision.startswith("invalid:")
+                    if not quarantined or doc.root_id not in reported:
+                        yield change
                 if not isinstance(doc, File) or block >= _MAX_BLOCKS:
                     continue
-                # Save an invalid file only after handing its quarantine row
-                # to the batcher. It can never confirm a deletion.
-                quarantined = (
-                    change
-                    and doc.root_id not in known
-                    and change.source_revision.startswith("invalid:")
-                )
+                # A quarantine preserves the last good revision. Only a
+                # blank file can become a candidate for confirmed deletion.
                 if doc.root_id not in seen or quarantined:
                     digest.update(doc.stamp(self._fixed_readers, self.context.limits).encode())
+                    if quarantined:
+                        invalid |= 1 << offset
+                        roots.update(doc.root_id.encode() + b"\0")
+                    offset += 1
                     if block >= len(saved):
-                        saved.extend([""] * (block + 1 - len(saved)))
-                    saved[block] = digest.hexdigest()
-                    advanced = True
-            if advanced:
-                yield None
+                        saved.extend([_Proof()] * (block + 1 - len(saved)))
+                    saved[block] = _Proof(
+                        digest.digest(), roots.digest() if invalid else b"", invalid
+                    )
+                    yield None
             if size < _BLOCK:
                 del saved[block + 1 :]
-                while saved and not saved[-1]:
+                while saved and not saved[-1].stamps:
                     saved.pop()
                 return
 
     def _confirm(
-        self, known: dict[str, str], missing: set[str], saved: list[str]
+        self, known: dict[str, str], missing: set[str], saved: list[_Proof]
     ) -> Iterator[Delete | None]:
         confirmed: set[str] = set()
         for _ in self._blocks(known, confirmed, saved, missing):
@@ -249,21 +289,18 @@ class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
         if self.context.full:
             yield from super().content(cursor)
             return
-        first: list[str] = []
-        second: list[str] = []
+        first: list[_Proof] = []
+        second: list[_Proof] = []
         if cursor and cursor.startswith(_PREFIX):
-            walks = [
-                part.split(",") if part else [] for part in cursor.removeprefix(_PREFIX).split(":")
-            ]
-            if len(walks) == 2 and all(
-                len(walk) <= _MAX_BLOCKS
-                and all(not s or re.fullmatch("[a-f0-9]{32}", s) for s in walk)
-                for walk in walks
-            ):
-                first, second = walks
+            try:
+                first, second = map(_decode, cursor.removeprefix(_PREFIX).split(":"))
+            except ValueError:
+                first, second = [], []
 
         def checkpoint() -> str:
-            return _PREFIX + ",".join(first) + ":" + ",".join(second)
+            return _PREFIX + ":".join(
+                ",".join(p.encode() for p in walk) for walk in (first, second)
+            )
 
         def save_progress() -> Iterator[ContentBatch]:
             if first or second or (cursor and cursor.startswith(_PREFIX)):

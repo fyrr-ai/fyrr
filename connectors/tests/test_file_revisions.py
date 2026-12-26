@@ -263,7 +263,7 @@ def test_resume_past_request_limit(folder):
 
 
 @pytest.mark.parametrize("folder", ["box"], indirect=True)
-@pytest.mark.parametrize("case", ["changed", "mixed", "slow", "blank-only"])
+@pytest.mark.parametrize("case", ["changed", "mixed", "quarantined", "slow", "blank-only"])
 def test_resume_without_indexed_text(folder, case, monkeypatch):
     _, populate, source, known, calls, _ = folder
     count = _http.MAX_PAGES + 1
@@ -312,17 +312,39 @@ def test_resume_without_indexed_text(folder, case, monkeypatch):
         populate(count, version="8", blank=range(2, count), bad=bad[1:])
         sync()
         assert "box:42:1" in known
+    elif case == "quarantined":
+        # A bad replacement keeps the last published text. A blank one
+        # still needs a second read, even in the same checkpoint block.
+        bad = range(1, 9990)
+        prior = {f"box:42:{n}": "old" for n in bad}
+        known.update(prior)
+        known["box:42:9990"] = "old"
+        populate(count, version="8", blank_version="8", blank=range(1, 9991), bad=bad)
+        with pytest.raises(ValueError, match="invalid_page"):
+            sync()
+        sync()
+        assert quarantined == list(prior)
+        assert len(known) == count - 1 and prior.items() <= known.items()
+        assert "box:42:9990" not in known and calls.count(("download", "9990")) == 1
+        sync()
+        assert len(calls) == 11 and quarantined == list(prior)
+        populate(count, version="7", blank_version="8", blank=range(2, 9991), bad=bad[1:])
+        sync()
+        assert known["box:42:1"] != "old"
+        assert quarantined == list(prior)
     elif case == "slow":
-        populate(2600, blank=range(1, 2601))
-        monkeypatch.setattr(_snapshot, "monotonic", lambda: len(calls) * 0.05)
+        # One block alone takes longer than the 75-second worker deadline.
+        populate(600, blank=range(1, 601))
+        monkeypatch.setattr(_snapshot, "monotonic", lambda: len(calls) * 0.2)
         batches = source().content(None)
         batch = next(batches)
-        assert not batch.changes.num_rows and 60 <= len(calls) * 0.05 < 75
+        assert not batch.changes.num_rows and 60 <= len(calls) * 0.2 < 75
         batches.close()
         cursor = batch.cursor
         sync()
-        assert ("download", "1") not in calls
+        assert ("download", "1") not in calls and len(calls) * 0.2 < 75
         # Each walk fits in 75 seconds on its own, but not together.
+        monkeypatch.setattr(_snapshot, "monotonic", lambda: len(calls) * 0.05)
         populate(900, blank=range(1, 901))
         known.update({f"box:42:{n}": "old" for n in range(1, 901)})
         batches = source().content(None)
