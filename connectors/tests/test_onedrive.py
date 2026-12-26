@@ -146,6 +146,8 @@ def test_direct_files(graph):
 
 def test_unusable_files_are_quarantined(graph):
     run, responses, calls = graph
+    good = dict(FILE, id="ok")
+    responses.update({BASE + "/ok": good, BASE + "/ok/content": BODY})
     for change, body in (
         ({"size": 1}, b"\xff"),
         ({"size": 1}, b"a" * (_http.MAX_RESPONSE + 1)),
@@ -156,7 +158,10 @@ def test_unusable_files_are_quarantined(graph):
         calls.clear()
         item = {**FILE, **change}
         responses.update({CHILDREN: {"value": [item]}, ITEM: item, CONTENT: body})
-        [file] = run().documents[0]["body"]["changes"]
+        with pytest.raises(ValueError, match="no_readable_items"):
+            run()
+        responses[CHILDREN]["value"].insert(0, good)
+        [_, file] = run().documents[0]["body"]["changes"]
         assert file["sections"][0]["text"] == "\0"
         assert (CONTENT in calls) == (body is not None) and calls[-1] == ITEM
     # Without the mark, the same version of the file is read.
@@ -184,6 +189,22 @@ def test_reject_incomplete_scan(graph, monkeypatch):
         with pytest.raises(ValueError, match=r"^onedrive_(item|metadata)_invalid$"):
             run()
     assert CONTENT not in calls
+    good = dict(FILE, id="ok")
+    responses.update({BASE + "/ok": good, BASE + "/ok/content": BODY})
+    for invalid in (
+        {"name": "a\\b.txt"},
+        {"name": "a%2fb.txt"},
+        {"name": "bad\x85.txt"},
+        {"name": ""},
+        {"file": None},
+        {"webUrl": "https://example.org/" + "a" * 4096},
+        {"@microsoft.graph.downloadUrl": "https://other.invalid/file"},
+    ):
+        calls.clear()
+        responses[CHILDREN] = {"value": [{**FILE, **invalid}, good]}
+        bad, _ = run().documents[0]["body"]["changes"]
+        assert bad["root_id"] == "onedrive:b!docs:01ABC" and bad["sections"][0]["text"] == "\0"
+        assert calls == [CHILDREN, BASE + "/ok/content", BASE + "/ok"]
     responses[CHILDREN] = {"value": [FILE]}
     after_download: dict
     for after_download in (
@@ -197,6 +218,10 @@ def test_reject_incomplete_scan(graph, monkeypatch):
         responses[ITEM] = {**FILE, **after_download}
         with pytest.raises(ValueError, match=r"^onedrive_(item_invalid|file_changed)$"):
             run("reconcile")
+        responses[CHILDREN]["value"].append(good)
+        bad, other = run().documents[0]["body"]["changes"]
+        assert bad["sections"][0]["text"] == "\0" and other["sections"][0]["text"] != "\0"
+        responses[CHILDREN]["value"].pop()
     responses[ITEM] = FILE
     monkeypatch.setattr("time.sleep", lambda _: None)
     opened = urllib3.HTTPResponse.__init__
@@ -237,7 +262,13 @@ def test_document_extraction(graph, monkeypatch):
         responses.update({CHILDREN: {"value": [item]}, ITEM: item, CONTENT: data})
         calls.clear()
         assert not run().documents and calls == [CHILDREN]
-        [row] = run(scope=scope).documents[0]["body"]["changes"]
+        if expected == "\0":
+            with pytest.raises(ValueError, match="no_readable_items"):
+                run(scope=scope)
+            other = dict(FILE, id="ok")
+            responses.update({BASE + "/ok": other, BASE + "/ok/content": BODY})
+            responses[CHILDREN]["value"].append(other)
+        row = run(scope=scope).documents[0]["body"]["changes"][0]
         assert row["sections"] == [{"text": expected}]
     for name, data in (("blank.txt", b" \n"), ("empty.docx", word(""))):
         item = dict(FILE, name=name, size=len(data))
@@ -276,6 +307,9 @@ def test_anonymous_download_redirect(graph, monkeypatch, tmp_path):
         "http://dl.sharepoint.com/path",
         "https://dl.files.1drv.com\\@other.invalid/path",
         "https://dl.my.microsoftpersonalcontent.com/path",
+        "https://dl.sharepoint.com/../file",
+        "https://dl.sharepoint.com/%2e%2e/file",
+        "https://dl.sharepoint.com/%xx",
     ):
         responses[CONTENT] = target
         with pytest.raises(ValueError, match="invalid_download_redirect"):

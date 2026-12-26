@@ -107,8 +107,14 @@ run permissions sync after the content commit to restore access.
 Each page takes one request. A file download with a redirect and a version check
 takes three. A content sync can continue with the remaining files on the next run.
 Full reads and synchronized access must fit the site, its pages and its library
-in 10,000 requests per pass. When a page or a file changes while the connector reads it,
-the run fails and the next one starts again.
+in 10,000 requests per pass. If a page changes during the read, the run stops
+because the listing no longer confirms which version is published.
+
+**Needs v0.3.0.** If a library file cannot be opened, changes during the read or
+fails extraction, fyrr quarantines it and continues. The next content sync
+retries failed downloads and extraction, even with the same `eTag`. The
+[OneDrive limits](onedrive.md#limits) apply. If no page or file is readable,
+the run fails before deleting anything.
 
 ## Synchronized access
 

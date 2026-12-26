@@ -94,8 +94,15 @@ Set `include_documents = true` under `[sources.scope]` and install the extra
 - A file over 16 MiB or `writer.document_max_bytes` goes into quarantine and is not
   downloaded. So does a file that Microsoft [marked as
   malware](https://learn.microsoft.com/en-us/graph/api/resources/malware?view=graph-rest-1.0).
-- When a file changes while the connector reads it, the run fails and the next one starts
-  again.
+- **Needs v0.3.0.** If a file cannot be opened, changes during the read or fails
+  extraction, fyrr puts it in [quarantine](../architecture.md#terms) and continues.
+  It keeps the last good version and grants no new access. It skips unsafe names
+  without requesting the file. The next content sync retries failed downloads
+  and extraction, even with the same `eTag`. After a full scan, up to 251 failed
+  reads of already indexed versions are retried this way. Use `--full` to retry all.
+- If no matching file is readable, the run fails before deleting anything.
+  An incomplete or conflicting listing, refused credentials, a rate limit or
+  an outage also stops the run.
 
 ## Synchronized access
 
