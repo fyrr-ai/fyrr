@@ -326,11 +326,12 @@ def test_graph_listing_changes(folder, case):
 
     known.update((row["root_id"], row["source_revision"]) for row in sync())
     if case == "facets":
-        for facet in ("folder", "package", "remoteItem", "deleted"):
-            items["2"][facet] = {}
-            with pytest.raises(ValueError, match="onedrive_item_invalid"):
-                sync()
-            del items["2"][facet]
+        items["2"]["folder"] = {}
+        with pytest.raises(ValueError, match="onedrive_item_invalid"):
+            sync()
+        items["2"]["file"] = None
+        [gone] = sync()
+        assert gone["op"] == "delete" and gone["root_id"].endswith(":2")
     elif case == "names":
         names = ["invoice%2F2024.txt", "　議事録.txt"]
         for key, name in enumerate(names, 1):
@@ -354,7 +355,8 @@ def test_graph_unreadable_listing(folder):
     assert len(rows) == 2 and all(r["sections"][0]["text"] == "\0" for r in rows)
     assert ("download", "1") not in calls
     with pytest.raises(ValueError, match="http_failure"):
-        next(batches)
+        for batch in batches:
+            assert not batch.changes.num_rows
     with pytest.raises(ValueError, match="http_failure"):
         list(source().listing(None))
     items["1"]["name"] = "Čtení 東京.md"
@@ -362,6 +364,29 @@ def test_graph_unreadable_listing(folder):
     items["2"]["id"] = "1"
     with pytest.raises(ValueError, match="invalid_snapshot"):
         list(source().content(None))
+
+
+@pytest.mark.parametrize("folder", ["onedrive", "sharepoint"], indirect=True)
+def test_graph_retries_fully_flushed_quarantine(folder, monkeypatch):
+    _, populate, source, known, calls, denied = folder
+    populate(1)
+    [old] = next(source().content(None)).changes.to_pylist()
+    known[old["root_id"]] = old["source_revision"]
+    # Neither the replacement nor the new file has a published listing stamp.
+    populate(2, version="new")
+    denied.update({("1", 404), ("2", 404)})
+    monkeypatch.setattr(_snapshot, "BATCH_SECONDS", 0)
+    cursor = None
+    rows = []
+    with pytest.raises(ValueError, match="http_failure"):
+        for batch in source().content(None):
+            cursor = batch.cursor
+            rows.extend(batch.changes.to_pylist())
+    assert len(rows) == 2 and all(r["source_revision"].startswith("invalid:") for r in rows)
+    denied.clear()
+    rows = [r for batch in source().content(cursor) for r in batch.changes.to_pylist()]
+    assert len(rows) == 2 and all(r["sections"][0]["text"] != "\0" for r in rows)
+    assert [c for c in calls if isinstance(c, tuple)] == [("download", "1"), ("download", "2")]
 
 
 @pytest.mark.parametrize("folder", ["onedrive", "sharepoint"], indirect=True)

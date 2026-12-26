@@ -103,10 +103,10 @@ def test_direct_files(graph):
     run, responses, calls = graph
     responses[CHILDREN] = {
         "value": [
-            {"folder": {}, "name": "subfolder.txt"},
-            {"package": {}},
-            {"remoteItem": {}},
-            {"deleted": {}},
+            {"folder": {}, "file": None, "name": "subfolder.txt"},
+            {**FILE, "package": {}},
+            {**FILE, "remoteItem": {}},
+            {**FILE, "deleted": {}},
             {**FILE, "name": "notes.txt.pdf"},
             {**FILE, "@microsoft.graph.downloadUrl": "https://other.invalid/file"},
         ]

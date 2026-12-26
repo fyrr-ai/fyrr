@@ -58,7 +58,7 @@ def _identity(item, scope: Scope) -> str | None:
     if isinstance(item, dict):
         for facet in ("remoteItem", "deleted", "folder", "package"):
             if isinstance(item.get(facet), dict):
-                if "file" in item:
+                if facet == "folder" and item.get("file") is not None:
                     raise ItemError("onedrive_item_invalid")
                 if "error" not in item:
                     return None
@@ -213,9 +213,9 @@ class GraphFiles(
                 saved = self._retry | self._failed
                 yield replace(batch, cursor=save(saved))
         except ValueError as error:
-            # A timed flush can already cover the entire unreadable folder.
+            # A full or timed batch can cover the entire unreadable folder.
             # Retry it from the start instead of resuming past the last failure.
-            if error is self._failure and saved and cursor and cursor.startswith(_PREFIX):
+            if error is self._failure and cursor and cursor.startswith(_PREFIX):
                 cursor = None
                 yield ContentBatch(changes=document_changes([]), cursor=save(saved))
             raise
