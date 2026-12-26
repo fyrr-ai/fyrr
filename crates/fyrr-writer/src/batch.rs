@@ -66,6 +66,9 @@ pub(crate) struct KindStats {
     #[serde(default)]
     pub members_complete: bool,
     pub listed_root_ids: u64,
+    /// Worker-only count for the latest listing, if this run saw part zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing_from_start: Option<u64>,
     /// Whether the last listing part was final and complete.
     pub listing_complete: bool,
     /// Whether the last batch moved the cursor.
@@ -248,8 +251,15 @@ impl BatchChecker {
                             .ok_or("a listing part number overflows u32")?;
                     Some((at.0, next))
                 };
+                let count = listing.root_ids.len() as u64;
+                if self.listing.is_none() {
+                    self.stats.listing_from_start = (listing.part == 0).then_some(0);
+                }
+                if let Some(total) = &mut self.stats.listing_from_start {
+                    *total += count;
+                }
                 self.listing = next_listing;
-                self.stats.listed_root_ids += listing.root_ids.len() as u64;
+                self.stats.listed_root_ids += count;
                 self.stats.listing_complete = listing.last && listing.complete;
             }
         }

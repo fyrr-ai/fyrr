@@ -251,15 +251,19 @@ worker process of its own (`fyrr writer __worker` in the process list).
 
 **On a terminal (needs v0.3.0),** each source gets one line, for example
 `notes: 3 found, 2 new or updated, 0 quarantined.`
-Pipe the output or add `--json` (needs v0.3.0) for one JSON line per source.
+Pipe the output or add `--json` (needs v0.3.0) for one JSON line per worker report.
+A worker that times out before reporting produces no JSON line.
 A dry run keeps its own report and does not take `--json`.
 
-- **Found** counts what the connector listed in scope (`listed_root_ids`). Only a
-  complete listing gives a total. A run that reads only changes omits it.
+- **Found** counts the items in the connector's last listing of the scope. Only a
+  complete listing read from the start in this run gives a total. A run that reads
+  only changes omits it. In JSON, `listed_root_ids` counts all IDs listed during
+  the run, including repeats.
 - **New or updated** counts the additions and updates the connector sent this run
   (`upserts`), including any later quarantined. **Quarantined** counts changes the
   writer set aside. After a commit, check [`writer status --sources`](#status) for
   the number of published documents.
+- **Marked for deletion** means removal from the fyrr index. The source file stays in place.
 
 An unchanged file or a scan without text can be listed without an update.
 For a scan, add a text layer with OCR and sync again.

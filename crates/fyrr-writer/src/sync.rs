@@ -235,7 +235,11 @@ impl PreparedReport {
             } else if let Some(stats) = &kind.stats {
                 match kind.kind {
                     SyncKind::Reconcile if stats.listing_complete && !worker_failed => {
-                        parts.insert(0, format!("{} found", stats.listed_root_ids));
+                        if let Some(total) = stats.listing_from_start {
+                            parts.insert(0, format!("{total} found"));
+                        } else {
+                            parts.push("listing resumed".to_owned());
+                        }
                     }
                     SyncKind::Reconcile => parts.push("listing incomplete".to_owned()),
                     SyncKind::Content => {
@@ -299,6 +303,9 @@ impl PreparedReport {
             paid_calls: u64,
         }
         for kind in self.kinds.iter_mut().flatten() {
+            if let Some(stats) = &mut kind.stats {
+                stats.listing_from_start = None;
+            }
             kind.last_read_at = None;
             kind.cause = None;
             kind.reason = ProviderReason::Other;
@@ -798,7 +805,9 @@ fn provider_hint(
         Some(format!(
             "For source {id}, check that each folder in scope.paths exists and the writer can read it and its files."
         ))
-    } else if listing.is_some_and(|stats| stats.listing_complete && stats.listed_root_ids == 0) {
+    } else if listing
+        .is_some_and(|stats| stats.listing_complete && stats.listing_from_start == Some(0))
+    {
         Some(format!(
             "Source {id} matched no files, so check scope.paths, scope.include and scope.exclude."
         ))
@@ -1344,7 +1353,7 @@ mod report_tests {
     }
 
     #[test]
-    fn prepared_outcome_reports_failed_true_on_nonzero_worker_exit() {
+    fn prepared_outcome_reports_listing_totals_and_worker_failures() {
         use std::os::unix::process::ExitStatusExt;
         let config = fyrr_core::config::parse(
             "[namespace]\nname='test'\n[storage]\nuri='file:///unused'\n\
@@ -1352,18 +1361,46 @@ mod report_tests {
         )
         .unwrap()
         .config;
-        let payload = serde_json::to_vec(&json!({
-            "kinds": [{
-                "kind": "reconcile",
-                "stats": KindStats { listing_complete: true, ..KindStats::default() },
-                "cache_hits": 0,
-                "cache_misses": 0,
-                "paid_calls": 0,
-                "provider_calls": 0,
-                "reserved_microusd": 0
-            }]
-        }))
-        .unwrap();
+        let limits = Limits::for_source(&config, &config.sources[0]);
+        let check = |parts: &[(u32, bool, &[&str])], listed: u64, expected: &str| {
+            let mut checker =
+                BatchChecker::new("fixture", SyncKind::Reconcile, limits, Some("0".into()));
+            for (i, (part, last, roots)) in parts.iter().enumerate() {
+                let header = json!({
+                    "schema_version":"1.0", "source_id":"fixture", "kind":"reconcile",
+                    "cursor":{"start":i.to_string(), "end":(i+1).to_string()},
+                    "body":{"type":"listing", "listing_id":"l", "part":part,
+                            "last":last, "complete":last, "root_ids":roots}
+                });
+                checker.check_prepared(&header.to_string(), None).unwrap();
+            }
+            let kind = KindOutcome::read(SyncKind::Reconcile, checker.stats);
+            let payload = serde_json::to_vec(&json!({"kinds":[kind]})).unwrap();
+            let report = prepared_report("fixture", &payload).unwrap();
+            assert_eq!(report.summary(false), expected);
+            assert_eq!(
+                value(report.printed())["kinds"][0]["stats"],
+                json!(KindStats {
+                    batches: parts.len() as u64,
+                    listed_root_ids: listed,
+                    listing_complete: true,
+                    cursor_advanced: true,
+                    ..KindStats::default()
+                })
+            );
+            payload
+        };
+        check(&[(1, true, &["c"])], 1, "fixture: listing resumed.");
+        check(
+            &[
+                (0, true, &["a", "b", "c"]),
+                (0, false, &["a", "b"]),
+                (1, true, &["c"]),
+            ],
+            6,
+            "fixture: 3 found.",
+        );
+        let payload = check(&[(0, true, &[])], 0, "fixture: 0 found.");
         let ok = Outcome::Exited {
             status: std::process::ExitStatus::from_raw(0),
             result: payload.clone(),
