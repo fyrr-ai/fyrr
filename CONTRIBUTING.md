@@ -637,6 +637,17 @@ platform's manifest. Bare binaries use the host ABI; their measured runtime
 requirements are recorded in the same manifest (see
 [downloadable binaries](docs/deployment.md#downloadable-binaries)).
 
+With images, `scripts/release` writes two listings for the same full image.
+After GHCR has both architectures, the tag workflow submits `server.json`
+to the MCP Registry using GitHub OIDC. A registry failure leaves the release
+intact. Rerunning the job skips an identical listing.
+Use the release's `catalog.yaml` to test `search` and `fetch` in Docker Desktop.
+It keeps one container running so indexing can finish between calls.
+The submission file `server.yaml` pins the source commit.
+[Docker's archived generator](https://github.com/docker/mcp-registry/blob/main/CONTRIBUTING.md)
+drops `longLived`. Before submitting, confirm Docker's submission process
+and check that the generated catalog sets `registry.fyrr.longLived` to `true`.
+
 Each platform packages its full binary in a `fyrr` wheel for glibc 2.34 or
 newer, including when you pass `--no-packages`. The wheel takes its version
 from the workspace and pins `fyrr-connectors` to the version in

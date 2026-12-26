@@ -97,7 +97,9 @@ case "$1" in
     source="$FAKE_BINARIES/${4##*/packaged-}"
     [[ "$FAKE_COPY" != differs ]] || source=/dev/null
     cp "$source" "$4" ;;
-  image) exit 1 ;;
+  image)
+    [[ "$*" == *io.modelcontextprotocol.server.name* ]] || exit 1
+    echo io.github.fyrr-ai/fyrr ;;
 esac
 """
 
@@ -107,6 +109,7 @@ def images(tmp_path, copy, create="succeeds"):
     the wheel build, which fails, with a recording Docker substitute."""
     root = tmp_path / "repo"
     (root / "scripts").mkdir(parents=True)
+    (root / "server.json").write_bytes((REPO / "server.json").read_bytes())
     for name in ("images", "lib.sh", "pins.env"):
         (root / "scripts" / name).write_bytes((REPO / "scripts" / name).read_bytes())
     (root / "scripts/check-chart").write_text("#!/bin/sh\n")

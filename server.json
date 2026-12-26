@@ -1,0 +1,41 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.fyrr-ai/fyrr",
+  "title": "fyrr",
+  "description": "Search and fetch documents from one local folder offline, with read-only access.",
+  "repository": {
+    "url": "https://github.com/fyrr-ai/fyrr",
+    "source": "github"
+  },
+  "version": "0.3.0",
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/fyrr-ai/fyrr:0.3.0",
+      "transport": { "type": "stdio" },
+      "runtimeHint": "docker",
+      "runtimeArguments": [
+        { "type": "positional", "value": "--rm" },
+        { "type": "positional", "value": "-i" },
+        { "type": "named", "name": "--network", "value": "none" },
+        {
+          "type": "named",
+          "name": "--mount",
+          "value": "type=bind,src={folder},dst=/data,readonly",
+          "isRequired": true,
+          "variables": {
+            "folder": {
+              "description": "Absolute path to the folder to search. It must be readable by container UID 10001.",
+              "format": "filepath",
+              "isRequired": true
+            }
+          }
+        }
+      ],
+      "packageArguments": [
+        { "type": "positional", "value": "mcp" },
+        { "type": "positional", "value": "/data" }
+      ]
+    }
+  ]
+}
