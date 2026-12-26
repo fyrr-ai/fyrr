@@ -142,3 +142,7 @@ With `include_subfolders = true` (needs v0.3.0), a denial for one file or
 subfolder leaves that person's other files visible. If Dropbox gives a reader
 [traversal rights only](https://docs.dropboxapi.com/dropbox-api/docs/file-access),
 fyrr checks their access to folders below it and skips files directly inside it.
+The main account and the reader must see the same subfolder ID at the same path.
+If either listing omits `sharing_info`, `no_access` or `traverse_only`, or returns
+`null` for `sharing_info`, the reader gets no access through that subfolder.
+The main account still lists it so a missing flag cannot look like a deletion.

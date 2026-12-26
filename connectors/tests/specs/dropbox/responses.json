@@ -1,0 +1,109 @@
+{
+  "source": "https://raw.githubusercontent.com/dropbox/dropbox-api-spec/c6becae09b3a1ef7ffee71f9fe360550c0f2a591/files.stone",
+  "aliases": "https://raw.githubusercontent.com/dropbox/dropbox-api-spec/c6becae09b3a1ef7ffee71f9fe360550c0f2a591/common.stone",
+  "fetched": "2026-12-26",
+  "license": "MIT (see LICENSE)",
+  "description": "Stone response fields read or served here, transcribed to JSON Schema. T? permits omission and null. Defaults permit omission. Only list entries carry a Metadata union tag. The error slice covers path/not_found inside the HTTP 409 envelope.",
+  "operations": {
+    "POST /2/files/list_folder": "ListFolderResult",
+    "POST /2/files/list_folder/continue": "ListFolderResult",
+    "POST /2/files/download": "FileMetadata"
+  },
+  "components": {
+    "schemas": {
+      "ListFolderResult": {
+        "type": "object",
+        "required": ["entries", "cursor", "has_more"],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "required": [".tag"],
+              "oneOf": [
+                {"$ref": "#/components/schemas/FileMetadata"},
+                {"$ref": "#/components/schemas/FolderMetadata"}
+              ]
+            }
+          },
+          "cursor": {"type": "string", "minLength": 1},
+          "has_more": {"type": "boolean"}
+        }
+      },
+      "FolderMetadata": {
+        "type": "object",
+        "required": [".tag", "name", "id"],
+        "properties": {
+          ".tag": {"const": "folder"},
+          "name": {"type": "string"},
+          "id": {"type": "string", "minLength": 1},
+          "path_lower": {"type": ["string", "null"]},
+          "sharing_info": {
+            "type": ["object", "null"],
+            "required": ["read_only"],
+            "properties": {
+              "read_only": {"type": "boolean"},
+              "traverse_only": {"type": "boolean", "default": false},
+              "no_access": {"type": "boolean", "default": false}
+            }
+          }
+        }
+      },
+      "FileMetadata": {
+        "type": "object",
+        "if": {"required": ["is_downloadable"], "properties": {"is_downloadable": {"const": false}}},
+        "then": {"required": ["export_info"], "properties": {"export_info": {"type": "object"}}},
+        "required": ["name", "id", "client_modified", "server_modified", "rev", "size"],
+        "properties": {
+          ".tag": {"const": "file"},
+          "name": {"type": "string"},
+          "id": {"type": "string", "minLength": 1},
+          "client_modified": {"$ref": "#/components/schemas/DropboxTimestamp"},
+          "server_modified": {"$ref": "#/components/schemas/DropboxTimestamp"},
+          "rev": {"type": "string", "minLength": 9, "pattern": "^[0-9a-f]+$"},
+          "size": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+          "path_lower": {"type": ["string", "null"]},
+          "path_display": {"type": ["string", "null"]},
+          "symlink_info": {
+            "type": ["object", "null"],
+            "required": ["target"],
+            "properties": {"target": {"type": "string"}}
+          },
+          "sharing_info": {
+            "type": ["object", "null"],
+            "required": ["read_only", "parent_shared_folder_id"],
+            "properties": {
+              "read_only": {"type": "boolean"},
+              "parent_shared_folder_id": {"type": "string", "pattern": "^[-_0-9a-zA-Z:]+$"}
+            }
+          },
+          "is_downloadable": {"type": "boolean", "default": true},
+          "export_info": {
+            "type": ["object", "null"],
+            "properties": {
+              "export_as": {"type": ["string", "null"]},
+              "export_options": {"type": ["array", "null"], "items": {"type": "string"}}
+            }
+          },
+          "content_hash": {"type": ["string", "null"], "minLength": 64, "maxLength": 64}
+        }
+      },
+      "DropboxTimestamp": {
+        "type": "string",
+        "format": "dropbox-timestamp",
+        "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+      },
+      "PathNotFound": {
+        "type": "object",
+        "required": [".tag", "path"],
+        "properties": {
+          ".tag": {"const": "path"},
+          "path": {
+            "type": "object",
+            "required": [".tag"],
+            "properties": {".tag": {"const": "not_found"}}
+          }
+        }
+      }
+    }
+  }
+}

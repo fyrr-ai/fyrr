@@ -3,13 +3,18 @@
 import json
 import sys
 from dataclasses import asdict
+from datetime import datetime
+from hashlib import sha256
 from itertools import product
+from pathlib import Path
 
 import pytest
+import requests
 from documents import pdf, word
 from fake_http import JsonHandler, Serving
 from file_scans import check_quarantine, only_quarantined
 from file_scans import scan as file_scan
+from jsonschema import Draft7Validator, FormatChecker, validators
 
 from fyrr_connectors import _http, runtime, testkit
 from fyrr_connectors.config import ConfigError
@@ -23,7 +28,18 @@ BODY = "Žluťoučký 🦊".encode()
 
 
 def file(name, **fields):
-    return {".tag": "file", "name": name, "path_lower": f"{FOLDER}/{name}".lower(), **fields}
+    return {
+        ".tag": "file",
+        "name": name,
+        "path_lower": f"{FOLDER}/{name}".lower(),
+        "client_modified": "2026-03-01T10:00:00Z",
+        "server_modified": "2026-03-01T10:00:05Z",
+        **fields,
+    }
+
+
+def metadata(entry):
+    return {k: v for k, v in entry.items() if k != ".tag"}
 
 
 def _serve():
@@ -31,10 +47,14 @@ def _serve():
     entry = file("Úvod.MD", id="id:a_B-1", rev="0123456789abc", size=len(BODY))
     first = {
         "entries": [
-            {".tag": "folder", "name": "folder.txt"},
-            file("ignore.jpg"),
-            file("export.md", is_downloadable=False),
-            file("link.txt", symlink_info={"target": "../private.txt"}),
+            folder(FOLDER + "/folder.txt", "folder"),
+            sibling("ignore", "ignore.jpg"),
+            dict(
+                sibling("export", "export.md"),
+                is_downloadable=False,
+                export_info={"export_as": "pdf"},
+            ),
+            dict(sibling("link", "link.txt"), symlink_info={"target": "../private.txt"}),
         ],
         "cursor": "c+/=",
         "has_more": True,
@@ -58,14 +78,15 @@ def _serve():
                 identity = calls[-1][1]["path"]
                 if identity != entry["id"]:
                     other = next(row for row in last["entries"] if row["id"] == identity)
-                    return self.send_json(200, BODY, {"Dropbox-API-Result": json.dumps(other)})
-                metadata = {**entry, **download["metadata"]}
-                metadata.pop(".tag", None)
+                    return self.send_json(
+                        200, BODY, {"Dropbox-API-Result": json.dumps(metadata(other))}
+                    )
+                result = {**metadata(entry), **download["metadata"]}
                 return self.send_json(
                     download["status"],
                     download["data"],
                     {
-                        "Dropbox-API-Result": download.get("result", json.dumps(metadata)),
+                        "Dropbox-API-Result": download.get("result", json.dumps(result)),
                         "Location": "/leak",
                     },
                 )
@@ -101,6 +122,78 @@ def dropbox(monkeypatch):
             ).documents[-1]["body"]
 
         yield run, entry, last, download, calls, settings
+
+
+def closed_schema(obj):
+    if "properties" in obj and "type" in obj:
+        obj["additionalProperties"] = False
+    return obj
+
+
+SPEC = json.loads(
+    (Path(__file__).parent / "specs/dropbox/responses.json").read_text(),
+    object_hook=closed_schema,
+)
+SCHEMAS = SPEC["components"]["schemas"]
+FORMATS = FormatChecker()
+
+
+@FORMATS.checks("dropbox-timestamp", raises=ValueError)
+def timestamp(value):
+    return not isinstance(value, str) or datetime.fromisoformat(value).tzinfo is not None
+
+
+# Stone UInt64 excludes integral floats, just like the connector's size check.
+StrictValidator = validators.extend(
+    Draft7Validator,
+    type_checker=Draft7Validator.TYPE_CHECKER.redefine(
+        "integer", lambda _, value: type(value) is int
+    ),
+)
+VALIDATOR = StrictValidator(SPEC, format_checker=FORMATS)
+
+
+def validate(path, value):
+    name = SPEC["operations"]["POST " + path]
+    if path == DOWNLOAD:
+        assert ".tag" not in value
+    VALIDATOR.evolve(schema=SCHEMAS[name]).validate(value)
+
+
+def test_simulated_answers(dropbox, monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "scripts"))
+    from live_simulated import dropbox as simulated
+
+    def check(url, token, folder_path, *, revoke=None):
+        headers = {"Authorization": f"Bearer {token}"}
+        args = {"path": folder_path, "recursive": False}
+        path = LIST
+        while True:
+            response = requests.post(url + path, json=args, headers=headers, timeout=5)
+            assert response.status_code == 200
+            listing = response.json()
+            validate(path, listing)
+            if not listing["has_more"]:
+                break
+            assert path == LIST
+            path, args = LIST + "/continue", {"cursor": listing["cursor"]}
+        [item] = listing["entries"]
+        download = {**headers, "Dropbox-API-Arg": json.dumps({"path": item["id"]})}
+        response = requests.post(url + DOWNLOAD, headers=download, timeout=5)
+        assert response.status_code == 200
+        result = json.loads(response.headers["Dropbox-API-Result"])
+        validate(DOWNLOAD, result)
+        assert result == metadata(item) and len(response.content) == result["size"]
+        if revoke:
+            revoke()
+            for route, auth, body in ((LIST, headers, args), (DOWNLOAD, download, None)):
+                denied = requests.post(url + route, headers=auth, json=body, timeout=5)
+                assert denied.status_code == 409
+                VALIDATOR.evolve(schema=SCHEMAS["PathNotFound"]).validate(denied.json()["error"])
+
+    with simulated.fixture(tmp_path, "東京") as (settings, scope, env, _, revoke, _):
+        check(settings["api_endpoint"], env[simulated.ALICE], scope["folder_path"], revoke=revoke)
+    check(dropbox[-1]["api_endpoint"], "synthetic", FOLDER)
 
 
 def test_direct_files_and_rename(dropbox):
@@ -386,7 +479,7 @@ def test_reader_revisions(monkeypatch):
                     return self.send_json(403, {})
                 return self.send_json(200, {"entries": [], "cursor": "b", "has_more": False})
             assert self.path == DOWNLOAD
-            self.send_json(200, data, {"Dropbox-API-Result": json.dumps(entry)})
+            self.send_json(200, data, {"Dropbox-API-Result": json.dumps(metadata(entry))})
 
     with Serving(Handler) as server:
         source = {
@@ -451,6 +544,7 @@ def folder(path, identity, **extra):
         "name": path.rsplit("/", 1)[1],
         "id": "id:" + identity,
         "path_lower": path.lower(),
+        "sharing_info": {"read_only": True, "no_access": False, "traverse_only": False},
         **extra,
     }
 
@@ -503,7 +597,9 @@ def tree(monkeypatch):
             if value is None:
                 return self.send_json(400, {})
             if self.path == DOWNLOAD:
-                return self.send_json(200, BODY, {"Dropbox-API-Result": json.dumps(value)})
+                return self.send_json(
+                    200, BODY, {"Dropbox-API-Result": json.dumps(metadata(value))}
+                )
             self.send_json(200, value)
 
     with Serving(Handler) as server:
@@ -520,6 +616,89 @@ def tree(monkeypatch):
             )
 
         yield source, scope, known, pages, downloads, personal, calls
+
+
+def variants(schema, obj, prefix=""):
+    fields = schema["properties"]
+    assert fields.keys() - {".tag"} == obj.keys() - {".tag"}
+    for key, field in fields.items():
+        # The Metadata union requires a tag. A download returns the bare struct.
+        if key == ".tag":
+            continue
+        if key not in schema.get("required", []):
+            yield prefix + key, obj, key, False
+        if "null" in field.get("type", []):
+            yield prefix + key, obj, key, True
+        if "properties" in field and obj[key] is not None:
+            yield from variants(field, obj[key], prefix + key + ".")
+
+
+def test_optional_fields(tree, monkeypatch, subtests):
+    source, _, known, pages, downloads, _, calls = tree
+    pages[FOLDER]["entries"][0]["is_downloadable"] = True
+    child = pages[CHILD]["entries"][0]
+    entry = pages[LEAF]["entries"][0]
+    entry.update(
+        path_display=LEAF + "/" + entry["name"],
+        sharing_info={"read_only": True, "parent_shared_folder_id": "123"},
+        symlink_info=None,
+        is_downloadable=True,
+        export_info={"export_as": "pdf", "export_options": ["pdf"]},
+        content_hash=sha256(sha256(BODY).digest()).hexdigest(),
+    )
+    result = downloads["id:leaf"] = metadata(entry)
+    for listing in pages.values():
+        validate(LIST, listing)
+    validate(DOWNLOAD, result)
+
+    def grants():
+        return {
+            doc.root_id: doc.readers for doc in next(source(sync=True).permissions(None)).documents
+        }
+
+    reader = ("usr:profile:docs:reader",)
+    for target, schema, item in (
+        ("folder", "FolderMetadata", child),
+        ("file", "FileMetadata", entry),
+        ("download", "FileMetadata", result),
+    ):
+        for field, obj, key, null in variants(SCHEMAS[schema], item):
+            with (
+                subtests.test(target=target, field=field, null=null),
+                monkeypatch.context() as patch,
+            ):
+                known.clear()
+                if null:
+                    patch.setitem(obj, key, None)
+                else:
+                    patch.delitem(obj, key)
+                if target == "download":
+                    validate(DOWNLOAD, result)
+                else:
+                    validate(LIST, page(item))
+                if key == "path_lower" and target != "download":
+                    # An unmounted entry cannot prove scope. Never infer a deletion
+                    # or start granting access from an incomplete primary listing.
+                    for scan in ("content", "permissions", "listing"):
+                        with pytest.raises(ValueError, match="dropbox_entry_invalid"):
+                            list(getattr(source(sync=True), scan)(None))
+                    continue
+                [batch] = source(sync=True).content(None)
+                direct, leaf = batch.changes.to_pylist()
+                known.update((row["root_id"], row["source_revision"]) for row in (direct, leaf))
+                if key == "path_lower":
+                    # A move during download could change who can see this file.
+                    assert leaf["source_revision"].startswith("invalid:")
+                    assert leaf["sections"][0]["text"] == "\0"
+                else:
+                    assert leaf["sections"][0]["text"] == "Čtení.md\n\n" + BODY.decode()
+                uncertain = target == "folder" and field.startswith("sharing_info")
+                assert grants() == {
+                    "dropbox:id:direct": reader,
+                    "dropbox:id:leaf": () if uncertain or key == "path_lower" else reader,
+                }
+                if uncertain:
+                    assert ("personal", LEAF) not in calls
 
 
 def test_tree_moves_and_incomplete_walk(tree):
@@ -678,11 +857,17 @@ def test_tree_readers(tree):
     personal.clear()
     personal[FOLDER] = page(
         pages[FOLDER]["entries"][0],
-        folder(CHILD, "child", sharing_info={"traverse_only": True}),
+        folder(
+            CHILD,
+            "child",
+            sharing_info={"read_only": True, "traverse_only": True, "no_access": False},
+        ),
     )
     # A reader's private folders are outside the primary tree.
     for extra in (
-        folder(FOLDER + "/plans%2F2026", "denied", sharing_info={"no_access": True}),
+        folder(
+            FOLDER + "/plans%2F2026", "denied", sharing_info={"read_only": True, "no_access": True}
+        ),
         folder(FOLDER + "/Old stuff ", "space"),
         folder(FOLDER + "/100%25", "percent"),
         folder(FOLDER + "/İK", "other", path_lower=FOLDER.lower() + "/ik"),
@@ -691,12 +876,29 @@ def test_tree_readers(tree):
         assert grants() == dict.fromkeys(known, reader)
         assert ("personal", FOLDER + "/" + extra["name"]) not in calls
         personal[FOLDER]["entries"].pop()
-    personal[CHILD] = page(folder(LEAF, "manuals", sharing_info={"no_access": True}))
+    personal[CHILD] = page(
+        folder(LEAF, "manuals", sharing_info={"read_only": True, "no_access": True})
+    )
     assert grants() == direct and ("personal", LEAF) not in calls
-    personal[CHILD] = page(folder(LEAF, "manuals", sharing_info={"traverse_only": True}))
+    personal[CHILD] = page(
+        folder(
+            LEAF,
+            "manuals",
+            sharing_info={"read_only": True, "traverse_only": True, "no_access": False},
+        )
+    )
     assert grants() == direct
+    for incomplete in (
+        folder(LEAF, "different"),
+        folder(LEAF, "manuals", sharing_info={"read_only": True, "no_access": False}),
+        folder(LEAF, "manuals", sharing_info={"read_only": True, "traverse_only": False}),
+    ):
+        complete = page(folder(LEAF, "manuals"))
+        for primary, reader_view in ((complete, page(incomplete)), (page(incomplete), complete)):
+            pages[CHILD], personal[CHILD] = primary, reader_view
+            assert grants() == direct and ("personal", LEAF) not in calls
     for flag in ("no_access", "traverse_only"):
-        pages[CHILD] = page(folder(LEAF, "manuals", sharing_info={flag: True}))
+        pages[CHILD] = page(folder(LEAF, "manuals", sharing_info={"read_only": True, flag: True}))
         with pytest.raises(ValueError, match="dropbox_folder_unreadable"):
             next(source(sync=True).permissions(None))
 
