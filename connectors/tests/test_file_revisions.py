@@ -43,7 +43,8 @@ def folder(request, monkeypatch):
         *,
         blank=(),
         bad=(),
-        blank_version="9",
+        blocked=0,
+        other_version="9",
         local=False,
     ):
         invalid.clear()
@@ -54,7 +55,7 @@ def folder(request, monkeypatch):
         for n in range(1, count + 1):
             key = str(n)
             title = name if n == 1 else f"{n}.txt"
-            tag = version if n == 1 else blank_version if key in blanks else "9"
+            tag = version if n == 1 else other_version
             if provider == "box":
                 item = dict(BOX, id=key, name=title, file_version={"id": tag}, size=1)
             elif provider == "dropbox":
@@ -68,6 +69,8 @@ def folder(request, monkeypatch):
                     eTag=tag,
                     webUrl=link if n == 1 else URL + f"/{n}",
                 )
+                if n <= blocked:
+                    item.update({"malware": {}} if n % 2 else {"size": 20 << 20})
             if local and provider != "dropbox":
                 item["modified_at" if provider == "box" else "lastModifiedDateTime"] = offset
             items[key] = item
@@ -124,6 +127,8 @@ def folder(request, monkeypatch):
 
         def download(self, key, headers=None):
             calls.append(("download", key))
+            if key in denied:
+                return self.send_json(400, {})
             if self.headers["Authorization"] in denied:
                 return self.send_json(403, {})
             body = b"\xff" if key in invalid else b" " if key in blanks else b"x"
@@ -262,10 +267,14 @@ def test_resume_past_request_limit(folder):
         assert calls.count("/2.0/folders/42/items") == 20
 
 
-@pytest.mark.parametrize("folder", ["box"], indirect=True)
-@pytest.mark.parametrize("case", ["changed", "mixed", "quarantined", "slow", "blank-only"])
+@pytest.mark.parametrize(
+    ("folder", "case"),
+    [("box", case) for case in ("changed", "mixed", "quarantined", "slow", "blank-only", "full")]
+    + [("onedrive", "blocked"), ("sharepoint", "blocked"), ("onedrive", "refused")],
+    indirect=["folder"],
+)
 def test_resume_without_indexed_text(folder, case, monkeypatch):
-    _, populate, source, known, calls, _ = folder
+    provider, populate, source, known, calls, denied = folder
     count = _http.MAX_PAGES + 1
     cursor = None
     quarantined = []
@@ -281,16 +290,49 @@ def test_resume_without_indexed_text(folder, case, monkeypatch):
                     del known[root]
                 elif row["source_revision"].startswith("invalid:"):
                     quarantined.append(root)
-                else:
+                elif case != "refused" or not root.endswith(":5"):
+                    # A writer-side embedding refusal leaves no durable revision.
                     known[root] = row["source_revision"]
 
-    if case == "changed":
+    if case == "blocked":
+        populate(count, blocked=count - 1)
+        with pytest.raises(ValueError, match="invalid_page"):
+            sync()
+        assert len(calls) == _http.MAX_PAGES and not known
+        sync()
+        assert len(quarantined) == len(set(quarantined)) == count - 1
+        assert len(known) == 1 and ("download", str(count)) in calls
+        sync()
+        assert len(calls) == 11 + 3 * (provider == "sharepoint")
+    elif case == "full":
+        populate(257)
+        sync()
+        prior = range(1, 257)
+        populate(257, version="8", other_version="8", bad=prior)
+        denied.add("257")
+        with pytest.raises(ValueError, match="http_failure"):
+            sync()
+        assert len(quarantined) == 256
+        denied.clear()
+        sync()
+        assert len(quarantined) == 256
+        assert [c for c in calls if isinstance(c, tuple)] == [("download", "257")]
+    elif case == "refused":
+        # The fifth file is readable but never appears in the revision view.
+        populate(6001, blank=set(range(1, 6001)) - {5})
+        with pytest.raises(ValueError, match="invalid_page"):
+            sync()
+        sync()
+        assert set(known) == {"onedrive:b!docs:6001"}
+        sync()
+        assert [c for c in calls if isinstance(c, tuple)] == [("download", "5")]
+    elif case == "changed":
         # The first run's pending documents all turn blank before commit.
         populate(count)
         with pytest.raises(ValueError, match="invalid_page"):
             sync()
         pending = len(known)
-        populate(count, version="8", blank_version="8", blank=range(1, pending + 1))
+        populate(count, version="8", other_version="8", blank=range(1, pending + 1))
         for _ in range(2):
             with pytest.raises(ValueError, match="invalid_page"):
                 sync()
@@ -298,7 +340,7 @@ def test_resume_without_indexed_text(folder, case, monkeypatch):
         sync()
         assert len(known) == count - pending and "box:42:1" not in known
         assert calls.count("/2.0/folders/42/items") == 22
-        populate(count, version="7", blank_version="8", blank=range(2, pending + 1))
+        populate(count, version="7", other_version="8", blank=range(2, pending + 1))
         sync()
         assert "box:42:1" in known
     elif case == "mixed":
@@ -319,7 +361,7 @@ def test_resume_without_indexed_text(folder, case, monkeypatch):
         prior = {f"box:42:{n}": "old" for n in bad}
         known.update(prior)
         known["box:42:9990"] = "old"
-        populate(count, version="8", blank_version="8", blank=range(1, 9991), bad=bad)
+        populate(count, version="8", other_version="8", blank=range(1, 9991), bad=bad)
         with pytest.raises(ValueError, match="invalid_page"):
             sync()
         sync()
@@ -328,7 +370,7 @@ def test_resume_without_indexed_text(folder, case, monkeypatch):
         assert "box:42:9990" not in known and calls.count(("download", "9990")) == 1
         sync()
         assert len(calls) == 11 and quarantined == list(prior)
-        populate(count, version="7", blank_version="8", blank=range(2, 9991), bad=bad[1:])
+        populate(count, version="7", other_version="8", blank=range(2, 9991), bad=bad[1:])
         sync()
         assert known["box:42:1"] != "old"
         assert quarantined == list(prior)

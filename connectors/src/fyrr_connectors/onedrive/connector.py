@@ -132,9 +132,17 @@ def _confirm(api, path: str, scope: Scope, file: _File) -> None:
         raise ValueError("onedrive_file_changed")
 
 
+class _GraphFile(File):
+    def download(self, limit: int) -> bytes | None:
+        # Even a file that cannot be downloaded needs its metadata confirmed.
+        return self.read()
+
+
 def _download(api, path: str, scope: Scope, file: _File, limit: int) -> bytes | None:
     # SharePoint can rewrite a file on download, so its bytes need not match its size.
-    data = _fetch(api, f"{path}/content", file.size, limit)
+    data = None
+    if not file.malware and file.size <= limit:
+        data = _fetch(api, f"{path}/content", file.size, limit)
     _confirm(api, path, scope, file)
     return data
 
@@ -151,9 +159,7 @@ class GraphFiles(GraphSnapshot[ScopeT], DelegatedFiles[TokenSettings, ScopeT]):
             if file is None:
                 continue
             path = f"{base}/{file.identity}"
-            if file.malware or file.size > limit:
-                _confirm(api, path, scope, file)
-            yield File(
+            yield _GraphFile(
                 root_id=f"{prefix}:{scope.drive_id}:{file.identity}",
                 source_type="sharepoint-file" if site else "onedrive-file",
                 source_uri=file.url,

@@ -404,12 +404,17 @@ class Snapshot(Connector[SettingsT, ScopeT]):
             raise ValueError("file_source_empty")
 
     def _batches(
-        self, changes: Iterable[Upsert | Delete | None], batcher: ContentBatcher
+        self,
+        changes: Iterable[Upsert | Delete | tuple[Upsert, Callable[[], None]] | None],
+        batcher: ContentBatcher,
     ) -> Iterator[ContentBatch]:
         # Hand over slow downloads before the worker deadline, even below max_rows.
         due = monotonic() + BATCH_SECONDS
         for change in changes:
-            # A completed file block can advance the cursor without producing rows.
+            # Blank files advance the cursor without producing rows.
+            added = None
+            if isinstance(change, tuple):
+                change, added = change
             if change is not None:
                 row = batcher.encode(change)
                 if batcher.oversized(row) and isinstance(change, Upsert):
@@ -417,6 +422,10 @@ class Snapshot(Connector[SettingsT, ScopeT]):
                 if not batcher.fits(row):
                     yield ContentBatch(changes=batcher.take()[1], cursor=uuid4().hex)
                 batcher.add(row)
+                # A size flush above belongs to the preceding checkpoint. A
+                # full batch below must already cover its last quarantine row.
+                if added:
+                    added()
             if batcher.full or monotonic() >= due:
                 due = monotonic() + BATCH_SECONDS
                 yield ContentBatch(changes=batcher.take()[1], cursor=uuid4().hex)

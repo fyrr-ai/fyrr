@@ -6,7 +6,8 @@ from collections import defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, replace
-from itertools import count, islice
+from functools import partial
+from itertools import chain, count, islice
 from typing import Self
 
 from . import _snapshot
@@ -15,6 +16,7 @@ from ._snapshot import MAX_KNOWN, Document, File, Grant, SyncedSnapshot
 from .arrow import Delete, Upsert, document_changes
 from .config import ConfigError, Secret
 from .connector import ContentBatch, ContentBatcher, ScopeT, SettingsT, _scan_batches
+from .validate import MAX_CURSOR_BYTES
 
 
 class PublicSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
@@ -152,6 +154,12 @@ class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
 _BLOCK = 8192
 _PREFIX = "files2:"
 _MAX_BLOCKS = (_snapshot.MAX_ENTRIES + _BLOCK - 1) // _BLOCK
+_MAX_HINTS = 128
+
+
+def _hint(stamp: str) -> bytes:
+    # Every file revision ends in its listing stamp. A hit only causes a read.
+    return bytes.fromhex(stamp[-16:])
 
 
 @dataclass(frozen=True)
@@ -172,7 +180,7 @@ def _decode(walk: str) -> list[_Proof]:
     if len(blocks) > _MAX_BLOCKS or any(
         len(b) not in (0, 16) and not 28 < len(b) <= 28 + _BLOCK // 8 for b in blocks
     ):
-        raise ValueError("invalid_checkpoint")
+        raise ValueError
     return [_Proof(b[:16], b[16:28], int.from_bytes(b[28:], "little")) for b in blocks]
 
 
@@ -196,7 +204,10 @@ class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
         seen: set[str],
         saved: list[_Proof],
         missing: set[str] | None = None,
-    ) -> Iterator[Upsert | None]:
+        *,
+        retry: dict[bytes, None] | None = None,
+        readable: dict[bytes, None] | None = None,
+    ) -> Iterator[Upsert | tuple[Upsert, Callable[[], None]] | None]:
         docs = self._scan(seen)
         for block in count():
             group: Iterator[Document | File] = islice(docs, _BLOCK)
@@ -210,6 +221,7 @@ class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
                 # A request limit can cut a block short. Find the exact prefix
                 # of files without durable upserts before reusing any of it.
                 buffered: list[File] = []
+                separate: list[File] = []
                 for doc in group:
                     size += 1
                     if not isinstance(doc, File):
@@ -221,12 +233,18 @@ class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
                         continue
                     if self._unchanged(doc, known):
                         continue
+                    stamp = doc.stamp(self._fixed_readers, self.context.limits)
+                    if retry and _hint(stamp) in retry:
+                        # A writer-side refusal leaves no durable revision.
+                        # A hint can only force a read, never authorize a skip.
+                        separate.append(doc)
+                        continue
                     buffered.append(doc)
                     if invalid & (1 << offset):
                         reported.add(doc.root_id)
                         roots.update(doc.root_id.encode() + b"\0")
                     offset += 1
-                    digest.update(doc.stamp(self._fixed_readers, self.context.limits).encode())
+                    digest.update(stamp.encode())
                     if digest.digest() == proof.stamps:
                         seen.difference_update(
                             d.root_id for d in buffered if d.root_id not in reported
@@ -243,18 +261,25 @@ class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
                     saved[block] = _Proof()
                     size -= len(buffered)
                     group = iter(buffered)
+                if separate:
+                    size -= len(separate)
+                    group = chain(separate, group)
             for doc in group:
                 size += 1
                 if missing is not None and doc.root_id not in missing:
                     continue
                 change = self._listed_change(doc, known, seen)
-                quarantined = False
-                if change and missing is None:
-                    quarantined = change.source_revision.startswith("invalid:")
-                    if not quarantined or doc.root_id not in reported:
-                        yield change
                 if not isinstance(doc, File) or block >= _MAX_BLOCKS:
+                    if change and missing is None:
+                        yield change
                     continue
+                quarantined = (
+                    change and missing is None and change.source_revision.startswith("invalid:")
+                )
+                if change and missing is None and not quarantined:
+                    if readable is not None and len(readable) < _MAX_HINTS:
+                        readable[_hint(change.source_revision)] = None
+                    yield change
                 # A quarantine preserves the last good revision. Only a
                 # blank file can become a candidate for confirmed deletion.
                 if doc.root_id not in seen or quarantined:
@@ -265,10 +290,12 @@ class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
                     offset += 1
                     if block >= len(saved):
                         saved.extend([_Proof()] * (block + 1 - len(saved)))
-                    saved[block] = _Proof(
-                        digest.digest(), roots.digest() if invalid else b"", invalid
-                    )
-                    yield None
+                    updated = _Proof(digest.digest(), roots.digest() if invalid else b"", invalid)
+                    if change and doc.root_id not in reported:
+                        yield change, partial(saved.__setitem__, block, updated)
+                    else:
+                        saved[block] = updated
+                        yield None
             if size < _BLOCK:
                 del saved[block + 1 :]
                 while saved and not saved[-1].stamps:
@@ -291,16 +318,30 @@ class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
             return
         first: list[_Proof] = []
         second: list[_Proof] = []
+        retry: dict[bytes, None] = {}
+        readable: dict[bytes, None] = {}
         if cursor and cursor.startswith(_PREFIX):
             try:
-                first, second = map(_decode, cursor.removeprefix(_PREFIX).split(":"))
+                a, rest = cursor.removeprefix(_PREFIX).split(":", 1)
+                b, _, tail = rest.partition(":")
+                first, second = _decode(a), _decode(b)
+                raw = base64.b85decode(tail)
+                if len(raw) % 8 or len(raw) > 8 * _MAX_HINTS:
+                    raise ValueError
+                retry = dict.fromkeys(raw[i : i + 8] for i in range(0, len(raw), 8))
             except ValueError:
                 first, second = [], []
 
         def checkpoint() -> str:
-            return _PREFIX + ":".join(
+            saved = _PREFIX + ":".join(
                 ",".join(p.encode() for p in walk) for walk in (first, second)
             )
+            # Hints are optional. The two walks and quarantine mask take priority.
+            count = min(_MAX_HINTS, (MAX_CURSOR_BYTES - len(saved) - 1) // 10)
+            if (readable or retry) and count > 0:
+                hints = b"".join(islice(readable | retry, count))
+                return saved + ":" + base64.b85encode(hints).decode()
+            return saved
 
         def save_progress() -> Iterator[ContentBatch]:
             if first or second or (cursor and cursor.startswith(_PREFIX)):
@@ -314,7 +355,11 @@ class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
             seen: set[str] = set()
             batcher = ContentBatcher(self.context.limits)
             yield from _scan_batches(
-                self._batches(self._blocks(known, seen, first), batcher), batcher, cursor
+                self._batches(
+                    self._blocks(known, seen, first, retry=retry, readable=readable), batcher
+                ),
+                batcher,
+                cursor,
             )
             if first and (missing := known.keys() - seen):
                 # Save before a second walk of similar cost would exceed the
