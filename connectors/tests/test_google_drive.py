@@ -60,10 +60,11 @@ def test_files_shared_with_the_service_account(monkeypatch: pytest.MonkeyPatch) 
         # Joined drives have their own change logs. Joining reports no file edits.
         drive.put("minutes", b"Revised")
         drive.put("new", b"New", drive="joined")
+        drive.put("victim", b"Victim", drive="joined")
         drive.join("archive", type="user", emailAddress=SERVICE_ACCOUNT)
         changed = run(cursor=first.cursor)
         edits = {r["root_id"]: r for b in changed.documents for r in b["body"]["changes"]}
-        assert edits.keys() == {"minutes", "new", "old"}
+        assert edits.keys() == {"minutes", "new", "old", "victim"}
         assert edits["minutes"]["sections"][0]["text"] == "minutes\n\nRevised"
         assert all("revision_order" not in row for row in edits.values())
         assert drive.paths().count("/drive/v3/files/minutes/export") == 2
@@ -83,11 +84,19 @@ def test_files_shared_with_the_service_account(monkeypatch: pytest.MonkeyPatch) 
         restored = run(cursor=trashed.cursor)
         assert [r for b in restored.documents for r in b["body"]["changes"]] == [edits["old"]]
 
+        # Relisting skips trash. The previous token must still deliver its deletion.
+        drive.leave("joined", f"p-{SERVICE_ACCOUNT}")
+        drive.join("joined", type="user", emailAddress=SERVICE_ACCOUNT)
+        drive.touch("victim", trashed=True)
+        rejoined = run(cursor=restored.cursor)
+        ops = {r["root_id"]: r["op"] for b in rejoined.documents for r in b["body"]["changes"]}
+        assert ops == {"minutes": "upsert", "victim": "delete"}
+
         # Drive reports the newly shared folder alone, not its existing children.
         drive.put("later", owner=owner, mime=FOLDER)
         drive.put("child", b"Child", owner=owner, parent="later")
         drive.share("later", type="user", emailAddress=SERVICE_ACCOUNT)
-        added = run(cursor=restored.cursor)
+        added = run(cursor=rejoined.cursor)
         assert [r["root_id"] for b in added.documents for r in b["body"]["changes"]] == ["child"]
 
         drive.unshare("direct", f"p-{SERVICE_ACCOUNT}")

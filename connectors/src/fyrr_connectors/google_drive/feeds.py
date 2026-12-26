@@ -459,9 +459,11 @@ def pages(
                         # without any file changes in the drive's own log.
                         if feed.joined_drives and change.get("driveId") in feed.joined_drives:
                             key = f"d:{change['driveId']}"
-                            cursor.feeds.pop(key, None)
-                            cursor.starts.pop(key, None)
+                            # Keep pending changes, including trash omitted by the listing.
+                            if key in cursor.feeds:
+                                cursor.starts[key] = cursor.feeds.pop(key)
                             if cursor.listing and cursor.listing[0] == key:
+                                cursor.starts[key] = cursor.listing[1]
                                 cursor.listing = None
                         continue
                     if kind != "file":
