@@ -1078,6 +1078,10 @@
       "shard": 6,
       "seconds": 3.45
     },
+    "full:fyrr:test:integration/dense_path::incremental::provider_host::incremental_linear_rechecks_concurrent_first_reads_on_storage": {
+      "shard": 6,
+      "seconds": 5.0
+    },
     "full:fyrr:test:integration/dense_path::incremental::provider_host::incremental_linear_renews_rights_while_content_is_busy_on_storage": {
       "shard": 6,
       "seconds": 6.0

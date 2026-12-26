@@ -76,9 +76,14 @@ if __name__ == "__main__":
             if self.path == "/fake/grant":
                 Handler.visible = True
                 self.send_json(200, {"result": True})
-            elif self.path == "/fake/revoke_and_hold":
+            elif self.path == "/fake/revoke":
                 Handler.revoked = True
+                self.send_json(200, {"result": True})
+            elif self.path == "/fake/hold":
                 holds.hold(lambda: True)
+                self.send_json(200, {"result": True})
+            elif self.path == "/fake/release":
+                holds.release()
                 self.send_json(200, {"result": True})
             elif self.path == "/fake/parked":
                 self.send_json(200, {"result": holds.parked()})
@@ -103,7 +108,9 @@ if __name__ == "__main__":
                     result = page(SECOND)
                 if team == OTHER:
                     Handler.reads += 1
-                    result = page({**SECOND, "team": {"id": OTHER}}, team=OTHER)
+                    result = page(
+                        {**SECOND, "team": {"id": OTHER}, "title": "Replacement"}, team=OTHER
+                    )
                 result["data"]["team"]["key"] = "OPS" if team == OPS else "ENG"
                 self.send_json(200, result)
             else:
