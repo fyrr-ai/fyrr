@@ -285,6 +285,33 @@ def test_access_rechecks_pending_downloads(folder, monkeypatch):
 
 
 @pytest.mark.parametrize("folder", ["dropbox", "onedrive", "sharepoint"], indirect=True)
+def test_retry_during_deletion_confirmation(folder):
+    _, populate, source, known, calls, denied = folder
+    items = populate(2)
+    for batch in source([]).content(None):
+        known.update((r["root_id"], r["source_revision"]) for r in batch.changes.to_pylist())
+    denied.add(("Bearer primary", "1"))
+    cursor = list(source([], full=True).content(None))[-1].cursor
+    reader = source([], full=True)
+    documents = reader.documents
+
+    first = items.pop("1")
+
+    def walks():
+        yield from documents()
+        items["1"] = first
+
+    reader.documents = walks
+    batches = list(reader.content(cursor))
+    assert not any(b.changes.num_rows for b in batches)
+    if batches:
+        cursor = batches[-1].cursor
+    denied.clear()
+    list(source([]).content(cursor))
+    assert ("download", "1") in calls
+
+
+@pytest.mark.parametrize("folder", ["dropbox", "onedrive", "sharepoint"], indirect=True)
 def test_full_retry_batches(folder):
     provider, populate, source, known, calls, denied = folder
     items = populate(509)

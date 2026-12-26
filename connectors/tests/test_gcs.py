@@ -333,6 +333,9 @@ def test_retry_limit_leaves_room_for_new_files(gcs, monkeypatch):
     assert len(sync(full=True)) == 251
     denied = {"a"}
     assert len(sync(full=True)) == 1
+    # A full confirmation sees a again under its published stamp.
+    listings = iter([names[1:], names])
+    assert not sync(full=True)
     denied.clear()
     assert not sync() and reads == [f"/download{LIST}/docs%2Fa.txt"]
 
@@ -376,35 +379,50 @@ def test_resume_past_request_limit(gcs, monkeypatch):
     *_, settings = gcs
     reads = []
     lists = []
-    count = _http.MAX_PAGES + 1
+    count = 10_500
+    monkeypatch.setenv("ALICE", "alice")
+    settings["profiles"] = [dict(user_id="alice", access_token={"env": "ALICE"})]
+    locked = 0
 
     def answer(request):
         url = urlsplit(request.url)
+        personal = request.headers["Authorization"] == "Bearer alice"
         if url.path != LIST:
-            reads.append(url.path)
+            if not personal:
+                reads.append(url.path)
+                if int(url.path[-9:-4]) < locked:
+                    return 423, b"", {}
             return 200, b"x", {}
         start = int(parse_qs(url.query).get("pageToken", ["0"])[0])
         lists.append(start)
-        end = min(start + 1000, count)
+        end = 5 if personal else min(start + 1000, count)
         items = [
             dict(bucket="example", name=f"docs/{n:05}.txt", generation="1", size="1")
             for n in range(start, end)
         ]
         page = {"kind": "storage#objects", "items": items}
-        if end < count:
+        if not personal and end < count:
             page["nextPageToken"] = str(end)
         return 200, page, {}
 
-    session = _http.session()
-    session.mount(settings["api_endpoint"], WorldAdapter(answer))
-    monkeypatch.setattr(_http, "session", lambda headers: session)
+    create = _http.session
+
+    def session(headers):
+        opened = create(headers)
+        opened.mount(settings["api_endpoint"], WorldAdapter(answer))
+        return opened
+
+    monkeypatch.setattr(_http, "session", session)
     monkeypatch.setattr(_snapshot, "monotonic", lambda: 61 if reads else 0)
     known = {}
     cursor = None
 
+    def source(**kwargs):
+        return scan("gcs", settings, SCOPE, known, readers=[], **kwargs)
+
     def sync():
         nonlocal cursor
-        for batch in scan("gcs", settings, SCOPE, known).content(cursor):
+        for batch in source().content(cursor):
             if cursor is None:
                 assert batch.changes.num_rows == len(reads) == 1
             cursor = batch.cursor
@@ -423,9 +441,25 @@ def test_resume_past_request_limit(gcs, monkeypatch):
     sync()
     assert len(known) == len(set(reads)) == len(reads) == count
     lists.clear()
-    listing = list(scan("gcs", settings, SCOPE, known).listing(None))
+    listing = list(source().listing(None))
     assert listing[-1].complete and sum(len(batch.root_ids) for batch in listing) == count
     assert len(lists) == 22 and len(reads) == count
+
+    locked = 300
+    with pytest.raises(ValueError, match="invalid_page"):
+        for batch in source(full=True).content(None):
+            cursor = batch.cursor
+    assert "*" in cursor
+    for locked in (5, 1, 0):
+        reads.clear()
+        reader = source(related_cursors=[cursor])
+        grants = [g for b in reader.permissions(None) for g in b.documents if g.readers]
+        assert len(grants) == 5 - locked and len(reads) == 10
+        reads.clear()
+        users = next(source(related_cursors=[cursor]).members(None)).users
+        assert bool(users) == bool(grants) and len(reads) == 10
+    reads.clear()
+    assert next(source().members(None)).users and not reads
 
 
 def _serve(calls, failures):
@@ -565,9 +599,18 @@ def test_reader_generations(monkeypatch):
         for cursors in (pending, ["verify-all-files"]):
             assert not run(related_cursors=cursors).documents[0].readers
             assert not run("members", related_cursors=cursors).users
+        for status, reason in ((401, "http_failure"), (503, "transient_failure")):
+            failures["primary"] = status
+            with monkeypatch.context() as patch:
+                patch.setattr(_http.time, "sleep", lambda wait: None)
+                with pytest.raises(ValueError, match=reason):
+                    run(related_cursors=["verify-all-files"])
         failures["primary"] = 401
         with pytest.raises(ValueError, match="http_failure"):
             run(related_cursors=pending)
+        # No profile matches the published bytes. The primary is never asked.
+        failures["alice"] = 403
+        assert not run(related_cursors=["verify-all-files"]).documents[0].readers
         failures.clear()
         assert run(related_cursors=pending).documents == [grant]
         legacy = "123-d33e2828bdc94752f3a40da6a8505458d89040236d2727b82c0b2760b292ae94"

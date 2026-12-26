@@ -73,6 +73,16 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
     def _upserts(self, known: dict[str, str], seen: set[str]) -> Iterator[Upsert]:
         yield from self._changes(lambda: known, seen, listing=False, indexed_only=False)
 
+    def _confirm_roots(self, known: dict[str, str]) -> set[str]:
+        if not self.context.full:
+            return self._roots(known)
+        # Re-read even a matching stamp, keeping the published revisions
+        # so a failed download on this walk also schedules a retry.
+        roots: set[str] = set()
+        for _ in self._upserts(known, roots):
+            pass
+        return roots
+
     def _walk(self, revisions: Callable[[], dict[str, str]], *, indexed_only: bool) -> set[str]:
         roots: set[str] = set()
         for change in self._changes(revisions, roots, listing=True, indexed_only=indexed_only):

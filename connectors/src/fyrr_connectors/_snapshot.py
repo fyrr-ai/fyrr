@@ -399,12 +399,15 @@ class Snapshot(Connector[SettingsT, ScopeT]):
             if change := self._listed_change(doc, known, seen):
                 yield change
 
+    def _confirm_roots(self, known: dict[str, str]) -> set[str]:
+        # A full read can discover blank text even under the same stamp.
+        return self._roots({} if self.context.full else known)
+
     def _deletes(self, known: dict[str, str], seen: set[str]) -> Iterator[Delete]:
         # A walk can miss a document, as when a page boundary shifts under it, and the source
         # can change between two walks. Only the documents that both miss are gone.
         if missing := known.keys() - seen:
-            # A full read can discover blank text even under the same stamp.
-            confirmed = self._roots({} if self.context.full else known)
+            confirmed = self._confirm_roots(known)
             for root in self._deletable(missing - confirmed):
                 yield Delete(root_id=root)
 
@@ -504,6 +507,7 @@ class SyncedSnapshot(Snapshot[SettingsT, ScopeT]):
         raise NotImplementedError
 
     _primary_reads: dict[str, Callable[[], bytes | None]] | None = None
+    _verify_files: dict[str, File] | None = None
 
     def _retry_revision(self, doc: File) -> Upsert | None:
         from ._file_scan import FileScan
@@ -536,6 +540,12 @@ class SyncedSnapshot(Snapshot[SettingsT, ScopeT]):
                 # proves the bytes independently, even on a stamp hit.
                 known = self._known.get(doc.root_id, "")
                 if doc.matches(known, (), self.context.limits):
+                    if verify_all and self._verify_files is not None:
+                        # Keep the listing as a candidate until a profile
+                        # matches it, then check the primary bytes once.
+                        current[doc.root_id] = known
+                        self._verify_files[doc.root_id] = doc
+                        continue
                     if verify_all or (pending and known.partition(":")[2] in pending):
                         change = self._retry_revision(doc)
                         if change is None or change.source_revision != known:

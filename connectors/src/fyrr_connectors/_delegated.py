@@ -149,19 +149,43 @@ class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
         return {root: Grant(current[root], tuple(sorted(users))) for root, users in grants.items()}
 
 
-class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
+class FileProfiles(DelegatedSnapshot[SettingsT, ScopeT]):
+    """Keep the primary session open for files matched by delegated profiles."""
+
+    _primary: ExitStack | None = None
+
+    def _session(self, resource):
+        if self._primary is not None:
+            return nullcontext(self._primary.enter_context(resource))
+        return resource
+
+    def access(self) -> dict[str, Grant]:
+        with ExitStack() as stack:
+            self._primary = stack
+            self._verify_files = {}
+            try:
+                grants = super().access()
+                if self._verify_files:
+                    batcher = ContentBatcher(self.context.limits)
+                    for root in grants.keys() & self._verify_files.keys():
+                        change = self._retry_revision(self._verify_files[root])
+                        if (
+                            change is None
+                            or change.source_revision != grants[root].revision
+                            or batcher.oversized(batcher.encode(change))
+                        ):
+                            del grants[root]
+                return grants
+            finally:
+                self._primary = self._verify_files = None
+
+
+class DelegatedFiles(FileProfiles[SettingsT, ScopeT]):
     """Distinguish a personal denial from an unreadable file on the primary account."""
 
     _reconcile_revisions = True
     _scan_failures = frozenset({"invalid_page"})
-    _primary: ExitStack | None = None
     _read_errors: tuple[type[Exception], ...] = (ValueError,)
-
-    def _session(self, resource):
-        # Profiles and the last buffered block can read files after the listing closes.
-        if self._primary is not None:
-            return nullcontext(self._primary.enter_context(resource))
-        return resource
 
     def _personal_download(self, doc: File) -> bytes | None:
         try:
@@ -178,14 +202,12 @@ class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
             raise
 
     def access(self) -> dict[str, Grant]:
-        with ExitStack() as stack:
-            self._primary = stack
-            self._primary_reads = {}
-            self._verified: set[str] = set()
-            try:
-                return super().access()
-            finally:
-                self._primary = self._primary_reads = None
+        self._primary_reads = {}
+        self._verified: set[str] = set()
+        try:
+            return super().access()
+        finally:
+            self._primary_reads = None
 
 
 # Two 16-byte stamps, a 12-byte digest of quarantined IDs and at most

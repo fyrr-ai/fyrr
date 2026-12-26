@@ -13,7 +13,7 @@ from botocore.credentials import Credentials
 from requests import PreparedRequest
 
 from .. import _http
-from .._delegated import FILE_SCAN_FAILURES, DelegatedSnapshot
+from .._delegated import FILE_SCAN_FAILURES, FileProfiles
 from .._file_scan import BlockedFile, FileScan
 from .._files import FORMATS, require_documents
 from .._item_scan import ItemError
@@ -155,7 +155,7 @@ def _read(api, path: str, etag: str, size: int) -> bytes | None:
     return body
 
 
-class S3(DelegatedSnapshot[Settings, Scope], FileScan[Settings, Scope]):
+class S3(FileProfiles[Settings, Scope], FileScan[Settings, Scope]):
     Settings = Settings
     Scope = Scope
     _item_statuses = FileScan._item_statuses - {403}
@@ -172,7 +172,9 @@ class S3(DelegatedSnapshot[Settings, Scope], FileScan[Settings, Scope]):
         scope = self.context.scope
         if scope.include_documents:
             require_documents()
-        with client(self.context.settings.api_endpoint, {"Accept-Encoding": "identity"}) as api:
+        with self._session(
+            client(self.context.settings.api_endpoint, {"Accept-Encoding": "identity"})
+        ) as api:
             api.session.auth = _auth(self.context.settings)
             for key, etag, size in _objects(api, scope, self._listed):
                 path = f"/{scope.bucket}/{quote(key)}"
