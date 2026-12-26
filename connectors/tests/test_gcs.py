@@ -493,7 +493,7 @@ def _serve(calls, failures):
                 if self.server.mode == "locked":
                     return self.send_json(423, {})
                 if user in failures:
-                    return self.send_json(failures[user], {})
+                    return self.send_json(failures[user], {}, {"Retry-After": "0"})
                 return self.send_json(200, BODY, {"X-Goog-Generation": generation})
             if "pageToken=" in self.path:
                 return self.send_json(403, {})
@@ -561,7 +561,7 @@ def test_access_during_content_retry(monkeypatch, interrupt):
         list(retry)
 
 
-def test_reader_generations(monkeypatch):
+def test_reader_generations(monkeypatch, subtests):
     profiles = []
     for user in ("primary", "alice", "bob", "partial"):
         env = "FYRR_GCS_" + user.upper()
@@ -608,9 +608,26 @@ def test_reader_generations(monkeypatch):
         failures["primary"] = 401
         with pytest.raises(ValueError, match="http_failure"):
             run(related_cursors=pending)
-        # No profile matches the published bytes. The primary is never asked.
-        failures["alice"] = 403
-        assert not run(related_cursors=["verify-all-files"]).documents[0].readers
+        with monkeypatch.context() as patch:
+            patch.setattr(_http.time, "sleep", lambda wait: None)
+            for cursor in ("a" * 32 + ":*", "verify-all-files"):
+                for status, reason in (
+                    (401, "http_failure"),
+                    (423, "http_failure"),
+                    (429, "rate_limited"),
+                    (500, "transient_failure"),
+                    (503, "transient_failure"),
+                ):
+                    failures.update(primary=status, alice=status, bob=status, partial=status)
+                    with (
+                        subtests.test(cursor=cursor, status=status),
+                        pytest.raises(ValueError, match=reason),
+                    ):
+                        run(related_cursors=[cursor])
+        failures.clear()
+        failures.update(primary=401, alice=403)
+        with pytest.raises(ValueError, match="http_failure"):
+            run("members", related_cursors=["verify-all-files"])
         failures.clear()
         assert run(related_cursors=pending).documents == [grant]
         legacy = "123-d33e2828bdc94752f3a40da6a8505458d89040236d2727b82c0b2760b292ae94"

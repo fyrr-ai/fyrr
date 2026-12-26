@@ -32,8 +32,7 @@ def folder(request, monkeypatch):
     items = {}
     tree = False
     graph = library_files()[ITEM]
-    blanks = set()
-    invalid = set()
+    bodies = {}
     offset = "2026-03-01T02:00:00-08:00"
 
     def populate(
@@ -42,16 +41,17 @@ def folder(request, monkeypatch):
         version="9",
         link=URL + "/guide",
         *,
+        first_body=b"x",
         blank=(),
         bad=(),
         blocked=0,
         other_version="9",
         local=False,
     ):
-        invalid.clear()
-        invalid.update(map(str, bad))
-        blanks.clear()
-        blanks.update(map(str, blank))
+        bodies.clear()
+        bodies["1"] = first_body
+        bodies.update(dict.fromkeys(map(str, blank), b" "))
+        bodies.update(dict.fromkeys(map(str, bad), b"\xff"))
         items.clear()
         for n in range(1, count + 1):
             key = str(n)
@@ -149,8 +149,7 @@ def folder(request, monkeypatch):
                 return self.send_json(400, {})
             if self.headers["Authorization"] in denied:
                 return self.send_json(403, {})
-            body = b"\xff" if key in invalid else b" " if key in blanks else b"x"
-            self.send_json(200, body, headers)
+            self.send_json(200, bodies.get(key, b"x"), headers)
 
     with Serving(Handler) as server:
         settings = dict(api_endpoint=server.endpoint, access_token={"env": "PRIMARY"})
@@ -285,7 +284,8 @@ def test_access_rechecks_pending_downloads(folder, monkeypatch):
 
 
 @pytest.mark.parametrize("folder", ["dropbox", "onedrive", "sharepoint"], indirect=True)
-def test_retry_during_deletion_confirmation(folder):
+@pytest.mark.parametrize("case", ["missing", "blank", "replacement"])
+def test_retry_during_deletion_confirmation(folder, case):
     _, populate, source, known, calls, denied = folder
     items = populate(2)
     for batch in source([]).content(None):
@@ -295,11 +295,19 @@ def test_retry_during_deletion_confirmation(folder):
     reader = source([], full=True)
     documents = reader.documents
 
-    first = items.pop("1")
+    denied.clear()
+    if case == "blank":
+        populate(2, blank=[1])
+    else:
+        del items["1"]
 
     def walks():
         yield from documents()
-        items["1"] = first
+        populate(2, first_body=b"y" if case == "replacement" else b"x")
+        if case == "missing":
+            denied.add(("Bearer primary", "1"))
+        elif case == "blank":
+            denied.add(("1", 423))
 
     reader.documents = walks
     batches = list(reader.content(cursor))
@@ -307,8 +315,11 @@ def test_retry_during_deletion_confirmation(folder):
     if batches:
         cursor = batches[-1].cursor
     denied.clear()
-    list(source([]).content(cursor))
+    changes = [r for b in source([]).content(cursor) for r in b.changes.to_pylist()]
     assert ("download", "1") in calls
+    if case == "replacement":
+        [replacement] = changes
+        assert replacement["sections"][0]["text"] == "Úvod 東京.md\n\ny"
 
 
 @pytest.mark.parametrize("folder", ["dropbox", "onedrive", "sharepoint"], indirect=True)

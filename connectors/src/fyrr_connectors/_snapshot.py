@@ -399,7 +399,7 @@ class Snapshot(Connector[SettingsT, ScopeT]):
             if change := self._listed_change(doc, known, seen):
                 yield change
 
-    def _confirm_roots(self, known: dict[str, str]) -> set[str]:
+    def _confirm_roots(self, known: dict[str, str], missing: set[str]) -> set[str]:
         # A full read can discover blank text even under the same stamp.
         return self._roots({} if self.context.full else known)
 
@@ -407,7 +407,7 @@ class Snapshot(Connector[SettingsT, ScopeT]):
         # A walk can miss a document, as when a page boundary shifts under it, and the source
         # can change between two walks. Only the documents that both miss are gone.
         if missing := known.keys() - seen:
-            confirmed = self._confirm_roots(known)
+            confirmed = self._confirm_roots(known, missing)
             for root in self._deletable(missing - confirmed):
                 yield Delete(root_id=root)
 
@@ -545,6 +545,9 @@ class SyncedSnapshot(Snapshot[SettingsT, ScopeT]):
                         # matches it, then check the primary bytes once.
                         current[doc.root_id] = known
                         self._verify_files[doc.root_id] = doc
+                        if self._primary_reads is None:
+                            self._primary_reads = {}
+                        self._primary_reads[doc.root_id] = doc.read
                         continue
                     if verify_all or (pending and known.partition(":")[2] in pending):
                         change = self._retry_revision(doc)

@@ -337,7 +337,7 @@ class GraphFiles(
         if change is None:
             self._accepted = True
             seen.remove(root)
-            if stamp:
+            if stamp and not self.context.full:
                 known[root] = ""
             return None
         if change.sections[0].text == "\0":

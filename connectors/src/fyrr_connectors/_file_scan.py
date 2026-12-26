@@ -73,14 +73,19 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
     def _upserts(self, known: dict[str, str], seen: set[str]) -> Iterator[Upsert]:
         yield from self._changes(lambda: known, seen, listing=False, indexed_only=False)
 
-    def _confirm_roots(self, known: dict[str, str]) -> set[str]:
+    def _confirm_roots(self, known: dict[str, str], missing: set[str]) -> set[str]:
         if not self.context.full:
             return self._roots(known)
         # Re-read even a matching stamp, keeping the published revisions
         # so a failed download on this walk also schedules a retry.
         roots: set[str] = set()
-        for _ in self._upserts(known, roots):
-            pass
+        for change in self._upserts(known, roots):
+            # Confirmation emits only deletes. A recovered replacement under
+            # the same stamp needs a content read on the next walk.
+            if change.root_id in missing:
+                stamp = known[change.root_id].partition(":")[2]
+                if stamp and stamp == change.source_revision.partition(":")[2]:
+                    self._failed[stamp] = None
         return roots
 
     def _walk(self, revisions: Callable[[], dict[str, str]], *, indexed_only: bool) -> set[str]:
@@ -139,7 +144,7 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
             if change is None:
                 readable = True
                 seen.remove(doc.root_id)
-                if stamp:
+                if stamp and not self.context.full:
                     # The second walk must confirm blank text under the same stamp.
                     known[doc.root_id] = ""
                 continue

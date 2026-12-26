@@ -504,6 +504,12 @@ def test_reader_revisions(s3, monkeypatch):
     assert len(batch.documents) == 2
     assert sum(path in (LIST, NEXT) for path, _ in calls) == 12
     assert len(calls) == 12 + 8  # Two passes, only the two profiles download.
+    with monkeypatch.context() as patch:
+        patch.setitem(source, "related_cursors", ["verify-all-files"])
+        for account in (primary, "alice", "bob"):
+            patch.setitem(replies, (account, GET), (401, b"", {}))
+        with pytest.raises(ValueError, match="http_failure"):
+            next(scan("new").permissions(None))
     replies["alice", GET] = (403, b"", {})
     assert all(
         grant.readers == ("usr:profile:docs:bob",)
