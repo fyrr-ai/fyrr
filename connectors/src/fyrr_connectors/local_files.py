@@ -698,7 +698,8 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                     # Delete any old revision after a complete walk, like a missing file.
                     found.remove(root)
                     continue
-                stem = path.stem if settings.metadata else None
+                # macOS writes an accent in a name as a character of its own; a query does not.
+                stem = unicodedata.normalize("NFC", path.stem) if settings.metadata else None
                 if (
                     text is not None
                     and path.suffix.lower() in _MARKDOWN
