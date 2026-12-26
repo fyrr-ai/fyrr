@@ -925,6 +925,8 @@ export interface Excerpt {
   text: string;
   start: number;
   end: number;
+  /** True only when the excerpt shows the beginning and the record continues. No word of the query that found this hit matched the record text after analysis. */
+  head_only?: boolean;
   /** With `fields.highlights`: the `[start, end)` ranges of the tokens that match the query, as the index analyzer cuts and reduces them, in the codepoints `start` and `end` count. */
   highlights?: number[][];
 }

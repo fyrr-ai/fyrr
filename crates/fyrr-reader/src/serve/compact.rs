@@ -81,6 +81,13 @@ pub(crate) fn format_search_hit(rank: usize, hit: &SearchHit) -> String {
     if let Some(query_index) = hit.query_index {
         let _ = write!(out, ", q={query_index}");
     }
+    if hit
+        .excerpt
+        .as_ref()
+        .is_some_and(|excerpt| excerpt.head_only)
+    {
+        out.push_str(", start of text, no matching words");
+    }
     out.push(')');
     let _ = write!(
         out,
@@ -360,6 +367,7 @@ mod tests {
                 text: text.into(),
                 start: 0,
                 end: u32::try_from(text.chars().count()).unwrap(),
+                head_only: false,
                 highlights: None,
             }),
             content: None,

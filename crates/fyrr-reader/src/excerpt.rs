@@ -461,18 +461,37 @@ fn select(
                 break;
             }
         }
-        return Ok(passage(
+        let mut excerpt = passage(
             text,
             spans[left].start,
             spans[right].end,
             spans[left].start_cp,
             spans[right].end_cp,
-        ));
+        );
+        // A sentence can expose part of a token as a word. Keep the chosen
+        // passage, but check the record before marking a partial prefix.
+        if spans[left].start == 0
+            && spans[right].end < text.len()
+            && kind != Tokenizer::Simple
+            && !can_tokenize_by_sentence(kind, text, &spans)
+        {
+            let record_matches = &mut matches[..words];
+            record_matches.fill(0);
+            matcher.fill(text, record_matches)?;
+            excerpt.head_only = record_matches.iter().all(|word| *word == 0);
+        }
+        return Ok(excerpt);
     }
-    // Every sentence was tokenized and none holds a term. Where only ASCII
-    // white space lies between the sentences, every tokenizer ends a token at
-    // each edge and starts over after it, so the tokens of the whole text are
-    // those of its sentences and the fallback would find nothing either. Other
+    if !skipped && can_tokenize_by_sentence(kind, text, &spans) {
+        return Ok(head(text, cap));
+    }
+    let mut covered = vec![0u64; words];
+    matcher.fallback(text, cap, &mut covered)
+}
+
+fn can_tokenize_by_sentence(kind: Tokenizer, text: &str, spans: &[Span]) -> bool {
+    // At ASCII white space between sentences every tokenizer ends a token
+    // and starts over, so the record and its sentences have the same tokens. Other
     // white space, such as a no-break space after a full stop, may be inside a
     // `whitespace` or `unicode` token that crosses the edge. `unicode` also
     // joins a combining mark (U+093E, U+0345) that starts a sentence to the
@@ -481,28 +500,25 @@ fn select(
     let starts = spans.iter().map(|span| span.start).chain([text.len()]);
     let ends = std::iter::once(0).chain(spans.iter().map(|span| span.end));
     let space = |gap: &str| gap.bytes().all(|byte| byte.is_ascii_whitespace());
-    if !skipped
-        && (kind != Tokenizer::Unicode
-            || spans
-                .iter()
-                .all(|span| text.as_bytes()[span.start].is_ascii()))
+    (kind != Tokenizer::Unicode
+        || spans
+            .iter()
+            .all(|span| text.as_bytes()[span.start].is_ascii()))
         && starts
             .zip(ends)
             .all(|(start, end)| space(&text[end..start]))
-    {
-        return Ok(head(text, cap));
-    }
-    let mut covered = vec![0u64; words];
-    matcher.fallback(text, cap, &mut covered)
 }
 
-/// The first `cap` codepoints of `text`.
+/// No query term matched. Show the first `cap` codepoints of `text`.
 fn head(text: &str, cap: usize) -> Excerpt {
     let end = text
         .char_indices()
         .nth(cap)
         .map_or(text.len(), |(at, _)| at);
-    passage(text, 0, end, 0, text[..end].chars().count())
+    Excerpt {
+        head_only: end < text.len(),
+        ..passage(text, 0, end, 0, text[..end].chars().count())
+    }
 }
 
 enum Matcher<'a> {
@@ -599,6 +615,10 @@ impl Matcher<'_> {
                 }
             }
         }
+        // A matching token longer than the cap still counts as a match.
+        if found.is_empty() {
+            return Ok(head(text, cap));
+        }
         found.sort_unstable();
         let mut starts = vec![0];
         for (from, _, _) in &found {
@@ -651,6 +671,7 @@ fn passage(text: &str, start: usize, end: usize, start_cp: usize, end_cp: usize)
         text: text[start..end].to_owned(),
         start: start_cp,
         end: end_cp,
+        head_only: false,
         highlights: None,
     }
 }

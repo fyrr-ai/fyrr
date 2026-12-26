@@ -729,6 +729,8 @@ class Excerpt(TypedDict):
     text: str
     start: int
     end: int
+    head_only: NotRequired[bool]
+    """True only when the excerpt shows the beginning and the record continues. No word of the query that found this hit matched the record text after analysis."""
     highlights: NotRequired[list[list[int]]]
     """With `fields.highlights`: the `[start, end)` ranges of the tokens that match the query, as the index analyzer cuts and reduces them, in the codepoints `start` and `end` count."""
 

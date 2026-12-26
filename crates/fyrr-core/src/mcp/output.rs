@@ -86,6 +86,9 @@ pub struct Excerpt {
     pub text: String,
     pub start: u32,
     pub end: u32,
+    /// True only when the excerpt shows the beginning and the record continues. No word of the query that found this hit matched the record text after analysis.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub head_only: bool,
     /// `[start, end)` ranges of the tokens that match the query, with `fields.highlights`; offsets as `start` and `end`, at most `MAX_HIGHLIGHTS`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]

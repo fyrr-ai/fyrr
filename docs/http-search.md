@@ -191,6 +191,19 @@ fields.
 vectors. A hit that the word search did not find has no `lexical_score`. A hit that the
 vector search did not find has no `distance`. The final `score` is always there.
 
+### When the excerpt shows the beginning
+
+If `excerpt.head_only` is `true` (needs v0.3.0), the excerpt shows the beginning
+and the record continues. No word of the query that found this hit matched the
+record text after analysis. With several queries, `query_index` identifies that
+query, including after [fusion](#fuse-several-searches). Use `fetch` to read on.
+You get this flag even without requesting highlights.
+
+The same rule applies when `query_fuzziness` found only similar spellings or there
+are no query words, as with a vector alone or a listing with `order: "updated_at"`.
+The field is absent if the excerpt contains the entire record or any word matches,
+even when the excerpt cuts the matching word short.
+
 ### Highlights
 
 `excerpt.highlights` lists the ranges of the excerpt that match the query, as
