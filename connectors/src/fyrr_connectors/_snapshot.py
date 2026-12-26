@@ -41,6 +41,7 @@ from .validate import (
 MAX_ENTRIES = 100_000
 # A replaced document stays in the index until two walks miss it.
 MAX_KNOWN = 2 * MAX_ENTRIES
+BATCH_SECONDS = 60
 
 
 @dataclass(frozen=True)
@@ -406,7 +407,7 @@ class Snapshot(Connector[SettingsT, ScopeT]):
         self, changes: Iterable[Upsert | Delete | None], batcher: ContentBatcher
     ) -> Iterator[ContentBatch]:
         # Hand over slow downloads before the worker deadline, even below max_rows.
-        due = monotonic() + 60
+        due = monotonic() + BATCH_SECONDS
         for change in changes:
             # A completed file block can advance the cursor without producing rows.
             if change is not None:
@@ -417,7 +418,7 @@ class Snapshot(Connector[SettingsT, ScopeT]):
                     yield ContentBatch(changes=batcher.take()[1], cursor=uuid4().hex)
                 batcher.add(row)
             if batcher.full or monotonic() >= due:
-                due = monotonic() + 60
+                due = monotonic() + BATCH_SECONDS
                 yield ContentBatch(changes=batcher.take()[1], cursor=uuid4().hex)
         if batcher:
             yield ContentBatch(changes=batcher.take()[1], cursor=uuid4().hex)

@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from itertools import count, islice
 from typing import Self
 
+from . import _snapshot
 from ._profiles import Principal
 from ._snapshot import MAX_KNOWN, Document, File, Grant, SyncedSnapshot
 from .arrow import Delete, Upsert, document_changes
@@ -271,6 +272,7 @@ class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
                     yield ContentBatch(changes=document_changes([]), cursor=updated)
 
         def scan() -> Iterator[ContentBatch]:
+            started = _snapshot.monotonic()
             known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
             seen: set[str] = set()
             batcher = ContentBatcher(self.context.limits)
@@ -278,8 +280,10 @@ class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
                 self._batches(self._blocks(known, seen, first), batcher), batcher, cursor
             )
             if first and (missing := known.keys() - seen):
-                # Each walk may fit the worker deadline only on its own.
-                yield from save_progress()
+                # Save before a second walk of similar cost would exceed the
+                # batch interval. Quick confirmations carry progress on the delete.
+                if _snapshot.monotonic() - started >= _snapshot.BATCH_SECONDS / 2:
+                    yield from save_progress()
                 yield from self._batches(self._confirm(known, missing, second), batcher)
             else:
                 second.clear()
