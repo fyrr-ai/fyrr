@@ -33,6 +33,7 @@ from smbprotocol.tree import TreeConnect
 
 from fyrr_connectors import _http, _snapshot, runtime, testkit
 from fyrr_connectors.config import ConfigError
+from fyrr_connectors.smb import connector
 from fyrr_connectors.smb.config import Scope, Settings
 
 NAME = " Úvod\u00a0👩‍💻 #1.MD"
@@ -89,6 +90,7 @@ def smb(monkeypatch):
         assert timeout and not resolve_symlinks
 
     def create(handle, **kwargs):
+        handle.connection.send(None)
         handle.connection.receive(None)
         assert kwargs["create_disposition"] == CreateDisposition.FILE_OPEN
         assert kwargs["share_access"] == ShareAccess.FILE_SHARE_READ
@@ -99,11 +101,18 @@ def smb(monkeypatch):
             raise SharingViolation()
         handle.file_attributes = LINK if handle.file_name == state["link"] else 0
         user = handle.tree_connect.session.username
-        view = state.get(user, pages)
+        if (user, handle.file_name) == state.get("denied"):
+            raise AccessDenied()
+        view = state.get(handle.file_name, state.get(user, pages))
         responses = Mock(side_effect=[*view, NoMoreFiles()])
 
         def query(pattern, info):
+            handle.connection.send(None)
             ops["list"] += 1
+            if (user, handle.file_name) == state.get("no_traverse"):
+                raise NoSuchFile()
+            if (user, handle.file_name) == state.get("partial") and responses.called:
+                raise AccessDenied()
             if (
                 state.get("no_ids")
                 and info == FileInformationClass.FILE_ID_FULL_DIRECTORY_INFORMATION
@@ -119,6 +128,7 @@ def smb(monkeypatch):
         handle.last_write_time = listed["last_write_time"].get_value()
 
     def close(handle, get_attributes):
+        handle.connection.send(None)
         ops["close"] += 1
         assert get_attributes
         if handle.file_name == state["change"]:
@@ -126,12 +136,14 @@ def smb(monkeypatch):
         return True
 
     def read(handle, offset, length):
+        handle.connection.send(None)
         ops["read"] += 1
         if state.get("locked") in ("all", handle.tree_connect.session.username):
             raise SharingViolation()
         assert length <= 5
         return state["body"][offset : offset + length]
 
+    monkeypatch.setattr(Connection, "send", lambda *_: None)
     monkeypatch.setattr(Connection, "receive", receive)
     monkeypatch.setattr(Connection, "connect", connect)
     monkeypatch.setattr(Connection, "disconnect", Mock())
@@ -307,6 +319,149 @@ def test_changed_files(smb, monkeypatch):
     assert next(file_scan("smb", SETTINGS, SCOPE, known).content(None)).changes.num_rows == 1
 
 
+def test_tree_moves_and_incomplete_listings(smb):
+    _, pages, state, opened = smb
+    scope = dict(SCOPE, include_subfolders=True)
+    pages[0] = [entry("..", DIRECTORY), entry("Tým A", DIRECTORY)]
+    state[r"Docs\Tým A"] = [[entry("old", DIRECTORY)]]
+    state[r"Docs\Tým A\old"] = [[entry()]]
+    known = {}
+
+    def sync():
+        return [
+            row
+            for batch in file_scan("smb", SETTINGS, scope, known).content(None)
+            for row in batch.changes.to_pylist()
+        ]
+
+    nested, direct = sync()
+    assert nested["source_uri"].endswith(quote("/Team/Docs/Tým A/old/" + NAME))
+    assert nested["root_id"] != direct["root_id"]
+    for row in (nested, direct):
+        known[row["root_id"]] = row["source_revision"]
+    state[""] = [[entry("Docs", DIRECTORY), entry("root.txt")]]
+    del scope["folder"]
+    [added] = sync()
+    assert added["source_uri"] == "smb://files.example.org:445/Team/root.txt"
+    assert opened.count("Docs\\" + NAME) == 1
+    scope["folder"] = "Docs"
+    state[r"Docs\Tým A"] = [[entry("new", DIRECTORY)]]
+    state[r"Docs\Tým A\new"] = state.pop(r"Docs\Tým A\old")
+    moved, gone = sync()
+    assert moved["source_uri"].endswith(quote("/Team/Docs/Tým A/new/" + NAME))
+    assert moved["root_id"] not in known
+    assert gone["op"] == "delete" and gone["root_id"] == nested["root_id"]
+    del known[nested["root_id"]]
+    known[moved["root_id"]] = moved["source_revision"]
+    state[r"Docs\Tým A\new"] = [[entry("ignore.pdf")]]
+    for key, error in (
+        ("denied", AccessDenied),
+        ("partial", AccessDenied),
+        ("no_traverse", NoSuchFile),
+    ):
+        state[key] = ("primary", r"Docs\Tým A\new")
+        with pytest.raises(error):
+            next(file_scan("smb", SETTINGS, scope, known).content(None))
+        with pytest.raises(error):
+            next(file_scan("smb", SETTINGS, scope, known).listing(None))
+        del state[key]
+    [removed] = sync()
+    assert removed["op"] == "delete" and removed["root_id"] == moved["root_id"]
+
+
+def test_tree_bounds_and_links(smb, monkeypatch):
+    _, pages, state, opened = smb
+    scope = dict(SCOPE, include_subfolders=True)
+    pages[0] = [entry("child", DIRECTORY)]
+    state[r"Docs\child"] = [
+        [entry("back", DIRECTORY | LINK), entry("shortcut.lnk"), entry("..", DIRECTORY)]
+    ]
+
+    def sync():
+        return list(file_scan("smb", SETTINGS, scope, {}).content(None))
+
+    [batch] = sync()
+    link, good = batch.changes.to_pylist()
+    assert link["source_revision"].startswith("invalid:")
+    assert not good["source_revision"].startswith("invalid:")
+    assert opened == ["Docs", r"Docs\child", "Docs\\" + NAME]
+    state["link"] = r"Docs\child"
+    with pytest.raises(ValueError, match="smb_reparse_point"):
+        sync()
+    state["link"] = False
+    for limit, allowed, code in (
+        ("MAX_DEPTH", 1, "smb_invalid_listing"),
+        ("MAX_ENTRIES", 4, "invalid_snapshot"),
+        ("MAX_REQUESTS", 15, "response_limit"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(connector, limit, allowed)
+            sync()
+            patch.setattr(connector, limit, allowed - 1)
+            with pytest.raises(RuntimeError, match=code):
+                sync()
+
+    for name in ("child.", "child "):
+        pages[0] = [entry(name, DIRECTORY)]
+        with pytest.raises(ValueError, match="smb_invalid_entry"):
+            sync()
+
+    # The URI limit applies after percent encoding, across the entire path.
+    folder = "界" * 220
+    pages[0] = [entry(folder, DIRECTORY)]
+    state[f"Docs\\{folder}"] = [[entry(folder, DIRECTORY)]]
+    prefix = "smb://files.example.org:445/Team/Docs/" + 2 * (quote(folder) + "/")
+    name = "x" * (4096 - len(prefix) - 3) + ".md"
+    state[f"Docs\\{folder}\\{folder}"] = [[entry(name), entry("x" + name)]]
+    [batch] = sync()
+    exact, oversized, _ = batch.changes.to_pylist()
+    assert exact["source_uri"] == prefix + name
+    assert oversized["source_revision"].startswith("invalid:")
+    assert f"Docs\\{folder}\\{folder}\\x{name}" not in opened
+
+
+def test_tree_readers(smb, monkeypatch):
+    _, pages, state, opened = smb
+    monkeypatch.setenv("FYRR_TEST_ALICE", "alice-secret")
+    profile = dict(user_id="alice", username="alice", password={"env": "FYRR_TEST_ALICE"})
+    settings = dict(SETTINGS, profiles=[profile])
+    scope = dict(SCOPE, include_subfolders=True)
+    pages[0] = [entry("private", DIRECTORY), entry("public", DIRECTORY)]
+    state[r"Docs\private"] = state[r"Docs\public"] = [[entry()]]
+    known = {}
+
+    def scan():
+        return file_scan("smb", settings, scope, known, readers=())
+
+    [batch] = scan().content(None)
+    for row in batch.changes.to_pylist():
+        known[row["root_id"]] = row["source_revision"]
+    private, public, direct = known
+
+    def grants():
+        return {doc.root_id: doc.readers for doc in next(scan().permissions(None)).documents}
+
+    reader = ("usr:profile:docs:alice",)
+    assert grants() == dict.fromkeys(known, reader)
+    for key in ("denied", "partial", "no_traverse"):
+        state[key] = ("alice", r"Docs\private")
+        assert grants() == {private: (), public: reader, direct: reader}
+        del state[key]
+    state["denied"] = ("alice", "Docs\\private\\" + NAME)
+    assert grants() == {private: (), public: reader, direct: reader}
+    del state["denied"]
+    # A probe after a failed personal read must reopen every ancestor.
+    state["locked"] = "alice"
+    opened.clear()
+    assert grants() == dict.fromkeys(known, ())
+    assert opened[-3:] == ["Docs", r"Docs\private", "Docs\\private\\" + NAME]
+    del state["locked"]
+    # The listing alone fits, but the profile also has to read the files.
+    monkeypatch.setattr(connector, "MAX_REQUESTS", 14)
+    with pytest.raises(RuntimeError, match="response_limit"):
+        grants()
+
+
 def test_resume_after_slow_read(smb, monkeypatch):
     _, pages, _, opened = smb
     pages[1].append(entry("two.txt"))
@@ -410,6 +565,20 @@ def test_reader_revisions(smb, monkeypatch):
 
 
 def test_refuse_unsafe_scope():
+    info = testkit.check_provider("smb")
+    share = {"share": "Team"}
+    for scope in (share, dict(share, include_subfolders=False)):
+        with pytest.raises(ConfigError, match="folder"):
+            Scope.parse(scope)
+        with pytest.raises(AssertionError, match=r"scope.*required"):
+            testkit.check_config(info, SETTINGS, scope)
+    for scope in (
+        SCOPE,
+        dict(SCOPE, include_subfolders=True),
+        dict(share, include_subfolders=True),
+    ):
+        Scope.parse(scope)
+        testkit.check_config(info, SETTINGS, scope)
     with pytest.raises(ConfigError):
         Settings.parse(SETTINGS | {"host": "files.example.org\n"})
     for overrides in ({"folder": ".."}, {"folder": "a/b"}, {"share": "ipc$"}, {"share": "bad."}):

@@ -1,9 +1,10 @@
-"""Read direct files over one encrypted SMB session, without DFS referrals."""
+"""Read files over one encrypted SMB session, without DFS referrals."""
 
 import hashlib
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import partial
+from typing import Self
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -29,11 +30,24 @@ from .._files import FORMATS, require_documents
 from .._item_scan import ItemError
 from .._profiles import Principal
 from .._snapshot import MAX_ENTRIES, File
+from ..validate import MAX_URI_BYTES
 from .config import Scope, Settings, listed_name
+
+# Exhaustion must escape the per-file and per-profile ValueError handlers.
+MAX_DEPTH = 100
+MAX_REQUESTS = 10_000
 
 
 class _Connection(Connection):
     established = False
+    remaining: int | None = None
+
+    def send(self, *args, **kwargs):
+        if self.remaining is not None:
+            if not self.remaining:
+                raise RuntimeError("response_limit")
+            self.remaining -= 1
+        return super().send(*args, **kwargs)
 
     def verify_signature(self, header, session_id, force=False):
         # smbprotocol only calls this hook for responses outside an encrypted envelope.
@@ -99,7 +113,7 @@ def _open(tree, path: str, *, directory: bool):
         raise ItemError("smb_changed")
 
 
-def _files(directory, scope, listed):
+def _entries(directory, scope, listed):
     listed(0)
     seen: set[bytes] = set()
     info = FileInformationClass.FILE_ID_FULL_DIRECTORY_INFORMATION
@@ -117,7 +131,7 @@ def _files(directory, scope, listed):
             raise ValueError("smb_empty_page")
         for item in page:
             raw = item["file_name"].get_value()
-            if raw in seen or len(seen) >= MAX_ENTRIES:
+            if raw in seen or (not scope.include_subfolders and len(seen) >= MAX_ENTRIES):
                 raise ValueError("smb_invalid_listing")
             seen.add(raw)
             try:
@@ -134,6 +148,10 @@ def _files(directory, scope, listed):
                 yield name, None, None
                 continue
             if attrs & FileAttributes.FILE_ATTRIBUTE_DIRECTORY:
+                if scope.include_subfolders:
+                    if name.endswith((".", " ")):
+                        raise ValueError("smb_invalid_entry")
+                    yield name
                 continue
             if name.lower().endswith((".txt", ".md")) or (
                 scope.include_documents and name.lower().endswith(FORMATS)
@@ -147,8 +165,15 @@ def _files(directory, scope, listed):
                 yield name, identity, tuple(item[k].get_value() for k in fields)
 
 
-def _read(tree, path: str, version) -> bytes:
-    with _open(tree, path, directory=False) as handle:
+def _read(tree, path: str, version, *, reopen: bool) -> bytes:
+    with ExitStack() as stack:
+        # A deferred primary probe runs after the listing handles have closed.
+        # Check each ancestor again before opening a path through it.
+        if reopen:
+            parts = path.split("\\")
+            for end in range(1, len(parts)):
+                stack.enter_context(_open(tree, "\\".join(parts[:end]), directory=True))
+        handle = stack.enter_context(_open(tree, path, directory=False))
         if _version(handle) != version:
             raise ItemError("smb_changed")
         size = handle.end_of_file
@@ -166,6 +191,14 @@ class _File(File):
     def legacy_revision(self, digest: str) -> str:
         # The old revision covered size and both timestamps, without the file ID.
         return hashlib.sha256((digest + ":" + self.version.split(":", 1)[1]).encode()).hexdigest()
+
+
+class _PersonalFile(_File):
+    def download(self, limit: int) -> bytes | None:
+        try:
+            return super().download(limit)
+        except (exceptions.AccessDenied, PermissionError):
+            return None
 
 
 class SMB(DelegatedFiles[Settings, Scope], FileScan[Settings, Scope]):
@@ -190,6 +223,13 @@ class SMB(DelegatedFiles[Settings, Scope], FileScan[Settings, Scope]):
         IsADirectoryError,
     )
 
+    _personal = False
+
+    def _delegate(self, profile: Principal) -> Self:
+        delegate = super()._delegate(profile)
+        delegate._personal = self.context.scope.include_subfolders
+        return delegate
+
     def _visible(self, profile: Principal, current: dict[str, str]) -> set[str]:
         try:
             return super()._visible(profile, current)
@@ -201,21 +241,53 @@ class SMB(DelegatedFiles[Settings, Scope], FileScan[Settings, Scope]):
         scope = self.context.scope
         if scope.include_documents:
             require_documents()
+        with self._session(_share(settings, scope.share)) as tree:
+            if scope.include_subfolders:
+                tree.session.connection.remaining = MAX_REQUESTS
+            yield from self._folder(tree, scope.folder or "", 0)
+
+    def _listed(self, entries: int) -> None:
+        super()._listed(entries)
+        if (self._entries or 0) > MAX_ENTRIES:
+            raise RuntimeError("invalid_snapshot")
+
+    def _folder(self, tree, path: str, depth: int) -> Iterator[File]:
+        scope = self.context.scope
+        settings = self.context.settings
+        prefix = path + "\\" if path else ""
         origin = f"smb://{settings.host}:{settings.port}"
-        with (
-            self._session(_share(settings, scope.share)) as tree,
-            _open(tree, scope.folder, directory=True) as directory,
-        ):
-            for name, identity, version in _files(directory, scope, self._listed):
+        base = origin + quote(f"/{scope.share}/" + prefix.replace("\\", "/"))
+
+        # Keep each ancestor open without share-delete during descent.
+        with ExitStack() as stack:
+            try:
+                directory = stack.enter_context(_open(tree, path, directory=True))
+                entries = _entries(directory, scope, self._listed)
+                if self._personal and depth:
+                    # A denial on a later page invalidates the entire folder.
+                    entries = list(entries)
+            except (exceptions.AccessDenied, exceptions.NoSuchFile, PermissionError):
+                # Samba can report NoSuchFile when the reader cannot traverse the folder.
+                if self._personal and depth:
+                    return
+                raise
+            for entry in entries:
+                if isinstance(entry, str):
+                    if depth >= MAX_DEPTH:
+                        raise RuntimeError("smb_invalid_listing")
+                    yield from self._folder(tree, prefix + entry, depth + 1)
+                    continue
+                name, identity, version = entry
                 # Invalid UTF-16 must not alias a valid UTF-8 name with the same bytes.
                 suffix = "%FF" + name.hex() if isinstance(name, bytes) else quote(name)
-                uri = origin + quote(f"/{scope.share}/{scope.folder}/") + suffix
+                uri = base + suffix
                 root = "smb:" + hashlib.sha256(uri.encode()).hexdigest()
-                if version is None:
+                if version is None or len(uri) > MAX_URI_BYTES:
                     yield BlockedFile(root, "smb-file", ItemError("smb_invalid_entry"))
                     continue
                 size, changed, written = version
-                yield _File(
+                file = _PersonalFile if self._personal else _File
+                yield file(
                     root,
                     "smb-file",
                     uri,
@@ -223,5 +295,11 @@ class SMB(DelegatedFiles[Settings, Scope], FileScan[Settings, Scope]):
                     project=scope.share,
                     version=f"{identity}:{size}:{changed.isoformat()}:{written.isoformat()}",
                     size=size,
-                    read=partial(_read, tree, scope.folder + "\\" + name, version),
+                    read=partial(
+                        _read,
+                        tree,
+                        prefix + name,
+                        version,
+                        reopen=scope.include_subfolders and self._primary is not None,
+                    ),
                 )
