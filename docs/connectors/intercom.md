@@ -50,17 +50,22 @@ the title, the description and the text, and links to the Help Center.
 | --- | --- |
 | `source_type` | `intercom-article` |
 | `project` | The collection ID |
-| `updated_at` | When the article last changed |
+| `updated_at` | When the article last changed, if supplied |
 
 An article is indexed when it is in the collection, published, open to everyone, and has
 no changes waiting to be published. A restriction on the collection leaves it out too.
 Help centers that set their audience for each language separately do not work with this
 connector.
 
+With v0.3.0, an article without a title appears as `Article`. An article without a URL
+goes into quarantine and the scan continues. If Intercom returns translations, the
+default language must also confirm publication and an empty audience list.
+
 ## Limits
 
 The connector lists every article of the workspace, 50 in one request, to find the ones in
-the collection. The workspace can have up to 100,000 articles.
+the collection. The workspace can have up to 100,000 articles. At least one page must
+give the total article count so the connector can detect an incomplete listing.
 
 ## Synchronized access
 
