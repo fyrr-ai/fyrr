@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""Compare keyword-only and hybrid search on the same local notes."""
+
+import argparse
+import json
+import os
+import secrets
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unicodedata
+from datetime import UTC, datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from benchlib import machine
+
+ROOT = Path(__file__).resolve().parent.parent
+COMPOSE = ROOT / "examples/local-cache/compose.yaml"
+
+# Each row is the one intended answer to its queries. Use neutral file names.
+# Text, exact lookup, accented lookup, Czech question, English translation.
+CASES = [
+    (
+        "Při chybě E4017 obnovte přístupové heslo přes samoobsluhu.",
+        "E4017",
+        "přístupové",
+        "Jak se dostanu do účtu, když jsem zapomněl heslo?",
+        "How do I get into my account if I forgot my password?",
+    ),
+    (
+        "Chyba E5032 znamená výpadek sítě. Restartujte směrovač.",
+        "E5032",
+        "směrovač",
+        "Co mám udělat, když nefunguje internet?",
+        "What should I do when the internet is down?",
+    ),
+    (
+        "Požadavek IT-842 řeší obnovu smazaných souborů ze zálohy.",
+        "IT-842",
+        "zálohy",
+        "Dají se vrátit omylem vyhozená data?",
+        "Can I recover data I deleted by mistake?",
+    ),
+    (
+        "Požadavek IT-931 na výměnu rozbitého notebooku vyřídí servis.",
+        "IT-931",
+        "výměnu",
+        "Kdo mi dá nový počítač místo poškozeného?",
+        "Who can replace my damaged computer?",
+    ),
+    (
+        "Zápůjčku nářadí eviduje Hana Krátká ve skladu.",
+        "Hana Krátká",
+        "zápůjčku nářadí",
+        "Od koho si můžu půjčit vrtačku?",
+        "Who can lend me a drill?",
+    ),
+    (
+        "Cestovní výdaje za vlak proplácí oddělení financí podle jízdenky.",
+        "oddělení financí",
+        "jízdenky",
+        "Jak dostanu zpátky peníze za cestu vlakem?",
+        "How do I get my train fare reimbursed?",
+    ),
+    (
+        "Reklamační řád obchodu Javor dovoluje vrácení zboží do třiceti dnů.",
+        "Javor",
+        "reklamační řád",
+        "Jak dlouho mohu poslat nákup zpět?",
+        "How long do I have to return a purchase?",
+    ),
+    (
+        "Dohodu o mlčenlivosti podepište před nástupem u právníka.",
+        "dohodu o mlčenlivosti",
+        "mlčenlivosti",
+        "Kdy musím slíbit, že neprozradím firemní tajemství?",
+        "When must I agree to keep company secrets confidential?",
+    ),
+    (
+        "Náhradní kartu ke vchodu vydává recepce budovy Orion.",
+        "Orion",
+        "náhradní",
+        "Kde získám novou kartu na otevření dveří?",
+        "Where can I get a new card to open the door?",
+    ),
+    (
+        "V zasedací místnosti Vega se rezervuje projektor přes kalendář.",
+        "Vega",
+        "kalendář",
+        "Jak si zamluvím promítačku na poradu?",
+        "How do I book a projector for a meeting?",
+    ),
+    (
+        "Cestovní pas vyřídíte na městském úřadě do třiceti dnů.",
+        "pas",
+        "městském úřadě",
+        "Kde získám doklad pro cestu do zahraničí?",
+        "Where can I get a document for travel abroad?",
+    ),
+    (
+        "Bezpečnostní pás v autě musí mít zapnutý každý cestující.",
+        "pás",
+        "bezpečnostní",
+        "Kdo se musí za jízdy připoutat?",
+        "Who has to buckle up during a car ride?",
+    ),
+]
+
+
+def questions():
+    for i, (_, exact, accented, czech, english) in enumerate(CASES):
+        plain = unicodedata.normalize("NFD", accented).encode("ascii", "ignore").decode()
+        for group, query in [
+            ("exact", exact),
+            ("accented", accented),
+            ("unaccented", plain),
+            ("paraphrase", czech),
+            ("english", english),
+        ]:
+            yield group, query, f"{i}.txt"
+
+
+def measure(binary, work, notes, settings, endpoint, folding):
+    work.mkdir()
+    config = work / "fyrr.toml"
+    profile = settings["embedding"]
+    config_text = f"""
+[namespace]
+name = "notes"
+fts_positions = true
+[namespace.analyzer]
+ascii_folding = {str(folding).lower()}
+[namespace.retrieval]
+dense_weight = {settings["namespace"]["retrieval"]["dense_weight"]}
+[storage]
+uri = "{(work / "index").as_uri()}"
+[identity]
+stdio_user = "me"
+stdio_readers = ["usr:me"]
+hashing_key = {{ env = "FYRR_IDENTITY_KEY" }}
+[[sources]]
+id = "notes"
+type = "local-files"
+permissions = "fixed"
+readers = ["usr:me"]
+[sources.scope]
+paths = [{json.dumps(str(notes))}]
+"""
+    if endpoint:
+        config_text += f"""
+[embedding]
+endpoint = "http://{endpoint}/v1"
+model = "{profile["model"]}"
+dimensions = {profile["dimensions"]}
+batch_size = {profile["batch_size"]}
+reader_live = true
+timeout = "2m"
+[embedding.spend]
+limit_microusd = 1000000
+max_call_microusd = 1
+"""
+    config.write_text(config_text)
+    env = dict(
+        os.environ,
+        FYRR_IDENTITY_KEY=secrets.token_hex(32),
+        VIRTUAL_ENV=str(ROOT / "connectors/.venv"),
+        XDG_CACHE_HOME=str(work / "cache"),
+    )
+
+    def fyrr(*args):
+        return subprocess.check_output([binary, "--config", config, *args], env=env)
+
+    fyrr("writer", "namespace", "create")
+    sync = json.loads(fyrr("writer", "sync", "notes", "--kind", "content"))
+    if sync["failed"] or sync["stats"]["upserts"] != len(CASES):
+        raise SystemExit(f"Incomplete sync: {sync}")
+    fyrr("writer", "commit")
+
+    results: dict[str, list[dict]] = {}
+    for group, query, expected in questions():
+        page = json.loads(fyrr("reader", "search", query, "--limit", "3"))
+        meta = page["metadata"]
+        dense = meta["telemetry"].get("dense_candidates_fetched", 0)
+        if meta["degraded"] or bool(dense) != bool(endpoint):
+            raise SystemExit(f"Unexpected search mode for {query!r}: {meta}")
+        hits = [hit["root_id"] for hit in page["hits"]]
+        rank = hits.index(expected) + 1 if expected in hits else None
+        results.setdefault(group, []).append(
+            {"query": query, "expected": expected, "hits": hits, "rank": rank}
+        )
+    return results
+
+
+def run(binary, work):
+    notes = work / "notes"
+    notes.mkdir()
+    for i, (text, *_) in enumerate(CASES):
+        (notes / f"{i}.txt").write_text(text, encoding="utf-8")
+
+    # Run only the example's download and embedding services. The local binary
+    # reads the notes, so the example's folder check in the fyrr image is unused.
+    override = work / "override.yaml"
+    override.write_text("""services:
+  model:
+    depends_on: !reset {}
+  embeddings:
+    ports: ["127.0.0.1::8080"]
+networks:
+  local:
+    internal: false
+""")
+    project = "fyrr-bench-" + secrets.token_hex(6)
+
+    def compose(*args):
+        return subprocess.check_output(
+            ["docker", "compose", "-p", project, "-f", COMPOSE, "-f", override, *args],
+            env=dict(os.environ, FYRR_NOTES=str(notes), FYRR_EMBED_THREADS="2"),
+            text=True,
+        )
+
+    config = json.loads(compose("config", "--format", "json"))
+    settings = tomllib.loads(config["configs"]["settings"]["content"])
+    report = {
+        "date": datetime.now(UTC).date().isoformat(),
+        "checkout": subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
+        ).strip(),
+        "machine": machine(),
+        "storage": "local files",
+        "binary": subprocess.check_output([binary, "--version"], text=True).strip(),
+        "model": settings["embedding"]["model"],
+        "image": config["services"]["embeddings"]["image"],
+        "dense_weight": settings["namespace"]["retrieval"]["dense_weight"],
+        "notes": len(CASES),
+        "counts": {},
+        "queries": {},
+    }
+    try:
+        compose("up", "--wait", "embeddings")
+        address = compose("port", "embeddings", "8080").strip()
+        if not address.startswith("127.0.0.1:"):
+            raise SystemExit(f"Expected a loopback port for embeddings, got {address!r}")
+        for folding in (False, True):
+            for mode, endpoint in (("keyword", None), ("hybrid", address)):
+                name = f"{mode}_{'on' if folding else 'off'}"
+                results = measure(binary, work / name, notes, settings, endpoint, folding)
+                report["queries"][name] = results
+                for group, rows in results.items():
+                    report["counts"].setdefault(group, {})[name] = {
+                        "first": sum(q["rank"] == 1 for q in rows),
+                        "top3": sum(q["rank"] is not None for q in rows),
+                    }
+    finally:
+        compose("down", "--volumes")
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/fyrr")
+    args = parser.parse_args()
+    if not args.binary.is_file() or not (ROOT / "connectors/.venv").is_dir():
+        parser.error("run scripts/doctor and scripts/cargo build --locked -p fyrr first")
+    with tempfile.TemporaryDirectory(dir=ROOT / "target") as tmp:
+        report = run(args.binary.resolve(), Path(tmp).resolve())
+    print(
+        f"First / top 3 out of {len(CASES)} queries per group (on/off = accent folding)",
+        file=sys.stderr,
+    )
+    for group, counts in report["counts"].items():
+        scores = [f"{mode} {c['first']}/{c['top3']}" for mode, c in counts.items()]
+        print(group, *scores, sep="  ", file=sys.stderr)
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

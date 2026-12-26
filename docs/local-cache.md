@@ -4,6 +4,7 @@ Search your Markdown and text files by meaning. A multilingual model runs on you
 CPU. You need Docker Compose 2.23.1 or later for the inline configuration.
 No clone, account, API key or host networking. To try it without your own files,
 [use the sample handbook](quickstart.md).
+See [when to add a model](#when-to-add-a-model) to compare it with keyword search alone.
 
 ## Start and search
 
@@ -190,6 +191,57 @@ version stays searchable. Edit the refused text to try it again. To retry unchan
 text after a service update, set `local_cache` in the Compose file's `[embedding]`
 table to a fresh directory under `/home/fyrr` and recreate the containers as
 [above](#change-what-is-indexed).
+
+## When to add a model
+
+Start with [keyword search only](configuration.md#without-an-embeddings-service)
+(needs v0.3.0) if people look up names, ticket numbers or error codes. Add a model
+if they ask in other words or another language. For example, only hybrid search
+found the Czech note about borrowing tools for “Who can lend me a drill?”
+Adding a model later requires a [new namespace and a fresh sync](upgrades.md#namespace-formats).
+
+We searched 12 short Czech notes. Each row has one query per note. Each cell gives
+two counts out of 12. The first counts the intended note at rank one, the second
+anywhere in the top three. Hybrid combines keywords with Bekko. The local cache
+turns on accent folding (`ascii_folding`).
+
+| Queries | Keywords, folding off | Keywords, folding on | Hybrid, folding off | Hybrid, folding on |
+| --- | ---: | ---: | ---: | ---: |
+| Names, codes and exact words | 12 / 12 | 11 / 12 | 12 / 12 | 12 / 12 |
+| Czech terms with accents | 12 / 12 | 12 / 12 | 12 / 12 | 12 / 12 |
+| The same terms without accents | 0 / 0 | 12 / 12 | 10 / 11 | 10 / 12 |
+| Czech questions in other words | 5 / 5 | 5 / 5 | 9 / 12 | 9 / 12 |
+| The same questions in English | 0 / 1 | 0 / 1 | 9 / 12 | 9 / 12 |
+
+For missing accents alone, [turn on folding](tuning.md#the-analyzer-of-the-text)
+before creating the namespace. Keep it off if accents distinguish important words.
+With folding, keyword search ranked the note about a passport (`pas`) above the one
+about a seat belt for `pás`. Try your own questions before deciding. These counts
+describe a small, hand-written sample.
+
+### Repeat the comparison
+
+From a checkout with the [Linux build tools](../CONTRIBUTING.md#build-host)
+and Docker Compose, run the following commands (needs v0.3.0).
+
+```sh
+scripts/doctor
+scripts/cargo build --locked -p fyrr
+scripts/bench-keyword-hybrid > target/keyword-hybrid.json
+```
+
+The [benchmark](../scripts/bench-keyword-hybrid) starts a separate Compose project,
+downloads the model, and exposes it on a temporary loopback port. It syncs the same
+files into four fresh namespaces, prints the counts and saves each query, expected
+file and ranked hits in the JSON file. It removes the indexes and model volume on exit.
+
+The [recorded run](assets/keyword-hybrid.json) used a full debug build at
+`50025e813` on Linux with an Intel Core i9-12900H and local storage. That checkout
+still reports `0.2.1`. The released 0.2.1 binary cannot create keyword-only namespaces.
+
+The hybrid runs used the llama.cpp image and `bekko-embedding-v1-a25m` Q8_0 pinned
+in the [Compose file](../examples/local-cache/compose.yaml), with two CPU threads,
+384 dimensions and `dense_weight = 0.8`. The keyword-only runs omitted `[embedding]`.
 
 ## The embedding model
 
