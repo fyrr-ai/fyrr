@@ -38,8 +38,13 @@ def check_type(value: str) -> None:
 
 
 def encoded(path: str) -> str:
-    # Only the query of a child sitemap follows a literal "?".
     return quote(path, safe="%?/:@!$&'()*+,;=")
+
+
+def _target(path: str) -> str:
+    # Only the query of a child sitemap follows a literal "?". Send it as it was given.
+    path, mark, query = path.partition("?")
+    return encoded(path) + mark + query
 
 
 def _decoded(path: str) -> str:
@@ -170,7 +175,7 @@ class Site:
         for destination in _destinations(self.origin):
             self._check_budget()
             self.requests_left -= 1
-            url = f"{self.origin.scheme}://{destination}{encoded(path)}"
+            url = f"{self.origin.scheme}://{destination}{_target(path)}"
             request = requests.Request("GET", url, headers=headers).prepare()
             try:
                 return self.adapter.send(request, stream=True, timeout=(10, 30))
@@ -295,7 +300,7 @@ class Site:
                 break
             try:
                 location = headers["Location"].encode("latin1").decode("utf-8")
-                path = self._path(urljoin(self.origin.geturl() + encoded(path), location), kind)
+                path = self._path(urljoin(self.origin.geturl() + _target(path), location), kind)
             except ValueError:
                 path = None
             if not path:
