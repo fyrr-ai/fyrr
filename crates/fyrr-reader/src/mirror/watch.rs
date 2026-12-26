@@ -2,10 +2,14 @@
 //! kernel reports in it rather than by listing it on every miss.
 
 use super::*;
+#[cfg(target_os = "linux")]
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
 use std::collections::BTreeSet;
+#[cfg(target_os = "linux")]
 use std::mem::MaybeUninit;
-use std::sync::{Mutex, Weak};
+use std::sync::Mutex;
+#[cfg(target_os = "linux")]
+use std::sync::Weak;
 
 /// The counted files of one mirror directory as this process last examined
 /// them, shared by every mirror kept there, and the names the kernel reported
@@ -33,6 +37,7 @@ pub(super) struct Usage {
 
 /// One inotify instance for every mirror directory of the process: the
 /// instances a user may hold are few.
+#[cfg(target_os = "linux")]
 struct Watches {
     inotify: Option<rustix::fd::OwnedFd>,
     started: bool,
@@ -41,6 +46,7 @@ struct Watches {
     buffer: Vec<MaybeUninit<u8>>,
 }
 
+#[cfg(target_os = "linux")]
 static WATCHES: Mutex<Watches> = Mutex::new(Watches {
     inotify: None,
     started: false,
@@ -50,8 +56,10 @@ static WATCHES: Mutex<Watches> = Mutex::new(Watches {
 });
 
 /// More changed names than this between two counts are listed instead.
+#[cfg(target_os = "linux")]
 const CHANGED_MAX: usize = 1 << 16;
 
+#[cfg(target_os = "linux")]
 impl Watches {
     fn remove_dead(&mut self, watch: i32) {
         self.by_directory
@@ -85,6 +93,7 @@ impl Watches {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for Usage {
     fn drop(&mut self) {
         let Some(watch) = self.watch.take() else {
@@ -95,7 +104,18 @@ impl Drop for Usage {
 }
 
 impl Usage {
+    // With no watch, begin_count always requests a listing and full_scan
+    // never reuses a previous eviction decision.
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn of(_: &std::path::Path) -> Arc<Mutex<Self>> {
+        Arc::default()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn refresh(_: &std::path::Path, _: &Arc<Mutex<Self>>) {}
+
     /// The usage of `directory`, shared by every mirror kept there.
+    #[cfg(target_os = "linux")]
     pub(super) fn of(directory: &std::path::Path) -> Arc<Mutex<Self>> {
         let mut watches = crate::sync::lock(&WATCHES);
         watches.prune_dead();
@@ -114,6 +134,7 @@ impl Usage {
     /// holds the directory's host lock: every change another holder made
     /// before is reported by now, as the kernel queues a report before the
     /// call that made the change returns.
+    #[cfg(target_os = "linux")]
     pub(super) fn refresh(directory: &std::path::Path, usage: &Arc<Mutex<Self>>) {
         // Keep upgraded `Usage` handles alive until after `WATCHES` drops so
         // `Usage::drop` never runs while `WATCHES` is locked.
@@ -226,6 +247,7 @@ impl Usage {
         self.full = None;
     }
 
+    #[cfg(target_os = "linux")]
     fn lose_all(
         by_watch: &BTreeMap<i32, Weak<Mutex<Self>>>,
         keep_alive: &mut Vec<Arc<Mutex<Self>>>,
@@ -284,17 +306,17 @@ impl Usage {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(super) fn watch_descriptor(usage: &Arc<Mutex<Usage>>) -> Option<i32> {
     crate::sync::lock(usage).watch
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(super) fn watch_is_tracked(watch: i32) -> bool {
     crate::sync::lock(&WATCHES).by_watch.contains_key(&watch)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(super) fn watch_is_removed_from_kernel(watch: i32) -> bool {
     let watches = crate::sync::lock(&WATCHES);
     let Some(inotify) = watches.inotify.as_ref() else {

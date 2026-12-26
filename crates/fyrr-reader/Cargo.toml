@@ -52,6 +52,9 @@ reqwest.workspace = true
 jsonwebtoken.workspace = true
 tokio-util.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 arrow-buffer.workspace = true
 arrow-select.workspace = true

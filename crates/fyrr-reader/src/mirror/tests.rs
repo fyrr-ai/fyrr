@@ -467,6 +467,7 @@ async fn mirror_population_crash_boundaries_recover_verified_bytes() {
             .spawn()
             .unwrap(),
     );
+    #[cfg(target_os = "linux")]
     let child_pid = child.0.id();
     let start = std::time::Instant::now();
     while !marker.exists() {
@@ -1497,7 +1498,13 @@ async fn make_room_scans_only_when_a_fill_does_not_fit() {
             .unwrap();
     }
     let (listings, stats, scans) = probes(&mirror);
+    #[cfg(target_os = "linux")]
     assert_eq!(listings, 1, "one listing, then the changes reported");
+    #[cfg(not(target_os = "linux"))]
+    assert!(
+        listings >= files.len() as u64,
+        "each fill checks the directory"
+    );
     assert_eq!(scans, 0, "nothing needed eviction, so nothing was scanned");
     assert!(
         stats <= 16,
@@ -1593,7 +1600,9 @@ async fn the_count_follows_files_another_process_adds_without_a_listing() {
     assert_eq!(mirror.used_bytes().unwrap(), 900);
     std::fs::remove_file(&foreign).unwrap();
     assert_eq!(mirror.used_bytes().unwrap(), 200);
-    assert_eq!(probes(&mirror).0, listings, "no listing");
+    #[cfg(not(target_os = "linux"))]
+    let listings = listings + 2;
+    assert_eq!(probes(&mirror).0, listings);
     // After a lost report, the directory is listed again.
     crate::sync::lock(&mirror.shared.usage).count_failed();
     write(&foreign, 300);
@@ -1606,6 +1615,7 @@ async fn the_count_follows_files_another_process_adds_without_a_listing() {
 /// directory and the leases once; later reads find that scan standing until
 /// a counted file or a lease changes, or a lease or download it found held
 /// is no longer held, as when another process dies holding one.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_full_mirror_is_scanned_again_only_once_its_scan_could_differ() {
     let directory = temporary_directory("room-full");
@@ -2594,7 +2604,10 @@ fn eviction_for_a_full_disk_takes_only_what_it_needs() {
     assert!(!mirror.make_room(SIZE, SIZE).unwrap());
     disk(&[DISK_RESERVE, DISK_RESERVE + SIZE]);
     assert!(mirror.make_room(SIZE, SIZE).unwrap());
+    #[cfg(target_os = "linux")]
     assert_eq!(probes(&mirror).2, scans, "the scan stands");
+    #[cfg(not(target_os = "linux"))]
+    assert_eq!(probes(&mirror).2, scans + 2, "each miss scans again");
     drop(lease);
     std::fs::remove_dir_all(directory).unwrap();
 }
@@ -4375,6 +4388,7 @@ async fn a_mirror_keeps_its_directory_when_a_symlink_above_it_is_retargeted() {
 
 /// Dropping the last `Usage` handle for a directory removes its entry from
 /// `by_watch` and releases the underlying kernel `inotify` watch descriptor.
+#[cfg(target_os = "linux")]
 #[test]
 fn dropping_usage_releases_its_inotify_watch() {
     let directory = temporary_directory("inotify-drop");

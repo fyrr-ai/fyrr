@@ -39,6 +39,9 @@ hyper.workspace = true
 axum.workspace = true
 reqwest.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 fyrr-test-support.workspace = true
 lance-index.workspace = true

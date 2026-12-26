@@ -14,7 +14,10 @@ const MAX_CURSOR: usize = 4096;
 #[derive(Serialize, Deserialize)]
 pub(super) struct DirectoryPosition {
     pub stamp: (u64, u64, i64, i64),
+    #[cfg(not(target_os = "macos"))]
     pub offset: i64,
+    #[cfg(target_os = "macos")]
+    pub offset: (u64, usize),
 }
 
 #[derive(Serialize, Deserialize)]

@@ -10,6 +10,7 @@ env = { FYRR_TEST_READER_OPERATOR = "diff-reader-operator-token-0002", FYRR_TEST
 append = """
 [[identity.api_keys]]
 name = "diff"
+roles = ["read", "list"]
 key = { env = "FYRR_TEST_TITLE_KEY" }
 readers = ["grp:allow", "grp:group"]
 [reader.http]
@@ -57,6 +58,12 @@ snapshot = false
 [[step]]
 name = "the connect page is off by default"
 http = { method = "GET", path = "/", want = 404 }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "list a namespace page"
+http = { method = "GET", path = "/v1/namespaces?page_size=10", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" } }
 requests = "local"
 snapshot = false
 
