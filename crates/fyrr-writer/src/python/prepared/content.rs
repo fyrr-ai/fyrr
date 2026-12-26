@@ -290,6 +290,10 @@ impl Preparation<'_> {
             permission_stream,
             |page| {
                 for entry in &page.quarantined {
+                    *stats
+                        .quarantine_entries
+                        .entry(entry.reason.clone())
+                        .or_default() += 1;
                     if entry.reason == WriterError::EmbeddingTextRefused.as_str() {
                         *stats.embedding_text_refused.get_or_insert(0) += 1;
                     }

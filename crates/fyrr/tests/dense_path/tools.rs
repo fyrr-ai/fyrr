@@ -2179,18 +2179,23 @@ Path(sys.argv[2]).write_bytes(pdf())
     let unchanged = success(&config, &["writer", "sync", "allowed", "--kind", "content"]);
     assert_eq!(unchanged["stats"]["batches"], 0);
     assert_eq!(unchanged["stats"]["without_text"], 1);
+    assert!(unchanged["stats"].get("quarantine_entries").is_none());
     std::fs::copy(scanned, readable).unwrap();
     std::fs::write(sources.join("invalid.txt"), [0xff]).unwrap();
     assert_eq!(
         terminal(&["sync", "allowed", "--kind", "content"]),
-        ["allowed: 1 new or updated, 1 marked for deletion, 2 without text, 1 quarantined."]
+        [
+            "allowed: 1 new or updated, 1 marked for deletion, 2 without text, 1 quarantined (document_invalid=1)."
+        ]
     );
     success(&config, &["writer", "commit"]);
     let published = status();
     let row = &published["sources"]["allowed"];
     assert_eq!(row["documents"], 1);
     assert_eq!(row["without_text"], 2);
+    assert_eq!(row["quarantine_entries"], json!({"document_invalid": 1}));
     let table = terminal(&["status", "--sources"]).join("\n");
+    assert!(table.contains("document_invalid=1"), "{table}");
     assert!(table.contains("allowed content: 2 without text"), "{table}");
     let piped = success(
         &config,
@@ -2200,6 +2205,10 @@ Path(sys.argv[2]).write_bytes(pdf())
     assert_eq!(forced.len(), 1);
     assert_eq!(serde_json::from_str::<Value>(&forced[0]).unwrap(), piped);
     assert_eq!(piped["stats"]["without_text"], 2);
+    assert_eq!(
+        piped["stats"]["quarantine_entries"],
+        row["quarantine_entries"]
+    );
     for marker in [
         "tajná",
         "private text",

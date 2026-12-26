@@ -16,6 +16,7 @@ use fyrr_core::connector::{
 use fyrr_core::parse_contract;
 use fyrr_core::version::Contract;
 use serde::Serialize;
+use std::collections::BTreeMap;
 
 /// Bounds of one content batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -104,6 +105,8 @@ pub(crate) struct KindStats {
     pub oversized: u64,
     #[serde(default)]
     pub quarantined: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub quarantine_entries: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub without_text: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -124,6 +127,22 @@ pub(crate) struct KindStats {
     pub listing_complete: bool,
     /// Whether the last batch moved the cursor.
     pub cursor_advanced: bool,
+}
+
+impl KindStats {
+    /// Worker reports are untrusted. Only the envelope's fixed reason codes may leave.
+    pub(crate) fn valid_quarantine(&self) -> bool {
+        let total = self
+            .quarantine_entries
+            .iter()
+            .try_fold(0_u64, |sum, (code, &n)| match code.as_str() {
+                "document_invalid" | "document_oversized" | "embedding_text_refused" if n > 0 => {
+                    sum.checked_add(n)
+                }
+                _ => None,
+            });
+        total == Some(self.quarantined)
+    }
 }
 
 /// Checks batches of one sync kind of one source, in order.
