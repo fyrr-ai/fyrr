@@ -186,6 +186,14 @@ def test_message_body(mailbox):
     first, _ = content.documents[0]["body"]["changes"]
     assert first["sections"] == [{"text": "(No subject)\n\nTo: Hana <hana@x.org>\n\nBody"}]
 
+    # The container, the text and the attachments total 4,096 parts.
+    raw = b"Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n\r\nBody\r\n"
+    raw += b"--x\r\nContent-Disposition: attachment\r\n\r\nfile\r\n" * 4094 + b"--x--\r\n"
+    responses[_fetch(7)] = _literal(b"UID 7 FLAGS () ", raw)
+    content = testkit.run_sync("imap", "content", settings=settings, scope=SCOPE)
+    first, _ = content.documents[0]["body"]["changes"]
+    assert first["sections"] == [{"text": "(No subject)\n\nBody"}]
+
     damaged = _part("text/html", "broken")
     damaged.set_payload(b"\xff")
     for message, expected in bodies(_part, _multipart, damaged):
@@ -266,6 +274,12 @@ def _mixed_parts(disposition, count):
         pytest.param(_mixed_parts(b"inline" + b"(a);" * 128, 16), id="multipart-delimiters"),
         pytest.param(_mixed_parts(b"inline".ljust(128), 2048), id="multipart-bytes"),
         pytest.param(_mixed_parts(b"inline".ljust(4096, b"."), 4), id="multipart-lengths"),
+        pytest.param(
+            b"Content-Type: multipart/mixed; boundary=x\r\n\r\n"
+            + b"--x\r\n\r\n" * 4096
+            + b"--x--\r\n",
+            id="multipart-count",
+        ),
         pytest.param(
             b"Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n\r\nhi\r\n"
             b"--x\r\ncOntent-Disposition: inline" + b"\r\n\t;" * 300 + b"\r\n\r\ntext\r\n--x--\r\n",
