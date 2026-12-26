@@ -135,8 +135,10 @@ class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
             try:
                 visible = self._visible(profile, current)
             except _CheckPrimary as probe:
-                # A primary failure must escape the personal error handlers.
-                probe.read()
+                # Lazy verification combines this probe with any matching
+                # profile after the scans, outside the personal error handlers.
+                if not self._verify_files:
+                    probe.read()
                 continue
             except ValueError as error:
                 if str(error) in self._scan_failures:
@@ -149,19 +151,11 @@ class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
         return {root: Grant(current[root], tuple(sorted(users))) for root, users in grants.items()}
 
 
-class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
-    """Distinguish a personal denial from an unreadable file on the primary account."""
+class FileProfiles(DelegatedSnapshot[SettingsT, ScopeT]):
+    """Keep the primary session open for files matched by delegated profiles."""
 
-    _reconcile_revisions = True
-    _scan_failures = frozenset({"invalid_page"})
     _primary: ExitStack | None = None
     _read_errors: tuple[type[Exception], ...] = (ValueError,)
-
-    def _session(self, resource):
-        # Profiles and the last buffered block can read files after the listing closes.
-        if self._primary is not None:
-            return nullcontext(self._primary.enter_context(resource))
-        return resource
 
     def _personal_download(self, doc: File) -> bytes | None:
         try:
@@ -177,15 +171,51 @@ class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
                 raise _CheckPrimary(self._primary_reads[doc.root_id]) from error
             raise
 
+    def _session(self, resource):
+        if self._primary is not None:
+            return nullcontext(self._primary.enter_context(resource))
+        return resource
+
     def access(self) -> dict[str, Grant]:
         with ExitStack() as stack:
             self._primary = stack
-            self._primary_reads = {}
+            self._verify_files = {}
             self._verified: set[str] = set()
             try:
-                return super().access()
+                grants = super().access()
+                if self._verify_files:
+                    batcher = ContentBatcher(self.context.limits)
+                    for root in (grants.keys() | self._verified) & self._verify_files.keys():
+                        doc = self._verify_files[root]
+                        if root not in grants:
+                            doc.read()
+                            continue
+                        # A shared failure must still stop the pass.
+                        change = (
+                            self._document_change(doc)
+                            if root in self._verified
+                            else self._retry_revision(doc)
+                        )
+                        if (
+                            change is None
+                            or change.source_revision != grants[root].revision
+                            or batcher.oversized(batcher.encode(change))
+                        ):
+                            del grants[root]
+                return grants
             finally:
-                self._primary = self._primary_reads = None
+                self._primary = self._verify_files = self._primary_reads = None
+
+
+class DelegatedFiles(FileProfiles[SettingsT, ScopeT]):
+    """Distinguish a personal denial from an unreadable file on the primary account."""
+
+    _reconcile_revisions = True
+    _scan_failures = frozenset({"invalid_page"})
+
+    def access(self) -> dict[str, Grant]:
+        self._primary_reads = {}
+        return super().access()
 
 
 # Two 16-byte stamps, a 12-byte digest of quarantined IDs and at most
