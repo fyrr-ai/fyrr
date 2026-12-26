@@ -283,8 +283,9 @@ publishes the source on schedule. To do it at once, run
   match by company e-mail after you check e-mail confirmation and set
   `settings.corporate_domains`. It defaults to `[]` (needs v0.3.0).
 - **Every other connector** needs [links between accounts and
-  people](connectors/access.md#connect-accounts-to-people). Keycloak does not provide
-  them, so use `permissions = "fixed"` for these sources.
+  people](identity.md#link-source-accounts-to-people). With v0.3.0, use `links_file`
+  with Keycloak, SCIM or a snapshot. A link wins over verified e-mail. Removing it
+  allows matching by e-mail again. To refuse an account, link it to two different people.
 
 ### 5. Connect an MCP client
 

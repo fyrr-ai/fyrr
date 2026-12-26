@@ -169,10 +169,7 @@ too after you check e-mail confirmation and set `settings.corporate_domains`
 | --- | --- |
 | Over stdio, one person per process | Use the person's verified company e-mail as [`stdio_user`](../identity.md#one-person-over-stdio) for automatic matching. Otherwise add the account to `identity.stdio_readers` |
 | With an API key | Add the account to the `readers` of the [key](../identity.md#identityapi_keys) |
-| By signing in (OIDC) | Accounts without an automatic match need a link in a [directory snapshot](../identity.md#build-a-directory-snapshot) |
-
-Keycloak and SCIM provide no such links. Behind one of them, use `fixed` for the
-sources that need a link.
+| By signing in (OIDC) | Use a [directory snapshot](../identity.md#build-a-directory-snapshot) or an [account links file](../identity.md#link-source-accounts-to-people) with Keycloak, SCIM or a snapshot (file needs v0.3.0) |
 
 **A source of [public pages](#where-the-rights-come-from) has one account for everybody,**
 and a directory snapshot can link it to one person only. For people who sign in, use `fixed`

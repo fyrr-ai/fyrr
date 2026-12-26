@@ -103,6 +103,8 @@ pub enum WriterCommand {
     },
     /// Explain one person's access at the served publication. Requires the writer's encryption key.
     Explain(Explain),
+    /// List active source accounts with no matching person. Requires a terminal.
+    UnlinkedAccounts,
     /// Publish a retained version of a write API namespace again.
     Restore {
         /// Retained publication ID to restore through a new fenced Lance commit.
@@ -486,6 +488,28 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                     report.to_string()
                 })
             }),
+            WriterCommand::UnlinkedAccounts => {
+                if !std::io::stdout().is_terminal() {
+                    eprintln!("error: writer unlinked-accounts requires a terminal");
+                    return ExitCode::from(exit::FAILURE);
+                }
+                runtime_command(runtime, async {
+                    let head = fyrr_storage::optional_head(config)
+                        .await?
+                        .ok_or(WriterError::NamespaceUnavailable)?;
+                    let identity = crate::io::identity(config, &head).await?;
+                    let mut rows = Vec::new();
+                    crate::membership::grants::unlinked_counts(
+                        config,
+                        &identity,
+                        |source, account| {
+                            rows.push(serde_json::json!({"source": source, "account": account}));
+                        },
+                    )
+                    .await?;
+                    Ok(serde_json::Value::Array(rows))
+                })
+            }
             WriterCommand::Explain(args) => {
                 runtime_command(runtime, crate::membership::explain::run(config, args))
             }

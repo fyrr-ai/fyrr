@@ -292,6 +292,26 @@ fn directory_snapshot_errors_never_echo_private_input() {
         &sandbox,
         "directory snapshot diagnostics",
     );
+    let account = sentinels.mark("account");
+    let links = sandbox.input("links.json", &format!(r#"[{{"source":"s","account":"{account}","person":"{marker}@example.test","{marker}":1}}]"#));
+    let settings = std::fs::read_to_string(&config).unwrap();
+    let (base, _) = settings.split_once("[identity.directory]").unwrap();
+    std::fs::write(&config,format!("{base}[identity.directory]\nprovider='scim'\nissuer='https://issuer.test'\ncredentials={{env='SCIM_TOKEN'}}\nverified_domains=['example.test']\nlinks_file='{}'\n",links.display())).unwrap();
+    for (args, code) in [
+        (
+            &["writer", "sync", "--directory"][..],
+            "directory_links_invalid",
+        ),
+        (&["writer", "unlinked-accounts"][..], "terminal"),
+    ] {
+        let result = sandbox.configured(&config, args.iter().copied(), &[]);
+        assert_clean(&sentinels, &result, &sandbox, "account links");
+        assert!(
+            !result.status.success() && common::text(&result).1.contains(code),
+            "{:?}",
+            common::text(&result)
+        );
+    }
 }
 
 #[test]

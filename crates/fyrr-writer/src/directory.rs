@@ -169,6 +169,10 @@ pub(crate) struct Prior {
     pub(crate) snapshot: Option<DirectorySnapshot>,
 }
 impl Prior {
+    pub(crate) fn awaiting_directory(&self) -> bool {
+        crate::membership::awaited(&self.identity, fyrr_core::identity::RECOVERY_DIRECTORY)
+    }
+
     pub(crate) async fn read(
         config: &Config,
         head: &fyrr_core::publication::ServingHead,

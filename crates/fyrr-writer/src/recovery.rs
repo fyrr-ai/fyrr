@@ -31,36 +31,43 @@ pub(crate) async fn confirm_directory(config: &Config) -> Result<serde_json::Val
         if !crate::membership::awaited(&current, fyrr_core::identity::RECOVERY_DIRECTORY) {
             return Err(WriterError::RecoveryNotPending);
         }
-        match directory_of(&current)? {
-            None => {
-                let empty = crate::directory_pull::base(config, "scim");
-                crate::directory::publish_read(config, &empty, &lease, None, None).await?;
-                current = crate::io::identity(config, &lease.head().await?).await?;
-            }
-            // A SCIM change names SCIM and stores its state with the
-            // directory, which a pulled one never holds, whatever it names.
-            // An empty one is what this command publishes when no change came,
-            // so a run stopped before it cleared the entry finishes here: an
-            // empty directory grants nothing.
+        let input = directory_of(&current)?;
+        let mut snapshot = match input {
+            None => crate::directory_pull::base(config, "scim"),
             Some(input) => {
                 let copied_at = current
                     .closed()
                     .ok_or(WriterError::RecoveryNotPending)?
                     .copied_at;
-                let stored = crate::directory_pull::stored(config, &current).await?;
-                let written = |snapshot: &fyrr_core::directory::DirectorySnapshot| {
-                    snapshot.state.is_some()
-                        || (snapshot.users.is_empty()
-                            && snapshot.groups.is_empty()
-                            && snapshot.links.is_empty())
-                };
+                let stored = crate::directory_pull::stored(config, &current)
+                    .await?
+                    .ok_or(WriterError::RecoveryNotPending)?;
+                // Only SCIM writes state. An interrupted empty confirmation
+                // can have links but still has no users or groups.
+                let empty = stored.users.is_empty()
+                    && stored.groups.is_empty()
+                    && (stored.links.is_empty() || config.identity.directory.links_file.is_some());
                 if input.id != "scim"
                     || input.read_at <= copied_at
-                    || !stored.as_ref().is_some_and(written)
+                    || (stored.state.is_none() && !empty)
                 {
                     return Err(WriterError::RecoveryNotPending);
                 }
+                stored
             }
+        };
+        let mut needs_publication = input.is_none();
+        if config.identity.directory.links_file.is_some() {
+            let links = crate::directory_pull::initial_links(config).await?;
+            if links != snapshot.links {
+                snapshot.links = links;
+                needs_publication = true;
+            }
+        }
+        if needs_publication {
+            snapshot.built_at = fyrr_core::clock::now();
+            crate::directory::publish_read(config, &snapshot, &lease, None, None).await?;
+            current = crate::io::identity(config, &lease.head().await?).await?;
         }
         let confirmed = directory_of(&current)?
             .cloned()

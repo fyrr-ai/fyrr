@@ -2265,6 +2265,14 @@ fn directory_defaults_to_none_and_rejects_unimplemented_providers() {
         ))
         .is_err()
     );
+    let invalid = errors_with(
+        "[identity.directory]\nprovider='snapshot'\nsnapshot_file='users.json'\nlinks_file=''\n",
+    );
+    assert!(
+        invalid
+            .iter()
+            .any(|issue| issue.contains("identity.directory.links_file"))
+    );
     let example = parse(&common::read(EXAMPLE)).unwrap();
     assert!(example.config.identity.directory.credentials.is_none());
 }
