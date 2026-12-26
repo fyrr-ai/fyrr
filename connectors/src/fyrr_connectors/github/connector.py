@@ -463,15 +463,17 @@ class GitHub(Connector[Settings, Scope]):
                         known = self._lookup(file.root)
                         if known and _stamped(known, stamp):
                             continue
-                        if known is None and (not file.size or file.blob in state.blank):
+                        if known is None and (file.size == 0 or file.blob in state.blank):
                             continue
                         if not acquired:
                             # Without a change the time until the next hand-over is for files.
                             yield from pause(False)
                         try:
-                            if file.size > limits.document_max_bytes:
+                            if file.size is not None and file.size > limits.document_max_bytes:
                                 raise render.InvalidDocument
                             body = self.tree.blob(repo, file)
+                            if len(body) > limits.document_max_bytes:
+                                raise render.InvalidDocument
                             # Only the latest commit of the file is read.
                             commits = self.client.pages(
                                 repo.path + "/commits",
@@ -494,7 +496,7 @@ class GitHub(Connector[Settings, Scope]):
                                 )
                             else:
                                 if (
-                                    file.size
+                                    file.size != 0
                                     and len(state.blank) < MAX_BLANK_BLOBS
                                     and file.blob not in state.blank
                                 ):

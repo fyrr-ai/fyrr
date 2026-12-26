@@ -175,7 +175,7 @@ class FakeGitHub:
             "id": user_id,
             "login": login or f"synthetic-{user_id}",
             "type": kind,
-            "permissions": {"pull": read},
+            "permissions": {"pull": read, "push": False, "admin": False},
             **fields,
         }
         self.acls[repo_id].append(entry)
@@ -207,16 +207,31 @@ class FakeGitHub:
             return None
         result = dict(entry)
         name = self.repos[repo_id]["full_name"]
-        result["repository_url"] = self.origin + f"/repos/{name}"
         result["html_url"] = (
             f"https://github.com/{name}/{'pull' if kind == 'pr' else 'issues'}/{ordinal}"
         )
         result["comments"] = len(self.comments[key])
         if kind == "pr":
+            result.setdefault("merged_at", None)
             result["review_comments"] = len(self.inline[key])
             result["base"] = {"repo": {"id": repo_id, "pushed_at": self.pushed_at}}
             result["mergeable"] = self.mergeable
+        else:
+            result["repository_url"] = self.origin + f"/repos/{name}"
         return result
+
+    def _as_issue(self, topic, repo_id, ordinal):
+        for key in ("base", "mergeable", "merged_at", "review_comments"):
+            del topic[key]
+        topic["id"] = self.issue_ids.get((repo_id, ordinal), 2000 + ordinal)
+        topic["repository_url"] = self.origin + "/repos/" + self.repos[repo_id]["full_name"]
+        html = topic["html_url"]
+        topic["pull_request"] = {
+            "url": topic["repository_url"] + f"/pulls/{ordinal}",
+            "html_url": html,
+            "diff_url": html + ".diff",
+            "patch_url": html + ".patch",
+        }
 
     def _parts(self, repo_id, kind, ordinal, entries, tag):
         name = self.repos[repo_id]["full_name"]
@@ -299,6 +314,9 @@ class FakeGitHub:
                     "app_id": self.app_id,
                     "account": {"id": self.account_id},
                     "suspended_at": None,
+                    "permissions": dict.fromkeys(
+                        ("contents", "issues", "pull_requests", "metadata"), "read"
+                    ),
                 },
                 {},
             )
@@ -315,10 +333,21 @@ class FakeGitHub:
         if path == "/installation/repositories":
             installed = [repo for repo in self.repos.values() if repo["installed"]]
             entries, paging = self._page(installed, path, params)
-            return 200, {"total_count": len(installed), "repositories": entries}, paging
+            return (
+                200,
+                {
+                    "total_count": len(installed),
+                    "repositories": [
+                        {k: v for k, v in repo.items() if k != "installed"} for repo in entries
+                    ],
+                },
+                paging,
+            )
         if path.startswith("/repositories/"):
             repo = self.repos.get(int(path.split("/")[-1]))
-            return (200, repo, {}) if repo and repo["installed"] else (404, {}, {})
+            if not repo or not repo["installed"]:
+                return 404, {}, {}
+            return 200, {k: v for k, v in repo.items() if k != "installed"}, {}
         segments = path.split("/")
         if len(segments) < 5 or segments[1] != "repos":
             return 404, {}, {}
@@ -345,8 +374,10 @@ class FakeGitHub:
                     continue
                 topic = self._topic(owner, kind, ordinal)
                 if route == "issues" and kind == "pr":
-                    topic["id"] = self.issue_ids.get((repo_id, ordinal), 2000 + ordinal)
-                    topic["pull_request"] = {}
+                    self._as_issue(topic, repo_id, ordinal)
+                elif route == "pulls":
+                    for field in ("comments", "review_comments", "mergeable"):
+                        del topic[field]
                 if params.get("since") and topic["updated_at"] <= params["since"]:
                     continue
                 entries.append(topic)
@@ -382,8 +413,7 @@ class FakeGitHub:
             if len(tail) == 2:
                 topic = self._topic(*key)
                 if topic and kind == "pr" and tail[0] == "issues":
-                    topic["pull_request"] = {}
-                    topic["id"] = self.issue_ids.get((repo_id, ordinal), 2000 + ordinal)
+                    self._as_issue(topic, repo_id, ordinal)
                 return (200, topic, {}) if topic else (404, {}, {})
             collection = (
                 self.reviews

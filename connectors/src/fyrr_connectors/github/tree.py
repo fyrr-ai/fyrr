@@ -72,7 +72,7 @@ class FileRef:
     path: str
     blob: str
     commit: str
-    size: int
+    size: int | None
 
     @property
     def root(self) -> str:
@@ -170,7 +170,7 @@ class Tree:
                     and eligible(path, prose=scope.prose, code=scope.code)
                 ):
                     size = entry.get("size")
-                    if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+                    if "size" in entry and (type(size) is not int or size < 0):
                         raise ValueError("github_tree_invalid")
                     yield FileRef(repo.id, scope.branch, path, blob, commit, size)
                 elif kind not in ("tree", "blob", "commit"):
@@ -188,6 +188,10 @@ class Tree:
             data = base64.b64decode(body["content"].replace("\n", ""), validate=True)
         except ValueError:
             raise ValueError("github_blob_invalid") from None
-        if body.get("size") != len(data):
+        # A blob can report null. Check the decoded bytes against the tree in that case.
+        if "size" not in body:
+            raise ValueError("github_blob_invalid")
+        size = body["size"] if body["size"] is not None else file.size
+        if size is not None and (type(size) is not int or size != len(data)):
             raise ValueError("github_blob_invalid")
         return data

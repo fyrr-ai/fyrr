@@ -83,6 +83,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - Web and OneNote quarantine unreadable pages, sync the rest and retry those pages on the next run (needs v0.3.0).
 - [Miro](docs/connectors/miro.md#documents) keeps scanning when optional timestamps or page counts are missing and quarantines items with missing data or sticky notes with missing content.
 - HubSpot, Azure DevOps, Discourse, MediaWiki and ServiceNow quarantine unreadable items and retry them on the next scan (needs v0.3.0).
+- [GitHub](docs/connectors/github.md#documents) indexes issues with plain string labels and files whose tree entry omits the size or whose blob reports a null size.
 - For repositories selected by numeric ID, the [GitHub connector](docs/connectors/github.md#permissions) clears permissions for removed files and excluded issues and pull requests on the next permissions sync.
 - [Jira](docs/connectors/jira.md#documents) rechecks issues missing from the catch-up search and removes those that moved out of scope during the sync.
 - [Discord](docs/connectors/discord.md#limits) keeps indexed messages when the bot loses **Read Message History** and Discord returns an empty list.
