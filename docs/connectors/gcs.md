@@ -2,7 +2,8 @@
 
 > **In short**
 >
-> - **Reads** the `.txt` and `.md` objects under one bucket prefix, in its subfolders too, and
+> - **Reads** the `.txt`, `.md` and [subtitle](README.md#subtitles-needs-v030) objects under
+>   one bucket prefix, in its subfolders too, and
 >   [PDF and Office files](#pdf-and-office-files) if you turn them on.
 > - **Needs** a Google OAuth access token that can list and read the objects.
 > - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).

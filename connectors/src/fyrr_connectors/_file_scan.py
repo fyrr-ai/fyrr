@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import replace
 from uuid import uuid4
 
+from ._files import TEXT
 from ._item_scan import ItemError
 from ._snapshot import File, SyncedSnapshot
 from .arrow import Upsert, document_changes
@@ -76,7 +77,7 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
                 and not self.context.full
                 and doc.size == 0
                 and doc.root_id not in known
-                and doc.title.lower().endswith((".txt", ".md"))
+                and doc.title.lower().endswith(TEXT)
             ):
                 seen.remove(doc.root_id)
                 continue

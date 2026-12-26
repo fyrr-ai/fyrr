@@ -10,7 +10,7 @@ from urllib.parse import quote
 from .. import _http
 from .._delegated import DelegatedFiles
 from .._file_scan import BlockedFile, FileScan
-from .._files import FORMATS, require_documents
+from .._files import FORMATS, TEXT, require_documents
 from .._item_scan import ItemError
 from .._snapshot import File
 from .._snapshot_http import client
@@ -32,7 +32,7 @@ def _objects(api, path: str, scope: Scope, listed) -> Iterator[dict]:
     seen: set[str] = set()
     previous = ""
     count = 0
-    extensions = (".txt", ".md") + (FORMATS if scope.include_documents else ())
+    extensions = TEXT + (FORMATS if scope.include_documents else ())
     while True:
         page, headers = api.get_with_headers(path, params=params)
         # GCS omits items on an empty page, which may still have a continuation.

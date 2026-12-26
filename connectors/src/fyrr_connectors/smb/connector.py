@@ -26,7 +26,7 @@ from smbprotocol.tree import TreeConnect
 
 from .._delegated import DelegatedFiles
 from .._file_scan import BlockedFile, FileScan
-from .._files import FORMATS, require_documents
+from .._files import FORMATS, TEXT, require_documents
 from .._item_scan import ItemError
 from .._profiles import Principal
 from .._snapshot import MAX_ENTRIES, File
@@ -153,7 +153,7 @@ def _entries(directory, scope, listed):
                         raise ValueError("smb_invalid_entry")
                     yield name
                 continue
-            if name.lower().endswith((".txt", ".md")) or (
+            if name.lower().endswith(TEXT) or (
                 scope.include_documents and name.lower().endswith(FORMATS)
             ):
                 fields = ("end_of_file", "change_time", "last_write_time")

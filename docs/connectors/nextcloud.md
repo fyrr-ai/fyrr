@@ -2,7 +2,8 @@
 
 > **In short**
 >
-> - **Reads** the `.txt` and `.md` files directly in one Nextcloud folder, and
+> - **Reads** the `.txt`, `.md` and [subtitle files](README.md#subtitles-needs-v030)
+>   directly in one Nextcloud folder, and
 >   [PDF and Office files](#pdf-and-office-files) if you turn them on.
 > - **Leaves out** other formats and, by default, subfolders. You can
 >   [include a whole tree](#read-a-tree-needs-v030).

@@ -13,7 +13,7 @@ from uuid import uuid4
 from .. import _http
 from .._delegated import _PREFIX, CheckpointedFiles
 from .._file_scan import _MAX_RETRIES, BlockedFile, FileScan
-from .._files import FORMATS, require_documents
+from .._files import FORMATS, TEXT, require_documents
 from .._graph import pages
 from .._graph_access import GraphSnapshot, TokenSettings
 from .._item_scan import ItemError
@@ -129,8 +129,7 @@ def _file(item, scope: Scope, identity: str) -> _File | None:
     ):
         raise ItemError("onedrive_item_invalid")
     if not (
-        name.lower().endswith((".txt", ".md"))
-        or (scope.include_documents and name.lower().endswith(FORMATS))
+        name.lower().endswith(TEXT) or (scope.include_documents and name.lower().endswith(FORMATS))
     ):
         return None
     # Graph addresses the file by ID. A percent escape in a name is literal.
@@ -212,7 +211,7 @@ def _confirm(api, path: str, scope: Scope, file: _File) -> None:
 class _GraphFile(File):
     @property
     def empty_text_file(self) -> bool:
-        return self.size == 0 and self.title.lower().endswith((".txt", ".md"))
+        return self.size == 0 and self.title.lower().endswith(TEXT)
 
     def download(self, limit: int) -> bytes | None:
         # Even a file that cannot be downloaded needs its metadata confirmed.

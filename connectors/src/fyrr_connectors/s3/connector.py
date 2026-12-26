@@ -15,7 +15,7 @@ from requests import PreparedRequest
 from .. import _http
 from .._delegated import FILE_SCAN_FAILURES, DelegatedSnapshot
 from .._file_scan import BlockedFile, FileScan
-from .._files import FORMATS, require_documents
+from .._files import FORMATS, TEXT, require_documents
 from .._item_scan import ItemError
 from .._snapshot import File
 from .._snapshot_http import client
@@ -136,7 +136,7 @@ def _objects(api, scope: Scope, listed) -> Iterator[tuple[str, str, int]]:
             ):
                 raise ValueError("s3_page_invalid")
             previous = key
-            if key.lower().endswith((".txt", ".md")) or (
+            if key.lower().endswith(TEXT) or (
                 scope.include_documents and key.lower().endswith(FORMATS)
             ):
                 yield key, etag, int(size)

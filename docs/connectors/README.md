@@ -349,9 +349,26 @@ large one it takes long and uses up requests.
 No output means that the read worked. The script knows neither where the last sync stopped
 nor what is indexed, so it cannot show a failure that depends on them.
 
+## Subtitles (needs v0.3.0)
+
+Azure Blob Storage, Box, Dropbox, Google Cloud Storage, Nextcloud, OneDrive, S3, SharePoint
+and SMB read `.vtt` and `.srt` files as [local files](local-files.md#subtitles-needs-v030)
+do: in parts of about half a minute that start with their time, such as `[0:12:34]`. The
+first part starts with the file name.
+
+The first content sync after the upgrade adds the subtitle files that are already in the
+folder. They are read by default, like `.txt` files. With `permissions = "sync"`, run a
+permissions sync and commit as well before anyone can find them. They count towards the
+limit of 100,000 documents of a source.
+
+A subtitle file that is not UTF-8 or cannot be read as subtitles goes into
+[quarantine](../architecture.md#terms). If a source has no other file that fyrr can read,
+the sync fails with `no_readable_items` and deletes nothing. Save the file as UTF-8 or
+move it out of the folder.
+
 ## PDF and Office files
 
-These connectors read `.txt` and `.md` files, and PDF, DOCX, XLSX and PPTX files when
+These connectors read `.txt`, `.md` and subtitle files, and PDF, DOCX, XLSX and PPTX files when
 you ask for them: Azure Blob Storage, Box, Dropbox, Google Cloud Storage, Nextcloud,
 OneDrive, S3, SharePoint and SMB. [Local files](local-files.md) and
 [Google Drive](google-drive.md) can do it too, with settings of their own.

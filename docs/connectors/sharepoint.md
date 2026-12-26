@@ -69,7 +69,8 @@ omits `Sites.Selected`. Try delta reads on a real tenant before relying on them.
    include_documents = false
    ```
 
-The connector reads the `.txt` and `.md` files directly in that folder. Set
+The connector reads the `.txt`, `.md` and [subtitle files](README.md#subtitles-needs-v030)
+directly in that folder. Set
 `include_documents = true` and install the extra `documents` for
 [PDF and Office files](README.md#pdf-and-office-files). The
 [limits of OneDrive](onedrive.md#limits) hold for these files too, and the writer needs to

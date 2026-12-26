@@ -2,7 +2,8 @@
 
 > **In short**
 >
-> - **Reads** the `.txt` and `.md` files directly in one OneDrive folder, and
+> - **Reads** the `.txt`, `.md` and [subtitle files](README.md#subtitles-needs-v030)
+>   directly in one OneDrive folder, and
 >   [PDF and Office files](#pdf-and-office-files) if you turn them on.
 > - **Leaves out** shortcuts and, by default, subfolders. You can also
 >   [read a tree](#read-a-tree-needs-v030).

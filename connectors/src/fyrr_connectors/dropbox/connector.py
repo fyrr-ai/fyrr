@@ -13,7 +13,7 @@ from uuid import uuid4
 from .. import _http
 from .._delegated import _NO_QUARANTINES, CheckpointedFiles
 from .._file_scan import BlockedFile, FileScan
-from .._files import FORMATS, require_documents
+from .._files import FORMATS, TEXT, require_documents
 from .._http import MAX_RESPONSE, entries
 from .._item_scan import ItemError
 from .._profiles import Principal
@@ -50,7 +50,7 @@ def _dropbox_lower(path: str) -> str:
 
 def _items(api, folder: str, scope: Scope, listed) -> Iterator[dict]:
     prefix = _dropbox_lower(folder) + "/"
-    extensions = (".txt", ".md") + (FORMATS if scope.include_documents else ())
+    extensions = TEXT + (FORMATS if scope.include_documents else ())
     path = "/2/files/list_folder"
     page = api.post_read(path, json={"path": folder, "recursive": False})
     seen: set[str] = set()

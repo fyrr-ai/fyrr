@@ -10,7 +10,7 @@ from urllib.parse import quote
 
 import pytest
 from documents import pdf, word
-from file_scans import check_content, check_quarantine, only_quarantined
+from file_scans import TALK, check_content, check_quarantine, only_quarantined, talk_sections
 from file_scans import scan as file_scan
 from smbprotocol.connection import Connection
 from smbprotocol.exceptions import (
@@ -294,6 +294,14 @@ def test_documents(smb, monkeypatch):
         monkeypatch.setattr(sys, "executable", executable)
         with pytest.raises(RuntimeError, match="document_worker_failed"):
             run(documents=True)
+
+
+def test_subtitles(smb):
+    run, pages, state, _ = smb
+    state.update(body=TALK, size=len(TALK))
+    pages[:] = [[entry(".")], [entry("talk.vtt", size=len(TALK))]]
+    [change] = run()["changes"]
+    assert change["sections"] == talk_sections("talk.vtt")
 
 
 def test_changed_files(smb, monkeypatch):
