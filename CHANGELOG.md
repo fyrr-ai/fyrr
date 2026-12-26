@@ -26,6 +26,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [SCIM provisioning](docs/identity.md#scim) accepts the documented Microsoft Entra ID and Okta requests, including changes without `If-Match` (needs v0.3.0).
 - HTTP readers can show a public [setup page](docs/connect.md#the-team-setup-page) with the server address, Claude connector links and instructions for each assistant (needs v0.3.0).
 - The [team server](docs/team-login.md) can import a Keycloak realm for Google Workspace, Microsoft Entra ID or [LDAP and Active Directory](docs/team-login.md#ldap-or-active-directory) sign-in.
+- [SMB](docs/connectors/smb.md#read-a-tree-needs-v030) can index a folder tree or a whole share with `include_subfolders = true` (needs v0.3.0).
 - [Google Drive](docs/connectors/google-drive.md) sources with fixed readers can index files and folders shared with a service account without domain-wide delegation (needs v0.3.0).
 - [Microsoft 365 sources](docs/connectors/README.md#microsoft-365-app-registration-needs-v030) with fixed readers can renew Graph tokens during a scan using an app registration, except for OneNote.
 - The [JSON Lines connector](docs/connectors/jsonl.md) imports exported documents from one file with fixed readers and links hits to the original pages.

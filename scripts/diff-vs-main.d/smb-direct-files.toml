@@ -1,0 +1,45 @@
+# A direct file and a subfolder on the live Samba fixture (Docker Compose).
+# Each side uses a fresh loopback port and therefore different path IDs.
+storage = ["local"]
+
+[fixture]
+documents = 0
+publish = false
+
+[fixture.fake]
+script = "../../scripts/live_fixtures/smb.py"
+env = { FYRR_SMB_PRIMARY = "primary" }
+source = """
+[[sources]]
+id = "docs"
+type = "smb"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+host = "127.0.0.1"
+port = {endpoint}
+username = "primary"
+password = { env = "FYRR_SMB_PRIMARY" }
+[sources.scope]
+share = "Team"
+folder = "Docs"
+"""
+
+[[step]]
+name = "read only direct files"
+run = ["writer", "sync", "docs", "--kind", "content"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "publish the file"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "skip unchanged content"
+run = ["writer", "sync", "docs", "--kind", "content"]
+want = 0
+snapshot = false

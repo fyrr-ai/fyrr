@@ -2052,7 +2052,11 @@ texts = ["with up to 16 KiB of text"]
 
 [[limit]]
 doc = "docs/connectors/smb.md"
-texts = ["A file over 16 MiB or `writer.document_max_bytes`"]
+texts = [
+  "A file over 16 MiB or `writer.document_max_bytes`",
+  "per read of at most 64 KiB",
+  "File addresses longer than 4,096 bytes after URL encoding",
+]
 
 [[limit]]
 doc = "docs/connectors/snowflake.md"

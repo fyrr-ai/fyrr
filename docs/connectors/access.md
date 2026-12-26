@@ -239,6 +239,9 @@ Azure Blob Storage and SMB use the writer's revisions to skip unchanged files.
 When a personal download fails on one of these three services, the main account
 checks the file once per pass. If it also fails, the run stops and published rights stay
 in place. A failure confined to one profile in both passes excludes only that reader.
+For an [SMB tree](smb.md#read-a-tree-needs-v030), an access denial for one profile
+excludes that reader only from the denied file or subfolder. The main account
+does not repeat that read.
 
 For Google Cloud Storage and Azure Blob Storage the connector limits each account
 to 10,000 requests per pass, including listing pages and retries. Hitting this limit stops

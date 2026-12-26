@@ -110,7 +110,7 @@ supports `fixed`.
 | [OneDrive](onedrive.md) | `onedrive` | Files in one folder | Profiles | Simulated |
 | [S3](s3.md) | `s3` | Files under one bucket prefix | Profiles | Reads daily, on a compatible server |
 | [SharePoint](sharepoint.md) | `sharepoint` | Pages of one site, and a library folder | Profiles | Simulated |
-| [SMB](smb.md) | `smb` | Files in one folder of an encrypted share | Profiles | Daily |
+| [SMB](smb.md) | `smb` | Files in a folder or tree on an encrypted share | Profiles | Daily |
 
 ### Documents and wikis
 

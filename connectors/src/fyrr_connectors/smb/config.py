@@ -1,4 +1,4 @@
-"""A trusted SMB endpoint and a single directory in a share."""
+"""A trusted SMB endpoint and a directory or tree in a share."""
 
 import re
 
@@ -49,12 +49,20 @@ class Settings(ConfigModel):
 
 class Scope(FileScope):
     share: str = setting(description="Disk share name", pattern=r"^.{1,80}$")
-    folder: str = setting(
-        description="One directory directly under the share", pattern=r"^.{1,255}$"
+    folder: str | None = setting(
+        description="Directory directly under the share. Omit for the whole tree",
+        pattern=r"^.{1,255}$",
+        default=None,
+    )
+    include_subfolders: bool = setting(
+        description="Read the whole tree below the folder or share", default=False
     )
 
     def __post_init__(self):
         if not valid_name(self.share) or self.share.upper() == "IPC$":
             raise ConfigError("scope.share", "expected a disk share name")
-        if not valid_name(self.folder):
+        if self.folder is None:
+            if not self.include_subfolders:
+                raise ConfigError("scope.folder", "required unless include_subfolders is true")
+        elif not valid_name(self.folder):
             raise ConfigError("scope.folder", "expected a directory name")
