@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 import pytest
 from documents import pdf, word
 from fake_http import JsonHandler, Serving
-from file_scans import check_content
+from file_scans import check_content, check_quarantine, only_quarantined
 from file_scans import scan as file_scan
 
 from fyrr_connectors import _http, runtime, testkit
@@ -67,6 +67,8 @@ def azure(monkeypatch):
                 return self.send_json(503, {})
             if token == download.get("denied"):
                 return self.send_json(403, {})
+            if self.path.endswith(("/first.txt", "/last.txt")) and self.headers["If-Match"] == ETAG:
+                return self.send_json(200, BODY, {"ETag": ETAG})
             if self.path == "/team-docs/" + quote(PREFIX + "first.txt"):
                 return self.send_json(200, b"x", {"ETag": '"first"'})
             if self.path.startswith("/team-docs/" + quote(PREFIX)):
@@ -202,26 +204,27 @@ def test_incomplete_download(azure, change):
 
 
 def test_quarantine_keeps_blob_identity(azure):
-    run, pages, download, calls, _, _ = azure
+    _, pages, download, calls, endpoint, _ = azure
+    settings = dict(api_endpoint=endpoint, access_token={"env": "FYRR_TEST_AZURE"})
     pages[1] = pages[1].replace("<Content-Encoding/>", "<Content-Encoding>gzip</Content-Encoding>")
-    [encoded] = run()["changes"]
+    encoded = only_quarantined("azure-blob", settings, SCOPE)
     assert encoded["sections"] == [{"text": "\0"}]
     assert len(calls) == 2
     pages[1] = pages[1].replace(">gzip<", ">Identity<")
     pages[1] = pages[1].replace("<Properties>", "<Properties><AccessTier>Archive</AccessTier>")
-    assert run()["changes"] == [encoded]
+    assert only_quarantined("azure-blob", settings, SCOPE) == encoded
     assert len(calls) == 4
     pages[1] = pages[1].replace(">Archive<", ">Cool<")
     download["headers"]["Content-Encoding"] = "Identity"
     download["body"] = b"\xff" * len(BODY)
-    [invalid] = run()["changes"]
+    invalid = only_quarantined("azure-blob", settings, SCOPE)
     assert invalid["sections"] == [{"text": "\0"}]
     assert len(calls) == 7 and invalid["root_id"] == encoded["root_id"]
     calls.clear()
     pages[1] = pages[1].replace(
         f">{len(BODY)}<", f">{testkit.DEFAULT_LIMITS.document_max_bytes + 1}<"
     )
-    [large] = run()["changes"]
+    large = only_quarantined("azure-blob", settings, SCOPE)
     assert large["root_id"] == invalid["root_id"]
     assert large["sections"] == [{"text": "\0"}]
     assert len(calls) == 2
@@ -240,8 +243,48 @@ def test_explicit_scope(azure):
             Settings.parse({**settings, "api_endpoint": origin})
 
 
+@pytest.mark.parametrize("encoded", [False, True])
+def test_mixed_files(azure, encoded):
+    run, pages, download, calls, endpoint, _ = azure
+    settings = dict(api_endpoint=endpoint, access_token={"env": "FYRR_TEST_AZURE"})
+    item = pages[1][pages[1].index("<Blob>") : pages[1].index("</Blobs>")]
+    names = (PREFIX + "first.txt", PREFIX + "%252fother.txt", NAME, PREFIX + "last.txt")
+    pages[1] = pages[1].replace(item, "".join(item.replace(NAME, name) for name in names))
+    if encoded:
+        pages[1] = pages[1].replace(
+            "<Name>" + names[1], '<Name Encoded="true">' + quote(PREFIX + "bad\0.txt")
+        )
+    download["headers"]["ETag"] = '"changed"'
+    expected = ["/team-docs"] * 2 + [
+        "/team-docs/" + quote(name) for name in (names[0], NAME, names[-1])
+    ]
+    check_quarantine(
+        "azure-blob",
+        settings,
+        SCOPE,
+        calls,
+        expected,
+        lambda: download.update(headers={"ETag": ETAG}),
+        lambda: download.update(headers={"ETag": '"changed"'}),
+    )
+    download["status"] = 403
+    assert run()["changes"][2]["sections"] == [{"text": "\0"}]
+    download["body"] = b"<Error><Code>AuthorizationPermissionMismatch</Code></Error>"
+    assert run()["changes"][2]["sections"] == [{"text": "\0"}]
+    if encoded:
+        download["headers"]["x-ms-error-code"] = "AuthenticationFailed"
+    else:
+        download["body"] = b"<Error><Code>AuthenticationFailed</Code></Error>"
+    with pytest.raises(ValueError, match="http_failure"):
+        run()
+    download["status"] = 401
+    with pytest.raises(ValueError, match="http_failure"):
+        run()
+
+
 def test_documents(azure, monkeypatch):
-    run, pages, download, calls, _, _ = azure
+    run, pages, download, calls, endpoint, _ = azure
+    settings = dict(api_endpoint=endpoint, access_token={"env": "FYRR_TEST_AZURE"})
     pages[0] = pages[0].replace("skip.pdf", "skip.bin")
     original = pages[1]
     for suffix, data, expected in (
@@ -261,6 +304,8 @@ def test_documents(azure, monkeypatch):
         assert all(path == "/team-docs" for path, _, _ in calls)
         if expected is None:
             assert run("reconcile", documents=True)["root_ids"] == []
+        elif expected == "\0":
+            only_quarantined("azure-blob", settings, dict(SCOPE, include_documents=True))
         else:
             [change] = run(documents=True)["changes"]
             assert change["sections"][0]["text"].endswith(expected)
@@ -272,6 +317,15 @@ def test_documents(azure, monkeypatch):
 def test_changed_blobs(azure, monkeypatch):
     _, pages, _, calls, endpoint, versions = azure
     settings = dict(api_endpoint=endpoint, access_token={"env": "FYRR_TEST_AZURE"})
+
+    [first] = next(file_scan("azure-blob", settings, SCOPE, {}).content(None)).changes.to_pylist()
+    known = {first["root_id"]: first["source_revision"]}
+    original = pages[1]
+    pages[1] = original.replace(NAME, PREFIX + "../unsafe.md")
+    with pytest.raises(ValueError, match="azure_blob_path_invalid"):
+        next(file_scan("azure-blob", settings, SCOPE, known).listing(None))
+    pages[1] = original
+    pages[0] = pages[0].replace("skip.pdf", "sub//x.png")
 
     def rename():
         pages[1] = pages[1].replace(NAME, PREFIX + "新 name.md")
