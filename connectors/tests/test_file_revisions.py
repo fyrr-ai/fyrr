@@ -221,6 +221,17 @@ def test_file_revisions(folder, monkeypatch):
         assert change["root_id"] == root and len(calls) == lists + read
         known[root] = change["source_revision"]
 
+    # A checkpoint can prove a blank without a download or a new batch.
+    known.clear()
+    populate(1, blank=[1])
+    first_scan = source()
+    [checkpoint] = first_scan.content(None)
+    assert first_scan._without_text() == 1
+    repeat = source()
+    assert not list(repeat.content(checkpoint.cursor))
+    assert repeat._without_text() == 1
+    assert len(calls) == lists
+
 
 @pytest.mark.parametrize("folder", ["onedrive", "sharepoint"], indirect=True)
 def test_graph_quarantine(folder, monkeypatch):

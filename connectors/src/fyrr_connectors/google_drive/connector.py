@@ -129,6 +129,7 @@ class GoogleDrive(Connector[Settings, Scope]):
     def _connect(self, sync_only: bool = False) -> None:
         settings, scope = self.context.settings, self.context.scope
         assert isinstance(settings, Settings) and isinstance(scope, Scope)
+        self._blank: set[str] = set()
         self._sync = self.context.permissions == "sync"
         if sync_only and not self._sync:
             raise ValueError("google_drive_fixed_reads_no_permissions")
@@ -280,6 +281,9 @@ class GoogleDrive(Connector[Settings, Scope]):
         # Its own revision, so a restored file never looks already published.
         return Delete(root_id=file["id"], source_revision=revision, revision_order=_order(file))
 
+    def _without_text(self) -> int:
+        return len(self._blank)
+
     def _changes(
         self, feed: Feed, files: list[dict[str, Any]], pending: dict[str, Upsert | Delete]
     ) -> Iterator[Upsert | Delete]:
@@ -301,6 +305,7 @@ class GoogleDrive(Connector[Settings, Scope]):
                 # Exported for this batch already: by an earlier entry, or by another feed.
                 known = waiting.source_revision
             if file.get("trashed"):
+                self._blank.discard(file["id"])
                 if published is None or known is not None or file["id"] in pending:
                     yield self._delete(file, f"trashed:{file['version']}")
             elif known != _revision(file) and self._folders.contain(feed, file):
@@ -308,10 +313,12 @@ class GoogleDrive(Connector[Settings, Scope]):
         exported = self._pool.map(lambda file: self._export(feed, file), exports)
         for file, sections in zip(exports, exported, strict=True):
             if sections:
+                self._blank.discard(file["id"])
                 yield self._upsert(feed, file, sections)
-            elif published is None or file["id"] in published or file["id"] in pending:
-                # Nothing left to index: an emptied document leaves.
-                yield self._delete(file, _revision(file))
+            else:
+                self._blank.add(file["id"])
+                if published is None or file["id"] in published or file["id"] in pending:
+                    yield self._delete(file, _revision(file))
 
     def _candidates(
         self,

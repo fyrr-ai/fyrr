@@ -63,6 +63,11 @@ run permissions sync after the content commit to restore access.
 Set `include_documents = true` under `[sources.scope]` and install the extra
 `documents`. [PDF and Office files](README.md#pdf-and-office-files) says what is read.
 
+**Sync counts (needs v0.3.0).** A complete listing reports how many files in scope
+it [found](../cli.md#sync-sources). **Without text** counts files that yielded only
+whitespace or no text on the last content read. The next commit removes any old
+text. For a scan, add a text layer with OCR, then sync and commit again.
+
 ## Limits
 
 - The folder may hold up to 100,000 entries, counting subfolders and files that are not read.

@@ -261,6 +261,9 @@ impl PreparedReport {
                         if stats.deletes > 0 {
                             parts.push(format!("{} marked for deletion", stats.deletes));
                         }
+                        if let Some(count) = stats.without_text {
+                            parts.push(format!("{count} without text"));
+                        }
                         parts.push(format!("{} quarantined", stats.quarantined));
                     }
                     SyncKind::Permissions | SyncKind::Members => {
@@ -902,6 +905,9 @@ fn print_report(plan: &Plan<'_>, report: &SourceReport) {
             kind.kind.as_str(),
             stats.cursor_advanced
         );
+        if let Some(count) = stats.without_text {
+            println!("  without_text={count}");
+        }
         if let Some(skipped) = &stats.skipped_projects {
             println!("  {skipped}");
         }

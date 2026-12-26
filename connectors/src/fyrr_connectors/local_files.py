@@ -654,7 +654,13 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
         if held:
             raise ValueError("local_files_root_empty")
 
+    _blank = 0
+
+    def _without_text(self) -> int:
+        return self._blank
+
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
+        self._blank = 0
         batcher = ContentBatcher(self.context.limits, max_rows=256)
         with self._scan_root() as anchor:
             changes = self._content(cursor, batcher, skip_denied=anchor is not None, anchor=anchor)
@@ -767,7 +773,15 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                     raise
                 found.add(root)
                 # Reconsider a v1 file on each scan: the name may now fit.
-                if known.get(root) == (named_revision(revision) if settings.metadata else revision):
+                unchanged = known.get(root) == (
+                    named_revision(revision) if settings.metadata else revision
+                )
+                # Older writers could publish whitespace without metadata. Any
+                # printable ASCII character above space rules it out without
+                # decoding and normalizing the whole unchanged file.
+                if unchanged and (
+                    extract or settings.metadata or (data and re.search(rb"[!-~]", data))
+                ):
                     continue
                 text: str | None
                 if data is None:
@@ -786,11 +800,11 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                 if text and path.suffix.lower() in SUBTITLES:
                     subtitles = _subtitles(text, vtt=path.suffix.lower() == ".vtt")
                     text = text if subtitles else None if subtitles is None else ""
-                if text == "" or (
-                    settings.metadata and text is not None and not text.lstrip("\ufeff").strip()
-                ):
-                    # Delete any old revision after a complete walk, like a missing file.
+                if text is not None and not text.lstrip("\ufeff").strip():
+                    self._blank += 1
                     found.remove(root)
+                    continue
+                if unchanged:
                     continue
                 stem = _composed(path.stem) if settings.metadata else None
                 if (

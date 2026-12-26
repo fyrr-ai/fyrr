@@ -206,6 +206,18 @@ class Snapshot(Connector[SettingsT, ScopeT]):
     _entries: int | None = None
     # A walk of this run found a folder or prefix without a single entry.
     _emptied = False
+    _first_walk: tuple[int, set[str]] | None = None
+    _listing_blanks: set[str] | None = None
+
+    def _without_text(self) -> int:
+        if self._listing_blanks is not None:
+            return len(self._listing_blanks)
+        if self._first_walk is None:
+            return 0
+        # Only blanks leave the set, including those recognized from a checkpoint.
+        # A buffered block can finish rendering after the iterator ends.
+        listed, retained = self._first_walk
+        return listed - len(retained)
 
     def _listed(self, entries: int) -> None:
         """Count the entries of one page of a folder or prefix, also those that are no
@@ -235,6 +247,8 @@ class Snapshot(Connector[SettingsT, ScopeT]):
         ):
             raise ValueError("fixed_readers_required")
         self._entries = None
+        listed = 0
+        files = False
         for doc in self.documents():
             check_text("root_id", doc.root_id, MAX_ID_BYTES)
             if doc.root_id in seen or len(seen) >= MAX_ENTRIES:
@@ -242,7 +256,12 @@ class Snapshot(Connector[SettingsT, ScopeT]):
             if len(doc.source_uri.encode()) > MAX_URI_BYTES:
                 continue
             seen.add(doc.root_id)
+            listed += 1
+            files |= isinstance(doc, File)
             yield doc
+        # Do not count the second walk that confirms deletions.
+        if self._first_walk is None and self._listing_blanks is None:
+            self._first_walk = (listed, seen) if files else (0, set())
         self._emptied |= self._entries == 0
 
     def _roots(self, known: dict[str, str]) -> set[str]:
@@ -274,6 +293,7 @@ class Snapshot(Connector[SettingsT, ScopeT]):
         def revisions() -> dict[str, str]:
             return self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
 
+        self._listing_blanks = set()
         # As in _deletes, only the documents that two walks miss are gone.
         if self._reconcile_revisions and not self.context.full and self.context.next_revisions:
             roots = self._walk(revisions, indexed_only=True) | self._walk(
@@ -282,6 +302,9 @@ class Snapshot(Connector[SettingsT, ScopeT]):
         else:
             walked: dict[str, str] = {}
             roots = self._roots(walked) | self._roots(walked)
+        # Count each blank once, unless either walk kept its ID. Never add
+        # it to the reconciliation rows: that would preserve the old text.
+        self._listing_blanks.difference_update(roots)
         if self._emptied:
             for _ in self._deletable(revisions().keys() - roots):
                 pass
@@ -300,6 +323,8 @@ class Snapshot(Connector[SettingsT, ScopeT]):
         if isinstance(doc, File):
             change = doc.render(self._fixed_readers, self.context.limits, legacy=legacy)
             if change is None:
+                if self._listing_blanks is not None:
+                    self._listing_blanks.add(doc.root_id)
                 return None
         else:
             change = doc.upsert(self._fixed_readers, self.context.limits.document_max_bytes)

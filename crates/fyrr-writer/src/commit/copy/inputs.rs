@@ -639,6 +639,7 @@ mod tests {
             lease: None,
             last: None,
             last_complete_listing: None,
+            without_text: None,
             completed_generation: 0,
         };
         (format!("cursors/{source}-{}.json", kind.as_str()), state)

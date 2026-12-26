@@ -1062,6 +1062,7 @@ ROLLING = (
             [(1, "[0:00:01]\none\ntwo")],
         ),
         ("blank.srt", "\ufeff \r\n", []),
+        ("silent.srt", "1\n00:00:01,000 --> 00:00:02,000\n<i></i>\n", []),
         ("header.vtt", "WEBVTT\n", []),
         ("silent.vtt", "WEBVTT\n\nid\n00:01.000 --> 00:02.000\n\nNOTE hidden\nhidden\n", []),
         ("no-header.vtt", "00:01.000 --> 00:02.000\nx\n", None),
@@ -1084,7 +1085,9 @@ def test_subtitles_are_grouped_by_time(
 ) -> None:
     (tmp_path / name).write_text(text, newline="")
 
-    changes = Writer().sync([tmp_path])
+    files = Writer().connector([tmp_path])
+    changes = [row for batch in files.content(None) for row in rows_to_json(batch.changes)]
+    assert files._without_text() == (1 if sections == [] else 0)
 
     if not sections:
         assert [change["sections"] for change in changes] == (
@@ -1182,7 +1185,7 @@ def test_markdown_heading_sections(tmp_path: Path) -> None:
     }
 
     assert changes["no_headings.md"]["sections"] == [{"text": "Just a paragraph.\nSecond line.\n"}]
-    assert changes["empty.md"]["sections"] == [{"text": "   \n"}]
+    assert "empty.md" not in changes
     assert changes["notes.txt"]["sections"] == [{"text": "# One\nBody\n## Two\nMore\n"}]
 
     named = {
@@ -1206,11 +1209,20 @@ def test_binary_extraction_is_opt_in_and_bounded(tmp_path, monkeypatch) -> None:
     from documents import pdf, word
 
     writer = Writer()
-    (tmp_path / "input.DOCX").write_bytes(word("Žluťoučký 🦊"))
+    (tmp_path / "plain.txt").write_text("Notes")
     (tmp_path / "manual.pdf").write_bytes(pdf())
+    (tmp_path / "scan.pdf").write_bytes(pdf(scan=True))
+    files = writer.connector([tmp_path], include_documents=True)
+    [batch] = files.content(None)
+    assert sorted(row["root_id"] for row in rows_to_json(batch.changes)) == [
+        "manual.pdf",
+        "plain.txt",
+    ]
+    assert files._without_text() == 1
+    (tmp_path / "scan.pdf").unlink()
+    (tmp_path / "input.DOCX").write_bytes(word("Žluťoučký 🦊"))
     (tmp_path / "invalid.docx").write_bytes(b"bad")
     (tmp_path / "large.docx").write_bytes(word("中" * (LIMITS.document_max_bytes // 3 + 1)))
-    (tmp_path / "plain.txt").write_text("Notes")
     writer.sync([tmp_path])
     writer.commit()
     changes = writer.sync([tmp_path], include_documents=True)
@@ -1226,7 +1238,8 @@ def test_binary_extraction_is_opt_in_and_bounded(tmp_path, monkeypatch) -> None:
     assert not writer.sync([tmp_path], include_documents=True)
     writer.commit()
 
-    (tmp_path / "input.DOCX").write_bytes(word(""))
+    (tmp_path / "manual.pdf").write_bytes(pdf(scan=True))
+    (tmp_path / "input.DOCX").write_bytes(word("  "))
     (tmp_path / "plain.txt").write_bytes(b"")
     (tmp_path / "first úvod.txt").write_text("Příliš žluťoučký kůň")
     # A parser that cannot start must not turn a replacement into a delete or quarantine.
@@ -1236,7 +1249,7 @@ def test_binary_extraction_is_opt_in_and_bounded(tmp_path, monkeypatch) -> None:
             writer.sync([tmp_path], include_documents=True)
     assert list(writer.pending) == ["first úvod.txt"]
     changes = writer.sync([tmp_path], include_documents=True)
-    emptied = ["input.DOCX", "plain.txt"]
+    emptied = ["input.DOCX", "manual.pdf", "plain.txt"]
     assert sorted((row["root_id"], row["op"]) for row in changes) == [
         (root, "delete") for root in emptied
     ]

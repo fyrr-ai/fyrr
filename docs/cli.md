@@ -250,23 +250,27 @@ Readers see nothing until [`writer commit`](#commit) publishes it. Each source r
 worker process of its own (`fyrr writer __worker` in the process list).
 
 **On a terminal (needs v0.3.0),** each source gets one line, for example
-`notes: 3 found, 2 new or updated, 0 quarantined.`
+`notes: 3 found, 2 new or updated, 1 without text, 0 quarantined.`
 Pipe the output or add `--json` (needs v0.3.0) for one JSON line per worker report.
 A worker that times out before reporting produces no JSON line.
 A dry run keeps its own report and does not take `--json`.
 
 - **Found** counts the items in the connector's last listing of the scope. Only a
   complete listing read from the start in this run gives a total. A run that reads
-  only changes omits it. In JSON, `listed_root_ids` counts all IDs listed during
-  the run, including repeats.
+  only changes omits it. Found includes files without text. In JSON,
+  `listed_root_ids` counts IDs sent for reconciliation, including repeats.
+  A connector can leave out IDs to remove old text.
 - **New or updated** counts the additions and updates the connector sent this run
   (`upserts`), including any later quarantined. **Quarantined** counts changes the
   writer set aside. After a commit, check [`writer status --sources`](#status) for
   the number of published documents.
 - **Marked for deletion** means removal from the fyrr index. The source file stays in place.
 
-An unchanged file or a scan without text can be listed without an update.
-For a scan, add a text layer with OCR and sync again.
+**Without text** (needs v0.3.0) counts files the content read found empty or
+with only whitespace, including PDFs without a text layer. When the count is
+positive, JSON includes `stats.without_text`. A changes-only read counts only
+files it checked. If a scan replaces a readable file, the next commit removes the
+old text. Add a text layer with OCR, then sync and commit again.
 
 The namespace must exist: run [`writer namespace create`](#create-freeze-and-list-namespaces)
 once before the first sync. A dry run works without it.
@@ -440,6 +444,8 @@ Under `sources`, look up the source ID from your configuration.
 - `documents` counts published documents once each, even with multiple sections.
   A completed read with zero documents may be empty or still waiting for a commit.
   A person's access can narrow what they find.
+- `without_text` (needs v0.3.0) gives the nonzero count from the last completed
+  content read, even before a commit. These files stay out of quarantine.
 - For a [Slack source](connectors/slack.md#the-first-sync) above 64 channels,
   `unread_channels` counts channels whose first read has yet to finish, as of the
   last saved batch (needs v0.3.0).

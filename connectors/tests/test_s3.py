@@ -91,12 +91,12 @@ def s3(monkeypatch):
         yield run, replies, calls, settings
 
 
-def _fixed(settings, known, readers=("grp:testkit",), *, full=False, **limits):
+def _fixed(settings, known, readers=("grp:testkit",), *, full=False, documents=False, **limits):
     source = dict(
         source_id="docs",
         provider="s3",
         settings=settings,
-        scope=SCOPE,
+        scope={**SCOPE, "include_documents": documents},
         permissions="fixed",
         full=full,
         readers=readers,
@@ -350,7 +350,29 @@ def test_failed_downloads_do_not_block_new_files(s3, interrupted_full):
 
 
 def test_documents(s3, monkeypatch):
-    run, replies, calls, _ = s3
+    run, replies, calls, settings = s3
+    scan, manual = pdf(scan=True), pdf()
+    page = (
+        FIRST.replace("KeyCount>1", "KeyCount>2")
+        .replace("Size>0", f"Size>{len(scan)}")
+        .replace(
+            "</ListBucketResult>",
+            f"<Contents><Key>Team +/slides.pdf</Key><Size>{len(manual)}</Size>"
+            '<ETag>"t"</ETag></Contents></ListBucketResult>',
+        )
+    )
+    replies[LIST] = (200, page.encode(), {})
+    replies["/example/Team%20%2B/skip.pdf"] = (200, scan, {"ETag": '"other"'})
+    replies["/example/Team%20%2B/slides.pdf"] = (200, manual, {"ETag": '"t"'})
+    files = _fixed(settings, {}, documents=True)
+    [batch] = files.content(None)
+    assert batch.changes.num_rows == 2
+    assert files._without_text() == 1
+    listing = _fixed(settings, {}, documents=True)
+    [part] = listing.listing(None)
+    assert len(part.root_ids) == 2
+    assert listing._without_text() == 1
+
     for suffix, data, expected in (
         ("PDF", pdf(), "Document number 42"),
         ("docx", word("Příliš"), "Příliš"),

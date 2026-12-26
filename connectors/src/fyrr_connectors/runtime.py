@@ -268,7 +268,7 @@ def run(
     revision_view: tuple[Any, Any] | None = None,
     *,
     revision_proofs: bool = False,
-) -> Generator[tuple[str, Any]]:
+) -> Generator[tuple[str, Any], None, int]:
     """Run one sync kind of one source (its JSON, or the JSON the host has parsed
     already); yields (header JSON, rows or None). Any provider failure becomes a
     value-free `ProviderFailure`."""
@@ -289,5 +289,8 @@ def run(
             header, rows = encode(parsed["source_id"], sync_kind, start, batch)
             yield json.dumps(header), rows
             start = batch.cursor
+        return (
+            connector._without_text() if sync_kind in (SyncKind.CONTENT, SyncKind.RECONCILE) else 0
+        )
     except Exception as error:
         raise ProviderFailure(json.dumps(describe(error))) from None

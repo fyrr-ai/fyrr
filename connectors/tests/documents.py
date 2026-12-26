@@ -16,7 +16,7 @@ def word(text: str) -> bytes:
     return buf.getvalue()
 
 
-def pdf() -> bytes:
+def pdf(*, scan: bool = False) -> bytes:
     from io import BytesIO
 
     from pypdf import PdfWriter
@@ -35,7 +35,9 @@ def pdf() -> bytes:
         {NameObject("/Font"): DictionaryObject({NameObject("/F1"): font})}
     )
     stream = DecodedStreamObject()
-    stream.set_data(b"BT /F1 12 Tf 10 50 Td (Document number 42) Tj ET")
+    stream.set_data(
+        b"0 0 100 100 re f" if scan else b"BT /F1 12 Tf 10 50 Td (Document number 42) Tj ET"
+    )
     page[NameObject("/Contents")] = stream
     data = BytesIO()
     pdf.write(data)

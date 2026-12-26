@@ -498,6 +498,9 @@ async fn source_status(
             "quarantine_history": if incomplete {"incomplete"} else {"complete"},
             "quarantine_entries": (!incomplete || !counts.is_empty()).then_some(counts),
         });
+        if let Some(count) = cursor.as_ref().and_then(|c| c.without_text) {
+            row["without_text"] = json!(count);
+        }
         if let Some(skipped) = crate::batch::SkippedProjects::read(
             &source.provider,
             kind,

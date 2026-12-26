@@ -145,7 +145,7 @@ async fn the_handshake_refuses_another_protocol_and_names_the_sdk_as_a_closed_co
     assert_eq!(error.code(), "protocol_mismatch");
     let message = error.to_string();
     assert!(
-        message.contains("9.9.9") && message.contains("provider-host protocol 3"),
+        message.contains("9.9.9") && message.contains("provider-host protocol 4"),
         "{message}"
     );
     // A version that does not look like one is never printed.
