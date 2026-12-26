@@ -8,9 +8,12 @@ from uuid import uuid4
 
 from ._item_scan import ItemError
 from ._snapshot import MAX_KNOWN, File, SyncedSnapshot
-from .arrow import Upsert, document_changes
+from .arrow import Delete, Upsert, document_changes
 from .connector import ContentBatch, ContentBatcher, ScopeT, SettingsT, _scan_batches
 from .validate import MAX_CURSOR_BYTES
+
+# A UUID takes 32 bytes and each hex stamp adds 65 with its separator.
+_MAX_RETRIES = (MAX_CURSOR_BYTES - 32) // 65
 
 
 class BlockedFile(File):
@@ -44,17 +47,15 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
             if sent:
                 batch = replace(batch, cursor=uuid4().hex + ":" + sent)
             yield batch
-        self._retry.clear()
         # Recovery with identical bytes can finish without a single change.
         if sent != (pending := self._pending()):
             end = uuid4().hex + (":" + pending if pending else "")
             yield ContentBatch(changes=document_changes([]), cursor=end)
 
     def _pending(self) -> str:
-        # A UUID takes 32 bytes and each hex stamp adds 65 with its separator.
         if "*" in self._retry:
             return "*"
-        return ",".join(sorted(self._retry | self._failed)[: (MAX_CURSOR_BYTES - 32) // 65])
+        return ",".join(sorted(self._retry | self._failed)[:_MAX_RETRIES])
 
     def _resume(self) -> Iterator[ContentBatch]:
         known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
@@ -71,15 +72,34 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
             changes = self._changes(
                 lambda: known, seen, listing=False, indexed_only=False, files=chain((first,), files)
             )
-            yield from _scan_batches(self._batches(changes, batcher), batcher, cursor)
-            # Keep reminders for unvisited files until the second listing succeeds.
-            for root in known.keys() - seen:
+            failure = None
+            try:
+                yield from _scan_batches(self._batches(changes, batcher), batcher, cursor)
+            except Exception as error:
+                failure = error
+            # Save unvisited stamps before reporting a failure or confirming deletes.
+            # Actual failed reads have priority over these possible retries.
+            for root in sorted(known.keys() - seen):
+                if len(self._retry) + len(self._failed) >= _MAX_RETRIES:
+                    break
                 stamp = known[root].partition(":")[2]
                 if re.fullmatch(r"[a-f0-9]{64}", stamp):
                     self._retry.add(stamp)
             if self._retry:
                 yield ContentBatch(changes=document_changes([]), cursor=uuid4().hex)
+            if failure is not None:
+                raise failure
         yield from self._batches(self._deletes(known, seen), batcher)
+
+    def _deletes(self, known: dict[str, str], seen: set[str]) -> Iterator[Delete]:
+        for change in super()._deletes(known, seen):
+            seen.add(change.root_id)
+            yield change
+        # A file seen only during confirmation still needs its first-pass read.
+        if self._retry:
+            self._retry.intersection_update(
+                known[root].partition(":")[2] for root in known.keys() - seen
+            )
 
     def _upserts(self, known: dict[str, str], seen: set[str]) -> Iterator[Upsert]:
         yield from self._changes(lambda: known, seen, listing=False, indexed_only=False)

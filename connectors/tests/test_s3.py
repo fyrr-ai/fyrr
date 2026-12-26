@@ -317,11 +317,27 @@ def test_mixed_files(s3, confirming_deletes):
                 cursor = batch.cursor
                 if confirming_deletes and batch.changes.num_rows:
                     replies[LIST] = (401, b"", {})
-    replies[LIST] = (200, page.encode(), {})
+    if confirming_deletes:
+        # The missing object returns only in the confirmation listing.
+        replies[LIST] = (200, page.replace("z.txt", "y.txt").encode(), {})
+        for batch in _fixed(settings, known).content(cursor):
+            cursor = batch.cursor
+            replies[LIST] = (200, page.encode(), {})
+            assert all(row["op"] != "delete" for row in batch.changes.to_pylist())
+    else:
+        # Listing recovers, but the same download still fails before z.txt.
+        replies[LIST] = (200, page.encode(), {})
+        with pytest.raises(ValueError, match="http_failure"):
+            for batch in _fixed(settings, known).content(cursor):
+                cursor = batch.cursor
     replies[GET] = replies[after] = good
     calls.clear()
+    for batch in _fixed(settings, known).content(cursor):
+        cursor = batch.cursor
+    assert [path for path, _ in calls] == [LIST, after]
+    calls.clear()
     list(_fixed(settings, known).content(cursor))
-    assert after in [path for path, _ in calls]
+    assert [path for path, _ in calls] == [LIST]
 
 
 def test_documents(s3, monkeypatch):
