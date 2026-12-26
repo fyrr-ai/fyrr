@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.15'",
@@ -503,10 +503,16 @@ dropbox = [
 dynamics-365 = [
     { name = "requests" },
 ]
+forgejo = [
+    { name = "requests" },
+]
 gcs = [
     { name = "requests" },
 ]
 gitbook = [
+    { name = "requests" },
+]
+gitea = [
     { name = "requests" },
 ]
 github = [
@@ -677,8 +683,10 @@ requires-dist = [
     { name = "requests", marker = "extra == 'discourse'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'dropbox'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'dynamics-365'", specifier = ">=2.32,<3" },
+    { name = "requests", marker = "extra == 'forgejo'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'gcs'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'gitbook'", specifier = ">=2.32,<3" },
+    { name = "requests", marker = "extra == 'gitea'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'github'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'gitlab'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'gmail'", specifier = ">=2.32,<3" },
@@ -718,7 +726,7 @@ requires-dist = [
     { name = "requests", marker = "extra == 'zulip'", specifier = ">=2.32,<3" },
     { name = "smbprotocol", marker = "extra == 'smb'", specifier = ">=1.15,<2" },
 ]
-provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "jsonl", "airtable", "asana", "azure-blob", "azure-devops", "bitbucket", "bookstack", "box", "clickup", "coda", "confluence", "confluence-dc", "discord", "discourse", "dropbox", "dynamics-365", "gcs", "gitbook", "gitlab", "gmail", "google-calendar", "google-chat", "guru", "hubspot", "imap", "intercom", "linear", "mattermost", "mediawiki", "miro", "monday", "nextcloud", "onedrive", "onenote", "outline", "postgresql", "outlook", "outlook-calendar", "rss", "s3", "salesforce", "servicenow", "sharepoint", "smb", "snowflake", "teams", "trello", "web", "youtrack", "zendesk", "zoom", "zulip"]
+provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "jsonl", "airtable", "asana", "azure-blob", "azure-devops", "bitbucket", "bookstack", "box", "clickup", "coda", "confluence", "confluence-dc", "discord", "discourse", "dropbox", "dynamics-365", "forgejo", "gcs", "gitbook", "gitea", "gitlab", "gmail", "google-calendar", "google-chat", "guru", "hubspot", "imap", "intercom", "linear", "mattermost", "mediawiki", "miro", "monday", "nextcloud", "onedrive", "onenote", "outline", "postgresql", "outlook", "outlook-calendar", "rss", "s3", "salesforce", "servicenow", "sharepoint", "smb", "snowflake", "teams", "trello", "web", "youtrack", "zendesk", "zoom", "zulip"]
 
 [package.metadata.requires-dev]
 dev = [

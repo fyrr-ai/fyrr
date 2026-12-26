@@ -3,7 +3,7 @@
 > **In short**
 >
 > - A connector copies documents, and who may read them, from one service into
->   fyrr. There are 59 of them, listed [below](#all-connectors).
+>   fyrr. There are 61 of them, listed [below](#all-connectors).
 > - To add one, install it, give it a read-only credential, describe it in
 >   `fyrr.toml`, then sync and commit.
 > - For other services, [import a JSON Lines file](jsonl.md) (needs v0.3.0) or
@@ -148,6 +148,8 @@ supports `fixed`.
 | [Azure DevOps](azure-devops.md) | `azure-devops` | Work items, wiki pages or files in one project | Profiles | Simulated |
 | [Bitbucket Cloud](bitbucket.md) | `bitbucket` | Pull requests and comments in one repository | Profiles | Daily |
 | [ClickUp](clickup.md) | `clickup` | Tasks and subtasks in one List | Profiles | Daily |
+| [Forgejo](forgejo.md) | `forgejo` | Issues, pull requests, comments, reviews and repository files | Fixed readers only | Simulated |
+| [Gitea](gitea.md) | `gitea` | Issues, pull requests, comments, reviews and repository files | Fixed readers only | Simulated |
 | [GitHub](github.md) | `github` | Issues, pull requests and docs, and code if you ask for it | Imported, private repositories only | Simulated |
 | [GitLab](gitlab.md) | `gitlab` | Issues and merge requests, with optional comments (needs v0.3.0) | Imported, private projects only | Daily |
 | [Jira Cloud](jira.md) | `jira` | Issues, with a separate audience for each comment | Imported | Daily |

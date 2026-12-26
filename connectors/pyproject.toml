@@ -40,8 +40,10 @@ discord = ["requests>=2.32,<3"]
 discourse = ["requests>=2.32,<3"]
 dropbox = ["requests>=2.32,<3"]
 dynamics-365 = ["requests>=2.32,<3"]
+forgejo = ["requests>=2.32,<3"]
 gcs = ["requests>=2.32,<3"]
 gitbook = ["requests>=2.32,<3"]
+gitea = ["requests>=2.32,<3"]
 gitlab = ["requests>=2.32,<3"]
 gmail = ["requests>=2.32,<3"]
 google-calendar = ["requests>=2.32,<3"]
@@ -97,7 +99,9 @@ dropbox = "fyrr_connectors.bundled:dropbox"
 discord = "fyrr_connectors.bundled:discord"
 discourse = "fyrr_connectors.bundled:discourse"
 dynamics-365 = "fyrr_connectors.bundled:dynamics_365"
+forgejo = "fyrr_connectors.bundled:forgejo"
 gitbook = "fyrr_connectors.bundled:gitbook"
+gitea = "fyrr_connectors.bundled:gitea"
 gitlab = "fyrr_connectors.bundled:gitlab"
 google-chat = "fyrr_connectors.bundled:google_chat"
 google-calendar = "fyrr_connectors.bundled:google_calendar"
