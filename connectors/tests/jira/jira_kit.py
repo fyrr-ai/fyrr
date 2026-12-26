@@ -25,6 +25,7 @@ class Index:
     cursor: str | None = None
     revisions: dict = field(default_factory=dict)
     published: dict = field(default_factory=dict)
+    refused: set[str] = field(default_factory=set)
 
     def run(self, kind="content", cursor=None):
         pages = iter([list(self.revisions.items())])
@@ -47,11 +48,15 @@ class Index:
         changes = rows_to_json(batch.changes)
         for change in changes:
             key = change["root_id"]
-            if change["op"] == "delete":
+            if change["op"] == "delete" or (
+                key in self.refused and "!" in change["source_revision"]
+            ):
                 self.revisions.pop(key, None)
                 self.published.pop(key, None)
-            elif not any(section["text"] == "\0" for section in change["sections"]):
-                self.revisions[key] = change["source_revision"]
+            elif key not in self.refused and not any(
+                section["text"] == "\0" for section in change["sections"]
+            ):
+                self.revisions[key] = change["source_revision"].replace("!", ":", 1)
                 self.published[key] = change
         self.cursor = batch.cursor
         return changes

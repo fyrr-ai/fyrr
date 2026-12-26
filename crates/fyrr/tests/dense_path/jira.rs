@@ -226,7 +226,7 @@ async fn jira_sync_silent_content_restricted_sections_and_revoke_on_storage() {
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn jira_sync_archived_issue_is_deleted_and_returns_hidden_until_its_rights_on_storage() {
     let fake = Fake::start("jira/fake_jira.py");
-    let (worker, commit, _root) = fixture(&fake, SYNC);
+    let (worker, commit, fixture) = fixture(&fake, SYNC);
     for id in [101, 102, 103] {
         fake.call("issue", json!({"identity":id,"summary":format!("fixture document {}", id-101),"description":null,"status":null,"issuetype":{"id":"1"},"reporter":null}));
     }
@@ -277,6 +277,37 @@ async fn jira_sync_archived_issue_is_deleted_and_returns_hidden_until_its_rights
     synced(&worker, &["--kind", "permissions"]);
     publish(&commit);
     assert!(readable(101));
+    // A changed comment audience takes effect with content alone.
+    fake.call("comment",json!({"issue":101,"identity":201,"body":"fixture document 1","visibility":{"type":"group","identifier":"g1"}}));
+    let content = &["--kind", "content"];
+    synced(&worker, content);
+    publish(&commit);
+    assert!(readable(101));
+    assert_eq!(texts(&worker, 101).await.len(), 2);
+    assert_eq!(synced(&worker, content)["stats"]["upserts"], 0);
+
+    fake.call(
+        "edit_comment",
+        json!({"issue":101,"identity":201,"visibility":null,"body":"Updated comment"}),
+    );
+    fixture.embedding.insert_both(
+        "fyrr model verification",
+        fixture.embedding.vector("fixture query"),
+    );
+    fixture
+        .embedding
+        .state
+        .mode
+        .store(7, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        synced(&worker, content)["stats"]["embedding_text_refused"],
+        1
+    );
+    publish(&commit);
+    assert!(!readable(101) && readable(103));
+    assert!(texts(&worker, 101).await.is_empty());
+    synced(&worker, &["--kind", "permissions", "--kind", "members"]);
+    publish(&commit);
 }
 
 #[tokio::test]

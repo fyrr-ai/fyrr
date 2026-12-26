@@ -389,19 +389,21 @@ impl PageRows {
                 return Ok(());
             }
         };
-        // A Slack conversation splitting after an edit or deletion is no
-        // longer a valid fallback. Consume the connector's marker here so
-        // a successful replacement keeps the ordinary revision and grants.
-        let split = if page.source.provider == "slack"
-            && let Some(revision) = change
-                .source_revision
-                .as_deref()
-                .and_then(|r| r.strip_prefix("split:"))
-        {
-            change.source_revision = Some(revision.to_owned());
-            true
-        } else {
-            false
+        // Consume transient markers before writing rows. Only a
+        // quarantined replacement retires the document and its grants.
+        let retire = match (
+            page.source.provider.as_str(),
+            change.source_revision.as_mut(),
+        ) {
+            ("slack", Some(revision)) if revision.starts_with("retire:") => {
+                revision.drain(.."retire:".len());
+                Some("empty")
+            }
+            ("jira", Some(revision)) if revision.contains('!') => {
+                *revision = revision.replacen('!', ":", 1);
+                Some("restrictions_changed")
+            }
+            _ => None,
         };
         let count = if let Some(reason) = verdict {
             self.quarantined.push(QuarantineEntry {
@@ -409,11 +411,11 @@ impl PageRows {
                 revision_digest: digest(change.source_revision.as_deref().unwrap_or("").as_bytes()),
                 reason: reason.into(),
             });
-            if !split {
+            let Some(revision) = retire else {
                 return Ok(());
-            }
+            };
             change.op = ChangeOp::Delete;
-            change.source_revision = Some("empty".into());
+            change.source_revision = Some(revision.into());
             0
         } else {
             let rows = DocumentRows::new(page, &change)?;

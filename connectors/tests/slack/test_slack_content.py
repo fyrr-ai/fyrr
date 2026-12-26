@@ -87,6 +87,35 @@ def test_slack_quarantine_keeps_last_good_and_recovers(slack, slack_index, inval
     assert bodies(slack_index.sync()) == "Recovered."
 
 
+@pytest.mark.parametrize("kind", ["window", "thread"])
+@pytest.mark.parametrize("reason", ["refused", "invalid", "oversized"])
+def test_slack_quarantine_after_message_removal(slack, slack_index, kind, reason):
+    slack.page_size = 100
+    first = slack.post(text="Začátek.")["ts"]
+    thread = first if kind == "thread" else None
+    middle = slack.post(text="Middle.", thread=thread)["ts"]
+    last = slack.post(text="End.", thread=thread)["ts"]
+    (key,) = slack_index.sync()
+    assert f":{kind}:" in key
+    assert not slack_index.sync()
+    if reason == "refused":
+        slack_index.refused.add("Edited.")
+        slack.edit("C001", last, "Edited.")
+        slack_index.sync()
+        assert "End." in bodies(slack_index.published)
+        slack.post(text="New.", thread=thread)
+    elif reason == "invalid":
+        slack.edit("C001", first, "\0")
+    else:
+        slack.edit("C001", first, "ž" * 40_000)
+    if kind == "thread":
+        slack_index.sync()
+        assert "End." in bodies(slack_index.published)
+    slack.remove("C001", middle)
+    slack_index.sync()
+    assert key not in slack_index.published
+
+
 @pytest.mark.parametrize(("seconds", "again"), [(4000, False), (400, True)])
 def test_slack_ack_cursor_and_replay_use_pending_revisions(slack, slack_index, seconds, again):
     for _ in range(3):

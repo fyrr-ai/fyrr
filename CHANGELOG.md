@@ -74,8 +74,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - The [Slack connector](docs/connectors/slack.md#documents) shows the names of public
   channels in mentions, also of those outside the source. Other channels read `#channel`,
   unless a source with `fixed` rights includes them. Published messages follow within one
-  round, which takes about 12 hours and longer in a large workspace. A document in
-  quarantine keeps its published text. Names no longer put a long message in quarantine.
+  round, which takes about 12 hours and longer in a large workspace. Names no longer put a long message in quarantine.
+- If a replacement goes into quarantine, the same commit removes a Jira issue with changed comment restrictions or a Slack conversation or thread missing a published message (needs v0.3.0).
 - RSS, Dynamics 365, Coda and Zoom quarantine unreadable items and keep syncing
   the rest. The next run retries them even if they have not changed (needs v0.3.0).
 - If a scan fails, `writer sync` keeps the documents already read and

@@ -56,9 +56,9 @@ class Index:
                 "\0" in section["text"] or section["text"] in self.refused
                 for section in change["sections"]
             ):
-                self.revisions[key] = change["source_revision"].removeprefix("split:")
+                self.revisions[key] = change["source_revision"].removeprefix("retire:")
                 self.published[key] = change
-            elif change["source_revision"].startswith("split:"):
+            elif change["source_revision"].startswith("retire:"):
                 self.revisions.pop(key, None)
                 self.published.pop(key, None)
         self.cursor = batch.cursor

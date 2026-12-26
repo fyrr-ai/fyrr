@@ -474,7 +474,7 @@ def test_jira_comments_of_too_many_groups_are_readable_by_nobody(jira, jira_inde
     access_reads(jira_index)
 
 
-@pytest.mark.parametrize("cause", ["groups", "document", "batch"])
+@pytest.mark.parametrize("cause", ["groups", "document", "batch", "refused"])
 def test_jira_unfit_issue_with_other_restrictions_leaves_the_index(jira, jira_index, cause):
     """Its old text belongs to other restrictions, and access reads stop at such a text."""
     jira_index.mode = "sync"
@@ -483,7 +483,9 @@ def test_jira_unfit_issue_with_other_restrictions_leaves_the_index(jira, jira_in
     jira_index.sync()
     root = f"jira:{jira.cloud}:issue:101"
     restricted(jira, 101, GROUP_IDS[:1])
-    if cause == "groups":
+    if cause == "refused":
+        jira_index.refused.add(root)
+    elif cause == "groups":
         holder = {"type": "groupCF", "value": "customfield_10000"}
         jira.schemes[1] = [{"permission": "BROWSE_PROJECTS", "holder": holder}]
         for group in GROUP_IDS:
@@ -492,11 +494,15 @@ def test_jira_unfit_issue_with_other_restrictions_leaves_the_index(jira, jira_in
     else:
         jira.edit(101, description="x" * (70_000 if cause == "document" else 60_000))
         jira_index.limits = replace(jira_index.limits, max_bytes=50_000)
-    assert jira_index.sync()[root]["op"] == "delete"
+    assert jira_index.sync()[root]["op"] == ("upsert" if cause == "refused" else "delete")
+    assert root not in jira_index.published
     access_reads(jira_index)
-    # Read again it is quarantined as a new issue is, and a version that fits brings it back.
-    jira.edit(101)
-    assert jira_index.sync()[root]["sections"][0]["text"] == "\0"
+    if cause == "refused":
+        jira_index.refused.clear()
+    else:
+        # Read again it is quarantined as a new issue is, and a version that fits brings it back.
+        jira.edit(101)
+        assert jira_index.sync()[root]["sections"][0]["text"] == "\0"
     jira.edit(101, description="Fits again.", customfield_10000=None)
     jira_index.sync()
     assert "Fits again." in text(jira_index)
@@ -520,15 +526,18 @@ def test_jira_second_change_in_one_run_is_compared_with_the_first(jira, jira_ind
     assert jira_index.published == published
 
 
-def test_jira_delete_names_the_version_the_run_handed_over_first(jira, jira_index):
+@pytest.mark.parametrize("description", ["Fits.", "\0"])
+def test_jira_replacement_names_the_version_the_run_handed_over_first(
+    jira, jira_index, description
+):
     jira_index.mode = "sync"
     jira.issue(101)
     run = jira_index.run()
     (first,) = jira_index.apply(next(run))
     restricted(jira, 101, GROUP_IDS[:1])
-    jira.edit(101, description="\0")
+    jira.edit(101, description=description)
     (change,) = [change for batch in run for change in jira_index.apply(batch)]
-    assert change["op"] == "delete"
+    assert change["op"] == ("delete" if description == "\0" else "upsert")
     assert change["expected_prior_revision"] == first["source_revision"]
 
 

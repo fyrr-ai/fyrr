@@ -186,7 +186,7 @@ After a change of the configuration, restart a running `fyrr writer serve`, then
 | --- | --- | --- |
 | A document is new | Nobody reads it until a permissions run confirms who may | The same |
 | A document has changed | Its readers get the new version with the next commit | Nobody reads it until a permissions run confirms who may read the new version |
-| A document goes into [quarantine](../architecture.md#terms) | Its readers keep the last good version. A Jira issue whose comment restrictions changed too leaves the index | After the next permissions run, nobody reads it until it is repaired and confirmed again |
+| A document goes into [quarantine](../architecture.md#terms) | Its readers keep the last good version. A Jira issue whose comment restrictions changed or a [Slack conversation](slack.md#documents) missing a published message leaves the index | After the next permissions run, nobody reads it until it is repaired and confirmed again |
 
 `fyrr writer sync` reads both, and the `fyrr writer commit` after it publishes both, one
 after the other.

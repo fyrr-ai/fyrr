@@ -80,6 +80,9 @@ def decode(value, workspace):
     return None
 
 
+# The writer consumes this prefix before storing the revision.
+RETIRE = "retire:"
+
 # The document digest, the last message of a window and, for pieces of
 # a split with edits, the original conversation's bounds.
 REVISION = re.compile(r"[0-9a-f]{64}(?::([0-9]{1,18}))?(?::split:([0-9]{1,18}):([0-9]{1,18}))?")
@@ -89,6 +92,19 @@ def published_end(revision):
     """The newest message time in a window's revision, or None."""
     match = REVISION.fullmatch(revision)
     return int(match[1]) if match and match[1] else None
+
+
+def message_digest(messages, prior):
+    """The timestamp digest and whether the published messages are still a prefix.
+    Edits keep their timestamps and new replies can follow the old ones."""
+    digest = hashlib.sha256()
+    kept = prior is None
+    for item in messages:
+        if item.shown:
+            digest.update(item.ts.to_bytes(8, "big"))
+            if not kept and digest.hexdigest()[:32] == prior[:32]:
+                kept = True
+    return digest.hexdigest()[:32], kept
 
 
 def quarantined(change):
@@ -279,6 +295,11 @@ class Slack(Connector[Settings, Scope]):
         """The change of a window or a thread. A window's messages are
         rendered already (`_rendered`) and are taken as they are."""
         identity = root(self.identity.workspace, channel.id, kind, stamp)
+        prior = self.known.get(identity)
+        stamps, kept = message_digest(messages, prior)
+        if kind == "window" and prior and published_end(prior) == stamp:
+            kept = any(item.ts == stamp and item.shown for item in messages)
+        marker = "" if kept else RETIRE
         try:
             rendered = render.document(
                 self.identity,
@@ -294,9 +315,8 @@ class Slack(Connector[Settings, Scope]):
         except render.InvalidDocument:
             return Upsert(
                 root_id=identity,
-                source_revision=hashlib.sha256(
-                    f"bad:{render.FORMAT}:{identity}".encode()
-                ).hexdigest(),
+                source_revision=marker
+                + hashlib.sha256(f"bad:{render.FORMAT}:{identity}".encode()).hexdigest(),
                 metadata=Metadata(
                     source_uri=f"{self.identity.url}/archives/{channel.id}",
                     source_type="slack-" + kind,
@@ -313,6 +333,13 @@ class Slack(Connector[Settings, Scope]):
         )
         if origin := self.origins.get((channel.id, stamp)):
             revision += f":split:{origin[0]}:{origin[1]}"
+        # Use half the digest for message IDs and half for content.
+        # The bounds alone identify a single anchored message. Reuse an
+        # unchanged legacy revision until the document actually changes.
+        if revision != prior:
+            if kind == "thread" or messages[-1].ts != stamp:
+                revision = stamps + revision[32:]
+            revision = marker + revision
         return Upsert(
             root_id=identity,
             source_revision=revision,
@@ -811,17 +838,17 @@ class Slack(Connector[Settings, Scope]):
         def take(change):
             if quarantined(change):
                 bad.add(change.root_id)
-            if (
-                isinstance(change, Upsert)
-                and self.known.get(change.root_id) == change.source_revision
-            ):
+            if isinstance(change, Upsert) and self.known.get(
+                change.root_id
+            ) == change.source_revision.removeprefix(RETIRE):
                 return
             # A changed conversation may include removed messages. Mark
             # its replacement so the writer retires it only on quarantine.
             split = isinstance(change, Upsert) and change.root_id in self.split
             if split:
                 self.split.remove(change.root_id)
-                change = replace(change, source_revision="split:" + change.source_revision)
+                if not change.source_revision.startswith(RETIRE):
+                    change = replace(change, source_revision=RETIRE + change.source_revision)
             encoded = document_changes([change])
             if isinstance(change, Upsert) and (
                 encoded.get_total_buffer_size() > self.context.limits.max_bytes
@@ -829,7 +856,7 @@ class Slack(Connector[Settings, Scope]):
             ):
                 change = replace(
                     change,
-                    source_revision=("split:" if split else "")
+                    source_revision=(RETIRE if change.source_revision.startswith(RETIRE) else "")
                     + hashlib.sha256(
                         ("envelope_bad:" + change.source_revision).encode()
                     ).hexdigest()
@@ -873,7 +900,7 @@ class Slack(Connector[Settings, Scope]):
                     self.cutoff is None or updated is None or updated >= render.date(self.cutoff)
                 ):
                     self.filled.add(identity)
-                self.known[change.root_id] = change.source_revision.removeprefix("split:")
+                self.known[change.root_id] = change.source_revision.removeprefix(RETIRE)
                 if split:
                     yield flush()
             else:
