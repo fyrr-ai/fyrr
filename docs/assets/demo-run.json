@@ -13,8 +13,8 @@
     "search": "`fyrr search` on the index in a local directory",
     "search_ms": {
       "median": 12,
-      "min": 11,
-      "max": 19,
+      "min": 10,
+      "max": 21,
       "method": "The times on the screen, with the embedding of the words. The first search after the start took the longest."
     },
     "agent": "Claude Code 2.1.355 with Sonnet 5.6, fyrr as an MCP server over HTTP",
