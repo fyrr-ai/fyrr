@@ -23,10 +23,15 @@ ITEM = f"{BASE}/01ABC"
 CONTENT = f"{ITEM}/content"
 BODY = "\ufeff# Úvod 東京".encode()
 FILE = {
+    "@odata.type": "#microsoft.graph.driveItem",
     "id": "01ABC",
     "name": "Příručka.MD",
-    "file": {},
-    "parentReference": {"driveId": "b!docs", "id": "folder"},
+    "file": {"@odata.type": "#microsoft.graph.file"},
+    "parentReference": {
+        "@odata.type": "#microsoft.graph.itemReference",
+        "driveId": "b!docs",
+        "id": "folder",
+    },
     "size": len(BODY) + 1,  # SharePoint can rewrite a file on download.
     "eTag": '"v1"',
     "webUrl": "https://contoso.sharepoint.com/docs/guide.md",
@@ -54,9 +59,11 @@ def graph_server():
             path = urlsplit(self.path).path
             calls.append(path)
             if self.headers.get("Authorization") != "Bearer synthetic":
-                return self.send_json(401, {})
+                return self.send_json(
+                    401, {"error": {"code": "InvalidAuthenticationToken", "message": ""}}
+                )
             if path not in responses:
-                return self.send_json(404, {})
+                return self.send_json(404, {"error": {"code": "itemNotFound", "message": ""}})
             if isinstance(responses[path], tuple):
                 length, body = responses[path]
                 self.send_response_only(200)

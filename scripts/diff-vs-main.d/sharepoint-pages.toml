@@ -1,0 +1,42 @@
+# Published pages and library files share a scan. Only the page needs a second read.
+storage = ["local"]
+
+[fixture]
+documents = 0
+publish = false
+env = { FYRR_TEST_SHAREPOINT = "synthetic" }
+
+[fixture.fake]
+script = "test_sharepoint.py"
+request_log = true
+source = """
+[[sources]]
+id = "docs"
+type = "sharepoint"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+access_token = { env = "FYRR_TEST_SHAREPOINT" }
+api_endpoint = "{endpoint}"
+[sources.scope]
+site_id = "contoso.sharepoint.com,11111111-1111-4111-8111-111111111111,22222222-2222-4222-8222-222222222222"
+[sources.scope.library]
+drive_id = "b!docs"
+folder_id = "folder"
+"""
+
+[[step]]
+name = "read the page and file"
+run = ["writer", "sync", "docs", "--kind", "content"]
+want = 0
+
+[[step]]
+name = "publish both"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "check the page and file again"
+run = ["writer", "sync", "docs", "--kind", "content", "--kind", "reconcile"]
+want = 0

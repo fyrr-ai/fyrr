@@ -21,10 +21,10 @@ from .config import GUID, Scope, Settings
 
 def _published_version(page: dict) -> str | None:
     state = page.get("publishingState")
-    if page.keys() & {"error", "partial", "truncated", "@odata.nextLink"} or not isinstance(
-        state, dict
-    ):
+    if page.keys() & {"error", "partial", "truncated", "@odata.nextLink"}:
         raise ValueError("sharepoint_state_invalid")
+    if not isinstance(state, dict):
+        raise ItemError("sharepoint_state_invalid")
     level = state.get("level")
     if level in ("draft", "checkout"):
         return None
@@ -34,14 +34,14 @@ def _published_version(page: dict) -> str | None:
         or not isinstance(version, str)
         or not re.fullmatch(r"[0-9]+\.[0-9]+", version)
     ):
-        raise ValueError("sharepoint_state_invalid")
+        raise ItemError("sharepoint_state_invalid")
     if state.get("checkedOutBy") is not None or not re.fullmatch(r"[1-9][0-9]*\.0", version):
         return None
     return version
 
 
 def _canvas_text(canvas) -> str:
-    error = ValueError("sharepoint_canvas_invalid")
+    error = ItemError("sharepoint_canvas_invalid")
     if not isinstance(canvas, dict):
         raise error
 
@@ -104,12 +104,17 @@ def _document(page, site: str, prefix: str, identity: str, version: str) -> Docu
     ):
         raise ValueError("sharepoint_page_changed")
     try:
-        title = page["title"]
-        url = page["webUrl"]
-        updated = datetime.fromisoformat(page["lastModifiedDateTime"])
+        title = page.get("title")
+        if title is None:
+            title = identity
+        url = page.get("webUrl")
+        updated = None
+        if "lastModifiedDateTime" in page:
+            updated = datetime.fromisoformat(page["lastModifiedDateTime"])
         _, collection, web = site.split(",")
-        # Graph may omit parentReference or return a single GUID for siteId.
-        parent = page.get("parentReference", {}).get("siteId", site)
+        # Graph can return the full site ID or a single GUID. Never fill
+        # in a missing site ID from the configured scope.
+        parent = page["parentReference"]["siteId"]
         if (
             not isinstance(parent, str)
             or parent.lower() not in (site, collection, web)
@@ -117,11 +122,11 @@ def _document(page, site: str, prefix: str, identity: str, version: str) -> Docu
             or not _path(url, site).startswith(prefix)
             or not isinstance(title, str)
             or not title.strip()
-            or updated.tzinfo is None
+            or (updated is not None and updated.tzinfo is None)
         ):
             raise ValueError
-    except (AttributeError, KeyError, TypeError, ValueError):
-        raise ValueError("sharepoint_page_invalid") from None
+    except (KeyError, TypeError, ValueError):
+        raise ItemError("sharepoint_page_invalid") from None
     return _Page(
         etag=version,
         root_id=f"sharepoint:{site}:page:{identity.lower()}",
@@ -173,13 +178,18 @@ class SharePoint(GraphFiles[Scope]):
                 ):
                     raise ValueError("sharepoint_id_invalid")
                 seen.add(identity.lower())
-                version = _published_version(item)
-                if version is not None:
-                    page = api.get(
-                        f"{base}/pages/{identity}/microsoft.graph.sitePage",
-                        params={"$expand": "canvasLayout"},
+                try:
+                    version = _published_version(item)
+                    if version is not None:
+                        page = api.get(
+                            f"{base}/pages/{identity}/microsoft.graph.sitePage",
+                            params={"$expand": "canvasLayout"},
+                        )
+                        yield _document(page, site, prefix, identity, version)
+                except ItemError as error:
+                    yield BlockedFile(
+                        f"sharepoint:{site}:page:{identity.lower()}", "sharepoint-page", error
                     )
-                    yield _document(page, site, prefix, identity, version)
 
             if library is None:
                 return

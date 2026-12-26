@@ -1,5 +1,8 @@
 """SharePoint pages and library files through the installed provider and loopback Graph."""
 
+import json
+import sys
+from contextlib import contextmanager
 from dataclasses import asdict
 from itertools import product
 from types import SimpleNamespace
@@ -25,7 +28,15 @@ URL = "https://contoso.sharepoint.com/sites/docs"
 BASE = SITE_PATH + "/pages"
 LIST = BASE + "/microsoft.graph.sitePage"
 DETAIL = f"{BASE}/{ID}/microsoft.graph.sitePage"
-PAGE: dict = {"id": ID, "publishingState": {"level": "published", "versionId": "2.0"}}
+PAGE: dict = {
+    "@odata.type": "#microsoft.graph.sitePage",
+    "id": ID,
+    "publishingState": {
+        "@odata.type": "#microsoft.graph.publicationFacet",
+        "level": "published",
+        "versionId": "2.0",
+    },
+}
 TEXT = {
     "@odata.type": "#microsoft.graph.textWebPart",
     "innerHtml": "<p>na<b>sta</b>vení &amp; 東京</p>",
@@ -35,7 +46,7 @@ SIDE = {"@odata.type": "#oneDrive.textWebPart", "innerHtml": "<p>Více</p>"}
 
 DRIVES = SITE_PATH + "/drives"
 LIBRARY = {"drive_id": "b!docs", "folder_id": "folder"}
-DRIVE = {"id": "b!docs", "driveType": "documentLibrary"}
+DRIVE = {"@odata.type": "#microsoft.graph.drive", "id": "b!docs", "driveType": "documentLibrary"}
 USERS = {
     "alice": "44444444-4444-4444-8444-444444444444",
     "bob": "55555555-5555-4555-8555-555555555555",
@@ -47,50 +58,80 @@ CHILDREN = "/v1.0/drives/b!docs/items/folder/children"
 @pytest.fixture
 def graph(monkeypatch):
     monkeypatch.setenv("FYRR_TEST_SHAREPOINT", "synthetic")
-    calls = []
-    responses: dict = {SITE_PATH: {"id": SITE, "webUrl": URL}}
-    views = {}
     profiles = []
     for token, uid in USERS.items():
         env = "FYRR_TEST_" + token.upper()
         monkeypatch.setenv(env, token)
-        views[token] = {}
         profiles.append({"user_id": uid, "access_token": {"env": env}})
+    with graph_server(profiles) as server:
+        yield server
+
+
+@contextmanager
+def graph_server(profiles):
+    calls = []
+    responses: dict = {
+        SITE_PATH: {"@odata.type": "#microsoft.graph.site", "id": SITE, "webUrl": URL}
+    }
+    views = {token: {} for token in USERS}
     responses[DETAIL] = {
         **PAGE,
         "title": "Příručka",
         "webUrl": URL + "/SitePages/Home.aspx",
         "lastModifiedDateTime": "2026-03-01T10:00:00Z",
-        "parentReference": {"siteId": SITE},
+        "parentReference": {"@odata.type": "#microsoft.graph.itemReference", "siteId": SITE},
         "canvasLayout": {
-            "horizontalSections": [{"columns": [{"webparts": [TEXT, OTHER]}]}],
-            "verticalSection": {"webParts": [SIDE]},
+            "@odata.type": "#microsoft.graph.canvasLayout",
+            "horizontalSections": [
+                {
+                    "@odata.type": "#microsoft.graph.horizontalSection",
+                    "columns": [
+                        {
+                            "@odata.type": "#microsoft.graph.horizontalSectionColumn",
+                            "webparts": [TEXT, OTHER],
+                        }
+                    ],
+                }
+            ],
+            "verticalSection": {
+                "@odata.type": "#microsoft.graph.verticalSection",
+                "webparts": [SIDE],
+            },
         },
     }
 
     class Handler(JsonHandler):
+        def do_POST(self):
+            assert self.path == "/fake/request_log"
+            self.send_json(200, {"result": calls})
+            calls.clear()
+
         def do_GET(self):
             url = urlsplit(self.path)
             query = parse_qs(url.query)
             calls.append((url.path, query))
             token = self.headers.get("Authorization", "").removeprefix("Bearer ")
             if token not in views and token != "synthetic":
-                return self.send_json(401, {})
+                return self.send_json(
+                    401, {"error": {"code": "InvalidAuthenticationToken", "message": ""}}
+                )
             if url.path in views.get(token, {}):
                 value = views[token][url.path]
                 if isinstance(value, list):
                     value = value.pop(0)
                 if url.query == "after":
-                    return self.send_json(403, {})
+                    return self.send_json(403, {"error": {"code": "accessDenied", "message": ""}})
                 if isinstance(value, int):
-                    return self.send_json(value, {})
+                    return self.send_json(
+                        value, {"error": {"code": "requestFailed", "message": ""}}
+                    )
                 return self.send_json(200, value)
             if url.path == LIST and "$skiptoken" in query:
                 return self.send_json(200, {"value": [PAGE]})
             if url.path in responses:
                 value = responses[url.path]
                 return self.send_json(200, value.pop(0) if isinstance(value, list) else value)
-            self.send_json(404, {})
+            self.send_json(404, {"error": {"code": "itemNotFound", "message": ""}})
 
     with Serving(Handler) as server:
         responses[LIST] = {
@@ -207,21 +248,33 @@ def test_explicit_site(graph):
 def library_files():
     content = "Tým 🦊".encode()
     file = {
+        "@odata.type": "#microsoft.graph.driveItem",
         "id": "01ABC",
         "name": "Notes.md",
-        "file": {},
-        "parentReference": {"driveId": "b!docs", "id": "folder"},
+        "file": {"@odata.type": "#microsoft.graph.file"},
+        "parentReference": {
+            "@odata.type": "#microsoft.graph.itemReference",
+            "driveId": "b!docs",
+            "id": "folder",
+        },
         "size": len(content),
         "eTag": '"v1"',
         "webUrl": URL + "/Notes.md",
         "lastModifiedDateTime": "2026-03-01T10:00:00Z",
     }
     return {
-        DRIVES: {"value": [{"id": "other"}, DRIVE]},
+        DRIVES: {"value": [{"@odata.type": "#microsoft.graph.drive", "id": "other"}, DRIVE]},
         CHILDREN: {"value": [file]},
         ITEM: file,
         ITEM + "/content": content,
     }
+
+
+if __name__ == "__main__":
+    with graph_server([]) as server:
+        server.responses.update(library_files())
+        print(json.dumps({"endpoint": server.source["settings"]["api_endpoint"]}), flush=True)
+        sys.stdin.read()
 
 
 def test_site_library_and_pages(graph):
