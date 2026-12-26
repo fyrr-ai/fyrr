@@ -1,10 +1,12 @@
-"""Direct files in one OneDrive folder."""
+"""Files in a OneDrive folder or tree."""
 
 import re
+from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
+from typing import Self
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
@@ -15,12 +17,14 @@ from .._files import FORMATS, require_documents
 from .._graph import pages
 from .._graph_access import GraphSnapshot, TokenSettings
 from .._item_scan import ItemError
+from .._profiles import Principal
 from .._snapshot import Document, File
 from ..arrow import Upsert, _instant, document_changes
 from ..connector import ContentBatch, ContentBatcher, ScopeT
 from ..validate import MAX_CURSOR_BYTES, MAX_URI_BYTES, check_text
 from .config import GRAPH_ID, Scope, Settings, canonical_drive_id
 
+MAX_DEPTH = 100
 _DOWNLOAD = re.compile(
     r"https://(?:(?:[a-zA-Z0-9-]+\.)+(?:sharepoint\.com|files\.1drv\.com)"
     r"|my\.microsoftpersonalcontent\.com)/[^#\\\s]+"
@@ -46,6 +50,7 @@ def _check_download(location: str) -> None:
 @dataclass(frozen=True)
 class _File:
     identity: str
+    parent: str
     name: str
     size: int
     etag: str
@@ -54,22 +59,62 @@ class _File:
     malware: bool
 
 
-def _identity(item, scope: Scope) -> str | None:
+def _identity(item, scope: Scope, folder: str) -> str | None:
     if isinstance(item, dict):
-        for facet in ("remoteItem", "deleted", "folder", "package"):
-            if isinstance(item.get(facet), dict):
-                if facet == "folder" and item.get("file") is not None:
-                    raise ItemError("onedrive_item_invalid")
-                if "error" not in item:
-                    return None
+        if "error" not in item and any(
+            isinstance(item.get(k), dict) for k in ("remoteItem", "deleted", "package")
+        ):
+            return None
+        if isinstance(item.get("folder"), dict):
+            if item.get("file") is not None or (scope.include_subfolders and "error" in item):
+                raise ItemError("onedrive_item_invalid")
+            if not scope.include_subfolders and "error" not in item:
+                return None
     match item:
         case {
             "id": str(identity),
-            "parentReference": {"driveId": str(drive), "id": scope.folder_id},
-        } if canonical_drive_id(drive) == scope.drive_id and re.fullmatch(GRAPH_ID, identity):
+            "parentReference": {"driveId": str(drive), "id": str(parent)},
+        } if (
+            parent == folder
+            and canonical_drive_id(drive) == scope.drive_id
+            and re.fullmatch(GRAPH_ID, identity)
+        ):
             return identity
     # Without a stable root in the requested folder the listing cannot prove absence.
     raise ItemError("onedrive_item_invalid")
+
+
+def _child_count(folder: dict) -> int | None:
+    count = folder.get("childCount")
+    if count is not None and (type(count) is not int or count < 0):
+        raise ValueError("graph_response_invalid")
+    return count
+
+
+def _drive_root(api, scope: Scope) -> tuple[str, int | None]:
+    # Resolve the alias once so parent checks use the actual driveItem ID.
+    info = api.get(
+        f"/v1.0/drives/{scope.drive_id}/root",
+        params={"$select": "id,root,folder,parentReference,file,remoteItem,deleted,package"},
+    )
+    if (
+        not isinstance(info, dict)
+        or "error" in info
+        or not isinstance(info.get("root"), dict)
+        or not isinstance(info.get("folder"), dict)
+        or any(info.get(k) is not None for k in ("file", "remoteItem", "deleted", "package"))
+        or not isinstance(root := info.get("id"), str)
+        or not re.fullmatch(GRAPH_ID, root)
+        or root.lower() == "root"
+    ):
+        raise ValueError("onedrive_item_invalid")
+    if (parent := info.get("parentReference")) is not None and (
+        not isinstance(parent, dict)
+        or not isinstance(drive := parent.get("driveId"), str)
+        or canonical_drive_id(drive) != scope.drive_id
+    ):
+        raise ValueError("onedrive_item_invalid")
+    return root, _child_count(info["folder"])
 
 
 def _file(item, scope: Scope, identity: str) -> _File | None:
@@ -112,7 +157,7 @@ def _file(item, scope: Scope, identity: str) -> _File | None:
         raise ItemError("onedrive_metadata_invalid") from None
     # Graph marks an infected file with any non-null value, also an empty object.
     malware = item.get("malware") is not None
-    return _File(identity, name, size, etag, url, updated, malware)
+    return _File(identity, item["parentReference"]["id"], name, size, etag, url, updated, malware)
 
 
 def _read(api, path, retry, size, limit, *, anonymous=None):
@@ -156,7 +201,10 @@ def _fetch(api, path, size, limit, *, _retry):
 def _confirm(api, path: str, scope: Scope, file: _File) -> None:
     # The item ID survives moves. Recheck its parent and version after download.
     item = api.get(path, params=_FIELDS)
-    if _identity(item, scope) != file.identity or _file(item, scope, file.identity) != file:
+    if (
+        _identity(item, scope, file.parent) != file.identity
+        or _file(item, scope, file.identity) != file
+    ):
         raise ItemError("onedrive_file_changed")
 
 
@@ -166,12 +214,23 @@ class _GraphFile(File):
         return self.read()
 
 
-def _download(api, path: str, scope: Scope, file: _File, limit: int) -> bytes | None:
+def _denied(error: ValueError) -> bool:
+    return getattr(error, "status", None) in (403, 404) and not getattr(error, "transient", False)
+
+
+def _download(
+    api, path: str, scope: Scope, file: _File, limit: int, personal: bool
+) -> bytes | None:
     # SharePoint can rewrite a file on download, so its bytes need not match its size.
     data = None
-    if not file.malware and file.size <= limit:
-        data = _fetch(api, f"{path}/content", file.size, limit)
-    _confirm(api, path, scope, file)
+    try:
+        if not file.malware and file.size <= limit:
+            data = _fetch(api, f"{path}/content", file.size, limit)
+        _confirm(api, path, scope, file)
+    except ValueError as error:
+        if personal and _denied(error):
+            return None
+        raise
     return data
 
 
@@ -179,6 +238,9 @@ class GraphFiles(
     GraphSnapshot[ScopeT], FileScan[TokenSettings, ScopeT], CheckpointedFiles[TokenSettings, ScopeT]
 ):
     _item_statuses = FileScan._item_statuses | {400, 413, 422, 451}
+    _scan_failures = CheckpointedFiles._scan_failures | {"onedrive_tree_limit"}
+    _parents: dict[str, set[str]] | None = None
+    _personal: dict[str, set[str]] | None = None
     _failure: ValueError | None = None
     _accepted = False
     _resume: dict[str, str] | None = None
@@ -329,17 +391,102 @@ class GraphFiles(
         if seen and not self._accepted:
             raise self._failure or ValueError("no_readable_items")
 
+    def _delegate(self, profile: Principal) -> Self:
+        delegate = super()._delegate(profile)
+        delegate._personal = self._parents
+        return delegate
+
+    def _children(self, api, base: str, scope: Scope, folder: str) -> Iterator[tuple[dict, str]]:
+        limit = ValueError("onedrive_tree_limit") if scope.include_subfolders else None
+        for item in pages(
+            api, f"{base}/{folder}/children", params=_FIELDS, entry_limit_error=limit
+        ):
+            self._listed(1)
+            if limit and (self._entries or 0) > _http.MAX_ENTRIES:
+                raise limit
+            identity = _identity(item, scope, folder)
+            if identity is not None:
+                yield item, identity
+
+    def _walk_files(self, api, base: str, scope: Scope) -> Iterator[tuple[dict, str]]:
+        self._listed(0)
+        if self._personal is not None:
+            # A profile can see a shared child without seeing its parent.
+            # A refusal on a later page invalidates the entire folder.
+            for folder, files in self._personal.items():
+                try:
+                    listed = [
+                        (item, key)
+                        for item, key in self._children(api, base, scope, folder)
+                        if key in files
+                    ]
+                except ValueError as error:
+                    if _denied(error):
+                        continue
+                    raise
+                yield from listed
+            return
+
+        root, expected = (scope.folder_id, None) if scope.folder_id else _drive_root(api, scope)
+        if not scope.include_subfolders:
+            yield from self._children(api, base, scope, root)
+            return
+        pending = deque([(root, 0, expected)])
+        folders = {root}
+        parents: dict[str, str] = {}
+        while pending:
+            folder, depth, expected = pending.popleft()
+            before = self._entries or 0
+            for item, identity in self._children(api, base, scope, folder):
+                if identity in folders or identity.lower() == "root":
+                    raise ValueError("onedrive_item_invalid")
+                if item.get("folder") is not None:
+                    if (
+                        identity in parents
+                        or not isinstance(item["folder"], dict)
+                        or any(
+                            item.get(k) is not None for k in ("remoteItem", "deleted", "package")
+                        )
+                    ):
+                        raise ValueError("onedrive_item_invalid")
+                    folders.add(identity)
+                    if depth >= MAX_DEPTH or len(folders) > _http.MAX_PAGES:
+                        raise ValueError("onedrive_tree_limit")
+                    pending.append((identity, depth + 1, _child_count(item["folder"])))
+                    continue
+                # A missing facet can hide an entire subtree, not just one file.
+                if not isinstance(item.get("file"), dict):
+                    raise ValueError("onedrive_item_invalid")
+                if parents.get(identity) == folder:
+                    raise ValueError("onedrive_item_invalid")
+                # A move can list one file twice. Check readers at its last location.
+                first = identity not in parents
+                parents[identity] = folder
+                if first:
+                    yield item, identity
+            count = (self._entries or 0) - before
+            if expected is not None and count != expected:
+                # The parent's count can predate an edit in this folder.
+                info = api.get(f"{base}/{folder}", params={"$select": "id,folder"})
+                if (
+                    not isinstance(info, dict)
+                    or "error" in info
+                    or info.get("id") != folder
+                    or not isinstance(info.get("folder"), dict)
+                    or _child_count(info["folder"]) != count
+                ):
+                    raise ValueError("graph_response_invalid")
+        if self._primary_reads is not None:
+            self._parents = {}
+            for identity, folder in parents.items():
+                self._parents.setdefault(folder, set()).add(identity)
+
     def _folder_files(self, api, scope: Scope, site: str | None = None) -> Iterator[File]:
         base = f"/v1.0/drives/{scope.drive_id}/items"
         limit = min(_http.MAX_RESPONSE, self.context.limits.document_max_bytes)
         prefix = f"sharepoint:{site}:file" if site else "onedrive"
         kind = "sharepoint-file" if site else "onedrive-file"
-        self._listed(0)
-        for item in pages(api, f"{base}/{scope.folder_id}/children", params=_FIELDS):
-            self._listed(1)
-            identity = _identity(item, scope)
-            if identity is None:
-                continue
+        for item, identity in self._walk_files(api, base, scope):
             root = f"{prefix}:{scope.drive_id}:{identity}"
             try:
                 file = _file(item, scope, identity)
@@ -354,11 +501,11 @@ class GraphFiles(
                 source_type=kind,
                 source_uri=file.url,
                 title=file.name,
-                project=site or scope.folder_id,
+                project=site or file.parent,
                 updated_at=file.updated,
                 version=file.etag,
                 size=None if file.malware else file.size,
-                read=partial(_download, api, path, scope, file, limit),
+                read=partial(_download, api, path, scope, file, limit, self._personal is not None),
             )
             if (
                 self._resume

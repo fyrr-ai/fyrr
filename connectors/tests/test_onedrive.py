@@ -9,9 +9,11 @@ import pytest
 import urllib3
 from documents import pdf, word
 from fake_http import JsonHandler, Serving, WorldAdapter
+from jsonschema import Draft202012Validator
 
 from fyrr_connectors import _http, testkit
 from fyrr_connectors.config import ConfigError
+from fyrr_connectors.onedrive import connector
 from fyrr_connectors.onedrive.config import Scope
 
 SCOPE = {"drive_id": "b!docs", "folder_id": "folder"}
@@ -196,6 +198,7 @@ def test_reject_incomplete_scan(graph, monkeypatch):
         {"name": "bad\x85.txt"},
         {"name": ""},
         {"file": None},
+        {"file": None, "folder": {}, "error": {"code": "accessDenied"}},
         {"webUrl": "https://example.org/" + "a" * 4096},
     ):
         calls.clear()
@@ -236,6 +239,15 @@ def test_reject_incomplete_scan(graph, monkeypatch):
 
 
 def test_explicit_folder():
+    schema = Draft202012Validator(Scope.json_schema())
+    drive = {"drive_id": "b!docs"}
+    assert schema.is_valid(dict(drive, include_subfolders=True))
+    assert schema.is_valid(SCOPE) and not Scope.parse(SCOPE).include_subfolders
+    assert not schema.is_valid(dict(SCOPE, folder_id="Root", include_subfolders=True))
+    for scope in (drive, dict(drive, include_subfolders=False), dict(drive, include_subfolders=1)):
+        assert not schema.is_valid(scope)
+        with pytest.raises(ConfigError):
+            Scope.parse(scope)
     for field, value in (
         ("drive_id", "a/b"),
         ("drive_id", "drive\n"),
@@ -245,6 +257,76 @@ def test_explicit_folder():
     ):
         with pytest.raises(ConfigError, match=field):
             Scope.parse({**SCOPE, field: value})
+
+
+def test_tree_membership_and_bounds(graph, monkeypatch):
+    run, responses, calls = graph
+    scope = dict(SCOPE, include_subfolders=True)
+    child = {"id": "sub", "folder": {}, "parentReference": FILE["parentReference"]}
+    sub = BASE + "/sub/children"
+    deep = dict(child, id="end", parentReference={"driveId": "b!docs", "id": "sub"})
+    responses[CHILDREN] = {"value": [child, dict(child, id="skip", remoteItem={})]}
+    responses[sub] = {"value": [deep]}
+    responses[BASE + "/end/children"] = {"value": []}
+    assert not run().documents and calls == [CHILDREN]
+    root = BASE.removesuffix("/items") + "/root"
+    for extra in (
+        {"parentReference": {"driveId": "other"}},
+        {"remoteItem": {}},
+        {"id": "../other"},
+    ):
+        calls.clear()
+        responses[root] = {"id": "folder", "folder": {}, "root": {}, **extra}
+        with pytest.raises(ValueError, match="onedrive_item_invalid"):
+            run(scope={"drive_id": "b!docs", "include_subfolders": True})
+        assert calls == [root]
+    for module, name, maximum in (
+        (connector, "MAX_DEPTH", 2),
+        (_http, "MAX_ENTRIES", 3),
+        (_http, "MAX_PAGES", 3),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(module, name, maximum)
+            calls.clear()
+            assert not run(scope=scope).documents
+            assert calls == [CHILDREN, sub, BASE + "/end/children"]
+            patch.setattr(module, name, maximum - 1)
+            with pytest.raises(ValueError, match="onedrive_tree_limit"):
+                run(scope=scope)
+    with monkeypatch.context() as patch:
+        patch.setattr(_http, "MAX_ENTRIES", 1)
+        with pytest.raises(ValueError, match="onedrive_tree_limit"):
+            run(scope=scope)
+        with pytest.raises(ValueError, match="graph_response_invalid"):
+            run()
+    child["folder"] = {"childCount": 2}
+    for fresh in (
+        child,
+        dict(child, id="other", folder={"childCount": 1}),
+        dict(child, folder={}),
+        dict(child, folder={"childCount": True}),
+    ):
+        calls.clear()
+        responses[BASE + "/sub"] = fresh
+        with pytest.raises(ValueError, match="graph_response_invalid"):
+            run(scope=scope)
+        assert calls == [CHILDREN, sub, BASE + "/sub"]
+    child["folder"] = {"childCount": 1}
+    for change in (
+        {"id": "folder"},
+        {"id": "../other"},
+        {"id": "root"},
+        {"error": {"code": "accessDenied"}},
+        {"file": {}},
+        {"folder": "invalid"},
+        {"parentReference": {"driveId": "other", "id": "sub"}},
+        {"parentReference": FILE["parentReference"]},
+    ):
+        calls.clear()
+        responses[sub] = {"value": [{**deep, **change}]}
+        with pytest.raises(ValueError, match="onedrive_item_invalid"):
+            run(scope=scope)
+        assert calls == [CHILDREN, sub]
 
 
 def test_document_extraction(graph, monkeypatch):

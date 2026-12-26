@@ -4,7 +4,8 @@
 >
 > - **Reads** the `.txt` and `.md` files directly in one OneDrive folder, and
 >   [PDF and Office files](#pdf-and-office-files) if you turn them on.
-> - **Leaves out** subfolders and shortcuts to files elsewhere.
+> - **Leaves out** shortcuts and, by default, subfolders. You can also
+>   [read a tree](#read-a-tree-needs-v030).
 > - **Needs** a Microsoft Graph token or [automatic renewal](#automatic-renewal-needs-v030).
 > - **Rights with `sync`** come from
 >   [reader profiles with Microsoft accounts](access.md#microsoft-accounts).
@@ -60,6 +61,18 @@ Microsoft lists `Files.Read.All` as the least application permission for
 Its [delta documentation](https://learn.microsoft.com/en-us/graph/api/driveitem-delta)
 omits `Sites.Selected`. Try delta reads on a real tenant before relying on them.
 
+## Read a tree (needs v0.3.0)
+
+Set `include_subfolders = true` under `[sources.scope]` to include every folder
+below `folder_id`. To read the whole drive, keep `drive_id` and omit `folder_id`.
+Without this setting, `folder_id` is required and only direct files are read.
+Shortcuts and items from other drives are never followed.
+
+Moving or renaming a file or folder inside the tree keeps each file's document
+ID. A file moved outside the tree leaves the index after two complete listings
+miss it. If the main account cannot list a folder, the run stops without deleting
+files.
+
 ## Documents
 
 Each file is one document with the ID `onedrive:<drive-id>:<item-id>`. It holds the file's
@@ -69,7 +82,7 @@ renamed](https://learn.microsoft.com/en-us/graph/onedrive-addressing-driveitems)
 | Field | Value |
 | --- | --- |
 | `source_type` | `onedrive-file` |
-| `project` | The folder ID |
+| `project` | The ID of the folder containing the file |
 | `updated_at` | When the file last changed |
 
 A file disappears from fyrr when it leaves the folder or no longer holds any text. If nothing
@@ -93,6 +106,11 @@ text. For a scan, add a text layer with OCR, then sync and commit again.
 
 ## Limits
 
+- **Trees (needs v0.3.0).** Up to 100 levels below the starting folder, 10,000
+  folders including that folder, and 100,000 entries across the tree, including
+  folders and skipped files. Each page of a folder listing uses one request,
+  even for an empty folder. Starting at the drive root uses one more request.
+  The listings must fit in the same 10,000 requests as the file reads.
 - A download with a redirect and a version check takes three requests. A content sync
   can continue on the next run. For full reads or synchronized access, keep the folder
   under 3,300 files so each pass fits in 10,000 requests.
@@ -120,6 +138,11 @@ accounts](access.md#microsoft-accounts) shows how to find their ID and connect t
 user_id = "44444444-4444-4444-8444-444444444444"
 access_token = { env = "FYRR_GRAPH_ALICE" }
 ```
+
+In a tree (needs v0.3.0), each profile checks the folders found by the main
+account. A person can find files in a folder shared directly with them even if
+they cannot list its parent. A refusal for one folder or file leaves their
+access to the others intact.
 
 A person who can open a file through a group finds it too. Groups and sharing links
 themselves are not copied. A new version of a file must be confirmed again for each
