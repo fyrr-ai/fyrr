@@ -53,10 +53,27 @@ def validate(path, body, status=200):
     return name
 
 
-def fields(schema, obj):
+@pytest.fixture
+def answers(monkeypatch):
+    answers = []
+    send = JsonHandler.send_json
+
+    def capture(handler, status, body, *args):
+        answers.append((handler.path, deepcopy(body), status))
+        send(handler, status, body, *args)
+
+    monkeypatch.setattr(JsonHandler, "send_json", capture)
+    yield answers
+    for answer in answers:
+        validate(*answer)
+
+
+def fields(schema, obj, selected=()):
     for key, field in schema["properties"].items():
         # A $select projection uses only a subset of the entity schema.
-        if key in schema.get("required", []) or (key not in obj and key != "@odata.nextLink"):
+        if key in schema.get("required", []):
+            continue
+        if key not in obj and key not in selected and key != "@odata.nextLink":
             continue
         yield (key,), False
         if "anyOf" in field:
@@ -71,9 +88,9 @@ def fields(schema, obj):
                 yield (key, *path), null
 
 
-def variants(path, body):
+def variants(path, body, selected=()):
     name = validate(path, body)
-    for keys, null in fields(SCHEMAS[name], body):
+    for keys, null in fields(SCHEMAS[name], body, selected):
         answer = deepcopy(body)
         target = answer
         for key in keys[:-1]:
@@ -95,19 +112,21 @@ def incomplete(keys, null):
     return None
 
 
-def test_onedrive_optional_fields(onedrive_graph, subtests):
+def test_onedrive_optional_fields(onedrive_graph, subtests, answers):
     run, responses, calls = onedrive_graph
-    for path, body in responses.items():
-        validate(path, body)
+    responses[od.CHILDREN] = od.direct_files()
+    run()
+    assert [urlsplit(path).path for path, _, _ in answers] == [od.CHILDREN, od.CONTENT, od.ITEM]
+    responses[od.CHILDREN] = {"value": [od.FILE]}
     root = "/v1.0/drives/b!docs/root"
     responses[root] = {
-        "@odata.type": "#microsoft.graph.driveItem",
-        "id": "folder",
-        "parentReference": {"@odata.type": "#microsoft.graph.itemReference", "driveId": "b!docs"},
-        "root": {"@odata.type": "#microsoft.graph.root"},
-        "folder": {"@odata.type": "#microsoft.graph.folder", "childCount": 1},
+        **od.DRIVE_ROOT,
+        "parentReference": od.graph_object("itemReference", driveId="b!docs"),
+        "folder": od.graph_object("folder", childCount=1),
     }
-    for keys, null, answer in variants(root, responses[root]):
+    # The root request selects these absent facets. Send one explicit null at a time.
+    facets = ("file", "remoteItem", "deleted", "package")
+    for keys, null, answer in variants(root, responses[root], facets):
         with subtests.test(root=keys, null=null):
             responses[root] = answer
             scope = {"drive_id": "b!docs", "include_subfolders": True}
@@ -169,11 +188,12 @@ def test_onedrive_optional_fields(onedrive_graph, subtests):
         responses[path] = original
 
 
-def test_sharepoint_optional_fields(sharepoint_graph, subtests):
+def test_sharepoint_optional_fields(sharepoint_graph, subtests, answers):
     responses = sharepoint_graph.responses
     responses.update(sp.library_files())
-    for path, body in responses.items():
-        validate(path, body)
+    responses[sp.LIST]["value"] = sp.unpublished_pages()
+    sharepoint_graph.run("content", sp.LIBRARY)
+    assert any("$skiptoken" in path for path, _, _ in answers)
     responses[sp.DRIVES] = {"value": [sp.DRIVE]}
     state = dict(sp.PAGE["publishingState"], checkedOutBy=None)
     responses[sp.LIST] = {"value": [dict(sp.PAGE, publishingState=state)]}
@@ -226,6 +246,7 @@ def test_sharepoint_optional_fields(sharepoint_graph, subtests):
         responses[path] = original
 
 
+@pytest.mark.usefixtures("answers")
 def test_delegated_evidence(sharepoint_graph, subtests):
     responses = sharepoint_graph.responses
     responses.update(sp.library_files())
@@ -241,11 +262,7 @@ def test_delegated_evidence(sharepoint_graph, subtests):
     for row in next(source().content(None)).changes.to_pylist():
         known[row["root_id"]] = row["source_revision"]
     me = "/v1.0/me"
-    profile = {
-        "@odata.type": "#microsoft.graph.user",
-        "id": sp.USERS["alice"],
-        "accountEnabled": True,
-    }
+    profile = od.graph_object("user", id=sp.USERS["alice"], accountEnabled=True)
     view = sharepoint_graph.views["alice"]
     view[me] = profile
     assert all(doc.readers for doc in next(source().permissions(None)).documents)
@@ -281,18 +298,10 @@ def test_delegated_evidence(sharepoint_graph, subtests):
 
 
 @pytest.mark.parametrize("provider", ["onedrive", "sharepoint"])
-def test_simulated_answers(provider, monkeypatch, tmp_path):
+def test_simulated_answers(provider, monkeypatch, tmp_path, answers):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "scripts"))
     from live_simulated import onedrive, sharepoint
 
-    answers = []
-    send = JsonHandler.send_json
-
-    def capture(handler, status, body, *args):
-        answers.append((handler.path, body, status))
-        send(handler, status, body, *args)
-
-    monkeypatch.setattr(JsonHandler, "send_json", capture)
     module = onedrive if provider == "onedrive" else sharepoint
     with module.fixture(tmp_path, "東京") as (settings, scope, env, reader, revoke, restore):
         for key, value in env.items():
@@ -313,7 +322,7 @@ def test_simulated_answers(provider, monkeypatch, tmp_path):
                 assert not result.documents[0]["body"]["documents"]
             else:
                 assert result.documents[0]["body"]["documents"][0]["readers"] == [reader]
-    assert {"user", "ODataErrors.ODataError"} <= {validate(*answer) for answer in answers}
+    assert any(path.startswith("/v1.0/me?") and status == 200 for path, _, status in answers)
     if provider == "onedrive":
         sizes = {
             body["size"]
