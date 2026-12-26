@@ -70,6 +70,16 @@ pub(crate) fn source_json(
     })
 }
 
+pub(crate) fn interval(source: &SourceConfig, kind: SyncKind) -> Option<Duration> {
+    match kind {
+        SyncKind::Content => Some(source.intervals.content),
+        SyncKind::Permissions => source.intervals.permissions,
+        SyncKind::Members => source.intervals.members,
+        SyncKind::Reconcile => Some(source.intervals.reconcile),
+    }
+    .map(|i| i.as_duration())
+}
+
 /// A prepared sync's report of one source: what its worker sends and the
 /// parent reads ([`prepared_report`]) and prints ([`PreparedReport::printed`]).
 #[derive(Debug, Serialize, Deserialize)]

@@ -711,6 +711,172 @@ async fn serve_runs_a_source_again_when_a_rejection_is_published_on_storage() {
 }
 
 #[tokio::test]
+#[ignore = "real writer service, provider and metrics listener; scripts/ci"]
+async fn serve_health_tracks_each_read_and_a_first_read_in_progress() {
+    use std::time::Duration;
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let text = std::fs::read_to_string(&config).unwrap();
+    let (base, _) = text.split_once("[[sources]]").unwrap();
+    let metrics = free_address();
+    let configure = |id: &str, source: &str| {
+        std::fs::write(
+            &config,
+            format!(
+                "{base}[writer.serve]\nmetrics_listen='{metrics}'\ncommitter=false\n\
+                 [[sources]]\nid='{id}'\n{source}\n[sources.scope]\nfixture='{}'\n",
+                root.join("input.json").display()
+            ),
+        )
+        .unwrap();
+    };
+    let start = || {
+        let mut command = hosts::worker_command(&config);
+        command.args(["writer", "serve", "--jobs", "1"]);
+        hosts::CommitProcess::from_command(command, Default::default())
+    };
+    let stop = |mut process: hosts::CommitProcess| {
+        Command::new("kill")
+            .args(["-TERM", &process.child().id().to_string()])
+            .status()
+            .unwrap();
+        let result = process.finish_bounded();
+        assert!(result.status.success(), "{}", report(&result));
+    };
+    let advance = |secs| fyrr_core::clock::advance(Duration::from_secs(secs)).unwrap();
+    let probe = async |expected: u16| {
+        let response = reqwest::get(format!("http://{metrics}/healthz"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+        assert!(response.bytes().await.unwrap().is_empty());
+    };
+    configure(
+        "private-source",
+        "type='incremental-test'\npermissions='sync'\nintervals={permissions='10s',members='5m'}",
+    );
+    success(&config, &["writer", "namespace", "create"]);
+    input(
+        &root,
+        json!({"epoch":1,"permissions":[[]],"fail_permissions_at":0}),
+    );
+    // Content and members succeed. A failed permissions read gets three
+    // of its own intervals, including when a restart finds older cursors.
+    for _ in 0..2 {
+        let service = start();
+        hosts::writer_metrics(metrics, |body| {
+            body.contains("fyrr_writer_failed_sources 1\n")
+                && body.contains("fyrr_writer_missing_source_reads{kind=\"members\"} 0\n")
+        })
+        .await;
+        advance(20);
+        probe(200).await;
+        advance(11);
+        probe(503).await;
+        stop(service);
+    }
+
+    // Neither an unfinished membership snapshot nor an incomplete listing
+    // counts as a read, even when permissions have just succeeded.
+    for (id, interval, data) in [
+        (
+            "members",
+            "members='10s'",
+            json!({"epoch":1,"members":[{"last":false}]}),
+        ),
+        (
+            "listing",
+            "reconcile='10s'",
+            json!({"epoch":1,"listing":[{"last":true,"complete":false,"roots":[]}]}),
+        ),
+    ] {
+        configure(
+            id,
+            &format!(
+                "type='incremental-test'\npermissions='sync'\nintervals={{permissions='12s',{interval}}}"
+            ),
+        );
+        input(&root, data);
+        let service = start();
+        hosts::writer_metrics(metrics, |body| {
+            body.contains("fyrr_writer_missing_source_reads{kind=\"permissions\"} 0\n")
+        })
+        .await;
+        // A second worker has to finish before the alarm. Even a worker
+        // that succeeds with a partial listing must not restart its timer.
+        let retry = fyrr_core::clock::now().timestamp() + 20;
+        advance(20);
+        hosts::writer_metrics(metrics, |body| {
+            body.lines().any(|line| {
+                line.strip_prefix(
+                    "fyrr_writer_oldest_source_read_timestamp_seconds{kind=\"permissions\"} ",
+                )
+                .and_then(|at| at.parse::<i64>().ok())
+                .is_some_and(|at| at >= retry)
+            })
+        })
+        .await;
+        probe(200).await;
+        advance(11);
+        probe(503).await;
+        stop(service);
+    }
+
+    // Hold the first read before and after a batch, without returning a
+    // worker report. This provider has no reconcile stream.
+    configure(
+        "first-read",
+        "type='incremental-content-only'\npermissions='fixed'\nreaders=['grp:allow']\nintervals={content='10s',reconcile='1s'}",
+    );
+    input(
+        &root,
+        json!({"epoch":2,"gate":"content","gate_revisions":["a"],
+                        "content":[[],[]],"pause_content_at":1}),
+    );
+    let service = start();
+    let wait = |file: &str| {
+        wait_until(
+            file,
+            Duration::from_secs(30),
+            Duration::from_millis(50),
+            || {
+                root.join(file)
+                    .exists()
+                    .then_some(())
+                    .ok_or("provider has not reached the gate")
+            },
+        );
+    };
+    let healthy = async || {
+        wait_until_async(
+            "the first read made progress",
+            Duration::from_secs(30),
+            Duration::from_millis(100),
+            async || {
+                let status = reqwest::get(format!("http://{metrics}/healthz"))
+                    .await
+                    .unwrap()
+                    .status();
+                (status == 200).then_some(()).ok_or(status)
+            },
+        )
+        .await;
+    };
+    wait("gate-ready");
+    advance(31);
+    probe(503).await;
+    std::fs::write(root.join("gate-go"), "").unwrap();
+    wait("paused");
+    healthy().await;
+    advance(20);
+    probe(200).await;
+    advance(11);
+    probe(503).await;
+    std::fs::remove_file(root.join("paused")).unwrap();
+    healthy().await;
+    stop(service);
+}
+
+#[tokio::test]
 #[ignore = "real CLI service, metrics listener and RustFS; scripts/ci"]
 async fn serve_metrics_count_publications_without_identity_on_storage() {
     use std::sync::{Arc, atomic::AtomicBool};

@@ -584,6 +584,45 @@ pub(crate) fn send(bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Single-byte notifications before a prepared worker's final JSON object.
+/// Bytes 0x80..=0x8f cannot begin JSON. Never wait for the supervisor on
+/// the read path, and never let a stream of batches grow the result buffer.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Progress {
+    Unused = 0x80,
+    Batch = 0x84,
+    Complete = 0x88,
+    Failed = 0x8c,
+}
+
+impl Progress {
+    pub(crate) fn send(self, kind: SyncKind) {
+        use rustix::net::{SendFlags, send};
+        let guard = RESULT_CHANNEL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(stream) = guard.as_ref() {
+            let code = self as u8 | kind as u8;
+            let _ = send(stream, &[code], SendFlags::DONTWAIT | SendFlags::NOSIGNAL);
+        }
+    }
+
+    fn consume<'a>(mut bytes: &'a [u8], events: &mut [Option<Self>; 4]) -> &'a [u8] {
+        while let Some((&code, rest)) = bytes.split_first() {
+            let event = match code & !3 {
+                0x80 => Self::Unused,
+                0x84 => Self::Batch,
+                0x88 => Self::Complete,
+                0x8c => Self::Failed,
+                _ => break,
+            };
+            events[usize::from(code & 3)] = Some(event);
+            bytes = rest;
+        }
+        bytes
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum Outcome {
     Exited { status: ExitStatus, result: Vec<u8> },
@@ -613,6 +652,7 @@ pub(crate) struct Running {
     descendants: BTreeMap<u32, u64>,
     stream: UnixStream,
     result: Vec<u8>,
+    pub(crate) progress: Option<[Option<Progress>; 4]>,
     invalid: bool,
     eof: bool,
     group_stopped: bool,
@@ -652,6 +692,7 @@ impl Running {
             descendants: BTreeMap::new(),
             stream,
             result: Vec::new(),
+            progress: matches!(job, Job::Sync { prepare: true, .. }).then_some([None; 4]),
             invalid: false,
             eof: false,
             group_stopped: false,
@@ -686,10 +727,19 @@ impl Running {
                     self.eof = true;
                     break;
                 }
-                Ok(count) if self.result.len() + count <= RESULT_MAX_BYTES => {
-                    self.result.extend_from_slice(&buffer[..count]);
+                Ok(count) => {
+                    let mut bytes = &buffer[..count];
+                    if self.result.is_empty()
+                        && let Some(events) = &mut self.progress
+                    {
+                        bytes = Progress::consume(bytes, events);
+                    }
+                    if self.result.len() + bytes.len() > RESULT_MAX_BYTES {
+                        self.invalid = true;
+                    } else {
+                        self.result.extend_from_slice(bytes);
+                    }
                 }
-                Ok(_) => self.invalid = true,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) => return Err(error),
             }
@@ -990,6 +1040,7 @@ mod tests {
             descendants: BTreeMap::new(),
             stream,
             result: Vec::new(),
+            progress: None,
             invalid: false,
             eof: false,
             group_stopped: false,
@@ -1040,6 +1091,7 @@ time.sleep(60)
             descendants: BTreeMap::new(),
             stream,
             result: Vec::new(),
+            progress: None,
             invalid: false,
             eof: false,
             group_stopped: false,
@@ -1147,6 +1199,7 @@ os.kill(os.getpid(), signal.SIGKILL)
                 descendants: BTreeMap::new(),
                 stream,
                 result: Vec::new(),
+                progress: None,
                 invalid: false,
                 eof: false,
                 group_stopped: false,
@@ -1233,6 +1286,7 @@ os.kill(os.getpid(), signal.SIGKILL)
             descendants: BTreeMap::new(),
             stream,
             result: Vec::new(),
+            progress: None,
             invalid: false,
             eof: false,
             group_stopped: false,
@@ -1297,6 +1351,7 @@ os.kill(os.getpid(), signal.SIGKILL)
             descendants: BTreeMap::new(),
             stream,
             result: Vec::new(),
+            progress: None,
             invalid: false,
             eof: false,
             group_stopped: false,

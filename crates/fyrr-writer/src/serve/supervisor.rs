@@ -96,6 +96,25 @@ impl Schedule {
     }
 }
 
+pub(super) struct Observer<'a> {
+    pub(super) metrics: Option<(crate::telemetry::SourceReads, super::health::Health)>,
+    pub(super) folder: Option<&'a super::FolderRecovery>,
+}
+
+impl Observer<'_> {
+    fn finished(&mut self, index: usize, report: Option<&crate::sync::PreparedReport>) {
+        if let Some((reads, health)) = &mut self.metrics {
+            health.finished(index, report);
+            if let Some(report) = report {
+                reads.observe(index, report, fyrr_core::clock::now());
+            }
+        }
+        if let Some(folder) = self.folder {
+            folder.observe(report);
+        }
+    }
+}
+
 pub(super) fn run(
     config: &Config,
     path: &Path,
@@ -103,7 +122,7 @@ pub(super) fn run(
     timeout: Duration,
     stopped: &AtomicBool,
     observed: &AtomicU64,
-    mut observe: impl FnMut(usize, Option<&crate::sync::PreparedReport>),
+    mut observer: Observer<'_>,
 ) -> impl Iterator<Item = Running> {
     let memory = config.writer.worker_memory_max_bytes.as_u64();
     let embedding_cap = config.embedding.spend.as_ref().map(|s| s.limit_microusd);
@@ -133,18 +152,30 @@ pub(super) fn run(
             }
         }
         last = now;
-        running.retain_mut(|(i, worker)| match worker.poll() {
-            Ok(None) => true,
-            result => {
-                let source = &config.sources[*i];
-                let line = match &result {
-                    Ok(Some(outcome)) => outcome.result_line(),
-                    _ => None,
-                };
-                let report = line.and_then(|line| crate::sync::prepared_report(&source.id, line));
-                observe(*i, report.as_ref());
-                schedules[*i].finish(source, now, result, report.is_some());
-                false
+        running.retain_mut(|(i, worker)| {
+            let result = worker.poll();
+            if let (Some((_, health)), Some(events)) = (&mut observer.metrics, &mut worker.progress)
+            {
+                for (kind, event) in SyncKind::ALL.into_iter().zip(events) {
+                    if let Some(event) = event.take() {
+                        health.progress(*i, kind, event, now.timestamp_millis());
+                    }
+                }
+            }
+            match result {
+                Ok(None) => true,
+                result => {
+                    let source = &config.sources[*i];
+                    let line = match &result {
+                        Ok(Some(outcome)) => outcome.result_line(),
+                        _ => None,
+                    };
+                    let report =
+                        line.and_then(|line| crate::sync::prepared_report(&source.id, line));
+                    observer.finished(*i, report.as_ref());
+                    schedules[*i].finish(source, now, result, report.is_some());
+                    false
+                }
             }
         });
         // Resume after the last launch attempt so each source gets a turn.
@@ -178,7 +209,7 @@ pub(super) fn run(
                 }
                 Err(_) => {
                     schedule.report_failure(true);
-                    observe(i, None);
+                    observer.finished(i, None);
                     let retry = now + TimeDelta::seconds(1);
                     schedule.due = Due::At(retry);
                     failed_worker(

@@ -44,7 +44,7 @@ date.
 | Requests fail | `fyrr_reader_http_request_duration_seconds_count{code="503",route!~"readyz\|refresh"}` grows | Read the code in the answer. For `busy`, see [when the reader is busy](http-api.md#when-the-reader-is-busy) |
 | A reader stays on an old version | `event=mirror_pin_failed` in its log | [Free space](#when-the-disk-of-the-mirror-is-full) on the disk of its [mirror](architecture.md#terms) |
 | Requests wait | `rate(fyrr_reader_queue_wait_seconds_sum[5m]) / rate(fyrr_reader_queue_wait_seconds_count[5m])`, the average wait in seconds, grows | [Find where the time goes](performance.md#first-find-where-the-time-goes) |
-| A source stopped syncing | `fyrr_writer_failed_sources` is above 0 | Find `event=worker_failed` in the log. It names the source and the code |
+| A source stopped syncing | [`GET /healthz`](#check-source-reads-with-an-uptime-checker) returns `503` or `fyrr_writer_failed_sources` is above 0 | Check `writer status --sources` and look for `event=worker_failed` in the log |
 | Prepared changes pile up | `fyrr_writer_pending_envelopes`, or `pending_envelopes` in `writer status`, keeps growing | Check that a [committer](architecture.md#terms) runs and that no source is blocked |
 | Changes are refused | `fyrr_writer_rejected_envelopes_total` grows | The worker reads them again. If it repeats, run `fyrr writer sync SOURCE` and read its report |
 | Deleted text stays too long | `physical_purge_deadline_at_risk` in the `warnings` of `writer status` | Check for `event=maintenance_failed`, then run `fyrr writer maintain` |
@@ -221,6 +221,25 @@ values.
   `fyrr_reader_mirror_evictions_total` or `fyrr_writer_rejected_envelopes_total`.
 - The writer metrics cover only the `fyrr writer serve` process. Separate sync workers and
   CLI commands log their own failures.
+
+### Check source reads with an uptime checker
+
+To get an alert when a source stops updating, set `metrics_listen = "127.0.0.1:9091"`
+under `[writer.serve]` and run `fyrr writer serve` (needs v0.3.0). Have a checker on
+the same host request `http://127.0.0.1:9091/healthz` every minute and alert on
+anything other than `200`. **Keep this address on loopback or a private network.
+It has no authentication.**
+
+The writer answers from memory with an empty body. It returns `200` while reads
+are current and `503` if any source goes three intervals without a complete read.
+Each kind the source uses (`content`, `permissions`, `members`, `reconcile`) has
+its own interval. For example, with
+`permissions = "5m"`, the alarm starts after 15 minutes even if content still
+arrives. A restart grants the same three intervals. During a long first read,
+each batch handed over by the provider restarts the timer for that kind.
+
+Use `fyrr writer status --sources` and look for `event=worker_failed` in the
+writer log to find the source. A successful read can still be waiting for publication.
 
 ### Reader metrics
 

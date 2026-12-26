@@ -269,18 +269,18 @@ pub(crate) fn render() -> String {
 }
 
 /// Binds `address` and serves `GET /metrics` on it until the task is aborted.
-pub async fn listen(address: &str) -> std::io::Result<tokio::task::JoinHandle<()>> {
+pub async fn listen(address: &str, router: Router) -> std::io::Result<tokio::task::JoinHandle<()>> {
     let listener = tokio::net::TcpListener::bind(address).await?;
     Ok(tokio::spawn(crate::listener::serve(
         "metrics",
         listener,
-        router(),
+        router,
         tokio_util::sync::CancellationToken::new(),
     )))
 }
 
 /// `GET /metrics`.
-fn router() -> Router {
+pub fn router() -> Router {
     Router::new().route(
         "/metrics",
         get(|| async {

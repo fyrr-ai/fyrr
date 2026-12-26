@@ -221,6 +221,12 @@ async fn an_idle_writer_service_stays_within_its_storage_request_budget() {
     // budget as the idle ticks alone, including the head watch.
     let client = reqwest::Client::new();
     for _ in 0..32 {
+        let probe = client
+            .get(format!("http://{metrics}/healthz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(probe.status(), 200);
         let body = client
             .get(format!("http://{metrics}/metrics"))
             .send()

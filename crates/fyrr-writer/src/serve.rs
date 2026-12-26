@@ -1,5 +1,6 @@
 //! Optional scheduling; all durable state remains in S3 and the published head.
 pub(crate) mod file;
+mod health;
 mod namespace;
 mod router;
 mod supervisor;
@@ -164,19 +165,17 @@ pub(crate) async fn run(
     } else {
         None
     };
-    let mut reads = config
-        .writer
-        .serve
-        .metrics_listen
-        .as_ref()
-        .map(|_| crate::telemetry::SourceReads::new(config));
-    let metrics = match &config.writer.serve.metrics_listen {
-        Some(address) => Some(
-            fyrr_reader::metrics::listen(address)
+    let (metrics, reads) = match &config.writer.serve.metrics_listen {
+        Some(address) => {
+            let health = health::Health::new(config);
+            let reads = crate::telemetry::SourceReads::new(config);
+            let router = fyrr_reader::metrics::router().route("/healthz", health.route());
+            let task = fyrr_reader::metrics::listen(address, router)
                 .await
-                .map_err(|_| WriterError::MetricsListenUnavailable)?,
-        ),
-        None => None,
+                .map_err(|_| WriterError::MetricsListenUnavailable)?;
+            (Some(task), Some((reads, health)))
+        }
+        None => (None, None),
     };
     let (writes, intake) = tokio::sync::mpsc::unbounded_channel();
     let scheduler = crate::scheduler::Scheduler::new(&config.namespace.name);
@@ -198,13 +197,9 @@ pub(crate) async fn run(
                 timeout,
                 &stopped,
                 &heads,
-                |i, report| {
-                    if let (Some(reads), Some(report)) = (&mut reads, report) {
-                        reads.observe(i, report, fyrr_core::clock::now());
-                    }
-                    if let Some(folder) = &folder {
-                        folder.observe(report);
-                    }
+                supervisor::Observer {
+                    metrics: reads,
+                    folder: folder.as_deref(),
                 },
             );
             if let Some(folder) = &folder {

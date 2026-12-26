@@ -1,5 +1,6 @@
 //! Pending envelope discovery and preparation gates.
 use super::*;
+use crate::sync::interval;
 use futures::TryStreamExt;
 use fyrr_core::envelope::{RejectionMarker, chain_position};
 use fyrr_core::limits::{MAX_PENDING_CONTENT_BYTES, MAX_PENDING_CONTENT_ENVELOPES};
@@ -78,19 +79,6 @@ impl CommandCache {
         let snapshot = self.snapshot.as_ref();
         Ok(&snapshot.ok_or(WriterError::PublicationInvalid)?.published)
     }
-}
-
-fn interval(
-    source: &fyrr_core::config::SourceConfig,
-    kind: SyncKind,
-) -> Option<std::time::Duration> {
-    match kind {
-        SyncKind::Content => Some(source.intervals.content),
-        SyncKind::Permissions => source.intervals.permissions,
-        SyncKind::Members => source.intervals.members,
-        SyncKind::Reconcile => Some(source.intervals.reconcile),
-    }
-    .map(|i| i.as_duration())
 }
 
 /// Where the read that replaces what was rejected of `source` and `kind` starts: the

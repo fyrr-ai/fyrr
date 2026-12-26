@@ -1498,7 +1498,7 @@ pub(crate) async fn serve(
         Some(address) => {
             crate::metrics::init_tool_calls();
             Some(
-                crate::metrics::listen(address)
+                crate::metrics::listen(address, crate::metrics::router())
                     .await
                     .map_err(|_| TransportUnavailable)?,
             )

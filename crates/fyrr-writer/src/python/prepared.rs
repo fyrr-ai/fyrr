@@ -302,12 +302,14 @@ impl Preparation<'_> {
         let next_due = state::next_due(source, kind, &state);
         let Some(cache) = &*embedding else {
             return Ok(KindOutcome {
-                last_read_at: kind.is_authorization().then_some(state.updated_at),
+                last_read_at: (kind != SyncKind::Reconcile || stats.listing_complete)
+                    .then_some(state.updated_at),
                 next_due,
                 ..KindOutcome::read(kind, stats)
             });
         };
         Ok(KindOutcome {
+            last_read_at: Some(state.updated_at),
             cache_hits: Some(cache.hits),
             cache_misses: Some(cache.misses),
             paid_calls: cache.stats.embedding_calls,
@@ -559,6 +561,9 @@ impl Preparation<'_> {
             policy,
             errors,
             async |mut batch, stats| {
+                if self.config.writer.serve.metrics_listen.is_some() {
+                    crate::worker::Progress::Batch.send(self.kind);
+                }
                 if self.source.provider == "linear" && batch.cursor.end.starts_with("linear:") {
                     self.confirm_linear(&batch.cursor.end).await?;
                 }
