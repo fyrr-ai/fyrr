@@ -233,7 +233,7 @@ def test_sitemap_refresh(site, monkeypatch):
     sitemap("2026-01-01")
     replies["/docs/dated"] = 200, b"temporary", html
     replies["/docs/tag"] = 200, b"temporary", {**html, "ETag": '"v2"'}
-    replies["/docs/date"] = 403, b"", {}
+    replies["/docs/date"] = 401, b"", {}
     interrupted = _source(origin, scope, known).content(cursor)
     partial = next(interrupted)
     with pytest.raises(ValueError, match="http_failure"):
@@ -244,6 +244,29 @@ def test_sitemap_refresh(site, monkeypatch):
     recovery = _source(origin, scope, known | edits).content(partial.cursor)
     restored = {r["root_id"]: r["source_revision"] for b in recovery for r in b.changes.to_pylist()}
     assert restored == {root: known[root] for root in edits}
+    downloads.clear()
+    # Even with a published revision and an old lastmod, a failed replacement
+    # needs an unconditional read. The other pages answer 304.
+    sitemap("2026-01-01")
+    replies["/docs/dated"] = 200, b"<svg>", html
+    failed = list(_source(origin, scope, known).content(cursor))
+    [bad] = failed[0].changes.to_pylist()
+    assert bad["root_id"] == "web:/docs/dated" and bad["sections"][0]["text"] == "\0"
+    replies.update(original)
+    calls.clear()
+    list(_source(origin, scope, known).content(failed[-1].cursor))
+    assert "/docs/dated" in [p for p, _, _ in calls]
+    assert not downloads
+    # If the retry does not fit, the partial cursor forces a full read.
+    with monkeypatch.context() as patch:
+        patch.setattr("fyrr_connectors.web.connector.MAX_CURSOR_BYTES", len(cursor.splitlines()[0]))
+        sitemap("2026-01-01")
+        replies["/docs/dated"] = 200, b"<svg>", html
+        [partial] = _source(origin, scope, known).content(cursor)
+        replies.update(original)
+        calls.clear()
+        list(_source(origin, scope, known).content(partial.cursor))
+        assert "/docs/dated" in [p for p, _, _ in calls]
     downloads.clear()
     # A cached page still needs two fresh anonymous reads before a grant.
     grants = next(_source(origin, scope, known).permissions(None)).documents
@@ -298,10 +321,16 @@ def test_sitemap_validators_preserve_grants(site):
         assert not len(updated.changes) and updated.cursor != checkpoint.cursor
 
 
-def test_invalid_page_aborts_listing(site, monkeypatch):
+def test_unreadable_pages(site, monkeypatch):
     run, replies, calls, _ = site
     html = {"Content-Type": "text/html"}
+    replies["/a"] = replies["/c"] = 200, b"good", html
     for answer, error in [
+        ((301, b"", {}), "http_failure"),
+        ((403, b"", {}), "http_failure"),
+        ((410, b"", {}), "http_failure"),
+        ((200, b"hi<svg>", html), "web_page_invalid"),
+        ((200, b"", html), "web_page_invalid"),
         ((302, b"", {"Location": "/other"}), "http_failure"),
         ((307, b"", {"Location": "//127.0.0.1:1/other"}), "http_failure"),
         ((404, b"", {}), "http_failure"),
@@ -329,7 +358,15 @@ def test_invalid_page_aborts_listing(site, monkeypatch):
         replies["/"] = answer
         with pytest.raises(ValueError, match=f"^{error}$"):
             run("/", kind="reconcile")
-    assert [p for p, _, _ in calls] == ["/robots.txt", "/"] * (len(calls) // 2)
+        calls.clear()
+        rows = run("/a", "/", "/c").documents[0]["body"]["changes"]
+        assert [r["sections"][0]["text"] for r in rows] == ["/a\n\ngood", "\0", "/c\n\ngood"]
+        assert [p for p, _, _ in calls] == ["/robots.txt", "/a", "/", "/c"]
+    assert run("/a", "/", "/c", kind="reconcile").documents[-1]["body"]["root_ids"] == [
+        "web:/",
+        "web:/a",
+        "web:/c",
+    ]
     monkeypatch.setattr(time, "sleep", lambda _: None)
     replies["/"] = 200, b"page", html
     for status, error in ((429, "rate_header_invalid"), (500, "transient_failure")):
@@ -339,6 +376,26 @@ def test_invalid_page_aborts_listing(site, monkeypatch):
     for status in (401, 403):
         replies["/robots.txt"] = status, b"", {}
         assert run("/").documents[0]["body"]["changes"][0]["root_id"] == "web:/"
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [
+        (403, "http_failure"),
+        (401, "http_failure"),
+        (429, "rate_header_invalid"),
+        (503, "transient_failure"),
+    ],
+)
+def test_failed_scan(site, monkeypatch, status, code):
+    run, replies, calls, _ = site
+    replies["/"] = status, b"", {}
+    replies["/good"] = 200, b"good", {"Content-Type": "text/html"}
+    paths = ["/missing", "/"] if status == 403 else ["/good", "/missing", "/"]
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    with pytest.raises(ValueError, match=code):
+        run(*paths)
+    assert calls[-1][0] == "/"
 
 
 def test_one_origin_and_unique_absolute_paths():
@@ -412,7 +469,8 @@ def test_public_revisions(site):
         "original": (200, b"One", html),
         "edited": (200, b"Two", html),
         "excluded": (200, b"One", {**html, "X-Robots-Tag": "noindex"}),
-        "failed": (403, b"", {}),
+        "failed": (401, b"", {}),
+        "denied": (403, b"", {}),
         "malformed": (200, b"One<div hidden>", html),
     }
     replies["/"] = (200, b"Home", html)
@@ -439,7 +497,7 @@ def test_public_revisions(site):
         next(partial)
 
     def visible(view, published):
-        if view in ("failed", "malformed"):
+        if view == "failed":
             return set()
         return {home, page} if view == published else {home}
 
@@ -593,6 +651,8 @@ def test_sitemap_snapshots(site, monkeypatch):
     replies[child] = sitemap("old")
     for destination in (
         "/docs/old",
+        "http://[bad",
+        "/docs/ÿ",
         "/docs-other",
         "/docs/%2e%2e/out",
         "//other.example/docs/a",
@@ -603,6 +663,9 @@ def test_sitemap_snapshots(site, monkeypatch):
         with pytest.raises(ValueError):
             next(scan().listing(None))
         assert [p for p, _, _ in calls] == ["/robots.txt", index, child, "/docs/old"]
+        replies[child] = sitemap("old", "new")
+        assert next(scan().listing(None)).root_ids == ["web:/docs/new", "web:/docs/old"]
+        replies[child] = sitemap("old")
 
 
 def test_public_destination_checked_for_each_request(monkeypatch):
@@ -660,11 +723,11 @@ def test_public_destination_checked_for_each_request(monkeypatch):
 
 
 if __name__ == "__main__":
-    # A two-page source for scripts/diff-vs-main.
+    # A 404 between two pages for scripts/diff-vs-main.
     import json
     import sys
 
     page = (200, b"<p>First page</p>", {"Content-Type": "text/html"})
-    with _serve({"/first": page}, []) as server:
+    with _serve({"/first": page, "/last": (200, b"Last page", page[2])}, []) as server:
         print(json.dumps({"endpoint": server.endpoint}), flush=True)
         sys.stdin.read()

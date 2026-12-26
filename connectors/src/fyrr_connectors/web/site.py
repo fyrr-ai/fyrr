@@ -241,10 +241,11 @@ class Site:
             return status, fields, bytes(body)
 
     def fetch(self, path, kind, visited, modified=None):
+        start = path
         chain = set()
         for _ in range(6):
             if path in chain:
-                raise ValueError("http_failure")
+                break
             chain.add(path)
             name = encoded(path)
             allowed = kind == "robots" or next(
@@ -256,27 +257,51 @@ class Site:
                     return None
                 raise ValueError("web_sitemap_invalid")
             validator = None
-            if kind == "page" and self.since and "web:" + path in self.known:
+            if (
+                kind == "page"
+                and self.since
+                and "web:" + path in self.known
+                and self.validators.get(path) != ""
+            ):
                 if modified is not None:
                     if modified < self.since:
                         visited.update(chain)
                         return path, 304, {}, b""
                     self.earliest_checked = min(self.earliest_checked, modified)
                 validator = self.validators.get(path) or formatdate(self.since - 1, usegmt=True)
-            status, headers, data = self._get(path, kind, validator)
+            try:
+                status, headers, data = self._get(path, kind, validator)
+            except ValueError as error:
+                if kind != "page" or (
+                    getattr(error, "status", None)
+                    not in (204, 206, 301, 302, 303, 307, 308, 403, 404, 410)
+                    and str(error)
+                    not in ("web_page_invalid", "web_content_type_invalid", "response_limit")
+                ):
+                    raise
+                visited.update(chain)
+                return path, 0, {}, error.with_traceback(None)
             if status in (200, 304) or status >= 400:
                 visited.update(chain)
                 return path, status, headers, data
             if kind == "page" and not self.scope.sitemap:
-                raise ValueError("http_failure")
-            location = headers["Location"].encode("latin1").decode("utf-8")
-            path = self._path(
-                urljoin(self.origin.geturl() + encoded(path), location), robots=kind == "robots"
-            )
-            modified = None
+                break
+            try:
+                location = headers["Location"].encode("latin1").decode("utf-8")
+                path = self._path(
+                    urljoin(self.origin.geturl() + encoded(path), location), robots=kind == "robots"
+                )
+            except ValueError:
+                path = None
             if not path:
-                raise ValueError("web_destination")
-        raise ValueError("http_failure")
+                if kind != "page":
+                    raise ValueError("web_destination")
+                break
+            modified = None
+        if kind != "page":
+            raise ValueError("http_failure")
+        # No final address was established. Other listed hops still need a result.
+        return start, 0, {}, ValueError("http_failure")
 
     def _map(self, path, pages, *, index=True):
         _, _, _, data = self.fetch(path, "map", set())

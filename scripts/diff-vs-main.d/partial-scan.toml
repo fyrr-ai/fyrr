@@ -1,4 +1,4 @@
-# The second page fails. Only the first may reach the reader after commit.
+# The second page fails. Both neighbours must reach the reader after commit.
 storage = ["local"]
 
 [fixture]
@@ -15,38 +15,39 @@ readers = ["grp:allow"]
 [sources.settings]
 api_endpoint = "{endpoint}"
 [sources.scope]
-paths = ["/first", "/missing"]
+paths = ["/first", "/missing", "/last"]
 """
 
 [[step]]
-name = "read until the 404"
+name = "read past the 404"
 run = ["writer", "sync", "site", "--kind", "content"]
-want = 1
+want = { head = 0 }
 snapshot = false
 
 [[step]]
-name = "publish the first page"
+name = "publish both pages"
 host = "commit"
 run = ["writer", "commit"]
 snapshot_parts = ["rows"]
 
 [[expect]]
-match = '^read until the 404 \| report\[0\]: .*"paid_calls": 0, "provider_calls": 1.* -> .*"paid_calls": 1, "provider_calls": 2'
-why = "The failed sync embeds the first page."
+match = '^read past the 404 \| (exit: 1 -> 0|messages\[[0-4]\]: .* -> ("warning: .*"|-))$'
+why = "A missing explicit page no longer fails the sync."
 
 [[expect]]
-match = '^read until the 404 \| (request (GET|PUT) ok |requests by kind (GET|PUT) )(dataset\.lance|head\.json|cursors|envelopes)\S* (0 -> 1|2 -> 3|3 -> 5|5 -> 6)$'
-why = "The writer stages one document, its envelope and its cursor."
-
-[[expect]]
-match = '^publish the first page \| report\[0\]: .* -> \{"envelope_ids": \["env:site/content/1/0"\]'
-why = "The commit publishes one new envelope."
-
-[[expect]]
-match = '^publish the first page \| (request (GET|HEAD|LIST|PUT) (ok|not_found)|requests by kind (GET|HEAD|LIST|PUT)) (dataset\.lance|head\.json|cursors|envelopes|policy|publications)[/:]'
-why = "The commit indexes the page and publishes the new head."
-
-[[expect]]
-match = '^publish the first page \| state\.rows\.site/web:/first: - -> \["sha256:'
-why = "The reader finds the page read before the 404."
+match = '^read past the 404 \| report\[0\]: .*"failed": true.* -> .*"failed": false.*"quarantined": 1, .*"upserts": 3,'
+why = "The writer quarantines the missing page in the same batch as the other two."
 required = true
+
+[[expect]]
+match = '^read past the 404 \| (request PUT ok cursors/site-content\.json|requests by kind PUT cursors): 3 -> 4$'
+why = "The successful scan records completion."
+
+[[expect]]
+match = '^publish both pages \| state\.rows\.site/web:/last: - -> \["sha256:'
+why = "The reader also finds the page after the 404."
+required = true
+
+[[expect]]
+match = '^publish both pages \| (request GET ok dataset\.lance/data/\{hex\}\.lance: 9 -> 17|requests by kind GET dataset\.lance: 51 -> 59)$'
+why = "The commit indexes two documents instead of one."

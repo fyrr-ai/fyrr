@@ -3,7 +3,7 @@
 import hashlib
 import re
 from collections.abc import Iterator
-from datetime import datetime
+from datetime import UTC, datetime
 from html.parser import HTMLParser
 from urllib.parse import quote
 
@@ -32,7 +32,8 @@ def _metadata(page, section: str) -> tuple[str, str, datetime]:
         modified = datetime.fromisoformat(page["lastModifiedDateTime"])
         if not re.fullmatch(ID, identity) or not isinstance(title, str) or modified.tzinfo is None:
             raise ValueError
-    except (KeyError, TypeError, ValueError):
+        modified = modified.astimezone(UTC)
+    except (KeyError, TypeError, ValueError, OverflowError):
         raise ValueError("onenote_page_invalid") from None
     return identity, title, modified
 
@@ -88,20 +89,39 @@ class OneNote(GraphSnapshot[Scope]):
         base = f"/v1.0/users/{owner}/onenote"
         path = f"{base}/sections/{quote(section, safe='')}/pages"
         settings = self.context.settings
+        readable: bool | None = None
+        failure = ValueError("no_readable_items")
         with client(settings.api_endpoint, settings.headers()) as api:
             for page in pages(api, path, params=_PARENT):
                 identity, title, modified = _metadata(page, section)
                 detail = f"{base}/pages/{quote(identity, safe='')}"
-                body = _download(api, detail + "/content")
-                # The content endpoint is page-scoped. Reject a move or edit mid-read.
-                current = api.get(detail, params=_PARENT)
-                if _metadata(current, section) != (identity, title, modified):
-                    raise ValueError("onenote_page_changed")
+                try:
+                    body = _download(api, detail + "/content")
+                    # The content endpoint is page-scoped. Reject a move or edit mid-read.
+                    current = api.get(detail, params=_PARENT)
+                    if _metadata(current, section) != (identity, title, modified):
+                        raise ValueError("onenote_page_changed")
+                except ValueError as error:
+                    if getattr(error, "transient", False) or (
+                        getattr(error, "status", None)
+                        not in (204, 206, 301, 302, 303, 307, 308, 403, 404, 410)
+                        and str(error)
+                        not in (
+                            "response_limit",
+                            "response_invalid",
+                            "onenote_content_invalid",
+                            "onenote_page_invalid",
+                            "onenote_page_changed",
+                        )
+                    ):
+                        raise
+                    failure = error.with_traceback(None)
+                    body = "\0"
                 root = f"onenote:page:{owner}:{identity}"
                 if len(root) > MAX_ID_BYTES:  # Both IDs are ASCII.
                     digest = hashlib.sha256(identity.encode()).hexdigest()
                     root = f"onenote:page:{owner}:sha256:{digest}"
-                yield Document(
+                doc = Document(
                     root,
                     "onenote-page",
                     api.origin + detail,
@@ -110,3 +130,8 @@ class OneNote(GraphSnapshot[Scope]):
                     project=section,
                     updated_at=modified,
                 )
+                readable = readable or self._readable(doc)
+                yield doc
+        # A permissions pass must still revoke every unproved revision.
+        if readable is False and not hasattr(self, "_known"):
+            raise failure

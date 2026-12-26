@@ -1,9 +1,11 @@
 """OneNote section snapshots via authenticated loopback Graph and Arrow."""
 
+from dataclasses import asdict
+
 import pytest
 from fake_http import JsonHandler, Serving
 
-from fyrr_connectors import testkit
+from fyrr_connectors import runtime, testkit
 from fyrr_connectors.config import ConfigError
 from fyrr_connectors.onenote.config import Scope
 
@@ -37,11 +39,16 @@ def graph(monkeypatch):
     class Handler(JsonHandler):
         def do_GET(self):
             calls.append(self.path)
-            if self.headers.get("Authorization") != "Bearer synthetic":
+            if self.headers.get("Authorization") == "Bearer reader":
+                if self.path.startswith("/v1.0/me?"):
+                    return self.send_json(200, {"id": OTHER, "accountEnabled": True})
+            elif self.headers.get("Authorization") != "Bearer synthetic":
                 return self.send_json(401, {})
             if self.path not in replies:
                 return self.send_json(404, {})
             body, headers = replies[self.path]
+            if isinstance(body, int):
+                return self.send_json(body, {}, headers)
             if not isinstance(body, bytes):
                 return self.send_json(200, body, headers)
             self.send_response_only(302 if "Location" in headers else 200)
@@ -183,3 +190,107 @@ def test_refuse_content_redirect(graph):
     with pytest.raises(ValueError, match="http_failure"):
         run()
     assert calls[-1] == PAGE + "/content"
+
+
+def test_unreadable_pages(graph):
+    run, replies, calls, origin = graph
+    pages = [ROW | {"id": identity} for identity in ("a", ROW["id"], "z")]
+    for page in pages[::2]:
+        path = PAGE.rsplit("/", 1)[0] + "/" + page["id"]
+        replies[path + EXPAND] = page, {}
+        replies[path + "/content"] = replies[PAGE + "/content"]
+    replies[LIST + EXPAND] = {"value": pages}, {}
+    good = run("content")["changes"]
+    roots = [r["root_id"] for r in good]
+    content = PAGE + "/content"
+    for key, answer in (
+        (content, (403, {})),
+        (content, None),
+        (content, (b"partial", {"Content-Type": "text/html"})),
+        (content, (b"", {"Location": origin + "/resource"})),
+        (PAGE + EXPAND, None),
+        (PAGE + EXPAND, (ROW | {"title": "Changed"}, {})),
+        (PAGE + EXPAND, (ROW | {"parentSection": {"id": "other"}}, {})),
+    ):
+        before = replies.pop(key)
+        if answer:
+            replies[key] = answer
+        rows = run("content")["changes"]
+        assert [r["root_id"] for r in rows] == roots
+        assert rows[::2] == good[::2] and rows[1]["sections"] == [{"text": "\0"}]
+        assert run()["root_ids"] == sorted(roots)
+        assert "/resource" not in calls
+        replies[key] = before
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [
+        (403, "http_failure"),
+        (401, "http_failure"),
+        (429, "rate_header_invalid"),
+        (503, "transient_failure"),
+    ],
+)
+def test_failed_scan(graph, monkeypatch, status, code):
+    run, replies, calls, _ = graph
+    # A missing page must not mask a later source failure.
+    pages = [ROW | {"id": "missing"}, ROW]
+    if status != 403:
+        pages.insert(0, ROW | {"id": "good"})
+        path = PAGE.rsplit("/", 1)[0] + "/good"
+        replies[path + EXPAND] = pages[0], {}
+        replies[path + "/content"] = replies[PAGE + "/content"]
+    replies[LIST + EXPAND] = {"value": pages}, {}
+    replies[PAGE + "/content"] = status, {}
+    monkeypatch.setattr("fyrr_connectors._http.time.sleep", lambda _: None)
+    with pytest.raises(ValueError, match=code):
+        run("content")
+    assert calls[-1] == PAGE + "/content"
+
+
+def test_quarantine_retries_and_revokes(graph, monkeypatch):
+    _, replies, calls, origin = graph
+    monkeypatch.setenv("FYRR_TEST_READER", "reader")
+    other = ROW | {"id": "other"}
+    replies[LIST + EXPAND] = {"value": [ROW, other]}, {}
+    path = PAGE.rsplit("/", 1)[0] + "/other"
+    replies[path + EXPAND] = other, {}
+    content = PAGE + "/content"
+    replies[path + "/content"] = replies[content]
+    settings = {
+        "api_endpoint": origin,
+        "access_token": {"env": "FYRR_TEST_ONENOTE"},
+        "profiles": [{"user_id": OTHER, "access_token": {"env": "FYRR_TEST_READER"}}],
+    }
+
+    def scan(known):
+        chunks = iter([list(known.items())])
+        return runtime.open_connector(
+            dict(
+                source_id="notes",
+                provider="onenote",
+                permissions="sync",
+                settings=settings,
+                scope={"owner_id": OWNER, "section_id": "1-abc!2"},
+                limits=asdict(testkit.DEFAULT_LIMITS),
+            ),
+            revision_view=(lambda roots: known, lambda: next(chunks, [])),
+        )
+
+    rows = next(scan({}).content(None)).changes.to_pylist()
+    known = {row["root_id"]: row["source_revision"] for row in rows}
+    bad, good = known
+    original = replies.pop(content)
+    [batch] = scan(known).content(None)
+    [marker] = batch.changes.to_pylist()
+    assert marker["root_id"] == bad and marker["sections"][0]["text"] == "\0"
+    assert not marker["readers"] and marker["permission_revision"] == "fyrr:require-proof:v1"
+    grants = next(scan(known).permissions(None)).documents
+    assert [grant.root_id for grant in grants if grant.readers] == [good]
+    replies[content] = original
+    calls.clear()
+    assert not list(scan(known).content(batch.cursor))
+    assert content in calls
+    grants = next(scan(known).permissions(None)).documents
+    assert {grant.root_id for grant in grants if grant.readers} == {bad, good}

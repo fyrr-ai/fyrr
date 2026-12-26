@@ -108,10 +108,37 @@ def _checkpoint(stamp, validators):
     for path, value in validators.items():
         line = f"\n{path}\t{value}"
         size = len(line.encode())
+        if size > remaining and not value:
+            # No room to record a required retry. Keep the partial cursor for a full read.
+            return None
         if size <= remaining:
             lines.append(line)
             remaining -= size
     return "".join(lines)
+
+
+def _parse(path: str, data: bytes) -> tuple[str, str] | None:
+    if b"\0" in data:
+        raise ValueError("web_page_invalid")
+    try:
+        html = data.decode("utf-8-sig")
+        # HTML may leave out </head> and <body>: then the head holds the text.
+        for skip_head in (True, False):
+            page = _Page(skip_head)
+            page.feed(html)
+            page.close()
+            if not page.in_head:
+                break
+    except UnicodeDecodeError:
+        raise ValueError("web_charset_invalid") from None
+    except AssertionError:
+        raise ValueError("web_page_invalid") from None
+    if page.blocked:
+        return None
+    body = "\n".join(line.strip() for line in page.out.getvalue().splitlines() if line.strip())
+    if page.hidden or page.in_title or not body:
+        raise ValueError("web_page_invalid")
+    return " ".join(page.title.getvalue().split()) or path, body
 
 
 class Web(PublicSnapshot[Settings, Scope]):
@@ -140,8 +167,8 @@ class Web(PublicSnapshot[Settings, Scope]):
             full = int(stamp[1])
             self._since = int(stamp[2])
             for line in lines:
-                path, _, value = line.partition("\t")
-                if _TAG.fullmatch(value) or _DATE.fullmatch(value):
+                path, sep, value = line.partition("\t")
+                if sep and (not value or _TAG.fullmatch(value) or _DATE.fullmatch(value)):
                     self._site.validators[path] = value
         changed = False
         try:
@@ -152,7 +179,7 @@ class Web(PublicSnapshot[Settings, Scope]):
             # Only a complete walk can acknowledge a newer lastmod with unchanged text.
             advance = changed or not self._since or self._site.earliest_checked < now
             updated = _checkpoint(f"{prefix}{full}:{now}" if advance else date, self._updated)
-            if changed or updated != cursor:
+            if updated is not None and (changed or updated != cursor):
                 yield ContentBatch(changes=document_changes([]), cursor=updated)
         finally:
             self._since = None
@@ -169,46 +196,40 @@ class Web(PublicSnapshot[Settings, Scope]):
         yield from super()._scan(seen)
 
     def documents(self) -> Iterator[Document]:
+        readable: bool | None = None
+        failure = ValueError("no_readable_items")
         with closing(self._site.pages(self._known if self._since else {}, self._since)) as pages:
             for path, status, headers, data in pages:
                 if data is None or status in (404, 410):
                     continue
                 if status == 304:
+                    readable = True
                     self._seen.add("web:" + path)
                     if path in self._site.validators:
                         self._checked[path] = self._site.validators[path]
                     continue
                 url = self.context.settings.api_endpoint + encoded(path)
-                if b"\0" in data:
-                    raise ValueError("web_page_invalid")
                 try:
-                    html = data.decode("utf-8-sig")
-                    # HTML may leave out </head> and <body>: then the head holds the text.
-                    for skip_head in (True, False):
-                        page = _Page(skip_head)
-                        page.feed(html)
-                        page.close()
-                        if not page.in_head:
-                            break
-                except UnicodeDecodeError:
-                    raise ValueError("web_charset_invalid") from None
-                except AssertionError:
-                    raise ValueError("web_page_invalid") from None
-                if page.blocked:
+                    if isinstance(data, ValueError):
+                        raise data
+                    parsed = _parse(path, data)
+                except ValueError as error:
+                    failure = error.with_traceback(None)
+                    parsed = path, "\0"
+                if parsed is None:
                     continue
-                body = "\n".join(
-                    line.strip() for line in page.out.getvalue().splitlines() if line.strip()
-                )
-                if page.hidden or page.in_title or not body:
-                    raise ValueError("web_page_invalid")
-                if _TAG.fullmatch(tag := headers.get("ETag", "")):
-                    self._checked[path] = tag
-                elif _DATE.fullmatch(date := headers.get("Last-Modified", "")):
-                    self._checked[path] = date
-                yield Document(
-                    root_id="web:" + path,
-                    source_type="web-page",
-                    source_uri=url,
-                    title=" ".join(page.title.getvalue().split()) or path,
-                    text=body,
-                )
+                title, body = parsed
+                doc = Document("web:" + path, "web-page", url, title, body)
+                valid = self._readable(doc)
+                readable = readable or valid
+                if valid:
+                    if _TAG.fullmatch(tag := headers.get("ETag", "")):
+                        self._checked[path] = tag
+                    elif _DATE.fullmatch(date := headers.get("Last-Modified", "")):
+                        self._checked[path] = date
+                else:
+                    # An empty validator forces a fresh read even with an old lastmod.
+                    self._checked[path] = ""
+                yield doc
+        if readable is False:
+            raise failure
