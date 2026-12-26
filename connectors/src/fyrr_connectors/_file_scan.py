@@ -53,6 +53,7 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
 
     def _changes(self, revisions, seen, *, listing: bool, indexed_only: bool) -> Iterator[Upsert]:
         readable = False
+        skipped: tuple[str, str] | None = None
         failure: Exception | None = None
         batcher = ContentBatcher(self.context.limits)
         retries: set[str] = getattr(self, "_retry", set())
@@ -78,6 +79,8 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
                 and doc.root_id not in known
                 and doc.title.lower().endswith((".txt", ".md"))
             ):
+                if skipped is None:
+                    skipped = doc.root_id, doc.version
                 seen.remove(doc.root_id)
                 continue
             retries.discard(stamp)
@@ -93,6 +96,7 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
                 failure = error.with_traceback(None)
                 change = self._document_change(replace(doc, size=None))
             if change is None:
+                readable = True
                 seen.remove(doc.root_id)
                 if stamp:
                     # The second walk must confirm blank text under the same stamp.
@@ -115,5 +119,16 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
                         failure = ValueError("no_readable_items")
             if changed:
                 yield change
-        if failure and not readable:
-            raise failure
+        if not failure or readable:
+            return
+        if skipped is not None:
+            # The first walk closed its session. Read the first skipped file
+            # in a live session only if it still names the same empty version.
+            root, version = skipped
+            for doc in self._scan(set()):
+                if doc.root_id == root:
+                    assert isinstance(doc, File)
+                    if doc.size == 0 and doc.version == version and self._readable(doc):
+                        return
+                    break
+        raise failure
