@@ -110,6 +110,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - When the namespace holds the directory of another provider, the `409` of a SCIM change
   and the log now say so (`directory_of_another_provider`).
 - SCIM `PATCH` returns `400 invalidValue` when asked to remove a user's `active` attribute.
+- SCIM filters find users and groups whose name contains `"` or `\`.
 - `config check` warns about a `sync` source of public pages when people sign in: its one
   account can be linked to one person only.
 - `writer sync` for synchronized readers, `writer commit`, `writer serve` and the write API refuse a changed [`identity.hashing_key`](docs/identity.md#the-two-keys) with `hashing_key_mismatch`. [Upgrade all writers together](docs/upgrades.md#upgrade-step-by-step). The first commit upgrading identity 3.0 to 3.1 cannot detect a key changed at the same time.
