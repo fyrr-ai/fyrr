@@ -2035,6 +2035,10 @@ doc = "docs/connectors/onedrive.md"
 texts = ["A file over 16 MiB or `writer.document_max_bytes`"]
 
 [[limit]]
+doc = "docs/connectors/paperless-ngx.md"
+texts = ["Each response is limited to 16 MiB"]
+
+[[limit]]
 doc = "docs/connectors/rss.md"
 texts = ["A feed may have 16 MiB, 100,000 elements and attributes, and 64 levels."]
 

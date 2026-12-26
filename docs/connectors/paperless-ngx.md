@@ -37,19 +37,30 @@ superuser access.
 
 ## Documents and requests
 
-Each hit carries `title` and a searchable `connector_map` header with
-`correspondent`, `document_type`, `tags` (names) and `date` (the document's
-`created` date). An unknown name stops the scan. Check the account's access
-to related objects and retry.
+Search hits include the title. A searchable header at the start of the
+document gives the correspondent, document type, tag names and document
+date. [Fetch](../mcp-tools.md#fetch) returns these as `connector_map` fields
+`correspondent`, `document_type`, `tags` and `date` (Paperless's `created`).
+Paperless can return IDs for private objects. After a complete lookup, the
+connector omits unlisted tags and leaves an unlisted correspondent or type
+null. A malformed ID or an incomplete lookup still fails the scan.
 
-One content pass reads one request per page of 100 documents (one even
-when empty), plus one per page of 100 entries in each referenced name
-list. With one page each, an unchanged archive costs four GETs, or one
-without any references. Only changes go to the index. Missing IDs trigger
-a second pass. Reconciliation always runs two passes. Both require a direct
-404 from Paperless for every ID missing twice before any deletion (nine
-GETs for one deletion with four pages per pass, before retries). A failed
-or incomplete read leaves old documents visible.
+A content pass costs one GET per 100 documents (one even when empty),
+plus one per 100 entries in each referenced name list (at least one per
+list). With one page each, an unchanged archive costs four GETs, or one
+without any references. Only changes go to the index.
+
+Each response is limited to 16 MiB. If a document page exceeds that limit,
+the connector retries at the same offset with successively smaller pages
+of 50, 25, 5 and finally 1. It resumes pages of 100 at the next 100-document
+boundary. For example, a page split into two successful reads of 50 costs
+three GETs including the oversized response. A single document response or
+name list page over the limit fails the scan.
+
+Missing IDs trigger a second pass. Reconciliation always runs two passes.
+Both require a direct 404 from Paperless for every ID missing twice before
+any deletion (nine GETs for one deletion with four pages per pass, before
+retries). A failed or incomplete read leaves old documents visible.
 
 ## Check locally
 

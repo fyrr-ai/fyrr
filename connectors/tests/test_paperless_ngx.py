@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
+import requests
 from fake_http import JsonHandler, Serving
 
 from fyrr_connectors import runtime, testkit
@@ -37,6 +38,9 @@ def api(monkeypatch):
         statuses=[],
         gone={},
         pages={},
+        version_headers={"X-Api-Version": "10"},
+        counts={},
+        document_pages=[],
     )
 
     class Handler(JsonHandler):
@@ -54,24 +58,27 @@ def api(monkeypatch):
                 return self.send_json(state.statuses.pop(0), {}, {"Retry-After": "0"})
             if url.path in state.gone:
                 status, body = state.gone[url.path]
-                return self.send_json(status, body, {"X-Api-Version": "10"})
+                return self.send_json(status, body, state.version_headers)
             rows = state.data.get(url.path.removeprefix("/api/").rstrip("/"))
             if rows is None:
                 return self.send_json(400, {})
             params = parse_qs(url.query)
             page = int(params.pop("page")[0])
-            assert params["page_size"] == ["100"] and "version" not in params
+            size = int(params["page_size"][0])
+            assert "version" not in params
+            if url.path == "/api/documents/":
+                state.document_pages.append((page, size))
 
             def link(n):
                 query = params if n == 1 else dict(params, page=[str(n)])
                 return state.origin + url.path + "?" + urlencode(query, doseq=True)
 
-            start = (page - 1) * 100
+            start = (page - 1) * size
             body = dict(
-                count=len(rows),
-                results=rows[start : start + 100],
+                count=state.counts.get((url.path, page), len(rows)),
+                results=rows[start : start + size],
                 previous=link(page - 1) if start else None,
-                next=link(page + 1) if start + 100 < len(rows) else None,
+                next=link(page + 1) if start + size < len(rows) else None,
             )
             self.send_json(200, state.pages.get((url.path, page), body))
 
@@ -124,6 +131,12 @@ def test_archive(api):
     api.data["tags"][0]["name"] = "Prêt"
     [changed] = run(api, known)
     assert "Prêt" in changed.changes.to_pylist()[0]["sections"][0]["text"]
+    docs[0].update(correspondent=97, document_type=98, tags=[99, 4])
+    [visible] = run(api, known)
+    [row] = visible.changes.to_pylist()
+    assert json.loads(row["connector_map"]) == dict(
+        correspondent=None, document_type=None, tags=["Prêt"], date=DOC["created"]
+    )
     docs.pop()
     docs[0]["content"] = "new version"
     api.gone["/api/documents/2/"] = 404, {"detail": "No Document matches the given query."}
@@ -136,7 +149,19 @@ def test_archive(api):
     assert listing.complete and list(listing.root_ids) == [first["root_id"]]
 
 
-def test_pages(api):
+def test_pages(api, monkeypatch):
+    # Terminate TLS in front of a server which advertises its internal HTTP address.
+    origin = "https://archive.example.org"
+    api.config["settings"]["api_endpoint"] = origin
+    send = requests.Session.send
+
+    def proxy(session, request, **kwargs):
+        assert request.url.startswith(origin + "/api/")
+        request.url = api.origin + request.path_url
+        kwargs["proxies"] = {}
+        return send(session, request, **kwargs)
+
+    monkeypatch.setattr(requests.Session, "send", proxy)
     api.data["documents"] = [dict(DOC, id=n, content="") for n in range(1, 102)]
     stream = runtime.run(api.source, "content", None)
     assert len(next(stream)[1]) == 101
@@ -144,9 +169,33 @@ def test_pages(api):
         next(stream)
     assert done.value.value == 101
     assert len(api.calls) == 5
-    api.data["documents"][-1]["id"] = 100
+    stream = runtime.run(api.source, "reconcile", None)
+    next(stream)
+    with pytest.raises(StopIteration) as done:
+        next(stream)
+    assert done.value.value == 101
+    api.counts["/api/documents/", 2] = 102
     with pytest.raises(ValueError, match="paperless_page_invalid"):
         list(run(api, {}, "reconcile"))
+    api.counts.clear()
+    docs = api.data["documents"]
+    docs[-2], docs[-1] = docs[-1], docs[-2]
+    with pytest.raises(ValueError, match="paperless_page_invalid"):
+        list(run(api, {}, "reconcile"))
+    docs[-1]["id"] = docs[-2]["id"]
+    with pytest.raises(ValueError, match="paperless_page_invalid"):
+        list(run(api, {}, "reconcile"))
+
+
+def test_long_scans(api):
+    text = "a" * 180_000
+    api.data["documents"] = [
+        dict(DOC, id=n, content=text if 101 <= n <= 200 else "short") for n in range(1, 202)
+    ]
+    rows = [r for b in run(api, {}) for r in b.changes.to_pylist()]
+    assert [r["root_id"] for r in rows] == [f"paperless-ngx:{n}" for n in range(1, 202)]
+    assert all(r["sections"][0]["text"].endswith(text) for r in rows[100:200])
+    assert api.document_pages == [(1, 100), (2, 100), (3, 50), (4, 50), (3, 100)]
 
 
 @pytest.mark.parametrize("kind", ["content", "reconcile"])
@@ -184,11 +233,11 @@ def test_failed_read(api, kind, monkeypatch):
         fails("response_invalid")
     api.pages.clear()
     for bad in [
-        dict(DOC, tags=[99]),
+        dict(DOC, tags=[False]),
         dict(DOC, correspondent=True),
         dict(DOC, content=None),
         dict(DOC, created="2026-02-29"),
-        dict(DOC, document_type=999),
+        dict(DOC, document_type="999"),
     ]:
         api.data["documents"] = [bad]
         fails("paperless_document_invalid")
@@ -199,6 +248,10 @@ def test_failed_read(api, kind, monkeypatch):
         fails(
             "response_invalid" if isinstance(reply[1], bytes) else "paperless_deletion_unverified"
         )
+
+    api.gone["/api/documents/2/"] = api.gone["/api/documents/1/"]
+    api.version_headers.clear()
+    fails("paperless_deletion_unverified")
 
 
 def test_fixed_only(api):
@@ -215,3 +268,10 @@ def test_fixed_only(api):
         with pytest.raises(ConfigError):
             next(run(api, {}))
     assert not api.calls
+    info = testkit.check_provider(PROVIDER)
+    for port in (0, 65536, 99999):
+        api.config["settings"]["api_endpoint"] = f"https://archive.example.org:{port}"
+        with pytest.raises(AssertionError, match="api_endpoint"):
+            testkit.check_config(info, api.config["settings"])
+    api.config["settings"]["api_endpoint"] = "https://archive.example.org:65535"
+    testkit.check_config(info, api.config["settings"])

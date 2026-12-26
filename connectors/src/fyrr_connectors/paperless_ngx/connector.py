@@ -18,6 +18,8 @@ from ..validate import MAX_CONNECTOR_MAP_BYTES, MAX_URI_BYTES
 from .config import Scope, Settings
 
 _PAGE = 100
+# Each size divides the previous one so the retry starts at the same offset.
+_SMALLER = {_PAGE: 50, 50: 25, 25: 5, 5: 1}
 
 
 @_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
@@ -46,15 +48,20 @@ def _get(api, path, *, params=None, deletion=False, _retry):
         return data
 
 
-def _link(value, endpoint, params, page):
+def _link(value, path, params, page):
     if page is None:
         return value is None
-    if not isinstance(value, str) or not value.startswith(endpoint + "?") or "#" in value:
+    if not isinstance(value, str) or "#" in value:
+        return False
+    # The origin can be internal behind a TLS proxy. Never request this URL.
+    try:
+        link = urlsplit(value)
+    except ValueError:
+        return False
+    if link.path != path:
         return False
     expected = params if page == 1 else dict(params, page=str(page))
-    return sorted(parse_qsl(urlsplit(value).query, keep_blank_values=True)) == sorted(
-        expected.items()
-    )
+    return sorted(parse_qsl(link.query, keep_blank_values=True)) == sorted(expected.items())
 
 
 def _id(value):
@@ -69,7 +76,7 @@ def _text(value):
 
 def _rows(api, resource):
     path = f"/api/{resource}/"
-    params = {"page_size": str(_PAGE)}
+    params: dict[str, str] = {}
     if resource == "documents":
         params.update(
             ordering="id", fields="id,title,content,created,correspondent,document_type,tags"
@@ -78,23 +85,30 @@ def _rows(api, resource):
     invalid = ValueError("paperless_page_invalid")
     count = None
     last = 0
-    page = 1
+    size = _PAGE
     while True:
-        data = _get(api, path, params=dict(params, page=str(page)))
+        params["page_size"] = str(size)
+        page = len(seen) // size + 1
+        try:
+            data = _get(api, path, params=dict(params, page=str(page)))
+        except ValueError as exc:
+            if resource != "documents" or exc.args != ("response_limit",) or size == 1:
+                raise
+            size = _SMALLER[size]
+            continue
         if not isinstance(data, dict) or type(data.get("count")) is not int:
             raise invalid
         if count is None:
             count = data["count"]
         rows = _http.entries(data.get("results"), invalid)
-        more = count > len(seen) + _PAGE
-        endpoint = api.origin + path
+        more = count > len(seen) + size
         previous = page - 1 if page > 1 else None
         if (
             data["count"] != count
             or not 0 <= count <= _http.MAX_ENTRIES
-            or len(rows) != min(_PAGE, count - len(seen))
-            or not _link(data.get("next", False), endpoint, params, page + 1 if more else None)
-            or not _link(data.get("previous", False), endpoint, params, previous)
+            or len(rows) != min(size, count - len(seen))
+            or not _link(data.get("next", False), path, params, page + 1 if more else None)
+            or not _link(data.get("previous", False), path, params, previous)
         ):
             raise invalid
         for row in rows:
@@ -106,7 +120,8 @@ def _rows(api, resource):
             yield row
         if not more:
             return
-        page += 1
+        if len(seen) % _PAGE == 0:
+            size = _PAGE
 
 
 @dataclass(frozen=True)
@@ -152,9 +167,10 @@ class Paperless(Snapshot[Settings, Scope]):
                 return result
 
             def resolve(resource, key):
-                if not _id(key) or key not in names(resource):
+                if not _id(key):
                     raise invalid
-                return names(resource)[key]
+                # Visible documents can reference private metadata.
+                return names(resource).get(key)
 
             for row in _rows(api, "documents"):
                 uri = f"{api.origin}/documents/{row['id']}/details"
@@ -176,7 +192,7 @@ class Paperless(Snapshot[Settings, Scope]):
                     if correspondent is None
                     else resolve("correspondents", correspondent),
                     "document_type": None if kind is None else resolve("document_types", kind),
-                    "tags": [resolve("tags", tag) for tag in sorted(tags)],
+                    "tags": [name for tag in sorted(tags) if (name := resolve("tags", tag))],
                     "date": day,
                 }
                 header = json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
