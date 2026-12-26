@@ -74,10 +74,13 @@ class Listing:
             since = Cursor(feeds={feed.key: start_token(connector._client, feed) for feed in feeds})
             # Any failed page raises: no final part, so nothing is deleted.
             for feed in feeds:
-                for files in listed(connector._client, feed, types, fields):
-                    for file in files:
-                        self.take(feed, file)
-                    yield from self.drain()
+                requested = f"{fields},mimeType" if not feed.subject else fields
+                for files in listed(connector._client, feed, types, requested):
+                    for candidates in connector._candidates(feed, files, requested):
+                        for file in candidates:
+                            if feed.subject or file["mimeType"] in types:
+                                self.take(feed, file)
+                        yield from self.drain()
             changed = f"{fields},mimeType,trashed,createdTime"
             drives = {feed.drive_id for feed in feeds if feed.drive_id}
             owners = {feed.subject for feed in feeds if feed.drive_id is None and feed.owned}

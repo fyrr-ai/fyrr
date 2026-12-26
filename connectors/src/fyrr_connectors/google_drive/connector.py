@@ -258,7 +258,9 @@ class GoogleDrive(Connector[Settings, Scope]):
         return Upsert(
             root_id=file["id"],
             source_revision=_revision(file),
-            revision_order=_order(file),
+            # Re-sharing a folder can restore a deleted child at the same Drive version.
+            # Let the writer check the prior revision for service-account reads.
+            revision_order=_order(file) if feed.subject else None,
             metadata=Metadata(
                 source_uri=uri,
                 source_type=source_type,
@@ -336,7 +338,15 @@ class GoogleDrive(Connector[Settings, Scope]):
                     and not file.get("trashed")
                     and (every_folder or self._folders.contain(feed, file))
                 ):
-                    yield from beneath(self._client, feed, file["id"], self._mime_types, fields)
+                    if not feed.subject and not feed.owns(file):
+                        continue
+                    # Search inside a shared folder's drive even without membership.
+                    parent_feed = feed
+                    if not feed.subject and file.get("driveId"):
+                        parent_feed = replace(feed, drive_id=file["driveId"])
+                    yield from beneath(
+                        self._client, parent_feed, file["id"], self._mime_types, fields
+                    )
 
     @_run
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:

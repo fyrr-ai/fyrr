@@ -314,6 +314,14 @@ class FakeDrive:
             return False
         if not self._visible(subject, file):
             return False
+        direct = any(g.get("emailAddress") == subject for g in file["grants"])
+        if file["drive"] and all_drives:
+            # A fresh account sees direct shares, plus joined drives in allDrives.
+            joined = subject in self.drives[file["drive"]]["members"]
+            if not direct and not (params["corpora"] == "allDrives" and joined):
+                return False
+        if file["mime"] == FOLDER and "sharedWithMe" in query and not direct:
+            return False
         if "trashed = false" in query and file["trashed"]:
             return False
         if "not 'me' in owners" in query:

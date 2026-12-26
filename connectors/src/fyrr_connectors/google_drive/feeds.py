@@ -100,7 +100,9 @@ class Feed:
         if self.drive_id is None:
             params = {"corpora": "user"}
             if self.shared_drives:
-                params.update(includeItemsFromAllDrives="true", supportsAllDrives="true")
+                params.update(
+                    corpora="allDrives", includeItemsFromAllDrives="true", supportsAllDrives="true"
+                )
             return params
         return {
             "corpora": "drive",
@@ -296,6 +298,9 @@ def discover(
 
 def _query(feed: Feed, mime_types: Iterable[str], parent: str | None = None) -> str:
     kinds = " or ".join(f"mimeType = '{mime}'" for mime in sorted(mime_types))
+    if not feed.subject and parent is None:
+        # Outside joined drives only the shared folder itself may be listed.
+        kinds += f" or (mimeType = '{FOLDER}' and sharedWithMe)"
     clauses = ["trashed = false", f"({kinds})"]
     if parent is not None:
         clauses.append(f"'{parent}' in parents")

@@ -18,7 +18,10 @@ def test_files_shared_with_the_service_account(monkeypatch: pytest.MonkeyPatch) 
     drive.put("nested", "Příliš žluťoučký".encode(), owner=owner, parent="sub", name="Plán týmu")
     drive.drive("company", "Company", [owner])
     drive.put("project", drive="company", mime=FOLDER, shared_with=shared)
-    drive.put("brief", b"Brief", drive="company", parent="project")
+    drive.put("inside", drive="company", parent="project", mime=FOLDER)
+    drive.put("brief", b"Brief", drive="company", parent="inside")
+    drive.drive("joined", "Joined", [SERVICE_ACCOUNT])
+    drive.put("minutes", b"Minutes", drive="joined")
     drive.put("other", b"Other", drive="company")
 
     with FakeServer(drive, delegation=False) as server:
@@ -41,7 +44,7 @@ def test_files_shared_with_the_service_account(monkeypatch: pytest.MonkeyPatch) 
 
         first = run()
         rows = {r["root_id"]: r for b in first.documents for r in b["body"]["changes"]}
-        assert rows.keys() == {"direct", "nested", "brief"}
+        assert rows.keys() == {"direct", "nested", "brief", "minutes"}
         assert rows["nested"]["sections"][0]["text"] == "Plán týmu\n\nPříliš žluťoučký"
         assert all(r["readers"] == ["grp:team"] for r in rows.values())
         assert rows["brief"]["metadata"]["connector_map"]["drive_id"] == "company"
@@ -64,11 +67,15 @@ def test_files_shared_with_the_service_account(monkeypatch: pytest.MonkeyPatch) 
         drive.fail(lambda path, p: path.endswith("/files") and "pageToken" in p, 403)
         with pytest.raises(ApiError):
             run("reconcile")
+        drive.fail(lambda path, p: "'inside' in parents" in p.get("q", ""), 403)
+        with pytest.raises(ApiError):
+            run("reconcile")
         listing = run("reconcile")
         assert listing.documents[-1]["body"]["complete"]
         assert sorted(r for b in listing.documents for r in b["body"]["root_ids"]) == [
             "brief",
             "child",
+            "minutes",
         ]
         assert {subject for subject, _, _ in drive.requests} == {SERVICE_ACCOUNT}
         assert all(
