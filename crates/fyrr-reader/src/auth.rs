@@ -803,9 +803,10 @@ mod refresh_tests {
                 .arg(&path)
                 .output()
                 .unwrap();
-            // `EncodingKey` reads the PKCS #1 form.
+            // Convert genpkey's unencrypted PKCS #8 to the PKCS #1 DER
+            // that EncodingKey reads, with either OpenSSL or LibreSSL.
             let der = Command::new("openssl")
-                .args(["rsa", "-outform", "DER", "-traditional", "-in"])
+                .args(["pkcs8", "-nocrypt", "-outform", "DER", "-in"])
                 .arg(&path)
                 .output()
                 .unwrap();
