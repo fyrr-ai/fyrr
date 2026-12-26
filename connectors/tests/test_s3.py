@@ -261,7 +261,8 @@ def test_scope_and_origin():
             Settings.parse({**SETTINGS, "api_endpoint": origin})
 
 
-def test_mixed_files(s3):
+@pytest.mark.parametrize("confirming_deletes", [False, True])
+def test_mixed_files(s3, confirming_deletes):
     run, replies, calls, settings = s3
     before, after = ("/example/Team%20%2B/" + name for name in ("a.txt", "z.txt"))
     replies[before] = replies[after] = replies[GET]
@@ -302,11 +303,19 @@ def test_mixed_files(s3):
     replies[after] = (412, b"", {})
     [batch] = _fixed(settings, known, full=True).content(None)
     assert batch.changes.to_pylist()[-1]["root_id"] == last["root_id"]
-    replies[GET] = (401, b"", {})
+    if confirming_deletes:
+        # The first listing omits the quarantined object and publishes a new one.
+        replies[LIST] = (200, page.replace("z.txt", "y.txt").encode(), {})
+        replies[after.replace("z.txt", "y.txt")] = good
+    else:
+        replies[GET] = (401, b"", {})
     interrupted = _fixed(settings, known, full=True).content(None)
     partial = next(interrupted)
+    if confirming_deletes:
+        replies[LIST] = (401, b"", {})
     with pytest.raises(ValueError, match="http_failure"):
         next(interrupted)
+    replies[LIST] = (200, page.encode(), {})
     replies[GET] = replies[after] = good
     calls.clear()
     list(_fixed(settings, known).content(partial.cursor))
@@ -507,8 +516,11 @@ def test_reader_revisions(s3, monkeypatch):
     assert not calls
 
 
-def test_resume_past_request_limit(s3, monkeypatch):
+@pytest.mark.parametrize("full", [False, True])
+def test_resume_past_request_limit(s3, monkeypatch, full):
     *_, settings = s3
+    if full:
+        monkeypatch.setattr(_http, "MAX_PAGES", 3)
     count = _http.MAX_PAGES + 1
     reads = []
     lists = []
@@ -543,9 +555,9 @@ def test_resume_past_request_limit(s3, monkeypatch):
     known = {}
     cursor = None
 
-    def sync():
+    def sync(*, full=False):
         nonlocal cursor
-        for batch in _fixed(settings, known).content(cursor):
+        for batch in _fixed(settings, known, full=full).content(cursor):
             if cursor is None:
                 assert batch.changes.num_rows == len(reads) == 1
             cursor = batch.cursor
@@ -558,9 +570,16 @@ def test_resume_past_request_limit(s3, monkeypatch):
             )
 
     with pytest.raises(ValueError, match="invalid_page"):
-        sync()
+        sync(full=full)
     assert len(lists) + len(reads) == _http.MAX_PAGES
     assert len(known) == len(reads)
+    if full:
+        # The one retry of the full read also hits the limit without new rows.
+        recorded = reads.copy()
+        reads.clear()
+        with pytest.raises(ValueError, match="invalid_page"):
+            sync()
+        assert reads == recorded
     sync()
     assert len(known) == len(set(reads)) == len(reads) == count
 

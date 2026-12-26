@@ -28,6 +28,13 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
         # Only a failed read under the published stamp needs a reminder. Old
         # cursors are plain UUIDs. Until the walk finishes retain unvisited retries.
         sent = (cursor or "").partition(":")[2]
+        self._retry_all = self.context.full or sent == "*"
+        if sent == "*" and not self.context.full:
+            # Consume the full retry before reading. Even a retry that hits the
+            # request limit without producing rows must allow incremental progress.
+            sent = ""
+            cursor = uuid4().hex
+            yield ContentBatch(changes=document_changes([]), cursor=cursor)
         self._retry = set(sent.split(",")) if sent else set()
         # A full scan starts without the old cursor. Until it finishes, any
         # unvisited file could have been waiting for a retry.
@@ -39,6 +46,7 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
             if sent:
                 batch = replace(batch, cursor=uuid4().hex + ":" + sent)
             yield batch
+        self._retry.clear()
         # Recovery with identical bytes can finish without a single change.
         if sent != (pending := self._pending()):
             end = uuid4().hex + (":" + pending if pending else "")
@@ -54,7 +62,9 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
 
     def _upserts(self, known: dict[str, str], seen: set[str]) -> Iterator[Upsert]:
         yield from self._changes(lambda: known, seen, listing=False, indexed_only=False)
-        self._retry.clear()
+        # A missing file may still turn up during deletion confirmation.
+        if self._retry and known.keys() <= seen:
+            self._retry.clear()
 
     def _walk(self, revisions: Callable[[], dict[str, str]], *, indexed_only: bool) -> set[str]:
         roots: set[str] = set()
@@ -75,10 +85,7 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
             if indexed_only and readable and doc.root_id not in known:
                 continue
             stamp = known[doc.root_id].partition(":")[2] if self._unchanged(doc, known) else ""
-            if stamp and (
-                listing
-                or (not self.context.full and "*" not in self._retry and stamp not in self._retry)
-            ):
+            if stamp and (listing or (not self._retry_all and stamp not in self._retry)):
                 readable = True
                 continue
             if (
