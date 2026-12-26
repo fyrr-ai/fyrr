@@ -58,6 +58,17 @@ class Scope(FileScope):
         description="Read the whole tree below the folder or share", default=False
     )
 
+    @classmethod
+    def json_schema(cls) -> dict:
+        return {
+            **super().json_schema(),
+            "if": {
+                "required": ["include_subfolders"],
+                "properties": {"include_subfolders": {"const": True}},
+            },
+            "else": {"required": ["folder"]},
+        }
+
     def __post_init__(self):
         if not valid_name(self.share) or self.share.upper() == "IPC$":
             raise ConfigError("scope.share", "expected a disk share name")

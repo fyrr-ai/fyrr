@@ -109,6 +109,8 @@ def smb(monkeypatch):
         def query(pattern, info):
             handle.connection.send(None)
             ops["list"] += 1
+            if (user, handle.file_name) == state.get("no_traverse"):
+                raise NoSuchFile()
             if (user, handle.file_name) == state.get("partial") and responses.called:
                 raise AccessDenied()
             if (
@@ -338,8 +340,6 @@ def test_tree_moves_and_incomplete_listings(smb):
     for row in (nested, direct):
         known[row["root_id"]] = row["source_revision"]
     state[""] = [[entry("Docs", DIRECTORY), entry("root.txt")]]
-    with pytest.raises(ConfigError):
-        Scope.parse({"share": "Team"})
     del scope["folder"]
     [added] = sync()
     assert added["source_uri"] == "smb://files.example.org:445/Team/root.txt"
@@ -354,11 +354,15 @@ def test_tree_moves_and_incomplete_listings(smb):
     del known[nested["root_id"]]
     known[moved["root_id"]] = moved["source_revision"]
     state[r"Docs\Tým A\new"] = [[entry("ignore.pdf")]]
-    for key in ("denied", "partial"):
+    for key, error in (
+        ("denied", AccessDenied),
+        ("partial", AccessDenied),
+        ("no_traverse", NoSuchFile),
+    ):
         state[key] = ("primary", r"Docs\Tým A\new")
-        with pytest.raises(AccessDenied):
+        with pytest.raises(error):
             next(file_scan("smb", SETTINGS, scope, known).content(None))
-        with pytest.raises(AccessDenied):
+        with pytest.raises(error):
             next(file_scan("smb", SETTINGS, scope, known).listing(None))
         del state[key]
     [removed] = sync()
@@ -397,6 +401,24 @@ def test_tree_bounds_and_links(smb, monkeypatch):
             with pytest.raises(RuntimeError, match=code):
                 sync()
 
+    for name in ("child.", "child "):
+        pages[0] = [entry(name, DIRECTORY)]
+        with pytest.raises(ValueError, match="smb_invalid_entry"):
+            sync()
+
+    # The URI limit applies after percent encoding, across the entire path.
+    folder = "界" * 220
+    pages[0] = [entry(folder, DIRECTORY)]
+    state[f"Docs\\{folder}"] = [[entry(folder, DIRECTORY)]]
+    prefix = "smb://files.example.org:445/Team/Docs/" + 2 * (quote(folder) + "/")
+    name = "x" * (4096 - len(prefix) - 3) + ".md"
+    state[f"Docs\\{folder}\\{folder}"] = [[entry(name), entry("x" + name)]]
+    [batch] = sync()
+    exact, oversized, _ = batch.changes.to_pylist()
+    assert exact["source_uri"] == prefix + name
+    assert oversized["source_revision"].startswith("invalid:")
+    assert f"Docs\\{folder}\\{folder}\\x{name}" not in opened
+
 
 def test_tree_readers(smb, monkeypatch):
     _, pages, state, opened = smb
@@ -421,7 +443,7 @@ def test_tree_readers(smb, monkeypatch):
 
     reader = ("usr:profile:docs:alice",)
     assert grants() == dict.fromkeys(known, reader)
-    for key in ("denied", "partial"):
+    for key in ("denied", "partial", "no_traverse"):
         state[key] = ("alice", r"Docs\private")
         assert grants() == {private: (), public: reader, direct: reader}
         del state[key]
@@ -543,6 +565,20 @@ def test_reader_revisions(smb, monkeypatch):
 
 
 def test_refuse_unsafe_scope():
+    info = testkit.check_provider("smb")
+    share = {"share": "Team"}
+    for scope in (share, dict(share, include_subfolders=False)):
+        with pytest.raises(ConfigError, match="folder"):
+            Scope.parse(scope)
+        with pytest.raises(AssertionError, match=r"scope.*required"):
+            testkit.check_config(info, SETTINGS, scope)
+    for scope in (
+        SCOPE,
+        dict(SCOPE, include_subfolders=True),
+        dict(share, include_subfolders=True),
+    ):
+        Scope.parse(scope)
+        testkit.check_config(info, SETTINGS, scope)
     with pytest.raises(ConfigError):
         Settings.parse(SETTINGS | {"host": "files.example.org\n"})
     for overrides in ({"folder": ".."}, {"folder": "a/b"}, {"share": "ipc$"}, {"share": "bad."}):

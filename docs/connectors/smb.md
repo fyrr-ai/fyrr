@@ -118,15 +118,17 @@ Exceeding a limit stops the run before any deletions. Choose a smaller scope.
 | 10,000 SMB requests after connecting to the share | `response_limit` |
 
 Opening and closing each folder costs two requests, plus one per listing page
-and one to detect the end. Opening and closing a file costs two more, plus one
+and one to detect the end. With one page per folder, that leaves room for about
+2,500 folders before any file reads. Opening and closing a file costs two more, plus one
 per read of at most 64 KiB. Unchanged files cost no extra requests during content
 sync. [Permissions and members](access.md#what-a-run-costs) each take two walks
 per account. File addresses longer than 4,096 bytes after URL encoding go into
 quarantine.
 
-If the main account cannot list a subfolder, the run fails. A partial listing
-never removes documents. A failed permissions run leaves the last published
-rights in place.
+If the main account cannot list even one subfolder, the run fails. For example,
+an unreadable `lost+found` at the root of an ext4 share stops a whole-share scan.
+A partial listing never removes documents. A failed permissions run leaves the
+last published rights in place.
 
 ## Synchronized access
 

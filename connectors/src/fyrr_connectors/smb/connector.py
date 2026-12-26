@@ -266,7 +266,8 @@ class SMB(DelegatedFiles[Settings, Scope], FileScan[Settings, Scope]):
                 if self._personal and depth:
                     # A denial on a later page invalidates the entire folder.
                     entries = list(entries)
-            except (exceptions.AccessDenied, PermissionError):
+            except (exceptions.AccessDenied, exceptions.NoSuchFile, PermissionError):
+                # Samba can report NoSuchFile when the reader cannot traverse the folder.
                 if self._personal and depth:
                     return
                 raise
