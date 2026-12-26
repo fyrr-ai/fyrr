@@ -19,7 +19,6 @@ from fyrr_connectors import (
     SourceGroup,
     SourceUser,
     SyncKind,
-    bundled,
     document_changes,
     provider_info,
     runtime,
@@ -63,6 +62,7 @@ BUNDLED = [
     "jsonl",
     "linear",
     "local-files",
+    "mattermost",
     "mediawiki",
     "miro",
     "monday",
@@ -121,7 +121,7 @@ def test_bundled_connectors_are_installed_providers() -> None:
         for entry in discovered["providers"]
         if entry["info"]["connection_types"] == ["fixed"]
     }
-    assert fixed_only == {"jsonl"}
+    assert fixed_only == {"jsonl", "mattermost"}
     # Only Google Drive states a revision order (#915).
     ordered = {
         entry["entry_point"]
@@ -307,7 +307,9 @@ assert not any(name in sys.modules for name in ['requests', 'jwt', 'google.auth'
     assert probe.returncode == 0, probe.stderr
 
 
-@pytest.mark.parametrize("provider", json.loads(runtime.discover())["providers"], ids=BUNDLED)
+@pytest.mark.parametrize(
+    "provider", json.loads(runtime.discover())["providers"], ids=lambda entry: entry["entry_point"]
+)
 def test_bundled_lazy_metadata_matches_the_real_connector_contract(provider):
     from fyrr_connectors.runtime import connector_class
 
@@ -331,7 +333,7 @@ def test_no_connector_sends_a_credential_to_another_machine_unencrypted() -> Non
     }
     without = []
     for name in BUNDLED:
-        settings = runtime.connector_class(getattr(bundled, name.replace("-", "_"))()).Settings
+        settings = runtime.connector_class(testkit.check_provider(name)).Settings
         field = settings.json_schema()["properties"].get("api_endpoint")
         if field is None:
             without.append(name)

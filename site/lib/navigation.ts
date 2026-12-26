@@ -398,6 +398,11 @@ export const navigation = [
         "Files in directories on the writer's machine."
       ],
       [
+        "connectors/mattermost.md",
+        "Mattermost",
+        "Threads and conversations in one public channel."
+      ],
+      [
         "connectors/mediawiki.md",
         "MediaWiki and Wikipedia",
         "The public pages you select."

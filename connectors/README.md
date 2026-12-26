@@ -8,7 +8,7 @@ for content, permissions, members and reconciliation; content uses
 contract-exact Arrow batches built with `document_changes(...)`.
 
 The bundled providers are `local-files`, `jsonl` (needs v0.3.0), `google-drive`, `notion`, `github`,
-`slack`, `jira`, `jira-dc`, `asana`, `azure-blob`, `azure-devops`, `airtable`, `bookstack`, `box`, `onedrive`, `onenote`, `teams`, `sharepoint`, `outlook-calendar`, `outlook`, `clickup`, `trello`, `coda`, `dropbox`, `nextcloud`, `gcs`, `gitbook`, `google-calendar`, `google-chat`, `bitbucket`, `guru`, `miro`, `zoom`, `servicenow`, `snowflake`, `zendesk`, `postgresql`, `s3`, `smb`, `salesforce`, `dynamics-365`, `discord`, `discourse`, `mediawiki`, `rss`, `web`, `zulip`, `intercom`, `hubspot`, `gmail`, `imap`, `linear`, `monday`,
+`slack`, `jira`, `jira-dc`, `asana`, `azure-blob`, `azure-devops`, `airtable`, `bookstack`, `box`, `onedrive`, `onenote`, `teams`, `sharepoint`, `outlook-calendar`, `outlook`, `clickup`, `trello`, `coda`, `dropbox`, `nextcloud`, `gcs`, `gitbook`, `google-calendar`, `google-chat`, `bitbucket`, `guru`, `miro`, `zoom`, `servicenow`, `snowflake`, `zendesk`, `postgresql`, `s3`, `smb`, `salesforce`, `dynamics-365`, `discord`, `discourse`, `mattermost` (needs v0.3.0), `mediawiki`, `rss`, `web`, `zulip`, `intercom`, `hubspot`, `gmail`, `imap`, `linear`, `monday`,
 `youtrack`, `confluence`, `confluence-dc`, `outline` and `gitlab`. IMAP uses the standard library. Other remote providers need
 their optional extras of the same names (`fyrr-connectors[google-drive]`, …). The
 `testkit` extra validates a provider's metadata, configuration and batches

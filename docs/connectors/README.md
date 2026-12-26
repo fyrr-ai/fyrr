@@ -3,7 +3,7 @@
 > **In short**
 >
 > - A connector copies documents, and who may read them, from one service into
->   fyrr. There are 58 of them, listed [below](#all-connectors).
+>   fyrr. There are 59 of them, listed [below](#all-connectors).
 > - To add one, install it, give it a read-only credential, describe it in
 >   `fyrr.toml`, then sync and commit.
 > - For other services, [import a JSON Lines file](jsonl.md) (needs v0.3.0) or
@@ -166,6 +166,7 @@ supports `fixed`.
 | [Google Calendar](google-calendar.md) | `google-calendar` | Events on one calendar | Profiles | Simulated |
 | [Google Chat](google-chat.md) | `google-chat` | Text messages in one named space | Profiles | Simulated |
 | [IMAP](imap.md) | `imap` | Messages in one mailbox | Profiles | Daily |
+| [Mattermost](mattermost.md) (needs v0.3.0) | `mattermost` | Threads and conversations in one public channel | Fixed readers only | Simulated |
 | [Microsoft Teams](teams.md) | `teams` | Posts and replies in one channel | Profiles | Simulated |
 | [Outlook](outlook.md) | `outlook` | Messages in one mail folder | Profiles | Simulated |
 | [Outlook Calendar](outlook-calendar.md) | `outlook-calendar` | Events in one calendar and date range | Profiles | Simulated |
