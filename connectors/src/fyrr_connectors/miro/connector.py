@@ -17,7 +17,7 @@ def _item(item: dict, board: str) -> Document | None:
     if (
         not isinstance(kind, str)
         or not kind.strip()
-        or item.get("boardId", board) != board
+        or ("boardId" in item and item["boardId"] != board)
         or item.keys() & {"error", "errors", "partial"}
     ):
         raise ValueError("miro_item_invalid")
@@ -25,17 +25,20 @@ def _item(item: dict, board: str) -> Document | None:
         return None
     try:
         identity = item["id"]
-        updated = datetime.fromisoformat(item["modifiedAt"])
-        data = item["data"]
-        if (
-            not isinstance(data, dict)
-            or not re.fullmatch(r"[0-9]+", identity)
-            or updated.tzinfo is None
-        ):
+        updated = None
+        if "modifiedAt" in item:
+            updated = datetime.fromisoformat(item["modifiedAt"])
+            if updated.tzinfo is None:
+                raise ValueError
+            updated = updated.astimezone(UTC)
+        data = item.get("data", {})
+        if not isinstance(data, dict) or not re.fullmatch(r"[0-9]+", identity):
             raise ValueError
-        updated = updated.astimezone(UTC)
         title = data.get("title", "") if kind in ("card", "frame") else ""
-        if kind in ("text", "sticky_note"):
+        if "data" not in item or (kind == "sticky_note" and "content" not in data):
+            # Keep the listed ID in quarantine. Missing content proves no access.
+            body = "\0"
+        elif kind in ("text", "sticky_note"):
             body = data["content"]
         elif kind == "card":
             body = data.get("description", "")
@@ -86,17 +89,19 @@ class Miro(DelegatedSnapshot[Settings, Scope]):
                     raise error
                 items = entries(page.get("data"), error)
                 links = page.get("links", {})
-                if not seen:
-                    total = page.get("total")
+                if "total" in page:
+                    if type(page["total"]) is not int or total not in (None, page["total"]):
+                        raise error
+                    total = page["total"]
                 count += len(items)
+                size = page.get("size", len(items))
+                limit = page.get("limit", 50)
                 if (
-                    type(page.get("size")) is not int
-                    or page["size"] != len(items)
-                    or type(page.get("limit")) is not int
-                    or page["limit"] != 50
+                    type(size) is not int
+                    or size != len(items)
+                    or type(limit) is not int
+                    or limit != 50
                     or len(items) > 50
-                    or ("total" in page and type(page["total"]) is not int)
-                    or page.get("total") != total
                     or (total is not None and count > total)
                     or (total is not None and "cursor" not in page and count != total)
                     or not isinstance(links, dict)
