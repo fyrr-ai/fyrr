@@ -19,6 +19,10 @@ from .config import Scope, Settings
 MAX_BYTES = 16 << 20
 
 
+class _HeaderLimit(Exception):
+    pass
+
+
 class _Message(EmailMessage):
     def set_raw(self, name: str, value: str) -> None:
         # BytesParser supplies one character per byte, including continuation
@@ -30,9 +34,9 @@ class _Message(EmailMessage):
             "content-transfer-encoding",
             "mime-version",
         ) and (len(value) > 4096 or value.count(";") > 256):
-            raise ValueError("imap_mime_header_limit")
+            raise _HeaderLimit
         if field == "subject" and len(value) > 32 * 1024:
-            raise ValueError("imap_subject_limit")
+            raise _HeaderLimit
         super().set_raw(name, value)
 
 
