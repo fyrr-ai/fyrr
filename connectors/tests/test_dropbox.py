@@ -8,8 +8,10 @@ from itertools import product
 import pytest
 from documents import pdf, word
 from fake_http import JsonHandler, Serving
+from file_scans import check_quarantine, only_quarantined
+from file_scans import scan as file_scan
 
-from fyrr_connectors import runtime, testkit
+from fyrr_connectors import _http, runtime, testkit
 from fyrr_connectors.config import ConfigError
 from fyrr_connectors.dropbox.config import Scope
 
@@ -23,9 +25,7 @@ def file(name, **fields):
     return {".tag": "file", "name": name, "path_lower": f"{FOLDER}/{name}".lower(), **fields}
 
 
-@pytest.fixture
-def dropbox(monkeypatch):
-    monkeypatch.setenv("FYRR_TEST_DROPBOX", "synthetic")
+def _serve():
     calls = []
     entry = file("Úvod.MD", id="id:a_B-1", rev="0123456789abc", size=len(BODY))
     first = {
@@ -43,16 +43,30 @@ def dropbox(monkeypatch):
 
     class Handler(JsonHandler):
         def do_POST(self):
-            if self.headers.get("Authorization") != "Bearer synthetic":
+            if self.path == "/fake/request_log":
+                result = {
+                    "downloads": sum(path == DOWNLOAD for path, _ in calls),
+                    "total": len(calls),
+                }
+                calls.clear()
+                return self.send_json(200, {"result": result})
+            if self.headers.get("Authorization") not in ("Bearer synthetic", "Bearer alice"):
                 return self.send_json(401, {})
             if self.path == DOWNLOAD:
                 calls.append((self.path, json.loads(self.headers["Dropbox-API-Arg"])))
+                identity = calls[-1][1]["path"]
+                if identity != entry["id"]:
+                    other = next(row for row in last["entries"] if row["id"] == identity)
+                    return self.send_json(200, BODY, {"Dropbox-API-Result": json.dumps(other)})
                 metadata = {**entry, **download["metadata"]}
                 metadata.pop(".tag", None)
                 return self.send_json(
                     download["status"],
                     download["data"],
-                    {"Dropbox-API-Result": json.dumps(metadata), "Location": "/leak"},
+                    {
+                        "Dropbox-API-Result": download.get("result", json.dumps(metadata)),
+                        "Location": "/leak",
+                    },
                 )
             if self.path == "/leak":
                 calls.append((self.path, {}))
@@ -64,7 +78,15 @@ def dropbox(monkeypatch):
                 return self.send_json(200, last)
             self.send_json(404, {})
 
-    with Serving(Handler) as server:
+    return Serving(Handler), entry, last, download, calls
+
+
+@pytest.fixture
+def dropbox(monkeypatch):
+    monkeypatch.setenv("FYRR_TEST_DROPBOX", "synthetic")
+    service, entry, last, download, calls = _serve()
+    with service as server:
+        settings = {"api_endpoint": server.endpoint, "access_token": {"env": "FYRR_TEST_DROPBOX"}}
 
         def run(kind="content", *, documents=False, endpoint=None):
             return testkit.run_sync(
@@ -77,11 +99,11 @@ def dropbox(monkeypatch):
                 scope={"folder_path": FOLDER, "include_documents": documents},
             ).documents[-1]["body"]
 
-        yield run, entry, last, download, calls
+        yield run, entry, last, download, calls, settings
 
 
 def test_direct_files_and_rename(dropbox):
-    run, entry, _, _, calls = dropbox
+    run, entry, _, _, calls, _ = dropbox
     [change] = run()["changes"]
     assert calls == [
         (LIST, {"path": FOLDER, "recursive": False}),
@@ -128,7 +150,7 @@ def test_direct_files_and_rename(dropbox):
     ],
 )
 def test_incomplete_listing(dropbox, target, change, error):
-    run, entry, page, download, calls = dropbox
+    run, entry, page, download, calls, _ = dropbox
     targets = {"page": page, "entry": entry, "download": download, "metadata": download["metadata"]}
     targets[target].update(change)
     with pytest.raises(ValueError, match=f"^{error}$"):
@@ -138,17 +160,167 @@ def test_incomplete_listing(dropbox, target, change, error):
         assert not any(path == DOWNLOAD for path, _ in calls)
 
 
-def test_quarantine_keeps_file_ids(dropbox):
-    run, entry, _, download, calls = dropbox
+SCOPE = {"folder_path": FOLDER}
+
+
+def sibling(key, name=None):
+    return file(name or key + ".txt", id="id:" + key, rev="123456789", size=len(BODY))
+
+
+def test_reconcile_before_first_sync(dropbox):
+    _, entry, _, download, calls, settings = dropbox
+    [listing] = file_scan("dropbox", settings, SCOPE, {}).listing(None)
+    assert listing.complete and list(listing.root_ids) == ["dropbox:" + entry["id"]]
+    assert [path for path, _ in calls] == [LIST, LIST + "/continue"] * 2
+    # Once a deletion is possible, an unindexed file must still prove readability.
+    download["status"] = 409
+    with pytest.raises(ValueError, match="http_failure"):
+        next(file_scan("dropbox", settings, SCOPE, {"dropbox:id:gone": "old"}).listing(None))
+
+
+@pytest.mark.parametrize("readers", [("grp:testkit",), ()], ids=["fixed", "sync"])
+def test_trailing_space_keeps_published_file(dropbox, readers):
+    _, entry, page, _, calls, settings = dropbox
+    page["entries"].append(sibling("good"))
+    known = {}
+
+    def source():
+        return file_scan("dropbox", settings, SCOPE, known, readers=readers)
+
+    [initial] = source().content(None)
+    known.update((r["root_id"], r["source_revision"]) for r in initial.changes.to_pylist())
+    entry.update(file(entry["name"] + " "))
+    calls.clear()
+    [bad] = [row for batch in source().content(None) for row in batch.changes.to_pylist()]
+    assert bad["op"] == "upsert" and bad["root_id"] == "dropbox:" + entry["id"]
+    assert bad["source_revision"].startswith("invalid:")
+    assert set(next(source().listing(None)).root_ids) == known.keys()
+    assert not any(path == DOWNLOAD for path, _ in calls)
+
+
+@pytest.mark.parametrize("name", ["sub/úvod.md", "a%2fb.txt", "a\\b.txt", "a\x00.txt", "ΟΣ.txt"])
+def test_quarantine_keeps_file_ids(dropbox, name):
+    _, entry, page, download, calls, settings = dropbox
+    unsafe = sibling("blocked", name)
+    if name == "ΟΣ.txt":
+        unsafe["path_lower"] = FOLDER.lower() + "/ος.txt"
+    page["entries"] = [sibling("first"), unsafe, entry, sibling("last")]
+    download["status"] = 409
+    check_quarantine(
+        "dropbox",
+        settings,
+        SCOPE,
+        calls,
+        [LIST, LIST + "/continue", DOWNLOAD, DOWNLOAD, DOWNLOAD],
+        lambda: download.update(status=200),
+        lambda: download.update(status=409),
+    )
+    assert all(arg.get("path") != "id:blocked" for _, arg in calls)
+
+
+def test_no_readable_files(dropbox):
+    _, entry, _, download, calls, settings = dropbox
     download["data"] = b"\xff" * entry["size"]
-    [invalid] = run()["changes"]
-    assert invalid["sections"] == [{"text": "\0"}]
+    invalid = only_quarantined("dropbox", settings, SCOPE)
     entry["size"] = testkit.DEFAULT_LIMITS.document_max_bytes + 1
     calls.clear()
-    [large] = run()["changes"]
+    large = only_quarantined("dropbox", settings, SCOPE)
     assert large["root_id"] == invalid["root_id"]
-    assert large["sections"] == [{"text": "\0"}]
     assert not any(path == DOWNLOAD for path, _ in calls)
+
+
+def test_retry_keeps_blank_checkpoint(dropbox):
+    _, entry, page, download, calls, settings = dropbox
+    download["data"] = b" " * entry["size"]
+    page["entries"] = [entry, sibling("unsafe", "a%2fb.txt"), sibling("good")]
+    known = {}
+    [batch] = file_scan("dropbox", settings, SCOPE, known).content(None)
+    bad, good = batch.changes.to_pylist()
+    known[good["root_id"]] = good["source_revision"]
+    calls.clear()
+    resumed = file_scan("dropbox", settings, SCOPE, known).content(batch.cursor)
+    assert [row for b in resumed for row in b.changes.to_pylist()] == [bad]
+    assert [path for path, _ in calls] == [LIST, LIST + "/continue"]
+
+
+def test_retry_when_only_failures_fill_a_batch(dropbox):
+    _, entry, page, download, calls, settings = dropbox
+    page["entries"] = [
+        sibling(str(n), f"bad%2F{n}.txt") for n in range(testkit.DEFAULT_LIMITS.max_rows - 1)
+    ] + [entry]
+    download["status"] = 409
+    known = {"dropbox:id:gone": "previous"}
+    cursor = None
+    with pytest.raises(ValueError, match="no_readable_items"):
+        for batch in file_scan("dropbox", settings, SCOPE, known).content(None):
+            cursor = batch.cursor
+            assert "delete" not in batch.changes["op"].to_pylist()
+    assert cursor and [arg["path"] for path, arg in calls if path == DOWNLOAD] == [entry["id"]]
+    download["status"] = 200
+    resumed = file_scan("dropbox", settings, SCOPE, known).content(cursor)
+    rows = [r for b in resumed for r in b.changes.to_pylist()]
+    assert rows[-2]["sections"][0]["text"].endswith(BODY.decode())
+    assert rows[-1]["op"] == "delete"
+
+
+def test_quarantined_replacement(dropbox, monkeypatch):
+    _, entry, page, download, calls, settings = dropbox
+    monkeypatch.setenv("ALICE", "alice")
+    settings["profiles"] = [{"user_id": "alice", "access_token": {"env": "ALICE"}}]
+    page["entries"] = [sibling("first"), entry, sibling("last")]
+    known = {}
+
+    def source():
+        return file_scan("dropbox", settings, SCOPE, known, readers=())
+
+    [initial] = source().content(None)
+    known.update((r["root_id"], r["source_revision"]) for r in initial.changes.to_pylist())
+    entry["rev"] = "999999999"
+    root = "dropbox:" + entry["id"]
+    for failure in ({"metadata": {"size": 0}}, {"result": "{"}, {"status": 404}):
+        download.update(failure)
+        [bad] = [row for b in source().content(None) for row in b.changes.to_pylist()]
+        assert bad["root_id"] == root and bad["source_revision"].startswith("invalid:")
+        assert not bad["readers"] and bad["permission_revision"] == "fyrr:require-proof:v1"
+        assert set(next(source().listing(None)).root_ids) == known.keys()
+        grants = next(source().permissions(None)).documents
+        assert {g.root_id for g in grants if g.readers} == known.keys() - {root}
+        download.pop("result", None)
+        download.update(metadata={}, status=200)
+    calls.clear()
+    [restored] = next(source().content(None)).changes.to_pylist()
+    assert restored["root_id"] == root and not restored["source_revision"].startswith("invalid:")
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [(401, "http_failure"), (429, "rate_header_invalid"), (503, "transient_failure")],
+)
+def test_resume_after_source_failure(dropbox, monkeypatch, status, code):
+    _, entry, page, download, calls, settings = dropbox
+    monkeypatch.setattr(_http.time, "sleep", lambda wait: None)
+    middle = sibling("blocked", "a%2Fb.txt")
+    page["entries"] = [sibling("first"), middle, entry, sibling("last")]
+    download["status"] = status
+    known = {"dropbox:id:gone": "previous"}
+    batches = file_scan("dropbox", settings, SCOPE, known).content(None)
+    batch = next(batches)
+    first, blocked = batch.changes.to_pylist()
+    assert blocked["source_revision"].startswith("invalid:")
+    with pytest.raises(ValueError, match=code):
+        next(batches)
+    known[first["root_id"]] = first["source_revision"]
+    download["status"] = 200
+    calls.clear()
+    resumed = file_scan("dropbox", settings, SCOPE, known).content(batch.cursor)
+    rows = [r for b in resumed for r in b.changes.to_pylist()]
+    assert [r["root_id"] for r in rows] == [
+        "dropbox:id:a_B-1",
+        "dropbox:id:last",
+        "dropbox:id:gone",
+    ]
+    assert [arg["path"] for path, arg in calls if path == DOWNLOAD] == ["id:a_B-1", "id:last"]
 
 
 def test_explicit_folder():
@@ -158,7 +330,7 @@ def test_explicit_folder():
 
 
 def test_optional_documents(dropbox, monkeypatch):
-    run, entry, _, download, calls = dropbox
+    run, entry, page, download, calls, settings = dropbox
     entry.update(file("Notes.DOCX"))
     assert not run("reconcile")["root_ids"]
     assert not any(path == DOWNLOAD for path, _ in calls)
@@ -170,7 +342,11 @@ def test_optional_documents(dropbox, monkeypatch):
     ):
         entry.update(file(name), size=len(data))
         download["data"] = data
-        [change] = run(documents=True)["changes"]
+        if text == "\0":
+            only_quarantined("dropbox", settings, dict(SCOPE, include_documents=True))
+            page["entries"] = [sibling("first"), entry, sibling("last")]
+        change = run(documents=True)["changes"][len(page["entries"]) // 2]
+        page["entries"] = [entry]
         assert change["sections"] == [{"text": text}]
     download["data"] = word("")
     entry.update(file("Notes.DOCX"), size=len(download["data"]))
@@ -257,3 +433,9 @@ def test_reader_revisions(monkeypatch):
         profiles[1]["user_id"] = "alice"
         with pytest.raises(ConfigError, match="duplicate user ID"):
             scan(known)
+
+
+if __name__ == "__main__":
+    with _serve()[0] as server:
+        print(json.dumps({"endpoint": server.endpoint}), flush=True)
+        sys.stdin.read()

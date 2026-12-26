@@ -69,8 +69,20 @@ Set `include_documents = true` under `[sources.scope]` and install the extra
 - A file over 16 MiB or `writer.document_max_bytes` goes into quarantine and is not
   downloaded.
 - The connector uses the default root of each token. It cannot select another team space.
-- File names with unusual Unicode letters can stop the scan, when Dropbox writes them in lower
-  case differently than Python does.
+- **Needs v0.3.0.** If a file disappears, changes during download or cannot be read,
+  fyrr puts it in [quarantine](../architecture.md#terms) and continues. The file stays
+  in the listing. Quarantine grants no new access.
+- After a completed scan, the next content sync retries quarantined files, including
+  up to 251 whose revision still matches the index. If more fail under the same
+  revision or a full scan stops early, use `--full` to check them all.
+- fyrr skips the download and quarantines names with slashes, backslashes, control
+  characters, spaces at either end or a percent-encoded dot, slash, backslash or
+  percent sign. It also skips names when Dropbox and Python differ on the lowercase
+  spelling of the same letters. If `path_lower` and the file name still disagree
+  after Unicode case folding, the listing is inconsistent and the scan stops.
+- If every matching file fails, the run stops before deleting anything. Refused
+  credentials, rate limits, outages and incomplete or conflicting listings also
+  stop the run.
 
 ## Synchronized access
 

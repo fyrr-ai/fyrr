@@ -3,15 +3,21 @@
 import json
 import re
 from collections.abc import Iterator
+from dataclasses import replace
 from functools import partial
+from uuid import uuid4
 
 from .. import _http
-from .._delegated import CheckpointedFiles
+from .._delegated import _NO_QUARANTINES, CheckpointedFiles
+from .._file_scan import BlockedFile, FileScan
 from .._files import FORMATS, require_documents
 from .._http import MAX_RESPONSE, entries
+from .._item_scan import ItemError
 from .._snapshot import File
 from .._snapshot_http import client
+from ..arrow import document_changes
 from ..config import ConfigError
+from ..connector import ContentBatch, ContentBatcher
 from .config import API, Scope, Settings
 
 
@@ -43,17 +49,19 @@ def _files(api, scope: Scope, listed) -> Iterator[dict]:
             if item.get(".tag") == "folder":
                 continue
             name = item.get("name")
+            lower = item.get("path_lower")
             if (
                 item.get(".tag") != "file"
                 or not isinstance(name, str)
                 or not name
-                or "/" in name
-                or item.get("path_lower") != f"{folder}/{name}".lower()
+                or not isinstance(lower, str)
+                or not lower.startswith(folder.lower() + "/")
+                or lower.casefold() != f"{folder}/{name}".casefold()
                 or not isinstance(item.get("is_downloadable", True), bool)
             ):
                 raise ValueError("dropbox_entry_invalid")
             if (
-                name.lower().endswith(extensions)
+                name.strip().lower().endswith(extensions)
                 and item.get("is_downloadable", True)
                 and item.get("symlink_info") is None
             ):
@@ -78,12 +86,15 @@ def _download(api, identity, *, _retry):
         timeout=(10, 30),
     ) as response:
         if response.status_code != 200:
-            return _http.json_response(response, _retry, ValueError, MAX_RESPONSE)
-        data = _http.read_body(response, MAX_RESPONSE, ValueError("response_limit"))
+            error = ItemError if response.status_code in FileScan._item_statuses else ValueError
+            return _http.json_response(response, _retry, error, MAX_RESPONSE)
+        if "Content-Range" in response.headers:
+            raise ItemError("dropbox_download_invalid")
+        data = _http.read_body(response, MAX_RESPONSE, ItemError("response_limit"))
         return data, response.headers
 
 
-def _document(api, folder: str, item: dict) -> File:
+def _document(api, folder: str, item: dict, read) -> File:
     identity, rev, size = item.get("id"), item.get("rev"), item.get("size")
     if (
         not isinstance(identity, str)
@@ -95,15 +106,22 @@ def _document(api, folder: str, item: dict) -> File:
     ):
         raise ValueError("dropbox_file_invalid")
     root = f"dropbox:{identity}"
+    name = item["name"]
+    if (
+        item["path_lower"] != f"{folder}/{name}".lower()
+        or name != name.strip()
+        or re.search(r"[/\\\x00-\x1f\x7f-\x9f\ud800-\udfff]|%(25|2[eEfF]|5[cC])", name)
+    ):
+        return BlockedFile(root, "dropbox-file", ItemError("dropbox_entry_invalid"))
     return _File(
         root,
         "dropbox-file",
         root,
-        item["name"],
+        name,
         project=folder,
         version=rev,
         size=size,
-        read=partial(_read, api, item),
+        read=partial(read, api, item),
     )
 
 
@@ -111,8 +129,8 @@ def _read(api, item: dict) -> bytes:
     data, headers = _download(api, item["id"])
     try:
         result = json.loads(headers.get("Dropbox-API-Result", ""))
-    except ValueError:
-        raise ValueError("dropbox_download_invalid") from None
+    except (ValueError, RecursionError):
+        raise ItemError("dropbox_download_invalid") from None
     # A move can change the parent without changing the file ID or revision.
     if (
         not isinstance(result, dict)
@@ -122,8 +140,18 @@ def _read(api, item: dict) -> bytes:
         or type(result.get("size")) is not int
         or len(data) != item["size"]
     ):
-        raise ValueError("dropbox_file_changed")
+        raise ItemError("dropbox_file_changed")
     return data
+
+
+def _content_read(api, item: dict) -> bytes | None:
+    try:
+        return _read(api, item)
+    except ItemError as error:
+        if getattr(error, "transient", False):
+            raise
+        # Keep the listed size in the stamp for interrupted group replay.
+        return None
 
 
 class _File(File):
@@ -139,9 +167,76 @@ class _File(File):
         return f"{self.version}:{digest}"
 
 
-class Dropbox(CheckpointedFiles[Settings, Scope]):
+class Dropbox(CheckpointedFiles[Settings, Scope], FileScan[Settings, Scope]):
     Settings = Settings
     Scope = Scope
+
+    _reading_content = False
+    _resuming: dict[str, str] | None = None
+
+    def content(self, cursor: str | None) -> Iterator[ContentBatch]:
+        self._reading_content = True
+        try:
+            yield from self._content(cursor)
+        finally:
+            self._reading_content = False
+
+    def _content(self, cursor: str | None) -> Iterator[ContentBatch]:
+        # A full read can fail under a published stamp. FileScan saves these
+        # retries separately. Omit the common prefix to stay within its bound.
+        if self.context.full or (cursor and cursor.startswith("dbx:")):
+            pending = None
+            if cursor and cursor.startswith("dbx:"):
+                pending = ":" + cursor.replace(",", ",dbx:")
+            for batch in FileScan.content(self, pending):
+                if ":dbx:" in batch.cursor:
+                    batch = replace(
+                        batch, cursor=batch.cursor.partition(":")[2].replace(",dbx:", ",")
+                    )
+                yield batch
+            return
+        # A full final batch may already have saved the entire failed prefix.
+        # Release it even when there are no pending rows to carry the reset.
+        interrupted = bool(cursor)
+        try:
+            for batch in super().content(cursor):
+                interrupted = bool(self._position)
+                yield batch
+        except ValueError as error:
+            if interrupted and str(error) == "no_readable_items":
+                yield ContentBatch(changes=document_changes([]), cursor=uuid4().hex)
+            raise
+
+    def _blocks(self, known, seen, saved, missing=None):
+        if missing is not None:
+            yield from super()._blocks(known, seen, saved, missing)
+            return
+        # A nonzero position resumes an interrupted batch. After completion
+        # clear only the already-reported IDs. Keep the verified blank mask.
+        if not self._position:
+            for index, proof in enumerate(saved):
+                if proof.roots and proof.roots != _NO_QUARANTINES:
+                    saved[index] = replace(proof, roots=_NO_QUARANTINES, readable=proof.kept)
+        self._accepted = False
+        self._resuming = known if self._position else None
+        for row in super()._blocks(known, seen, saved):
+            # A replay normally advances past a repeated quarantine without
+            # emitting it. A new attempt after a completed scan counts again.
+            yield self._invalid if row is None and self._resuming is None else row
+        if seen and not self._accepted:
+            raise ValueError("no_readable_items")
+
+    def _listed_change(self, doc, known, seen):
+        change = super()._listed_change(doc, known, seen)
+        self._invalid = change if change and change.source_revision.startswith("invalid:") else None
+        if not self._accepted and doc.root_id in seen:
+            if change is None:
+                self._accepted = True
+            elif change.sections[0].text != "\0":
+                batcher = ContentBatcher(self.context.limits)
+                row = batcher.encode(change)
+                self._accepted = not batcher.oversized(row) and self._fits_preparation(row, known)
+        return change
 
     def documents(self) -> Iterator[File]:
         scope = self.context.scope
@@ -152,6 +247,10 @@ class Dropbox(CheckpointedFiles[Settings, Scope]):
         if not token.isascii() or not token.isprintable() or " " in token:
             raise ConfigError("settings.access_token", "invalid Dropbox token")
         headers = {"Authorization": f"Bearer {token}"}
+        read = _content_read if self._reading_content else _read
         with self._session(client(settings.api_endpoint, headers)) as api:
             for item in _files(api, scope, self._listed):
-                yield _document(api, scope.folder_path, item)
+                doc = _document(api, scope.folder_path, item, read)
+                if self._resuming and not self._accepted and self._unchanged(doc, self._resuming):
+                    self._accepted = True
+                yield doc
