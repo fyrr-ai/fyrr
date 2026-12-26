@@ -41,6 +41,7 @@ box_item_invalid
 box_marker_invalid
 box_page_invalid
 box_size_mismatch
+box_tree_limit
 clickup_page_invalid
 clickup_scope_mismatch
 clickup_task_invalid

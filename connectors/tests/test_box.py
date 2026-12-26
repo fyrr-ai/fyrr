@@ -1,6 +1,8 @@
 """Box folder scans through the installed provider and a loopback API."""
 
+import json
 import sys
+from contextlib import contextmanager
 from dataclasses import asdict
 from itertools import product
 from urllib.parse import parse_qs, urlsplit
@@ -8,8 +10,10 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from documents import pdf, word
 from fake_http import JsonHandler, Serving, WorldAdapter
+from file_scans import scan
 
 from fyrr_connectors import _http, runtime, testkit
+from fyrr_connectors.box import connector
 from fyrr_connectors.box.config import Scope
 from fyrr_connectors.config import ConfigError
 
@@ -26,12 +30,13 @@ FILE = {
 NEXT = "opaque+/="
 
 
-@pytest.fixture
-def box(monkeypatch):
-    monkeypatch.setenv("FYRR_BOX_TOKEN", "synthetic")
+@contextmanager
+def box_server():
+    calls = []
+    pages = {}
     first = {
         "entries": [
-            {"type": "folder", "id": "1", "name": "folder.txt"},
+            {"type": "folder", "id": "1", "name": "folder.txt", "parent": {"id": "42"}},
             {"type": "web_link", "id": "2", "name": "link.md"},
             {"type": "file", "id": "3", "name": "notes.txt.rtf"},
         ],
@@ -43,6 +48,12 @@ def box(monkeypatch):
     views = {"Bearer synthetic": (first, last, bodies)}
 
     class Handler(JsonHandler):
+        def do_POST(self):
+            assert self.path == "/fake/request_log"
+            result = {"lists": calls.count("items"), "downloads": calls.count("content")}
+            calls.clear()
+            self.send_json(200, {"result": result})
+
         def do_GET(self):
             url = urlsplit(self.path)
             query = parse_qs(url.query, keep_blank_values=True)
@@ -50,6 +61,17 @@ def box(monkeypatch):
             if auth not in views:
                 return self.send_json(401, {})
             start, end, files = views[auth]
+            identity, action = url.path.split("/")[-2:]
+            calls.append(action)
+            if action == "items":
+                key = (identity, query.get("marker", [None])[0])
+                page = pages.get((auth, *key), pages.get(key))
+                if isinstance(page, list):
+                    page = page.pop(0)
+                if isinstance(page, int):
+                    return self.send_json(page, {})
+                if page is not None:
+                    return self.send_json(200, page)
             if url.path == "/2.0/folders/42/items":
                 if query == {"limit": ["1"], "fields": ["id"]}:
                     return self.send_json(200, {"total_count": 6})
@@ -62,6 +84,8 @@ def box(monkeypatch):
             if url.path in files:
                 version, data = files[url.path]
                 if query == {"version": [version]}:
+                    if isinstance(data, int):
+                        return self.send_json(data, {})
                     if isinstance(data, str):
                         return self.send_json(
                             302, b"", {"Location": data, "Set-Cookie": "session=test"}
@@ -70,13 +94,33 @@ def box(monkeypatch):
             self.send_json(400, {})
 
     with Serving(Handler) as server:
-        settings = {"api_endpoint": server.endpoint, "access_token": {"env": "FYRR_BOX_TOKEN"}}
-        scope = {"folder_id": "42"}
+        yield server, last, bodies, views, pages, calls
 
-        def run(kind="content"):
-            return testkit.run_sync("box", kind, settings=settings, scope=scope)
 
-        yield run, last, bodies, views, settings, scope
+if __name__ == "__main__":
+    with box_server() as (server, _, _, views, _, _):
+        views["Bearer alice"] = views["Bearer synthetic"]
+        print(json.dumps({"endpoint": server.endpoint}), flush=True)
+        sys.stdin.read()
+
+
+@pytest.fixture
+def box_api():
+    with box_server() as api:
+        yield api
+
+
+@pytest.fixture
+def box(monkeypatch, box_api):
+    monkeypatch.setenv("FYRR_BOX_TOKEN", "synthetic")
+    server, last, bodies, views, *_ = box_api
+    settings = {"api_endpoint": server.endpoint, "access_token": {"env": "FYRR_BOX_TOKEN"}}
+    scope = {"folder_id": "42"}
+
+    def run(kind="content"):
+        return testkit.run_sync("box", kind, settings=settings, scope=scope)
+
+    return run, last, bodies, views, settings, scope
 
 
 def test_direct_versioned_files(box):
@@ -144,6 +188,11 @@ def test_incomplete_listing_fails(box, page, error):
 
 
 def test_explicit_folder():
+    assert not Scope.parse({"folder_id": "42"}).include_subfolders
+    assert Scope.parse({"include_subfolders": True}).folder_id is None
+    for scope in ({}, {"include_subfolders": False}):
+        with pytest.raises(ConfigError, match="folder_id"):
+            Scope.parse(scope)
     for folder in ("0", "042", "\uff14\uff12", "42/items", "42?marker=a", "42\n"):
         with pytest.raises(ConfigError, match="folder_id"):
             Scope.parse({"folder_id": folder})
@@ -283,3 +332,165 @@ def test_delegated_file_versions(box, monkeypatch):
     profiles[1]["user_id"] = "alice"
     with pytest.raises(ConfigError, match="duplicate user ID"):
         runtime.open_connector(source)
+
+
+def page(*items, marker=None):
+    return {"entries": list(items), "next_marker": marker}
+
+
+def child(identity, parent):
+    return {"id": identity, "type": "folder", "name": "Tým 東京", "parent": {"id": parent}}
+
+
+@pytest.fixture
+def tree(box, box_api):
+    _, _, bodies, _, settings, scope = box
+    *_, pages, calls = box_api
+    pages["1", None] = page(child("4", "1"))
+    pages["4", None] = page(dict(FILE, id="8", parent={"id": "4"}))
+    bodies["/2.0/files/8/content"] = ("9", BODY)
+    known = {}
+
+    def source(readers=("grp:testkit",)):
+        calls.clear()
+        return scan("box", settings, scope, known, readers=readers)
+
+    return source, known, pages, scope, calls
+
+
+def test_tree_moves_and_incomplete_walk(tree):
+    source, known, pages, scope, calls = tree
+
+    def sync():
+        rows = [row for batch in source().content(None) for row in batch.changes.to_pylist()]
+        for row in rows:
+            if row["op"] == "delete":
+                del known[row["root_id"]]
+            else:
+                known[row["root_id"]] = row["source_revision"]
+        return [(row["op"], row["root_id"]) for row in rows]
+
+    assert sync() == [("upsert", "box:42:7")]
+    assert calls == ["items", "items", "content"]
+    assert not sync() and calls == ["items", "items"]
+    scope["include_subfolders"] = True
+    assert sync() == [("upsert", "box:42:8")]
+    assert not sync() and calls == ["items"] * 4
+    pages["1", None] = page()
+    pages["42", NEXT] = page(FILE, dict(child("4", "42"), name="Renamed"))
+    assert not sync() and calls == ["items"] * 4
+    pages["4", None] = page()
+    pages["1", None] = page(dict(FILE, id="8", name="Moved.md", parent={"id": "1"}))
+    assert sync() == [("upsert", "box:42:8")]
+    [listing] = source().listing(None)
+    assert listing.complete and list(listing.root_ids) == sorted(known)
+    pages["1", None] = page(marker=NEXT)
+    for failure, code in ((403, "http_failure"), (404, "http_failure"), ({}, "box_page_invalid")):
+        pages["1", NEXT] = failure
+        with pytest.raises(ValueError, match=code):
+            next(source().content(None))
+        with pytest.raises(ValueError, match=code):
+            next(source().listing(None))
+    # The first walk misses file 8, but the confirmation walk fails.
+    pages["1", NEXT] = [page(), 403]
+    with pytest.raises(ValueError, match="http_failure"):
+        next(source().content(None))
+    pages["1", NEXT] = page()
+    assert sync() == [("delete", "box:42:8")]
+    assert calls == ["items"] * 10
+    del scope["folder_id"]
+    pages["0", None] = page(child("42", "0"))
+    known.clear()
+    assert sync() == [("upsert", "box:0:7")]
+
+
+def test_tree_bounds_and_checkpoint(tree, box, monkeypatch):
+    source, _, pages, scope, calls = tree
+    scope["include_subfolders"] = True
+    for entry in (child("42", "1"), child("4", "99")):
+        pages["1", None] = page(entry)
+        with pytest.raises(ValueError, match="box_item_invalid"):
+            list(source().content(None))
+    pages["1", None] = page(child("4", "1"))
+    for module, name, maximum, code in (
+        (connector, "MAX_DEPTH", 2, "box_tree_limit"),
+        (_http, "MAX_ENTRIES", 6, "box_tree_limit"),
+        (_http, "MAX_PAGES", 6, "invalid_page"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(module, name, maximum)
+            assert sum(b.changes.num_rows for b in source().content(None)) == 2
+            patch.setattr(module, name, maximum - 1)
+            with pytest.raises(ValueError, match=code):
+                list(source().content(None))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_http, "MAX_PAGES", 3)
+        pages["42", None] = page(*(child(str(i), "42") for i in range(1, 4)))
+        with pytest.raises(ValueError, match="box_tree_limit"):
+            list(source().content(None))
+        assert calls == ["items"]
+        del pages["42", None]
+
+    # A blank file has no published revision. Resume without downloading it again.
+    _, _, bodies, *_ = box
+    bodies["/2.0/files/7/content"] = ("9", b" " * len(BODY))
+    monkeypatch.setattr(_http, "MAX_PAGES", 5)
+    batches = source().content(None)
+    checkpoint = next(batches)
+    assert not checkpoint.changes.num_rows
+    with pytest.raises(ValueError, match="invalid_page"):
+        next(batches)
+    [batch] = source().content(checkpoint.cursor)
+    assert batch.changes["root_id"].to_pylist() == ["box:42:8"]
+    assert calls.count("content") == 1
+
+
+def test_tree_readers(tree, box, monkeypatch):
+    source, known, pages, scope, calls = tree
+    _, _, bodies, views, settings, *_ = box
+    scope["include_subfolders"] = True
+    monkeypatch.setenv("ALICE", "alice")
+    settings["profiles"] = [{"user_id": "alice", "access_token": {"env": "ALICE"}}]
+    start, end, _ = views["Bearer synthetic"]
+    personal = bodies.copy()
+    views["Bearer alice"] = start, end, personal
+
+    def index():
+        known.clear()
+        for batch in source(()).content(None):
+            for row in batch.changes.to_pylist():
+                known[row["root_id"]] = row["source_revision"]
+
+    def grants():
+        return {doc.root_id: doc.readers for doc in next(source(()).permissions(None)).documents}
+
+    index()
+    reader = ("usr:profile:docs:alice",)
+    assert grants() == dict.fromkeys(known, reader)
+    assert calls.count("content") == 4
+    direct = {"box:42:7": reader, "box:42:8": ()}
+    for status in (403, 404):
+        pages["Bearer alice", "4", None] = status
+        assert grants() == direct
+        # A denial on the last page must discard even the first page.
+        pages["Bearer alice", "4", None] = dict(pages["4", None], next_marker=NEXT)
+        pages["Bearer alice", "4", NEXT] = status
+        assert grants() == direct
+    del pages["Bearer alice", "4", None]
+    personal["/2.0/files/8/content"] = ("9", 403)
+    assert grants() == direct
+    personal.update(bodies)
+    pages["Bearer alice", "42", None] = 403
+    assert grants() == {"box:42:7": (), "box:42:8": reader}
+    pages["4", None] = 403
+    with pytest.raises(ValueError, match="http_failure"):
+        grants()
+
+    # Each account has a different root. Check the shared folder directly.
+    del scope["folder_id"]
+    pages["0", None] = page(child("42", "0"))
+    pages["Bearer alice", "0", None] = page(child("99", "0"))
+    pages["4", None] = page(dict(FILE, id="8", parent={"id": "4"}))
+    index()
+    assert grants() == {"box:0:7": (), "box:0:8": reader}

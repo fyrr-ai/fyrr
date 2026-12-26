@@ -1,20 +1,25 @@
-"""Direct files in one Box folder."""
+"""Files in a Box folder or tree."""
 
 import re
+from collections import deque
 from collections.abc import Iterator
 from datetime import datetime
 from functools import partial
+from typing import Self
 
 from .. import _http
 from .._delegated import CheckpointedFiles
 from .._files import FORMATS, require_documents
 from .._http import MAX_RESPONSE, entries
+from .._profiles import Principal
 from .._snapshot import File
 from .._snapshot_http import client
 from .config import Scope, Settings
 
+MAX_DEPTH = 100
 
-def _files(client, folder: str, scope: Scope, count) -> Iterator[dict]:
+
+def _items(client, folder: str, scope: Scope, count) -> Iterator[dict]:
     params = {"usemarker": "true", "fields": "id,type,name,parent,file_version,size,modified_at"}
     seen: set[str] = set()
     listed: set[tuple[str, str]] = set()
@@ -73,6 +78,8 @@ def _files(client, folder: str, scope: Scope, count) -> Iterator[dict]:
             params["marker"] = marker
         for item in items:
             if item["type"] != "file":
+                if scope.include_subfolders and item["type"] == "folder":
+                    yield item
                 continue
             name = item.get("name")
             if not isinstance(name, str) or not name.strip() or "\0" in name:
@@ -117,14 +124,23 @@ class _File(File):
         return f"{self.version}-{digest}"
 
 
-def _download(api, identity: str, version: str, size: int) -> bytes:
-    data = _fetch(api, f"{api.origin}/2.0/files/{identity}/content?version={version}")
+def _denied(error: ValueError) -> bool:
+    return getattr(error, "status", None) in (403, 404) and not getattr(error, "transient", False)
+
+
+def _download(api, identity: str, version: str, size: int, personal: bool) -> bytes | None:
+    try:
+        data = _fetch(api, f"{api.origin}/2.0/files/{identity}/content?version={version}")
+    except ValueError as error:
+        if personal and _denied(error):
+            return None
+        raise
     if len(data) != size:
         raise ValueError("box_size_mismatch")
     return data
 
 
-def _document(api, folder: str, item: dict) -> File:
+def _document(api, root: str, folder: str, item: dict, *, personal=False) -> File:
     try:
         identity = item["id"]
         version = item["file_version"]["id"]
@@ -142,12 +158,12 @@ def _document(api, folder: str, item: dict) -> File:
         raise ValueError("box_file_invalid") from None
     return _File(
         version=version,
-        root_id=f"box:{folder}:{identity}",
+        root_id=f"box:{root}:{identity}",
         source_type="box-file",
         source_uri=f"https://app.box.com/file/{identity}",
         title=item["name"],
         size=size,
-        read=partial(_download, api, identity, version, size),
+        read=partial(_download, api, identity, version, size, personal),
         project=folder,
         updated_at=updated,
     )
@@ -157,6 +173,20 @@ class Box(CheckpointedFiles[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
+    _scan_failures = CheckpointedFiles._scan_failures | {"box_tree_limit"}
+    _personal: dict[str, set[str]] | None = None
+
+    def _delegate(self, profile: Principal) -> Self:
+        delegate = super()._delegate(profile)
+        if self.context.scope.include_subfolders:
+            delegate._personal = self._parents
+        return delegate
+
+    def _listed(self, entries: int) -> None:
+        super()._listed(entries)
+        if self.context.scope.include_subfolders and (self._entries or 0) > _http.MAX_ENTRIES:
+            raise ValueError("box_tree_limit")
+
     def documents(self) -> Iterator[File]:
         scope = self.context.scope
         if scope.include_documents:
@@ -164,5 +194,46 @@ class Box(CheckpointedFiles[Settings, Scope]):
         settings = self.context.settings
         headers = {"Authorization": f"Bearer {settings.access_token.reveal()}"}
         with self._session(client(settings.api_endpoint, headers)) as api:
-            for item in _files(api, scope.folder_id, scope, self._listed):
-                yield _document(api, scope.folder_id, item)
+            root = scope.folder_id or "0"
+            if self._personal is not None:
+                # A reader can be invited directly to a child. Folder 0 also
+                # belongs to a different account for each token.
+                for folder, files in self._personal.items():
+                    try:
+                        # A late denial invalidates even the first page.
+                        docs = [
+                            _document(api, root, folder, item, personal=True)
+                            for item in _items(api, folder, scope, self._listed)
+                            if item["type"] == "file" and item["id"] in files
+                        ]
+                    except ValueError as error:
+                        if _denied(error):
+                            continue
+                        raise
+                    yield from docs
+                return
+
+            self._parents: dict[str, set[str]] = {}
+            pending = deque([(root, 0)])
+            visited = {root}
+            while pending:
+                folder, depth = pending.popleft()
+                for item in _items(api, folder, scope, self._listed):
+                    identity = item["id"]
+                    if item["type"] == "folder":
+                        parent = item.get("parent")
+                        if (
+                            not isinstance(parent, dict)
+                            or parent.get("id") != folder
+                            or identity in visited
+                        ):
+                            raise ValueError("box_item_invalid")
+                        # Even an empty folder needs a listing request.
+                        if depth >= MAX_DEPTH or len(visited) >= _http.MAX_PAGES:
+                            raise ValueError("box_tree_limit")
+                        visited.add(identity)
+                        pending.append((identity, depth + 1))
+                    else:
+                        if scope.include_subfolders and self._primary_reads is not None:
+                            self._parents.setdefault(folder, set()).add(identity)
+                        yield _document(api, root, folder, item)
