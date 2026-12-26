@@ -334,10 +334,78 @@ def test_mixed_files(s3, confirming_deletes):
     calls.clear()
     for batch in _fixed(settings, known).content(cursor):
         cursor = batch.cursor
-    assert [path for path, _ in calls] == [LIST, after]
+    expected = [LIST, after] if confirming_deletes else [LIST, GET, after]
+    assert [path for path, _ in calls] == expected
     calls.clear()
     list(_fixed(settings, known).content(cursor))
     assert [path for path, _ in calls] == [LIST]
+
+
+@pytest.mark.parametrize("failure", ["permanent", "transient", "confirmation"])
+def test_interrupted_file_retry(s3, failure):
+    run, replies, calls, settings = s3
+    paths = {name: f"/example/Team%20%2B/{name}.txt" for name in "acefhz"}
+    good = (200, b"apple", {"ETag": '"v"'})
+    replies.update(dict.fromkeys(paths.values(), good))
+
+    def listing(names):
+        page = START.replace("KeyCount>1", f"KeyCount>{len(names)}")
+        page += "<IsTruncated>false</IsTruncated>"
+        for name in names:
+            page += f"<Contents><Key>Team +/{name}.txt</Key>"
+            page += '<Size>5</Size><ETag>"v"</ETag></Contents>'
+        replies[LIST] = (200, (page + "</ListBucketResult>").encode(), {})
+
+    listing("acefh")
+    rows = run()["changes"]
+    known = {row["root_id"]: row["source_revision"] for row in rows}
+    cursor = None
+
+    def sync(*, full=False, confirm=False):
+        nonlocal cursor
+        calls.clear()
+        changes = []
+        for batch in _fixed(settings, known, full=full).content(None if full else cursor):
+            cursor = batch.cursor
+            for row in batch.changes.to_pylist():
+                changes.append(row)
+                if row["op"] == "upsert" and not row["source_revision"].startswith("invalid:"):
+                    known[row["root_id"]] = row["source_revision"]
+            if confirm:
+                listing("acefh")
+        return changes
+
+    replies[paths["c"]] = (412, b"", {})
+    assert sync(full=True)[0]["sections"][0]["text"] == "\0"
+    replies[paths["a"]] = (200, b"peach", good[2])
+    if failure == "confirmation":
+        listing("aefh")
+        replies[paths["c"]] = good
+        assert len(sync(full=True, confirm=True)) == 1
+    else:
+        replies[paths["c"]] = (401, b"", {})
+        for full in (True, False):
+            with pytest.raises(ValueError, match="http_failure"):
+                sync(full=full)
+    if failure == "permanent":
+        replies[paths["c"]] = replies[paths["e"]] = (400, b"", {})
+        for name in "ce":
+            with pytest.raises(ValueError, match="http_failure"):
+                sync()
+            assert [path for path, _ in calls] == [LIST, paths[name]]
+        listing("acefz")
+        replies[paths["f"]] = (200, b"lemon", good[2])
+        edited, added, deleted = sync()
+        assert edited["root_id"] == rows[3]["root_id"]
+        assert added["source_uri"].endswith("/z.txt")
+        assert deleted["op"] == "delete" and deleted["root_id"] == rows[4]["root_id"]
+        assert all(path not in (paths["c"], paths["e"]) for path, _ in calls)
+    else:
+        replies[paths["c"]] = (200, b"mango", good[2])
+        [restored] = sync()
+        assert restored["root_id"] == rows[1]["root_id"]
+        assert "mango" in restored["sections"][0]["text"]
+        assert not sync() and [path for path, _ in calls] == [LIST]
 
 
 def test_documents(s3, monkeypatch):

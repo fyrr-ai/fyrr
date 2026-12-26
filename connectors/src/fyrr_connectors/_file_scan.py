@@ -42,15 +42,24 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
         self._failed: set[str] = set()
         resume = sent == "*" and not self.context.full
         batches = self._resume() if resume else super().content(cursor)
-        for batch in batches:
-            sent = self._pending()
-            if sent:
-                batch = replace(batch, cursor=uuid4().hex + ":" + sent)
-            yield batch
-        # Recovery with identical bytes can finish without a single change.
+        failure = None
+        try:
+            for batch in batches:
+                sent = self._pending()
+                # A partial batch can carry the previous cursor, including spent retries.
+                if sent or ":" in batch.cursor:
+                    batch = replace(batch, cursor=uuid4().hex + (":" + sent if sent else ""))
+                yield batch
+        except Exception as error:
+            if self.context.full:
+                raise
+            failure = error
+        # Both recovery and a failed retry can change the cursor without a row.
         if sent != (pending := self._pending()):
             end = uuid4().hex + (":" + pending if pending else "")
             yield ContentBatch(changes=document_changes([]), cursor=end)
+        if failure is not None:
+            raise failure
 
     def _pending(self) -> str:
         if "*" in self._retry:
@@ -72,31 +81,32 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
             changes = self._changes(
                 lambda: known, seen, listing=False, indexed_only=False, files=chain((first,), files)
             )
-            failure = None
             try:
                 yield from _scan_batches(self._batches(changes, batcher), batcher, cursor)
-            except Exception as error:
-                failure = error
-            # Save unvisited stamps before reporting a failure or confirming deletes.
-            # Actual failed reads have priority over these possible retries.
-            for root in sorted(known.keys() - seen):
-                if len(self._retry) + len(self._failed) >= _MAX_RETRIES:
-                    break
-                stamp = known[root].partition(":")[2]
-                if re.fullmatch(r"[a-f0-9]{64}", stamp):
-                    self._retry.add(stamp)
+            finally:
+                self._remember_unvisited(known, seen)
             if self._retry:
                 yield ContentBatch(changes=document_changes([]), cursor=uuid4().hex)
-            if failure is not None:
-                raise failure
         yield from self._batches(self._deletes(known, seen), batcher)
+
+    def _remember_unvisited(self, known: dict[str, str], seen: set[str]) -> None:
+        # Actual failed reads have priority over possible retries.
+        for root in sorted(known.keys() - seen):
+            if len(self._retry) + len(self._failed) >= _MAX_RETRIES:
+                break
+            stamp = known[root].partition(":")[2]
+            if re.fullmatch(r"[a-f0-9]{64}", stamp):
+                self._retry.add(stamp)
 
     def _deletes(self, known: dict[str, str], seen: set[str]) -> Iterator[Delete]:
         for change in super()._deletes(known, seen):
             seen.add(change.root_id)
             yield change
         # A file seen only during confirmation still needs its first-pass read.
-        if self._retry:
+        if "*" in self._retry:
+            self._retry.clear()
+            self._remember_unvisited(known, seen)
+        elif self._retry:
             self._retry.intersection_update(
                 known[root].partition(":")[2] for root in known.keys() - seen
             )
@@ -119,7 +129,6 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
         readable = False
         failure: Exception | None = None
         batcher = ContentBatcher(self.context.limits)
-        errors: tuple[type[Exception], ...] = (ValueError, *self._item_errors)
         for doc in self._scan(seen) if files is None else files:
             assert isinstance(doc, File)
             known = revisions()
@@ -140,13 +149,21 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
             ):
                 seen.remove(doc.root_id)
                 continue
+            # Each saved stamp gets one attempt. A per-file failure renews it below.
+            if stamp:
+                self._retry.discard(stamp)
             try:
                 change = self._document_change(doc)
-            except errors as error:
-                if getattr(error, "transient", False) or (
-                    not isinstance(error, self._item_errors)
-                    and getattr(error, "status", 0) not in self._item_statuses
-                ):
+            except Exception as error:
+                item_error = isinstance(error, self._item_errors) or (
+                    isinstance(error, ValueError)
+                    and getattr(error, "status", 0) in self._item_statuses
+                )
+                if not item_error or getattr(error, "transient", False):
+                    # The resumed walk is the first attempt under the lost cursor.
+                    # A request limit stops the walk before a download is attempted.
+                    if stamp and self._retry_all and str(error) != "invalid_page":
+                        self._failed.add(stamp)
                     raise
                 failure = error.with_traceback(None)
                 change = self._document_change(replace(doc, size=None))
