@@ -294,7 +294,15 @@ def test_mixed_files(s3):
         lambda: replies.update({GET: (412, b"", {})}),
     )
     replies[GET] = (403, b"<Error><Code>AccessDenied</Code></Error>", {})
-    assert run()["changes"][2]["sections"] == [{"text": "\0"}]
+    first, _, failed, _ = run()["changes"]
+    assert failed["sections"] == [{"text": "\0"}]
+    known = {first["root_id"]: first["source_revision"]}
+    replies[before] = (200, b" " * len(BODY), good[2])
+    replies[after] = replies[GET]
+    batches = _fixed(settings, known, full=True).content(None)
+    *others, removed = [row for batch in batches for row in batch.changes.to_pylist()]
+    assert removed["op"] == "delete" and removed["root_id"] == first["root_id"]
+    assert len(others) == 3 and all(row["sections"][0]["text"] == "\0" for row in others)
     for body in (b"", b"<Error><Code>InvalidAccessKeyId</Code></Error>"):
         replies[GET] = (403, body, {})
         with pytest.raises(ValueError, match="http_failure"):

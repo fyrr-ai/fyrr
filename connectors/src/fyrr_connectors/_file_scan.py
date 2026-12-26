@@ -93,6 +93,7 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
                 failure = error.with_traceback(None)
                 change = self._document_change(replace(doc, size=None))
             if change is None:
+                readable = True
                 seen.remove(doc.root_id)
                 if stamp:
                     # The second walk must confirm blank text under the same stamp.
