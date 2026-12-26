@@ -1,5 +1,7 @@
 """One GitLab project or group per source."""
 
+import re
+
 from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 
@@ -10,10 +12,21 @@ class Settings(ConfigModel):
         default="https://gitlab.com",
         pattern=ORIGIN,
     )
+    corporate_domains: list[str] = setting(
+        description="Domains for confirmed primary e-mail matches on self-managed GitLab",
+        default_factory=list,
+        max_items=64,
+    )
 
     def __post_init__(self):
         if self.api_endpoint != self.api_endpoint.strip():
             raise ConfigError("settings.api_endpoint", "unexpected whitespace")
+        if any(
+            not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?\.[a-z]{2,63}", domain)
+            or ".." in domain
+            for domain in self.corporate_domains
+        ):
+            raise ConfigError("settings.corporate_domains", "must be lowercase domain names")
 
 
 class Scope(ConfigModel):

@@ -71,7 +71,9 @@ hashing_key = { env = "FYRR_IDENTITY_KEY" }
 - **Without a directory**, the person holds what `stdio_readers` lists. If `stdio_user` is
   their e-mail address, synchronized Google Drive, Slack and Jira Cloud sources that confirm
   this address add the person's account and groups. Slack and Jira Cloud then need
-  `settings.corporate_domains`.
+  `settings.corporate_domains`. [Self-managed GitLab](connectors/gitlab.md#match-by-company-e-mail-needs-v030)
+  can also match the address after you check e-mail confirmation and set
+  `settings.corporate_domains` (needs v0.3.0).
 - **With a directory**, `stdio_user` must be the e-mail address of an active person in it.
   They hold `stdio_readers`, their own token, their groups and their linked accounts. If
   `stdio_user` is not active in the directory, stdio requests fail with

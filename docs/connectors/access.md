@@ -158,13 +158,18 @@ Microsoft accounts have no such ID: use `fixed` for them.
 
 A synchronized source knows people by their account at the source, such as
 `usr:profile:asana-ops:alice` or `usr:github.com:12345`. Each connector page shows
-the form. Tell fyrr whose account it is:
+the form.
+
+Google Drive, Slack and Jira Cloud can connect accounts by verified company e-mail.
+[Self-managed GitLab](gitlab.md#match-by-company-e-mail-needs-v030) can do this
+too after you check e-mail confirmation and set `settings.corporate_domains`
+(needs v0.3.0).
 
 | How the person reaches fyrr | What to do |
 | --- | --- |
-| Over stdio, one person per process | Add the account to `identity.stdio_readers`. Google Drive, Slack and Jira Cloud connect it on their own when [`stdio_user`](../identity.md#one-person-over-stdio) is the person's verified corporate e-mail address |
+| Over stdio, one person per process | Use the person's verified company e-mail as [`stdio_user`](../identity.md#one-person-over-stdio) for automatic matching. Otherwise add the account to `identity.stdio_readers` |
 | With an API key | Add the account to the `readers` of the [key](../identity.md#identityapi_keys) |
-| By signing in (OIDC) | Google Drive, Slack and Jira Cloud connect accounts on their own, by verified corporate e-mail. Every other source needs a link in a [directory snapshot](../identity.md#build-a-directory-snapshot) |
+| By signing in (OIDC) | Accounts without an automatic match need a link in a [directory snapshot](../identity.md#build-a-directory-snapshot) |
 
 Keycloak and SCIM provide no such links. Behind one of them, use `fixed` for the
 sources that need a link.

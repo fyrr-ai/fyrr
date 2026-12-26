@@ -44,6 +44,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - Search [GitHub](docs/connectors/github.md#documents) and [GitLab](docs/connectors/gitlab.md#documents) files by path. The first content sync after upgrade downloads and publishes each repository file once more. With GitLab `permissions = "sync"`, sync content before permissions to restore access.
 - [GitLab repository files](docs/connectors/gitlab.md#repository-files-needs-v030) can be searched by heading, with source code available on request.
 - The [GitLab connector](docs/connectors/gitlab.md) can follow a group and its subgroups, with separate readers for each project.
+- [Self-managed GitLab](docs/connectors/gitlab.md#match-by-company-e-mail-needs-v030) can link members by confirmed company e-mail when you set `corporate_domains` and use an administrator token (needs v0.3.0).
 - [Check a source](docs/cli.md#check-a-source) with `fyrr writer check SOURCE` before syncing Slack, GitHub, Notion or Linear (needs v0.3.0).
 - Select [Notion pages](docs/connectors/notion.md#setup) by link and [Linear teams](docs/connectors/linear.md#setup) by key (needs v0.3.0).
 - Search the 30 newest comments and replies on each [Linear issue](docs/connectors/linear.md#documents) and follow a result to the comment (needs v0.3.0).

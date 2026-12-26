@@ -180,9 +180,10 @@ A member reads the documents when all of this is true:
 - Their account is active and not locked.
 - Their membership has not expired.
 
-[Connect](access.md#connect-accounts-to-people) each member's account to a person. The
-account is `usr:gitlab:<host>:<user-id>`, so user 42 on GitLab.com is
-`usr:gitlab:gitlab.com:42`.
+By default, [connect](access.md#connect-accounts-to-people) each member's account
+to a person. The account is `usr:gitlab:<host>:<user-id>`, so user 42 on GitLab.com
+is `usr:gitlab:gitlab.com:42`. On self-managed GitLab you can also
+[match by company e-mail](#match-by-company-e-mail-needs-v030).
 
 Know these limits before you rely on it:
 
@@ -193,3 +194,38 @@ Know these limits before you rely on it:
 - A membership that expires between two runs ends with the next one.
 
 `fixed` works for any project. Its readers then also get merge requests from forks.
+
+### Match by company e-mail (needs v0.3.0)
+
+With `permissions = "sync"` on **self-managed GitLab**, you can link members
+automatically by their company e-mail address.
+
+**Before enabling this, require e-mail confirmation and check existing accounts.**
+In **Admin > Settings > General**, expand **New user account restrictions**
+and set [Email confirmation settings](https://docs.gitlab.com/administration/settings/sign_up_restrictions/#confirm-user-email)
+to **Hard**. With the default **Off**, GitLab sets `confirmed_at` at sign-up
+without checking that the person owns the address. Switching to **Hard** leaves
+those accounts marked as confirmed. Verify their addresses before you proceed.
+
+Use an instance administrator's personal access token with `read_api`. If
+[Admin Mode](https://docs.gitlab.com/administration/settings/sign_in_restrictions/#admin-mode)
+is enabled, the token needs both `read_api` and `admin_mode`. With `read_api`
+alone, GitLab omits `email` and `confirmed_at`, so nobody links automatically.
+
+Set `corporate_domains = ["example.com"]` under `[sources.settings]`.
+List only domains you control, in lowercase. List subdomains separately.
+
+The default is `corporate_domains = []`, even when you set
+`identity.directory.verified_domains`. It makes no extra requests.
+On **GitLab.com**, or with a non-administrator token, keep using explicit links.
+Project and group tokens cannot read the confirmation data.
+
+When enabled, each members sync makes one [Users API](https://docs.gitlab.com/api/users/)
+request per distinct eligible reader in this source. Only the primary `email`
+with a valid `confirmed_at` counts. A public profile address (`public_email`)
+never counts. An explicit link takes precedence.
+
+With a directory, the address must match exactly one person, who must be active.
+If two accounts in this source share the address, neither gets an automatic link.
+After changing the setting, restart a running writer. The next successful
+members sync and commit apply the setting and any GitLab address changes.
