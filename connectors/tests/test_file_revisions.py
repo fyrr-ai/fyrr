@@ -270,7 +270,12 @@ def test_resume_past_request_limit(folder):
 @pytest.mark.parametrize(
     ("folder", "case"),
     [("box", case) for case in ("changed", "mixed", "quarantined", "slow", "blank-only", "full")]
-    + [("onedrive", "blocked"), ("sharepoint", "blocked"), ("onedrive", "refused")],
+    + [
+        ("onedrive", "blocked"),
+        ("sharepoint", "blocked"),
+        ("onedrive", "refused"),
+        ("onedrive", "many-refused"),
+    ],
     indirect=["folder"],
 )
 def test_resume_without_indexed_text(folder, case, monkeypatch):
@@ -278,6 +283,7 @@ def test_resume_without_indexed_text(folder, case, monkeypatch):
     count = _http.MAX_PAGES + 1
     cursor = None
     quarantined = []
+    refused = set()
 
     def sync():
         nonlocal cursor
@@ -290,7 +296,7 @@ def test_resume_without_indexed_text(folder, case, monkeypatch):
                     del known[root]
                 elif row["source_revision"].startswith("invalid:"):
                     quarantined.append(root)
-                elif case != "refused" or not root.endswith(":5"):
+                elif root not in refused:
                     # A writer-side embedding refusal leaves no durable revision.
                     known[root] = row["source_revision"]
 
@@ -317,15 +323,24 @@ def test_resume_without_indexed_text(folder, case, monkeypatch):
         sync()
         assert len(quarantined) == 256
         assert [c for c in calls if isinstance(c, tuple)] == [("download", "257")]
-    elif case == "refused":
-        # The fifth file is readable but never appears in the revision view.
-        populate(6001, blank=set(range(1, 6001)) - {5})
+    elif case in ("refused", "many-refused"):
+        many = case == "many-refused"
+        count = count if many else 6001
+        files = range(5, 134) if many else [5]
+        refused.update(f"onedrive:b!docs:{n}" for n in files)
+        populate(count, blank=set(range(1, count)) - set(files))
+        if many:
+            known["onedrive:b!docs:5"] = "old"
+            with pytest.raises(ValueError, match="invalid_page"):
+                sync()
         with pytest.raises(ValueError, match="invalid_page"):
             sync()
         sync()
-        assert set(known) == {"onedrive:b!docs:6001"}
+        assert f"onedrive:b!docs:{count}" in known
+        if many:
+            assert known["onedrive:b!docs:5"] == "old"
         sync()
-        assert [c for c in calls if isinstance(c, tuple)] == [("download", "5")]
+        assert [c for c in calls if isinstance(c, tuple)] == [("download", str(n)) for n in files]
     elif case == "changed":
         # The first run's pending documents all turn blank before commit.
         populate(count)

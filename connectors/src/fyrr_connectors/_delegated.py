@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterator
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
-from itertools import chain, count, islice
+from itertools import count, islice
 from typing import Self
 
 from . import _snapshot
@@ -152,25 +152,24 @@ class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
 # Two 16-byte stamps, a 12-byte digest of quarantined IDs and at most
 # one bit per file fit 100,000 entries in the 16 KiB cursor with Base85.
 _BLOCK = 8192
-_PREFIX = "files2:"
+_PREFIX = "files3:"
 _MAX_BLOCKS = (_snapshot.MAX_ENTRIES + _BLOCK - 1) // _BLOCK
-_MAX_HINTS = 128
+_NO_QUARANTINES = hashlib.blake2b(digest_size=12).digest()
 
 
-def _hint(stamp: str) -> bytes:
-    # Every file revision ends in its listing stamp. A hit only causes a read.
-    return bytes.fromhex(stamp[-16:])
+def _mask(bits: int) -> bytes:
+    return bits.to_bytes((bits.bit_length() + 7) // 8, "little")
 
 
 @dataclass(frozen=True)
 class _Proof:
     stamps: bytes = b""
     roots: bytes = b""
-    invalid: int = 0
+    kept: int = 0
+    readable: int = 0
 
     def encode(self) -> str:
-        mask = self.invalid.to_bytes((self.invalid.bit_length() + 7) // 8, "little")
-        return base64.b85encode(self.stamps + self.roots + mask).decode()
+        return base64.b85encode(self.stamps + self.roots + _mask(self.kept)).decode()
 
 
 def _decode(walk: str) -> list[_Proof]:
@@ -205,50 +204,59 @@ class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
         saved: list[_Proof],
         missing: set[str] | None = None,
         *,
-        retry: dict[bytes, None] | None = None,
-        readable: dict[bytes, None] | None = None,
+        resume: bool = False,
     ) -> Iterator[Upsert | tuple[Upsert, Callable[[], None]] | None]:
         docs = self._scan(seen)
+        settled: list[_Proof] = []
         for block in count():
+            stable = _Proof()
             group: Iterator[Document | File] = islice(docs, _BLOCK)
             digest = hashlib.blake2b(digest_size=16)
             roots = hashlib.blake2b(digest_size=12)
             reported: set[str] = set()
-            invalid = offset = size = 0
+            kept = readable = offset = size = 0
+            identified = True
             if block < len(saved) and saved[block].stamps:
                 proof = saved[block]
-                invalid = proof.invalid
-                # A request limit can cut a block short. Find the exact prefix
-                # of files without durable upserts before reusing any of it.
+                # Include every listed file, even if the writer has since
+                # published its revision or refused to embed its text.
                 buffered: list[File] = []
-                separate: list[File] = []
                 for doc in group:
                     size += 1
                     if not isinstance(doc, File):
-                        # Stream SharePoint pages without buffering their text.
                         if missing is None and (change := self._listed_change(doc, known, seen)):
                             yield change
                         continue
                     if missing is not None and doc.root_id not in missing:
                         continue
-                    if self._unchanged(doc, known):
-                        continue
-                    stamp = doc.stamp(self._fixed_readers, self.context.limits)
-                    if retry and _hint(stamp) in retry:
-                        # A writer-side refusal leaves no durable revision.
-                        # A hint can only force a read, never authorize a skip.
-                        separate.append(doc)
-                        continue
                     buffered.append(doc)
-                    if invalid & (1 << offset):
+                    bit = 1 << offset
+                    if (
+                        proof.roots != _NO_QUARANTINES
+                        and proof.kept & bit
+                        and not proof.readable & bit
+                    ):
                         reported.add(doc.root_id)
                         roots.update(doc.root_id.encode() + b"\0")
                     offset += 1
-                    digest.update(stamp.encode())
+                    digest.update(doc.stamp(self._fixed_readers, self.context.limits).encode())
                     if digest.digest() == proof.stamps:
-                        seen.difference_update(
-                            d.root_id for d in buffered if d.root_id not in reported
-                        )
+                        kept = proof.kept
+                        readable = kept if proof.roots == _NO_QUARANTINES else proof.readable
+                        if readable != (1 << offset) - 1:
+                            stable = proof
+                        identified = not kept or roots.digest() == proof.roots
+                        if not identified:
+                            reported.clear()
+                        for i, file in enumerate(buffered):
+                            if not kept & (1 << i):
+                                seen.remove(file.root_id)
+                            elif not resume and missing is None and file.root_id not in reported:
+                                # Retry refused text on the next walk. A missing
+                                # optional mask can cost a read, never a skip.
+                                change = self._listed_change(file, known, seen)
+                                if change and not change.source_revision.startswith("invalid:"):
+                                    yield change
                         break
                 else:
                     # An edit forces fresh reads. If the same roots are still
@@ -257,13 +265,10 @@ class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
                         reported.clear()
                     digest = hashlib.blake2b(digest_size=16)
                     roots = hashlib.blake2b(digest_size=12)
-                    invalid = offset = 0
+                    offset = 0
                     saved[block] = _Proof()
                     size -= len(buffered)
                     group = iter(buffered)
-                if separate:
-                    size -= len(separate)
-                    group = chain(separate, group)
             for doc in group:
                 size += 1
                 if missing is not None and doc.root_id not in missing:
@@ -273,33 +278,45 @@ class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
                     if change and missing is None:
                         yield change
                     continue
-                quarantined = (
-                    change and missing is None and change.source_revision.startswith("invalid:")
-                )
-                if change and missing is None and not quarantined:
-                    if readable is not None and len(readable) < _MAX_HINTS:
-                        readable[_hint(change.source_revision)] = None
-                    yield change
-                # A quarantine preserves the last good revision. Only a
-                # blank file can become a candidate for confirmed deletion.
-                if doc.root_id not in seen or quarantined:
-                    digest.update(doc.stamp(self._fixed_readers, self.context.limits).encode())
-                    if quarantined:
-                        invalid |= 1 << offset
+                # One bit distinguishes a blank from a retained document.
+                # Only a blank can become a candidate for confirmed deletion.
+                invalid = change and change.source_revision.startswith("invalid:")
+                if missing is None and doc.root_id in seen:
+                    kept |= 1 << offset
+                    if invalid:
                         roots.update(doc.root_id.encode() + b"\0")
-                    offset += 1
-                    if block >= len(saved):
-                        saved.extend([_Proof()] * (block + 1 - len(saved)))
-                    updated = _Proof(digest.digest(), roots.digest() if invalid else b"", invalid)
-                    if change and doc.root_id not in reported:
-                        yield change, partial(saved.__setitem__, block, updated)
                     else:
-                        saved[block] = updated
-                        yield None
+                        readable |= 1 << offset
+                if missing is not None and doc.root_id in seen:
+                    continue
+                if change:
+                    stamp = change.source_revision.partition(":")[2]
+                elif doc.root_id in seen:
+                    stamp = known[doc.root_id].partition(":")[2]
+                else:
+                    stamp = doc.stamp(self._fixed_readers, self.context.limits)
+                digest.update(stamp.encode())
+                offset += 1
+                if not change and doc.root_id in seen:
+                    continue
+                if block >= len(saved):
+                    saved.extend([_Proof()] * (block + 1 - len(saved)))
+                root_digest = roots.digest() if identified else bytes(12)
+                updated = _Proof(digest.digest(), root_digest if kept else b"", kept, readable)
+                if invalid or doc.root_id not in seen:
+                    stable = updated
+                if change and missing is None and (not invalid or doc.root_id not in reported):
+                    yield change, partial(saved.__setitem__, block, updated)
+                else:
+                    saved[block] = updated
+                    yield None
+            # A readable tail needs a checkpoint only during an interrupted
+            # walk. Its removal must not invalidate earlier blank files.
+            if stable.stamps:
+                settled.extend([_Proof()] * (block - len(settled)))
+                settled.append(stable)
             if size < _BLOCK:
-                del saved[block + 1 :]
-                while saved and not saved[-1].stamps:
-                    saved.pop()
+                saved[:] = settled
                 return
 
     def _confirm(
@@ -318,30 +335,35 @@ class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
             return
         first: list[_Proof] = []
         second: list[_Proof] = []
-        retry: dict[bytes, None] = {}
-        readable: dict[bytes, None] = {}
+        resume = False
+        complete = False
         if cursor and cursor.startswith(_PREFIX):
             try:
-                a, rest = cursor.removeprefix(_PREFIX).split(":", 1)
-                b, _, tail = rest.partition(":")
+                a, b, state, *masks = cursor.removeprefix(_PREFIX).split(":")
                 first, second = _decode(a), _decode(b)
-                raw = base64.b85decode(tail)
-                if len(raw) % 8 or len(raw) > 8 * _MAX_HINTS:
-                    raise ValueError
-                retry = dict.fromkeys(raw[i : i + 8] for i in range(0, len(raw), 8))
+                for i, mask in enumerate(masks):
+                    raw = base64.b85decode(mask)
+                    if i >= len(first) or len(raw) > _BLOCK // 8:
+                        raise ValueError
+                    first[i] = replace(first[i], readable=int.from_bytes(raw, "little"))
+                resume = state == "1"
             except ValueError:
                 first, second = [], []
 
         def checkpoint() -> str:
-            saved = _PREFIX + ":".join(
-                ",".join(p.encode() for p in walk) for walk in (first, second)
+            saved = (
+                _PREFIX
+                + ":".join(",".join(p.encode() for p in walk) for walk in (first, second))
+                + (":0" if complete else ":1")
             )
-            # Hints are optional. The two walks and quarantine mask take priority.
-            count = min(_MAX_HINTS, (MAX_CURSOR_BYTES - len(saved) - 1) // 10)
-            if (readable or retry) and count > 0:
-                hints = b"".join(islice(readable | retry, count))
-                return saved + ":" + base64.b85encode(hints).decode()
-            return saved
+            # The retained mask is sufficient to resume. In mixed blocks
+            # optional positions help distinguish quarantines from refusals.
+            masks = [
+                base64.b85encode(_mask(p.readable)).decode() if p.readable != p.kept else ""
+                for p in first
+            ]
+            extra = (":" + ":".join(masks)).rstrip(":")
+            return saved + extra if len(saved) + len(extra) <= MAX_CURSOR_BYTES else saved
 
         def save_progress() -> Iterator[ContentBatch]:
             if first or second or (cursor and cursor.startswith(_PREFIX)):
@@ -349,15 +371,20 @@ class DelegatedFiles(DelegatedSnapshot[SettingsT, ScopeT]):
                 if updated != cursor:
                     yield ContentBatch(changes=document_changes([]), cursor=updated)
 
+        def changes(
+            known: dict[str, str], seen: set[str]
+        ) -> Iterator[Upsert | tuple[Upsert, Callable[[], None]] | None]:
+            nonlocal complete
+            yield from self._blocks(known, seen, first, resume=resume)
+            complete = True
+
         def scan() -> Iterator[ContentBatch]:
             started = _snapshot.monotonic()
             known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
             seen: set[str] = set()
             batcher = ContentBatcher(self.context.limits)
             yield from _scan_batches(
-                self._batches(
-                    self._blocks(known, seen, first, retry=retry, readable=readable), batcher
-                ),
+                self._batches(changes(known, seen), batcher),
                 batcher,
                 cursor,
             )
