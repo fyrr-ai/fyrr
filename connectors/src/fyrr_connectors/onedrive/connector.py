@@ -25,6 +25,7 @@ from ..validate import MAX_CURSOR_BYTES, MAX_URI_BYTES, check_text
 from .config import GRAPH_ID, Scope, Settings, canonical_drive_id
 
 MAX_DEPTH = 100
+_ITEM_STATUSES = FileScan._item_statuses | {400, 413, 422, 451}
 _DOWNLOAD = re.compile(
     r"https://(?:(?:[a-zA-Z0-9-]+\.)+(?:sharepoint\.com|files\.1drv\.com)"
     r"|my\.microsoftpersonalcontent\.com)/[^#\\\s]+"
@@ -222,6 +223,14 @@ def _denied(error: ValueError) -> bool:
     return getattr(error, "status", None) in (403, 404) and not getattr(error, "transient", False)
 
 
+def _item_failure(error: ValueError) -> bool:
+    if getattr(error, "transient", False):
+        return False
+    return isinstance(error, ItemError) or (
+        str(error) == "http_failure" and getattr(error, "status", 0) in _ITEM_STATUSES
+    )
+
+
 def _download(
     api, path: str, scope: Scope, file: _File, limit: int, unavailable: Callable[[], None] | None
 ) -> bytes | None:
@@ -232,11 +241,7 @@ def _download(
             data = _fetch(api, f"{path}/content", file.size, limit)
         _confirm(api, path, scope, file)
     except ValueError as error:
-        if (
-            unavailable is not None
-            and getattr(error, "status", None) in (403, 404, 423, 451)
-            and not getattr(error, "transient", False)
-        ):
+        if unavailable is not None and _item_failure(error):
             unavailable()
             return None
         raise
@@ -246,7 +251,6 @@ def _download(
 class GraphFiles(
     GraphSnapshot[ScopeT], FileScan[TokenSettings, ScopeT], CheckpointedFiles[TokenSettings, ScopeT]
 ):
-    _item_statuses = FileScan._item_statuses | {400, 413, 422, 451}
     _scan_failures = CheckpointedFiles._scan_failures | {"onedrive_tree_limit"}
     _parents: dict[str, set[str]] | None = None
     _personal: dict[str, set[str]] | None = None
@@ -296,13 +300,6 @@ class GraphFiles(
         if saved != self._failed:
             yield ContentBatch(changes=document_changes([]), cursor=save(self._failed))
 
-    def _item_failure(self, error: ValueError) -> bool:
-        return isinstance(error, ItemError) or (
-            str(error) == "http_failure"
-            and getattr(error, "status", 0) in self._item_statuses
-            and not getattr(error, "transient", False)
-        )
-
     def _listed_change(self, doc, known, seen, *, listing=False) -> Upsert | None:
         root = doc.root_id
         prior = known.get(root, "")
@@ -329,7 +326,7 @@ class GraphFiles(
         try:
             change = self._document_change(doc)
         except ValueError as error:
-            if not isinstance(doc, File) or not self._item_failure(error):
+            if not isinstance(doc, File) or not _item_failure(error):
                 raise
             self._failure = error.with_traceback(None)
             change = self._document_change(replace(doc, read=lambda: None))
@@ -421,7 +418,7 @@ class GraphFiles(
         return grants
 
     def _check_primary(self, root: str) -> None:
-        # Check each denied file once, outside the profile's error handler
+        # Check each failed download once, outside the profile's error handler
         # and before the primary session closes. Legacy reads already ran.
         if self._primary_reads and root in self._primary_reads and root not in self._verified:
             self._verified.add(root)
@@ -429,13 +426,7 @@ class GraphFiles(
 
             def check(exc_type, *_):
                 if exc_type is None:
-                    try:
-                        read()
-                    except ValueError as error:
-                        if not self._item_failure(error):
-                            raise
-                        assert self._unavailable is not None
-                        self._unavailable(root)
+                    read()
 
             assert self._primary is not None
             self._primary.push(check)

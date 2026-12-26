@@ -248,8 +248,9 @@ excludes that reader only from the denied file or subfolder. The main account do
 not repeat that read.
 
 On [OneDrive](onedrive.md#read-a-tree-needs-v030) and
-[SharePoint](sharepoint.md#add-a-library-folder) (needs v0.3.0), if Graph denies
-a reader a file, the main account checks that file once per pass, even in a tree.
+[SharePoint](sharepoint.md#add-a-library-folder) (needs v0.3.0), if a reader's
+download fails for a single file, the main account checks that file once per
+pass, even in a tree.
 If the main account can read it, other readers who confirm the indexed version
 in both passes keep access. If the file is unavailable or changes during that
 check, nobody gets access to it until a later run confirms it in both passes.

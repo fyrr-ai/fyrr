@@ -138,6 +138,10 @@ def folder(request, monkeypatch):
             calls.append(("download", key))
             for entry in denied:
                 if isinstance(entry, tuple) and entry[0] == key:
+                    if entry[1] == "short":
+                        self.send_response_only(200)
+                        self.send_header("Connection", "close")
+                        return self.end_headers()
                     return self.send_json(entry[1], {}, {"Retry-After": "0"})
             if key in denied:
                 return self.send_json(400, {})
@@ -271,7 +275,7 @@ def test_graph_file_permissions(folder, nested, monkeypatch):
     normal = calls.copy()
     assert calls.count(("download", "2")) == 2
     items["1"]["eTag"] = "new"
-    for status in (423, 403, 404, 451):
+    for status in (302, 400, 403, 404, 409, 410, 412, 413, 416, 422, 423, 451, "short"):
         denied.add(("2", status))
         assert readable() == [False, False, True]
         assert len(next(api().members(None)).users) == 1
@@ -280,7 +284,14 @@ def test_graph_file_permissions(folder, nested, monkeypatch):
     assert readable() == [True, True, True] and calls == normal
 
     monkeypatch.setattr("time.sleep", lambda _: None)
-    for key, status in (("2", 401), ("2", 429), ("2", 503), ("folder", 403)):
+    for key, status in (
+        ("2", 401),
+        ("2", 429),
+        ("2", 500),
+        ("2", 502),
+        ("2", 503),
+        ("folder", 403),
+    ):
         denied.add((key, status))
         with pytest.raises(ValueError, match=r"http_failure|rate_limited|transient_failure"):
             readable()
