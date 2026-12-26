@@ -1,0 +1,30 @@
+{
+  "date": "2026-12-26",
+  "commit": "50025e8137ea6ee45e9331c2644c40d91701a3f0",
+  "hardware": "Linux x86-64, Intel Core i9-12900H, 20 logical CPUs, 31309 MiB RAM",
+  "build": "Full debug binary, writer.threads = 2, one writer job, default reader concurrency",
+  "storage": "Local file store, empty 1 GiB reader mirror, object store diagnostics enabled",
+  "documents": 60500,
+  "corpus": "Open keyword-only namespace. Decimal IDs from 0 through 60499. Text is 'Project ' plus the ID padded to five digits, a space and ten repetitions of 'project plan for the next release and progress report ', truncated to 512 ASCII bytes.",
+  "writes": [
+    {"upserted": 50000, "seconds": 10.984857000876218},
+    {"upserted": 10500, "seconds": 2.4648916111327708}
+  ],
+  "import_seconds": 13.449748612008989,
+  "method": "Sum of successive HTTP POST times from benchlib.Server.call. Start reader, aggregate with strong consistency, query 60499, wait three seconds. Read VmHWM with benchlib.peak_rss_mib and sum file lengths in each directory.",
+  "writer": {"peak_rss_mib": 330.4, "store_bytes": 17103599},
+  "reader": {"peak_rss_mib": 146.5, "mirror_bytes": 17080762, "count": 60500, "hit": "60499"},
+  "connector_method": "Separate runs with the in-process transports in connectors/tests, sync permissions, 100 items per page, no retries. Apply content, then read permissions, members and reconcile with fresh cursors. Count transport requests including discovery and authentication.",
+  "request_details": {
+    "slack": {"content_history": 300, "content_info": 600, "permissions_info": 900, "members_info": 600},
+    "github": {"app_authentication_per_read": 2},
+    "jira": {"issue_gets_per_read": 2000, "comment_gets_per_read": 2000, "excludes": "reconcile"},
+    "drive": {"exports": 10000, "file_permission_lists": 10000}
+  },
+  "requests": {
+    "slack": {"documents": 300, "content": 905, "permissions": 1209, "members": 906, "reconcile": 1510},
+    "github": {"documents": 200, "content": 2204, "permissions": 3206, "members": 1404, "reconcile": 1606},
+    "jira": {"documents": 1000, "content": 4051, "permissions": 4043, "members": 4043, "reconcile": 1045},
+    "drive": {"documents": 10000, "content": 10104, "permissions": 10105, "members": 2, "reconcile": 104}
+  }
+}
