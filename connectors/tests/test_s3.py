@@ -296,13 +296,27 @@ def test_mixed_files(s3):
     replies[GET] = (403, b"<Error><Code>AccessDenied</Code></Error>", {})
     first, _, failed, _ = run()["changes"]
     assert failed["sections"] == [{"text": "\0"}]
-    known = {first["root_id"]: first["source_revision"]}
-    replies[before] = (200, b" " * len(BODY), good[2])
     replies[after] = replies[GET]
-    batches = _fixed(settings, known, full=True).content(None)
-    *others, removed = [row for batch in batches for row in batch.changes.to_pylist()]
-    assert removed["op"] == "delete" and removed["root_id"] == first["root_id"]
-    assert len(others) == 3 and all(row["sections"][0]["text"] == "\0" for row in others)
+    for full, blank in ((True, b" " * len(BODY)), (False, b" "), (False, b"")):
+        known = {first["root_id"]: first["source_revision"]}
+        resized = page.replace(f"<Size>{len(BODY)}", f"<Size>{len(blank)}", 1)
+        replies[LIST] = (200, resized.encode(), {})
+        replies[before] = (200, blank, good[2])
+        batches = list(_fixed(settings, known, full=full).content(None))
+        *others, removed = [row for batch in batches for row in batch.changes.to_pylist()]
+        assert removed["op"] == "delete" and removed["root_id"] == first["root_id"]
+        assert len(others) == 3 and all(row["sections"][0]["text"] == "\0" for row in others)
+        calls.clear()
+        [again] = _fixed(settings, {}).content(batches[-1].cursor)
+        assert again.changes.to_pylist() == others
+        assert sum(path == before for path, _ in calls) == 1
+    replies[before] = replies[GET]
+    with pytest.raises(ValueError, match="http_failure"):
+        run()
+    replies[after] = good
+    calls.clear()
+    run()
+    assert [path for path, _ in calls] == [LIST, GET, after]
     for body in (b"", b"<Error><Code>InvalidAccessKeyId</Code></Error>"):
         replies[GET] = (403, body, {})
         with pytest.raises(ValueError, match="http_failure"):

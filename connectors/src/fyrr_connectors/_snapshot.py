@@ -333,9 +333,11 @@ class Snapshot(Connector[SettingsT, ScopeT]):
             return replace(change, permission_revision="fyrr:require-proof:v1")
         return change
 
-    def _readable(self, doc: Document) -> bool:
-        """Can this single-section snapshot document survive writer preparation?"""
+    def _readable(self, doc: Document | File) -> bool:
+        """Did the read yield blank text or a document that fits writer preparation?"""
         change = self._document_change(doc)
+        if change is None:
+            return True
         text = change.sections[0].text
         if text == "\0":
             return False
