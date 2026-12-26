@@ -4,6 +4,7 @@
 >
 > - **Reads** UTF-8 text files in directories on the writer's host, and
 >   [PDF and Office files](#pdf-and-office-files) if you turn them on.
+>   [Subtitles](#subtitles-needs-v030) are split by time.
 > - **Leaves out** symlinks inside the directories.
 > - **Needs** no credential and no extra. The writer must be able to read the directories.
 > - **Rights with `sync`** come from the file system, for
@@ -118,6 +119,26 @@ too while any of the directories is empty.
 
 With `permissions = "sync"`, a permissions run over an empty directory takes its documents
 from every reader until the files are back and the next permissions run is committed.
+
+## Subtitles (needs v0.3.0)
+
+Files that end in `.vtt` or `.srt` are read as WebVTT or SubRip subtitles, such as those
+from YouTube Studio or Whisper. Make sure that `include` matches them.
+
+- **Time:** the text is split into parts of about half a minute. Each part starts with the time
+  of its first subtitle, such as `[0:12:34]`, so that a result says when it was said.
+- **Speakers** that a WebVTT file names come before their words. Formatting tags are left out.
+- **Rolling captions** show a line again in the next subtitle. Such a line is kept once,
+  whatever tool wrote the file.
+- **A file without speech** stays out of the index, like an empty file.
+- **A file that cannot be read as subtitles** goes into
+  [quarantine](../architecture.md#terms), such as a `.vtt` file that does not start with
+  `WEBVTT`. Before v0.3.0, it was searchable as plain text. A file that is not UTF-8 goes into
+  quarantine as before; save it as UTF-8 to make it searchable.
+
+After the upgrade, the next sync publishes the subtitle files that are already in the index
+once more. With `permissions = "sync"`, run a permissions sync and commit to make the new
+revisions visible.
 
 ## PDF and Office files
 

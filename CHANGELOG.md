@@ -46,6 +46,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - Search hits and fetched records link to the [exact Slack message](docs/connectors/slack.md), including replies, in HTTP and structured or compact MCP (needs v0.3.0).
 - [Search hits](docs/mcp-tools.md) show `excerpt.head_only` when no query word matches and the record continues beyond the opening passage, so assistants know to call `fetch` (needs v0.3.0).
 - One [Slack source](docs/connectors/slack.md) can read 300 channels. `writer status --sources` shows how many still need their first read.
+- [Local files](docs/connectors/local-files.md#subtitles-needs-v030) sources read `.vtt` and `.srt` subtitles in parts of about half a minute, and a result says the time (needs v0.3.0). The first content sync after the upgrade publishes the subtitle files already in the index once more; UTF-8 files that are not valid subtitles were searchable as plain text and now go to quarantine. With `permissions = "sync"`, run a permissions sync and commit as well.
 - Release downloads include both HTTP clients and the connector SDK with SHA-256 checksums. See [client and SDK versions](docs/upgrades.md#client-and-sdk-versions).
 - Release downloads include MCP Registry and Docker MCP Catalog entries for [searching one local folder](docs/cli.md#fyrr-mcp) with Docker (needs v0.3.0).
 - [Uptime checkers](docs/operations.md#check-source-reads-with-an-uptime-checker) can use `GET /healthz` on the writer metrics listener to detect stalled source reads (needs v0.3.0).
