@@ -379,6 +379,18 @@ def test_graph_repeated_failure_keeps_missing_files(folder, flush, monkeypatch):
         bad["root_id"]
     }
 
+    # A new empty text file needs no download. Check the edited file
+    # before confirming either missing sibling, also on a resumed walk.
+    items["2"]["eTag"] = "edited"
+    items["4"] = dict(items["2"], id="4", name="empty.md", size=0)
+    denied.add("Bearer primary")
+    for _ in range(2):
+        rows = []
+        with pytest.raises(ValueError, match="http_failure"):
+            rows.extend(sync())
+        assert all(row["op"] != "delete" for row in rows)
+        assert ("download", "2") in calls and ("download", "4") not in calls
+
 
 @pytest.mark.parametrize("folder", ["onedrive", "sharepoint"], indirect=True)
 @pytest.mark.parametrize("case", ["facets", "names", "ignored"])

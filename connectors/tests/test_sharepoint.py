@@ -339,6 +339,15 @@ def test_tree_moves_and_profiles(graph, provider):
     views["synthetic"].clear()
     assert grants() == expected
 
+    views["alice"][CHILDREN] = 403
+    for response in ({path: 410}, {base + "/shared": dict(shared, eTag="changed")}):
+        views["synthetic"] = response
+        current = grants()
+        assert current == {**expected, "01ABC": set(), "shared": set()}
+        members = next(source().members(None)).users
+        assert {u.id.split(":")[-1] for u in members} == set().union(*current.values())
+    views["synthetic"].clear()
+
     library["folder_id"] = "folder"
     child["name"] = "Čtení 東京"
     files[sub]["value"].remove(nested)

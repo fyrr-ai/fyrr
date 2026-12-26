@@ -209,6 +209,10 @@ def _confirm(api, path: str, scope: Scope, file: _File) -> None:
 
 
 class _GraphFile(File):
+    @property
+    def empty_text_file(self) -> bool:
+        return self.size == 0 and self.title.lower().endswith((".txt", ".md"))
+
     def download(self, limit: int) -> bytes | None:
         # Even a file that cannot be downloaded needs its metadata confirmed.
         return self.read()
@@ -250,6 +254,7 @@ class GraphFiles(
     _failure: ValueError | None = None
     _accepted = False
     _resume: dict[str, str] | None = None
+    _empty_text: set[str] | None = None
 
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
         # Keep FileScan's failed stamps on every batch, including a partial
@@ -291,6 +296,13 @@ class GraphFiles(
         if saved != self._failed:
             yield ContentBatch(changes=document_changes([]), cursor=save(self._failed))
 
+    def _item_failure(self, error: ValueError) -> bool:
+        return isinstance(error, ItemError) or (
+            str(error) == "http_failure"
+            and getattr(error, "status", 0) in self._item_statuses
+            and not getattr(error, "transient", False)
+        )
+
     def _listed_change(self, doc, known, seen, *, listing=False) -> Upsert | None:
         root = doc.root_id
         prior = known.get(root, "")
@@ -307,10 +319,9 @@ class GraphFiles(
         if (
             not listing
             and not self.context.full
-            and isinstance(doc, File)
-            and doc.size == 0
+            and isinstance(doc, _GraphFile)
+            and doc.empty_text_file
             and root not in known
-            and doc.title.lower().endswith((".txt", ".md"))
         ):
             seen.remove(root)
             return None
@@ -318,14 +329,7 @@ class GraphFiles(
         try:
             change = self._document_change(doc)
         except ValueError as error:
-            if not isinstance(doc, File) or not (
-                isinstance(error, ItemError)
-                or (
-                    str(error) == "http_failure"
-                    and getattr(error, "status", 0) in self._item_statuses
-                    and not getattr(error, "transient", False)
-                )
-            ):
+            if not isinstance(doc, File) or not self._item_failure(error):
                 raise
             self._failure = error.with_traceback(None)
             change = self._document_change(replace(doc, read=lambda: None))
@@ -363,8 +367,10 @@ class GraphFiles(
         return change if change.source_revision != prior else None
 
     def _blocks(self, known, seen, saved, missing=None):
+        empty_text: set[str] = set()
         if missing is None:
             self._accepted, self._failure = False, None
+            self._empty_text = empty_text
         # A resumed prefix can contain the only readable file in the folder.
         self._resume = known if self._position else None
         for result in super()._blocks(known, seen, saved, missing):
@@ -379,7 +385,12 @@ class GraphFiles(
                     )
             yield result
         self._resume = None
-        if missing is None and seen and not self._accepted and not self._without_text():
+        self._empty_text = None
+        if missing is None and seen and not self._accepted:
+            # A checkpoint can prove blank text, but a zero-byte text file
+            # can enter the same checkpoint from its listing alone.
+            if self._without_text() > len(empty_text - seen):
+                return
             self._failure = self._failure or ValueError("no_readable_items")
             raise self._failure
 
@@ -418,7 +429,13 @@ class GraphFiles(
 
             def check(exc_type, *_):
                 if exc_type is None:
-                    read()
+                    try:
+                        read()
+                    except ValueError as error:
+                        if not self._item_failure(error):
+                            raise
+                        assert self._unavailable is not None
+                        self._unavailable(root)
 
             assert self._primary is not None
             self._primary.push(check)
@@ -548,6 +565,8 @@ class GraphFiles(
                     partial(self._unavailable, root) if self._unavailable else None,
                 ),
             )
+            if self._empty_text is not None and doc.empty_text_file:
+                self._empty_text.add(root)
             if (
                 self._resume
                 and (self._retry or not self._accepted)

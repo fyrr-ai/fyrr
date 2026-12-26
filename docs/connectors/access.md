@@ -238,14 +238,23 @@ The daily `reconcile` run checks the listing twice. S3 and Nextcloud read unchan
 indexed files once to find those that no longer contain text. Google Cloud Storage,
 Azure Blob Storage, SMB, Box, Dropbox, OneDrive and SharePoint libraries use
 the writer's revisions to skip unchanged files.
-When a personal download fails on one of these seven services, the main account
-checks the file once per pass. If it also fails, the run stops and published rights stay
-in place. A failure confined to one profile in both passes excludes only that reader.
-For trees in [SMB](smb.md#read-a-tree-needs-v030), [Box](box.md#scope),
-[Dropbox](dropbox.md#scope), [OneDrive](onedrive.md#read-a-tree-needs-v030)
-and [SharePoint](sharepoint.md#add-a-library-folder), an access denial for one
-profile excludes that reader only from the denied file or subfolder. The main
-account does not repeat that read.
+
+On Google Cloud Storage, Azure Blob Storage, SMB, Box and Dropbox, when a personal
+download fails, the main account checks the file once per pass. If it also fails,
+the run stops and published rights stay in place. A failure confined to one profile
+in both passes excludes only that reader. For trees in [SMB](smb.md#read-a-tree-needs-v030),
+[Box](box.md#scope) and [Dropbox](dropbox.md#scope), an access denial for one profile
+excludes that reader only from the denied file or subfolder. The main account does
+not repeat that read.
+
+On [OneDrive](onedrive.md#read-a-tree-needs-v030) and
+[SharePoint](sharepoint.md#add-a-library-folder) (needs v0.3.0), if Graph denies
+a reader a file, the main account checks that file once per pass, even in a tree.
+If the main account can read it, other readers who confirm the indexed version
+in both passes keep access. If the file is unavailable or changes during that
+check, nobody gets access to it until a later run confirms it in both passes.
+The run continues with the other files. A profile that cannot list a subfolder
+can still read files in other folders.
 
 For Google Cloud Storage, Azure Blob Storage, Box, Dropbox, OneDrive and SharePoint,
 each scan may make 10,000 requests, including listing pages, redirects and retries.
