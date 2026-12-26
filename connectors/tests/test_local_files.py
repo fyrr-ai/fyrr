@@ -631,6 +631,7 @@ def test_metadata_title_and_updated_at(tmp_path: Path) -> None:
     decomposed = unicodedata.normalize("NFD", "účtenka.txt")
     files = {
         decomposed: "Body.",
+        "\u0958लम.txt": "Body.",
         "fm_unquoted.md": "---\ntitle: Příliš žluťoučký kůň\n---\n# Ignored H1\nBody.\n",
         "fm_single.md": "---\ntitle: 'Alice''s Note: Part 1'\n---\nBody.\n",
         "fm_double.md": '---\ntitle: "Quoted \\"Title\\""\n...\nBody.\n',
@@ -716,9 +717,11 @@ def test_metadata_title_and_updated_at(tmp_path: Path) -> None:
     for name in ("same-title.md", "same_heading.md", "first line.md"):
         assert changes[name]["sections"] == [{"text": files[name]}]
     # A name with separate accents keeps its bytes in the ID, and the text is what people type.
-    assert decomposed != unicodedata.normalize("NFC", decomposed)
-    assert changes[decomposed]["sections"] == [{"text": "účtenka\n\nBody."}]
-    assert changes[decomposed]["metadata"]["title"] == "účtenka"
+    # Composition never makes a name longer or takes its letters apart.
+    assert decomposed != "účtenka.txt"
+    for name, shown in ((decomposed, "účtenka"), ("\u0958लम.txt", "\u0958लम")):
+        assert changes[name]["sections"] == [{"text": f"{shown}\n\nBody."}]
+        assert changes[name]["metadata"]["title"] == shown
     long_title = changes["long_fm.md"]["metadata"]["title"]
     assert len(long_title.encode("utf-8")) <= MAX_METADATA_VALUE_BYTES
     assert long_title == "ž" * (MAX_METADATA_VALUE_BYTES // 2)
