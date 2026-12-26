@@ -1,6 +1,7 @@
 name: fyrr
 image: "@IMAGE@"
 type: server
+longLived: true
 meta:
   category: search
   tags:

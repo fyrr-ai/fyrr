@@ -229,6 +229,8 @@ if ((IMAGES)); then
   ' server.json >"$DIR/server.json"
   image="$(jq -er '.packages[0].identifier' "$DIR/server.json")"
   sed -e "s|@IMAGE@|$image|" -e "s|@COMMIT@|$COMMIT|" docker/mcp-server.yaml.in >"$DIR/server.yaml"
+  # Docker's archived generator drops longLived, restarting indexing on every tool call.
+  jq -e -f docker/mcp-catalog.jq "$DIR/server.json" >"$DIR/catalog.yaml"
   docker image save "fyrr:$image_tag" | gzip >"$DIR/fyrr-image-$VERSION-$PLATFORM.tar.gz"
   docker image save "fyrr-reader:$image_tag" | gzip >"$DIR/fyrr-reader-image-$VERSION-$PLATFORM.tar.gz"
   image_row="images  pass  fyrr-image-$VERSION-$PLATFORM.tar.gz fyrr-reader-image-$VERSION-$PLATFORM.tar.gz ($(cat "$ROOT/target/images/sizes.txt" | tr '\n' ';'))"

@@ -641,12 +641,12 @@ With images, `scripts/release` writes two listings for the same full image.
 After GHCR has both architectures, the tag workflow submits `server.json`
 to the MCP Registry using GitHub OIDC. A registry failure leaves the release
 intact. Rerunning the job skips an identical listing.
-The Docker MCP Catalog entry `server.yaml` pins the source commit. To test it,
-place it under `servers/fyrr/` in a checkout of
-[Docker's catalog tools](https://github.com/docker/mcp-registry/blob/main/CONTRIBUTING.md).
-Generate the catalog, import it into Docker Desktop and try `search` and
-`fetch` on a test folder. The repository is archived. Confirm Docker's
-submission process before sending the entry.
+Use the release's `catalog.yaml` to test `search` and `fetch` in Docker Desktop.
+It keeps one container running so indexing can finish between calls.
+The submission file `server.yaml` pins the source commit.
+[Docker's archived generator](https://github.com/docker/mcp-registry/blob/main/CONTRIBUTING.md)
+drops `longLived`. Before submitting, confirm Docker's submission process
+and check that the generated catalog sets `registry.fyrr.longLived` to `true`.
 
 Each platform packages its full binary in a `fyrr` wheel for glibc 2.34 or
 newer, including when you pass `--no-packages`. The wheel takes its version

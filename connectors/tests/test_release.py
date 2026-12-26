@@ -3,6 +3,7 @@
 import base64
 import gzip
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -20,7 +21,9 @@ from fake_http import Serving
 
 WORKFLOW = Path(__file__).parents[2] / ".github/workflows/release.yml"
 STEP = WORKFLOW.read_text().split("      - name: Publish the release and images\n", 1)[1]
-PUBLICATION = textwrap.dedent(STEP.split("        run: |\n", 1)[1].split("\n  registries:", 1)[0])
+PUBLICATION = textwrap.dedent(
+    re.split(r"\n  \S", STEP.split("        run: |\n", 1)[1], maxsplit=1)[0]
+)
 PLATFORMS = {"linux-x86_64": "amd64", "linux-aarch64": "arm64"}
 MANIFEST = "".join(f"platform {platform} manifest-{platform}.txt\n" for platform in PLATFORMS)
 BOUNDARIES = r"""
@@ -383,6 +386,24 @@ def test_release_rebuild_keeps_the_last_complete_bundle(release_root, tmp_path):
         != before["fyrr_connectors-0.0.0-py3-none-any.whl"]
     )
     assert [path.name for path in out.iterdir()] == ["fyrr-1.2.3"]
+
+
+def test_docker_catalog_keeps_the_folder_index_alive_between_calls(release_root, tmp_path):
+    root, tools, binaries = release_root
+    shutil.copy(REPO / "server.json", root)
+    shutil.copytree(REPO / "docker", root / "docker")
+    for stub in (root / "scripts/images", tools / "docker"):
+        stub.write_text("#!/bin/sh\nexit 0\n")
+        stub.chmod(0o755)
+    (root / "target/images").mkdir()
+    (root / "target/images/sizes.txt").touch()
+    built = release(root, tools, binaries, tmp_path / "out", "--no-packages")
+    assert built.returncode == 0, built.stderr
+    files = verified(tmp_path / "out/fyrr-1.2.3")
+    server = json.loads(files["catalog.yaml"])["registry"]["fyrr"]
+    assert server["longLived"] is True
+    assert server["image"] == "ghcr.io/fyrr-ai/fyrr:1.2.3"
+    assert server["config"][0]["required"] == ["folder"]
 
 
 def test_image_free_release_skips_only_the_docker_preflight(release_root, tmp_path):

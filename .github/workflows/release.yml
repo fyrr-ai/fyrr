@@ -346,7 +346,7 @@ jobs:
           ensure_tool mcp-publisher 0
           gh release download "$TAG" --dir listing --pattern SHA256SUMS --pattern server.json
           cd listing
-          grep -Fxq "$(sha256sum server.json)" SHA256SUMS
+          grep -Fxq "$(sha256sum server.json)" SHA256SUMS || die "Checksum mismatch for server.json"
           "$TOOLS_DIR/mcp-publisher/mcp-publisher" validate server.json
 
       - name: Publish after both architectures are available on GHCR
