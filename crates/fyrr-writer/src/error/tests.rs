@@ -84,6 +84,7 @@ fn writer_error_wire_strings_and_admission_are_unchanged() {
         ("envelope_invalid", false),
         ("head_cas_failed", false),
         ("identity_generation_overflow", false),
+        ("jsonl_invalid_line", false),
         ("lease_epoch_overflow", false),
         ("lease_invalid", false),
         ("lease_lost", false),

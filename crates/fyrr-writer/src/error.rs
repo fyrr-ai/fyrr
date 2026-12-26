@@ -170,6 +170,7 @@ writer_errors! {
     EnvelopeInvalid => ("envelope_invalid", false),
     HeadCasFailed => ("head_cas_failed", false),
     IdentityGenerationOverflow => ("identity_generation_overflow", false),
+    JsonlInvalidLine => ("jsonl_invalid_line", false),
     LeaseEpochOverflow => ("lease_epoch_overflow", false),
     LeaseInvalid => ("lease_invalid", false),
     LeaseLost => ("lease_lost", false),
