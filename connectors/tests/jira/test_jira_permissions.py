@@ -178,6 +178,33 @@ def test_jira_project_is_emptied_without_failing_other_project(jira, jira_index,
     assert not old.readers and not old.containers
 
 
+@pytest.mark.parametrize("scope", [{"projects": [1, 2]}, {"jql": "status != Closed"}])
+@pytest.mark.parametrize("change", ["team_managed", "public_browse"])
+def test_jira_moved_issue_loses_direct_readers_before_content(jira, jira_index, scope, change):
+    jira_index.mode = "sync"
+    jira_index.scope = scope
+    jira.project(2)
+    jira.user("U002")
+    jira.browse(1, {"type": "reporter"})
+    jira.browse(2, {"type": "assignee"})
+    for identity in (101, 202, 303):
+        jira.issue(identity, assignee=jira.users["U002"])
+    jira_index.sync()
+    jira.edit(303, project={"id": "2"})
+    jira.clock += 901
+    first, cursor = readers(jira_index)
+    root = f"jira:{jira.cloud}:issue:303"
+    assert any(t.endswith(":U002") for t in first[root].readers)
+    if change == "team_managed":
+        jira.projects[2]["simplified"] = True
+    else:
+        jira.browse(2, {"type": "public"})
+    jira.clock += 901
+    latest, cursor = readers(jira_index, cursor)
+    assert not latest[root].readers and not latest[root].containers
+    assert json.loads(cursor)["skipped_projects"][change] == 1
+
+
 def test_jira_permission_rotation_does_not_mask_membership_revocation(jira, jira_index):
     jira_index.mode = "sync"
     jira.user("U002")

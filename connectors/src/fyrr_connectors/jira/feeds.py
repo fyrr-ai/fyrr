@@ -43,12 +43,23 @@ class Cursor:
     holder_types: str = ""
     #: The last issue the unfinished pass handed over; 0, and not written, when there is none.
     position: int = 0
+    #: Projects seen in scope since the full read. An empty reason means supported.
+    projects: dict[int, str] = field(default_factory=dict)
 
     def encode(self, skipped=None):
-        body = {key: value for key, value in self.__dict__.items() if value or key != "position"}
+        body = {
+            key: value
+            for key, value in self.__dict__.items()
+            if value or key not in ("position", "projects")
+        }
         if skipped:
             body["skipped_projects"] = skipped
         value = json.dumps(body, sort_keys=True, separators=(",", ":"))
+        if len(value.encode()) > MAX_CURSOR_BYTES and body.pop("projects", None):
+            # A large JQL selection can exceed the cursor. Keep the counts and
+            # rediscover the selection on the next read.
+            body["full"] = 0
+            value = json.dumps(body, sort_keys=True, separators=(",", ":"))
         if len(value.encode()) > MAX_CURSOR_BYTES:
             raise ValueError("jira_cursor_limit")
         return value
@@ -66,6 +77,17 @@ class Cursor:
             raise ValueError("jira_cursor_invalid") from None
         if isinstance(body, dict):
             body.setdefault("position", 0)
+            projects = body.setdefault("projects", {})
+            if not isinstance(projects, dict) or any(
+                not k.isascii()
+                or not k.isdecimal()
+                or len(k) > 18
+                or k.startswith("0")
+                or v not in ("", "team_managed", "service", "public_browse")
+                for k, v in projects.items()
+            ):
+                raise ValueError("jira_cursor_invalid")
+            body["projects"] = {int(k): v for k, v in projects.items()}
             # Counts describe the last read. Never use them to decide what to read.
             body.pop("skipped_projects", None)
         if (

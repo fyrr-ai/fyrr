@@ -177,7 +177,9 @@ when you commit. A temporary error still fails the read and leaves the last righ
 Each run reports the projects it skipped under `skipped_projects`, counted once per
 project by reason (`team_managed`, `service`, `public_browse`). `writer status` shows
 the counts from the last permissions and members reads. Add `--sources` for content.
-An incremental read counts only projects it checks.
+Incremental reads update the counts from the last full read. A skipped project
+that becomes supported again is picked up on the next full read, normally within
+12 hours. Use `--full` to read it sooner.
 
 If a complete read skips every project, it reports `configuration_error: true`.
 **Commit the result** to remove the old readers. Check `projects` or `jql`. To index a
@@ -224,4 +226,4 @@ A sync [names the error](README.md#when-a-connector-fails) after `provider_failu
 | `jira_project_changed_during_read`, `jira_policy_catalog_changed` | Somebody changed the project or its rights during the run. The next run reads them again |
 | `jira_listing_membership_unproven` | An issue changed while the listing checked it. Nothing was deleted, and the next listing tries again |
 | `jira_published_visibility_stale` | The restrictions of comments changed. Sync the content and commit, then the permissions run works again |
-| `jira_cursor_invalid` | You went back to an older fyrr during an unfinished sync. Run `fyrr writer sync jira-eng --kind content --full` |
+| `jira_cursor_invalid` | After a downgrade to 0.2.1, the older connector may reject a newer cursor. Run `writer sync` with `--full` for each affected kind (content, permissions or members) |

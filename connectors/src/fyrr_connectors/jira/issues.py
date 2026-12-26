@@ -72,6 +72,7 @@ def canonical(connector: Jira, identity, queued_project=None):
     # Several issues are read at once: one of the readers reads their project.
     project = number(before["fields"]["project"]["id"])
     with connector.lock:
+        connector.in_scope.add(project)
         if connector._project(project, known=identity in connector.ids, browse=True) is None:
             return None, ()
     comments = Comment.read(connector.client, identity, connector.scope.skip_comment_authors)

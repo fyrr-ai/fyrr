@@ -123,20 +123,52 @@ def test_jira_sync_skips_a_changed_project_but_fixed_keeps_it(jira, jira_index, 
 
 def test_jira_jql_skips_projects_only_after_a_successful_read(jira, jira_index):
     jira_index.mode = "sync"
-    jira_index.scope = {"jql": "project in (1, 2)"}
+    jira_index.scope = {"jql": "status != Closed"}
     jira.project(2, simplified=True)
+    jira.project(3)
+    jira.browse(3, {"type": "anyone"})
     jira.issue(101)
     jira.issue(102, project=2)
     jira.issue(103, project=2)
+    jira.issue(104, project=3)
     jira.fail("/project/1", 503, times=6)
     with pytest.raises(ApiError):
         next(jira_index.run("permissions"))
     assert list(jira_index.sync()) == [f"jira:{jira.cloud}:issue:101"]
     assert jira_index.listing() == set(jira_index.published)
-    for kind in ("permissions", "members"):
-        batch = list(jira_index.run(kind))[-1]
-        skipped = json.loads(batch.cursor)["skipped_projects"]
-        assert skipped["team_managed"] == 1 and not skipped["configuration_error"]
+    cursors = dict.fromkeys(("content", "permissions", "members"))
+    for step in range(5):
+        if step == 3:
+            jira.projects[1]["simplified"] = True
+        for kind, cursor in cursors.items():
+            batch = list(jira_index.run(kind, cursor))[-1]
+            cursors[kind] = batch.cursor
+            assert json.loads(batch.cursor)["skipped_projects"] == {
+                "team_managed": 1 + (step >= 3),
+                "service": 0,
+                "public_browse": 1,
+                "configuration_error": step >= 3,
+            }
+        jira.clock += 901
+
+
+@pytest.mark.parametrize("kind", ["permissions", "members", "content"])
+def test_jira_skipped_scope_counts_only_current_projects(jira, jira_index, kind):
+    jira_index.mode = "sync"
+    jira.issue(101)
+    jira_index.sync()
+    jira.project(2, simplified=True)
+    jira.edit(101, project={"id": "2"}, labels=["production"])
+    if kind == "content":
+        jira.project(9)
+        jira.browse(9, {"type": "public"})
+        jira_index.scope = {"projects": [2, 9], "labels": ["production"]}
+    else:
+        jira_index.scope = {"jql": "project = 2"}
+    batch = list(jira_index.run(kind))[-1]
+    skipped = json.loads(batch.cursor)["skipped_projects"]
+    assert skipped["public_browse"] == int(kind == "content")
+    assert skipped["team_managed"] == 1 and skipped["configuration_error"]
 
 
 def test_jira_fixed_all_kinds_make_no_acl_reads(jira, jira_index):
