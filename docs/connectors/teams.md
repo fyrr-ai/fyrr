@@ -30,6 +30,7 @@ id = "teams-ops"
 type = "teams"
 permissions = "fixed"
 readers = ["grp:ops"]
+intervals.content = "1d"
 
 [sources.settings]
 access_token = { env = "FYRR_TEAMS_TOKEN" }
@@ -42,6 +43,21 @@ channel_id = "19:abc@thread.tacv2"
 - With `fixed`, check a private or shared channel first: everybody in `readers` finds its
   whole history.
 - Replace a pasted token before it expires and restart the writer.
+
+### How often to check for changes
+
+[Microsoft's Teams API polling rule](https://learn.microsoft.com/en-us/graph/api/resources/teams-api-overview#polling-requirements)
+says, “If your app polls to see whether a resource has changed, you can only do that once per day.”
+
+The example changes the default content interval from `15m` to `1d`. The daily
+`reconcile` run also reads channel messages.
+
+With `permissions = "sync"`, both `intervals.permissions` and `intervals.members`
+schedule [additional reads](access.md#what-a-run-costs) of messages and channel membership.
+If you check daily, someone who leaves the channel can still find its messages in fyrr
+for up to a day before the next check. The change then needs a commit and a
+[reader version check](../security.md#revocation). Before enabling `sync`, decide whether
+a daily check meets your access requirements.
 
 ### Automatic renewal (needs v0.3.0)
 
