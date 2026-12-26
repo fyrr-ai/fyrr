@@ -653,7 +653,7 @@ fn status_table(report: &serde_json::Value) -> String {
             .max(6);
         let _ = writeln!(
             table,
-            "\n{:<width$}  {:<20}  {:>9}  {:>5}  {:>8}  SKIPPED BY REASON",
+            "\n{:<width$}  {:<20}  {:>9}  {:>5}  {:>8}  QUARANTINE BY REASON",
             "SOURCE", "LAST READ (UTC)", "AGE (s)", "DOCS", "UNLINKED"
         );
         for (id, row) in sources {
@@ -688,6 +688,9 @@ fn status_table(report: &serde_json::Value) -> String {
                 "{id:<width$}  {at:<20}  {age:>9}  {:>5}  {accounts:>8}  {skipped}{gap}",
                 row["documents"].to_string()
             );
+            if let Some(count) = row["without_text"].as_u64() {
+                let _ = writeln!(table, "  {id} content: {count} without text");
+            }
             if let Some(skipped) = projects(row) {
                 let _ = writeln!(table, "  {id} content: {skipped}");
             }

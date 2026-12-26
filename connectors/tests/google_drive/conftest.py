@@ -44,6 +44,7 @@ class Index:
     cursor: str | None = None
     permission_cursor: str | None = None
     permission_batches: int = 0
+    without_text: int = 0
     batches: list[dict[str, dict[str, Any]]] = field(default_factory=list)
     lookup: bool = True
     limits: dict[str, int] = field(default_factory=lambda: dict(LIMITS))
@@ -75,7 +76,9 @@ class Index:
         connector = runtime.open_connector(
             source, bundled.google_drive(), view if self.lookup else None
         )
-        return connector.run(kind, cursor)
+        yield from connector.run(kind, cursor)
+        if kind == "content":
+            self.without_text = connector._without_text()
 
     def sync(self, permissions: str = "fixed", **scope: Any) -> dict[str, dict[str, Any]]:
         """Run a content sync, apply every batch as it is acknowledged and

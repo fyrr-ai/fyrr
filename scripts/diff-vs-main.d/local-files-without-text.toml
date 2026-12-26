@@ -1,0 +1,33 @@
+# The count must not turn a deletion into quarantine or cost an extra request.
+storage = ["local"]
+
+[fixture]
+documents = 2
+publish = true
+
+[[step]]
+name = "empty replacement"
+files = { "sources/0.txt" = "" }
+run = ["writer", "sync", "allowed", "--kind", "content"]
+want = 0
+
+[[step]]
+name = "publish the deletion"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "no content changes"
+run = ["writer", "sync", "allowed", "--kind", "content"]
+want = 0
+
+[[step]]
+name = "idle commit"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[expect]]
+match = '^(empty replacement|no content changes) \| report\[0\]: (.*"users": 0)(.*"users": 0)(.*) -> \2, "without_text": 1\3, "without_text": 1\4$'
+why = "The content statistics, both at the top level and under kinds, include the blank file."

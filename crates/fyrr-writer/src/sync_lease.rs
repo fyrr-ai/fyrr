@@ -517,6 +517,7 @@ pub fn initial_cursor(config: &Config, source: &str, kind: SyncKind) -> CursorSt
         lease: None,
         last: None,
         last_complete_listing: None,
+        without_text: None,
         completed_generation: 0,
     }
 }

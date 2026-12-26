@@ -630,7 +630,11 @@ def test_uploaded_documents_only_when_selected(drive: FakeDrive):
     assert index.listing(extensions=types) == sorted(changes)
 
     drive.put("word", word(""), owner=ALICE, mime=MIME_TYPES["docx"], name="Still named")
+    drive.put("scan", pdf(scan=True), owner=ALICE, mime=MIME_TYPES["pdf"])
     assert index.sync(extensions=types)["word"]["op"] == "delete"
+    assert index.without_text == 2
+    assert not index.sync(extensions=types)
+    assert index.without_text == 0
 
     drive.after(
         lambda path, params: path.endswith("/manual") and params.get("alt") == "media",

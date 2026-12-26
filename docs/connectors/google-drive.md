@@ -114,6 +114,12 @@ Each file is one document. Its ID is the Drive file ID.
   what is read.
 - **The file's name** can be searched too. A file without any text is not published.
 
+**Sync counts (needs v0.3.0).** A complete listing reports how many files in scope
+it [found](../cli.md#sync-sources). **Without text** counts files that yielded only
+whitespace or no text on the last content read. A changes-only read counts
+only files it checked. The next commit removes any old
+text. For a scan, add a text layer with OCR, then sync and commit again.
+
 ### When changes arrive
 
 | What changed | When fyrr follows |

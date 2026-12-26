@@ -73,6 +73,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [Jira](docs/connectors/jira.md#permissions) with `permissions = "sync"` skips team-managed, service and publicly browsable projects. Each run and `writer status` show counts by reason (needs v0.3.0).
 - `writer status` shows a table on terminals and keeps JSON for pipes and `--json`. Use `--sources` for content read times, published document counts, skipped entries and unlinked account counts.
 - [`writer sync`](docs/cli.md#sync-sources) summarizes each source on a terminal and keeps JSON for pipes and `--json`. Only a complete listing gives a total.
+- `writer sync` and `writer status --sources` count files without text, including scanned PDFs that need OCR.
 - `writer sync` and `reader search` suggest fixes for first-run errors, and `writer sync` names a local source whose file patterns match nothing.
 - The documentation says [which `dense_weight` to choose](docs/tuning.md#which-weight-to-choose) for questions in one language or in several.
 - `writer sync` distinguishes missing folders from denied access and suggests fixes for authentication, permission and rate-limit failures. Install the matching `fyrr-connectors` wheel with the writer.

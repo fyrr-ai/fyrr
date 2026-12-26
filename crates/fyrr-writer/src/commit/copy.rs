@@ -1099,6 +1099,7 @@ async fn write_cursors(
         };
         state.updated_at = chrono::DateTime::UNIX_EPOCH;
         state.last_complete_listing = None;
+        state.without_text = None;
         // No members are applied in the copy: its first read replaces none.
         if state.kind == SyncKind::Members {
             state.completed_generation = state.rejection_generation;
@@ -1479,6 +1480,7 @@ mod tests {
             }),
             last: None,
             last_complete_listing: None,
+            without_text: None,
             completed_generation: 5,
         };
         let specs = [

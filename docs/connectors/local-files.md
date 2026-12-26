@@ -156,6 +156,11 @@ revisions visible.
 To take these files out of the index again, exclude them. If you only turn the setting
 off, the connector tries to read them as text.
 
+**Sync counts (needs v0.3.0).** A complete listing reports how many files in scope
+it [found](../cli.md#sync-sources). **Without text** counts files that yielded only
+whitespace or no text on the last content read. The next commit removes any old
+text. For a scan, add a text layer with OCR, then sync and commit again.
+
 ## Limits
 
 - **A file that is not UTF-8,** or is over `writer.document_max_bytes`, goes into

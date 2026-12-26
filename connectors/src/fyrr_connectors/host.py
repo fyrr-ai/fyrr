@@ -47,6 +47,8 @@ The host sends ``ready`` first; the worker then sends one request at a time:
 ``run``
     ``started``. The worker then sends ``next`` once per batch and gets a
     batch (``H``, or ``B`` and ``A``), ``done``, ``failed`` or ``oversize``.
+    On completion, ``without_text`` counts blank files in a content read or
+    blank IDs left out of reconciliation. A run can finish without a batch.
     ``failed`` always has a closed ``cause`` and includes ``code`` only for
     errors listed in `runtime.FAILURE_CODES`. A JSON Lines error appends its line number.
     While a ``next`` runs, the provider may call back: the host sends
@@ -79,7 +81,7 @@ from .config import ConfigError
 from .jsonl import InvalidLine
 
 #: Bumped when the frame layout or the messages change incompatibly.
-PROTOCOL_VERSION = 3
+PROTOCOL_VERSION = 4
 
 JSON, DOCUMENT, HEADER, BATCH, ROWS = b"J", b"R", b"H", b"B", b"A"
 _FRAME = struct.Struct(">cI")
@@ -336,7 +338,7 @@ class Host:
 
     def __init__(self, connection: Connection) -> None:
         self._connection = connection
-        self._run: Generator[tuple[str, Any]] | None = None
+        self._run: Generator[tuple[str, Any], None, int] | None = None
         self._callbacks: _Callbacks | None = None
         self._max_bytes = 0
         self._requests = 0
@@ -437,9 +439,9 @@ class Host:
         try:
             header, rows = next(self._run)
             frame = None if rows is None else _rows_frame(rows, self._max_bytes)
-        except StopIteration:
+        except StopIteration as done:
             self._run = None
-            connection.send_json({"t": "done"})
+            connection.send_json({"t": "done", "without_text": done.value})
             return
         except ProtocolError:
             raise

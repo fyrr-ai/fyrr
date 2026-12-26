@@ -349,7 +349,9 @@ enum Message {
     },
     EnvironmentSet,
     Started,
-    Done,
+    Done {
+        without_text: Option<u64>,
+    },
     Failed {
         /// [`provider_failure`] checks the code and any line number.
         #[serde(default)]
@@ -508,7 +510,8 @@ impl Host {
     async fn handshake(&mut self) -> Result<(), StartError> {
         match self.read_message().await {
             Ok(Message::Ready {
-                protocol: PROTOCOL_VERSION,
+                // Protocol 4 adds an optional count to the final message.
+                protocol: 3 | PROTOCOL_VERSION,
                 ..
             }) => {
                 self.supports_check = true;
@@ -637,7 +640,10 @@ impl Host {
         }))
         .await?;
         match self.read_message().await? {
-            Message::Started => Ok(Run { host: self }),
+            Message::Started => Ok(Run {
+                host: self,
+                without_text: None,
+            }),
             Message::Failed { code, cause } => Err(provider_failure(code, cause)),
             _ => Err(self.out_of_step()),
         }
@@ -754,6 +760,7 @@ impl Drop for Host {
 #[derive(Debug)]
 pub(super) struct Run<'h> {
     host: &'h mut Host,
+    pub(super) without_text: Option<u64>,
 }
 
 impl Run<'_> {
@@ -818,7 +825,10 @@ impl Run<'_> {
                 return Err(host.out_of_step());
             };
             match message {
-                Message::Done => return Ok(None),
+                Message::Done { without_text } => {
+                    self.without_text = without_text.filter(|n| *n > 0);
+                    return Ok(None);
+                }
                 Message::Failed { code, cause } => return Err(provider_failure(code, cause)),
                 Message::Oversize => return Err(Failure::Batch),
                 Message::LookupRevisions { roots } => {

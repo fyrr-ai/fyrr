@@ -216,6 +216,10 @@ class Connector(Generic[SettingsT, ScopeT]):
     def __init__(self, context: SourceContext[SettingsT, ScopeT]) -> None:
         self.context = context
 
+    def _without_text(self) -> int:
+        """Files without text in this content read or omitted from its listing."""
+        return 0
+
     def _check(self) -> Iterator[int]:
         """Cumulative counts of verified scope entries, without reading content."""
         raise NotImplementedError

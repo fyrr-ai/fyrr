@@ -2115,9 +2115,29 @@ fn tools_sync_summarizes_each_source_only_on_a_terminal() {
     let (config, root) = setup_sized(Backend::Local, 0);
     let sources = root.join("sources");
     std::fs::write(sources.join("tajná poznámka.md"), "private text").unwrap();
-    std::fs::write(sources.join("empty.txt"), "").unwrap();
-    std::fs::write(sources.join("invalid.txt"), [0xff]).unwrap();
-    let text = common::without_embedding(&std::fs::read_to_string(&config).unwrap());
+    let scanned = sources.join("scan.pdf");
+    let readable = sources.join("manual.pdf");
+    let output = Command::new(common::repo().join("connectors/.venv/bin/python"))
+        .current_dir(common::repo().join("connectors/tests"))
+        .args([
+            "-c",
+            r#"
+from documents import pdf
+from pathlib import Path
+import sys
+Path(sys.argv[1]).write_bytes(pdf(scan=True))
+Path(sys.argv[2]).write_bytes(pdf())
+"#,
+        ])
+        .arg(&scanned)
+        .arg(&readable)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", report(&output));
+    let text = common::without_embedding(&std::fs::read_to_string(&config).unwrap()).replace(
+        "[sources.scope]",
+        "[sources.scope]\ninclude_documents = true",
+    );
     std::fs::write(&config, text).unwrap();
     success(&config, &["writer", "namespace", "create"]);
 
@@ -2130,7 +2150,7 @@ fn tools_sync_summarizes_each_source_only_on_a_terminal() {
             .arg(common::binary())
             .arg("--config")
             .arg(&config)
-            .args(["writer", "sync"])
+            .arg("writer")
             .args(args)
             .env("VIRTUAL_ENV", common::repo().join("connectors/.venv"))
             .output()
@@ -2144,34 +2164,56 @@ fn tools_sync_summarizes_each_source_only_on_a_terminal() {
             .map(str::to_owned)
             .collect::<Vec<_>>()
     };
-    let mut lines = terminal(&[]);
+    let mut lines = terminal(&["sync"]);
     lines.sort();
     assert_eq!(
         lines,
         [
-            "allowed: 3 found, 2 new or updated, 1 quarantined.",
-            "denied: 3 found, 2 new or updated, 1 quarantined.",
+            "allowed: 3 found, 2 new or updated, 1 without text, 0 quarantined.",
+            "denied: 3 found, 2 new or updated, 1 without text, 0 quarantined.",
         ]
     );
+    success(&config, &["writer", "commit"]);
+    let status = || success(&config, &["writer", "status", "--sources"]);
+    assert_eq!(status()["sources"]["allowed"]["documents"], 2);
+    let unchanged = success(&config, &["writer", "sync", "allowed", "--kind", "content"]);
+    assert_eq!(unchanged["stats"]["batches"], 0);
+    assert_eq!(unchanged["stats"]["without_text"], 1);
+    std::fs::copy(scanned, readable).unwrap();
+    std::fs::write(sources.join("invalid.txt"), [0xff]).unwrap();
     assert_eq!(
-        terminal(&["allowed", "--kind", "content"]),
-        ["allowed: 1 new or updated, 1 quarantined."]
+        terminal(&["sync", "allowed", "--kind", "content"]),
+        ["allowed: 1 new or updated, 1 marked for deletion, 2 without text, 1 quarantined."]
     );
+    success(&config, &["writer", "commit"]);
+    let published = status();
+    let row = &published["sources"]["allowed"];
+    assert_eq!(row["documents"], 1);
+    assert_eq!(row["without_text"], 2);
+    let table = terminal(&["status", "--sources"]).join("\n");
+    assert!(table.contains("allowed content: 2 without text"), "{table}");
     let piped = success(
         &config,
         &["writer", "sync", "allowed", "--kind", "content", "--full"],
     );
-    let forced = terminal(&["allowed", "--kind", "content", "--full", "--json"]);
+    let forced = terminal(&["sync", "allowed", "--kind", "content", "--full", "--json"]);
     assert_eq!(forced.len(), 1);
     assert_eq!(serde_json::from_str::<Value>(&forced[0]).unwrap(), piped);
+    assert_eq!(piped["stats"]["without_text"], 2);
     for marker in [
         "tajná",
         "private text",
-        "empty.txt",
+        "scan.pdf",
+        "manual.pdf",
+        "Document number",
         "invalid.txt",
+        "/sources/",
+        "tajn%C3%A1",
         sources.to_str().unwrap(),
     ] {
         assert!(!forced[0].contains(marker));
+        assert!(!published.to_string().contains(marker));
+        assert!(!table.contains(marker));
     }
 }
 

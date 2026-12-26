@@ -102,6 +102,11 @@ indexed files (needs v0.3.0). It still reads published pages on every run.
 The first run after upgrade reads every file once more. With `permissions = "sync"`,
 run permissions sync after the content commit to restore access.
 
+**Sync counts (needs v0.3.0).** A complete listing reports how many pages and library files
+it [found](../cli.md#sync-sources). **Without text** counts files that yielded only
+whitespace or no text on the last content read. The next commit removes any old
+text. For a scan, add a text layer with OCR, then sync and commit again.
+
 ## Limits
 
 Each page takes one request. A file download with a redirect and a version check

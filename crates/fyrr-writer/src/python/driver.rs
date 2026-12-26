@@ -124,5 +124,14 @@ pub(super) async fn drive_provider<E: Copy>(
         drop(rows);
         on_batch(batch, &mut checker.stats).await?;
     }
+    if request.kind == SyncKind::Content {
+        checker.stats.without_text = run.without_text;
+    } else if request.kind == SyncKind::Reconcile
+        && let Some(count) = run.without_text
+        && let Some(total) = &mut checker.stats.listing_from_start
+    {
+        // Blank files can be absent from the IDs used to reconcile deletions.
+        *total = total.checked_add(count).ok_or(errors.batch)?;
+    }
     Ok(())
 }

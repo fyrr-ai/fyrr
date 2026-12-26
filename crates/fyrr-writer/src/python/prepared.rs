@@ -298,6 +298,9 @@ impl Preparation<'_> {
         // A completed read, even one that found nothing, moves the schedule and
         // is the record of the source's last read.
         state.updated_at = fyrr_core::clock::now();
+        if kind == SyncKind::Content {
+            state.without_text = stats.without_text;
+        }
         if kind == SyncKind::Reconcile && stats.listing_complete {
             state.last_complete_listing = Some(state.updated_at);
         }

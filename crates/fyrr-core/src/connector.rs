@@ -364,6 +364,11 @@ pub struct CursorState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     pub last_complete_listing: Option<DateTime<Utc>>,
+    /// Like last_complete_listing, a monitoring hint outside the cursor contract.
+    /// Blank files in the last completed content read, when nonzero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub without_text: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<crate::publication::Lease>,
     /// The newest envelope this cursor confirmed. Only the envelopes that
