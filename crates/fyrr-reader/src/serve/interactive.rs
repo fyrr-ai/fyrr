@@ -3,8 +3,7 @@ use super::*;
 use crate::cli::{line, title};
 use fyrr_core::mcp::{OutputMode, SearchOutput};
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcgetwinsize, tcsetattr};
-use std::io::{IsTerminal, Read, Write, stderr, stdin, stdout};
-use std::os::fd::{AsFd, OwnedFd};
+use std::io::{Read, Write, stdin, stdout};
 
 /// Lines above the hits: the query, the time and an empty one below each.
 const HEADER: usize = 4;
@@ -12,21 +11,13 @@ const HEADER: usize = 4;
 /// The terminal's second screen in raw mode, until dropped.
 struct Screen {
     cooked: Termios,
-    stderr: OwnedFd,
 }
 
 impl Screen {
     fn open() -> std::io::Result<Self> {
-        let cooked = tcgetattr(stdin())?;
         let screen = Self {
-            stderr: stderr().as_fd().try_clone_to_owned()?,
-            cooked,
+            cooked: tcgetattr(stdin())?,
         };
-        // Operator events would write over the hits.
-        if stderr().is_terminal() {
-            let null = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
-            rustix::stdio::dup2_stderr(null)?;
-        }
         let mut raw = screen.cooked.clone();
         raw.make_raw();
         tcsetattr(stdin(), OptionalActions::Now, &raw)?;
@@ -50,7 +41,6 @@ impl Drop for Screen {
         let _ = out.write_all(b"\x1b[?7h\x1b[?1049l");
         let _ = out.flush();
         let _ = tcsetattr(stdin(), OptionalActions::Now, &self.cooked);
-        let _ = rustix::stdio::dup2_stderr(&self.stderr);
     }
 }
 

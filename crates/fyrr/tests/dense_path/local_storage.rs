@@ -29,6 +29,7 @@ fn on_terminal(config: &Path, args: &[&str], keys: &[(&str, &str)]) -> String {
         .env("FYRR", fyrr)
         .env("FYRR_CONFIG", config)
         .env("ARGS", args.join(" "))
+        .env("RUST_LOG", "debug")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -51,6 +52,8 @@ fn on_terminal(config: &Path, args: &[&str], keys: &[(&str, &str)]) -> String {
     let status = terminal.wait().unwrap();
     let written = String::from_utf8(written).unwrap();
     assert!(status.success(), "{status} {written:?}");
+    assert!(!written.contains("authorization_cache"), "{written:?}");
+    assert!(!written.contains("telemetry "), "{written:?}");
     written
 }
 
