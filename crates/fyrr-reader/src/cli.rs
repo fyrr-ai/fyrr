@@ -83,8 +83,12 @@ pub fn run(command: &ReaderCommand, config: &Path) -> ExitCode {
     };
     // One search has one subject, that of the stdio transport, whatever the
     // file serves: over HTTP a reader admits nobody before a request.
-    if matches!(command, ReaderCommand::Search(_)) {
+    if let ReaderCommand::Search(args) = command {
         loaded.config.reader.http = None;
+        // The scheduler can emit events after the alternate screen closes.
+        if args.query.is_none() && std::io::stderr().is_terminal() {
+            crate::telemetry::silence();
+        }
     }
     let serving = matches!(command, ReaderCommand::Serve);
     let serving_http = serving && loaded.config.reader.http.is_some();
