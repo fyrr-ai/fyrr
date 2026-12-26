@@ -282,8 +282,10 @@ def test_changed_objects(gcs, monkeypatch):
 def test_retry_limit_leaves_room_for_new_files(gcs, monkeypatch):
     *_, settings = gcs
     names = ["a", *(f"b{i:03}" for i in range(252))]
+    listings = iter(())
     pages = 1
     generation = "1"
+    data = b"x"
     denied = False
     reads = []
 
@@ -293,7 +295,7 @@ def test_retry_limit_leaves_room_for_new_files(gcs, monkeypatch):
             reads.append(url.path)
             if denied and "docs%2Fb" in url.path:
                 return 412, b"", {}
-            return 200, b"x", {}
+            return 200, data, {}
         number = int(parse_qs(url.query).get("pageToken", ["1"])[0])
         page = {"kind": "storage#objects"}
         if number < pages:
@@ -306,7 +308,7 @@ def test_retry_limit_leaves_room_for_new_files(gcs, monkeypatch):
                     generation=generation if name.startswith("b") else "1",
                     size="1",
                 )
-                for name in names
+                for name in next(listings, names)
             ]
         return 200, page, {}
 
@@ -330,6 +332,18 @@ def test_retry_limit_leaves_room_for_new_files(gcs, monkeypatch):
     denied = True
     assert len(sync(full=True)) == 252
     assert len(sync()) == len(reads) == 251
+    # Only b000 is missing until deletion confirmation. The other retries succeed.
+    denied = False
+    listings = iter([names[:1] + names[2:], names])
+    assert not sync() and len(reads) == 250
+    data = b"y"
+    [restored] = sync()
+    assert restored["source_uri"].endswith("/b000.txt")
+    assert len(reads) == 1 and reads[0].endswith("docs%2Fb000.txt")
+
+    data = b"x"
+    denied = True
+    assert len(sync(full=True)) == 252
     # The last request goes to a saved retry. The next pass must reach z.
     pages = 9999
     names.append("z")
