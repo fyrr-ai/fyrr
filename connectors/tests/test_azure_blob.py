@@ -265,7 +265,10 @@ def test_mixed_files(azure, encoded):
         calls,
         expected,
         lambda: download.update(headers={"ETag": ETAG}),
+        lambda: download.update(headers={"ETag": '"changed"'}),
     )
+    download["status"] = 403
+    assert run()["changes"][2]["sections"] == [{"text": "\0"}]
     download["status"] = 401
     with pytest.raises(ValueError, match="http_failure"):
         run()
@@ -306,6 +309,15 @@ def test_documents(azure, monkeypatch):
 def test_changed_blobs(azure, monkeypatch):
     _, pages, _, calls, endpoint, versions = azure
     settings = dict(api_endpoint=endpoint, access_token={"env": "FYRR_TEST_AZURE"})
+
+    [first] = next(file_scan("azure-blob", settings, SCOPE, {}).content(None)).changes.to_pylist()
+    known = {first["root_id"]: first["source_revision"]}
+    original = pages[1]
+    pages[1] = original.replace(NAME, PREFIX + "../unsafe.md")
+    with pytest.raises(ValueError, match="azure_blob_path_invalid"):
+        next(file_scan("azure-blob", settings, SCOPE, known).listing(None))
+    pages[1] = original
+    pages[0] = pages[0].replace("skip.pdf", "sub//x.png")
 
     def rename():
         pages[1] = pages[1].replace(NAME, PREFIX + "新 name.md")

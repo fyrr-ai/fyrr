@@ -69,15 +69,21 @@ def only_quarantined(provider, settings, scope):
     return change
 
 
-def check_quarantine(provider, settings, scope, calls, expected, recover):
+def check_quarantine(provider, settings, scope, calls, expected, recover, deny):
     known = {}
+    cursor = None
 
-    def source():
-        return scan(provider, settings, scope, known, readers=())
+    def source(full=False):
+        return scan(provider, settings, scope, known, readers=(), full=full)
 
-    def sync():
+    def sync(*, full=False):
+        nonlocal cursor
         calls.clear()
-        return [row for batch in source().content(None) for row in rows_to_json(batch.changes)]
+        rows = []
+        for batch in source(full).content(None if full else cursor):
+            cursor = batch.cursor
+            rows.extend(rows_to_json(batch.changes))
+        return rows
 
     first, unsafe, failed, last = sync()
     assert [call[0] if isinstance(call, tuple) else call for call in calls] == expected
@@ -88,9 +94,11 @@ def check_quarantine(provider, settings, scope, calls, expected, recover):
         assert row["sections"] == [{"text": "\0"}]
         assert row["source_revision"].startswith("invalid:")
         assert not row["readers"] and row["permission_revision"] == "fyrr:require-proof:v1"
-        known[row["root_id"]] = "previous"
     [listing] = source().listing(None)
-    assert listing.complete and sorted(listing.root_ids) == sorted(known)
+    assert listing.complete and set(listing.root_ids) == known.keys() | {
+        unsafe["root_id"],
+        failed["root_id"],
+    }
     assert sync() == [unsafe, failed]
     assert len(calls) == len(expected) - 2
     recover()
@@ -98,3 +106,12 @@ def check_quarantine(provider, settings, scope, calls, expected, recover):
     assert again == unsafe and restored["root_id"] == failed["root_id"]
     assert restored["sections"][0]["text"] != "\0"
     assert len(calls) == len(expected) - 2
+    # A full read can fail under exactly the stamp already in the index.
+    known[restored["root_id"]] = restored["source_revision"]
+    deny()
+    assert sync(full=True) == [unsafe, failed]
+    assert sync() == [unsafe, failed]
+    assert len(calls) == len(expected) - 2
+    recover()
+    assert sync() == [unsafe] and len(calls) == len(expected) - 2
+    assert sync() == [unsafe] and len(calls) == len(expected) - 3

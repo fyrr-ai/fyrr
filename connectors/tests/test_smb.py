@@ -239,7 +239,15 @@ def test_mixed_files(smb, name):
     pages[1] = [entry("first.txt"), bad, entry(), entry("last.txt")]
     state["blocked"] = "Docs\\" + NAME
     expected = ["Docs", r"Docs\first.txt", state["blocked"], r"Docs\last.txt"]
-    check_quarantine("smb", SETTINGS, SCOPE, opened, expected, lambda: state.pop("blocked"))
+    check_quarantine(
+        "smb",
+        SETTINGS,
+        SCOPE,
+        opened,
+        expected,
+        lambda: state.pop("blocked"),
+        lambda: state.update(blocked=expected[2]),
+    )
     state["primary"] = "denied"
     with pytest.raises(AccessDenied):
         run()
@@ -292,6 +300,9 @@ def test_changed_files(smb, monkeypatch):
     opened.clear()
     assert not list(file_scan("smb", SETTINGS, SCOPE, known).content(None))
     assert opened == ["Docs"]
+    pages[1] = [entry(r"..\unsafe.md")]
+    with pytest.raises(ValueError, match="smb_invalid_entry"):
+        next(file_scan("smb", SETTINGS, SCOPE, known).listing(None))
     pages[1] = [entry("新 name.md", version=2)]
     assert next(file_scan("smb", SETTINGS, SCOPE, known).content(None)).changes.num_rows == 1
 

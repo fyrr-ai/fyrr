@@ -286,10 +286,14 @@ def test_mixed_files(s3):
         calls,
         [LIST, before, GET, after],
         lambda: replies.update({GET: good}),
+        lambda: replies.update({GET: (412, b"", {})}),
     )
-    replies[GET] = (403, b"", {})
-    with pytest.raises(ValueError, match="http_failure"):
-        run()
+    replies[GET] = (403, b"<Error><Code>AccessDenied</Code></Error>", {})
+    assert run()["changes"][2]["sections"] == [{"text": "\0"}]
+    for body in (b"", b"<Error><Code>InvalidAccessKeyId</Code></Error>"):
+        replies[GET] = (403, body, {})
+        with pytest.raises(ValueError, match="http_failure"):
+            run()
 
 
 def test_documents(s3, monkeypatch):

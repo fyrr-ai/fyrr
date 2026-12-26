@@ -130,10 +130,10 @@ def _files(api, scope: Scope, listed) -> Iterator[tuple[str, str, int | None]]:
             if name in names or len(names) >= _http.MAX_ENTRIES:
                 raise ValueError("azure_blob_entry_invalid")
             names.add(name)
+            if not name.lower().endswith(extensions):
+                continue
             if encoded or not safe_path(name):
                 yield name, "", None
-                continue
-            if not name.lower().endswith(extensions):
                 continue
             props = _one(blob, "Properties")
             if props.find("ResourceType") is not None:

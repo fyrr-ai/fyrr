@@ -62,6 +62,8 @@ def _download(api, path, *, _retry, **kwargs):
                 code = None
             if code == "InvalidObjectState":
                 raise ItemError("s3_object_changed")
+            if code == "AccessDenied" and "If-Match" in kwargs.get("headers", {}):
+                raise ItemError("http_failure")
             raise _ForbiddenError("http_failure")
         if response.status_code in (409, 412, 423):
             raise ItemError("s3_object_changed")
@@ -151,6 +153,7 @@ def _read(api, path: str, etag: str, size: int) -> bytes:
 class S3(DelegatedSnapshot[Settings, Scope], FileScan[Settings, Scope]):
     Settings = Settings
     Scope = Scope
+    _item_statuses = FileScan._item_statuses - {403}
     _scan_failures = FILE_SCAN_FAILURES | {
         "s3_doctype",
         "s3_xml_invalid",

@@ -176,7 +176,20 @@ def test_mixed_files(gcs, name):
         DOWNLOAD,
         f"/download{LIST}/docs%2Fzz.txt",
     ]
-    check_quarantine("gcs", settings, SCOPE, calls, expected, lambda: media.update(headers={}))
+    check_quarantine(
+        "gcs",
+        settings,
+        SCOPE,
+        calls,
+        expected,
+        lambda: media.update(headers={}),
+        lambda: media.update(headers={"X-Goog-Generation": "124"}),
+    )
+    media.update(status=403, data={})
+    assert run()["changes"][2]["sections"] == [{"text": "\0"}]
+    media["data"] = {"error": {"errors": [{"reason": "rateLimitExceeded"}]}}
+    with pytest.raises(ValueError, match="http_failure"):
+        run()
     media["status"] = 401
     with pytest.raises(ValueError, match="http_failure"):
         run()
@@ -238,6 +251,10 @@ def test_changed_objects(gcs, monkeypatch):
     [listing] = scan("gcs", settings, SCOPE, known).listing(None)
     assert listing.complete and list(listing.root_ids) == list(known)
     assert [path for path, _ in calls] == [LIST] * 4
+    item["name"] = "docs/new/../unsafe.md"
+    with pytest.raises(ValueError, match="gcs_object_invalid"):
+        next(scan("gcs", settings, SCOPE, known).listing(None))
+    item["name"] = NAME
     edit()
     media["data"] = b" " * len(BODY)
     calls.clear()

@@ -75,7 +75,9 @@ Set `include_documents = true` under `[sources.scope]` and install the extra
   only that person loses access (needs v0.3.0).
 - **Needs v0.3.0.** A file with an unsafe name, such as a path containing `..`,
   goes into quarantine without a download. A missing or duplicate file ID still
-  stops the run because fyrr cannot tell which document to keep.
+  stops the run because fyrr cannot tell which document to keep. An unsafe
+  subfolder name also stops the run because the connector must verify the
+  folder paths and counts before accepting the listing.
 - A file over 16 MiB or `writer.document_max_bytes` goes into quarantine and is not downloaded.
 
 ## Synchronized access

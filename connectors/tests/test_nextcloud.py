@@ -318,7 +318,10 @@ def test_mixed_files(dav, name):
         calls,
         [BASE, first, PATH, last],
         lambda: download.update(status=200),
+        lambda: download.update(status=404),
     )
+    download["status"] = 403
+    assert run()["changes"][2]["sections"] == [{"text": "\0"}]
     download["status"] = 401
     with pytest.raises(ValueError, match="http_failure"):
         run()
