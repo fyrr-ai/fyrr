@@ -1,7 +1,9 @@
 """Quarantine one file without accepting a failed scan as evidence of deletion."""
 
+import re
 from collections.abc import Callable, Iterator
 from dataclasses import replace
+from itertools import islice
 from uuid import uuid4
 
 from ._item_scan import ItemError
@@ -10,8 +12,8 @@ from .arrow import Upsert, document_changes
 from .connector import ContentBatch, ContentBatcher, ScopeT, SettingsT
 from .validate import MAX_CURSOR_BYTES
 
-# A UUID takes 32 bytes and each hex stamp adds 65 with its separator.
-_MAX_RETRIES = (MAX_CURSOR_BYTES - 32) // 65
+# Reserve space for the UUID, overflow marker and one deferred pass.
+_MAX_RETRIES = (MAX_CURSOR_BYTES - 32 - len(",*:defer")) // 65
 
 
 class BlockedFile(File):
@@ -27,32 +29,46 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
     _item_statuses = frozenset({206, 301, 302, 303, 307, 308, 403, 404, 409, 410, 412, 416, 423})
     _item_errors: tuple[type[Exception], ...] = (ItemError,)
 
+    def _start_retries(self, pending: str) -> None:
+        stamps = pending.split(",")
+        self._overflow = next((s for s in stamps if s in ("*", "dbx:*")), "")
+        self._retry = {s for s in stamps if re.fullmatch(r"(?:dbx:)?[0-9a-f]{64}", s)}
+        self._failed: dict[str, None] = {}
+
+    def _retry_list(self, *, complete: bool = False) -> str:
+        # Keep new failures in scan order. Earlier retries can still succeed
+        # later in the walk, so only bound the list written to this batch.
+        stamps = list(islice(self._failed, _MAX_RETRIES))
+        if not complete:
+            stamps.extend(sorted(self._retry.difference(self._failed)))
+        # Only a complete full scan can retire an earlier overflow marker.
+        marker = "" if complete and self.context.full else self._overflow
+        if len(stamps) > _MAX_RETRIES or len(self._failed) > _MAX_RETRIES:
+            marker = "dbx:*" if stamps[0].startswith("dbx:") else "*"
+        return ",".join(stamps[:_MAX_RETRIES] + ([marker] if marker else []))
+
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
-        # New and changed files already differ from the published revisions.
         pending = (cursor or "").partition(":")[2]
         self._defer = pending.endswith(":defer") and not self.context.full
-        self._retry = set(pending.removesuffix(":defer").split(",")) if pending else set()
-        self._failed: set[str] = set()
-
-        def save(stamps: set[str]) -> str:
-            return uuid4().hex + (":" + ",".join(sorted(stamps)) if stamps else "")
-
-        saved = None if self._defer else self._retry.copy()
-        try:
-            for batch in super().content(None):
-                saved = self._retry | self._failed
-                yield replace(batch, cursor=save(saved)) if saved else batch
-        except Exception:
-            # An interrupted retry must leave room for new files on the next
-            # pass. Access scans still need every pending stamp during it.
-            remaining = self._retry | self._failed
-            if pending and remaining and not self._defer and not self.context.full:
-                end = save(remaining) + ":defer"
-                yield ContentBatch(changes=document_changes([]), cursor=end)
-            raise
-        # Only a complete walk can retire stamps for files no longer listed.
-        if saved != self._failed:
-            yield ContentBatch(changes=document_changes([]), cursor=save(self._failed))
+        self._start_retries(pending.removesuffix(":defer"))
+        saved = pending
+        # A worker can stop during the first download. Give new files a turn
+        # on restart while keeping every pending stamp available to access scans.
+        defer = bool(self._retry) and not self._defer and not self.context.full
+        if defer:
+            saved = self._retry_list() + ":defer"
+            yield ContentBatch(changes=document_changes([]), cursor=uuid4().hex + ":" + saved)
+        for batch in super().content(None):
+            saved = self._retry_list()
+            if saved:
+                if defer:
+                    saved += ":defer"
+                batch = replace(batch, cursor=batch.cursor + ":" + saved)
+            yield batch
+        final = self._retry_list(complete=True)
+        if saved != final:
+            end = uuid4().hex + (":" + final if final else "")
+            yield ContentBatch(changes=document_changes([]), cursor=end)
 
     def _upserts(self, known: dict[str, str], seen: set[str]) -> Iterator[Upsert]:
         yield from self._changes(lambda: known, seen, listing=False, indexed_only=False)
@@ -84,7 +100,7 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
                 # Deletion confirmation can find a file the first walk never tried.
                 if stamp in retries:
                     retries.remove(stamp)
-                    self._failed.add(stamp)
+                    self._failed[stamp] = None
                 readable = True
                 continue
             if (
@@ -126,8 +142,8 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
                 if accepted:
                     readable = True
                 else:
-                    if stamp and len(retries) + len(self._failed) < _MAX_RETRIES:
-                        self._failed.add(stamp)
+                    if stamp:
+                        self._failed[stamp] = None
                     if isinstance(doc, BlockedFile):
                         failure = doc.error
                     elif failure is None:

@@ -284,6 +284,37 @@ def test_access_rechecks_pending_downloads(folder, monkeypatch):
     assert [calls.count(("download", str(i))) for i in (1, 2, 3)] == [4, 4, 2]
 
 
+@pytest.mark.parametrize("folder", ["dropbox", "onedrive", "sharepoint"], indirect=True)
+def test_full_retry_batches(folder):
+    provider, populate, source, known, calls, denied = folder
+    items = populate(509)
+    for batch in source([]).content(None):
+        known.update((r["root_id"], r["source_revision"]) for r in batch.changes.to_pylist())
+    denied.update(("Bearer primary", str(i)) for i in range(258, 509))
+    cursor = list(source([], full=True).content(None))[-1].cursor
+    denied.clear()
+    denied.add(("Bearer primary", "1"))
+    for i in range(2, 257):
+        if provider == "dropbox":
+            items[str(i)]["rev"] = "a" * 64
+        else:
+            items[str(i)]["eTag"] = "changed"
+    batches = list(source([], full=True).content(cursor))
+    assert max(len(b.cursor.encode()) for b in batches) <= MAX_CURSOR_BYTES
+    # The first batch still has all 251 earlier downloads outstanding.
+    assert batches[0].changes.num_rows == 256
+    for i in [*range(2, 258), 509]:
+        del items[str(i)]
+    denied.update(("Bearer primary", key) for key in items)
+    reader = source([], related_cursors=[batches[0].cursor])
+    assert not next(reader.members(None)).users
+    denied.clear()
+    for i in range(258, 508):
+        del items[str(i)]
+    next(source([], related_cursors=[batches[-1].cursor]).members(None))
+    assert [calls.count(("download", i)) for i in ("1", "508")] == [4, 2]
+
+
 @pytest.mark.parametrize("folder", ["onedrive", "sharepoint"], indirect=True)
 @pytest.mark.parametrize("nested", [False, True])
 def test_graph_file_permissions(folder, nested, monkeypatch):

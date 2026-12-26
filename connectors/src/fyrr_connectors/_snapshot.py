@@ -526,7 +526,9 @@ class SyncedSnapshot(Snapshot[SettingsT, ScopeT]):
         # version while the content sync is behind or a replacement is quarantined.
         current = {}
         pending = _pending_stamps(self.context.related_cursors)
-        verify_all = "verify-all-files" in self.context.related_cursors
+        verify_all = "verify-all-files" in self.context.related_cursors or not pending.isdisjoint(
+            ("*", "dbx:*")
+        )
         batcher = ContentBatcher(self.context.limits)
         for doc in self._scan(set()):
             if isinstance(doc, File) and self.context.next_revisions is not None:

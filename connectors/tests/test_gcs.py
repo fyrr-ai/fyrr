@@ -286,14 +286,14 @@ def test_retry_limit_leaves_room_for_new_files(gcs, monkeypatch):
     pages = 1
     generation = "1"
     data = b"x"
-    denied = False
+    denied = set()
     reads = []
 
     def answer(request):
         url = urlsplit(request.url)
         if url.path != LIST:
             reads.append(url.path)
-            if denied and "docs%2Fb" in url.path:
+            if url.path.rsplit("%2F", 1)[-1].removesuffix(".txt") in denied:
                 return 412, b"", {}
             return 200, data, {}
         number = int(parse_qs(url.query).get("pageToken", ["1"])[0])
@@ -323,17 +323,24 @@ def test_retry_limit_leaves_room_for_new_files(gcs, monkeypatch):
         reads.clear()
         changes = []
         source = scan("gcs", settings, SCOPE, known, full=full)
-        for batch in source.content(None if full else cursor):
+        for batch in source.content(cursor):
             cursor = batch.cursor
             changes.extend(batch.changes.to_pylist())
         return changes
 
     known.update((row["root_id"], row["source_revision"]) for row in sync())
-    denied = True
+    denied = set(names[1:252])
+    assert len(sync(full=True)) == 251
+    denied = {"a"}
+    assert len(sync(full=True)) == 1
+    denied.clear()
+    assert not sync() and reads == [f"/download{LIST}/docs%2Fa.txt"]
+
+    denied = set(names[1:])
     assert len(sync(full=True)) == 252
     assert len(sync()) == len(reads) == 251
     # Only b000 is missing until deletion confirmation. The other retries succeed.
-    denied = False
+    denied = set()
     listings = iter([names[:1] + names[2:], names])
     assert not sync() and len(reads) == 250
     data = b"y"
@@ -342,7 +349,7 @@ def test_retry_limit_leaves_room_for_new_files(gcs, monkeypatch):
     assert len(reads) == 1 and reads[0].endswith("docs%2Fb000.txt")
 
     data = b"x"
-    denied = True
+    denied = set(names[1:])
     assert len(sync(full=True)) == 252
     # The last request goes to a saved retry. The next pass must reach z.
     pages = 9999
@@ -361,7 +368,7 @@ def test_retry_limit_leaves_room_for_new_files(gcs, monkeypatch):
     # Changed versions need no cursor space, even with more than 251 failures.
     generation = "2"
     assert len(sync()) == len(reads) == 252
-    denied = False
+    denied = set()
     assert len(sync()) == len(reads) == 252
 
 
@@ -473,12 +480,13 @@ def _serve(calls, failures):
     return Serving(Handler, mode="")
 
 
-@pytest.mark.parametrize("interrupt", [False, True])
+@pytest.mark.parametrize("interrupt", ["partial", "http_failure", "closed"])
 def test_access_during_content_retry(monkeypatch, interrupt):
     monkeypatch.setenv("PRIMARY", "primary")
     monkeypatch.setenv("ALICE", "reader")
     failures = {}
-    with _serve([], failures) as server:
+    calls = []
+    with _serve(calls, failures) as server:
         settings = dict(
             api_endpoint=server.endpoint,
             access_token={"env": "PRIMARY"},
@@ -495,15 +503,24 @@ def test_access_during_content_retry(monkeypatch, interrupt):
         cursor = list(source(full=True).content(None))[-1].cursor
         monkeypatch.setattr(_snapshot, "BATCH_SECONDS", 0)
         retry = source().content(cursor)
-        if interrupt:
+        if interrupt == "http_failure":
             # The first download still returns 423. The next stops the walk.
             failures["primary"] = 401
             with pytest.raises(ValueError, match="http_failure"):
                 for batch in retry:
                     cursor = batch.cursor
             failures.clear()
-        else:
+        elif interrupt == "closed":
+            calls.clear()
             cursor = next(retry).cursor
+            retry.close()
+            assert not calls
+            resumed = list(source().content(cursor))
+            [added] = [r for b in resumed for r in b.changes.to_pylist()]
+            assert added["source_uri"].endswith("/zz.txt")
+            cursor = resumed[-1].cursor
+        else:
+            cursor = next(b.cursor for b in retry if b.changes.num_rows)
         permissions = next(source(related_cursors=[cursor]).permissions(None))
         members = next(source(related_cursors=[cursor]).members(None))
         assert not permissions.documents[0].readers and not members.users
