@@ -189,6 +189,25 @@ def test_sitemap_paths(site):
     assert {p for p, _, _ in calls} == {"/robots.txt", *replies}
 
 
+def test_sitemap_redirect_limit_is_per_entry(site):
+    _, replies, calls, origin = site
+    scope = {"sitemap": "/map", "prefixes": ["/docs/"]}
+    for i in range(6):
+        replies[f"/docs/{i}"] = 301, b"", {"Location": f"/docs/{i + 1}"}
+    replies["/docs/6"] = 200, b"final", {"Content-Type": "text/html"}
+    for order in ((5, 0), (0, 5)):
+        calls.clear()
+        entries = "".join(f"<url><loc>{origin}/docs/{i}</loc></url>" for i in order)
+        replies["/map"] = 200, f"<urlset>{entries}</urlset>".encode(), {}
+        batches = _source(origin, scope, {}).content(None)
+        rows = [r for batch in batches for r in batch.changes.to_pylist()]
+        assert {r["root_id"]: r["sections"][0]["text"] for r in rows} == {
+            "web:/docs/0": "\0",
+            "web:/docs/6": "/docs/6\n\nfinal",
+        }
+        assert [p for p, _, _ in calls].count("/docs/5") == 1
+
+
 def test_sitemap_refresh(site, monkeypatch):
     _, replies, calls, origin = site
     scope = {"sitemap": "/map", "prefixes": ["/docs/"]}
@@ -600,9 +619,20 @@ def test_sitemap_snapshots(site, monkeypatch):
         return 200, b"News", html
 
     replies[escaped] = unchanged
-    replies[child] = sitemap("old", "new", "gone", "missing")
     replies["/docs/gone"] = (410, b"", {})
     del replies["/docs/missing"]
+    # An unreadable new entry cannot cancel direct evidence of removal.
+    replies["/docs/pdf"] = 200, b"pdf", {"Content-Type": "application/pdf"}
+    for body, headers in (
+        (b'<meta name="robots" content="noindex">', html),
+        (b"page", {**html, "X-Robots-Tag": "noindex"}),
+    ):
+        replies["/docs/removed"] = 200, body, headers
+        replies[child] = sitemap("old", "pdf", "gone", "missing", "removed")
+        rows = [r for b in scan().content(cursor) for r in b.changes.to_pylist()]
+        assert {r["root_id"] for r in rows if r["op"] == "delete"} == known.keys() - {root}
+    calls.clear()
+    replies[child] = sitemap("old", "new", "gone", "missing")
     sync()
     assert set(known) == {root, "web:/docs/new"}
     assert [p for p, _, _ in calls].count(escaped) == 2 and not downloads
@@ -668,8 +698,11 @@ def test_sitemap_snapshots(site, monkeypatch):
         replies[child] = sitemap("old")
 
 
-@pytest.mark.parametrize("destination", ["http://[bad", "/login", None])
-def test_failed_sitemap_redirect_keeps_indexed_page(site, destination):
+@pytest.mark.parametrize(
+    ("destination", "indexed_alias"),
+    [("http://[bad", False), ("/login", False), (None, False), (None, True)],
+)
+def test_failed_sitemap_redirect_keeps_indexed_page(site, destination, indexed_alias):
     _, replies, _, origin = site
     scope = {"sitemap": "/map", "prefixes": ["/docs/"]}
     entries = "".join(
@@ -684,6 +717,9 @@ def test_failed_sitemap_redirect_keeps_indexed_page(site, destination):
     known = {row["root_id"]: row["source_revision"] for row in first.changes.to_pylist()}
     assert set(known) == {"web:/docs/guide/", "web:/docs/prior", "web:/docs/news"}
 
+    if indexed_alias:
+        # A previous incomplete walk may have retained both addresses.
+        known["web:/docs/guide"] = "previous"
     replies["/docs/news"] = 200, b"updated", html
     if destination:
         # A previously indexed path now redirects to the same failed destination.
@@ -700,7 +736,7 @@ def test_failed_sitemap_redirect_keeps_indexed_page(site, destination):
     ]
     assert changes[0]["sections"][0]["text"] == "\0"
     [listing] = _source(origin, scope, known).listing(None)
-    assert listing.complete == bool(destination)
+    assert not listing.complete
     assert {failed, "web:/docs/prior"} <= set(listing.root_ids)
 
 

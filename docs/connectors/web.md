@@ -51,8 +51,9 @@ prefixes = ["/guide/", "/reference/"]
   (`.gz`). Use absolute URLs in the XML. Set `prefixes = ["/"]` for the whole site.
 - Only pages under the given prefixes count. Child sitemaps and redirect targets
   must also be under those prefixes, on the same origin. The connector follows up to
-  five redirects. Two addresses that lead to the same path give one document with
-  the final address. Page paths can include spaces and percent-encoded UTF-8.
+  five redirects per listed address. Two addresses that lead to the same path give
+  one document with the final address. Page paths can include spaces and
+  percent-encoded UTF-8.
   Escaped reserved characters stay distinct, so `a+b` and `a%2Bb` are two pages.
 - The limit is 2,048 distinct page paths. An unreadable, empty or over-limit sitemap
   stops the scan without deleting anything. If no pages match, check the prefixes.
@@ -103,9 +104,10 @@ and a redirect the [sitemap scan](#follow-a-sitemap) cannot follow. The next con
 sync retries the page even if it has not changed. With `fixed`, readers keep the
 last good version.
 
-If a sitemap page fails at an address outside the index, it may have redirected
-to a different address before. Until a scan can identify the pages, fyrr keeps
-the other updates, reports an incomplete listing and holds back deletions.
+A quarantined sitemap page may have redirected to another address before.
+Reconciliation reports an incomplete listing, so a missing address alone cannot
+delete a document. Content sync still removes a page when two passes confirm
+`404`, `410` or a robots directive such as `noindex` at that address.
 
 For a page request, `403` puts the page in quarantine. Apart from `404` and `410`,
 other `4xx` errors stop the scan because the site may be rejecting all requests.

@@ -196,13 +196,14 @@ class Web(PublicSnapshot[Settings, Scope]):
         self._updated = self._checked
 
     def _deletes(self, known, seen):
-        if not self._unresolved:
-            yield from super()._deletes(known, seen)
+        # Even an indexed path may have redirected to a missing root.
+        if self._unresolved:
+            known = {root: known[root] for root in self._gone & known.keys()}
+        yield from super()._deletes(known, seen)
 
     def _deletable(self, missing):
         # The confirmation walk can lose a redirect too.
-        if not self._unresolved:
-            yield from super()._deletable(missing)
+        yield from super()._deletable(missing & self._gone if self._unresolved else missing)
 
     def listing(self, cursor):
         self._unresolved = False
@@ -211,11 +212,14 @@ class Web(PublicSnapshot[Settings, Scope]):
 
     def _scan(self, seen):
         self._seen = seen
+        self._gone: set[str] = set()
         self._checked: dict[str, str] = {}
         yield from super()._scan(seen)
 
     def _hold_redirects(self, chain):
-        # Reconcile only needs the revision view on a failed page.
+        if len(chain) == 1:
+            return
+        # Reconcile only needs the revision view on a failed redirect.
         if not hasattr(self, "_known"):
             self._known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
         for hop in chain[:-1]:
@@ -229,9 +233,12 @@ class Web(PublicSnapshot[Settings, Scope]):
         with closing(self._site.pages(self._known if self._since else {}, self._since)) as pages:
             for chain, status, headers, data in pages:
                 path = chain[-1]
-                if status is None and self._checked.get(path) == "":
-                    self._hold_redirects(chain)
+                if status is None:
+                    if self._checked.get(path) == "":
+                        self._hold_redirects(chain)
+                    continue
                 if data is None or status in (404, 410):
+                    self._gone.add("web:" + path)
                     continue
                 if status == 304:
                     readable = True
@@ -248,6 +255,7 @@ class Web(PublicSnapshot[Settings, Scope]):
                     failure = error.with_traceback(None)
                     parsed = path, "\0"
                 if parsed is None:
+                    self._gone.add("web:" + path)
                     continue
                 title, body = parsed
                 doc = Document("web:" + path, "web-page", url, title, body)
@@ -262,10 +270,8 @@ class Web(PublicSnapshot[Settings, Scope]):
                     # An empty validator forces a fresh read even with an old lastmod.
                     self._checked[path] = ""
                     if self.context.scope.sitemap:
+                        self._unresolved = True
                         self._hold_redirects(chain)
-                        # An unknown path could have redirected to any missing root.
-                        if doc.root_id not in self._known:
-                            self._unresolved = True
                 yield doc
         if readable is False:
             raise failure
