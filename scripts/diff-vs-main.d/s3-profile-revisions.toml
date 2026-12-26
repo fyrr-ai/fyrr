@@ -1,0 +1,52 @@
+# Compare the signed listing and download paths for unchanged indexed objects.
+[fixture]
+documents = 0
+publish = false
+env = { FYRR_S3_INDEX = "index", FYRR_S3_SIGN = "synthetic", FYRR_S3_READER = "reader", FYRR_S3_PERSONAL = "personal" }
+
+[fixture.fake]
+script = "test_s3.py"
+request_log = true
+source = """
+[[sources]]
+id = "bucket"
+type = "s3"
+permissions = "sync"
+[sources.intervals]
+permissions = "5m"
+members = "5m"
+[sources.settings]
+api_endpoint = "{endpoint}"
+access_key_id = { env = "FYRR_S3_INDEX" }
+secret_access_key = { env = "FYRR_S3_SIGN" }
+[[sources.settings.profiles]]
+user_id = "alice"
+access_key_id = { env = "FYRR_S3_READER" }
+secret_access_key = { env = "FYRR_S3_PERSONAL" }
+[sources.scope]
+bucket = "example"
+prefix = "Team +/"
+"""
+
+[[step]]
+name = "read the bucket"
+run = ["writer", "sync", "bucket", "--kind", "content"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "publish the object"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "check the indexed object for each profile"
+run = ["writer", "sync", "bucket", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+want = 0
+
+[[step]]
+name = "publish access"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
