@@ -9,13 +9,13 @@
   "embeddings": "Bekko A25M Q8_0 on the CPU, the llama.cpp server of examples/local-cache/compose.yaml",
   "recording": {
     "file": "docs/assets/demo.gif",
-    "method": "Everything a real shell printed, with its times, drawn by xterm.js. Played at the speed it ran.",
+    "method": "Everything a real shell printed, with its times, drawn by xterm.js. Played at the speed it ran. The first frame shows the end, for people who turned animations off.",
     "search": "`fyrr search` on the index in a local directory",
     "search_ms": {
-      "median": 14,
-      "min": 10,
-      "max": 130,
-      "method": "The times on the screen, with the embedding of the words. The first search after the start took the longest, the next slowest 21 ms."
+      "median": 12,
+      "min": 11,
+      "max": 19,
+      "method": "The times on the screen, with the embedding of the words. The first search after the start took the longest."
     },
     "agent": "Claude Code 2.1.355 with Sonnet 5.6, fyrr as an MCP server over HTTP",
     "question": "Why did we run out of GPUs in us-east in January 2025? Two sentences, just ticket IDs as sources."

@@ -14,7 +14,9 @@ fyrr is open source full-text and vector search for teams and their agents: blaz
 and cheap. Connect your apps, index them in your own S3 bucket and get the right context in
 [~15&nbsp;ms](https://fyrr.dev/compare).
 
-![A terminal. fyrr search finds the right files among 20,000 while the words are typed. Then Claude Code asks fyrr why GPUs ran out in us-east and answers in two sentences with the ticket IDs INC-2025-0112 and INT-517.](docs/assets/demo.gif)
+<p align="center">
+  <img src="docs/assets/demo.gif" width="640" alt="A terminal. fyrr search finds the right files among 20,000 while the words are typed. Then Claude Code asks fyrr why GPUs ran out in us-east and answers in two sentences with the ticket IDs INC-2025-0112 and INT-517.">
+</p>
 
 A real terminal at real speed. [`fyrr search`](docs/cli.md#search-as-you-type) (needs v0.3.0) finds the
 right ones of 20,000 files as you type, then Claude Code answers a question from them.
