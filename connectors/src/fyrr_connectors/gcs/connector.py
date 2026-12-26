@@ -85,6 +85,12 @@ def _download(api, path, generation, size, *, _retry):
     with _http.response(
         api.session, "GET", api.origin + path, params={"alt": "media", "generation": generation}
     ) as response:
+        if response.status_code == 403:
+            reason, _ = _http.google_error(response, ValueError("response_limit"))
+            # Named account and quota errors invalidate the whole scan.
+            if reason in ("", "forbidden"):
+                raise ItemError("http_failure")
+            raise ValueError("http_failure")
         if response.status_code != 200:
             return _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE)
         data = _http.read_body(response, size, ItemError("gcs_download_invalid"))

@@ -187,9 +187,12 @@ def test_mixed_files(gcs, name):
     )
     media.update(status=403, data={})
     assert run()["changes"][2]["sections"] == [{"text": "\0"}]
-    media["data"] = {"error": {"errors": [{"reason": "rateLimitExceeded"}]}}
-    with pytest.raises(ValueError, match="http_failure"):
-        run()
+    media["data"] = {"error": {"errors": [{"reason": "forbidden"}]}}
+    assert run()["changes"][2]["sections"] == [{"text": "\0"}]
+    for reason in ("rateLimitExceeded", "accountDisabled"):
+        media["data"] = {"error": {"errors": [{"reason": reason}]}}
+        with pytest.raises(ValueError, match="http_failure"):
+            run()
     media["status"] = 401
     with pytest.raises(ValueError, match="http_failure"):
         run()

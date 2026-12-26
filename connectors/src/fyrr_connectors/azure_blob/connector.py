@@ -37,6 +37,17 @@ def _download(api, path, *, _retry, params=None, etag=None):
         stream=True,
         allow_redirects=False,
     ) as response:
+        if etag and response.status_code == 403:
+            code = response.headers.get("x-ms-error-code")
+            if not code:
+                data = _http.read_body(response, _http.MAX_RESPONSE, ValueError("response_limit"))
+                try:
+                    code = parse(data, "azure_blob").findtext("{*}Code")
+                except ValueError:
+                    code = None
+            if not code or code == "AuthorizationPermissionMismatch":
+                raise ItemError("http_failure")
+            raise ValueError("http_failure")
         if response.status_code != 200:
             return _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE)
         if (

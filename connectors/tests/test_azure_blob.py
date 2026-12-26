@@ -269,6 +269,14 @@ def test_mixed_files(azure, encoded):
     )
     download["status"] = 403
     assert run()["changes"][2]["sections"] == [{"text": "\0"}]
+    download["body"] = b"<Error><Code>AuthorizationPermissionMismatch</Code></Error>"
+    assert run()["changes"][2]["sections"] == [{"text": "\0"}]
+    if encoded:
+        download["headers"]["x-ms-error-code"] = "AuthenticationFailed"
+    else:
+        download["body"] = b"<Error><Code>AuthenticationFailed</Code></Error>"
+    with pytest.raises(ValueError, match="http_failure"):
+        run()
     download["status"] = 401
     with pytest.raises(ValueError, match="http_failure"):
         run()

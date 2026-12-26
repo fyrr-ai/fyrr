@@ -29,6 +29,10 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
         # cursors are plain UUIDs. Until the walk finishes retain unvisited retries.
         sent = (cursor or "").partition(":")[2]
         self._retry = set(sent.split(",")) if sent else set()
+        # A full scan starts without the old cursor. Until it finishes, any
+        # unvisited file could have been waiting for a retry.
+        if self.context.full:
+            self._retry.add("*")
         self._failed: set[str] = set()
         for batch in super().content(cursor):
             sent = self._pending()

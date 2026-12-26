@@ -295,6 +295,23 @@ def test_mixed_files(s3):
         with pytest.raises(ValueError, match="http_failure"):
             run()
 
+    # A second full scan publishes a partial batch before reaching the failed file.
+    replies[GET] = good
+    first, _, middle, last = run()["changes"]
+    known = {row["root_id"]: row["source_revision"] for row in (first, middle, last)}
+    replies[after] = (412, b"", {})
+    [batch] = _fixed(settings, known, full=True).content(None)
+    assert batch.changes.to_pylist()[-1]["root_id"] == last["root_id"]
+    replies[GET] = (401, b"", {})
+    interrupted = _fixed(settings, known, full=True).content(None)
+    partial = next(interrupted)
+    with pytest.raises(ValueError, match="http_failure"):
+        next(interrupted)
+    replies[GET] = replies[after] = good
+    calls.clear()
+    list(_fixed(settings, known).content(partial.cursor))
+    assert after in [path for path, _ in calls]
+
 
 def test_documents(s3, monkeypatch):
     run, replies, calls, _ = s3
