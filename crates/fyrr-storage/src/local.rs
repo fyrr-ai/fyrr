@@ -79,6 +79,10 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const VERSION: &str = "user.fyrr.version";
+#[cfg(target_os = "macos")]
+const MISSING_VERSION: rustix::io::Errno = rustix::io::Errno::NOATTR;
+#[cfg(not(target_os = "macos"))]
+const MISSING_VERSION: rustix::io::Errno = rustix::io::Errno::NODATA;
 
 const STORE: &str = "fyrr local storage";
 /// The deletes of one `delete_stream` in flight at once, each on its own
@@ -120,6 +124,7 @@ const CLEANUP_DIRECTORIES: usize = 256;
 /// `statfs` types of network and remote file systems, whose `flock`, rename
 /// and timestamps do not give single-host guarantees: NFS, SMB, CIFS, SMB2,
 /// AFS, Ceph and 9p.
+#[cfg(not(target_os = "macos"))]
 const REMOTE_FILE_SYSTEMS: [u64; 7] = [
     0x6969,
     0x517b,
@@ -316,8 +321,13 @@ impl LocalStore {
         } else {
             verify_existing_private_directory(root)?;
         }
-        let kind = (rustix::fs::statfs(root)?.f_type as u64) & 0xffff_ffff;
-        if REMOTE_FILE_SYSTEMS.contains(&kind) {
+        let fs = rustix::fs::statfs(root)?;
+        // Darwin reports locality directly, including for unfamiliar file systems.
+        #[cfg(target_os = "macos")]
+        let remote = fs.f_flags & libc::MNT_LOCAL as u32 == 0;
+        #[cfg(not(target_os = "macos"))]
+        let remote = REMOTE_FILE_SYSTEMS.contains(&((fs.f_type as u64) & 0xffff_ffff));
+        if remote {
             return Err(std::io::Error::other(
                 "network file systems are not supported",
             ));
@@ -1111,7 +1121,7 @@ impl LocalStore {
         match read_version(&file) {
             Ok(version) => meta.e_tag = Some(version_tag(version)),
             Err(error)
-                if error.raw_os_error() == Some(rustix::io::Errno::NODATA.raw_os_error())
+                if error.raw_os_error() == Some(MISSING_VERSION.raw_os_error())
                     && self.is_native_file(&meta.location) => {}
             Err(error) => return Err(io(error)),
         }
@@ -1384,7 +1394,7 @@ impl LocalStore {
         Ok(())
     }
 
-    /// Reopen the directory at a Linux getdents cookie. A changed directory
+    /// Reopen the directory at a saved position. A changed directory
     /// invalidates the cookie. Inspect at most 1,000 entries and one lookahead
     /// even for a prefix with no matches.
     pub(super) async fn public_page(
@@ -1413,24 +1423,63 @@ impl LocalStore {
                     .map_err(failed)
             };
             let stamp = identity()?;
+            #[cfg(not(target_os = "macos"))]
             let mut dir =
                 rustix::fs::Dir::read_from(&directory.file).map_err(|e| failed(e.into()))?;
             if let Some(position) = &cursor {
                 if position.stamp != stamp {
                     return Ok(None);
                 }
+                #[cfg(not(target_os = "macos"))]
                 dir.seek(position.offset).map_err(|e| failed(e.into()))?;
             }
+            // Darwin's telldir cookies belong to one open stream. Save the
+            // kernel offset of the current readdir buffer and replay only
+            // its consumed entries. fdopendir itself can fill the buffer.
+            #[cfg(target_os = "macos")]
+            let (mut dir, mut start, skip) = {
+                use rustix::fs::{Dir, SeekFrom, seek};
+                let (start, skip) = cursor.map_or((0, 0), |p| p.offset);
+                let file = directory.file.try_clone().map_err(failed)?;
+                if start != 0 {
+                    seek(&file, SeekFrom::Start(start)).map_err(|e| failed(e.into()))?;
+                }
+                (Dir::new(file).map_err(|e| failed(e.into()))?, start, skip)
+            };
+            #[cfg(target_os = "macos")]
+            let (mut end, mut consumed) = (start, 0);
             let mut names = Vec::new();
             let mut next = None;
-            for i in 1..=1000 {
+            let limit = 1000;
+            #[cfg(target_os = "macos")]
+            let limit = skip + limit;
+            for i in 1..=limit {
                 stop_if(abandoned)?;
-                let Some(entry) = dir.read() else { break };
+                let Some(entry) = dir.read() else {
+                    #[cfg(target_os = "macos")]
+                    if i <= skip {
+                        return Ok(None);
+                    }
+                    break;
+                };
                 let entry = entry.map_err(|e| failed(e.into()))?;
+                #[cfg(target_os = "macos")]
+                {
+                    let pos = rustix::fs::tell(&directory.file).map_err(|e| failed(e.into()))?;
+                    if pos != end {
+                        start = end;
+                        end = pos;
+                        consumed = 0;
+                    }
+                    consumed += 1;
+                    if i <= skip {
+                        continue;
+                    }
+                }
                 if let Some(name) = namespace_entry(&dir, &entry, &prefix).map_err(failed)? {
                     names.push(name.to_owned());
                 }
-                if names.len() == size || i == 1000 {
+                if names.len() == size || i == limit {
                     if dir
                         .read()
                         .transpose()
@@ -1439,7 +1488,10 @@ impl LocalStore {
                     {
                         next = Some(Position::Local(DirectoryPosition {
                             stamp,
+                            #[cfg(not(target_os = "macos"))]
                             offset: entry.offset(),
+                            #[cfg(target_os = "macos")]
+                            offset: (start, consumed),
                         }));
                     }
                     break;
@@ -1647,8 +1699,20 @@ fn lock_exclusive(file: &File) -> std::io::Result<()> {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn new_tag() -> std::io::Result<u128> {
+    let mut bytes = [0u8; 16];
+    // SAFETY: the writable buffer has exactly the requested length.
+    if unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(u128::from_be_bytes(bytes))
+}
+
 /// A tag no other write has: 128 bits from the operating system's generator.
 /// A failure to obtain them fails the write.
+#[cfg(not(target_os = "macos"))]
 pub fn new_tag() -> std::io::Result<u128> {
     let mut bytes = [0u8; 16];
     let mut filled = 0;
@@ -2027,6 +2091,39 @@ impl ObjectStore for LocalStore {
     async fn copy_opts(&self, _: &Path, _: &Path, _: CopyOptions) -> Result<()> {
         Err(unsupported("copy"))
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn local_pages_resume_across_directory_buffers() {
+    use super::listing::Position;
+    let root = std::env::temp_dir().join(format!("fyrr-pages-{:x}", new_tag().unwrap()));
+    private_directory(&root).unwrap();
+    let store = LocalStore::open(&root).unwrap();
+    let directory = root.join("namespaces");
+    std::fs::create_dir(&directory).unwrap();
+    let expected: Vec<_> = (0..1001).map(|i| format!("n{i:04}")).collect();
+    for name in &expected {
+        std::fs::create_dir(directory.join(name)).unwrap();
+    }
+    let mut names = Vec::new();
+    let mut cursor = None;
+    loop {
+        let (page, next) = store
+            .public_page("n".into(), 37, cursor)
+            .await
+            .unwrap()
+            .unwrap();
+        names.extend(page);
+        assert!(names.len() <= expected.len());
+        let Some(Position::Local(position)) = next else {
+            break;
+        };
+        cursor = Some(position);
+    }
+    names.sort();
+    assert_eq!(names, expected);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(test)]

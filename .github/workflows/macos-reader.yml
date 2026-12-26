@@ -1,0 +1,72 @@
+name: macOS reader trial
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/macos-reader.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "crates/fyrr-core/**"
+      - "crates/fyrr-storage/**"
+      - "crates/fyrr-reader/**"
+      - "crates/fyrr/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-reader-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  reader:
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the pinned toolchain and native host
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
+          rustc -vV | tee "$RUNNER_TEMP/rustc"
+          grep -Fx 'host: aarch64-apple-darwin' "$RUNNER_TEMP/rustc"
+          sysctl hw.memsize
+
+      - name: Measure the reader build and link
+        shell: bash
+        run: |
+          /usr/bin/time -l cargo build --locked -p fyrr --no-default-features 2>&1 |
+            tee "$RUNNER_TEMP/build.log"
+
+      - name: Record elapsed time and peak resident memory
+        if: always()
+        run: |
+          awk '$2 == "real" && $4 == "user" && $6 == "sys" {print "- Build time (seconds)", $1; elapsed=1}
+               /maximum resident set size/ {print "- Maximum RSS (bytes)", $1; rss=1}
+               END {exit !(elapsed && rss)}' "$RUNNER_TEMP/build.log" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run the arm64 reader and check dynamic libraries
+        shell: bash
+        run: |
+          lipo target/debug/fyrr -verify_arch arm64
+          target/debug/fyrr --version | grep -F '(reader-only build)'
+          otool -L target/debug/fyrr | tee "$RUNNER_TEMP/libraries"
+          if grep -qi python "$RUNNER_TEMP/libraries"; then
+            echo "::error::Reader links Python"
+            exit 1
+          fi
+
+      - name: Run unit and local storage tests without the writer
+        run: |
+          # Local storage refuses symlink ancestors, including /var on macOS.
+          TMPDIR="$(cd "$RUNNER_TEMP" && pwd -P)"
+          export TMPDIR
+          cargo test --locked --no-default-features -p fyrr-storage -p fyrr-reader --lib -- --test-threads=1
+          cargo test --locked --no-default-features -p fyrr --test integration

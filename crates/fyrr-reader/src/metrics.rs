@@ -630,7 +630,7 @@ mod tests {
             .unwrap();
         let scrape = || async { client.get(&url).send().await?.error_for_status() };
         scrape().await.unwrap();
-        fault.send(std::io::Error::from_raw_os_error(24)).unwrap();
+        fault.send(rustix::io::Errno::MFILE.into()).unwrap();
         scrape().await.unwrap();
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());

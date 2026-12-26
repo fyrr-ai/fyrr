@@ -452,6 +452,30 @@ impl PreparationReservation {
             dedup.as_u64(),
         ))
     }
+    #[cfg(target_os = "macos")]
+    #[allow(unsafe_code)]
+    pub(crate) fn rss() -> Result<u64> {
+        let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
+        let size =
+            i32::try_from(size_of::<libc::proc_taskinfo>()).map_err(|_| StorageUnavailable)?;
+        // SAFETY: PROC_PIDTASKINFO writes this exact record. Read it only
+        // after the kernel returned the complete buffer for our own PID.
+        unsafe {
+            let written = libc::proc_pidinfo(
+                libc::getpid(),
+                libc::PROC_PIDTASKINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            );
+            if written != size {
+                return Err(StorageUnavailable);
+            }
+            Ok(info.assume_init().pti_resident_size)
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
     pub(crate) fn rss() -> Result<u64> {
         let status =
             std::fs::read_to_string("/proc/self/status").map_err(|_| StorageUnavailable)?;

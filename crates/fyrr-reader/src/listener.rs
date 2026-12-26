@@ -528,7 +528,7 @@ mod tests {
         ask().await.unwrap();
         // ECONNABORTED: a peer that left; no pause.
         let began = std::time::Instant::now();
-        fault.send(std::io::Error::from_raw_os_error(103)).unwrap();
+        fault.send(rustix::io::Errno::CONNABORTED.into()).unwrap();
         ask().await.unwrap();
         assert!(
             began.elapsed() < ACCEPT_BACKOFF,
@@ -538,7 +538,7 @@ mod tests {
         // before the fault: another worker may begin the pause before this
         // one runs again, and a sleep never ends early.
         let began = std::time::Instant::now();
-        fault.send(std::io::Error::from_raw_os_error(24)).unwrap();
+        fault.send(rustix::io::Errno::MFILE.into()).unwrap();
         ask().await.unwrap();
         assert!(began.elapsed() >= ACCEPT_BACKOFF, "retried without a pause");
         stop.cancel();
@@ -577,7 +577,7 @@ mod tests {
             async move { client.get(&url).send().await?.text().await }
         });
         entered_rx.recv().await.unwrap();
-        fault.send(std::io::Error::from_raw_os_error(24)).unwrap();
+        fault.send(rustix::io::Errno::MFILE.into()).unwrap();
         // The loop has the error: it is in the pause or about to enter it.
         yielded_rx.recv().await.unwrap();
         let stopped = std::time::Instant::now();
