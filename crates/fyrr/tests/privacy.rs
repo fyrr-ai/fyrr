@@ -991,6 +991,7 @@ mod providers {
             "child-error",
             "child-exit",
             "child-timeout",
+            "child-memory",
             "child-parent-error",
         ] {
             let mut sentinels = Sentinels::new();
@@ -1001,15 +1002,16 @@ mod providers {
             data["pid_file"] = pid_file.to_str().unwrap().into();
             data["detached"] = detached.into();
             let fixture = sandbox.input("docs.json", &data.to_string());
-            let config = sandbox.input(
-                "fyrr.toml",
-                &config_with(&source(
-                    "review",
-                    "sentinel-review",
-                    &fixture,
-                    &format!("mode = \"{mode}\""),
-                )),
+            let mut source = source(
+                "review",
+                "sentinel-review",
+                &fixture,
+                &format!("mode = \"{mode}\""),
             );
+            if mode == "child-memory" {
+                source.push_str("\n[writer]\nworker_memory_max_bytes = '512MiB'\n");
+            }
+            let config = sandbox.input("fyrr.toml", &config_with(&source));
             // Watchdog also bounds the test when the old blocking reader regresses.
             let mut command = common::fyrr();
             command
@@ -1048,6 +1050,11 @@ mod providers {
             }
             let output = child.wait_with_output().unwrap();
             let deadline = Instant::now() + Duration::from_secs(2);
+            #[cfg(target_os = "macos")]
+            #[allow(unsafe_code)]
+            // SAFETY: signal zero checks existence without sending a signal.
+            let alive = |pid: u32| unsafe { libc::kill(pid as i32, 0) == 0 };
+            #[cfg(not(target_os = "macos"))]
             let alive = |pid: u32| {
                 std::fs::read_to_string(format!("/proc/{pid}/stat"))
                     .ok()
@@ -1060,6 +1067,9 @@ mod providers {
                 while alive(pid) && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(20));
                 }
+                #[cfg(target_os = "macos")]
+                let survived = alive(pid);
+                #[cfg(not(target_os = "macos"))]
                 let survived = std::path::Path::new(&format!("/proc/{pid}/stat")).exists();
                 if survived {
                     let _ = std::process::Command::new("/bin/kill")
@@ -1077,6 +1087,12 @@ mod providers {
                 );
             }
             assert!(completed, "{mode}: CLI exceeded watchdog");
+            if mode == "child-memory" {
+                assert!(
+                    !common::text(&output).0.contains("timed out"),
+                    "memory limit missed"
+                );
+            }
             assert_eq!(
                 output.status.code(),
                 Some(if mode == "child-success" { 0 } else { 1 }),
@@ -1361,6 +1377,26 @@ mod providers {
             || pid_file.exists().then_some(()).ok_or("no pid file"),
         );
         // The worker is the supervisor's child, and leads its own process group.
+        #[cfg(target_os = "macos")]
+        let processes = |column: usize, id: u32| -> Vec<u32> {
+            let ps = std::process::Command::new("ps")
+                .args(["-axo", "pid=,ppid=,pgid="])
+                .output()
+                .unwrap();
+            assert!(ps.status.success());
+            String::from_utf8(ps.stdout)
+                .unwrap()
+                .lines()
+                .filter_map(|line| {
+                    let mut fields = line.split_whitespace();
+                    let pid = fields.next()?.parse().ok()?;
+                    (fields.nth(column)?.parse::<u32>().ok()? == id).then_some(pid)
+                })
+                .collect()
+        };
+        #[cfg(target_os = "macos")]
+        let children = |pid| processes(0, pid);
+        #[cfg(target_os = "linux")]
         let children = |pid: u32| -> Vec<u32> {
             std::fs::read_dir(format!("/proc/{pid}/task"))
                 .into_iter()
@@ -1378,6 +1414,9 @@ mod providers {
         assert_eq!(workers.len(), 1, "{workers:?}");
         let group = workers[0];
         // Live members of the group: state and process group from `/proc/<pid>/stat`.
+        #[cfg(target_os = "macos")]
+        let members = || processes(1, group);
+        #[cfg(target_os = "linux")]
         let members = || -> Vec<u32> {
             std::fs::read_dir("/proc")
                 .unwrap()

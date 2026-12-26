@@ -2,6 +2,7 @@
 use crate::{Result, WriterError};
 use fyrr_core::config::Config;
 use rusqlite::Connection;
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -19,11 +20,46 @@ const STALE_FOREIGN_SCRATCH_AGE: std::time::Duration = std::time::Duration::from
 /// Identifies this host boot and PID namespace so `reap_dead_commands` never
 /// deletes active scratch directories belonging to another PID namespace or
 /// host sharing `TMPDIR`. Returns `None` when `/proc` metadata is restricted.
+#[cfg(target_os = "linux")]
 pub(crate) fn process_scope() -> Option<String> {
     let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
     let pid_ns = std::fs::read_link("/proc/self/ns/pid").ok()?;
     let input = format!("{}:{}", boot_id.trim(), pid_ns.to_string_lossy());
     Some(fyrr_core::limits::digest(input.as_bytes())[7..23].to_owned())
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub(crate) fn process_scope() -> Option<String> {
+    let mut uuid = [0u8; 37];
+    let mut len = uuid.len();
+    // SAFETY: sysctl receives a writable buffer and its capacity, with no new value.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            uuid.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && len == uuid.len()).then(|| fyrr_core::limits::digest(&uuid)[7..23].to_owned())
+}
+
+pub(crate) fn process_gone(pid: u32) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use rustix::process::{Pid, test_kill_process};
+        i32::try_from(pid)
+            .ok()
+            .and_then(Pid::from_raw)
+            .is_some_and(|pid| test_kill_process(pid) == Err(rustix::io::Errno::SRCH))
+    }
+    #[cfg(target_os = "linux")]
+    matches!(
+        std::fs::symlink_metadata(format!("/proc/{pid}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
 }
 
 /// A sync worker holds no namespace lease and never removes another index.
@@ -73,10 +109,8 @@ fn reap_dead_commands(base: &Path, current_scope: Option<&str>) -> Result<()> {
         let same_scope = current_scope.is_some_and(|scope| parts[1] == scope);
         if same_scope {
             // PID reuse conservatively retains a directory until that process exits.
-            match std::fs::symlink_metadata(format!("/proc/{pid}")) {
-                Ok(_) => continue,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => continue,
+            if !process_gone(pid) {
+                continue;
             }
         } else {
             // Foreign boot or PID namespace: reap only after 24 h of inactivity
@@ -208,6 +242,7 @@ pub(crate) fn open(scratch: &Path) -> Result<Connection> {
         fyrr_core::clock::now().timestamp_nanos_opt().ok_or(ERROR)?
     ));
     // Do not let SQLite create a named file while probing a deleted inode.
+    #[cfg(target_os = "linux")]
     let anonymous = rustix::fs::open(
         scratch,
         rustix::fs::OFlags::TMPFILE | rustix::fs::OFlags::RDWR | rustix::fs::OFlags::CLOEXEC,
@@ -221,6 +256,7 @@ pub(crate) fn open(scratch: &Path) -> Result<Connection> {
         )
         .ok()
     });
+    #[cfg(target_os = "linux")]
     if let Some(db) = anonymous {
         return Ok(db);
     }

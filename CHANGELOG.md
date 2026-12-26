@@ -20,6 +20,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [Compare alternatives](docs/alternatives.md) covers permissions, hosting, prices and a side-by-side trial.
 - [Open WebUI](docs/team-chat.md) adds browser chat to the team server with a shared key or each person's Keycloak login.
 - [Test your own questions](docs/team-server.md#test-your-own-questions) on the team server to check search rankings and verify that a second person cannot find or fetch a restricted page.
+- The writer can index local files on Apple silicon Macs. See [worker limits on macOS](docs/security.md#worker-limits-on-apple-silicon-needs-v030) (needs v0.3.0).
 - The [offline setup](docs/network.md#run-offline) indexes and searches local notes with preloaded images and a model file.
 - [`fyrr search`](docs/cli.md#fyrr-search), in short `fyrr s`, searches from the command line. Without a query it [searches as you type](docs/cli.md#search-as-you-type) and shows the time of each search (needs v0.3.0).
 - [`writer explain`](docs/cli.md#explain-access) shows why a person cannot see a document and what to check next on the writer host (needs v0.3.0).
