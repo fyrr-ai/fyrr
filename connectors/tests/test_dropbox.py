@@ -637,6 +637,7 @@ def test_optional_fields(tree, monkeypatch, subtests):
     source, _, known, pages, downloads, _, calls = tree
     pages[FOLDER]["entries"][0]["is_downloadable"] = True
     child = pages[CHILD]["entries"][0]
+    child["sharing_info"].update(shared_folder_id="123", parent_shared_folder_id="12")
     entry = pages[LEAF]["entries"][0]
     entry.update(
         path_display=LEAF + "/" + entry["name"],
@@ -692,13 +693,17 @@ def test_optional_fields(tree, monkeypatch, subtests):
                     assert leaf["sections"][0]["text"] == "\0"
                 else:
                     assert leaf["sections"][0]["text"] == "Čtení.md\n\n" + BODY.decode()
-                uncertain = target == "folder" and field.startswith("sharing_info")
+                uncertain = target == "folder" and key in (
+                    "sharing_info",
+                    "no_access",
+                    "traverse_only",
+                )
                 assert grants() == {
                     "dropbox:id:direct": reader,
                     "dropbox:id:leaf": () if uncertain or key == "path_lower" else reader,
                 }
                 if uncertain:
-                    assert ("personal", LEAF) not in calls
+                    assert ("personal", LEAF) in calls and ("personal", "id:leaf") not in calls
 
 
 def test_tree_moves_and_incomplete_walk(tree):
@@ -832,8 +837,8 @@ def test_tree_quarantine_and_resume(tree, monkeypatch):
     assert all(r["source_revision"].startswith("invalid:") for r in rows)
 
 
-def test_tree_readers(tree):
-    source, _, known, pages, _, personal, calls = tree
+def test_tree_readers(tree, subtests):
+    source, _, known, pages, downloads, personal, calls = tree
     [batch] = source(sync=True).content(None)
     known.update((row["root_id"], row["source_revision"]) for row in batch.changes.to_pylist())
 
@@ -888,15 +893,66 @@ def test_tree_readers(tree):
         )
     )
     assert grants() == direct
+    complete = folder(LEAF, "manuals")
     for incomplete in (
         folder(LEAF, "different"),
+        folder(LEAF, "manuals", sharing_info=None),
         folder(LEAF, "manuals", sharing_info={"read_only": True, "no_access": False}),
         folder(LEAF, "manuals", sharing_info={"read_only": True, "traverse_only": False}),
     ):
-        complete = page(folder(LEAF, "manuals"))
-        for primary, reader_view in ((complete, page(incomplete)), (page(incomplete), complete)):
-            pages[CHILD], personal[CHILD] = primary, reader_view
+        with subtests.test(conflicting=incomplete):
+            # A second page cannot resolve an ambiguous listing for this reader.
+            pages[CHILD] = page(complete)
+            personal[CHILD] = page(incomplete, cursor="late")
+            personal["late"] = page(complete)
+            assert grants() == dict.fromkeys(known, ())
+        for primary, reader_view in ((complete, incomplete), (incomplete, complete)):
+            with subtests.test(primary=primary, reader=reader_view):
+                pages[CHILD], personal[CHILD] = page(primary), page(reader_view)
+                assert grants() == direct and ("personal", "id:leaf") not in calls
+                assert (("personal", LEAF) in calls) == (primary["id"] == reader_view["id"])
+
+    def mount(identity, shared):
+        item = folder(LEAF, identity)
+        item["sharing_info"]["shared_folder_id"] = shared
+        return item
+
+    for primary, reader_view in (
+        (mount("manuals", "123"), mount("manuals", "456")),
+        (mount("manuals", "123"), complete),
+        (complete, mount("manuals", "123")),
+    ):
+        with subtests.test(primary=primary, reader=reader_view):
+            pages[CHILD], personal[CHILD] = page(primary), page(reader_view)
             assert grants() == direct and ("personal", LEAF) not in calls
+
+    pages[CHILD], personal[CHILD] = page(mount("primary", "123")), page(mount("reader", "123"))
+    with subtests.test(mount="same shared folder"):
+        assert grants() == dict.fromkeys(known, reader)
+
+    # Also reject a repeated local ID at two different in-scope paths.
+    other = CHILD + "/Other"
+    pages[other] = page()
+    pages[CHILD]["entries"].append(folder(other, "other"))
+    personal[CHILD] = page(folder(other, "reader"), cursor="late")
+    personal["late"] = page(mount("reader", "123"))
+    with subtests.test(conflicting="repeated ID"):
+        assert grants() == dict.fromkeys(known, ())
+
+    # Private parents can contain a shared mount. Their files stay private.
+    personal.clear()
+    del pages[FOLDER]["entries"][1]["sharing_info"]
+    private = downloads["id:private"] = nested(CHILD, "private", "Private.txt")
+    pages[CHILD] = page(private, mount("primary", "123"))
+    personal[CHILD] = page(private, mount("reader", "123"))
+    [row] = next(source(sync=True).content(None)).changes.to_pylist()
+    known[row["root_id"]] = row["source_revision"]
+    for local in ("id:child", "id:private-parent"):
+        with subtests.test(parent=local):
+            root, parent = pages[FOLDER]["entries"]
+            personal[FOLDER] = page(root, dict(parent, id=local))
+            assert grants() == {**dict.fromkeys(known, reader), "dropbox:id:private": ()}
+            assert ("personal", "id:private") not in calls
     for flag in ("no_access", "traverse_only"):
         pages[CHILD] = page(folder(LEAF, "manuals", sharing_info={"read_only": True, flag: True}))
         with pytest.raises(ValueError, match="dropbox_folder_unreadable"):

@@ -42,6 +42,8 @@
             "required": ["read_only"],
             "properties": {
               "read_only": {"type": "boolean"},
+              "shared_folder_id": {"type": ["string", "null"], "pattern": "^[-_0-9a-zA-Z:]+$"},
+              "parent_shared_folder_id": {"type": ["string", "null"], "pattern": "^[-_0-9a-zA-Z:]+$"},
               "traverse_only": {"type": "boolean", "default": false},
               "no_access": {"type": "boolean", "default": false}
             }
