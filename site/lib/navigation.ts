@@ -383,6 +383,11 @@ export const navigation = [
         "Issues in one project of your own server."
       ],
       [
+        "connectors/jsonl.md",
+        "JSON Lines",
+        "Exported documents in one file for a fixed group of readers."
+      ],
+      [
         "connectors/linear.md",
         "Linear",
         "Issues in the teams you select."

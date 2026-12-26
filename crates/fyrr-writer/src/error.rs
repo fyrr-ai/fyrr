@@ -11,6 +11,7 @@ pub enum ProviderReason {
     CredentialRefused,
     PermissionMissing,
     RateLimited,
+    JsonlLine(u32),
     #[default]
     #[serde(other)]
     Other,
@@ -38,7 +39,7 @@ impl ProviderReason {
             Self::RateLimited => {
                 "The provider rate limit was reached, so wait before retrying the sync."
             }
-            Self::Other => return None,
+            Self::JsonlLine(_) | Self::Other => return None,
         })
     }
 }

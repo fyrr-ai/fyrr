@@ -16,8 +16,8 @@
 //! allocated, Arrow streams are inspected before they are decoded
 //! ([`super::ipc`]), every message belongs to a closed set, and a failure is
 //! one of three closed outcomes ([`Failure`]) or, at start, one closed
-//! [`StartError`]; none carries a peer-supplied value but a version string
-//! that has the shape of a version, and a [`FailureCode`] from fyrr's own list.
+//! [`StartError`]. Diagnostics keep only a well-formed version, a [`FailureCode`]
+//! from fyrr's own list and a bounded JSON Lines line number.
 
 use super::failure_code::FailureCode;
 use super::interpreter;
@@ -231,8 +231,18 @@ impl From<WireError> for Failure {
     }
 }
 
-/// Keep only a listed connector code alongside the closed cause.
+/// Keep only a listed connector code and, for JSON Lines, a bounded line number.
 fn provider_failure(code: Option<String>, cause: ProviderReason) -> Failure {
+    if let Some(line @ 1..=100_001) = code
+        .as_deref()
+        .and_then(|code| code.strip_prefix("jsonl_invalid_line_"))
+        .and_then(|number| number.parse::<u32>().ok())
+    {
+        return Failure::Provider(
+            FailureCode::parse("jsonl_invalid_line"),
+            ProviderReason::JsonlLine(line),
+        );
+    }
     Failure::Provider(code.as_deref().and_then(FailureCode::parse), cause)
 }
 
@@ -341,7 +351,7 @@ enum Message {
     Started,
     Done,
     Failed {
-        /// Any text: [`provider_failure`] keeps only a listed code.
+        /// [`provider_failure`] checks the code and any line number.
         #[serde(default)]
         code: Option<String>,
         #[serde(default)]

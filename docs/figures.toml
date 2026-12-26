@@ -2007,6 +2007,16 @@ doc = "docs/connectors/outlook.md"
 texts = ["name or address over 1 KiB"]
 
 [[limit]]
+doc = "docs/connectors/jsonl.md"
+texts = [
+  "up to 512 bytes",
+  "to 4,096 bytes",
+  "1 GiB per file",
+  "16 MiB per line",
+  "8 MiB by default",
+]
+
+[[limit]]
 doc = "docs/connectors/local-files.md"
 texts = [
   "such as one over 512 bytes or with a control character",
