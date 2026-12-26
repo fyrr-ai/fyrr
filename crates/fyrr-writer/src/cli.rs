@@ -1,5 +1,8 @@
 //! The `fyrr writer` subcommands, full build only.
 
+mod connect;
+pub use connect::Connect;
+
 use crate::{Result, WriterError};
 use std::io::IsTerminal;
 use std::path::Path;
@@ -22,6 +25,8 @@ use crate::sync::{self, SyncOptions};
 /// Writing and administration commands.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum WriterCommand {
+    /// Sign in to OneDrive, choose a folder and print a source without indexing.
+    Connect(Connect),
     /// Check one source's credentials and scope without syncing or writing.
     Check { source: String },
     /// Sync all configured sources, or the named ones, into prepared envelopes.
@@ -290,7 +295,8 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
     // and explain read the policy of the head they inspect.
     let existing = !matches!(
         command,
-        WriterCommand::Check { .. }
+        WriterCommand::Connect(_)
+            | WriterCommand::Check { .. }
             | WriterCommand::Namespace { .. }
             | WriterCommand::Sync {
                 directory: false,
@@ -309,6 +315,7 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
             WriterCommand::Providers | WriterCommand::Worker(_) => {
                 unreachable!("handled before config")
             }
+            WriterCommand::Connect(args) => runtime.block_on(args.run(config)),
             WriterCommand::Check { source } => crate::check::run(config, path, source),
             WriterCommand::Sync {
                 sources,

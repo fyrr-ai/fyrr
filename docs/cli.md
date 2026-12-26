@@ -229,6 +229,7 @@ when the files do not fit the memory of the reader. If it fails with
 | `writer namespace recovery accept-backup-rights` | On a copy: serves the rights from the backup, because they cannot be read again. [Details](#open-the-recovery-gate-of-a-copy). |
 | `writer namespace delete [--export DIR] [--delete-data NAME]` | Without a flag, prints the plan. With one, deletes the namespace and all its data. [Details](#delete-a-namespace). |
 | `writer namespace list [--prefix P] [--page-size N [--cursor C]]` | Prints the names of the namespaces in the storage root. [Details](#create-freeze-and-list-namespaces). |
+| `writer connect PROVIDER --client-id ID --reader READER… [--no-browser]` | [Connect OneDrive](#connect-onedrive) in a browser and print a source (needs v0.3.0). |
 | `writer check SOURCE` | Tests the connection and counts what one source can see before the first sync (needs v0.3.0). [Details](#check-a-source). |
 | `writer sync [SOURCES…] [--kind KIND]… [--full] [--dry-run] [--due] [--jobs N] [--timeout DURATION] [--json]` | Reads the sources and prepares what changed. Runs `--jobs` (default `4`, 1–256) sources at once and stops a worker after `--timeout` (default `10m`). [Details](#sync-sources). |
 | `writer sync --directory [--timeout DURATION]` | Reads the users and groups of the configured directory and publishes them. [Details](#sync-the-directory). |
@@ -247,6 +248,24 @@ when the files do not fit the memory of the reader. If it fails with
 | `writer source purge SOURCE [--confirm]` | Without `--confirm`, prints the plan. With it, retires the source and deletes its data. [Details](#retire-and-purge-a-source). |
 | `writer keys` | Publishes the configured API keys. [Details](#publish-api-keys). |
 | `writer credential --name NAME --from-env VARIABLE` | Stores the value of a variable as an encrypted credential. [Details](#store-a-credential). |
+
+### Connect OneDrive
+
+**Needs v0.3.0.** The only provider is `onedrive`. [Register a public app](connectors/onedrive.md#browser-sign-in)
+and use its application ID with an existing namespace and [encryption key](#store-a-credential).
+
+```sh
+fyrr writer connect onedrive --client-id "$CLIENT_ID" --reader grp:engineering
+```
+
+Repeat `--reader` for each user (`usr:ID`) or group (`grp:ID`). All get every
+indexed file in the folder. Confirm `Files.Read` with `y`. The command prints
+the link to stderr and runs `xdg-open` unless you pass `--no-browser`.
+[Over SSH](connectors/onedrive.md#browser-sign-in), forward the port first.
+
+Enter a folder number to [store the credential](#store-a-credential) and print
+TOML to stdout. Press Enter to cancel without writing. The command never edits
+your configuration or starts a sync.
 
 ### Check a source
 
