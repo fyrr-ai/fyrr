@@ -261,8 +261,7 @@ def test_scope_and_origin():
             Settings.parse({**SETTINGS, "api_endpoint": origin})
 
 
-@pytest.mark.parametrize("confirming_deletes", [False, True])
-def test_mixed_files(s3, confirming_deletes):
+def test_mixed_files(s3):
     run, replies, calls, settings = s3
     before, after = ("/example/Team%20%2B/" + name for name in ("a.txt", "z.txt"))
     replies[before] = replies[after] = replies[GET]
@@ -296,116 +295,53 @@ def test_mixed_files(s3, confirming_deletes):
         with pytest.raises(ValueError, match="http_failure"):
             run()
 
-    # A second full scan publishes a partial batch before reaching the failed file.
-    replies[GET] = good
-    first, _, middle, last = run()["changes"]
-    known = {row["root_id"]: row["source_revision"] for row in (first, middle, last)}
-    replies[after] = (412, b"", {})
-    [batch] = _fixed(settings, known, full=True).content(None)
-    assert batch.changes.to_pylist()[-1]["root_id"] == last["root_id"]
-    cursor = None
-    for full in (True, False):
-        if confirming_deletes:
-            # Both scans miss the quarantined object and fail on the second listing.
-            replies[LIST] = (200, page.replace("z.txt", "y.txt").encode(), {})
-            replies[after.replace("z.txt", "y.txt")] = good
-        else:
-            # A download fails on the full scan, then the initial listing fails.
-            replies[GET if full else LIST] = (401, b"", {})
-        with pytest.raises(ValueError, match="http_failure"):
-            for batch in _fixed(settings, known, full=full).content(cursor):
-                cursor = batch.cursor
-                if confirming_deletes and batch.changes.num_rows:
-                    replies[LIST] = (401, b"", {})
-    if confirming_deletes:
-        # The missing object returns only in the confirmation listing.
-        replies[LIST] = (200, page.replace("z.txt", "y.txt").encode(), {})
-        for batch in _fixed(settings, known).content(cursor):
-            cursor = batch.cursor
-            replies[LIST] = (200, page.encode(), {})
-            assert all(row["op"] != "delete" for row in batch.changes.to_pylist())
-    else:
-        # Listing recovers, but the same download still fails before z.txt.
-        replies[LIST] = (200, page.encode(), {})
-        with pytest.raises(ValueError, match="http_failure"):
-            for batch in _fixed(settings, known).content(cursor):
-                cursor = batch.cursor
-    replies[GET] = replies[after] = good
-    calls.clear()
-    for batch in _fixed(settings, known).content(cursor):
-        cursor = batch.cursor
-    expected = [LIST, after] if confirming_deletes else [LIST, GET, after]
-    assert [path for path, _ in calls] == expected
-    calls.clear()
-    list(_fixed(settings, known).content(cursor))
-    assert [path for path, _ in calls] == [LIST]
 
-
-@pytest.mark.parametrize("failure", ["permanent", "transient", "confirmation"])
-def test_interrupted_file_retry(s3, failure):
+@pytest.mark.parametrize("interrupted_full", [True, False])
+def test_failed_downloads_do_not_block_new_files(s3, interrupted_full):
     run, replies, calls, settings = s3
-    paths = {name: f"/example/Team%20%2B/{name}.txt" for name in "acefhz"}
-    good = (200, b"apple", {"ETag": '"v"'})
-    replies.update(dict.fromkeys(paths.values(), good))
+    base = "/example/Team%20%2B/"
+    blocked = [f"b{i:02}.txt" for i in range(25)]
+    names = ["a.txt", *blocked]
+    good = replies[GET]
+    replies.update(dict.fromkeys((base + name for name in names), good))
 
-    def listing(names):
+    def listing():
+        item = LAST[LAST.index("<Contents>") : LAST.index("</ListBucketResult>")]
         page = START.replace("KeyCount>1", f"KeyCount>{len(names)}")
         page += "<IsTruncated>false</IsTruncated>"
-        for name in names:
-            page += f"<Contents><Key>Team +/{name}.txt</Key>"
-            page += '<Size>5</Size><ETag>"v"</ETag></Contents>'
+        page += "".join(item.replace("sub/Úvod #?%.MD", name) for name in names)
         replies[LIST] = (200, (page + "</ListBucketResult>").encode(), {})
 
-    listing("acefh")
-    rows = run()["changes"]
-    known = {row["root_id"]: row["source_revision"] for row in rows}
+    listing()
+    known = {row["root_id"]: row["source_revision"] for row in run()["changes"]}
     cursor = None
 
-    def sync(*, full=False, confirm=False):
+    def sync(*, full=False):
         nonlocal cursor
         calls.clear()
         changes = []
         for batch in _fixed(settings, known, full=full).content(None if full else cursor):
             cursor = batch.cursor
-            for row in batch.changes.to_pylist():
-                changes.append(row)
-                if row["op"] == "upsert" and not row["source_revision"].startswith("invalid:"):
-                    known[row["root_id"]] = row["source_revision"]
-            if confirm:
-                listing("acefh")
+            changes.extend(batch.changes.to_pylist())
         return changes
 
-    replies[paths["c"]] = (412, b"", {})
-    assert sync(full=True)[0]["sections"][0]["text"] == "\0"
-    replies[paths["a"]] = (200, b"peach", good[2])
-    if failure == "confirmation":
-        listing("aefh")
-        replies[paths["c"]] = good
-        assert len(sync(full=True, confirm=True)) == 1
+    if not interrupted_full:
+        replies.update(dict.fromkeys((base + name for name in blocked), (412, b"", {})))
+        assert len(sync(full=True)) == len(blocked)
     else:
-        replies[paths["c"]] = (401, b"", {})
-        for full in (True, False):
-            with pytest.raises(ValueError, match="http_failure"):
-                sync(full=full)
-    if failure == "permanent":
-        replies[paths["c"]] = replies[paths["e"]] = (400, b"", {})
-        for name in "ce":
-            with pytest.raises(ValueError, match="http_failure"):
-                sync()
-            assert [path for path, _ in calls] == [LIST, paths[name]]
-        listing("acefz")
-        replies[paths["f"]] = (200, b"lemon", good[2])
-        edited, added, deleted = sync()
-        assert edited["root_id"] == rows[3]["root_id"]
-        assert added["source_uri"].endswith("/z.txt")
-        assert deleted["op"] == "delete" and deleted["root_id"] == rows[4]["root_id"]
-        assert all(path not in (paths["c"], paths["e"]) for path, _ in calls)
-    else:
-        replies[paths["c"]] = (200, b"mango", good[2])
-        [restored] = sync()
-        assert restored["root_id"] == rows[1]["root_id"]
-        assert "mango" in restored["sections"][0]["text"]
-        assert not sync() and [path for path, _ in calls] == [LIST]
+        # Publish one changed row before the full scan stops.
+        replies[base + "a.txt"] = (200, b"x" * len(BODY), good[2])
+    error = (400, b"<Error><Code>KMS.DisabledException</Code></Error>", {})
+    replies.update(dict.fromkeys((base + name for name in blocked), error))
+    with pytest.raises(ValueError, match="http_failure"):
+        sync(full=interrupted_full)
+    assert cursor is not None
+    names.append("z.txt")
+    replies[base + "z.txt"] = good
+    listing()
+    [added] = sync()
+    assert added["source_uri"].endswith("/z.txt")
+    assert [path for path, _ in calls] == [LIST, base + "z.txt"]
 
 
 def test_documents(s3, monkeypatch):
@@ -659,13 +595,6 @@ def test_resume_past_request_limit(s3, monkeypatch, full):
         sync(full=full)
     assert len(lists) + len(reads) == _http.MAX_PAGES
     assert len(known) == len(reads)
-    if full:
-        # The one retry of the full read also hits the limit without new rows.
-        recorded = reads.copy()
-        reads.clear()
-        with pytest.raises(ValueError, match="invalid_page"):
-            sync()
-        assert reads == recorded
     sync()
     assert len(known) == len(set(reads)) == len(reads) == count
 

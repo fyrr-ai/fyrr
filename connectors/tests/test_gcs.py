@@ -279,28 +279,74 @@ def test_changed_objects(gcs, monkeypatch):
     )
 
 
-def test_retry_limit_after_interrupted_full_scan(gcs, monkeypatch):
-    run, item, page, media, calls, _, settings = gcs
-    names = ["a.txt", *(f"b{i:03}.txt" for i in range(252)), "zz.txt"]
-    page["items"] = [dict(item, name="docs/" + name) for name in names]
-    rows = run()["changes"]
-    known = {row["root_id"]: row["source_revision"] for row in rows}
-    stamps = sorted(row["source_revision"].split(":")[1] for row in rows[1:-1])
-    # Two pages and all but the last download fit. Only the middle 252 fail.
-    monkeypatch.setattr(_http, "MAX_PAGES", 255)
-    media["status"] = 412
+def test_retry_limit_leaves_room_for_new_files(gcs, monkeypatch):
+    *_, settings = gcs
+    names = ["a", *(f"b{i:03}" for i in range(252))]
+    pages = 1
+    generation = "1"
+    denied = False
+    reads = []
+
+    def answer(request):
+        url = urlsplit(request.url)
+        if url.path != LIST:
+            reads.append(url.path)
+            if denied and "docs%2Fb" in url.path:
+                return 412, b"", {}
+            return 200, b"x", {}
+        number = int(parse_qs(url.query).get("pageToken", ["1"])[0])
+        page = {"kind": "storage#objects"}
+        if number < pages:
+            page["nextPageToken"] = str(number + 1)
+        else:
+            page["items"] = [
+                dict(
+                    bucket="example",
+                    name=f"docs/{name}.txt",
+                    generation=generation if name.startswith("b") else "1",
+                    size="1",
+                )
+                for name in names
+            ]
+        return 200, page, {}
+
+    session = _http.session()
+    session.mount(settings["api_endpoint"], WorldAdapter(answer))
+    monkeypatch.setattr(_http, "session", lambda headers: session)
+    known = {}
     cursor = None
-    for full in (True, False):
-        calls.clear()
-        with pytest.raises(ValueError, match="invalid_page"):
-            for batch in scan("gcs", settings, SCOPE, known, full=full).content(cursor):
-                cursor = batch.cursor
-        assert len(calls) == 255
-    assert cursor.partition(":")[2].split(",") == stamps[:251]
-    calls.clear()
-    media["status"] = 200
-    list(scan("gcs", settings, SCOPE, known).content(cursor))
-    assert len(calls) == 2 + 251
+
+    def sync(*, full=False):
+        nonlocal cursor
+        reads.clear()
+        changes = []
+        source = scan("gcs", settings, SCOPE, known, full=full)
+        for batch in source.content(None if full else cursor):
+            cursor = batch.cursor
+            changes.extend(batch.changes.to_pylist())
+        return changes
+
+    known.update((row["root_id"], row["source_revision"]) for row in sync())
+    denied = True
+    assert len(sync(full=True)) == 252
+    assert len(sync()) == len(reads) == 251
+    # The last request goes to a saved retry. The next pass must reach z.
+    pages = 9999
+    names.append("z")
+    with pytest.raises(ValueError, match="invalid_page"):
+        sync()
+    assert len(reads) == 1 and "docs%2Fb" in reads[0]
+    [added] = sync()
+    assert added["source_uri"].endswith("/z.txt")
+    assert len(reads) == 1 and reads[0].endswith("docs%2Fz.txt")
+
+    # Changed versions need no cursor space, even with more than 251 failures.
+    known[added["root_id"]] = added["source_revision"]
+    pages = 1
+    generation = "2"
+    assert len(sync()) == len(reads) == 252
+    denied = False
+    assert len(sync()) == len(reads) == 252
 
 
 def test_resume_past_request_limit(gcs, monkeypatch):
