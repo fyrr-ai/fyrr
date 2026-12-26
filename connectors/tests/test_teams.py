@@ -355,7 +355,18 @@ def test_thread_quarantine_and_deletion(teams):
 
 
 @pytest.mark.parametrize(
-    "kind", ["adaptive", "hero", "thumbnail", "o365connector", "table", "show-card"]
+    "kind",
+    [
+        "adaptive",
+        "hero",
+        "thumbnail",
+        "o365connector",
+        "table",
+        "show-card",
+        "rich-text",
+        "choices",
+        "activity",
+    ],
 )
 def test_card_post(teams, kind):
     card = {"title": "Rozvrh 🦊", "text": "明日"}
@@ -372,11 +383,27 @@ def test_card_post(teams, kind):
             ]
         }
     content_type = "application/vnd.microsoft.card." + kind
-    if kind == "o365connector":
+    expected = "Rozvrh 🦊\n明日"
+    if kind in ("o365connector", "activity"):
         content_type = "application/vnd.microsoft.teams.card.o365connector"
         card = {"title": "Rozvrh 🦊", "sections": [{"text": "明日"}]}
-    if kind in ("table", "show-card"):
+    if kind == "activity":
+        card = {
+            "sections": [
+                {"activityTitle": "Rozvrh 🦊", "activitySubtitle": "明日", "activityText": "Pátek"}
+            ]
+        }
+        expected += "\nPátek"
+    if kind in ("table", "show-card", "rich-text", "choices"):
         content_type = "application/vnd.microsoft.card.adaptive"
+    if kind == "rich-text":
+        inlines = ["Rozvrh 🦊", {"type": "TextRun", "text": "明日"}]
+        card = {"body": [{"type": "RichTextBlock", "inlines": inlines}]}
+    elif kind == "choices":
+        choice = {"title": "明日", "value": "internal"}
+        field = {"type": "Input.ChoiceSet", "id": "day", "label": "Rozvrh 🦊"}
+        card = {"body": [dict(field, value="internal", choices=[choice])]}
+    elif kind in ("table", "show-card"):
         table = {"type": "Table", "rows": [{"cells": [{"items": [card]}]}]}
         card = {"body": [table]}
         if kind == "show-card":
@@ -388,7 +415,7 @@ def test_card_post(teams, kind):
     )
     row = teams[0]("content", post=post).documents[0]["body"]["changes"][0]
     assert row["metadata"]["title"] == "Rozvrh 🦊"
-    assert row["sections"][0]["text"] == f"Jiří · {STAMP}\nRozvrh 🦊\n明日"
+    assert row["sections"][0]["text"] == f"Jiří · {STAMP}\n{expected}"
 
 
 def test_image_post_title(teams):
@@ -397,7 +424,9 @@ def test_image_post_title(teams):
     assert row["metadata"]["title"] == "Teams message 7"
 
 
-@pytest.mark.parametrize("broken", ["empty", "no-standard", "channels", "replies"])
+@pytest.mark.parametrize(
+    "broken", ["empty", "no-standard", "channels", "replies", "deleted", "deleted-new-etag"]
+)
 def test_incomplete_team_cannot_reconcile(monkeypatch, broken):
     monkeypatch.setenv("FYRR_TEAMS_PRIMARY", "primary")
 
@@ -418,6 +447,15 @@ def test_incomplete_team_cannot_reconcile(monkeypatch, broken):
                         {"value": [standard, private], "@odata.count": 3, "@odata.nextLink": link},
                     )
                 return self.send_json(200, {"value": [standard]})
+            if url.path == PATH and broken.startswith("deleted"):
+                deleted = dict(message("9"), deletedDateTime=STAMP, etag="1")
+                if url.query == "$skiptoken=next":
+                    if broken == "deleted-new-etag":
+                        deleted["etag"] = "2"
+                    return self.send_json(200, {"value": [deleted]})
+                return self.send_json(
+                    200, {"value": [deleted], "@odata.count": 2, "@odata.nextLink": link}
+                )
             if url.path == PATH and broken == "replies":
                 post = dict(message("7"), replies=[message("81", "7"), message("82", "7")])
                 post["replies@odata.count"] = 3
@@ -427,10 +465,12 @@ def test_incomplete_team_cannot_reconcile(monkeypatch, broken):
                 return self.send_json(200, {"value": [message("82", "7")]})
             self.send_json(200, {"value": []})
 
-    with (
-        Serving(Handler) as server,
-        pytest.raises(ValueError, match=r"teams_channel_invalid|graph_response_invalid"),
-    ):
+    error = "graph_response_invalid"
+    if broken in ("empty", "no-standard"):
+        error = "teams_channel_invalid"
+    elif broken.startswith("deleted"):
+        error = "teams_message_invalid"
+    with Serving(Handler) as server, pytest.raises(ValueError, match=error):
         testkit.run_sync(
             "teams",
             "reconcile",

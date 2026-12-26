@@ -37,22 +37,38 @@ def _card_text(node) -> Iterator[str]:
             yield from _card_text(item)
     elif isinstance(node, dict):
         for key, value in node.items():
-            if key in ("title", "subtitle", "text", "summary", "name", "value") and isinstance(
-                value, str
-            ):
+            if key == "value" and node.get("type") == "Input.ChoiceSet":
+                continue
+            if key in (
+                "title",
+                "subtitle",
+                "text",
+                "summary",
+                "name",
+                "value",
+                "label",
+                "activityTitle",
+                "activitySubtitle",
+                "activityText",
+            ) and isinstance(value, str):
                 yield value
+            elif key == "inlines" and isinstance(value, list):
+                for inline in value:
+                    if isinstance(inline, str):
+                        yield inline
+                    else:
+                        yield from _card_text(inline)
             elif key in (
                 "body",
                 "items",
                 "columns",
                 "facts",
-                "inlines",
                 "sections",
                 "rows",
                 "cells",
             ):
                 yield from _card_text(value)
-            elif key in ("actions", "buttons") and isinstance(value, list):
+            elif key in ("actions", "buttons", "choices") and isinstance(value, list):
                 for action in value:
                     if isinstance(action, dict) and isinstance(action.get("title"), str):
                         yield action["title"]
@@ -205,7 +221,13 @@ def _posts(api, path: str):
         expanded = False
         return api.get(target, params={"$top": "1"})
 
+    # A repeated tombstone can mask a missing live post in the reported count.
+    seen = set()
     for post in pages(api, path, params={"$top": "50", "$expand": "replies"}, get_page=get_page):
+        identity = post.get("id")
+        if not isinstance(identity, str) or identity in seen:
+            raise ValueError("teams_message_invalid")
+        seen.add(identity)
         yield post, expanded
 
 
