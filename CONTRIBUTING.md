@@ -4,6 +4,28 @@ Thank you for helping. This guide covers the build host, the one
 verification command and the rules every change follows. Security issues go
 through [SECURITY.md](SECURITY.md), not public issues.
 
+## A first change
+
+Try the [Markdown provider](examples/markdown-provider) without building fyrr.
+On Linux, install [uv](https://docs.astral.sh/uv/getting-started/installation/)
+and your distribution's `tzdata` package (PyArrow needs it for timestamps).
+Run these commands from the repository root.
+
+```sh
+cd examples/markdown-provider
+uv sync --locked
+uv run --locked pytest tests/test_provider.py::test_content_matches_the_golden_output
+```
+
+In a clean Ubuntu 26.04 x86-64 container with uv 0.13.7, changing directories
+took under 1 ms. Installing the pinned Python and dependencies took 24.36 s
+with an empty cache. The test took 0.99 s and printed `1 passed`.
+
+After an edit, repeat only the last command (0.26 s here). To select another
+test, give pytest its file path and function name separated by `::`.
+The [connector guide](docs/connectors/authoring.md) walks through this test.
+For changes to fyrr itself, start with the build host below.
+
 ## Build host
 
 Builds are supported on **Linux x86-64 and aarch64**: the pinned tools
