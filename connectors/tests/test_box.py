@@ -190,7 +190,7 @@ def test_document_extraction(box, monkeypatch):
     [row] = next(connector.content(None)).changes.to_pylist()
     assert (row["op"], row["root_id"]) == ("delete", "box:42:7")
     monkeypatch.setattr(sys, "executable", "/bin/false")
-    with pytest.raises(ValueError, match="document_worker_failed"):
+    with pytest.raises(RuntimeError, match="document_worker_failed"):
         run()
 
 

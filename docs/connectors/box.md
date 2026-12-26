@@ -53,6 +53,11 @@ A file disappears from fyrr when it leaves the folder, gets another extension or
 longer holds any text. If nothing at all is left in the folder, see
 [An empty folder or prefix](README.md#an-empty-folder-or-prefix).
 
+Content sync checks the Box file version in the listing and skips unchanged
+indexed files (needs v0.3.0).
+The first run after upgrade reads every file once more. With `permissions = "sync"`,
+run permissions sync after the content commit to restore access.
+
 ## PDF and Office files
 
 Set `include_documents = true` under `[sources.scope]` and install the extra
@@ -60,8 +65,9 @@ Set `include_documents = true` under `[sources.scope]` and install the extra
 
 ## Limits
 
-- Each file takes two requests, because Box redirects downloads. So one scan reads fewer
-  than 5,000 files.
+- Box redirects downloads, so each takes two requests. A content sync can continue on
+  the next run. For full reads or synchronized access, keep the folder under 5,000 files
+  so each pass fits in 10,000 requests.
 - The folder may hold up to 100,000 items, counting subfolders and files that are not read.
 - A file over 16 MiB or `writer.document_max_bytes` goes into quarantine and is not
   downloaded.
@@ -79,3 +85,6 @@ access_token = { env = "FYRR_BOX_ALICE_TOKEN" }
 [Connect](access.md#connect-accounts-to-people) `usr:profile:engineering-docs:alice` to
 Alice. A new version of a file must be confirmed again for each person, even when its
 text is the same.
+
+Each [reader profile](access.md#what-a-run-costs) must download the listed
+version in both passes and get the same bytes as the indexer (needs v0.3.0).

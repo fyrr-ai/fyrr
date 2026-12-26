@@ -53,6 +53,11 @@ A file disappears from fyrr when it leaves the folder or no longer holds any tex
 at all is left in the folder, see
 [An empty folder or prefix](README.md#an-empty-folder-or-prefix).
 
+Content sync checks the Dropbox revision in the listing and skips unchanged
+indexed files (needs v0.3.0).
+The first run after upgrade reads every file once more. With `permissions = "sync"`,
+run permissions sync after the content commit to restore access.
+
 ## PDF and Office files
 
 Set `include_documents = true` under `[sources.scope]` and install the extra
@@ -81,3 +86,6 @@ access_token = { env = "FYRR_DROPBOX_ALICE" }
 [Connect](access.md#connect-accounts-to-people) `usr:profile:team-docs:alice` to Alice. Groups
 and shared links are not read. A new version of a file must be confirmed again for each
 person, even when its text is the same.
+
+Each [reader profile](access.md#what-a-run-costs) must download the listed
+version in both passes and get the same bytes as the indexer (needs v0.3.0).
