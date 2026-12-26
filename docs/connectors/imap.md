@@ -59,9 +59,12 @@ sorted by address, with up to 50 recipients each for `To` and `Cc`. It skips
 other recipients.
 `From` is what the message claims. It does not prove who sent it.
 
-To keep scans moving, fyrr skips a header value over 32 KiB or a list with
+For these fields, fyrr skips a header value over 32 KiB or a list with
 more than 1,024 entries. It skips an individual mailbox over 1 KiB (name
 included) or with a run of 64 commas, periods or semicolons.
+
+With v0.3.0, fyrr quarantines messages with a subject over 32 KiB or
+structured MIME header values over 4 KiB each or 256 KiB across all parts.
 
 | Field | Value |
 | --- | --- |

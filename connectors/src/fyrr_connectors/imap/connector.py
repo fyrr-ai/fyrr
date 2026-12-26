@@ -23,21 +23,34 @@ class _HeaderLimit(Exception):
     pass
 
 
-class _Message(EmailMessage):
-    def set_raw(self, name: str, value: str) -> None:
-        # BytesParser supplies one character per byte, including continuation
-        # lines, before it interprets any part's type or multipart boundary.
-        field = name.lower()
-        if field in (
-            "content-type",
-            "content-disposition",
-            "content-transfer-encoding",
-            "mime-version",
-        ) and (len(value) > 4096 or value.count(";") > 256):
-            raise _HeaderLimit
-        if field == "subject" and len(value) > 32 * 1024:
-            raise _HeaderLimit
-        super().set_raw(name, value)
+def _parse(raw: bytes) -> EmailMessage:
+    # BytesParser creates one instance per part. All parts share these limits.
+    remaining_bytes = 256 * 1024
+    remaining_marks = 4096
+
+    class Message(EmailMessage):
+        def set_raw(self, name: str, value: str) -> None:
+            nonlocal remaining_bytes, remaining_marks
+            # Each character represents one byte, including continuation lines.
+            field = name.lower()
+            if field in (
+                "content-type",
+                "content-disposition",
+                "content-transfer-encoding",
+                "mime-version",
+            ):
+                if len(value) > min(4096, remaining_bytes):
+                    raise _HeaderLimit
+                marks = value.count(";") + value.count("(")
+                if marks > min(256, remaining_marks):
+                    raise _HeaderLimit
+                remaining_bytes -= len(value)
+                remaining_marks -= marks
+            if field == "subject" and len(value) > 32 * 1024:
+                raise _HeaderLimit
+            super().set_raw(name, value)
+
+    return BytesParser(Message, policy=policy.strict).parsebytes(raw)
 
 
 class _Session(imaplib.IMAP4_SSL):
@@ -141,7 +154,7 @@ def _render(raw: bytes) -> tuple[str, str]:
     if len(raw) > MAX_BYTES:
         return "(No subject)", "\0"
     try:
-        message = BytesParser(_Message, policy=policy.strict).parsebytes(raw)
+        message = _parse(raw)
         title = str(message.get("Subject", "")).strip() or "(No subject)"
         content = _mail.content(_body(message), message)
         # Some codecs can produce lone surrogates even with strict decoding.

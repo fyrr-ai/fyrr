@@ -250,6 +250,11 @@ def test_read_only_folder(mailbox, monkeypatch):
             Scope.parse({"mailbox": folder})
 
 
+def _mixed_parts(disposition, count):
+    part = b"--x\r\nContent-Disposition: " + disposition + b"\r\n\r\nhi\r\n"
+    return b"Content-Type: multipart/mixed; boundary=x\r\n\r\n" + part * count + b"--x--\r\n"
+
+
 @pytest.mark.parametrize(
     "raw",
     [
@@ -257,6 +262,9 @@ def test_read_only_folder(mailbox, monkeypatch):
         pytest.param(b"Content-Transfer-Encoding: base64\r\n\r\n!!!!", id="base64"),
         pytest.param(b"Content-Type: text/plain; charset=unknown\r\n\r\nhi", id="charset"),
         pytest.param(b"Content-Type: text/plain" + b";" * 512 + b"\r\n\r\nhi", id="parameters"),
+        pytest.param(b"Content-Type: text/plain" + b"(a)" * 256 + b";\r\n\r\nhi", id="comments"),
+        pytest.param(_mixed_parts(b"inline" + b"(a);" * 128, 16), id="multipart-delimiters"),
+        pytest.param(_mixed_parts(b"inline".ljust(4096), 64), id="multipart-bytes"),
         pytest.param(
             b"Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n\r\nhi\r\n"
             b"--x\r\ncOntent-Disposition: inline" + b"\r\n\t;" * 300 + b"\r\n\r\ntext\r\n--x--\r\n",
