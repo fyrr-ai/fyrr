@@ -358,8 +358,10 @@ def test_resume_without_indexed_text(folder, case, monkeypatch):
         sync()
         assert not known and len(quarantined) == n
         refused.clear()
+        # Extend the group while recovering the refused text, with the
+        # optional mask still missing. Only a new quarantine changes the IDs.
         if slow:
-            populate(n + 2, bad=bad)
+            populate(n + 3, bad=[*bad, n + 3])
             monkeypatch.setattr(_snapshot, "monotonic", lambda: len(calls) * 0.2)
             batches = source().content(cursor)
             batch = next(batches)
@@ -367,12 +369,13 @@ def test_resume_without_indexed_text(folder, case, monkeypatch):
             assert not batch.changes.num_rows and 60 <= len(calls) * 0.2 < 75
             cursor = batch.cursor
         else:
+            populate(n + 2, bad=bad, blank=[n + 2])
             with pytest.raises(ValueError, match="invalid_page"):
                 sync()
             assert len(calls) == _http.MAX_PAGES
         sync()
         assert root in known and ("download", "1") not in calls
-        assert len(quarantined) == n
+        assert len(quarantined) == n + slow
         if slow:
             assert f"box:42:{n + 2}" in known and len(calls) * 0.2 < 75
         sync()

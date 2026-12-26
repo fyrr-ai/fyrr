@@ -276,6 +276,7 @@ class CheckpointedFiles(DelegatedFiles[SettingsT, ScopeT]):
                         if readable != (1 << offset) - 1:
                             stable = proof
                         identified = not kept or roots.digest() == proof.roots
+                        skipped = self._position - block * _BLOCK
                         if not identified:
                             reported.clear()
                         for i, file in enumerate(buffered):
@@ -292,10 +293,23 @@ class CheckpointedFiles(DelegatedFiles[SettingsT, ScopeT]):
                                 # replayed row only once its batch contains it.
                                 change = self._listed_change(file, known, seen)
                                 if change and not change.source_revision.startswith("invalid:"):
+                                    readable |= 1 << i
                                     yield change, partial(self._advance, position)
                                 elif change:
                                     self._advance(position)
                                     yield None
+                        if not identified:
+                            # Verify any skipped prefix before extending its digest.
+                            # The saved IDs can end before a newly quarantined tail.
+                            roots = hashlib.blake2b(digest_size=12)
+                            identified = skipped <= 0
+                            for i, file in enumerate(buffered):
+                                if kept & ~readable & (1 << i):
+                                    roots.update(file.root_id.encode() + b"\0")
+                                if not identified and i + 1 >= skipped:
+                                    identified = roots.digest() == proof.roots
+                            if identified:
+                                stable = replace(proof, roots=roots.digest(), readable=readable)
                         break
                 else:
                     # An edit forces fresh reads. If the same roots are still
@@ -343,7 +357,7 @@ class CheckpointedFiles(DelegatedFiles[SettingsT, ScopeT]):
                     self._advance(block * _BLOCK + offset)
                 if block >= len(saved):
                     saved.extend([_Proof()] * (block + 1 - len(saved)))
-                root_digest = roots.digest() if identified else bytes(12)
+                root_digest = roots.digest() if identified else proof.roots
                 updated = _Proof(digest.digest(), root_digest if kept else b"", kept, readable)
                 if invalid or doc.root_id not in seen:
                     stable = updated
