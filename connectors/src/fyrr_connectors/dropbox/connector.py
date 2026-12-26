@@ -1,10 +1,12 @@
-"""Direct files in one Dropbox folder."""
+"""Files in a Dropbox folder or tree."""
 
 import json
 import re
-from collections.abc import Iterator
+from collections import deque
+from collections.abc import Iterable, Iterator
 from dataclasses import replace
 from functools import partial
+from typing import Self
 from uuid import uuid4
 
 from .. import _http
@@ -13,6 +15,7 @@ from .._file_scan import BlockedFile, FileScan
 from .._files import FORMATS, require_documents
 from .._http import MAX_RESPONSE, entries
 from .._item_scan import ItemError
+from .._profiles import Principal
 from .._snapshot import File
 from .._snapshot_http import client
 from ..arrow import document_changes
@@ -20,16 +23,20 @@ from ..config import ConfigError
 from ..connector import ContentBatch, ContentBatcher
 from .config import API, Scope, Settings
 
+MAX_DEPTH = 100
 
-def _files(api, scope: Scope, listed) -> Iterator[dict]:
-    folder = scope.folder_path
+
+def _items(api, folder: str, scope: Scope, listed) -> Iterator[dict]:
     extensions = (".txt", ".md") + (FORMATS if scope.include_documents else ())
     path = "/2/files/list_folder"
     page = api.post_read(path, json={"path": folder, "recursive": False})
     seen: set[str] = set()
-    remaining = _http.MAX_ENTRIES
     while True:
-        if not isinstance(page, dict) or "error" in page:
+        if (
+            not isinstance(page, dict)
+            or "error" in page
+            or (scope.include_subfolders and page.keys() & {"errors", "partial", "truncated"})
+        ):
             raise ValueError("dropbox_page_invalid")
         cursor, more = page.get("cursor"), page.get("has_more")
         if (
@@ -41,12 +48,11 @@ def _files(api, scope: Scope, listed) -> Iterator[dict]:
         ):
             raise ValueError("dropbox_cursor_invalid")
         items = entries(page.get("entries"), ValueError("dropbox_page_invalid"))
-        remaining -= len(items)
-        if remaining < 0:
-            raise ValueError("dropbox_page_invalid")
         listed(len(items))
         for item in items:
             if item.get(".tag") == "folder":
+                if scope.include_subfolders and item.get("symlink_info") is None:
+                    yield item
                 continue
             name = item.get("name")
             lower = item.get("path_lower")
@@ -94,6 +100,33 @@ def _download(api, identity, *, _retry):
         return data, response.headers
 
 
+def _unsafe(folder: str, item: dict) -> bool:
+    name = item["name"]
+    return (
+        item["path_lower"] != f"{folder}/{name}".lower()
+        or name != name.strip()
+        or re.search(r"[/\\\x00-\x1f\x7f-\x9f\ud800-\udfff]|%(25|2[eEfF]|5[cC])", name) is not None
+    )
+
+
+def _child(folder: str, item: dict) -> tuple[str, str, bool, bool]:
+    name, identity, lower = item.get("name"), item.get("id"), item.get("path_lower")
+    sharing = item.get("sharing_info", {})
+    if (
+        not isinstance(name, str)
+        or name.strip() in ("", ".", "..")
+        or not isinstance(identity, str)
+        or not re.fullmatch(r"id:[A-Za-z0-9_-]+", identity)
+        or not isinstance(lower, str)
+        or _unsafe(folder, item)
+        or not isinstance(sharing, dict)
+        or not isinstance(sharing.get("no_access", False), bool)
+        or not isinstance(sharing.get("traverse_only", False), bool)
+    ):
+        raise ValueError("dropbox_entry_invalid")
+    return identity, lower, sharing.get("no_access", False), sharing.get("traverse_only", False)
+
+
 def _document(api, folder: str, item: dict, read) -> File:
     identity, rev, size = item.get("id"), item.get("rev"), item.get("size")
     if (
@@ -107,18 +140,14 @@ def _document(api, folder: str, item: dict, read) -> File:
         raise ValueError("dropbox_file_invalid")
     root = f"dropbox:{identity}"
     name = item["name"]
-    if (
-        item["path_lower"] != f"{folder}/{name}".lower()
-        or name != name.strip()
-        or re.search(r"[/\\\x00-\x1f\x7f-\x9f\ud800-\udfff]|%(25|2[eEfF]|5[cC])", name)
-    ):
+    if _unsafe(folder, item):
         return BlockedFile(root, "dropbox-file", ItemError("dropbox_entry_invalid"))
     return _File(
         root,
         "dropbox-file",
         root,
         name,
-        project=folder,
+        project=folder or "/",
         version=rev,
         size=size,
         read=partial(read, api, item),
@@ -142,6 +171,21 @@ def _read(api, item: dict) -> bytes:
     ):
         raise ItemError("dropbox_file_changed")
     return data
+
+
+def _denied(error: ValueError) -> bool:
+    return getattr(error, "status", None) in (403, 404, 409) and not getattr(
+        error, "transient", False
+    )
+
+
+def _personal_read(api, item: dict) -> bytes | None:
+    try:
+        return _read(api, item)
+    except ItemError as error:
+        if _denied(error):
+            return None
+        raise
 
 
 def _content_read(api, item: dict) -> bytes | None:
@@ -171,6 +215,8 @@ class Dropbox(CheckpointedFiles[Settings, Scope], FileScan[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
+    _scan_failures = CheckpointedFiles._scan_failures | {"dropbox_tree_limit"}
+    _personal: set[str] | None = None
     _reading_content = False
     _resuming: dict[str, str] | None = None
 
@@ -238,6 +284,56 @@ class Dropbox(CheckpointedFiles[Settings, Scope], FileScan[Settings, Scope]):
                 self._accepted = not batcher.oversized(row) and self._fits_preparation(row, known)
         return change
 
+    def _delegate(self, profile: Principal) -> Self:
+        delegate = super()._delegate(profile)
+        if self.context.scope.include_subfolders:
+            delegate._personal = self._paths
+        return delegate
+
+    def _listed(self, entries: int) -> None:
+        super()._listed(entries)
+        if (self._entries or 0) > _http.MAX_ENTRIES:
+            if self.context.scope.include_subfolders:
+                raise ValueError("dropbox_tree_limit")
+            raise ValueError("dropbox_page_invalid")
+
+    def _files(self, api) -> Iterator[tuple[str, dict]]:
+        scope = self.context.scope
+        root = scope.folder_path or ""
+        self._paths = {root.lower()}
+        visited: set[str] = set()
+        pending = deque([(root, 0, False)])
+        while pending:
+            folder, depth, traverse = pending.popleft()
+            items: Iterable[dict] = _items(api, folder, scope, self._listed)
+            if self._personal is not None and depth:
+                # A denial on a later page invalidates the whole branch.
+                try:
+                    items = list(items)
+                except ValueError as error:
+                    if _denied(error):
+                        continue
+                    raise
+            for item in items:
+                if item[".tag"] == "file":
+                    if not traverse:
+                        yield folder, item
+                    continue
+                identity, lower, denied, limited = _child(folder, item)
+                if identity in visited or lower in self._paths:
+                    raise ValueError("dropbox_entry_invalid")
+                if self._personal is not None:
+                    # Do not walk unrelated folders in a reader's Dropbox.
+                    if denied or lower not in self._personal:
+                        continue
+                elif limited or denied:
+                    raise ValueError("dropbox_folder_unreadable")
+                if depth >= MAX_DEPTH or len(self._paths) >= _http.MAX_PAGES:
+                    raise ValueError("dropbox_tree_limit")
+                visited.add(identity)
+                self._paths.add(lower)
+                pending.append((f"{folder}/{item['name']}", depth + 1, limited))
+
     def documents(self) -> Iterator[File]:
         scope = self.context.scope
         settings = self.context.settings
@@ -248,9 +344,11 @@ class Dropbox(CheckpointedFiles[Settings, Scope], FileScan[Settings, Scope]):
             raise ConfigError("settings.access_token", "invalid Dropbox token")
         headers = {"Authorization": f"Bearer {token}"}
         read = _content_read if self._reading_content else _read
+        if self._personal is not None:
+            read = _personal_read
         with self._session(client(settings.api_endpoint, headers)) as api:
-            for item in _files(api, scope, self._listed):
-                doc = _document(api, scope.folder_path, item, read)
+            for folder, item in self._files(api):
+                doc = _document(api, folder, item, read)
                 if self._resuming and not self._accepted and self._unchanged(doc, self._resuming):
                     self._accepted = True
                 yield doc

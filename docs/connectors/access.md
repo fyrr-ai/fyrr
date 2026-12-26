@@ -241,9 +241,9 @@ the writer's revisions to skip unchanged files.
 When a personal download fails on one of these seven services, the main account
 checks the file once per pass. If it also fails, the run stops and published rights stay
 in place. A failure confined to one profile in both passes excludes only that reader.
-For an [SMB tree](smb.md#read-a-tree-needs-v030) or a [Box tree](box.md#scope),
-an access denial for one profile excludes that reader only from the denied file
-or subfolder. The main account does not repeat that read.
+For trees in [SMB](smb.md#read-a-tree-needs-v030), [Box](box.md#scope) and
+[Dropbox](dropbox.md#scope), an access denial for one profile excludes that reader
+only from the denied file or subfolder. The main account does not repeat that read.
 
 For Google Cloud Storage, Azure Blob Storage, Box, Dropbox, OneDrive and SharePoint,
 each scan may make 10,000 requests, including listing pages, redirects and retries.

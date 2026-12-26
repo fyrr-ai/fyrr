@@ -89,7 +89,9 @@ dropbox_download_invalid
 dropbox_entry_invalid
 dropbox_file_changed
 dropbox_file_invalid
+dropbox_folder_unreadable
 dropbox_page_invalid
+dropbox_tree_limit
 dynamics_365_account_invalid
 dynamics_365_identity_invalid
 dynamics_365_listing_invalid

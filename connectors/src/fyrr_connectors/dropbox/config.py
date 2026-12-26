@@ -1,4 +1,4 @@
-"""One explicit Dropbox folder per source."""
+"""One Dropbox folder or tree per source."""
 
 from .._files import FileScope
 from .._profiles import Principal, profiles
@@ -33,12 +33,31 @@ class Settings(ConfigModel):
 
 
 class Scope(FileScope):
-    folder_path: str = setting(
+    folder_path: str | None = setting(
+        default=None,
         description="Absolute Dropbox folder path below the token's root, e.g. /Team/Docs",
         pattern=r"^(/[^/\\\x00-\x1f]+)+$",
     )
+    include_subfolders: bool = setting(
+        description="Read the tree below the folder or token root", default=False
+    )
+
+    @classmethod
+    def json_schema(cls) -> dict:
+        return {
+            **super().json_schema(),
+            "if": {
+                "required": ["include_subfolders"],
+                "properties": {"include_subfolders": {"const": True}},
+            },
+            "else": {"required": ["folder_path"]},
+        }
 
     def __post_init__(self):
+        if self.folder_path is None:
+            if not self.include_subfolders:
+                raise ConfigError("scope.folder_path", "required unless include_subfolders is true")
+            return
         for part in self.folder_path.split("/")[1:]:
             if part.strip() in ("", ".", "..") or part != part.strip():
                 raise ConfigError("scope.folder_path", "expected an explicit Dropbox folder path")

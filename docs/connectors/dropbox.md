@@ -2,9 +2,10 @@
 
 > **In short**
 >
-> - **Reads** the `.txt` and `.md` files directly in one Dropbox folder, and
->   [PDF and Office files](#pdf-and-office-files) if you turn them on.
-> - **Leaves out** subfolders, symlinks and files that need an export.
+> - **Reads** `.txt` and `.md` files in one Dropbox folder. You can include
+>   [subfolders or the whole Dropbox root](#scope) and
+>   [PDF and Office files](#pdf-and-office-files).
+> - **Leaves out** symlinks and files that need an export.
 > - **Needs** an OAuth access token of a Dropbox app.
 > - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
 > - **Tested** only against an imitation of the service, so start with test data
@@ -33,23 +34,43 @@ access_token = { env = "FYRR_DROPBOX_TOKEN" }
 folder_path = "/Docs"
 ```
 
-`folder_path` starts with a slash and has none at its end. With App Folder access, `/Docs` is
-a folder inside the app's folder. The root itself is refused.
-
 The writer needs to reach `api.dropboxapi.com` and `content.dropboxapi.com`.
+
+## Scope
+
+By default, fyrr reads only files directly in `folder_path`. Start the path with
+a slash and leave off the trailing slash. With App Folder access, `/Docs` is
+inside the app's folder.
+
+**Needs v0.3.0.** Set `include_subfolders = true` under `[sources.scope]` to
+include all folders below `/Docs`, including new ones. To start at the token's
+root, omit `folder_path` as well. With App Folder access, this reads the whole
+app folder. Replace the scope above with this one.
+
+```toml
+[sources.scope]
+include_subfolders = true
+```
+
+With fixed readers, everyone listed in `readers` can read every indexed file.
+Use [synchronized access](#synchronized-access) to respect different folder rights.
+If the main account cannot finish listing a folder, the run stops without
+deleting documents. For `dropbox_folder_unreadable`, give it full read access
+to the subfolder or choose a smaller scope.
 
 ## Documents
 
 Each file is one document with an ID such as `dropbox:id:abc`, made from
 [Dropbox's own file ID](https://developers.dropbox.com/dbx-file-access-guide). It holds the
-file's name and its text; Markdown stays as it is. Renaming a file keeps its ID.
+file's name and text. Markdown stays as it is. Moving or renaming a file or
+folder within the scope keeps the file's ID.
 
 | Field | Value |
 | --- | --- |
 | `source_type` | `dropbox-file` |
-| `project` | The folder path |
+| `project` | The path to the containing folder, or `/` at the root |
 
-A file disappears from fyrr when it leaves the folder or no longer holds any text. If nothing
+A file disappears from fyrr when it leaves the scope or no longer holds any text. If nothing
 at all is left in the folder, see
 [An empty folder or prefix](README.md#an-empty-folder-or-prefix).
 
@@ -65,7 +86,16 @@ Set `include_documents = true` under `[sources.scope]` and install the extra
 
 ## Limits
 
-- The folder may hold up to 100,000 entries, counting subfolders and files that are not read.
+- Each account can make 10,000 requests per walk, including listing pages,
+  downloads and retries. Each folder needs at least one request. If downloads
+  exhaust the budget (`invalid_page`), a content sync can resume on the next run.
+  Listings, full reads and synchronized access must fit in the budget.
+- Each walk can list up to 100,000 entries, including subfolders and skipped
+  files. With `include_subfolders = true` (needs v0.3.0), this covers the whole
+  tree. A tree can have up to 10,000 folders including the starting folder and
+  up to 100 levels below it. For `dropbox_tree_limit`, split the tree into sources.
+- A repeated folder ID, an unsafe folder name or a path outside the listed
+  folder stops a tree walk with `dropbox_entry_invalid`.
 - A file over 16 MiB or `writer.document_max_bytes` goes into quarantine and is not
   downloaded.
 - The connector uses the default root of each token. It cannot select another team space.
@@ -87,7 +117,7 @@ Set `include_documents = true` under `[sources.scope]` and install the extra
 ## Synchronized access
 
 First [set up `sync`](access.md#set-it-up). Each person needs an OAuth token of their own,
-for which `folder_path` is the same folder:
+with the same paths to the shared files.
 
 ```toml
 [[sources.settings.profiles]]
@@ -101,3 +131,8 @@ person, even when its text is the same.
 
 Each [reader profile](access.md#what-a-run-costs) must download the listed
 version in both passes and get the same bytes as the indexer (needs v0.3.0).
+
+With `include_subfolders = true` (needs v0.3.0), a denial for one file or
+subfolder leaves that person's other files visible. If Dropbox gives a reader
+[traversal rights only](https://docs.dropboxapi.com/dropbox-api/docs/file-access),
+fyrr checks their access to folders below it and skips files directly inside it.
