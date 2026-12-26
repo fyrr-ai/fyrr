@@ -110,7 +110,8 @@ add `linear_user_id = "11111111-2222-4333-8444-555555555555"` to her profile,
 using the Linear user UUID of the person who owns that API key. Keep `user_id`
 and its account link unchanged. If `user_id` is already the Linear UUID,
 you can omit `linear_user_id`. Set the mapping before indexing issues.
-An existing issue picks it up on its next edit.
+An existing issue picks it up on its next edit. Corrections to `linear_user_id`
+also take effect on the next issue edit.
 
 She needs access to every team of the source: one team that she cannot open costs her all
 of them. Use one source for each group of teams with the same members.

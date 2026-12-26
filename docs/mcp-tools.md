@@ -166,8 +166,9 @@ A linked account with no matching documents gets an empty list.
 - GitLab, Confluence, Google Drive, Notion and Slack support authors.
   A GitHub commit needs a linked GitHub user. A Slack conversation needs
   one human author. A missing account ID never matches.
-- Use synchronized permissions and members. After upgrading, old documents
-  join on their next edit or when a full content sync republishes them.
+- Use synchronized permissions and members. After an upgrade, each existing
+  document joins `me` on its next edit. Even `writer sync --full` skips
+  unchanged documents, so results can be incomplete or empty until then.
   Changing a directory link needs no content sync.
 
 ### Shared connector attributes (needs v0.3.0)

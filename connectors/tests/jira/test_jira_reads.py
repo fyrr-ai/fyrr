@@ -102,7 +102,16 @@ def test_jira_readers_match_the_reference(jira, jira_index):
     }
     if os.environ.get("FYRR_UPDATE_GOLDEN"):
         GOLDEN.write_text(json.dumps(found, indent=1) + "\n")
-    assert json.loads(GOLDEN.read_text()) == found
+    expected = json.loads(GOLDEN.read_text())
+    # A full pass over the pre-account revisions must not rewrite any issue.
+    jira_index.revisions = {root: revision for root, revision, *_ in expected["content"]}
+    assert not jira_index.sync()
+    # Fresh documents include account IDs in the digest. Their permission
+    # bindings and readers must still match the original reference exactly.
+    for rows in (expected["content"], found["content"]):
+        for row in rows:
+            row[1] = row[1].split(":", 1)[1]
+    assert expected == found
 
 
 def test_jira_a_run_reads_each_project_and_catalog_once(jira, jira_index):

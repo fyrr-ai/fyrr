@@ -665,6 +665,20 @@ def test_jira_later_dynamic_holder_within_same_second_replaces_permission(jira, 
     assert any(t.endswith(":U002") for t in records[0].readers)
     assert not any(t.endswith(":U001") for t in records[0].readers)
 
+    # Same names and unchanged updated time, even on a full content pass.
+    fields = jira.issues[101]["fields"]
+    fields["assignee"] = jira.users["U001"]
+    jira_index.sync()
+    for field, role, uid in [("reporter", "author", "U001"), ("assignee", "assignee", "U002")]:
+        fields[field] = jira.users[uid]
+        jira_index.cursor = None
+        (row,) = jira_index.sync().values()
+        assert row["op"] == "upsert"
+        assert row["metadata"]["connector_map"]["_fyrr_accounts"][role] == [
+            f"atlassian.net:{jira.cloud}:{uid}"
+        ]
+        assert not jira_index.sync()
+
 
 def test_jira_bounds_metadata_and_quarantines_invalid_text(jira, jira_index):
     jira.issue(101, labels=[f"label-{i:02}" for i in reversed(range(40))])

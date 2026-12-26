@@ -303,6 +303,14 @@ class Jira(Connector[Settings, Scope]):
             except BindingRevisionLimit:
                 # Too many audiences for one revision: nobody reads the restricted comments.
                 revision, meta, sections = render.document(*rendered, (), dynamic, groups)
+            # Keep unchanged legacy issues until their next edit. New revisions
+            # track account changes even when names and timestamps stay the same.
+            if (
+                self.context.permissions == "sync"
+                and self.known.get(self._root(identity)) != revision
+            ):
+                content, binding = revision.split(":", 1)
+                revision = f"{digest([content, meta.connector_map])}:{binding}"
             change = Upsert(
                 root_id=self._root(identity),
                 # Use the separator as a transient marker. A binding can
