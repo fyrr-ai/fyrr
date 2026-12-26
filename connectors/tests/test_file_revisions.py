@@ -292,7 +292,9 @@ def test_repeated_blank_confirmation(folder):
         denied.clear()
         populate(2, blank=[1])
 
-    check_blank_retry(source, known, blank, lambda: denied.add(("1", 423)))
+    check_blank_retry(
+        source, known, blank, lambda: denied.add(("1", 423)), lambda: populate(2, first_body=b"y")
+    )
 
 
 @pytest.mark.parametrize("folder", ["dropbox", "onedrive", "sharepoint"], indirect=True)

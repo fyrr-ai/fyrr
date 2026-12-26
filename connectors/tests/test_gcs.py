@@ -288,6 +288,7 @@ def test_repeated_blank_confirmation(gcs):
         known,
         lambda: media.update(status=200, data=b" " * len(BODY)),
         lambda: media.update(status=423),
+        lambda: media.update(data=b"y" * len(BODY)),
     )
 
 

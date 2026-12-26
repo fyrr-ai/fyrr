@@ -113,7 +113,7 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
             stamp = known[doc.root_id].partition(":")[2] if self._unchanged(doc, known) else ""
             if (
                 stamp
-                and stamp not in blanks
+                and doc.root_id not in blanks
                 and (listing or self._defer or (not self.context.full and stamp not in retries))
             ):
                 # Deletion confirmation can find a file the first walk never tried.
@@ -149,7 +149,7 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
                 seen.remove(doc.root_id)
                 if stamp and not self.context.full:
                     # Confirm the blank without losing the published stamp.
-                    blanks.add(stamp)
+                    blanks.add(doc.root_id)
                 continue
             retries.discard(stamp)
             changed = known.get(doc.root_id) != change.source_revision
@@ -168,6 +168,10 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
                     elif failure is None:
                         failure = ValueError("no_readable_items")
             if changed:
+                if stamp and doc.root_id in blanks:
+                    # Confirmation can only emit deletes. Re-read this replacement
+                    # during the next content walk.
+                    self._failed[stamp] = None
                 yield change
         if not failure or readable:
             return

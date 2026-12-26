@@ -161,6 +161,7 @@ def test_repeated_blank_confirmation(dav):
         known,
         lambda: download.update(status=200, body=b" " * len(BODY)),
         lambda: download.update(status=423),
+        lambda: download.update(body=b"y" * len(BODY)),
     )
 
 

@@ -120,25 +120,39 @@ def check_quarantine(provider, settings, scope, calls, expected, recover, deny):
     assert sync() == [unsafe] and len(calls) == len(expected) - 3
 
 
-def check_blank_retry(source, known, blank, lock):
+def check_blank_retry(source, known, blank, lock, replace):
     for batch in source().content(None):
         known.update((r["root_id"], r["source_revision"]) for r in batch.changes.to_pylist())
     assert len(known) == 2
-    cursor = None
 
-    def walks():
-        yield from documents()
-        lock()
-
-    # Each first walk finds blank text. Both confirmations fail to read it.
-    for full in (True, False):
+    def confirm(cursor, second, *, full=False):
         blank()
         reader = source(full=full)
         documents = reader.documents
+
+        def walks():
+            yield from documents()
+            second()
+
         reader.documents = walks
         for batch in reader.content(cursor):
             assert not batch.changes.num_rows
             cursor = batch.cursor
+        return cursor
+
+    pending = confirm(None, lock, full=True)
+    cursor = confirm(pending, lock)
     blank()
     [removed] = [r for b in source().content(cursor) for r in b.changes.to_pylist()]
     assert removed["op"] == "delete" and removed["root_id"] in known
+
+    # A replacement first seen during confirmation belongs to the next content walk.
+    cursor = confirm(pending, replace)
+    batches = list(source().content(cursor))
+    [updated] = [r for b in batches for r in b.changes.to_pylist()]
+    root = updated["root_id"]
+    assert updated["op"] == "upsert" and root == removed["root_id"]
+    assert set(updated["sections"][0]["text"].rsplit("\n\n", 1)[-1]) == {"y"}
+    assert updated["source_revision"].partition(":")[2] == known[root].partition(":")[2]
+    known[root] = updated["source_revision"]
+    assert not any(b.changes.num_rows for b in source().content(batches[-1].cursor))

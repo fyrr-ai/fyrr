@@ -307,6 +307,9 @@ class GraphFiles(
             prior.partition(":")[2] if isinstance(doc, File) and self._unchanged(doc, known) else ""
         )
         pending = stamp and stamp in getattr(self, "_retry", ())
+        confirming = pending and root in self._blank_retries
+        if confirming:
+            listing = False
         if stamp and listing and (pending or stamp in getattr(self, "_failed", ())):
             self._failed[stamp] = None
             return None
@@ -333,12 +336,18 @@ class GraphFiles(
             retry = True
         if change is None:
             self._accepted = True
-            seen.remove(root)
-            # Keep the retry active for the confirmation walk.
+            if pending and self._empty_text is not None:
+                # Keep the file in the checkpoint until confirmation. A blank
+                # bit would skip a replacement under this same stamp on replay.
+                self._blank_retries.add(root)
+            else:
+                seen.remove(root)
             return None
         if pending:
             self._retry.discard(stamp)
             self._failed.pop(stamp, None)
+            if confirming and change.source_revision != prior:
+                self._failed[stamp] = None
         if change.sections[0].text == "\0":
             if isinstance(doc, BlockedFile):
                 self._failure = doc.error
@@ -382,6 +391,8 @@ class GraphFiles(
             yield result
         self._resume = None
         self._empty_text = None
+        if missing is None:
+            seen.difference_update(self._blank_retries)
         if missing is None and seen and not self._accepted:
             # A checkpoint can prove blank text, but a zero-byte text file
             # can enter the same checkpoint from its listing alone.
