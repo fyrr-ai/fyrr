@@ -21,7 +21,7 @@ ALL_DRIVES = "*"
 
 class Settings(ConfigModel):
     service_account: Secret = secret(
-        description="Service-account key JSON with domain-wide delegation for drive.readonly"
+        description="Service-account key JSON. Reading as a user needs domain-wide delegation"
     )
     admin_email: str | None = setting(
         description="Directory administrator the sync impersonates; required for sync, "
@@ -36,9 +36,12 @@ class Settings(ConfigModel):
 
 
 class Scope(ConfigModel):
-    my_drive: bool = setting(description="Files the owners below own in My Drive", default=True)
+    my_drive: bool = setting(
+        description="My Drive files shared with the service account or owned by the selected users",
+        default=True,
+    )
     shared_drives: list[str] = setting(
-        description='Shared-drive IDs, or "*" for every drive the owners can open',
+        description='Shared-drive IDs, or "*" for every accessible drive',
         default_factory=lambda: [ALL_DRIVES],
     )
     shared_with_me: bool = setting(
@@ -47,8 +50,8 @@ class Scope(ConfigModel):
         default=False,
     )
     owners: list[str] = setting(
-        description="User e-mails whose Drive is read; empty means every active user "
-        "(sync only, a fixed connection lists them)",
+        description="User e-mails whose Drive is read. Empty reads as the service account "
+        "with fixed permissions, or as every active directory user with sync",
         default_factory=list,
     )
     folders: list[str] = setting(

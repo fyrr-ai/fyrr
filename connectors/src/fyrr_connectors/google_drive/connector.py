@@ -20,6 +20,8 @@ from functools import partial, wraps
 from typing import Any
 from urllib.parse import quote
 
+from google.auth.exceptions import RefreshError
+
 from .._files import file_text, require_documents
 from ..arrow import (
     Delete,
@@ -102,6 +104,15 @@ def _run(operation):
                 self._pool = pool
                 self._drives_lock = threading.Lock()
                 yield from operation(self, *args, **kwargs)
+        except RefreshError as error:
+            response = error.args[1] if len(error.args) > 1 else None
+            if (
+                self._sync
+                and isinstance(response, dict)
+                and response.get("error") == "unauthorized_client"
+            ):
+                raise ValueError("google_drive_sync_requires_directory_delegation") from None
+            raise
         finally:
             if hasattr(self, "_client"):
                 self._client.close()
@@ -121,10 +132,10 @@ class GoogleDrive(Connector[Settings, Scope]):
         self._sync = self.context.permissions == "sync"
         if sync_only and not self._sync:
             raise ValueError("google_drive_fixed_reads_no_permissions")
-        if self._sync and not settings.admin_email:
-            raise ValueError("google_drive_admin_email_required")
-        if not self._sync and not scope.owners:
-            raise ValueError("google_drive_owners_required")
+        if self._sync and not (settings.admin_email or "").strip():
+            raise ValueError("google_drive_sync_requires_directory_delegation")
+        if any(not owner.strip() for owner in scope.owners):
+            raise ValueError("google_drive_owner_invalid")
         if set(scope.extensions) - set(MIME_TYPES):
             raise ValueError("google_drive_extension_unknown")
         if self._sync and scope.shared_with_me:
@@ -162,8 +173,8 @@ class GoogleDrive(Connector[Settings, Scope]):
         )
 
     def _open(self, sync_only: bool = False, *, refused: set[str] | None = None) -> list[Feed]:
-        """The feeds: of `scope.owners`, or under `sync` of every active
-        Directory user (those of `scope.owners`, if any are listed)."""
+        """Without owners, read as the service account for fixed permissions
+        or as every active Directory user for synchronized permissions."""
         self._connect(sync_only)
         scope = self.context.scope
         assert isinstance(scope, Scope)
@@ -247,7 +258,9 @@ class GoogleDrive(Connector[Settings, Scope]):
         return Upsert(
             root_id=file["id"],
             source_revision=_revision(file),
-            revision_order=_order(file),
+            # Re-sharing a folder can restore a deleted child at the same Drive version.
+            # Let the writer check the prior revision for service-account reads.
+            revision_order=_order(file) if feed.subject else None,
             metadata=Metadata(
                 source_uri=uri,
                 source_type=source_type,
@@ -256,7 +269,7 @@ class GoogleDrive(Connector[Settings, Scope]):
                 project=clean(feed.name or ""),
                 created_at=_instant(file.get("createdTime")),
                 updated_at=_instant(file.get("modifiedTime")),
-                connector_map={"file_id": file["id"], "drive_id": feed.drive_id},
+                connector_map={"file_id": file["id"], "drive_id": file.get("driveId")},
             ),
             sections=sections,
             readers=() if self._sync else self.context.readers,
@@ -316,6 +329,8 @@ class GoogleDrive(Connector[Settings, Scope]):
                 # The changed resource is newer than a parent looked up earlier in this sync.
                 self._folders.learn(feed, file)
         yield files
+        # A new share may report only the folder, with no change for its children.
+        every_folder = every_folder or (not feed.subject and feed.drive_id is None)
         if every_folder or self._folders:
             for file in files:
                 if (
@@ -323,6 +338,9 @@ class GoogleDrive(Connector[Settings, Scope]):
                     and not file.get("trashed")
                     and (every_folder or self._folders.contain(feed, file))
                 ):
+                    if not feed.subject and not feed.owns(file):
+                        continue
+                    # A directly shared folder does not grant membership in its drive.
                     yield from beneath(self._client, feed, file["id"], self._mime_types, fields)
 
     @_run

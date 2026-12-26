@@ -325,8 +325,9 @@ def test_an_expired_token_lists_the_feed_again(drive: FakeDrive, index: Index) -
 def test_configurations_the_connector_cannot_serve_are_refused(
     drive: FakeDrive, index: Index, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    with pytest.raises(ValueError, match="google_drive_owners_required"):
-        index.sync(owners=[])
+    for permissions in ("fixed", "sync"):
+        with pytest.raises(ValueError, match="google_drive_owner_invalid"):
+            index.sync(permissions, owners=[" "])
     with pytest.raises(ValueError, match="google_drive_extension_unknown"):
         index.sync(extensions=["exe"])
     monkeypatch.setattr("fyrr_connectors._files.find_spec", lambda name: None)
@@ -336,8 +337,9 @@ def test_configurations_the_connector_cannot_serve_are_refused(
         with pytest.raises(ValueError, match="google_drive_fixed_reads_no_permissions"):
             list(index.run(kind))
     del index.settings["admin_email"]
-    with pytest.raises(ValueError, match="google_drive_admin_email_required"):
-        list(index.run(permissions="sync"))
+    for kind in ("content", "permissions", "members", "reconcile"):
+        with pytest.raises(ValueError, match="google_drive_sync_requires_directory_delegation"):
+            list(index.run(kind, "sync", owners=[]))
 
 
 def test_a_transient_ancestor_failure_during_the_listing_yields_no_complete_part(
