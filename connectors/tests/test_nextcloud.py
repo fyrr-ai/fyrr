@@ -11,6 +11,7 @@ from xml.etree import ElementTree as ET
 import pytest
 from documents import pdf, word
 from fake_http import JsonHandler, Serving, WorldAdapter
+from file_scans import check_quarantine, only_quarantined
 
 from fyrr_connectors import _http, runtime, testkit
 from fyrr_connectors.config import ConfigError
@@ -117,6 +118,8 @@ def _dav():
             calls.append(
                 (self.path, self.headers.get("If-Match"), self.headers.get("Authorization"))
             )
+            if self.path.endswith(("/first.txt", "/last.txt")):
+                return self.send_json(200, BODY, {"ETag": ETAG})
             _, (_, file) = self.view()
             self.send_json(**file)
 
@@ -255,14 +258,14 @@ def test_failed_download(dav, change):
 
 
 def test_quarantine_keeps_identity(dav):
-    run, calls, listing, download, *_ = dav
+    _, calls, listing, download, settings, _ = dav
     download["body"] = b"\xff" * len(BODY)
-    [invalid] = run()["changes"]
+    invalid = only_quarantined("nextcloud", settings, {"folder": FOLDER})
     calls.clear()
     listing["entries"] = listing["entries"].replace(
         f"<oc:size>{len(BODY)}", f"<oc:size>{testkit.DEFAULT_LIMITS.document_max_bytes + 1}"
     )
-    [large] = run()["changes"]
+    large = only_quarantined("nextcloud", settings, {"folder": FOLDER})
     assert large["root_id"] == invalid["root_id"]
     assert large["sections"] == invalid["sections"] == [{"text": "\0"}]
     assert calls == [(BASE, "1", AUTH)]
@@ -296,6 +299,31 @@ def test_explicit_folder_and_user(monkeypatch):
             Settings.parse(dict(settings, api_endpoint=origin))
 
 
+@pytest.mark.parametrize("name", ["bad%00.md", "%ff.md", "%2e%2e%2ffile.md"])
+def test_mixed_files(dav, name):
+    run, calls, listing, download, settings, _ = dav
+    first, last = BASE + "first.txt", BASE + "last.txt"
+    listing["entries"] = (
+        response(BASE, 1, (4, 0))
+        + response(first, 5)
+        + response(BASE + name, 6)
+        + FILE
+        + response(last, 7)
+    )
+    download["status"] = 404
+    check_quarantine(
+        "nextcloud",
+        settings,
+        {"folder": FOLDER},
+        calls,
+        [BASE, first, PATH, last],
+        lambda: download.update(status=200),
+    )
+    download["status"] = 401
+    with pytest.raises(ValueError, match="http_failure"):
+        run()
+
+
 def test_documents(dav, monkeypatch):
     run, calls, listing, download, settings, _ = dav
     for suffix, data, expected in (
@@ -312,12 +340,17 @@ def test_documents(dav, monkeypatch):
         calls.clear()
         assert run() is None
         assert calls == [(BASE, "1", AUTH)]
+        if expected == "\0":
+            only_quarantined(
+                "nextcloud", settings, dict({"folder": FOLDER}, include_documents=True)
+            )
+            continue
         result = run(documents=True)
         if expected is None:
             assert result is None
         else:
             [change] = result["changes"]
-            text = expected if expected == "\0" else name + "\n\n" + expected
+            text = name + "\n\n" + expected
             assert change["sections"] == [{"text": text}]
     # A profile proves the indexed bytes without running the document worker again.
     monkeypatch.setenv("FYRR_TEST_BOB", "reader")
@@ -394,6 +427,12 @@ def test_shared_file_at_reader_path(dav, monkeypatch):
     [grant] = next(scan("old").permissions(None)).documents
     assert len(grant.readers) == 2
     assert [tag for _, tag, _ in calls] == ["1", "1", ETAG, "1", ETAG] * 2
+    # A renamed file still has its indexed ID. Neither profile can prove the old name.
+    views["alice"] = (bad_path(listing), download)
+    calls.clear()
+    [grant] = next(scan("old").permissions(None)).documents
+    assert grant.root_id == row["root_id"] and not grant.readers
+    assert all(tag == "1" for _, tag, _ in calls)
     # Force a fresh read even if the server reused both ETag and size.
     views["alice"] = states["redacted"]
     source["full"] = True

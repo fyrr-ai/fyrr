@@ -74,11 +74,17 @@ Set `include_documents = true` under `[sources.scope]` and install the extra
 
 ## Limits
 
-- **One unusual name stops the whole scan.** Under the prefix, no name may have:
-  - an empty part, or a part `.` or `..`
-  - a backslash, a control character, or a space at the start or end of a part
-  - a percent-encoded dot, slash, backslash or percent sign
-- A blob that changes while it is read stops the scan. The next run tries again.
+- **Needs v0.3.0.** If a file cannot be opened, changes during the read or cannot
+  be parsed, fyrr puts it in [quarantine](../architecture.md#terms) and continues.
+  The file stays in the listing. The next content sync tries it again even if it
+  has not changed. Quarantine grants no new access.
+- If every matching file fails, the run fails before deleting anything. Refused
+  credentials, rate limits, outages and incomplete or conflicting listings also
+  stop the run.
+- **Needs v0.3.0.** To avoid requesting the wrong file, fyrr skips the download
+  and quarantines names with empty parts, `.` or `..` as a part, spaces at either
+  end of a part, backslashes or control characters. The same applies to a
+  percent-encoded dot, slash, backslash or percent sign.
 - These go into quarantine and are not downloaded: blobs in the Archive tier (rehydrate
   them first), compressed blobs, and blobs over 16 MiB or `writer.document_max_bytes`.
 

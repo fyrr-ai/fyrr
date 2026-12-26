@@ -10,7 +10,7 @@ from urllib.parse import quote
 
 import pytest
 from documents import pdf, word
-from file_scans import check_content
+from file_scans import check_content, check_quarantine, only_quarantined
 from file_scans import scan as file_scan
 from smbprotocol.connection import Connection
 from smbprotocol.exceptions import (
@@ -95,6 +95,8 @@ def smb(monkeypatch):
         assert kwargs["create_options"] & CreateOptions.FILE_OPEN_REPARSE_POINT
         ops["open"] += 1
         opened.append(handle.file_name)
+        if handle.file_name == state.get("blocked"):
+            raise SharingViolation()
         handle.file_attributes = LINK if handle.file_name == state["link"] else 0
         user = handle.tree_connect.session.username
         view = state.get(user, pages)
@@ -173,10 +175,10 @@ def test_direct_files_and_bounded_reads(smb, monkeypatch):
     state["body"] = b" " * len(BODY)
     assert not run()["changes"]
     state["body"] = b"\xff" * len(BODY)
-    assert run()["changes"][0]["sections"] == [{"text": "\0"}]
+    only_quarantined("smb", SETTINGS, SCOPE)
     monkeypatch.setattr(_http, "MAX_RESPONSE", len(BODY) - 1)
     state["body"] = b""
-    assert run()["changes"][0]["sections"] == [{"text": "\0"}]
+    only_quarantined("smb", SETTINGS, SCOPE)
     pages.pop()
     result = run("reconcile")
     assert result["complete"] and not result["root_ids"]
@@ -229,6 +231,20 @@ def test_listing_cannot_truncate_or_change(smb):
         run()
 
 
+@pytest.mark.parametrize("name", ["..\\bad.md", "bad\0.md", "bad\x85.md", b"\x00\xd8"])
+def test_mixed_files(smb, name):
+    run, pages, state, opened = smb
+    bad = entry()
+    bad["file_name"] = name if isinstance(name, bytes) else name.encode("utf-16-le")
+    pages[1] = [entry("first.txt"), bad, entry(), entry("last.txt")]
+    state["blocked"] = "Docs\\" + NAME
+    expected = ["Docs", r"Docs\first.txt", state["blocked"], r"Docs\last.txt"]
+    check_quarantine("smb", SETTINGS, SCOPE, opened, expected, lambda: state.pop("blocked"))
+    state["primary"] = "denied"
+    with pytest.raises(AccessDenied):
+        run()
+
+
 def test_documents(smb, monkeypatch):
     run, pages, state, opened = smb
     pages[0] = [entry(".")]
@@ -245,6 +261,9 @@ def test_documents(smb, monkeypatch):
         pages[1] = [entry(name, size=len(data))]
         opened.clear()
         assert not run()["changes"] and opened == ["Docs"]
+        if expected == "\0":
+            only_quarantined("smb", SETTINGS, dict(SCOPE, include_documents=True))
+            continue
         changes = run(documents=True)["changes"]
         if expected is None:
             assert not changes

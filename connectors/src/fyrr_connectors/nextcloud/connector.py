@@ -10,11 +10,14 @@ from xml.etree.ElementTree import Element
 
 from .. import _http
 from .._delegated import FILE_SCAN_FAILURES, DelegatedSnapshot
+from .._file_scan import BlockedFile, FileScan
 from .._files import FORMATS, require_documents
+from .._item_scan import ItemError
 from .._profiles import Principal
 from .._snapshot import File
 from .._snapshot_http import client
 from .._xml import parse
+from ..validate import MAX_URI_BYTES
 from .config import Scope, Settings
 
 _D = "{DAV:}"
@@ -77,16 +80,6 @@ def _properties(response: Element) -> dict[str, Element]:
     return good
 
 
-def _path(href: str) -> str:
-    # Decode once for scope checks. Rebuild the GET path from trusted components.
-    if re.search(r"[?#]|%(?![0-9a-fA-F]{2})|%2[fF]", href):
-        raise ValueError("nextcloud_href_invalid")
-    try:
-        return unquote(href, errors="strict")
-    except UnicodeDecodeError:
-        raise ValueError("nextcloud_href_invalid") from None
-
-
 @_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
 def _request(api, method, path, *, _retry, **kwargs):
     api.pages += 1
@@ -96,20 +89,26 @@ def _request(api, method, path, *, _retry, **kwargs):
         method, api.origin + path, timeout=(10, 30), stream=True, allow_redirects=False, **kwargs
     ) as response:
         if response.status_code in (409, 412, 423):
-            raise ValueError("nextcloud_file_changed")
+            raise ItemError("nextcloud_file_changed")
         if response.status_code == 408:
             raise ValueError("transport_failure")
         if response.status_code == 206:
-            raise ValueError("nextcloud_partial_response")
-        if _retry.policy.retryable(response.status_code):
+            raise ItemError("nextcloud_partial_response")
+        if _retry.policy.retryable(response.status_code) or (
+            method == "GET" and response.status_code != 200
+        ):
             return _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE)
-        if response.status_code != (207 if method == "PROPFIND" else 200):
+        if method == "PROPFIND" and response.status_code != 207:
             raise ValueError("http_failure")
         headers = response.headers
         if "Content-Range" in headers or headers.get("Content-Encoding", "identity") != "identity":
-            raise ValueError("nextcloud_partial_response")
-        limit = "nextcloud_xml_limit" if method == "PROPFIND" else "response_limit"
-        return _http.read_body(response, _http.MAX_RESPONSE, ValueError(limit)), headers
+            raise ItemError("nextcloud_partial_response")
+        limit = (
+            ValueError("nextcloud_xml_limit")
+            if method == "PROPFIND"
+            else ItemError("response_limit")
+        )
+        return _http.read_body(response, _http.MAX_RESPONSE, limit), headers
 
 
 def _files(api, folder: str, scope: Scope, listed) -> list[tuple[str, str, str, int]]:
@@ -143,7 +142,12 @@ def _files(api, folder: str, scope: Scope, listed) -> list[tuple[str, str, str, 
             or len(response) != 1 + len(response.findall(_D + "propstat"))
         ):
             raise ValueError("nextcloud_response_invalid")
-        path = _path(_text(hrefs[0]))
+        href = _text(hrefs[0])
+        # Decode once for scope and duplicate checks, even for an unusable file.
+        path = unquote(href, errors="surrogateescape")
+        invalid = re.search(r"[?#]|%(?![0-9a-fA-F]{2})|%2[fF]", href) or re.search(
+            r"[\udc80-\udcff]", path
+        )
         props = _properties(response)
         kind = _children(props[_D + "resourcetype"])
         identity = _text(props[_OC + "id"])
@@ -157,7 +161,7 @@ def _files(api, folder: str, scope: Scope, listed) -> list[tuple[str, str, str, 
             or not re.fullmatch(r"[SRMGDNVWCK]+", permissions)
         ):
             raise ValueError("nextcloud_listing_invalid")
-        if "G" not in permissions:
+        if kind and "G" not in permissions:
             raise ValueError("nextcloud_entry_invalid")
         if identity in ids or path.removesuffix("/") in paths:
             raise ValueError("nextcloud_listing_incomplete")
@@ -172,6 +176,8 @@ def _files(api, folder: str, scope: Scope, listed) -> list[tuple[str, str, str, 
                 _number(props[_NC + "contained-file-count"]),
                 _number(props[_NC + "contained-folder-count"]),
             )
+            if invalid:
+                raise ValueError("nextcloud_href_invalid")
             if path == folder:
                 expected = counts
                 continue
@@ -182,12 +188,18 @@ def _files(api, folder: str, scope: Scope, listed) -> list[tuple[str, str, str, 
         else:
             raise ValueError("nextcloud_type_invalid")
         name = path.removeprefix(folder)
+        if not path.startswith(folder):
+            raise ValueError("nextcloud_out_of_scope")
         if (
-            not path.startswith(folder)
+            invalid
+            or "G" not in permissions
             or name in ("", ".", "..")
             or re.search(r"[/\\\x00-\x1f\x7f-\x9f]|%(?:25|2[eEfF]|5[cC])", name)
         ):
-            raise ValueError("nextcloud_out_of_scope")
+            if kind:
+                raise ValueError("nextcloud_out_of_scope")
+            files.append((identity, "", etag, size))
+            continue
         if not kind and (
             name.lower().endswith((".txt", ".md"))
             or (scope.include_documents and name.lower().endswith(FORMATS))
@@ -202,11 +214,11 @@ def _files(api, folder: str, scope: Scope, listed) -> list[tuple[str, str, str, 
 def _read(api, path: str, etag: str, size: int) -> bytes:
     data, headers = _request(api, "GET", path, headers={"If-Match": etag})
     if headers.get("ETag") != etag or len(data) != size:
-        raise ValueError("nextcloud_file_changed")
+        raise ItemError("nextcloud_file_changed")
     return data
 
 
-class Nextcloud(DelegatedSnapshot[Settings, Scope]):
+class Nextcloud(DelegatedSnapshot[Settings, Scope], FileScan[Settings, Scope]):
     Settings = Settings
     Scope = Scope
     _scan_failures = FILE_SCAN_FAILURES | {
@@ -248,10 +260,18 @@ class Nextcloud(DelegatedSnapshot[Settings, Scope]):
         headers = {"Authorization": auth, "Accept-Encoding": "identity"}
         with client(settings.api_endpoint, headers) as api:
             for identity, name, etag, size in _files(api, base, scope, self._listed):
+                uri = api.origin + quote(published + name)
+                if not name or len(uri) > MAX_URI_BYTES:
+                    yield BlockedFile(
+                        "nextcloud:" + identity,
+                        "nextcloud-file",
+                        ItemError("nextcloud_entry_invalid"),
+                    )
+                    continue
                 yield File(
                     root_id="nextcloud:" + identity,
                     source_type="nextcloud-file",
-                    source_uri=api.origin + quote(published + name),
+                    source_uri=uri,
                     title=name.strip(),
                     project=scope.folder,
                     version=etag,

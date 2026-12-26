@@ -10,7 +10,7 @@ from ..config import ConfigError, ConfigModel, Secret, secret, setting
 def listed_name(name: str) -> bool:
     """A name a server may list: no separator, stream, wildcard or control character."""
     return 0 < len(name.encode("utf-16-le")) <= 510 and not re.search(
-        r'[\x00-\x1f/\\:*?"<>|]', name
+        r'[\x00-\x1f\x7f-\x9f/\\:*?"<>|]', name
     )
 
 

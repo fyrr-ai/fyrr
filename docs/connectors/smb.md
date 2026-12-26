@@ -4,8 +4,7 @@
 >
 > - **Reads** the `.txt` and `.md` files directly in one folder of an SMB 3 share, and
 >   [PDF and Office files](#pdf-and-office-files) if you turn them on.
-> - **Leaves out** subfolders. A link in the folder stops the whole scan, and DFS shares do not
->   work.
+> - **Leaves out** subfolders and links. DFS shares do not work.
 > - **Needs** an SMB account that may only read, and a server that encrypts.
 > - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
 
@@ -74,10 +73,17 @@ Set `include_documents = true` under `[sources.scope]` and install the extra `do
 
 ## Limits
 
+- **Needs v0.3.0.** If a file cannot be opened, changes during the read or cannot
+  be parsed, fyrr puts it in [quarantine](../architecture.md#terms) and continues.
+  The file stays in the listing. The next content sync tries it again even if it
+  has not changed. Quarantine grants no new access.
+- If every matching file fails, the run fails before deleting anything. Refused
+  credentials, outages and incomplete or conflicting listings also stop the run.
 - The folder may hold up to 100,000 entries, counting files that are not read.
 - A file over 16 MiB or `writer.document_max_bytes` goes into quarantine and is not read.
-- The connector opens a file so that nobody can write to it at that moment. A file that it
-  cannot open, or that changes while it reads, stops the scan.
+- The connector opens a file so that nobody can write to it at that moment.
+- **Needs v0.3.0.** Links and unsafe names, such as a name with a path separator or
+  a control character, go into quarantine without opening the file.
 
 ## Synchronized access
 

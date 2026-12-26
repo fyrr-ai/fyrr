@@ -59,6 +59,13 @@ Set `include_documents = true` under `[sources.scope]` and install the extra
 
 ## Limits
 
+- **Needs v0.3.0.** If a file cannot be opened, changes during the read or cannot
+  be parsed, fyrr puts it in [quarantine](../architecture.md#terms) and continues.
+  The file stays in the listing. The next content sync tries it again even if it
+  has not changed. Quarantine grants no new access.
+- If every matching file fails, the run fails before deleting anything. Refused
+  credentials, rate limits, outages and incomplete or conflicting listings also
+  stop the run.
 - With `permissions = "sync"`, each account has 10,000 requests per source in each
   permissions pass. One folder listing leaves room for 9,999 downloads, fewer with
   retries. If the account runs out of requests or the service fails, the run stops
@@ -66,8 +73,9 @@ Set `include_documents = true` under `[sources.scope]` and install the extra
 - The listing must fit in 16 MiB and 200,000 XML elements. If the main account
   exceeds either limit, the run stops. If one person's folder exceeds either limit,
   only that person loses access (needs v0.3.0).
-- A file that changes while it is read stops the scan, and so does one that the account
-  cannot open. The next run tries again.
+- **Needs v0.3.0.** A file with an unsafe name, such as a path containing `..`,
+  goes into quarantine without a download. A missing or duplicate file ID still
+  stops the run because fyrr cannot tell which document to keep.
 - A file over 16 MiB or `writer.document_max_bytes` goes into quarantine and is not downloaded.
 
 ## Synchronized access

@@ -5,16 +5,19 @@ import re
 from collections.abc import Iterator
 from email.utils import formatdate
 from functools import partial
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 from xml.etree import ElementTree as ET
 
 from .. import _http
 from .._delegated import DelegatedFiles
+from .._file_scan import BlockedFile, FileScan
 from .._files import FORMATS, require_documents
+from .._item_scan import ItemError
 from .._snapshot import File
 from .._snapshot_http import client
 from .._xml import parse
 from ..config import ConfigError
+from ..validate import MAX_URI_BYTES
 from .config import Scope, Settings, safe_path
 
 
@@ -40,9 +43,9 @@ def _download(api, path, *, _retry, params=None, etag=None):
             "Content-Range" in response.headers
             or response.headers.get("Content-Encoding", "identity").lower() != "identity"
         ):
-            raise ValueError("azure_blob_partial_response")
+            raise ItemError("azure_blob_partial_response")
         return _http.read_body(
-            response, _http.MAX_RESPONSE, ValueError("response_limit")
+            response, _http.MAX_RESPONSE, ItemError("response_limit")
         ), response.headers
 
 
@@ -114,12 +117,22 @@ def _files(api, scope: Scope, listed) -> Iterator[tuple[str, str, int | None]]:
                 )
             ):
                 raise ValueError("azure_blob_entry_invalid")
-            name = _value(blob, "Name")
-            if not name.startswith(scope.prefix) or not safe_path(name):
+            # Azure escapes names containing characters XML cannot represent.
+            field = _one(blob, "Name")
+            encoded = field.attrib == {"Encoded": "true"} and not len(field)
+            name = (
+                unquote(field.text or "", errors="surrogateescape")
+                if encoded
+                else _value(blob, "Name")
+            )
+            if not name.startswith(scope.prefix):
                 raise ValueError("azure_blob_path_invalid")
             if name in names or len(names) >= _http.MAX_ENTRIES:
                 raise ValueError("azure_blob_entry_invalid")
             names.add(name)
+            if encoded or not safe_path(name):
+                yield name, "", None
+                continue
             if not name.lower().endswith(extensions):
                 continue
             props = _one(blob, "Properties")
@@ -159,11 +172,11 @@ def _read(api, path: str, etag: str, size: int | None) -> bytes:
         or headers.get("Content-Length") != str(size)
         or len(data) != size
     ):
-        raise ValueError("azure_blob_changed")
+        raise ItemError("azure_blob_changed")
     return data
 
 
-class AzureBlob(DelegatedFiles[Settings, Scope]):
+class AzureBlob(DelegatedFiles[Settings, Scope], FileScan[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
@@ -182,10 +195,14 @@ class AzureBlob(DelegatedFiles[Settings, Scope]):
         }
         with self._session(client(settings.api_endpoint, headers)) as api:
             for name, etag, size in _files(api, scope, self._listed):
-                path = f"/{scope.container}/{quote(name)}"
+                path = f"/{scope.container}/{quote(name, errors='surrogateescape')}"
                 uri = api.origin + path
+                root = "azure-blob:" + hashlib.sha256(uri.encode()).hexdigest()
+                if not etag or len(uri) > MAX_URI_BYTES:
+                    yield BlockedFile(root, "azure-blob", ItemError("azure_blob_path_invalid"))
+                    continue
                 yield File(
-                    root_id="azure-blob:" + hashlib.sha256(uri.encode()).hexdigest(),
+                    root_id=root,
                     source_type="azure-blob",
                     source_uri=uri,
                     title=name.rsplit("/", 1)[-1],

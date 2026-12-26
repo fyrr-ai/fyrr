@@ -8,7 +8,9 @@ from urllib.parse import quote
 
 from .. import _http
 from .._delegated import DelegatedFiles
+from .._file_scan import BlockedFile, FileScan
 from .._files import FORMATS, require_documents
+from .._item_scan import ItemError
 from .._snapshot import File
 from .._snapshot_http import client
 from ..config import ConfigError
@@ -63,7 +65,6 @@ def _objects(api, path: str, scope: Scope, listed) -> Iterator[dict]:
                 or "softDeleteTime" in item
                 or not isinstance(name, str)
                 or not name.startswith(scope.prefix)
-                or not valid_path(name)
                 or name <= previous
             ):
                 raise ValueError("gcs_object_invalid")
@@ -86,7 +87,7 @@ def _download(api, path, generation, size, *, _retry):
     ) as response:
         if response.status_code != 200:
             return _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE)
-        data = _http.read_body(response, size, ValueError("gcs_download_invalid"))
+        data = _http.read_body(response, size, ItemError("gcs_download_invalid"))
         return data, response.headers
 
 
@@ -117,11 +118,11 @@ def _read(api, path: str, generation: str, size: int | None) -> bytes:
         )
         or headers.get("x-goog-generation", generation) != generation
     ):
-        raise ValueError("gcs_download_invalid")
+        raise ItemError("gcs_download_invalid")
     return data
 
 
-class GCS(DelegatedFiles[Settings, Scope]):
+class GCS(DelegatedFiles[Settings, Scope], FileScan[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
@@ -138,8 +139,11 @@ class GCS(DelegatedFiles[Settings, Scope]):
         with self._session(client(settings.api_endpoint, headers)) as api:
             for item in _objects(api, path, scope, self._listed):
                 name = item["name"]
-                uri = f"gs://{scope.bucket}/{quote(name)}"
+                uri = f"gs://{scope.bucket}/{quote(name, errors='surrogatepass')}"
                 root = "gcs:" + hashlib.sha256(uri.encode()).hexdigest()
+                if not valid_path(name):
+                    yield BlockedFile(root, "gcs-object", ItemError("gcs_object_invalid"))
+                    continue
                 generation, size = _metadata(item)
                 media = f"/download{path}/{quote(name, safe='')}"
                 yield _Object(

@@ -2,7 +2,10 @@
 
 from dataclasses import asdict
 
+import pytest
+
 from fyrr_connectors import _snapshot, runtime, testkit
+from fyrr_connectors.arrow import rows_to_json
 
 
 def scan(provider, settings, scope, known, *, readers=("grp:testkit",), full=False):
@@ -54,3 +57,44 @@ def check_content(monkeypatch, provider, settings, scope, calls, lists, edit, re
     assert moved["root_id"] != root and moved["source_uri"] != first["source_uri"]
     assert gone["op"] == "delete" and gone["root_id"] == root
     assert len(calls) == 2 * (lists + 1)
+
+
+def only_quarantined(provider, settings, scope):
+    """The writer gets the marker before the scan fails, without a deletion."""
+    batches = scan(provider, settings, scope, {}).content(None)
+    [change] = rows_to_json(next(batches).changes)
+    assert change["sections"] == [{"text": "\0"}]
+    with pytest.raises(ValueError, match="no_readable_items"):
+        next(batches)
+    return change
+
+
+def check_quarantine(provider, settings, scope, calls, expected, recover):
+    known = {}
+
+    def source():
+        return scan(provider, settings, scope, known, readers=())
+
+    def sync():
+        calls.clear()
+        return [row for batch in source().content(None) for row in rows_to_json(batch.changes)]
+
+    first, unsafe, failed, last = sync()
+    assert [call[0] if isinstance(call, tuple) else call for call in calls] == expected
+    for row in (first, last):
+        assert row["sections"][0]["text"] != "\0"
+        known[row["root_id"]] = row["source_revision"]
+    for row in (unsafe, failed):
+        assert row["sections"] == [{"text": "\0"}]
+        assert row["source_revision"].startswith("invalid:")
+        assert not row["readers"] and row["permission_revision"] == "fyrr:require-proof:v1"
+        known[row["root_id"]] = "previous"
+    [listing] = source().listing(None)
+    assert listing.complete and sorted(listing.root_ids) == sorted(known)
+    assert sync() == [unsafe, failed]
+    assert len(calls) == len(expected) - 2
+    recover()
+    again, restored = sync()
+    assert again == unsafe and restored["root_id"] == failed["root_id"]
+    assert restored["sections"][0]["text"] != "\0"
+    assert len(calls) == len(expected) - 2

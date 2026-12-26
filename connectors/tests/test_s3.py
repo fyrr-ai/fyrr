@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from documents import pdf, word
 from fake_http import JsonHandler, Serving, WorldAdapter
+from file_scans import check_quarantine, only_quarantined
 
 from fyrr_connectors import _http, _snapshot, runtime, testkit
 from fyrr_connectors.config import ConfigError
@@ -230,16 +231,16 @@ def test_incomplete_download(s3, reply):
 
 
 def test_quarantine(s3):
-    run, replies, calls, _ = s3
+    _, replies, calls, settings = s3
     replies[GET] = (200, b"\xff" * len(BODY), {"ETag": '"abc-2"'})
-    [invalid] = run()["changes"]
+    invalid = only_quarantined("s3", settings, SCOPE)
     assert invalid["sections"] == [{"text": "\0"}]
     large = LAST.replace(
         f"<Size>{len(BODY)}", f"<Size>{testkit.DEFAULT_LIMITS.document_max_bytes + 1}"
     )
     replies[NEXT] = (200, large.encode(), {})
     calls.clear()
-    [oversized] = run()["changes"]
+    oversized = only_quarantined("s3", settings, SCOPE)
     assert oversized["sections"] == invalid["sections"]
     assert oversized["root_id"] == invalid["root_id"]
     assert [path for path, _ in calls] == [LIST, NEXT]
@@ -258,6 +259,37 @@ def test_scope_and_origin():
     for origin in ("https://user@example.com", "https://example.com/path", "https://host\n"):
         with pytest.raises(ConfigError, match="api_endpoint"):
             Settings.parse({**SETTINGS, "api_endpoint": origin})
+
+
+def test_mixed_files(s3):
+    run, replies, calls, settings = s3
+    before, after = ("/example/Team%20%2B/" + name for name in ("a.txt", "z.txt"))
+    replies[before] = replies[after] = replies[GET]
+    item = LAST[LAST.index("<Contents>") : LAST.index("</ListBucketResult>")]
+    entries = "".join(
+        item.replace("sub/Úvod #?%.MD", name)
+        for name in ("a.txt", "bad/../x.md", "sub/Úvod #?%.MD", "z.txt")
+    )
+    page = (
+        START.replace("KeyCount>1", "KeyCount>4")
+        + "<IsTruncated>false</IsTruncated>"
+        + entries
+        + "</ListBucketResult>"
+    )
+    replies[LIST] = (200, page.encode(), {})
+    good = replies[GET]
+    replies[GET] = (412, b"", {})
+    check_quarantine(
+        "s3",
+        settings,
+        SCOPE,
+        calls,
+        [LIST, before, GET, after],
+        lambda: replies.update({GET: good}),
+    )
+    replies[GET] = (403, b"", {})
+    with pytest.raises(ValueError, match="http_failure"):
+        run()
 
 
 def test_documents(s3, monkeypatch):

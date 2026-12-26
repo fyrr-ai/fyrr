@@ -14,7 +14,9 @@ from requests import PreparedRequest
 
 from .. import _http
 from .._delegated import FILE_SCAN_FAILURES, DelegatedSnapshot
+from .._file_scan import BlockedFile, FileScan
 from .._files import FORMATS, require_documents
+from .._item_scan import ItemError
 from .._snapshot import File
 from .._snapshot_http import client
 from .._xml import parse
@@ -59,20 +61,20 @@ def _download(api, path, *, _retry, **kwargs):
                 # A gateway can deny access without an S3 XML error body.
                 code = None
             if code == "InvalidObjectState":
-                raise ValueError("s3_object_changed")
+                raise ItemError("s3_object_changed")
             raise _ForbiddenError("http_failure")
         if response.status_code in (409, 412, 423):
-            raise ValueError("s3_object_changed")
+            raise ItemError("s3_object_changed")
         if response.status_code == 408:
             raise ValueError("transport_failure")
         if response.status_code == 206:
-            raise ValueError("s3_partial_response")
+            raise ItemError("s3_partial_response")
         if response.status_code != 200:
             return _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE)
         headers = response.headers
         if "Content-Range" in headers or headers.get("Content-Encoding", "identity") != "identity":
-            raise ValueError("s3_partial_response")
-        return _http.read_body(response, _http.MAX_RESPONSE, ValueError("response_limit")), headers
+            raise ItemError("s3_partial_response")
+        return _http.read_body(response, _http.MAX_RESPONSE, ItemError("response_limit")), headers
 
 
 def _field(parent: Element, name: str) -> str:
@@ -128,8 +130,6 @@ def _objects(api, scope: Scope, listed) -> Iterator[tuple[str, str, int]]:
                 or not re.fullmatch(r"[0-9]{1,20}", size)
             ):
                 raise ValueError("s3_page_invalid")
-            if not valid_key(key):
-                raise ValueError("s3_object_invalid")
             previous = key
             if key.lower().endswith((".txt", ".md")) or (
                 scope.include_documents and key.lower().endswith(FORMATS)
@@ -144,11 +144,11 @@ def _objects(api, scope: Scope, listed) -> Iterator[tuple[str, str, int]]:
 def _read(api, path: str, etag: str, size: int) -> bytes:
     body, headers = _download(api, path, headers={"If-Match": etag})
     if headers.get("ETag") != etag or len(body) != size:
-        raise ValueError("s3_object_changed")
+        raise ItemError("s3_object_changed")
     return body
 
 
-class S3(DelegatedSnapshot[Settings, Scope]):
+class S3(DelegatedSnapshot[Settings, Scope], FileScan[Settings, Scope]):
     Settings = Settings
     Scope = Scope
     _scan_failures = FILE_SCAN_FAILURES | {
@@ -170,6 +170,9 @@ class S3(DelegatedSnapshot[Settings, Scope]):
                 path = f"/{scope.bucket}/{quote(key)}"
                 uri = "s3:/" + path
                 root = "s3:" + hashlib.sha256(uri.encode()).hexdigest()
+                if not valid_key(key):
+                    yield BlockedFile(root, "s3-object", ItemError("s3_object_invalid"))
+                    continue
                 yield File(
                     root,
                     "s3-object",

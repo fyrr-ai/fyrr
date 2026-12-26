@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from documents import pdf, word
 from fake_http import JsonHandler, Serving, WorldAdapter
-from file_scans import check_content, scan
+from file_scans import check_content, check_quarantine, only_quarantined, scan
 
 from fyrr_connectors import _http, _snapshot, testkit
 from fyrr_connectors.config import ConfigError
@@ -43,6 +43,8 @@ def gcs(monkeypatch):
             calls.append((url.path, query))
             if url.path == LIST:
                 return self.send_json(200, page if "pageToken" in query else first, page_headers)
+            if url.path.endswith(("docs%2Fa.txt", "docs%2Fzz.txt")):
+                return self.send_json(200, BODY)
             if url.path.startswith(f"/download{LIST}/"):
                 return self.send_json(media["status"], media["data"], media["headers"])
             self.send_json(404, {})
@@ -138,23 +140,46 @@ def test_incomplete_scan(gcs, target, patch, error):
 
 
 def test_quarantine(gcs):
-    run, item, _, media, calls, _, _ = gcs
+    _, item, _, media, calls, _, settings = gcs
     item.update(name="docs/z.txt", size="1")
     media["data"] = b"\xff"
-    [invalid] = run()["changes"]
+    invalid = only_quarantined("gcs", settings, SCOPE)
     assert invalid["sections"] == [{"text": "\0"}]
     item["contentEncoding"] = "gzip"
     media["data"] = b"A"
     calls.clear()
-    [encoded] = run()["changes"]
+    encoded = only_quarantined("gcs", settings, SCOPE)
     assert encoded["sections"] == [{"text": "\0"}]
     assert all(path == LIST for path, _ in calls)
     del item["contentEncoding"]
     item["size"] = str(testkit.DEFAULT_LIMITS.document_max_bytes + 1)
     calls.clear()
-    [large] = run()["changes"]
+    large = only_quarantined("gcs", settings, SCOPE)
     assert large["root_id"] == invalid["root_id"] and large["sections"] == [{"text": "\0"}]
     assert all(path == LIST for path, _ in calls)
+
+
+@pytest.mark.parametrize("name", ["docs/b\0.md", "docs/b%2fother.md", "docs/b\ud800.md"])
+def test_mixed_files(gcs, name):
+    run, item, page, media, calls, _, settings = gcs
+    page["items"] = [
+        dict(item, name="docs/a.txt"),
+        dict(item, name=name),
+        item,
+        dict(item, name="docs/zz.txt"),
+    ]
+    media["headers"]["X-Goog-Generation"] = "124"
+    expected = [
+        LIST,
+        LIST,
+        f"/download{LIST}/docs%2Fa.txt",
+        DOWNLOAD,
+        f"/download{LIST}/docs%2Fzz.txt",
+    ]
+    check_quarantine("gcs", settings, SCOPE, calls, expected, lambda: media.update(headers={}))
+    media["status"] = 401
+    with pytest.raises(ValueError, match="http_failure"):
+        run()
 
 
 def test_optional_documents(gcs):
@@ -177,7 +202,7 @@ def test_optional_documents(gcs):
     for ext in ("xlsx", "PPTX", "docx"):
         item.update(name=f"docs/file.{ext}", size="3")
         media["data"] = b"bad"
-        [change] = run(documents=True)["changes"]
+        change = only_quarantined("gcs", settings, dict(SCOPE, include_documents=True))
         assert change["sections"] == [{"text": "\0"}]
     media["data"] = word("")
     item["size"] = str(len(media["data"]))
