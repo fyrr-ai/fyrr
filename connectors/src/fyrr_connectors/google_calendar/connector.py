@@ -1,17 +1,53 @@
 """Non-private events from one Google calendar."""
 
+import hashlib
 import re
 from collections.abc import Iterator
+from dataclasses import dataclass, replace
 from datetime import date, datetime
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from .._delegated import DelegatedSnapshot
 from .._html import text
 from .._http import MAX_ENTRIES, entries
+from .._profiles import Principal
 from .._snapshot import Document
 from .._snapshot_http import client
+from ..arrow import Upsert
 from ..config import ConfigError
+from ..validate import MAX_URI_BYTES, check_text
 from .config import Scope, Settings
+
+
+@dataclass(frozen=True)
+class _Event(Document):
+    link: str
+
+    def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
+        # Keep the API identity in the content digest. Only the primary's browser
+        # link belongs in the published metadata and the full indexed revision.
+        row = super().upsert(readers, limit)
+        revision = row.source_revision + ":" + hashlib.sha256(self.link.encode()).hexdigest()
+        return replace(
+            row, source_revision=revision, metadata=replace(row.metadata, source_uri=self.link)
+        )
+
+
+def _link(value, fallback: str) -> str:
+    try:
+        check_text("htmlLink", value, MAX_URI_BYTES)
+        url = urlsplit(value)
+        if (
+            url.scheme in ("https", "http")
+            and url.hostname
+            and url.username is None
+            and url.port != 0
+            and not re.search(r"[\s\\]", value)
+        ):
+            return value
+    except ValueError:
+        pass
+    return fallback
 
 
 def _when(value: dict) -> str:
@@ -37,6 +73,10 @@ def _event(item: dict, calendar: str, url: str) -> Document | None:
         title = item.get("summary", "").strip()
         details = text(item.get("description", ""))
         location = item.get("location", "").strip()
+        rules = entries(item.get("recurrence", []), ValueError(), str)
+        repeats = "\n".join(rule.removeprefix("RRULE:") for rule in rules)
+        if repeats:
+            repeats = "Repeats: " + repeats
         updated = datetime.fromisoformat(item["updated"])
         start, end = _when(item["start"]), _when(item["end"])
         if (
@@ -51,12 +91,14 @@ def _event(item: dict, calendar: str, url: str) -> Document | None:
     except (AttributeError, TypeError, KeyError, ValueError):
         raise ValueError("google_calendar_event_invalid") from None
     identity = item["id"]
-    return Document(
+    uri = f"{url}/{identity}"
+    return _Event(
         f"google-calendar:{calendar}:{identity}",
         "google-calendar-event",
-        f"{url}/{identity}",
+        uri,
         title or "(Untitled event)",
-        "\n".join(filter(None, (f"{start} - {end}", location, details))),
+        "\n".join(filter(None, (f"{start} - {end}", repeats, location, details))),
+        link=_link(item.get("htmlLink"), uri),
         project=calendar,
         status=status,
         updated_at=updated,
@@ -66,6 +108,15 @@ def _event(item: dict, calendar: str, url: str) -> Document | None:
 class GoogleCalendar(DelegatedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
+
+    def _visible(self, profile: Principal, current: dict[str, str]) -> set[str]:
+        # Google can give each account a different link to the same event.
+        personal = self._delegate(profile)._access_revisions()
+        return {
+            root
+            for root, revision in personal.items()
+            if root in current and revision.partition(":")[0] == current[root].partition(":")[0]
+        }
 
     def documents(self) -> Iterator[Document]:
         calendar = self.context.scope.calendar_id

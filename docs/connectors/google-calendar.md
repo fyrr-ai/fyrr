@@ -55,7 +55,18 @@ exclusive, as in Google's API.
   series has a document of its own.
 - Names and meeting links that somebody wrote into the description are searchable.
 - An event that becomes private is removed with the next successful sync and commit.
-- The link of a search result leads to Google's API, not to the calendar's web page.
+
+### Event links and repetition (needs v0.3.0)
+
+Open a search result to see the event in Google Calendar. If Google omits the web link
+or sends an invalid one, the result keeps the API address. With `sync`, two accounts
+may see different links to the same event. The event details must still match.
+
+Search for `weekly` to find rules such as `Repeats: FREQ=WEEKLY;BYDAY=MO` (every Monday).
+The series also lists any dates Google excludes from the rule.
+
+The first content sync after the upgrade republishes every event once. With
+`permissions = "sync"`, run a permissions sync after the content commit to restore access.
 
 ## Limits
 

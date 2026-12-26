@@ -74,6 +74,14 @@ Each event is one document; a repeating meeting gives one for every date. The ID
 An event is removed when it is deleted, cancelled, marked private or no longer between the
 two dates.
 
+### Location and all-day events (needs v0.3.0)
+
+You can search for the location when the invitation names one. Events that last all day
+say `All day` below the times.
+
+The first content sync after the upgrade republishes every event once. With
+`permissions = "sync"`, run a permissions sync after the content commit to restore access.
+
 ## Synchronized access
 
 First [set up `sync`](access.md#set-it-up). Each person needs a delegated token of their
