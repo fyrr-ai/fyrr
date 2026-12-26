@@ -255,6 +255,7 @@ fn is_operator_url_path(path: &str) -> bool {
             | "identity.directory.issuer"
             | "identity.oidc.jwks_url"
             | "identity.oidc.issuer"
+            | "identity.oidc.authorization_server"
             | "reader.http.public_url"
     )
 }

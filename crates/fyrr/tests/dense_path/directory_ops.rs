@@ -308,12 +308,140 @@ async fn identity_directory_scim_answers_a_change_whose_head_write_outlasts_its_
     assert_eq!(listed["Resources"][0]["id"], created["id"]);
 }
 
+async fn scim_sign_in(worker: &Path, commit: &Path, root: &Path) {
+    use super::http_reader::{Issuer, Reader};
+    let issuer = Issuer::new(root).await;
+    let base = std::fs::read_to_string(commit).unwrap();
+    let mail = "fixture@example.test";
+    let search =
+        json!({"name":"search","arguments":{"query":"fixture query","sources":["incremental"]}});
+    for (profile, claim, id, header, scopes) in [
+        (
+            "entra",
+            "oid",
+            "9123cdef-1234-5678-abcd-0123456789ab",
+            json!({"typ":"JWT"}),
+            json!("openid fyrr:read"),
+        ),
+        (
+            "okta",
+            "uid",
+            "00ujl29u0le5T6Aj10h7",
+            json!({"typ":null}),
+            json!(["openid", "fyrr:read"]),
+        ),
+    ] {
+        let oidc = format!(
+            r#"
+[identity.oidc]
+issuer = "https://issuer.one"
+audience = "fyrr-http-test"
+jwks_url = "{}/jwks"
+profile = "{profile}"
+bind_external_id = true
+authorization_server = "https://login.example/oauth"
+advertised_scope = "api://app/fyrr:read"
+"#,
+            issuer.url
+        );
+        std::fs::write(commit, format!("{base}{oidc}")).unwrap();
+        let service = Service::start(commit, root).await;
+        let mut body = user(mail);
+        body["externalId"] = json!(id);
+        let created = service
+            .request(Method::POST, "/scim/v2/Users", body, None, 201)
+            .await;
+        let path = path(&created, true);
+        let reader = Reader::start_appended(worker, root, |address, base| {
+            format!("{oidc}\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
+        })
+        .await;
+        let claims = json!({"iss":"https://issuer.one","scope":null,"scp":scopes,(claim):id});
+        let token = issuer.token(mail, claims.clone(), header.clone());
+        let query = async |token: &str| reader.rpc(token, 1, "tools/call", search.clone()).await;
+        let hits = async || {
+            let response = query(&token).await;
+            assert_eq!(response.status(), 200, "{profile}");
+            let answer: Value = response.json().await.unwrap();
+            assert_eq!(
+                answer["result"]["structuredContent"]["hits"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+        };
+        hits().await;
+        let mut renamed = user(mail);
+        renamed["userName"] = json!("renamed");
+        renamed["displayName"] = json!("Šárka Nová");
+        let updated = service
+            .request(Method::PUT, &path, renamed, None, 200)
+            .await;
+        assert_eq!(updated["externalId"], id);
+        hits().await;
+        let metadata: Value = reader
+            .client
+            .get(format!(
+                "{}/.well-known/oauth-protected-resource",
+                reader.base
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            metadata["authorization_servers"],
+            json!(["https://login.example/oauth"])
+        );
+        assert_eq!(metadata["scopes_supported"], json!(["api://app/fyrr:read"]));
+        let (wrong_scope, wrong_shape) = match profile {
+            "entra" => (json!("api://app/fyrr:read"), json!(["fyrr:read"])),
+            _ => (json!(["api://app/fyrr:read"]), json!("fyrr:read")),
+        };
+        for (field, value) in [
+            ("aud", json!("other")),
+            ("iss", json!("https://login.example/oauth")),
+            // An ID token has no delegated scopes, even for this issuer and audience.
+            ("scp", Value::Null),
+            ("scp", wrong_scope),
+            ("scp", wrong_shape),
+            (claim, Value::Null),
+            (claim, json!(mail)),
+            (claim, json!("renamed")),
+        ] {
+            let mut bad = claims.clone();
+            bad[field] = value;
+            let response = query(&issuer.token(id, bad, header.clone())).await;
+            assert_eq!(response.status(), 401, "{profile} {field}");
+            assert!(
+                response.headers()["www-authenticate"]
+                    .to_str()
+                    .unwrap()
+                    .contains(r#"scope="api://app/fyrr:read""#)
+            );
+        }
+        let wrong_type = issuer.token(mail, claims, json!({"typ":"at+jwt"}));
+        assert_eq!(query(&wrong_type).await.status(), 401);
+        let disable = patch(json!([{"op":"replace","path":"active","value":false}]));
+        service
+            .request(Method::PATCH, &path, disable, None, 200)
+            .await;
+        assert_eq!(query(&token).await.status(), 503);
+        service
+            .request(Method::DELETE, &path, Value::Null, None, 204)
+            .await;
+    }
+    std::fs::write(commit, base).unwrap();
+}
+
 #[tokio::test]
 #[ignore = "owned Keycloak, writer HTTP/MCP and RustFS; scripts/ci"]
 async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_storage() {
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
-    let service = Service::start(&commit, &root).await;
     // Readers use the same directory policy, with no operator/provider credentials required.
     let text = std::fs::read_to_string(&worker).unwrap();
     std::fs::write(
@@ -321,6 +449,8 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
         format!("{text}\n[identity.directory]\nprovider='scim'\nissuer='https://issuer.one'\nverified_domains=['example.test']\n"),
     )
     .unwrap();
+    scim_sign_in(&worker, &commit, &root).await;
+    let service = Service::start(&commit, &root).await;
     let wrong = service
         .client
         .get(format!("{}/scim/v2/Users", service.endpoint))
@@ -728,6 +858,7 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
         .request(Method::PUT, &path(&other, true), replacement, None, 200)
         .await;
     assert_eq!(other["userName"], "renamed");
+    assert!(other.get("externalId").is_none());
     assert_eq!(other["active"], true);
     assert!(other.get("locale").is_none());
     assert!(!other.to_string().contains("identity-canary"));

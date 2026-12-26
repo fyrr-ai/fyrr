@@ -138,8 +138,50 @@ fn identity_keys(config: &Config, error: &mut impl FnMut(&str, String)) {
 /// The most a snapshot file's builder's clock is taken to run ahead.
 const MAX_CLOCK_SKEW: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
+fn valid_scope(scope: &str) -> bool {
+    (1..=256).contains(&scope.len())
+        && scope
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b":._-/".contains(&b))
+}
+
 fn identity_urls_and_http(config: &Config, error: &mut impl FnMut(&str, String)) {
     if let Some(oidc) = &config.identity.oidc {
+        if oidc.profile.is_some() && oidc.keycloak {
+            error(
+                "identity.oidc.profile",
+                "cannot be combined with keycloak = true".into(),
+            );
+        }
+        if oidc.bind_external_id
+            && (oidc.profile.is_none()
+                || config.identity.directory.provider != DirectoryProvider::Scim)
+        {
+            error(
+                "identity.oidc.bind_external_id",
+                "requires a SCIM directory and an entra or okta profile".into(),
+            );
+        }
+        if oidc
+            .authorization_server
+            .as_ref()
+            .is_some_and(|url| url.len() as u64 > URL_MAX_BYTES || secure_url(url).is_none())
+        {
+            error(
+                "identity.oidc.authorization_server",
+                "requires HTTPS or loopback HTTP without credentials, query or fragment".into(),
+            );
+        }
+        if oidc
+            .advertised_scope
+            .as_ref()
+            .is_some_and(|s| !valid_scope(s))
+        {
+            error(
+                "identity.oidc.advertised_scope",
+                "requires one scope of 1 to 256 bytes".into(),
+            );
+        }
         if oidc.issuer.is_empty() {
             error(
                 "identity.oidc.issuer",
@@ -216,12 +258,7 @@ fn identity_urls_and_http(config: &Config, error: &mut impl FnMut(&str, String))
         if let Some(oidc) = &config.identity.oidc
             && (oidc.jwks_url.is_empty()
                 || oidc.jwks_url.len() as u64 > URL_MAX_BYTES
-                || oidc.scope.is_empty()
-                || oidc.scope.len() > 256
-                || !oidc
-                    .scope
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b":._-/".contains(&b))
+                || !valid_scope(&oidc.scope)
                 || oidc.issuer.len() as u64 > URL_MAX_BYTES
                 || oidc.audience.is_empty()
                 || oidc.audience.len() as u64 > URL_MAX_BYTES)

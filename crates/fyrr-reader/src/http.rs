@@ -1095,7 +1095,7 @@ fn authentication_failure(state: &HttpState, code: ReaderError) -> Response {
                 scope=\"{}\"",
             state.public.scheme(),
             state.public.authority(),
-            oidc.scope
+            oidc.advertised_scope.as_ref().unwrap_or(&oidc.scope)
         ),
         None => "Bearer".to_owned(),
     };
@@ -1157,8 +1157,8 @@ async fn metadata(State(state): State<Arc<HttpState>>) -> axum::Json<serde_json:
         unreachable!("the metadata routes are registered only with an OIDC configuration");
     };
     axum::Json(json!({"resource":h.public_url,
-            "authorization_servers":[oidc.issuer],
-            "scopes_supported":[oidc.scope],
+            "authorization_servers":[oidc.authorization_server.as_ref().unwrap_or(&oidc.issuer)],
+            "scopes_supported":[oidc.advertised_scope.as_ref().unwrap_or(&oidc.scope)],
             "bearer_methods_supported":["header"]}))
 }
 async fn readiness(State(state): State<Arc<HttpState>>) -> Response {
