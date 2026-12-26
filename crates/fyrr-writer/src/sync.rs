@@ -20,6 +20,7 @@ use fyrr_core::exit;
 use serde::{Deserialize, Serialize};
 
 use crate::batch::{BatchChecker, KindStats, Limits};
+use crate::failures::{Failure, Recorder};
 use crate::providers::{self, Discovery};
 use crate::python;
 use crate::secrets::Credentials;
@@ -121,6 +122,14 @@ impl ProviderCause {
         ))
     }
 
+    /// A damaged local record is no evidence that Python failed.
+    pub(crate) fn stored<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Self>, D::Error> {
+        Ok(Option::<String>::deserialize(d)?.and_then(|text| {
+            let cause = Self::parse(&text);
+            (cause.as_str() == text).then_some(cause)
+        }))
+    }
+
     pub(crate) const fn as_str(self) -> &'static str {
         self.0
     }
@@ -154,7 +163,7 @@ pub(crate) struct KindOutcome {
     /// interval skip. Only the supervisor consumes it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_read_at: Option<chrono::DateTime<chrono::Utc>>,
-    /// Why the provider failed, for stderr and the service's log only.
+    /// Why the provider failed, for stderr, the service log and source status.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cause: Option<ProviderCause>,
     /// The host's classification is independent of the connector's own code.
@@ -1190,6 +1199,7 @@ pub(crate) fn prepared(
         .iter()
         .map(|source| prepare(source, options.kinds))
         .collect();
+    let records = Recorder::new(&loaded.config);
     let mut failed = false;
     worker_pool(
         options.jobs,
@@ -1203,6 +1213,19 @@ pub(crate) fn prepared(
                     prepared_outcome(source, &loaded.config, outcome)
             {
                 failed |= report_failed;
+                if report_failed {
+                    records.failed(
+                        source,
+                        Failure::new(
+                            Some(&report),
+                            Diagnostic::WorkerFailure,
+                            fyrr_core::clock::now(),
+                            None,
+                        ),
+                    );
+                } else if kinds[index] == options.kinds {
+                    records.completed(source, &report);
+                }
                 let line = if summary {
                     // A rights-only retry must not hide the first worker's failure.
                     let retry = kinds[index] != options.kinds;
@@ -1217,6 +1240,16 @@ pub(crate) fn prepared(
                 return None;
             }
             failed = true;
+            let diagnostic = outcome
+                .as_ref()
+                .ok()
+                .and_then(Outcome::failure)
+                .unwrap_or(Diagnostic::WorkerFailure);
+            let mut failure = Failure::new(None, diagnostic, fyrr_core::clock::now(), None);
+            if let [kind] = kinds[index].as_slice() {
+                failure.kind = Some(*kind);
+            }
+            records.failed(source, failure);
             if let Ok(Outcome::TimedOut(timeout)) = &outcome {
                 eprintln!(
                     "error: worker_failure: timeout after {}ms; increase --timeout",
@@ -1232,6 +1265,7 @@ pub(crate) fn prepared(
             (!kinds[index].is_empty()).then(|| prepare(source, &kinds[index]))
         },
     );
+    records.finish();
     if failed {
         ExitCode::from(exit::FAILURE)
     } else {

@@ -77,6 +77,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - `reader search` lists hits on a terminal and keeps JSON for pipes and `--json`. Set `RUST_LOG=debug` to see `authorization_cache` counts.
 - The examples, Helm chart and `fyrr mcp FOLDER` enable [search without accents](docs/tuning.md#the-analyzer-of-the-text) for new namespaces. Existing namespaces keep their setting. If you copy a new example over an old configuration, `writer status` warns when `namespace.analyzer.ascii_folding` differs.
 - [Jira](docs/connectors/jira.md#permissions) with `permissions = "sync"` skips team-managed, service and publicly browsable projects. Each run and `writer status` show counts by reason (needs v0.3.0).
+- [`writer status --sources`](docs/cli.md#status) shows when each source failed, why and when the writer will retry it (needs v0.3.0).
 - `writer status` shows a table on terminals and keeps JSON for pipes and `--json`. Use `--sources` for content read times, published document counts, skipped entries and unlinked account counts.
 - [`writer sync`](docs/cli.md#sync-sources) summarizes each source on a terminal and keeps JSON for pipes and `--json`. Only a complete listing gives a total.
 - `writer sync` and `writer status --sources` count files without text, including scanned PDFs that need OCR.

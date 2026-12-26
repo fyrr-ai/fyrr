@@ -680,6 +680,30 @@ mod providers {
             "{stdout}"
         );
         assert_clean(&sentinels, &output, &sandbox, "failing providers");
+
+        let storage = sandbox.output().join("storage");
+        let local = format!(
+            "[namespace]\nname='privacy'\n[storage]\nuri='file://{}'\n\
+             [identity]\nhashing_key={{env='FYRR_IDENTITY_KEY'}}\n{config}",
+            storage.display()
+        );
+        let path = sandbox.input("local.toml", &local);
+        let run = |args: &[&str]| {
+            let output = sandbox.configured(&path, args, &[]);
+            assert_clean(&sentinels, &output, &sandbox, "source failure");
+            output
+        };
+        let created = run(&["writer", "namespace", "create"]);
+        assert!(created.status.success(), "{:?}", common::text(&created));
+        let sync = run(&["writer", "sync", "raise"]);
+        assert_eq!(sync.status.code(), Some(1), "{:?}", common::text(&sync));
+        let status = run(&["writer", "status", "--sources"]);
+        let report: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+        assert_eq!(
+            report["sources"]["raise"]["last_failure"]["code"], "provider_failure",
+            "{report}"
+        );
+        assert!(report["sources"]["exit"]["last_failure"].is_null());
     }
 
     /// GitHub App keys use only environment references; config commands never reveal them.

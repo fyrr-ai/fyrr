@@ -1,0 +1,209 @@
+//! Best-effort diagnostics on the writer host. Never part of a cursor,
+//! a publication, the retry schedule or the health check.
+use crate::WriterError;
+use crate::sync::{PreparedReport, ProviderCause};
+use crate::worker::Diagnostic;
+use chrono::{DateTime, Utc};
+use fyrr_core::config::{Config, SourceConfig};
+use fyrr_core::connector::SyncKind;
+use fyrr_core::limits::{Json, digest_json};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{SyncSender, sync_channel};
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Code {
+    Writer(WriterError),
+    Worker(Diagnostic),
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Failure {
+    code: Code,
+    #[serde(default, deserialize_with = "ProviderCause::stored")]
+    cause: Option<ProviderCause>,
+    at: DateTime<Utc>,
+    retry_at: Option<DateTime<Utc>>,
+    pub(crate) kind: Option<SyncKind>,
+}
+
+impl Failure {
+    pub(crate) fn new(
+        report: Option<&PreparedReport>,
+        fallback: Diagnostic,
+        at: DateTime<Utc>,
+        retry_at: Option<DateTime<Utc>>,
+    ) -> Self {
+        let (code, cause) = report
+            .and_then(PreparedReport::failure)
+            .map_or((Code::Worker(fallback), None), |(code, cause)| {
+                (Code::Writer(code), cause)
+            });
+        let kind = report
+            .and_then(|report| report.kinds.as_deref())
+            .unwrap_or_default()
+            .iter()
+            .find(|k| k.error.is_some())
+            .map(|k| k.kind);
+        let micros = |time: DateTime<Utc>| {
+            DateTime::from_timestamp_micros(time.timestamp_micros()).unwrap_or(time)
+        };
+        Self {
+            code,
+            cause,
+            at: micros(at),
+            retry_at: retry_at.map(micros),
+            kind,
+        }
+    }
+
+    pub(crate) fn codes(&self) -> (&'static str, Option<&'static str>) {
+        (self.code(), self.cause.map(ProviderCause::as_str))
+    }
+
+    fn code(&self) -> &'static str {
+        match self.code {
+            Code::Writer(code) => code.as_str(),
+            Code::Worker(code) => code.code(),
+        }
+    }
+}
+
+fn path(config: &Config, source: &SourceConfig) -> Option<PathBuf> {
+    let key = digest_json(
+        &(
+            &config.storage.uri,
+            &config.storage.endpoint,
+            &config.namespace.name,
+            &source.id,
+            &source.provider,
+        ),
+        Json::Compact,
+    );
+    Some(
+        crate::scratch::base_path(config)
+            .ok()?
+            .join(format!("failure-{key}.json")),
+    )
+}
+
+// Read back only typed fields, even if a local file has been replaced.
+fn read(path: &Path) -> Option<Failure> {
+    if !fyrr_storage::is_private_directory(&fs::symlink_metadata(path.parent()?).ok()?) {
+        return None;
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    serde_json::from_reader(file.take(4096)).ok()
+}
+
+pub(crate) fn status(config: &Config, source: &SourceConfig) -> Option<serde_json::Value> {
+    let failure = read(&path(config, source)?)?;
+    Some(serde_json::json!({
+        "code": failure.code(), "cause": failure.cause,
+        "at": failure.at, "retry_at": failure.retry_at,
+    }))
+}
+
+enum Update {
+    Failed(Failure),
+    Completed(Vec<SyncKind>),
+}
+
+fn update(path: &Path, event: Update) -> io::Result<()> {
+    let Some(base) = path.parent() else {
+        return Ok(());
+    };
+    if matches!(event, Update::Failed(_)) {
+        fyrr_storage::private_directory(base)?;
+    } else if !path.try_exists()? {
+        return Ok(());
+    }
+    // A one-shot sync can finish alongside the service. Never remove a
+    // different failure between checking the failed kind and clearing it.
+    let directory = fs::File::open(base)?;
+    directory.lock()?;
+    match event {
+        Update::Completed(kinds) => {
+            if let Some(failure) = read(path)
+                // A worker lost without a report may have died in content
+                // before it could read the rights. Reading those alone cannot clear it.
+                && kinds.contains(&failure.kind.unwrap_or(SyncKind::Content))
+            {
+                fs::remove_file(path)?;
+            }
+        }
+        Update::Failed(failure) => {
+            let temporary = path.with_extension("tmp");
+            let _ = fs::remove_file(&temporary);
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temporary)?;
+            serde_json::to_writer(file, &failure)?;
+            fs::rename(temporary, path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Keep local I/O off the worker scheduler, including its rights-only retries.
+pub(crate) struct Recorder<'a> {
+    config: &'a Config,
+    send: SyncSender<(PathBuf, Update)>,
+    task: Option<std::thread::JoinHandle<()>>,
+}
+
+impl<'a> Recorder<'a> {
+    pub(crate) fn new(config: &'a Config) -> Self {
+        let (send, receive) = sync_channel::<(PathBuf, Update)>(config.sources.len() * 2);
+        let task = std::thread::Builder::new()
+            .spawn(move || {
+                for (path, event) in receive {
+                    let _ = update(&path, event);
+                }
+            })
+            .ok();
+        Self { config, send, task }
+    }
+
+    pub(crate) fn failed(&self, source: &SourceConfig, failure: Failure) {
+        if let Some(path) = path(self.config, source) {
+            let _ = self.send.try_send((path, Update::Failed(failure)));
+        }
+    }
+
+    pub(crate) fn completed(&self, source: &SourceConfig, report: &PreparedReport) {
+        let kinds: Vec<_> = report
+            .kinds
+            .iter()
+            .flatten()
+            .filter(|kind| kind.skipped.is_none() && kind.last_read_at.is_some())
+            .map(|kind| kind.kind)
+            .collect();
+        if !kinds.is_empty()
+            && let Some(path) = path(self.config, source)
+        {
+            let _ = self.send.try_send((path, Update::Completed(kinds)));
+        }
+    }
+
+    pub(crate) fn finish(self) {
+        drop(self.send);
+        if let Some(task) = self.task {
+            let _ = task.join();
+        }
+    }
+}

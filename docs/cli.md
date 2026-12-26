@@ -296,9 +296,10 @@ A dry run keeps its own report and does not take `--json`.
 - **Quarantined** counts changes the writer set aside this run. When the count
   is positive, the terminal shows the reasons, for example
   `2 quarantined (document_invalid=1, document_oversized=1)`. JSON gives the same
-  counts in `stats.quarantine_entries` (needs v0.3.0). The codes mean the document
-  was invalid (`document_invalid`), exceeded a writer limit (`document_oversized`)
-  or contained text the embedding service refused (`embedding_text_refused`).
+  counts in `stats.quarantine_entries` (needs v0.3.0). A change can fail validation
+  (`document_invalid`), exceed a size or row limit (`document_oversized`) or
+  contain text the embedding service still refuses after splitting
+  (`embedding_text_refused`).
   [`writer status --sources`](#status) counts entries across retained reads.
 - **Marked for deletion** means removal from the fyrr index. The source file stays in place.
 
@@ -477,6 +478,16 @@ Under `sources`, look up the source ID from your configuration.
 - `last_read_at` and `age_ms` give the last completed content read, including one
   that found nothing. `content_read` is `completed`, `never` if no completion is
   recorded, or `unknown` if the content chain is broken or the cursor is damaged or lost.
+- `last_failure` (needs v0.3.0) shows the latest failure of a source worker.
+  It gives the error `code`, the provider's `cause` (`null` if unknown) and the
+  time `at` in UTC.
+  `retry_at` is the next attempt that `writer serve` scheduled, in UTC. A one-off
+  `writer sync` schedules no retry, so this field is `null`.
+  A successful read of the failed kind clears the failure. A dry run or a skipped
+  read leaves it alone. Run status as the same user on the writer host with the
+  same `TMPDIR`. If it is unset, the writer keeps the record beside the reader's
+  mirror. The record is local and disposable. Without a record, `last_failure`
+  is `null` and the table omits the failure line.
 - `documents` counts published documents once each, even with multiple sections.
   A completed read with zero documents may be empty or still waiting for a commit.
   A person's access can narrow what they find.

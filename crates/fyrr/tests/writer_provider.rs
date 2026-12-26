@@ -43,6 +43,26 @@ impl Fixture {
     fn run(&self, args: &[&str]) -> std::process::Output {
         self.sandbox.configured(&self.config, args, &[])
     }
+
+    fn failure_file(&self) -> PathBuf {
+        self.sandbox
+            .written_files()
+            .into_iter()
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .as_encoded_bytes()
+                    .starts_with(b"failure-")
+            })
+            .unwrap()
+    }
+
+    fn last_failure(&self) -> serde_json::Value {
+        let status = self.run(&["writer", "status", "--sources", "--json"]);
+        assert!(status.status.success(), "{:?}", common::text(&status));
+        let report: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+        report["sources"]["fixture"]["last_failure"].clone()
+    }
 }
 
 #[test]
@@ -72,6 +92,9 @@ fn embedding_refusals_isolate_documents_on_storage() {
     let sync = &["writer", "sync"];
     let commit = &["writer", "commit"];
     run(&["writer", "namespace", "create"]);
+    let failure =
+        || run(&["writer", "status", "--sources"])["sources"]["notes"]["last_failure"].clone();
+    assert!(failure().is_null());
     let original = std::fs::read_to_string(&config).unwrap();
     std::fs::write(
         &config,
@@ -92,8 +115,19 @@ fn embedding_refusals_isolate_documents_on_storage() {
     let error: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(error["error"], "source_row_limit");
     assert_eq!(error["paid_calls"], 0);
+    let failed = failure();
+    assert_eq!(failed["code"], "source_row_limit", "{failed}");
+    assert!(failed["cause"].is_null() && failed["retry_at"].is_null());
+    assert!(
+        failed["at"]
+            .as_str()
+            .unwrap()
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .is_ok()
+    );
     std::fs::write(&config, original).unwrap();
     run(sync);
+    assert!(failure().is_null());
     run(commit);
     std::fs::remove_file(notes.join("gone.txt")).unwrap();
     std::fs::write(notes.join("private.txt"), "PRIVATE_TEXT".repeat(500)).unwrap();
@@ -270,12 +304,17 @@ async fn prepared_timeout_names_flag_and_rerun_preserves_durable_work_on_storage
         .to_std()
         .unwrap_or_default();
     fyrr_core::clock::advance(remaining + Duration::from_millis(50)).unwrap();
+    let stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fixture.failure_file()).unwrap()).unwrap();
+    assert_eq!(stored["kind"], "content", "{stored}");
+    assert_eq!(fixture.last_failure()["code"], "timed_out");
     let resumed = fixture.run(&["writer", "sync", "--kind", "content"]);
     assert!(
         resumed.status.success(),
         "{}",
         String::from_utf8_lossy(&resumed.stderr)
     );
+    assert!(fixture.last_failure().is_null());
     assert_eq!(
         fixture._embedding.state.requests.lock().unwrap().len(),
         requests
@@ -608,6 +647,14 @@ fn permissions_are_read_when_the_worker_ends_in_the_content() {
     assert_eq!(report["kinds"][0]["kind"], "permissions");
     assert_eq!(report["kinds"][0]["stats"]["cursor_advanced"], true);
 
+    let permissions = fixture.run(&["writer", "sync", "--kind", "permissions"]);
+    assert!(
+        permissions.status.success(),
+        "{:?}",
+        common::text(&permissions)
+    );
+    assert_eq!(fixture.last_failure()["code"], "worker_failure");
+
     // In the service that worker is killed too, once: the whole source waits
     // for the lease of its read.
     fyrr_core::clock::advance(std::time::Duration::from_secs(16 * 60)).unwrap();
@@ -651,7 +698,7 @@ fn a_worker_whose_python_is_gone_logs_why_its_host_did_not_start() {
     let venv = fixture.sandbox.output().join("venv");
     std::os::unix::fs::symlink(common::repo().join("connectors/.venv"), &venv).unwrap();
     let log = fixture.sandbox.output().join("service.log");
-    let _service = Service(
+    let service = Service(
         fixture
             .sandbox
             .configured_command(&fixture.config, ["writer", "serve", "--jobs", "1"])
@@ -669,6 +716,17 @@ fn a_worker_whose_python_is_gone_logs_why_its_host_did_not_start() {
     std::fs::remove_file(&venv).unwrap();
     hold_until_retry(1, &failed, 60);
     let failed = wait_for_failures(&log, 2);
+    // The local diagnostic is written off the scheduler thread.
+    let reported = wait_until("status sees the retry", REAL_TIME, POLL, || {
+        let latest = fixture.last_failure();
+        (latest["at"] == json!(failed.at))
+            .then(|| latest.clone())
+            .ok_or(latest)
+    });
+    assert_eq!(
+        reported,
+        json!({"code":failed.code, "cause":failed.cause, "at":failed.at, "retry_at":failed.retry_at})
+    );
     assert_eq!(
         (
             failed.source.as_str(),
@@ -677,4 +735,16 @@ fn a_worker_whose_python_is_gone_logs_why_its_host_did_not_start() {
         ),
         ("fixture", "provider_invalid", Some("python_unavailable"))
     );
+
+    drop(service);
+    let path = fixture.failure_file();
+    let corrupt = std::fs::read_to_string(&path).unwrap().replace_exactly(
+        "python_unavailable",
+        "python_unavailablf",
+        1,
+    );
+    std::fs::write(path, corrupt).unwrap();
+    let failure = fixture.last_failure();
+    assert_eq!(failure["code"], "provider_invalid");
+    assert!(failure["cause"].is_null(), "{failure}");
 }

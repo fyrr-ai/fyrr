@@ -1,4 +1,5 @@
 //! Source workers run independently of the namespace commit loop.
+use crate::failures::{Failure, Recorder};
 use crate::worker::{Diagnostic, Job, Outcome, Running};
 use chrono::{DateTime, TimeDelta, Utc};
 use fyrr_core::config::{Config, SourceConfig};
@@ -45,10 +46,10 @@ impl Schedule {
         &mut self,
         source: &SourceConfig,
         now: DateTime<Utc>,
-        result: std::io::Result<Option<Outcome>>,
+        result: &std::io::Result<Option<Outcome>>,
         reported: bool,
-    ) {
-        let failed = !matches!(&result, Ok(Some(outcome)) if outcome.failure().is_none());
+    ) -> Option<DateTime<Utc>> {
+        let failed = !matches!(result, Ok(Some(outcome)) if outcome.failure().is_none());
         let read = std::mem::take(&mut self.kinds);
         let rights_alone = !read.is_empty();
         if !reported {
@@ -69,7 +70,7 @@ impl Schedule {
         };
         let due = if matches!(self.due, Due::Stale) || (rights_alone && !failed) {
             now
-        } else if let Ok(Some(outcome)) = &result
+        } else if let Ok(Some(outcome)) = result
             && !failed
             && let Some(next) = next_due(outcome)
         {
@@ -90,9 +91,7 @@ impl Schedule {
             now + TimeDelta::from_std(delay).unwrap_or_default()
         };
         self.due = Due::At(due);
-        if failed {
-            failed_worker(now, due, &source.id, failure(&source.id, &result));
-        }
+        failed.then_some(due)
     }
 }
 
@@ -137,6 +136,7 @@ pub(super) fn run(
         };
         count
     ];
+    let records = Recorder::new(config);
     let mut running = Vec::<(usize, Running)>::new();
     let mut first = 0;
     let mut last = fyrr_core::clock::now();
@@ -174,7 +174,15 @@ pub(super) fn run(
                     let report =
                         line.and_then(|line| crate::sync::prepared_report(&source.id, line));
                     observer.finished(*i, report.as_ref());
-                    schedules[*i].finish(source, now, result, report.is_some());
+                    let schedule = &mut schedules[*i];
+                    let rights_alone = !schedule.kinds.is_empty();
+                    if let Some(due) = schedule.finish(source, now, &result, report.is_some()) {
+                        let failure = failure(report.as_ref(), &result, now, due);
+                        failed_worker(now, due, &source.id, failure.codes());
+                        records.failed(source, failure);
+                    } else if !rights_alone && let Some(report) = report {
+                        records.completed(source, &report);
+                    }
                     false
                 }
             }
@@ -213,12 +221,9 @@ pub(super) fn run(
                     observer.finished(i, None);
                     let retry = now + TimeDelta::seconds(1);
                     schedule.due = Due::At(retry);
-                    failed_worker(
-                        now,
-                        retry,
-                        &source.id,
-                        (Diagnostic::WorkerFailure.code(), None),
-                    );
+                    let failure = Failure::new(None, Diagnostic::WorkerFailure, now, Some(retry));
+                    failed_worker(now, retry, &source.id, failure.codes());
+                    records.failed(source, failure);
                 }
             }
             first = (i + 1) % count;
@@ -268,29 +273,19 @@ fn retry_delay(interval: Duration, failures: u32) -> Duration {
         .min(interval)
 }
 
-/// The closed code a failed worker of `source` reported, or else why it failed,
-/// and, for `provider_invalid` and `provider_failure` only, the closed cause its
-/// report gives.
 fn failure(
-    source: &str,
+    report: Option<&crate::sync::PreparedReport>,
     result: &std::io::Result<Option<Outcome>>,
-) -> (&'static str, Option<&'static str>) {
-    let Ok(Some(outcome)) = result else {
-        return (Diagnostic::WorkerFailure.code(), None);
-    };
-    let failure = outcome
-        .result_line()
-        .and_then(|line| crate::sync::prepared_report(source, line))
-        .and_then(|report| report.failure());
-    match failure {
-        Some((error, cause)) => (error.as_str(), cause.map(|cause| cause.as_str())),
-        None => (
-            outcome
-                .failure()
-                .map_or(Diagnostic::WorkerFailure.code(), |failure| failure.code()),
-            None,
-        ),
-    }
+    at: DateTime<Utc>,
+    retry_at: DateTime<Utc>,
+) -> Failure {
+    let fallback = result
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .and_then(Outcome::failure)
+        .unwrap_or(Diagnostic::WorkerFailure);
+    Failure::new(report, fallback, at, Some(retry_at))
 }
 
 /// When the source's kinds are next due, as its worker reported it.
@@ -390,8 +385,15 @@ mod tests {
             (Ok(None), "code=worker_failure"),
             (Err(std::io::Error::other("spawn")), "code=worker_failure"),
         ] {
+            let report = result
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .and_then(Outcome::result_line)
+                .and_then(|line| crate::sync::prepared_report("fixture", line));
+            let failure = failure(report.as_ref(), &result, at, retry_at);
             assert_eq!(
-                failed_line(at, retry_at, "fixture", failure("fixture", &result)),
+                failed_line(at, retry_at, "fixture", failure.codes()),
                 format!(
                     "writer_service event=worker_failed at=1970-01-01T00:00:00.000000Z \
                      retry_at=1970-01-01T00:01:00.000000Z source=fixture {logged}\n"
@@ -456,7 +458,7 @@ mod tests {
                 kinds: Vec::new(),
             };
             for (result, reported, wait, rights_alone, failures) in turns {
-                schedule.finish(&source(permissions), now, result, reported);
+                schedule.finish(&source(permissions), now, &result, reported);
                 let Due::At(due) = schedule.due else {
                     panic!("no next worker");
                 };
