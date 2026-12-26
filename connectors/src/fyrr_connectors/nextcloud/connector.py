@@ -38,7 +38,6 @@ _TREE_QUERY = _QUERY.replace(b"<oc:id/>", b"<oc:id/><nc:is-mount-root/>")
 class _Folder(NamedTuple):
     path: str
     identity: str | None = None
-    counts: tuple[int, int] | None = None
     mounted: bool = False
 
 
@@ -62,15 +61,20 @@ def _number(node: Element) -> int:
     return int(value)
 
 
-def _properties(response: Element, tree: bool) -> dict[str, Element]:
+def _properties(
+    response: Element, tree: bool, personal_child: bool
+) -> tuple[dict[str, Element], bool]:
     good: dict[str, Element] = {}
-    missing = False
+    missing = denied = False
     for stat in response.findall(_D + "propstat"):
         fields = _children(stat)
         if fields.keys() != {_D + "status", _D + "prop"}:
             raise ValueError("nextcloud_propstat_invalid")
         status = _text(fields[_D + "status"])
         props = _children(fields[_D + "prop"])
+        if personal_child and status.startswith("HTTP/1.1 403 ") and props:
+            denied = True
+            continue
         if status.startswith(("HTTP/1.1 401 ", "HTTP/1.1 403 ")):
             raise ValueError("nextcloud_propstat_failed")
         if status == "HTTP/1.1 200 OK" and props and not good:
@@ -85,10 +89,12 @@ def _properties(response: Element, tree: bool) -> dict[str, Element]:
             missing = True
         else:
             raise ValueError("nextcloud_listing_incomplete")
+    if denied and _D + "resourcetype" in good:
+        return good, True
     required = _FIELDS | {_MOUNT} if tree else _FIELDS
     if good.keys() not in (required, required | _COUNTS) or (missing and good.keys() != required):
         raise ValueError("nextcloud_properties_invalid")
-    return good
+    return good, False
 
 
 @_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
@@ -125,9 +131,10 @@ def _request(api, method, path, *, _retry, **kwargs):
 
 
 def _files(
-    api, current: _Folder, scope: Scope, ids: set[str], personal: bool
-) -> tuple[list[tuple[str, str, str, int]], list[_Folder]]:
+    api, current: _Folder, scope: Scope, ids: set[str], primary: dict[str, str] | None
+) -> tuple[list[tuple[str, str, str, int]], list[_Folder], int]:
     folder = current.path
+    personal = primary is not None
     data, headers = _request(
         api,
         "PROPFIND",
@@ -164,13 +171,38 @@ def _files(
         invalid = re.search(r"[?#]|%(?![0-9a-fA-F]{2})|%2[fF]", href) or re.search(
             r"[\udc80-\udcff]", path
         )
-        props = _properties(response, scope.include_subfolders)
+        props, denied = _properties(response, scope.include_subfolders, personal and path != folder)
+        kind = _children(props[_D + "resourcetype"])
+        if kind and (kind.keys() != {_D + "collection"} or _text(kind[_D + "collection"])):
+            raise ValueError("nextcloud_type_invalid")
+        key = path.removesuffix("/")
+        if key in paths:
+            raise ValueError("nextcloud_listing_incomplete")
+        paths.add(key)
+        if not path.startswith(folder):
+            raise ValueError("nextcloud_out_of_scope")
+        name = (key if kind else path).removeprefix(folder)
+        if path != folder:
+            if kind:
+                folder_count += 1
+            else:
+                file_count += 1
+            if denied:
+                # A child with a refused property counts, but proves no access.
+                if invalid or name in ("", ".", "..") or "/" in name:
+                    raise ValueError("nextcloud_href_invalid")
+                continue
         mount = _text(props.pop(_MOUNT)) if scope.include_subfolders else "false"
         if mount not in ("true", "false"):
             raise ValueError("nextcloud_listing_invalid")
         mounted = mount == "true"
-        kind = _children(props[_D + "resourcetype"])
         identity = _text(props[_OC + "id"])
+        if primary is not None and path != folder:
+            # One reader can receive a folder and a second mount of a child.
+            # Ignore unrelated paths before they can claim the shared ID.
+            source_id = primary.get(name + "/" if kind else name)
+            if source_id is None or (mounted and identity != source_id):
+                continue
         etag = _text(props[_D + "getetag"])
         # A folder nobody has opened yet reports a negative size.
         size = 0 if kind else _number(props[_OC + "size"])
@@ -183,22 +215,13 @@ def _files(
             raise ValueError("nextcloud_listing_invalid")
         # Each child has one path component. Local path uniqueness and global IDs
         # prevent aliases, even if a collection links back to a distant ancestor.
-        if path.removesuffix("/") in paths:
-            raise ValueError("nextcloud_listing_incomplete")
         if path == folder and current.identity is not None:
             if identity != current.identity or mounted != current.mounted:
                 raise ValueError("nextcloud_listing_incomplete")
         elif identity in ids:
             raise ValueError("nextcloud_listing_incomplete")
         ids.add(identity)
-        if len(ids) > MAX_ENTRIES + 1:
-            raise ValueError("nextcloud_tree_limit")
-        paths.add(path.removesuffix("/"))
-        if (
-            kind.keys() == {_D + "collection"}
-            and not _text(kind[_D + "collection"])
-            and props.keys() >= _COUNTS
-        ):
+        if kind and props.keys() >= _COUNTS:
             counts = (
                 _number(props[_NC + "contained-file-count"]),
                 _number(props[_NC + "contained-folder-count"]),
@@ -208,19 +231,12 @@ def _files(
             if "G" not in permissions and (not personal or path == folder):
                 raise ValueError("nextcloud_entry_invalid")
             if path == folder:
-                if current.counts is not None and current.counts != counts:
-                    raise ValueError("nextcloud_listing_incomplete")
+                # Only this listing's counts describe its children. The parent
+                # may have been listed before a concurrent upload or removal.
                 expected = counts
                 continue
-            folder_count += 1
-            path = path.removesuffix("/")
-        elif not kind and props.keys() == _FIELDS:
-            file_count += 1
-        else:
+        elif kind or props.keys() != _FIELDS:
             raise ValueError("nextcloud_type_invalid")
-        name = path.removeprefix(folder)
-        if not path.startswith(folder):
-            raise ValueError("nextcloud_out_of_scope")
         if kind and personal and "G" not in permissions:
             continue
         if (
@@ -237,14 +253,14 @@ def _files(
             continue
         if kind:
             if scope.include_subfolders:
-                children.append(_Folder(path + "/", identity, counts, mounted))
+                children.append(_Folder(key + "/", identity, mounted))
         elif name.lower().endswith((".txt", ".md")) or (
             scope.include_documents and name.lower().endswith(FORMATS)
         ):
             files.append((identity, name, etag, size))
     if expected != (file_count, folder_count):
         raise ValueError("nextcloud_listing_incomplete")
-    return files, children
+    return files, children, file_count + folder_count
 
 
 def _read(api, path: str, etag: str, size: int, personal: bool) -> bytes | None:
@@ -279,13 +295,13 @@ class Nextcloud(DelegatedSnapshot[Settings, Scope], FileScan[Settings, Scope]):
         "nextcloud_file_changed",
     }
     _source_user: str | None = None
-    _folders: dict[str, str] | None = None
+    _paths: dict[str, dict[str, str]] | None = None
 
     def _delegate(self, profile: Principal) -> Self:
         # Compare the published URI, but always read through the reader's own DAV path.
         delegate = super()._delegate(profile)
         delegate._source_user = self.context.settings.username
-        delegate._folders = self._folders
+        delegate._paths = self._paths
         return delegate
 
     def _tree(
@@ -293,23 +309,15 @@ class Nextcloud(DelegatedSnapshot[Settings, Scope], FileScan[Settings, Scope]):
     ) -> Iterator[tuple[str, tuple[str, str, str, int]]]:
         scope = self.context.scope
         if scope.include_subfolders and self.context.settings.profiles:
-            self._folders = {}
+            self._paths = {}
         pending = [_Folder(base)]
         ids: set[str] = set()
         while pending:
             current = pending.pop()
             relative = current.path.removeprefix(base)
-            if self._folders is not None and current.identity is not None:
-                # A reader's incoming share is a mount. Only open it at the
-                # same path and with the same ID as the primary collection.
-                if not personal:
-                    self._folders[relative] = current.identity
-                else:
-                    primary = self._folders.get(relative)
-                    if primary is None or (current.mounted and primary != current.identity):
-                        continue
+            primary = self._paths[relative] if personal and self._paths is not None else None
             try:
-                files, children = _files(api, current, scope, ids, personal)
+                files, children, entries = _files(api, current, scope, ids, primary)
             except ValueError as error:
                 denied = getattr(error, "status", 0) in (403, 404) or str(error) in (
                     "nextcloud_entry_invalid",
@@ -319,13 +327,20 @@ class Nextcloud(DelegatedSnapshot[Settings, Scope], FileScan[Settings, Scope]):
                 if personal and relative and denied:
                     continue
                 raise
-            if children and relative.count("/") >= MAX_DEPTH:
+            self._listed(entries)
+            if (self._entries or 0) > MAX_ENTRIES or (
+                children and relative.count("/") >= MAX_DEPTH
+            ):
                 raise ValueError("nextcloud_tree_limit")
+            if not personal and self._paths is not None:
+                names = {name: identity for identity, name, _, _ in files if name}
+                for child in children:
+                    assert child.identity is not None
+                    names[child.path.removeprefix(current.path)] = child.identity
+                self._paths[relative] = names
             pending.extend(reversed(children))
             for entry in files:
                 yield relative, entry
-        # The starting collection is the only ID not listed as a child.
-        self._listed(len(ids) - 1)
 
     def documents(self) -> Iterator[File]:
         settings = self.context.settings

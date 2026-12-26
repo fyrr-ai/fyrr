@@ -49,9 +49,13 @@ Choose the starting folder carefully. With fixed readers, everyone in `readers`
 can read every indexed file. Use [synchronized access](#synchronized-access)
 when subfolders have different readers.
 
-The server must report mount points (`nc:is-mount-root`). The scan skips mounts
-under the starting folder, including incoming shares. To index a shared folder,
-select it directly with `folder`. The connector does not follow redirects.
+The server must report mount points (`nc:is-mount-root`). If an older server
+omits this property, tree sync stops. Leave `include_subfolders` off and select
+one folder at a time until the server supports it.
+
+The scan skips mounts under the starting folder, including incoming shares.
+To index a shared folder, select it directly with `folder`. The connector does
+not follow redirects.
 
 ## Documents
 

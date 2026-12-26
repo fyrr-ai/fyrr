@@ -672,12 +672,20 @@ def test_tree_bounds_and_mounts(dav, monkeypatch):
         branch + response(SUB + "%2e%2e/", 5, (0, 0)),
         branch + response(BASE + "outside/", 5, (0, 0)),
         response(SUB, 7, (0, 0)),
-        response(SUB, 4, (0, 0)),
     ):
         page["entries"] = bad
         with pytest.raises(ValueError, match="nextcloud_"):
             sync()
         assert [path for path, _, _ in calls] == [BASE, PATH, SUB]
+
+    # The counts in the parent predate an upload or removal in the child.
+    for entries in (
+        response(SUB, 4, (0, 0)),
+        response(SUB, 4, (1, 1)) + mount + response(SUB + "upload.bin", 6),
+    ):
+        page["entries"] = entries
+        [batch] = sync()
+        assert batch.changes.num_rows == 1
 
 
 def test_tree_readers(dav, monkeypatch):
@@ -712,6 +720,24 @@ def test_tree_readers(dav, monkeypatch):
     assert grants() == dict.fromkeys(known, reader)
     allowed = {direct: reader, private: (), public: reader}
     page, _ = views["alice", SUB]
+    # A denied property belongs to one child of the multistatus response.
+    for entry, prop, value, excluded in (
+        (FILE, "d:getetag", "&quot;v1&quot;", direct),
+        (response(SUB, 4, (1, 0)), "nc:contained-file-count", "1", private),
+    ):
+        denied = entry.replace(f"<{prop}>{value}</{prop}>", "").replace(
+            "</d:response>",
+            f"<d:propstat><d:prop><{prop}/></d:prop>"
+            "<d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat></d:response>",
+        )
+        partial = (dict(listing, entries=listing["entries"].replace(entry, denied)), download)
+        views["bob"] = partial
+        assert grants() == dict.fromkeys(known, reader) | {excluded: ()}
+        views["alice"] = partial
+        with pytest.raises(ValueError, match="nextcloud_propstat_failed"):
+            grants()
+        del views["alice"]
+
     # Nextcloud presents an incoming share as a mount at the reader's path.
     shared = response(SUB, 4, (1, 0)).replace(">RG<", ">SG<")
     personal = (
@@ -719,7 +745,7 @@ def test_tree_readers(dav, monkeypatch):
         + FILE
         + shared
         + response(sibling, 5, (1, 0))
-        + response(BASE + "unrelated/", 8, (1, 0))
+        + response(BASE + quote("100%25 unrelated") + "/", 8, (1, 0))
     )
     views["bob"] = (dict(listing, entries=personal), download)
     views["bob", SUB] = (dict(page, entries=shared + response(SUB + "a.md", 6)), download)
@@ -741,6 +767,38 @@ def test_tree_readers(dav, monkeypatch):
     views["bob", SUB] = (dict(page, entries=response(SUB, 4, (1, 0))), download)
     with pytest.raises(ValueError, match="nextcloud_listing_incomplete"):
         grants()
+
+    # Eve sees the shared tree and a second incoming share of one of its entries.
+    monkeypatch.setenv("FYRR_TEST_EVE", "other")
+    settings["profiles"].append(
+        {"user_id": "eve", "username": "eve", "app_password": {"env": "FYRR_TEST_EVE"}}
+    )
+    views["bob"] = (dict(listing, status=404), download)
+    team = response(SUB, 4, (1, 1))
+    listing["entries"] = listing["entries"].replace(response(SUB, 4, (1, 0)), team)
+    inner = response(SUB + "inner/", 9, (0, 0))
+    for user in ("alice", "eve"):
+        root = team if user == "alice" else team.replace(">RG<", ">SG<")
+        entries = root + inner + response(SUB + "a.md", 6)
+        views[user, SUB] = (dict(page, entries=entries), download)
+        views[user, SUB + "inner/"] = (dict(page, entries=inner), download)
+    views["eve", sibling] = views["alice", sibling]
+    for counts, extra in (
+        ((1, 3), response(BASE + "alias/", 9, (0, 0))),
+        ((2, 2), response(BASE + "alias.md", 6)),
+    ):
+        entries = (
+            response(BASE, 1, counts)
+            + extra.replace(">RG<", ">SG<")
+            + FILE.replace(">RG<", ">SG<")
+            + team.replace(">RG<", ">SG<")
+            + response(sibling, 5, (1, 0))
+        )
+        views["eve"] = (dict(listing, entries=entries), download)
+        calls.clear()
+        assert grants() == dict.fromkeys(known, ("usr:profile:docs:eve",))
+        assert [user.id for user in next(source().members(None)).users] == ["profile:docs:eve"]
+        assert not any("alias" in path for path, _, _ in calls)
 
 
 def test_resume_past_request_limit(dav, monkeypatch):
