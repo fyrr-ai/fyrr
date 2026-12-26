@@ -2360,8 +2360,7 @@ async fn tools_mcp_follows_a_private_folder_on_storage() {
         |client: &mut Mcp| client.call("fetch", json!({"source_id":"folder","root_id":"čaj.md"}));
     let config = fyrr_core::config::load(&state.join("folder.toml")).unwrap();
     let log = home.join("busy.log");
-    let open_busy = || {
-        let client = open(Some(&log));
+    let wait_busy = || {
         wait_until(
             "content lease contention",
             Duration::from_secs(30),
@@ -2371,13 +2370,12 @@ async fn tools_mcp_follows_a_private_folder_on_storage() {
                 text.contains("code=sync_busy").then_some(()).ok_or(text)
             },
         );
-        client
     };
     let wait_recovered = |client: &mut Mcp| {
         // The first successful fetch after recovery must already see the deletion.
         wait_until(
             "recovered folder publication",
-            Duration::from_secs(90), // A killed writer can leave a 60-second lease.
+            Duration::from_secs(30), // Less than the lease that a killed writer leaves.
             Duration::from_millis(25),
             || {
                 let fetched = fetch_note(client);
@@ -2401,19 +2399,46 @@ async fn tools_mcp_follows_a_private_folder_on_storage() {
 
     let python = home.join("stalled/bin/python");
     fs::create_dir_all(python.parent().unwrap()).unwrap();
-    fs::write(&python, "#!/bin/sh\n: > \"$0.started\"\nexec sleep 30\n").unwrap();
+    fs::write(
+        &python,
+        format!(
+            "#!/bin/sh\n: > \"$0.started\"\nuntil [ -e \"$0.go\" ]; do sleep 0.1; done\nexec '{}' \"$@\"\n",
+            common::repo().join("connectors/.venv/bin/python").display()
+        ),
+    )
+    .unwrap();
     chmod(&python, 0o755);
-    for kill in [true, false] {
-        second.finish(true);
-        // A healthy peer holding the cursor must not block a cached answer.
-        let lease = fyrr_writer::sync_lease::CursorLease::acquire(
+    let (started, go) = (
+        python.with_extension("started"),
+        python.with_extension("go"),
+    );
+    let open_stalled = || {
+        let _ = (fs::remove_file(&started), fs::remove_file(&go));
+        let client = Mcp::spawn(
+            command(&notes).env("VIRTUAL_ENV", home.join("stalled")),
+            Some(&log),
+        );
+        wait_until(
+            "stalled folder worker",
+            Duration::from_secs(20),
+            Duration::from_millis(50),
+            || started.exists().then_some(()).ok_or("not started"),
+        );
+        client
+    };
+    let cursor = || {
+        fyrr_writer::sync_lease::CursorLease::acquire(
             &config.config,
             "folder",
             fyrr_core::connector::SyncKind::Content,
         )
-        .await
-        .unwrap();
-        second = open_busy();
+    };
+    for kill in [true, false] {
+        second.finish(true);
+        // A healthy peer holding the cursor must not block a cached answer.
+        let lease = cursor().await.unwrap();
+        second = open(Some(&log));
+        wait_busy();
         assert!(!marker.exists());
         wait(&mut second, "updated", 1);
         assert!(
@@ -2423,25 +2448,12 @@ async fn tools_mcp_follows_a_private_folder_on_storage() {
         );
         second.finish(false);
 
-        // Keep the content lease busy across a shutdown that has to stop its
-        // worker. The same contention must now keep the cached note hidden.
-        let stalled = Mcp::spawn(
-            command(&notes).env("VIRTUAL_ENV", home.join("stalled")),
-            None,
-        );
-        wait_until(
-            "stalled folder worker",
-            Duration::from_secs(20),
-            Duration::from_millis(50),
-            || {
-                python
-                    .with_extension("started")
-                    .exists()
-                    .then_some(())
-                    .ok_or("not started")
-            },
-        );
-        fs::remove_file(python.with_extension("started")).unwrap();
+        // A session that is killed leaves its leases, here `lease` and `head`. The
+        // next one ends them, and hides the cached note until its own scan.
+        let stalled = open_stalled();
+        let head = fyrr_writer::lease::LeaseGuard::acquire(&config.config)
+            .await
+            .unwrap();
         if kill {
             // Dropping the client sends SIGKILL and waits for the process.
             drop(stalled);
@@ -2449,16 +2461,18 @@ async fn tools_mcp_follows_a_private_folder_on_storage() {
             stalled.finish(false);
         }
         fs::remove_file(&note).unwrap();
-        second = open_busy();
+        second = open_stalled();
+        // The worker of a killed session can still take the free cursor before its
+        // signal arrives. It is no healthy peer.
+        let late = cursor().await.unwrap();
+        assert!(lease.release().await.is_err());
+        fs::write(&go, "").unwrap();
+        wait_busy();
         let refused = fetch_note(&mut second);
-        assert!(
-            refused["structuredContent"]["message"]
-                .as_str()
-                .is_some_and(|s| s.contains("scan failed")),
-            "{refused}"
-        );
-        lease.release().await.unwrap();
+        assert_eq!(refused["isError"], true, "{refused}");
+        late.release().await.unwrap();
         wait_recovered(&mut second);
+        assert!(head.release().await.is_err());
         fs::write(&note, "updated").unwrap();
         wait(&mut second, "updated", 1);
     }
