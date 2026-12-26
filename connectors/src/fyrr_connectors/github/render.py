@@ -153,12 +153,20 @@ def conversation(
     user = parent.get("user")
     author = fit(text(user.get("login"), 320)) if isinstance(user, dict) else None
     labels = parent.get("labels", [])
-    if (
-        not isinstance(labels, list)
-        or len(labels) > 256
-        or any(not isinstance(label, dict) for label in labels)
-    ):
+    if not isinstance(labels, list) or len(labels) > 256:
         raise InvalidDocument
+    # Issues also accept plain names. Preserve order when dropping duplicates
+    # so unchanged conversations keep their revisions.
+    names: dict[str, None] = {}
+    for entry in labels:
+        if isinstance(entry, dict):
+            value = entry.get("name")
+        elif ref.kind == "issue" and isinstance(entry, str):
+            value = entry
+        else:
+            raise InvalidDocument
+        if name := fit(text(value, 256)):
+            names[name] = None
     metadata = Metadata(
         source_uri=uri,
         source_type="github-pr" if ref.kind == "pr" else "github-issue",
@@ -166,11 +174,7 @@ def conversation(
         author=author,
         project=repo.name,
         status="merged" if parent.get("merged_at") else fit(text(parent.get("state"), 32)),
-        # Duplicates are dropped in order: sorting would change the revision of
-        # every issue whose labels GitHub lists unsorted.
-        labels=tuple(
-            dict.fromkeys(name for label in labels if (name := fit(text(label.get("name"), 256))))
-        )[:MAX_LABELS],
+        labels=tuple(names)[:MAX_LABELS],
         created_at=instant(parent.get("created_at")),
         updated_at=max((stamp for stamp in stamps if stamp is not None), default=None),
         connector_map={"repository_id": repo.id, "object_id": ref.id, "number": ref.number},
