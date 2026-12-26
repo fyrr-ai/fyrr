@@ -252,6 +252,7 @@ impl Default for DirectoryConfig {
             client_id: None,
             verified_domains: Vec::new(),
             snapshot_file: None,
+            links_file: None,
             max_clock_skew: default_max_clock_skew(),
         }
     }

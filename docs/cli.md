@@ -236,6 +236,7 @@ when the files do not fit the memory of the reader. If it fails with
 | `writer commit --receipt ENVELOPE_ID` | Prints which publication applied an envelope. Writes nothing. [Details](#look-up-a-receipt). |
 | `writer serve [--jobs N] [--timeout DURATION]` | Syncs, commits and maintains until you stop it. Runs `--jobs` (default `4`, 1–256) workers at once and stops each after `--timeout` (default `10m`). [Details](#serve). |
 | `writer status [--sources] [--json]` | Shows pending work, quarantine and the age of rights. Both flags need v0.3.0. [Details](#status). |
+| `writer unlinked-accounts` | Lists active source accounts without a person on the writer host. Requires a terminal. [Complete the links file](identity.md#link-source-accounts-to-people) (needs v0.3.0). |
 | `writer explain --person PERSON --source SOURCE --root-id ID` | [Explain access](#explain-access) to one document on the writer host (needs v0.3.0). |
 | `writer explain --person PERSON --url URL` | Look up a published document by its exact source URL (needs v0.3.0). |
 | `writer maintain` | Removes deleted data, compacts files and updates indexes. [Details](#maintain). |
@@ -348,7 +349,9 @@ for a source whose content and permissions together take longer than the limit.
 fyrr writer sync --directory
 ```
 
-This reads one complete snapshot from the
+With [`links_file`](identity.md#link-source-accounts-to-people) (needs v0.3.0), this refreshes account links. With SCIM, it reads only the links file.
+
+With Keycloak or a snapshot, this reads one complete snapshot from the
 [directory provider](identity.md#identitydirectory) and publishes it, without a separate
 commit. It holds the namespace lease from before the read until the publication.
 `--timeout` applies. Source IDs and every other flag of `sync` are usage errors.

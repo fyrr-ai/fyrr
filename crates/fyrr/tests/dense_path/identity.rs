@@ -199,7 +199,182 @@ async fn identity_explain_agrees_with_fetch_on_storage() {
     assert!(report["next"].as_str().unwrap().contains("readers"));
 }
 
-#[tokio::test]
+/// The same source account over each directory. It has no unique verified
+/// match here, so only a link can grant it access.
+async fn file_links(commit: &Path, directory: &DirectorySnapshot, client: &mut Mcp) {
+    use std::fs::{read_to_string, write};
+    let file = commit.with_file_name("účty lidí.json");
+    let path = commit.with_file_name("links.toml");
+    let link = json!({"source":"incremental","account":"u","person":"fixture@example.test"});
+    let other = json!({"person":"jiný@example.test","source":"incremental","account":"u"});
+    let enabled = Arc::new(AtomicBool::new(true));
+    let active = enabled.clone();
+    let api = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        let enabled = active.load(Ordering::SeqCst);
+        async move {
+            axum::Json(match uri.path().strip_prefix("/admin/realms/test/").unwrap() {
+                "users/count" | "groups/count" => json!(1),
+                "users" => json!([{"id":"id","email":"fixture@example.test","emailVerified":true,"enabled":enabled}]),
+                "groups" => json!([{"id":"g"}]),
+                "groups/g/children" => json!([]),
+                "users/id/groups" if enabled => json!([{"id":"g"}]),
+                "users/id/groups" => json!([]),
+                "users/id/groups/count" => json!(usize::from(enabled)),
+                other => panic!("{other}"),
+            })
+        }
+    });
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(socket, api).await.unwrap() });
+    let run = |ok: bool| {
+        let out = host_command(&path)
+            .env("TEST_TOKEN", "fixture-token")
+            .args(["writer", "sync", "--directory"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), ok, "{}", report(&out));
+        if !ok {
+            assert!(
+                report(&out).contains("directory_links_invalid"),
+                "{}",
+                report(&out)
+            );
+        }
+    };
+    let hits = |client: &mut Mcp| {
+        fixture_hits(client)["structuredContent"]["hits"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    for kind in ["scim", "snapshot", "keycloak"] {
+        let mut text = if kind == "snapshot" {
+            read_to_string(super::directory::snapshot_config(commit, directory)).unwrap()
+        } else {
+            let provider = if kind == "scim" {
+                "issuer='https://issuer.one'".into()
+            } else {
+                format!("endpoint='http://{addr}'\nrealm='test'")
+            };
+            format!(
+                "{}\n[identity.directory]\nprovider='{kind}'\n{provider}\ncredentials={{env='TEST_TOKEN'}}\nverified_domains=['example.test']\n",
+                read_to_string(commit).unwrap()
+            )
+        };
+        text.push_str(&format!("links_file='{}'\n", file.display()));
+        write(&path, text).unwrap();
+        for (rows, expected) in [
+            (json!([link]), 2),
+            (json!([]), 0),
+            (json!([link, other]), 0),
+            (json!([link]), 2),
+        ] {
+            write(&file, rows.to_string()).unwrap();
+            run(true);
+            assert_eq!(hits(client), expected, "{kind}");
+        }
+        let before = published(commit).await;
+        assert_eq!(before.links.len(), 1);
+        assert!(!before.groups[0].members.is_empty());
+        std::fs::remove_file(&file).unwrap();
+        run(false);
+        assert_eq!(published(commit).await, before);
+        write(&file, "[").unwrap();
+        if kind != "scim" {
+            enabled.store(false, Ordering::SeqCst);
+            let mut revoked = directory.clone();
+            revoked.users[0].active = false;
+            revoked.groups[0].members.clear();
+            super::directory::snapshot_config(commit, &revoked);
+        }
+        run(false);
+        let after = published(commit).await;
+        assert_eq!(after.links, before.links);
+        if kind != "scim" {
+            assert!(!after.users[0].active && after.groups[0].members.is_empty());
+            assert!(artifact(commit).await.1.principals.is_empty());
+            enabled.store(true, Ordering::SeqCst);
+            super::directory::snapshot_config(commit, directory);
+        }
+        write(&file, "[]").unwrap();
+        run(true);
+        assert!(published(commit).await.links.is_empty());
+        assert_eq!(hits(client), 0);
+    }
+    server.abort();
+    let output = Command::new("script")
+        .args([
+            "-qec",
+            "exec \"$FYRR\" --config \"$CONFIG\" writer unlinked-accounts",
+            "/dev/null",
+        ])
+        .env("FYRR", crate::common::binary())
+        .env("CONFIG", &path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", report(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .find_map(|line| serde_json::from_str::<Value>(line).ok()),
+        Some(json!([{"source":"incremental","account":"u"}])),
+        "{}",
+        report(&output)
+    );
+    // Removing an explicit override restores the unique verified match.
+    let mut unique = directory.clone();
+    unique.users.pop();
+    let config = super::directory::snapshot_config(commit, &unique);
+    write(
+        &path,
+        format!(
+            "{}links_file='{}'\n",
+            read_to_string(config).unwrap(),
+            file.display()
+        ),
+    )
+    .unwrap();
+    write(&file, json!([other]).to_string()).unwrap();
+    run(true);
+    assert_eq!(hits(client), 0);
+    write(&file, "[]").unwrap();
+    run(true);
+    assert_eq!(hits(client), 2);
+
+    // With no pushes, the SCIM service must still pick up edits.
+    use super::scim::Service;
+    use std::time::Duration;
+    let root = commit.parent().unwrap();
+    std::fs::copy(commit, &path).unwrap();
+    drop(Service::start(&path, root).await);
+    write(
+        &path,
+        read_to_string(&path).unwrap().replace_exactly(
+            "sync_interval='5m'",
+            &format!("sync_interval='250ms'\nlinks_file='{}'", file.display()),
+            1,
+        ),
+    )
+    .unwrap();
+    let service = Service::start(&path, root).await;
+    for (rows, count) in [(json!([other]), 0), (json!([]), 2)] {
+        write(&file, rows.to_string()).unwrap();
+        wait_until_async(
+            "SCIM link refresh",
+            Duration::from_secs(10),
+            Duration::from_millis(100),
+            async || {
+                let n = hits(client);
+                (n == count).then_some(()).ok_or(n)
+            },
+        )
+        .await;
+    }
+    drop(service);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real writer/MCP and local storage; scripts/ci"]
 async fn identity_alias_collision_link_revoke_and_idempotence_on_storage() {
     let (worker, commit, root) = fixture();
@@ -322,6 +497,7 @@ async fn identity_alias_collision_link_revoke_and_idempotence_on_storage() {
             .len(),
         0
     );
+    file_links(&commit, &directory, &mut client).await;
     directory.links.push(AccountLink {
         source: "incremental".into(),
         user: principal_hash(config, "key", "u"),

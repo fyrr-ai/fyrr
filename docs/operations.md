@@ -172,7 +172,9 @@ client or a command sees stays `storage_unavailable`.
 
 #### Causes of a failed directory pull
 
-`fyrr writer sync --directory` prints only `directory_pull_failed`. The log of
+For `directory_links_invalid`, check the [links file](identity.md#link-source-accounts-to-people). Users and groups can still change (needs v0.3.0).
+
+For a Keycloak read error, `fyrr writer sync --directory` prints `directory_pull_failed`. The log of
 `fyrr writer serve` adds the cause:
 
 | Cause | What it means |

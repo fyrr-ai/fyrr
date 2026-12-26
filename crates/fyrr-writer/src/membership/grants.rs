@@ -218,6 +218,7 @@ pub(crate) fn resolve_accounts(
 pub(crate) async fn unlinked_counts(
     config: &Config,
     identity: &IdentityArtifact,
+    mut unlinked: impl FnMut(&str, String),
 ) -> Result<BTreeMap<String, usize>> {
     let inputs = super::inputs(identity)?;
     let (store, root) = fyrr_storage::namespace_store(config)?;
@@ -253,7 +254,12 @@ pub(crate) async fn unlinked_counts(
             input,
             snapshot.users,
             resolver.as_ref(),
-            |_, key| count += usize::from(key.is_none()),
+            |account, key| {
+                if key.is_none() {
+                    count += 1;
+                    unlinked(&input.id, account);
+                }
+            },
         )?;
         counts.insert(input.id.clone(), count);
     }

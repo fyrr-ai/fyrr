@@ -948,7 +948,7 @@
         },
         "sync_interval": {
           "$ref": "#/$defs/Duration",
-          "description": "Pull interval of the `keycloak` and `snapshot` providers.",
+          "description": "Interval for Keycloak and snapshot pulls and for the account links file.",
           "default": "15m"
         },
         "credentials": {
@@ -1001,6 +1001,13 @@
             "null"
           ],
           "description": "A complete generic DirectorySnapshot file, read at the writer boundary."
+        },
+        "links_file": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "JSON array of source, account and person records on the writer host."
         },
         "max_clock_skew": {
           "$ref": "#/$defs/Duration",

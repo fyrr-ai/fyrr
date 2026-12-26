@@ -183,10 +183,11 @@ pub(super) async fn serve(
     let committer = serve.committer;
     let configured = timers.is_some();
     let pulls = configured
-        && matches!(
-            shared.config.identity.directory.provider,
-            DirectoryProvider::Keycloak | DirectoryProvider::Snapshot
-        );
+        && (shared.config.identity.directory.links_file.is_some()
+            || matches!(
+                shared.config.identity.directory.provider,
+                DirectoryProvider::Keycloak | DirectoryProvider::Snapshot
+            ));
     let mut task = Task {
         shared: shared.clone(),
         name: namespace.clone(),

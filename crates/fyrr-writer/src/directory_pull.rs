@@ -1,10 +1,10 @@
-//! Complete bounded directory reads. Failed or partial reads never publish.
+//! Complete bounded directory reads. A failed links refresh preserves prior links.
 use crate::{PullCause, Result, WriterError};
 use futures::StreamExt;
 use fyrr_core::{
     Contract,
     config::{Config, DirectoryProvider},
-    directory::{DirectoryGroup, DirectorySnapshot, DirectoryUser},
+    directory::{AccountLink, DirectoryGroup, DirectorySnapshot, DirectoryUser},
     identity::{HashingScheme, IdentityArtifact, IdentityInputKind},
 };
 use fyrr_storage::{Hasher, hash_principal, namespace_store};
@@ -760,6 +760,91 @@ fn regular_file(
     }
     Ok(bytes)
 }
+/// Read the complete file off the executor. Never pass a path, field value or
+/// parser diagnostic through the writer's error boundary.
+fn read_links(
+    config: &Config,
+    path: std::path::PathBuf,
+) -> tokio::task::JoinHandle<Result<Vec<AccountLink>>> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Link {
+        source: String,
+        account: String,
+        person: String,
+    }
+    let config = config.clone();
+    tokio::task::spawn_blocking(move || {
+        let invalid = WriterError::DirectoryLinksInvalid;
+        let bytes = regular_file(&path, config.identity.max_snapshot_bytes.as_u64())
+            .map_err(|_| invalid)?;
+        let rows: Vec<Link> = serde_json::from_slice(&bytes).map_err(|_| invalid)?;
+        if rows.len() > 100_000 {
+            return Err(invalid);
+        }
+        let hasher = Hasher::new(&config);
+        rows.into_iter()
+            .map(|row| {
+                for id in [&row.source, &row.account, &row.person] {
+                    fyrr_core::limits::check_id("link", id).map_err(|_| invalid)?;
+                }
+                Ok(AccountLink {
+                    source: row.source,
+                    user: hasher.principal("key", &row.account)?,
+                    principal: hasher.principal("key", &row.person.to_lowercase())?,
+                })
+            })
+            .collect()
+    })
+}
+
+/// SCIM owns the users, groups and resource pointer. An unchanged file takes
+/// no lease. Fence a change against any publication since before the file read.
+async fn scim_links(config: &Config, path: std::path::PathBuf, timeout: Duration) -> Result<Value> {
+    let head = fyrr_storage::optional_head(config)
+        .await?
+        .ok_or(WriterError::NamespaceUnavailable)?;
+    let links = tokio::time::timeout(timeout, read_links(config, path))
+        .await
+        .map_err(|_| WriterError::DirectoryLinksInvalid)?
+        .map_err(|_| WriterError::DirectoryLinksInvalid)??;
+    let prior = crate::directory::Prior::read(config, &head).await?;
+    if prior
+        .snapshot
+        .as_ref()
+        .is_some_and(|s| s.provider != "scim")
+    {
+        return Err(WriterError::DirectoryOfAnotherProvider);
+    }
+    if prior
+        .snapshot
+        .as_ref()
+        .map_or(&[][..], |s| s.links.as_slice())
+        == links
+    {
+        return Ok(crate::directory::Published::Unchanged {
+            generation: head.identity.generation,
+        }
+        .report(config));
+    }
+    crate::lease::LeaseGuard::with_unscanned(config, |lease| async move {
+        let current = lease.head().await?;
+        if current.incarnation != head.incarnation || current.identity != head.identity {
+            return Err(WriterError::DirectorySnapshotStale);
+        }
+        let mut snapshot = prior
+            .snapshot
+            .clone()
+            .unwrap_or_else(|| base(config, "scim"));
+        snapshot.links = links;
+        snapshot.built_at = fyrr_core::clock::now();
+        crate::directory::publish_read(config, &snapshot, &lease, Some(prior), None)
+            .await
+            .map(|p| p.report(config))
+    })
+    .await
+}
+
 pub(crate) async fn pull(config: &Config, timeout: std::time::Duration) -> Result<Value> {
     Ok(pull_until(config, timeout, None).await?.unwrap_or_default())
 }
@@ -786,11 +871,21 @@ pub(crate) async fn pull_during<F: std::future::Future<Output = ()>>(
         tokio_util::sync::CancellationToken,
     ) -> F,
 ) -> Result<Option<Value>> {
+    let settings = &config.identity.directory;
+    if settings.provider == DirectoryProvider::Scim
+        && let Some(path) = &settings.links_file
+    {
+        return scim_links(config, path.clone(), timeout).await.map(Some);
+    }
     // The namespace lease is held from before the read until its publication, so
     // an older read can never publish after a newer one and restore a grant that
     // the newer one revoked.
     crate::lease::LeaseGuard::with_unscanned(config, |lease| async move {
         let read_started = fyrr_core::clock::now();
+        let links = settings
+            .links_file
+            .clone()
+            .map(|path| read_links(config, path));
         let read = async {
             match config.identity.directory.provider {
                 DirectoryProvider::Keycloak => keycloak(config, read_started).await,
@@ -834,20 +929,61 @@ pub(crate) async fn pull_during<F: std::future::Future<Output = ()>>(
         };
         // The directory input carries the instant the read started.
         snapshot.built_at = read_started;
-        // Keycloak links are kept from the snapshot published before: what is read
-        // for them is what the publication compares with.
-        let prior = if config.identity.directory.provider == DirectoryProvider::Keycloak {
-            let prior = crate::directory::Prior::read(config, &lease.head().await?).await?;
-            if let Some(stored) = &prior.snapshot {
-                snapshot.links.clone_from(&stored.links);
+        // A configured file owns all links. Never let a slow or broken file
+        // hold up a provider revocation. Keep the last published links until
+        // the replacement is complete, including on snapshot pulls.
+        let mut prior = None;
+        if settings.provider == DirectoryProvider::Keycloak || links.is_some() {
+            let previous = crate::directory::Prior::read(config, &lease.head().await?).await?;
+            snapshot.links = previous
+                .snapshot
+                .as_ref()
+                .map_or_default(|s| s.links.clone());
+            prior = Some(previous);
+        }
+        let mut failed = false;
+        if let Some(task) = links {
+            let first = if task.is_finished() {
+                None
+            } else {
+                let published = crate::directory::publish_read(
+                    config,
+                    &snapshot,
+                    &lease,
+                    prior.take(),
+                    Some(made_at),
+                )
+                .await?;
+                snapshot.built_at = fyrr_core::clock::now();
+                Some(published)
+            };
+            match tokio::time::timeout(timeout, task).await {
+                Ok(Ok(Ok(new))) => {
+                    let old = std::mem::replace(&mut snapshot.links, new);
+                    if fyrr_core::limits::json_len(&snapshot, fyrr_core::limits::Json::Contract)
+                        as u64
+                        > config.identity.max_snapshot_bytes.as_u64()
+                    {
+                        snapshot.links = old;
+                        failed = true;
+                    } else if let Some(published) = first
+                        && snapshot.links == old
+                    {
+                        return Ok(Some(published.report(config)));
+                    }
+                }
+                _ => failed = true,
             }
-            Some(prior)
-        } else {
-            None
-        };
-        crate::directory::publish_read(config, &snapshot, &lease, prior, Some(made_at))
-            .await
-            .map(|published| Some(published.report(config)))
+            if failed && prior.is_none() {
+                return Err(WriterError::DirectoryLinksInvalid);
+            }
+        }
+        let published =
+            crate::directory::publish_read(config, &snapshot, &lease, prior, Some(made_at)).await?;
+        if failed {
+            return Err(WriterError::DirectoryLinksInvalid);
+        }
+        Ok(Some(published.report(config)))
     })
     .await
 }

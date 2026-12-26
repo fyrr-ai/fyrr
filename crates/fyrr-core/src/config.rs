@@ -578,7 +578,7 @@ pub struct IdentityConfig {
 pub struct DirectoryConfig {
     #[serde(default)]
     pub provider: DirectoryProvider,
-    /// Pull interval of the `keycloak` and `snapshot` providers.
+    /// Interval for Keycloak and snapshot pulls and for the account links file.
     #[serde(default = "default_directory_interval")]
     pub sync_interval: ConfigDuration,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -599,6 +599,9 @@ pub struct DirectoryConfig {
     /// A complete generic DirectorySnapshot file, read at the writer boundary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_file: Option<PathBuf>,
+    /// JSON array of source, account and person records on the writer host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub links_file: Option<PathBuf>,
     /// How far the clock of the machine that builds the `snapshot` file may
     /// run ahead of the writer's, at most 24h. A copy behind a recovery gate
     /// takes the file for a directory read after the copy only when its
@@ -621,6 +624,7 @@ impl fmt::Debug for DirectoryConfig {
             client_id,
             verified_domains,
             snapshot_file,
+            links_file,
             max_clock_skew,
         } = self;
         f.debug_struct("DirectoryConfig")
@@ -633,6 +637,7 @@ impl fmt::Debug for DirectoryConfig {
             .field("client_id", client_id)
             .field("verified_domains", verified_domains)
             .field("snapshot_file", snapshot_file)
+            .field("links_file", links_file)
             .field("max_clock_skew", max_clock_skew)
             .finish()
     }

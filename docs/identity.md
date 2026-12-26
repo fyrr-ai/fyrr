@@ -222,13 +222,14 @@ when fyrr must know which account at a source belongs to whom.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `provider` | `none` | `none`, `keycloak`, `scim` or `snapshot`. See [choose a provider](#choose-a-provider). |
-| `sync_interval` | `15m` | How often `writer serve` reads a `keycloak` or `snapshot` directory. SCIM pushes its changes and needs none. |
+| `sync_interval` | `15m` | How often `writer serve` reads a `keycloak` or `snapshot` directory. Also checks `links_file` with any provider, including SCIM (needs v0.3.0). |
 | `verified_domains` | `[]` | Your corporate e-mail domains, required for Keycloak and SCIM. Only people with an address in them get access. |
 | `credentials` | absent | `{ env = "VAR" }`: for Keycloak the client secret, or an admin bearer token without `client_id`. For SCIM the token that your identity provider sends. |
 | `endpoint` | absent | Base URL of Keycloak: HTTPS, or HTTP to a loopback address such as `127.0.0.1`. HTTP to a name such as `localhost` is refused. |
 | `realm` | absent | The Keycloak realm, required for Keycloak: at most 256 bytes. |
 | `client_id` | absent | The Keycloak client whose service account reads the directory. |
 | `issuer` | absent | The issuer that people sign in with, required for SCIM. For Keycloak it defaults to `<endpoint>/realms/<realm>`, and the URL rule of `endpoint` applies. |
+| `links_file` | absent | Path of the [account links file](#link-source-accounts-to-people) on the writer host (needs v0.3.0). |
 | `snapshot_file` | absent | Path of the [directory snapshot](#build-a-directory-snapshot), required for `snapshot`. |
 | `max_clock_skew` | `10m` | At most `24h`: how far the clock of the machine that builds `snapshot_file` may run ahead of the writer's. |
 
@@ -241,13 +242,51 @@ Slack and Jira sources without `settings.corporate_domains` use `verified_domain
 | `none` | You use stdio or API keys only | Nothing is read |
 | `keycloak` | People sign in with Keycloak | The writer reads people and groups every `sync_interval` |
 | `scim` | Your identity provider can push people and groups over SCIM 2.0 | The provider pushes them to the writer |
-| `snapshot` | You have another list of people, or a synchronized source needs [account links](connectors/access.md#connect-accounts-to-people) | You build a file. The writer reads it every `sync_interval` |
+| `snapshot` | You have another list of people | You build a file. The writer reads it every `sync_interval` |
 
 To read a `keycloak` or `snapshot` directory at once, run `fyrr writer sync --directory`.
 
 **The last published directory stays in force** until a newer one replaces it, however old it
 is. A failed read publishes nothing, so people who left keep their access until a later read
 succeeds. [Watch for failed reads](operations.md#causes-of-a-failed-directory-pull).
+
+### Link source accounts to people
+
+This needs v0.3.0. You can keep `permissions = "sync"` even when the source has no
+verified e-mail addresses. Set `intervals.members` on the source. On the writer
+host, run `fyrr writer unlinked-accounts`. It lists active accounts with no
+match in the published membership data. It requires a terminal and refuses
+redirection. `writer status --sources` shows only counts.
+
+Add `links_file = "/etc/fyrr/links.json"` to your existing `[identity.directory]`.
+Put the `source` and `account` from the command in the file, with the person's
+primary directory e-mail. Copy the account exactly, without a `usr:` prefix.
+
+```json
+[
+  {"source": "asana-ops", "account": "profile:asana-ops:alice", "person": "alice@example.com"}
+]
+```
+
+Protect this file like the writer configuration. Replace it atomically. The writer
+hashes the account and lowercased person before sealing the links in the directory.
+The file replaces all links, including any in `snapshot_file`. Use `[]` to remove
+all links. Publish that change before you stop using the file.
+
+- An explicit link takes precedence over verified corporate e-mail. Remove it
+  and a unique verified match can give access again.
+- To refuse an account even with matching e-mail, list it with two different
+  people. Neither gets access through that account.
+- `fyrr writer serve` checks the file every `sync_interval` (default 15 minutes),
+  including with SCIM. SCIM pushes leave links alone. To apply the file now,
+  run `fyrr writer sync --directory`. A successful pull publishes the change
+  immediately. A new reader sees it at startup. Allow up to two
+  `reader.version_check_interval` periods (60 seconds by default) for a running
+  reader to refuse a search that depended on the removed link.
+- `directory_links_invalid` means the file is missing, unreadable or invalid.
+  Check the path, permissions, JSON and `identity.max_snapshot_bytes`. The last
+  published links stay in force. User and group changes still publish, including
+  disables and removals. Fix the file and run the pull again.
 
 ### Keycloak
 
@@ -577,10 +616,11 @@ How links behave:
 
 | Limit | Value | Applies to |
 | --- | --- | --- |
-| Users, groups, links | 100,000 of each | Keycloak and snapshot |
+| Users, groups | 100,000 of each | Keycloak and snapshot |
+| Links | 100,000 | Every directory |
 | Users and groups together | 100,000 | SCIM |
 | Memberships | 1,000,000, and 100,000 in one group | Every directory |
-| `identity.max_snapshot_bytes` | `16MiB` | The snapshot of every directory: its users, groups and memberships as written |
+| `identity.max_snapshot_bytes` | `16MiB` | The snapshot of every directory, including hashed links. The same limit applies separately to the links file |
 | `identity.max_state_bytes` | `16MiB` | The encrypted SCIM state: users and groups with the attributes that were pushed |
 
 **The byte limits are usually reached first** when people have many memberships, because
@@ -606,7 +646,8 @@ every membership adds to them. How many people fit into the defaults is not meas
 | `directory_pull_incomplete` | People, groups or their counts did not agree, also at a second look | None at first: the next read can succeed. If it repeats, look for a cause under [Keycloak](#keycloak) |
 | `directory_pull_timeout` | The read took longer than `--timeout` | Raise it |
 | `directory_pull_limit` | The directory is over a [limit](#directory-sizes) | Raise `identity.max_snapshot_bytes`, or publish fewer people |
-| `directory_pull_unsupported` | The provider is `none` or `scim`, so there is nothing to read | Leave out `--directory` |
+| `directory_pull_unsupported` | The provider is `none`, or `scim` without `links_file` | Leave out `--directory` |
+| `directory_links_invalid` | The [links file](#link-source-accounts-to-people) could not be loaded. Users and groups can still change | Fix the file and pull again |
 | `directory_snapshot_unavailable` | `snapshot_file` is missing or cannot be read | Check the path and its permissions |
 | `directory_snapshot_invalid` | The file breaks the schema, is for another `namespace` or `hashing`, or its `built_at` is more than `max_clock_skew` ahead | Build it again, and check the clocks of both machines |
 | `directory_snapshot_stale` | The read started before the published one, by the clock of its host | Synchronize the clocks of the writer hosts |

@@ -448,7 +448,7 @@ async fn source_status(
             }
         }
     }
-    let unlinked = crate::membership::grants::unlinked_counts(config, identity).await?;
+    let unlinked = crate::membership::grants::unlinked_counts(config, identity, |_, _| {}).await?;
     let now = fyrr_core::clock::now();
     let mut sources = json!({});
     for source in &config.sources {
