@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import unicodedata
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import quote
 
 from .. import markdown
 from ..arrow import Location, Metadata, Section
+from ..local_files import _FRONTMATTER_TITLE, _frontmatter, _strip_inline_comment
 from ..validate import MAX_LABELS, MAX_METADATA_VALUE_BYTES
 from .client import instant
 from .feeds import ConversationRef, Repository
@@ -19,7 +21,7 @@ from .tree import FileRef
 
 FORMAT = "1"
 #: How a file becomes sections; a new value republishes every file once.
-FILE_FORMAT = "2"
+FILE_FORMAT = "3"
 #: The files split at their Markdown headings; any other file is one section.
 MARKDOWN = {".md", ".markdown"}
 
@@ -185,15 +187,53 @@ def conversation(
     )
 
 
-def file_sections(path: str, source: str) -> list[Section]:
+def _literal_title(lines: list[str], title: str) -> bool:
+    """Compare the raw title scalar, excluding YAML comments and other keys."""
+    for line in lines:
+        if match := _FRONTMATTER_TITLE.match(line):
+            raw = match[1].strip()
+            if raw.startswith(("'", '"')):
+                raw = raw[1:].partition(raw[0])[0].strip()
+            else:
+                raw = _strip_inline_comment(raw)
+            if raw == title:
+                return True
+    return False
+
+
+def _path_prefix(path: PurePosixPath, title: str | None, first_line: str) -> str:
+    """Keep the directory searchable when Markdown already names the file."""
+
+    def words(value: str) -> str:
+        # The tokenizer lowercases one character at a time, even for Greek final sigma.
+        # Keep İ distinct from a literal i plus U+0307, which can split a token.
+        lower = "".join(c if c == "İ" else c.lower() for c in value)
+        return re.sub(r"[\s_-]+", " ", lower).strip()
+
+    labels = {words(title or ""), words(first_line)} - {""}
+    if words(str(path)) in labels or words(str(path).removesuffix(path.suffix)) in labels:
+        return ""
+    if words(path.name) in labels or words(path.stem) in labels:
+        return str(path.parent)
+    return str(path)
+
+
+def file_sections(path: str, source: str, limit: int) -> list[Section]:
     sections: list[Section] = []
     buffer: list[str] = []
     start = 1
     heading = path
-    split = PurePosixPath(path).suffix.lower() in MARKDOWN
+    name = PurePosixPath(path)
+    split = name.suffix.lower() in MARKDOWN
+    lines = source.removeprefix("\ufeff").splitlines()
+    document_title, body_start = _frontmatter(lines)[:2] if split else (None, 0)
+    if document_title and not _literal_title(lines[1:body_start], document_title):
+        document_title = None
+    first_line = ""
 
     def flush() -> None:
-        if chunk := "\n".join(buffer):
+        chunk = "\n".join(buffer)
+        if chunk.strip():
             sections.append(
                 Section(
                     text=chunk,
@@ -203,13 +243,24 @@ def file_sections(path: str, source: str) -> list[Section]:
                 )
             )
 
-    for ordinal, (line, title, _) in enumerate(markdown.lines(source.splitlines()), 1):
+    for ordinal, (line, title, _) in enumerate(markdown.lines(lines), 1):
+        if split and ordinal > body_start:
+            if not first_line:
+                first_line = title or line.strip()
+            if not document_title and title and line.startswith(("# ", "#\t")):
+                document_title = title
         if split and title is not None and buffer:
             flush()
             buffer = []
             start, heading = ordinal, line.lstrip("# ")[:512]
         buffer.append(line)
     flush()
+    if not sections:
+        return []
+    prefix = _path_prefix(name, document_title, first_line) if split else path
+    if prefix and len(prefix.encode()) + 2 + sum(len(s.text.encode()) for s in sections) <= limit:
+        first = sections[0]
+        sections[0] = replace(first, text=f"{prefix}\n\n{first.text}")
     return sections
 
 
@@ -220,7 +271,7 @@ def file(
         source = text(data.decode("utf-8"), limit)
     except UnicodeError:
         raise InvalidDocument from None
-    sections = file_sections(ref.path, source)
+    sections = file_sections(ref.path, source, limit)
     facts = commit.get("commit") if isinstance(commit, dict) else None
     author = facts.get("author") if isinstance(facts, dict) else None
     committer = facts.get("committer") if isinstance(facts, dict) else None

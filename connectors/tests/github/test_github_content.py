@@ -82,9 +82,12 @@ def test_comments_name_their_author_and_association(github, index):
 def test_force_push_old_commit_and_file_delete(github, index):
     old = github.branch(1, {"old.md": "Old prose."})
     before = index.sync()
-    github.branch(1, {"new.md": "New prose."})
+    files = {"..md": "Root.", "dir/..md": "Nested.", "new.md": "New prose."}
+    github.branch(1, files)
     changed = index.sync()
-    assert any(change["op"] == "delete" for change in changed.values())
+    assert changed[file_root("old.md")]["op"] == "delete"
+    for path, body in files.items():
+        assert changed[file_root(path)]["sections"][0]["text"] == f"{path}\n\n{body}"
     github.heads[1, "main"] = old
     reverted = index.sync()
     assert set(index.published) == set(before)
@@ -272,10 +275,39 @@ def test_a_failed_blob_keeps_only_files_the_repository_confirms(github, index):
     }
 
 
-def test_changed_files_request_count(github, index):
+def test_only_indexed_files_are_deleted_when_blank(github, index):
+    blank = {"Blankfile.md": "  \n "}
+    root = file_root("Blankfile.md")
+    github.branch(1, blank)
+    assert index.sync() == {}
+    github.requests.clear()
+    for _ in range(2):
+        assert index.sync() == {}
+    assert not any("/git/blobs/" in path for _, path, _ in github.requests)
+
+    github.branch(1, {"Blankfile.md": "Prose."})
+    assert index.sync()[root]["op"] == "upsert"
+    github.branch(1, blank)
+    assert index.sync()[root]["op"] == "delete"
+    assert index.sync() == {}
+
+
+def test_only_blank_blobs_beyond_the_cursor_limit_are_read_again(github, index):
+    commit = github.branch(1, {f"{i:03}.md": " " * i for i in range(1, 130)})
+    assert index.sync() == {}
+    github.requests.clear()
+    assert index.sync() == {}
+    assert [path for _, path, _ in github.requests if "/git/blobs/" in path] == [
+        REPO + "/git/blobs/" + github.commits[commit]["129.md"]
+    ]
+
+
+def test_changed_files_request_count(github, index, monkeypatch):
     files = {f"file-{number}.md": "Prose." for number in range(10)} | {"empty.md": ""}
     github.branch(1, files)
-    index.sync()
+    with monkeypatch.context() as old:
+        old.setattr(render, "FILE_FORMAT", "2")
+        index.sync()
     blobs = sum("/git/blobs/" in path for _, path, _ in github.requests)
     commits = sum(path.endswith("/commits") for _, path, _ in github.requests)
     verification = sum(path == "/repositories/1" for _, path, _ in github.requests)
@@ -289,6 +321,12 @@ def test_changed_files_request_count(github, index):
     # One commit, the latest, per changed file.
     pages = [params for _, path, params in github.requests if path.endswith("/commits")]
     assert {page["per_page"] for page in pages} == {"1"}
+
+    # The old file stamp triggers one refresh even at the same commit.
+    github.requests.clear()
+    assert len(index.sync()) == 10
+    assert index.sync() == {}
+    assert sum("/git/blobs/" in path for _, path, _ in github.requests) == 10
 
     # A push has only the files it changes read again. One during a run is for the next.
     github.requests.clear()
@@ -339,12 +377,17 @@ def test_title_counts_toward_the_document_limit(github, index):
     index.limits = replace(index.limits, document_max_bytes=64)
     github.topic(number=1, title="t" * 31, body="b" * 31)
     github.topic(number=2, title="t" * 30, body="b" * 40)
+    github.branch(1, {"near.md": "Ž" * 26 + "\n## Detail"})
     changes = index.sync()
     # 31 + 2 + 31 bytes is exactly the limit and is kept.
     assert (
         changes["github:repo:1:issue:101:1"]["sections"][0]["text"] == "t" * 31 + "\n\n" + "b" * 31
     )
     assert changes["github:repo:1:issue:102:2"]["sections"] == [{"text": "\0"}]
+    # The optional path must fit alongside every section.
+    sections = changes[file_root("near.md")]["sections"]
+    assert [s["text"] for s in sections] == ["Ž" * 26, "## Detail"]
+    assert file_root("near.md") not in index.sync()
 
 
 def test_title_counts_while_comment_pages_are_read(github, index):
@@ -409,21 +452,44 @@ def test_display_values_are_fitted_and_the_sync_continues(github, index, fields,
 
 
 def test_markdown_headings_are_fitted(github, index):
+    distinct = {
+        "İzmir.md": "# i\u0307zmir",
+        "κόσμος.md": "# ΚΌΣΜΟΣ",
+        "Füße.md": "# FÜSSE",
+        "Straßenbahn.md": "# STRASSENBAHN",
+        "Über.md": '---\ntitle: "\\u00dcber"\n---\nBody.',
+        "Kočka.md": '---\ntitle: "Ko\\u010dka"\ntitle_slug: KočkaTest\n---\nBody.',
+        "Escaped.md": '---\ntitle: "\\u0045scaped" # EscapedExample\n---\nBody.',
+    }
     github.branch(
         1,
         {
+            **distinct,
             "a.md": "Intro.\n#\n# Ta\tb\x01c\n# Title\nEnd.",
             "title.md": "\n# Title\n\nBody\n",
             "text.markdown": "\n# Přehled\n\nText\n",
-            "blank.md": "\n",
+            "same-title.md": "\ufeff---\ntitle: Same Title\n---\nBody.",
+            "Guide_42.md": "Intro.\n# Guide 42 ###\nBody.",
+            "docs/První kroky.md": "docs/První kroky.md\nBody.",
+            "docs/Čas-plánu.md": "# Čas plánu\nBody.",
         },
     )
     changes = index.sync()
+    assert {path: changes[file_root(path)]["sections"][0]["text"] for path in distinct} == {
+        path: f"{path}\n\n{body}" for path, body in distinct.items()
+    }
     for path, title, body in (("title.md", "Title", "Body"), ("text.markdown", "Přehled", "Text")):
         (section,) = index.published[file_root(path)]["sections"]
-        assert section["text"] == f"# {title}\n\n{body}"
+        prefix = "" if path == "title.md" else f"{path}\n\n"
+        assert section["text"] == f"{prefix}# {title}\n\n{body}"
         assert section["location"] == {"kind": "heading", "label": f"{title} (line 2)", "index": 2}
-    assert changes[file_root("blank.md")]["op"] == "delete"
+    for path, first in (
+        ("same-title.md", "---\ntitle: Same Title\n---\nBody."),
+        ("Guide_42.md", "Intro."),
+        ("docs/První kroky.md", "docs/První kroky.md\nBody."),
+        ("docs/Čas-plánu.md", "docs\n\n# Čas plánu\nBody."),
+    ):
+        assert changes[file_root(path)]["sections"][0]["text"] == first
     labels = [s["location"]["label"] for s in index.published[file_root("a.md")]["sections"]]
     assert labels == ["a.md (line 1)", "Ta b c (line 3)", "Title (line 4)"]
 
@@ -443,13 +509,13 @@ def test_only_markdown_headings_outside_fenced_blocks_open_a_section(github, ind
         return [(s["location"]["label"], s["text"]) for s in published]
 
     assert sections("a.md") == [
-        ("a.md (line 1)", "Intro.\n```sh\n# not a heading\n```\n#hashtag\n####### seven"),
+        ("a.md (line 1)", "a.md\n\nIntro.\n```sh\n# not a heading\n```\n#hashtag\n####### seven"),
         ("Žluťoučký kůň ## (line 7)", "## Žluťoučký kůň ##\n~~~\n# fenced\n~~~\nText."),
         ("Last (line 12)", "# Last"),
     ]
     assert sections("b.MARKDOWN") == [("b.MARKDOWN (line 1)", "x"), ("B (line 2)", "# B")]
-    assert sections("c.py") == [("c.py (line 1)", code.rstrip("\n"))]
-    assert sections("d.txt") == [("d.txt (line 1)", "# T\nx")]
+    assert sections("c.py") == [("c.py (line 1)", "c.py\n\n" + code.rstrip("\n"))]
+    assert sections("d.txt") == [("d.txt (line 1)", "d.txt\n\n# T\nx")]
 
 
 def test_control_character_in_an_inline_comment_path_only_changes_the_label(github, index):
@@ -488,13 +554,12 @@ def valid_document_revisions(renderer):
     }
 
 
-# Produced by loading render.py of commit 34fa1eb (before this change) as a
-# temporary module and running valid_document_revisions against it. The
-# multibyte-title value was recomputed when comments gained an author line.
+# File revisions include the path in the first section. Conversation
+# revisions are independent of the file format.
 PINNED_REVISIONS = {
     "multibyte-title": "af2fe7a2717b636b2f3e39525c90b11e20175db1e9d14d6035080442146d606c",
-    "heading-trailing-spaces": "9a67d0a343ef77b29f13c2cf6e48b6bc252802a0716497c45f3be7aa113576d4",
-    "long-path-label": "6bfc44e1cb1e7169c3c874525b39a688f023ffcb59d1dc78b6434fcd4c7fa8a3",
+    "heading-trailing-spaces": "f08b981978771f45d77583458b169d5c0f2ad367261e08d60ab5435329e7c06e",
+    "long-path-label": "0e3b4c14f61eef3ad56225121e75ec9bfc750d734c72a644cc8bc37e0d4912d6",
 }
 
 

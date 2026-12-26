@@ -28,6 +28,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [GitLab issues and merge requests](docs/connectors/gitlab.md#issues-and-merge-requests) can include searchable comments and replies with links back to GitLab when you set `comments = true`.
 - [Confluence Cloud](docs/connectors/confluence.md#footer-comments-needs-v030) can index footer comments and replies with their page.
 - The [GitHub connector](docs/connectors/github.md#choose-repositories-needs-v030) can follow names, patterns or a whole installation with exclusions and use each repository’s default branch.
+- Search [GitHub](docs/connectors/github.md#documents) and [GitLab](docs/connectors/gitlab.md#documents) files by path. The first content sync after upgrade downloads and publishes each repository file once more. With GitLab `permissions = "sync"`, sync content before permissions to restore access.
 - [GitLab repository files](docs/connectors/gitlab.md#repository-files-needs-v030) can be searched by heading, with source code available on request.
 - The [GitLab connector](docs/connectors/gitlab.md) can follow a group and its subgroups, with separate readers for each project.
 - [Check a source](docs/cli.md#check-a-source) with `fyrr writer check SOURCE` before syncing Slack, GitHub, Notion or Linear (needs v0.3.0).

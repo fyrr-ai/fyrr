@@ -182,6 +182,7 @@ def test_a_cursor_of_200_repositories_fits():
             f"github:repo:{large}:issue:{rng.randrange(1, large)}:{rng.randrange(1, large)}"
             for _ in range(connector.DENIED)
         ]
+        state.blank = [rng.randbytes(32).hex() for _ in range(128)]
         assert len(state.encode()) <= MAX_CURSOR_BYTES
         resumed = Cursor.decode(state.encode(), scope)
         assert resumed.observed == state.observed and resumed.denied == state.denied
@@ -283,13 +284,23 @@ def test_files_that_leave_no_revision_do_not_keep_a_run_from_the_others(github, 
     """They are read in every run, and more than one has requests for come first."""
     github.branch(1, {"old.md": "Old."})
     index.sync()
-    github.branch(1, {f"{n:02}.md": "\n" for n in range(50)} | {"new.md": "New."})
+    # Quarantined files must still be retried. Identical blank blobs need only one read.
+    commit = github.branch(
+        1,
+        {f"{n:02}.md": "\0" for n in range(50)}
+        | {"new.md": "New.", "blank.md": "\n", "blank2.md": "\n"},
+    )
     start = stopping(github, monkeypatch)
     for _ in range(2):
         start(100)
         with pytest.raises(ValueError, match="github_rate_wait_budget"):
             index.sync()
-    assert [change["sections"][0]["text"] for change in index.published.values()] == ["New."]
+        assert all(row["metadata"]["title"] != "old.md" for row in index.published.values())
+    blank = github.commits[commit]["blank.md"]
+    assert sum(path.endswith("/git/blobs/" + blank) for _, path, _ in github.requests) == 1
+    assert [change["sections"][0]["text"] for change in index.published.values()] == [
+        "new.md\n\nNew."
+    ]
 
 
 def test_a_worker_that_is_killed_before_it_has_eight_files_gets_on(github, index, monkeypatch):

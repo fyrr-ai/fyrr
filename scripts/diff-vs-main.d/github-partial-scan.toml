@@ -39,3 +39,7 @@ name = "publish the first file"
 host = "commit"
 run = ["writer", "commit"]
 snapshot_parts = ["rows"]
+
+[[expect]]
+match = '^publish the first file \| state\.rows\.github/github:repo:1:file:[a-f0-9]+:[a-f0-9]+: \["sha256:[a-f0-9]+ 121b1d35b01e"\] -> \["sha256:[a-f0-9]+ b0f0f72d2d4a"\]$'
+why = "The first file now starts with first.md, changing its text and revision."

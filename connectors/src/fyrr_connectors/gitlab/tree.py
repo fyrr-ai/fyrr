@@ -11,7 +11,7 @@ from .._snapshot import Document
 from .._snapshot_http import _Client
 from ..arrow import Section, Upsert
 from ..consistency import consistent_read
-from ..github.render import file_sections
+from ..github.render import FILE_FORMAT, file_sections
 from ..github.tree import eligible
 from .config import Scope
 
@@ -50,16 +50,18 @@ class File(Document):
     def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
         # Keep the digest but discard the synthetic path and blob section. Only
         # materialize() has the file bytes to which the document limit applies.
-        return replace(super().upsert(readers, limit), sections=[Section(text="")])
+        change = self._upsert(f"{FILE_FORMAT}:{self.text}", readers, limit)
+        return replace(change, sections=[Section(text="")])
 
-    def materialize(self, change: Upsert, limit: int) -> Upsert:
+    def materialize(self, change: Upsert, limit: int) -> Upsert | None:
         try:
             data = _raw(self.api, f"{self.repository}/blobs/{self.text}/raw", limit)
             if _blob_id(data, len(self.text)) != self.text:
                 raise ValueError("gitlab_blob_invalid")
             source = data.decode()
-            if source.strip() and "\0" not in source:
-                return replace(change, sections=file_sections(self.title, source))
+            if "\0" not in source:
+                sections = file_sections(self.title, source, limit)
+                return replace(change, sections=sections) if sections else None
         except (OverflowError, UnicodeDecodeError):
             pass
         return replace(
