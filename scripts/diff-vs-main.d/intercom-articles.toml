@@ -1,0 +1,42 @@
+# Compare the two-page Intercom scan and its provider requests on complete answers.
+storage = ["local"]
+
+[fixture]
+documents = 0
+publish = false
+env = { FYRR_TEST_INTERCOM = "token" }
+
+[fixture.fake]
+script = "test_intercom.py"
+request_log = true
+source = """
+[[sources]]
+id = "help"
+type = "intercom"
+permissions = "sync"
+intervals = { permissions = "15m", members = "15m" }
+[sources.settings]
+api_endpoint = "{endpoint}"
+profiles = [{user_id = "alice"}]
+api_token = { env = "FYRR_TEST_INTERCOM" }
+[sources.scope]
+workspace_id = "fyrr"
+collection_id = 42
+"""
+
+[[step]]
+name = "read the Help Center"
+run = ["writer", "sync", "help", "--kind", "content", "--kind", "permissions"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "publish the article"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "check the unchanged Help Center"
+run = ["writer", "sync", "help", "--kind", "content", "--kind", "permissions"]
+want = 0

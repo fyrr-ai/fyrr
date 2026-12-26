@@ -81,6 +81,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [IMAP](docs/connectors/imap.md#documents) quarantines messages with oversized MIME headers or subjects and continues scanning the mailbox.
 - [IMAP](docs/connectors/imap.md#documents) and [Gmail](docs/connectors/gmail.md#documents) now index the HTML text when the plain text is blank. Together with [Outlook](docs/connectors/outlook.md#documents), they index sender and recipient names and addresses (except `Bcc`) and the sent date. Results use the time of receipt. After upgrading to v0.3.0, the next content sync republishes affected messages once and embeds them again in vector namespaces.
 - Web and OneNote quarantine unreadable pages, sync the rest and retry those pages on the next run (needs v0.3.0).
+- [Intercom](docs/connectors/intercom.md#documents) keeps scanning when a title, timestamp or pagination link is missing and quarantines articles without a URL.
 - [Miro](docs/connectors/miro.md#documents) keeps scanning when optional timestamps or page counts are missing and quarantines items with missing data or sticky notes with missing content.
 - HubSpot, Azure DevOps, Discourse, MediaWiki and ServiceNow quarantine unreadable items and retry them on the next scan (needs v0.3.0).
 - For repositories selected by numeric ID, the [GitHub connector](docs/connectors/github.md#permissions) clears permissions for removed files and excluded issues and pull requests on the next permissions sync.

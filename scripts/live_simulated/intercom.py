@@ -83,7 +83,8 @@ def fixture(work, marker):
     def audience(value):
         article["help_center_audience"] = value
 
-    with provider(answer) as service:
+    unauthorized = {"type": "error.list", "errors": [{"code": "unauthorized"}]}
+    with provider(answer, unauthorized=unauthorized) as service:
         yield (
             {
                 "api_endpoint": service.endpoint,

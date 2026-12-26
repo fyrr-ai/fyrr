@@ -12,7 +12,7 @@ INDEXER, ALICE = "FYRR_SIMULATED_INDEXER", "FYRR_SIMULATED_ALICE"
 
 
 @contextmanager
-def provider(answer, anonymous=False):
+def provider(answer, anonymous=False, *, unauthorized=None):
     """Serve `answer(request)`, which returns a status, a JSON or bytes body and maybe headers.
 
     `request.user` is the account of the credential, `request.allowed` its access now.
@@ -30,7 +30,7 @@ def provider(answer, anonymous=False):
             value = value or scheme
             user = next((variable for variable, token in env.items() if token == value), None)
             if user is None and (value or not anonymous):
-                return self.send_json(401, {})
+                return self.send_json(401, unauthorized or {})
             url = urlsplit(self.path)
             request = SimpleNamespace(
                 user=user,
