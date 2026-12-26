@@ -38,19 +38,14 @@ def check_type(value: str) -> None:
 
 
 def encoded(path: str) -> str:
-    return quote(path, safe="%/:@!$&'()*+,;=")
-
-
-def _target(path: str) -> str:
     # Only the query of a child sitemap follows a literal "?".
-    path, mark, query = path.partition("?")
-    return encoded(path) + mark + query
+    return quote(path, safe="%?/:@!$&'()*+,;=")
 
 
 def _decoded(path: str) -> str:
     # Keep escaped URI delimiters distinct from their literal spellings.
     def protect(match):
-        if chr(int(match[1], 16)) in ":/?#[]@!$&'()*+,;=":
+        if chr(int(match[1], 16)) in "%:/?#[]@!$&'()*+,;=":
             return "%25" + match[1].upper()
         return match[0]
 
@@ -85,7 +80,7 @@ def _robots(data: bytes):
                         continue
                     rule = "*".join(parts)
                     pattern = rule if value.endswith("$") else rule + "*"
-                    rules.append((len(rule), field == "allow", pattern))
+                    rules.append((len(rule), field == "allow", pattern.replace("?", "[?]")))
     # Most specific first. Allow wins ties.
     return sorted(groups.get("fyrrbot", groups.get("*", [])), reverse=True)
 
@@ -175,7 +170,7 @@ class Site:
         for destination in _destinations(self.origin):
             self._check_budget()
             self.requests_left -= 1
-            url = f"{self.origin.scheme}://{destination}{_target(path)}"
+            url = f"{self.origin.scheme}://{destination}{encoded(path)}"
             request = requests.Request("GET", url, headers=headers).prepare()
             try:
                 return self.adapter.send(request, stream=True, timeout=(10, 30))
@@ -253,8 +248,7 @@ class Site:
             if path in chain:
                 break
             chain.append(path)
-            base, mark, query = path.partition("?")
-            name = encoded(base + mark + _decoded(query))
+            name = encoded(_decoded(path))
             allowed = kind == "robots" or next(
                 (allow for _, allow, pattern in self.rules if fnmatchcase(name, pattern)),
                 True,
@@ -301,7 +295,7 @@ class Site:
                 break
             try:
                 location = headers["Location"].encode("latin1").decode("utf-8")
-                path = self._path(urljoin(self.origin.geturl() + _target(path), location), kind)
+                path = self._path(urljoin(self.origin.geturl() + encoded(path), location), kind)
             except ValueError:
                 path = None
             if not path:

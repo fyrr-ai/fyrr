@@ -708,13 +708,27 @@ def test_sitemap_snapshots(site, monkeypatch):
         assert next(scan().listing(None)).root_ids == ["web:/docs/new", "web:/docs/old"]
         replies[child] = sitemap("old")
 
-    # Rules match the query that is sent, however the sitemap spells it.
-    replies["/robots.txt"] = 200, "User-agent: *\nDisallow: /*?page=č".encode(), {}
-    replies[index] = 200, replies[index][1].replace(b"?page=1", b"?page=%c4%8d"), {}
-    calls.clear()
-    with pytest.raises(ValueError, match="web_sitemap_invalid"):
-        next(scan().content(cursor))
-    assert [p for p, _, _ in calls] == ["/robots.txt", index]
+    # Rules match the query however either side spells it, and an escaped delimiter is no delimiter.
+    replies["/docs/old"] = 200, b"old", html
+    listed = replies[index][1]
+    for rule, query, refused in (
+        ("č", "%c4%8d", True),
+        ("a?b", "a?b", True),
+        ("a?b", "a%3Fb", False),
+        ("a?b", "a-b", False),
+        ("a%2Fb", "a%252Fb", False),
+    ):
+        replies["/robots.txt"] = 200, f"User-agent: *\nDisallow: /*?page={rule}$".encode(), {}
+        replies[index] = 200, listed.replace(b"?page=1", f"?page={query}".encode()), {}
+        replies[child.replace("1", query)] = replies[child]
+        calls.clear()
+        if refused:
+            with pytest.raises(ValueError, match="web_sitemap_invalid"):
+                next(scan().content(cursor))
+            assert [p for p, _, _ in calls] == ["/robots.txt", index]
+        else:
+            list(scan().content(cursor))
+            assert child.replace("1", query) in [p for p, _, _ in calls]
 
 
 def test_page_found_only_by_the_confirming_walk_is_read_again(site, monkeypatch):
