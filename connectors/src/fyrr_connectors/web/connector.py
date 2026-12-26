@@ -196,10 +196,14 @@ class Web(PublicSnapshot[Settings, Scope]):
         self._updated = self._checked
 
     def _deletes(self, known, seen):
+        missed = known.keys() - seen
         # Even an indexed path may have redirected to a missing root.
         if self._unresolved:
             known = {root: known[root] for root in self._gone & known.keys()}
         yield from super()._deletes(known, seen)
+        # Only the confirming walk read these. It publishes no edit: read them in full next time.
+        for root in missed & self._seen:
+            self._updated.setdefault(root.removeprefix("web:"), "")
 
     def _deletable(self, missing):
         # The confirmation walk can lose a redirect too.

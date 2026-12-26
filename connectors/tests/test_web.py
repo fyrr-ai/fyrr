@@ -708,6 +708,50 @@ def test_sitemap_snapshots(site, monkeypatch):
         assert next(scan().listing(None)).root_ids == ["web:/docs/new", "web:/docs/old"]
         replies[child] = sitemap("old")
 
+    # Rules match the query that is sent, however the sitemap spells it.
+    replies["/robots.txt"] = 200, "User-agent: *\nDisallow: /*?page=č".encode(), {}
+    replies[index] = 200, replies[index][1].replace(b"?page=1", b"?page=%c4%8d"), {}
+    calls.clear()
+    with pytest.raises(ValueError, match="web_sitemap_invalid"):
+        next(scan().content(cursor))
+    assert [p for p, _, _ in calls] == ["/robots.txt", index]
+
+
+def test_page_found_only_by_the_confirming_walk_is_read_again(site, monkeypatch):
+    _, replies, _, origin = site
+    now = 1767225600
+    monkeypatch.setattr(time, "time", lambda: now)
+    html = {"Content-Type": "text/html"}
+    entries = "".join(f"<url><loc>{origin}/{name}</loc></url>" for name in ("news", "alias"))
+    replies["/map"] = 200, f"<urlset>{entries}</urlset>".encode(), {}
+    replies["/news"] = 200, b"news", html
+    replies["/alias"] = redirect = 302, b"", {"Location": "/target"}
+    known, cursor, text = {}, None, b"first"
+    # The server compares only dates, and the edit is older than the scan that missed it.
+    replies["/target"] = lambda headers: (
+        (304, b"", {}) if "If-Modified-Since" in headers else (200, text, html)
+    )
+
+    def sync():
+        nonlocal cursor
+        texts = {}
+        for batch in _source(origin, {"sitemap": "/map", "prefixes": ["/"]}, known).content(cursor):
+            cursor = batch.cursor
+            for row in batch.changes.to_pylist():
+                assert row["op"] == "upsert"
+                texts[row["root_id"]] = row["sections"][0]["text"]
+                if texts[row["root_id"]] != "\0":
+                    known[row["root_id"]] = row["source_revision"]
+        return texts
+
+    assert sync() == {"web:/news": "/news\n\nnews", "web:/target": "/target\n\nfirst"}
+    now, text = now + 3600, b"edited"
+    replies["/alias"] = [(200, b"pdf", {"Content-Type": "application/pdf"}), redirect]
+    assert sync() == {"web:/alias": "\0"}
+    now += 3600
+    replies["/alias"] = redirect
+    assert sync() == {"web:/target": "/target\n\nedited"}
+
 
 @pytest.mark.parametrize(
     ("destination", "indexed_alias"),

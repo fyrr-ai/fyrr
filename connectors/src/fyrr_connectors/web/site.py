@@ -154,6 +154,7 @@ class Site:
             return None
         try:
             path = _decoded(target.path or "/")
+            _decoded(target.query)
         except UnicodeDecodeError:
             return None
         if not valid_path(path, discovered=True):
@@ -252,7 +253,8 @@ class Site:
             if path in chain:
                 break
             chain.append(path)
-            name = encoded(path)
+            base, mark, query = path.partition("?")
+            name = encoded(base + mark + _decoded(query))
             allowed = kind == "robots" or next(
                 (allow for _, allow, pattern in self.rules if fnmatchcase(name, pattern)),
                 True,
