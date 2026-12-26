@@ -767,6 +767,30 @@ def test_an_interrupted_split_retries_each_message_independently(
         assert ("Reply." in visible) == (restart != "refused reply")
 
 
+@pytest.mark.parametrize("channels", [1, 65])
+@pytest.mark.parametrize("full_first", [False, True])
+def test_an_edit_before_the_first_read_stays_in_the_conversation(
+    slack, slack_index, channels, full_first
+):
+    for n in range(2, channels + 1):
+        slack.channel(f"C{n:03}", f"room-{n}")
+    slack.post(text="Earlier.")
+    slack_index.sync()
+    slack.post(text="First.", seconds=7200)
+    middle = slack.post(text="Middel.")
+    slack.edit("C001", middle["ts"], "Middle.")
+    slack.post(text="Last.")
+
+    for full in (full_first, False, True):
+        if full:
+            slack_index.cursor = None
+        slack_index.sync()
+        assert [bodies({key: doc}).split() for key, doc in slack_index.published.items()] == [
+            ["Earlier."],
+            ["First.", "Middle.", "Last."],
+        ]
+
+
 @pytest.mark.parametrize(
     ("channels", "change", "full"),
     [(65, "edit", False), (1, "edit", True), (10, "append", False)],

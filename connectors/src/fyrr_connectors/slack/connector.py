@@ -344,6 +344,7 @@ class Slack(Connector[Settings, Scope]):
         built: dict[int, int] = {}
         published = self.roots.get((channel.id, "window"), set())
 
+        changed = signs(messages)
         # Keep published parents in windows until their threads have revisions.
         waiting: set[int] = set()
         splitting: list[tuple[int, int]] = []
@@ -366,13 +367,23 @@ class Slack(Connector[Settings, Scope]):
                         old = self._change(channel, "window", start, parts)
                         if self.known.get(old.root_id) != old.source_revision:
                             self.split.add(old.root_id)
-            # A refused edit can be left between published windows after a
-            # split. Cursor anchors can include it or be absent on a full read.
-            # Only a published revision can put it back in a conversation.
+            # Corrections to new messages stay in their conversation. Without
+            # a cursor, allow for a split up to the latest thread activity or
+            # just beyond the last window if the reply has since disappeared.
+            saved = self.state.channels.get(channel.id)
+            if saved:
+                seen = saved.since
+            else:
+                last = max((end for _, end in own), default=0)
+                seen = max(last + WINDOW_GAP_SECONDS * 1_000_000, max(changed.values(), default=0))
             edits = [
                 m
                 for m in messages
-                if m.edited is not None and m.thread is None and m.eligible and m.ts not in isolated
+                if m.edited is not None
+                and m.ts <= seen
+                and m.thread is None
+                and m.eligible
+                and m.ts not in isolated
             ]
             if edits and (published or known_threads):
                 bounds = []
@@ -430,7 +441,6 @@ class Slack(Connector[Settings, Scope]):
             # Otherwise a restart can group them with a refused last message.
             reach = end + WINDOW_GAP_SECONDS * 1_000_000 if parents else end
             spans.append((start, 4, reach, partial(emptied, start, end, stamps)))
-        changed = signs(messages)
         due = {thread for thread, sign in changed.items() if sign >= look}
         due |= {thread for _, thread in shown} - known_threads
         if news and self.large:

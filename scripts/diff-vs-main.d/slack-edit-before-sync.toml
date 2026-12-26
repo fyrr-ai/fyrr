@@ -1,0 +1,69 @@
+# A correction before the first read of a message stays in its conversation.
+storage = ["local"]
+
+[fixture]
+documents = 2
+env = { FYRR_TEST_SLACK_TOKEN = "xoxp-synthetic-only" }
+
+[fixture.fake]
+script = "slack/fake_slack.py"
+source = """
+[[sources]]
+id = "slack"
+type = "slack"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+workspace_id = "T001"
+token = { env = "FYRR_TEST_SLACK_TOKEN" }
+api_endpoint = "{endpoint}"
+[sources.scope]
+include = ["*"]
+"""
+
+[[step]]
+name = "post a message"
+snapshot = false
+fake = [{ op = "post", args = { text = "fixture document 0", seconds = 1 } }]
+
+[[step]]
+name = "sync the window"
+run = ["writer", "sync", "slack", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "publish the window"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "post a conversation and correct its middle message"
+snapshot = false
+fake = [
+  { op = "post", args = { text = "First.", seconds = 7200 } },
+  { op = "post", args = { text = "Middel." } },
+  { op = "edit", args = { channel = "C001", ts = "1767232802.000000", text = "Middle." } },
+  { op = "post", args = { text = "Last." } },
+]
+
+[[step]]
+name = "sync the conversation"
+run = ["writer", "sync", "slack", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "publish the conversation"
+host = "commit"
+run = ["writer", "commit"]
+# The reader warms the index in the background. Its reads depend on timing.
+ignore_requests = ['auxiliary\.idx$']
+
+[[step]]
+name = "reread the whole channel"
+run = ["writer", "sync", "slack", "--kind", "content", "--full"]
+snapshot = false
+
+[[step]]
+name = "commit the full read"
+host = "commit"
+run = ["writer", "commit"]
