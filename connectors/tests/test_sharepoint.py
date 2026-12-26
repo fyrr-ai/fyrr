@@ -78,6 +78,8 @@ def graph(monkeypatch):
                 return self.send_json(401, {})
             if url.path in views.get(token, {}):
                 value = views[token][url.path]
+                if isinstance(value, list):
+                    value = value.pop(0)
                 if url.query == "after":
                     return self.send_json(403, {})
                 if isinstance(value, int):
@@ -326,6 +328,25 @@ def test_tree_moves_and_profiles(graph, provider):
         if provider == "sharepoint":
             expected[ID] = set(USERS.values())
         assert grants() == expected
+
+    # Check the same file with another profile and the primary account.
+    path = base + "/shared/content"
+    views["synthetic"] = {path: 401}
+    with pytest.raises(ValueError, match="http_failure"):
+        grants()
+    views["synthetic"][path] = [451, files[path]]
+    assert grants() == {**expected, "shared": set()}
+    views["synthetic"].clear()
+    assert grants() == expected
+
+    views["alice"][CHILDREN] = 403
+    for response in ({path: 410}, {base + "/shared": dict(shared, eTag="changed")}):
+        views["synthetic"] = response
+        current = grants()
+        assert current == {**expected, "01ABC": set(), "shared": set()}
+        members = next(source().members(None)).users
+        assert {u.id.split(":")[-1] for u in members} == set().union(*current.values())
+    views["synthetic"].clear()
 
     library["folder_id"] = "folder"
     child["name"] = "Čtení 東京"

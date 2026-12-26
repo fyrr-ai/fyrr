@@ -138,6 +138,10 @@ def folder(request, monkeypatch):
             calls.append(("download", key))
             for entry in denied:
                 if isinstance(entry, tuple) and entry[0] == key:
+                    if entry[1] == "short":
+                        self.send_response_only(200)
+                        self.send_header("Connection", "close")
+                        return self.end_headers()
                     return self.send_json(entry[1], {}, {"Retry-After": "0"})
             if key in denied:
                 return self.send_json(400, {})
@@ -193,8 +197,11 @@ def test_file_revisions(folder, monkeypatch):
     denied.add("Bearer personal")
     assert not next(source([]).permissions(None)).documents[0].readers
     denied.add("Bearer primary")
-    with pytest.raises(ValueError, match="http_failure"):
-        next(source([]).permissions(None))
+    if graph:
+        assert not next(source([]).permissions(None)).documents[0].readers
+    else:
+        with pytest.raises(ValueError, match="http_failure"):
+            next(source([]).permissions(None))
     denied.clear()
     assert not content(readers=[], full=True)
     assert len(calls) == lists + read
@@ -208,6 +215,10 @@ def test_file_revisions(folder, monkeypatch):
     known[root] = legacy
     [grant] = next(source([]).permissions(None)).documents
     assert grant.permission_revision.startswith(f"fyrr:proof:v1:{legacy}:")
+    if graph:
+        denied.add(("1", 451))
+        assert not next(source([]).permissions(None)).documents[0].readers
+        denied.clear()
     assert content(readers=[]) == [first] and len(calls) == lists + read
     known[root] = first["source_revision"]
     [fixed] = content()
@@ -241,6 +252,50 @@ def test_file_revisions(folder, monkeypatch):
     assert not list(repeat.content(checkpoint.cursor))
     assert repeat._without_text() == 1
     assert len(calls) == lists
+
+
+@pytest.mark.parametrize("folder", ["onedrive", "sharepoint"], indirect=True)
+@pytest.mark.parametrize("nested", [False, True])
+def test_graph_file_permissions(folder, nested, monkeypatch):
+    _, populate, source, known, calls, denied = folder
+    items = populate(3)
+    if nested:
+        for item in items.values():
+            item["parentReference"] = {"driveId": "b!docs", "id": "child"}
+
+    def api():
+        return source([], nested=nested)
+
+    def readable():
+        return [bool(g.readers) for g in next(api().permissions(None)).documents]
+
+    for batch in api().content(None):
+        known.update((r["root_id"], r["source_revision"]) for r in batch.changes.to_pylist())
+    assert readable() == [True, True, True]
+    normal = calls.copy()
+    assert calls.count(("download", "2")) == 2
+    items["1"]["eTag"] = "new"
+    for status in (302, 400, 403, 404, 409, 410, 412, 413, 416, 422, 423, 451, "short"):
+        denied.add(("2", status))
+        assert readable() == [False, False, True]
+        assert len(next(api().members(None)).users) == 1
+        denied.clear()
+    items["1"]["eTag"] = "9"
+    assert readable() == [True, True, True] and calls == normal
+
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    for key, status in (
+        ("2", 401),
+        ("2", 429),
+        ("2", 500),
+        ("2", 502),
+        ("2", 503),
+        ("folder", 403),
+    ):
+        denied.add((key, status))
+        with pytest.raises(ValueError, match=r"http_failure|rate_limited|transient_failure"):
+            readable()
+        denied.clear()
 
 
 @pytest.mark.parametrize("folder", ["onedrive", "sharepoint"], indirect=True)
@@ -335,6 +390,18 @@ def test_graph_repeated_failure_keeps_missing_files(folder, flush, monkeypatch):
         bad["root_id"]
     }
 
+    # A new empty text file needs no download. Check the edited file
+    # before confirming either missing sibling, also on a resumed walk.
+    items["2"]["eTag"] = "edited"
+    items["4"] = dict(items["2"], id="4", name="empty.md", size=0)
+    denied.add("Bearer primary")
+    for _ in range(2):
+        rows = []
+        with pytest.raises(ValueError, match="http_failure"):
+            rows.extend(sync())
+        assert all(row["op"] != "delete" for row in rows)
+        assert ("download", "2") in calls and ("download", "4") not in calls
+
 
 @pytest.mark.parametrize("folder", ["onedrive", "sharepoint"], indirect=True)
 @pytest.mark.parametrize("case", ["facets", "names", "ignored"])
@@ -385,6 +452,19 @@ def test_graph_unreadable_listing(folder):
     items["2"]["id"] = "1"
     with pytest.raises(ValueError, match="invalid_snapshot"):
         list(source().content(None))
+
+    denied.add(("2", 404))
+    populate(2, blank=[1])
+    known.clear()
+    cursor = None
+    for full in (False, False, True):
+        batches = list(source(full=full).content(None if full else cursor))
+        [row] = [r for batch in batches for r in batch.changes.to_pylist()]
+        assert row["root_id"].endswith(":2") and row["sections"][0]["text"] == "\0"
+        if cursor and not full:
+            assert ("download", "1") not in calls
+        cursor = batches[-1].cursor
+    assert next(source(full=True).listing(None)).root_ids == [row["root_id"]]
 
 
 @pytest.mark.parametrize("folder", ["onedrive", "sharepoint"], indirect=True)

@@ -2,7 +2,7 @@
 
 import re
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
@@ -18,13 +18,14 @@ from .._graph import pages
 from .._graph_access import GraphSnapshot, TokenSettings
 from .._item_scan import ItemError
 from .._profiles import Principal
-from .._snapshot import Document, File
+from .._snapshot import Document, File, Grant
 from ..arrow import Upsert, _instant, document_changes
 from ..connector import ContentBatch, ContentBatcher, ScopeT
 from ..validate import MAX_CURSOR_BYTES, MAX_URI_BYTES, check_text
 from .config import GRAPH_ID, Scope, Settings, canonical_drive_id
 
 MAX_DEPTH = 100
+_ITEM_STATUSES = FileScan._item_statuses | {400, 413, 422, 451}
 _DOWNLOAD = re.compile(
     r"https://(?:(?:[a-zA-Z0-9-]+\.)+(?:sharepoint\.com|files\.1drv\.com)"
     r"|my\.microsoftpersonalcontent\.com)/[^#\\\s]+"
@@ -209,6 +210,10 @@ def _confirm(api, path: str, scope: Scope, file: _File) -> None:
 
 
 class _GraphFile(File):
+    @property
+    def empty_text_file(self) -> bool:
+        return self.size == 0 and self.title.lower().endswith((".txt", ".md"))
+
     def download(self, limit: int) -> bytes | None:
         # Even a file that cannot be downloaded needs its metadata confirmed.
         return self.read()
@@ -218,8 +223,16 @@ def _denied(error: ValueError) -> bool:
     return getattr(error, "status", None) in (403, 404) and not getattr(error, "transient", False)
 
 
+def _item_failure(error: ValueError) -> bool:
+    if getattr(error, "transient", False):
+        return False
+    return isinstance(error, ItemError) or (
+        str(error) == "http_failure" and getattr(error, "status", 0) in _ITEM_STATUSES
+    )
+
+
 def _download(
-    api, path: str, scope: Scope, file: _File, limit: int, personal: bool
+    api, path: str, scope: Scope, file: _File, limit: int, unavailable: Callable[[], None] | None
 ) -> bytes | None:
     # SharePoint can rewrite a file on download, so its bytes need not match its size.
     data = None
@@ -228,7 +241,8 @@ def _download(
             data = _fetch(api, f"{path}/content", file.size, limit)
         _confirm(api, path, scope, file)
     except ValueError as error:
-        if personal and _denied(error):
+        if unavailable is not None and _item_failure(error):
+            unavailable()
             return None
         raise
     return data
@@ -237,13 +251,14 @@ def _download(
 class GraphFiles(
     GraphSnapshot[ScopeT], FileScan[TokenSettings, ScopeT], CheckpointedFiles[TokenSettings, ScopeT]
 ):
-    _item_statuses = FileScan._item_statuses | {400, 413, 422, 451}
     _scan_failures = CheckpointedFiles._scan_failures | {"onedrive_tree_limit"}
     _parents: dict[str, set[str]] | None = None
     _personal: dict[str, set[str]] | None = None
+    _unavailable: Callable[[str], None] | None = None
     _failure: ValueError | None = None
     _accepted = False
     _resume: dict[str, str] | None = None
+    _empty_text: set[str] | None = None
 
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
         # Keep FileScan's failed stamps on every batch, including a partial
@@ -301,10 +316,9 @@ class GraphFiles(
         if (
             not listing
             and not self.context.full
-            and isinstance(doc, File)
-            and doc.size == 0
+            and isinstance(doc, _GraphFile)
+            and doc.empty_text_file
             and root not in known
-            and doc.title.lower().endswith((".txt", ".md"))
         ):
             seen.remove(root)
             return None
@@ -312,14 +326,7 @@ class GraphFiles(
         try:
             change = self._document_change(doc)
         except ValueError as error:
-            if not isinstance(doc, File) or not (
-                isinstance(error, ItemError)
-                or (
-                    str(error) == "http_failure"
-                    and getattr(error, "status", 0) in self._item_statuses
-                    and not getattr(error, "transient", False)
-                )
-            ):
+            if not isinstance(doc, File) or not _item_failure(error):
                 raise
             self._failure = error.with_traceback(None)
             change = self._document_change(replace(doc, read=lambda: None))
@@ -328,6 +335,7 @@ class GraphFiles(
             self._retry.discard(stamp)
             self._failed.discard(stamp)
         if change is None:
+            self._accepted = True
             seen.remove(root)
             if stamp:
                 known[root] = ""
@@ -356,8 +364,10 @@ class GraphFiles(
         return change if change.source_revision != prior else None
 
     def _blocks(self, known, seen, saved, missing=None):
+        empty_text: set[str] = set()
         if missing is None:
             self._accepted, self._failure = False, None
+            self._empty_text = empty_text
         # A resumed prefix can contain the only readable file in the folder.
         self._resume = known if self._position else None
         for result in super()._blocks(known, seen, saved, missing):
@@ -372,7 +382,12 @@ class GraphFiles(
                     )
             yield result
         self._resume = None
+        self._empty_text = None
         if missing is None and seen and not self._accepted:
+            # A checkpoint can prove blank text, but a zero-byte text file
+            # can enter the same checkpoint from its listing alone.
+            if self._without_text() > len(empty_text - seen):
+                return
             self._failure = self._failure or ValueError("no_readable_items")
             raise self._failure
 
@@ -391,9 +406,35 @@ class GraphFiles(
         if seen and not self._accepted:
             raise self._failure or ValueError("no_readable_items")
 
+    def access(self) -> dict[str, Grant]:
+        unavailable: set[str] = set()
+        self._unavailable = unavailable.add
+        try:
+            grants = super().access()
+        finally:
+            self._unavailable = None
+        for root in unavailable:
+            grants.pop(root, None)
+        return grants
+
+    def _check_primary(self, root: str) -> None:
+        # Check each failed download once, outside the profile's error handler
+        # and before the primary session closes. Legacy reads already ran.
+        if self._primary_reads and root in self._primary_reads and root not in self._verified:
+            self._verified.add(root)
+            read = self._primary_reads[root]
+
+            def check(exc_type, *_):
+                if exc_type is None:
+                    read()
+
+            assert self._primary is not None
+            self._primary.push(check)
+
     def _delegate(self, profile: Principal) -> Self:
         delegate = super()._delegate(profile)
         delegate._personal = self._parents
+        delegate._unavailable = self._check_primary
         return delegate
 
     def _children(self, api, base: str, scope: Scope, folder: str) -> Iterator[tuple[dict, str]]:
@@ -505,8 +546,18 @@ class GraphFiles(
                 updated_at=file.updated,
                 version=file.etag,
                 size=None if file.malware else file.size,
-                read=partial(_download, api, path, scope, file, limit, self._personal is not None),
+                read=partial(
+                    _download,
+                    api,
+                    path,
+                    scope,
+                    file,
+                    limit,
+                    partial(self._unavailable, root) if self._unavailable else None,
+                ),
             )
+            if self._empty_text is not None and doc.empty_text_file:
+                self._empty_text.add(root)
             if (
                 self._resume
                 and (self._retry or not self._accepted)
