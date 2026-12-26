@@ -134,7 +134,10 @@ into quarantine, the writer removes the outdated conversation in the same commit
 An interrupted split can resume even with `--full`. When the conversation contains an
 edit, the published parts keep its original start and end times in their source revisions.
 That lets fyrr retry a refused message on its own even if a deletion leaves a gap longer
-than five minutes. New messages and corrections in other conversations still group as
+than five minutes. If a conversation was never published or a sync has removed its
+last published part after a deletion, a refused message groups with new messages until
+you edit it or the gap between messages exceeds five minutes.
+New messages and corrections in other conversations still group as
 usual. Before the oldest published conversation, the connector checks up to 10,000
 messages for edits.
 
