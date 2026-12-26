@@ -3,7 +3,8 @@
 import json
 import re
 from collections import deque
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import Self
@@ -270,7 +271,7 @@ class Dropbox(CheckpointedFiles[Settings, Scope], FileScan[Settings, Scope]):
     _scan_failures = CheckpointedFiles._scan_failures | {"dropbox_tree_limit"}
     _personal: dict[str, _Folder | None] | None = None
     _reading_content = False
-    _resuming: dict[str, str] | None = None
+    _on_file: Callable[[File], None] | None = None
 
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
         self._reading_content = True
@@ -297,9 +298,12 @@ class Dropbox(CheckpointedFiles[Settings, Scope], FileScan[Settings, Scope]):
         # Release it even when there are no pending rows to carry the reset.
         interrupted = bool(cursor)
         try:
-            for batch in super().content(cursor):
-                interrupted = bool(self._position)
-                yield batch
+            # Keep the listing session open for a final empty-file read.
+            with ExitStack() as stack:
+                self._primary = stack
+                for batch in super().content(cursor):
+                    interrupted = bool(self._position)
+                    yield batch
         except ValueError as error:
             if interrupted and str(error) == "no_readable_items":
                 yield ContentBatch(changes=document_changes([]), cursor=uuid4().hex)
@@ -316,12 +320,35 @@ class Dropbox(CheckpointedFiles[Settings, Scope], FileScan[Settings, Scope]):
                 if proof.roots and proof.roots != _NO_QUARANTINES:
                     saved[index] = replace(proof, roots=_NO_QUARANTINES, readable=proof.kept)
         self._accepted = False
-        self._resuming = known if self._position else None
-        for row in super()._blocks(known, seen, saved):
-            # A replay normally advances past a repeated quarantine without
-            # emitting it. A new attempt after a completed scan counts again.
-            yield self._invalid if row is None and self._resuming is None else row
+        resuming = bool(self._position)
+        skipped = 0
+        empty: File | None = None
+
+        def listed(doc: File) -> None:
+            nonlocal skipped, empty
+            if resuming and self._unchanged(doc, known):
+                self._accepted = True
+            elif (
+                doc.size == 0
+                and doc.root_id not in known
+                and doc.title.lower().endswith((".txt", ".md"))
+            ):
+                skipped += 1
+                empty = empty or doc
+
+        self._on_file = listed
+        try:
+            for row in super()._blocks(known, seen, saved):
+                # A replay normally advances past a repeated quarantine without
+                # emitting it. A new attempt after a completed scan counts again.
+                yield self._invalid if row is None and not resuming else row
+        finally:
+            self._on_file = None
         if seen and not self._accepted:
+            # Checkpoints include both verified blanks and zero-byte text files
+            # skipped from metadata alone. Only the latter need a download.
+            if self._without_text() > skipped or (empty is not None and empty.read() == b""):
+                return
             raise ValueError("no_readable_items")
 
     def _listed_change(self, doc, known, seen):
@@ -410,6 +437,6 @@ class Dropbox(CheckpointedFiles[Settings, Scope], FileScan[Settings, Scope]):
         with self._session(client(settings.api_endpoint, headers)) as api:
             for folder, item in self._files(api):
                 doc = _document(api, folder, item, read)
-                if self._resuming and not self._accepted and self._unchanged(doc, self._resuming):
-                    self._accepted = True
+                if self._on_file and not self._accepted:
+                    self._on_file(doc)
                 yield doc
