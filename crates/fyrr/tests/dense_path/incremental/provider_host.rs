@@ -3,6 +3,176 @@
 //! it reads, and the batches it prepares.
 use super::*;
 
+fn linear_fixture() -> (synthetic::Server, PathBuf, FixtureRoot) {
+    let api = synthetic::Server::start("test_linear.py");
+    let (worker, root) = setup_sized(Backend::Local, 0);
+    let mut config = std::fs::read_to_string(&worker).unwrap();
+    config.push_str(&format!(
+        "\n[[sources]]\nid='linear'\ntype='linear'\n{}\n[sources.settings]\n\
+         api_key={{env='FYRR_LINEAR_TEST'}}\napi_endpoint='{}'\n\
+         [[sources.settings.profiles]]\nuser_id='alice'\napi_key={{env='FYRR_LINEAR_USER'}}\n\
+         [sources.scope]\nteam_ids=['ENG']\n",
+        synthetic::SYNC,
+        api.endpoint
+    ));
+    std::fs::write(&worker, config).unwrap();
+    command(&worker, &["writer", "namespace", "create"]);
+    (api, worker, root)
+}
+
+fn linear_sync(worker: &Path, kind: &str) -> Command {
+    let mut command = worker_command(worker);
+    command
+        .env("FYRR_LINEAR_TEST", "synthetic")
+        .env("FYRR_LINEAR_USER", "personal")
+        .args(["writer", "sync", "linear", "--kind", kind]);
+    command
+}
+
+fn park_linear(
+    api: &synthetic::Server,
+    worker: &Path,
+    kind: &str,
+    count: usize,
+) -> std::process::Child {
+    api.call("hold", json!({}));
+    let mut scan = linear_sync(worker, kind)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_until(
+        "Linear team lookup",
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_millis(25),
+        || {
+            assert!(scan.try_wait().unwrap().is_none());
+            (api.call("parked", json!({})) == count)
+                .then_some(())
+                .ok_or("running")
+        },
+    );
+    scan
+}
+
+fn reads_linear_issue(worker: &Path) -> bool {
+    let issue = "linear:issue:44444444-4444-4444-8444-444444444444";
+    let request = json!({"source_id": "linear", "root_id": issue});
+    let result = mcp::Mcp::open(worker).call("fetch", request);
+    !mcp::body(result)["documents"]
+        .as_array()
+        .unwrap()
+        .is_empty()
+}
+
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_linear_rechecks_concurrent_first_reads_on_storage() {
+    let (api, worker, root) = linear_fixture();
+    let commit = committer_host(&worker, &root);
+    // Keep an unrelated publication so the reader can fetch even on an empty scan.
+    std::fs::write(root.join("sources/seed.txt"), "fixture document 0").unwrap();
+    worker_sync(&worker, &["allowed"]);
+    publish(&commit);
+    directory::link_account(&worker, "linear", "profile:linear:alice").await;
+    root.embedding.insert_both(
+        "ENG-8 Replacement",
+        root.embedding.vector("fixture document 0"),
+    );
+
+    let content = park_linear(&api, &worker, "content", 1);
+    let permissions = park_linear(&api, &worker, "permissions", 2);
+    synthetic::synced(&linear_sync(&worker, "members").output().unwrap());
+    publish(&commit);
+    api.call("reassign", json!({}));
+    api.call("release", json!({}));
+    let first = [content, permissions].map(|scan| scan.wait_with_output().unwrap());
+    publish(&commit);
+    let published = source_roots(&worker, "linear").await;
+    let retry = ["content", "permissions"].map(|kind| linear_sync(&worker, kind).output().unwrap());
+    publish(&commit);
+    assert!(!reads_linear_issue(&worker));
+    assert!(published.is_empty() && source_roots(&worker, "linear").await.is_empty());
+    for output in first.into_iter().chain(retry) {
+        let text = report(&output);
+        assert_eq!(output.status.code(), Some(1), "{text}");
+        assert!(text.contains("linear_team_ids_invalid"), "{text}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_linear_renews_rights_while_content_is_busy_on_storage() {
+    let (api, worker, root) = linear_fixture();
+    let commit = committer_host(&worker, &root);
+    root.embedding
+        .insert_both("ENG-8 Hledání", root.embedding.vector("fixture document 0"));
+    api.call("grant", json!({}));
+    let sync = |kind| linear_sync(&worker, kind).output().unwrap();
+    for kind in ["content", "permissions", "members"] {
+        synthetic::synced(&sync(kind));
+    }
+    publish(&commit);
+    directory::link_account(&worker, "linear", "profile:linear:alice").await;
+    assert!(reads_linear_issue(&worker));
+
+    // Add a key and park the content worker before it has saved the binding.
+    let config = std::fs::read_to_string(&worker).unwrap();
+    std::fs::write(&worker, config.replace("['ENG']", "['ENG','OPS']")).unwrap();
+    api.call("revoke", json!({}));
+    let content = park_linear(&api, &worker, "content", 1);
+    api.call("reassign", json!({}));
+    let conflict = sync("members");
+    api.call("reassign", json!({"enabled":false}));
+    let permissions = sync("permissions");
+    let killed = Command::new("pkill")
+        .args(["-KILL", "-P", &content.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    assert!(!content.wait_with_output().unwrap().status.success());
+    // The dead worker still owns its lease. Do not advance the clock.
+    let members = sync("members");
+    assert!(report(&conflict).contains("linear_team_ids_invalid"));
+    assert_eq!(api.call("reads", json!({})), 0);
+    synthetic::synced(&permissions);
+    synthetic::synced(&members);
+    publish(&commit);
+    assert!(!reads_linear_issue(&worker));
+
+    // A first listing can use the binding already durable on the busy cursor.
+    std::fs::write(&worker, config).unwrap();
+    synthetic::synced(&sync("reconcile"));
+}
+
+/// A team without issues has no document revision to pin its key. Each kind
+/// must consult the binding another kind saved before requesting issues.
+#[test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+fn incremental_linear_keeps_empty_team_bindings_across_kinds_on_storage() {
+    for (first, later) in [
+        ("reconcile", &["content"][..]),
+        ("content", &["reconcile", "permissions", "members"][..]),
+    ] {
+        let (api, worker, root) = linear_fixture();
+        let sync = |kind| linear_sync(&worker, kind).output().unwrap();
+        synthetic::synced(&sync(first));
+        publish(&committer_host(&worker, &root));
+        api.call("reassign", json!({}));
+        for kind in later {
+            let output = sync(kind);
+            let text = report(&output);
+            assert_eq!(
+                api.call("reads", json!({})),
+                0,
+                "{first} then {kind}: {text}"
+            );
+            assert_eq!(output.status.code(), Some(1), "{text}");
+            assert!(text.contains("linear_team_ids_invalid"), "{text}");
+        }
+    }
+}
+
 /// A non-content batch is a header with no rows and may be as large as the
 /// configured envelope: one members part (at most 256 users and groups) whose
 /// groups list a thousand members each is a header of over 2 MiB, which both

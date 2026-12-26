@@ -170,7 +170,7 @@ Publish the new namespace next to the old one, check it, then switch the readers
    - **With connectors**, read the sources and publish them:
 
      ```sh
-     fyrr --config fyrr-next.toml writer sync --full
+     fyrr --config fyrr-next.toml writer sync
      fyrr --config fyrr-next.toml writer commit
      ```
 

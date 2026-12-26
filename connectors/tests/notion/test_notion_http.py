@@ -203,6 +203,7 @@ def test_verified_personal_pages(
     assert plan["permission_revision"] == "fyrr:require-proof:v1"
     # Crossing the stabilization window does not change the rendered page.
     server.world.lead = timedelta(minutes=10)
+    remote.roots = ["https://workspace.notion.so/Plan-" + ident("root").replace("-", "")]
     assert not sync()
     assert grants() == {"plan": ("usr:" + principal,), "bonus": ()}
     assert [u.id for batch in remote.run("members", permissions="sync") for u in batch.users] == [
@@ -275,3 +276,42 @@ def test_verified_personal_pages(
     monkeypatch.setenv("FYRR_TEST_NOTION_TOKEN", "rotated")
     with pytest.raises(ApiError):
         grants()
+
+
+def test_page_links(server: FakeServer, remote: Index) -> None:
+    root = ident("root")
+    page_id = root.replace("-", "")
+    link = f"https://www.notion.so/workspace/Příručka-{page_id}?source=copy_link#{ident('block')}"
+    app = f"https://app.notion.com/p/Avocado-{page_id}?source=copy_link"
+    scope = {
+        "root_pages": [
+            link,
+            app,
+            f"https://app.notion.com/p/{page_id}",
+            f"https://docs.notion.site/{page_id.upper()}",
+            root,
+        ]
+    }
+    assert check_source("notion", remote.settings, scope) == {"t": "done", "count": 1}
+    assert len(server.world.requests) == 1
+    server.world.page("plan", "root", blocks=[block("paragraph", "Ship it.")])
+    remote.roots = [app]
+    assert remote.sync()["plan"]["root_id"] == ident("plan")
+    assert remote.listing() == ["plan", "root"]
+    for bad in (
+        f"https://app.notion.com.evil.example/p/{page_id}",
+        f"https://evil.notion.com/p/{page_id}",
+        f"https://notion.so.example/Secret-{page_id}",
+        f"https://user@notion.so/{page_id}",
+        f"https://notion.so/{page_id}/Secret-{page_id}",
+        f"https://notion.so/Secret-{page_id}x",
+        f"https://notion.so/Secret?p={page_id}",
+        f"https://notion.so/{page_id}?p={ident('plan')}",
+        f"https://notion.so/{'x' * 100000}",
+        "",
+    ):
+        assert check_source("notion", remote.settings, {"root_pages": [bad]}) == {
+            "t": "failed",
+            "cause": "other",
+            "code": "notion_id_invalid",
+        }

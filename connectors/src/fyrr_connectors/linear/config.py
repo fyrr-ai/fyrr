@@ -6,6 +6,7 @@ from .._profiles import Principal, profiles
 from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
+KEY = re.compile(r"[A-Z][A-Z0-9]{0,31}")
 
 
 class Profile(Principal):
@@ -29,10 +30,14 @@ class Settings(ConfigModel):
 
 
 class Scope(ConfigModel):
-    team_ids: list[str] = setting(description="Unique Linear team UUIDs", min_items=1, max_items=64)
+    team_ids: list[str] = setting(
+        description="Unique Linear team UUIDs or keys", min_items=1, max_items=64
+    )
 
     def __post_init__(self):
         if len(set(self.team_ids)) != len(self.team_ids) or not all(
-            UUID.fullmatch(team) for team in self.team_ids
+            UUID.fullmatch(team) or KEY.fullmatch(team) for team in self.team_ids
         ):
-            raise ConfigError("scope.team_ids", "must be unique lowercase dashed UUIDs")
+            raise ConfigError(
+                "scope.team_ids", "must be unique lowercase dashed UUIDs or uppercase team keys"
+            )

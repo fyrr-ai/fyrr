@@ -14,6 +14,11 @@
 
 ## Setup
 
+`fyrr writer check github` [checks the connection](../cli.md#check-a-source) and counts
+repositories after you add the source below (needs v0.3.0).
+On v0.2.1, [run `fyrr writer sync github --dry-run`](../cli.md#sync-sources).
+It can read the entire source. Neither command writes to the index.
+
 1. [Register a GitHub
    App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app)
    for fyrr alone, because everything that uses an App shares its request limit. Give it

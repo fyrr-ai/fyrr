@@ -14,6 +14,11 @@
 
 ## Setup
 
+`fyrr writer check slack` [checks the connection](../cli.md#check-a-source) and counts
+channels after you add the source below (needs v0.3.0).
+On v0.2.1, [run `fyrr writer sync slack --dry-run`](../cli.md#sync-sources).
+It can read the entire source. Neither command writes to the index.
+
 1. Create a Slack account for fyrr. Add it to every private channel that you want to
    index.
 2. Create an internal Slack app and give it exactly these **user** scopes:

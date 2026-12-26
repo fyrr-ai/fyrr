@@ -87,6 +87,7 @@ fn writer_error_wire_strings_and_admission_are_unchanged() {
         ("lease_epoch_overflow", false),
         ("lease_invalid", false),
         ("lease_lost", false),
+        ("linear_team_ids_invalid", false),
         ("membership_expansion_limit", false),
         ("membership_snapshot_invalid", false),
         ("permission_cursor_lost", false),

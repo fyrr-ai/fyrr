@@ -51,7 +51,7 @@ pub(crate) fn source_json(
     source: &SourceConfig,
     limits: Limits,
     full: bool,
-) -> String {
+) -> serde_json::Value {
     serde_json::json!({
         "source_id": source.id,
         "provider": source.provider,
@@ -68,7 +68,6 @@ pub(crate) fn source_json(
         },
         "full": full,
     })
-    .to_string()
 }
 
 /// A prepared sync's report of one source: what its worker sends and the
@@ -880,7 +879,7 @@ async fn sync_source(
         };
     };
     let mut spare = Some(host);
-    let source_json = source_json(config, source, limits, false);
+    let source_json = source_json(config, source, limits, false).to_string();
     let mut reports = Vec::with_capacity(kinds.len());
     for &kind in kinds {
         let mut checker = BatchChecker::new(&source.id, kind, limits, None);

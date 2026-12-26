@@ -207,6 +207,17 @@ impl Preparation<'_> {
             return Ok(not_due(kind, &state, state::next_due(source, kind, &state)));
         }
         preparation.backpressure(&pending, full)?;
+        // A killed worker may have announced a binding without confirming it.
+        // Our new lease fences it, so restore its last confirmed position.
+        if source.provider == "linear"
+            && let Some((old, _)) = state
+                .cursor
+                .as_deref()
+                .and_then(|c| c.split_once("|linear:"))
+        {
+            state.cursor = (!old.is_empty()).then(|| old.to_owned());
+            lease.write(state.clone()).await?;
+        }
         if full {
             state.cursor = None;
         }
@@ -344,7 +355,115 @@ struct Recovering {
     grants: std::collections::BTreeMap<String, fyrr_core::connector::ContainerGrant>,
 }
 
+fn linear_bindings(cursor: &str) -> impl Iterator<Item = (&str, &str)> {
+    cursor
+        .strip_prefix("linear:")
+        .into_iter()
+        .flat_map(|list| list.split(','))
+        .filter_map(|entry| entry.split_once(':'))
+}
+
 impl Preparation<'_> {
+    /// Only a new Linear key needs the other kinds' bindings. A team may
+    /// have no issues, so even the entire revision view cannot supply them.
+    async fn linear_cursors(&self, cursor: Option<&str>, full: bool) -> Result<Vec<String>> {
+        let mut saved = Vec::new();
+        // Without reader profiles there is nothing to resolve. A revocation
+        // still needs to retain this kind's binding, even on a cursor reset.
+        if self.kind.is_authorization()
+            && self
+                .source
+                .settings
+                .get("profiles")
+                .and_then(|v| v.as_array())
+                .is_none_or(Vec::is_empty)
+        {
+            saved.extend(self.lease.state().await?.cursor);
+            return Ok(saved);
+        }
+        let Some(teams) = self.source.scope.get("team_ids").and_then(|v| v.as_array()) else {
+            return Ok(saved);
+        };
+        // Validated scope entries are dashed UUIDs or uppercase keys.
+        let missing = teams.iter().filter_map(|v| v.as_str()).any(|team| {
+            !team.contains('-')
+                && !cursor
+                    .is_some_and(|c| c.contains(&fyrr_core::limits::digest(team.as_bytes())[7..]))
+        });
+        if !full && missing {
+            (saved, _) = self.linear_peers().await?;
+        }
+        Ok(saved)
+    }
+
+    /// The confirmed cursors and proposals are separate. A proposal alone
+    /// must never become evidence of team identity for a provider read.
+    async fn linear_peers(&self) -> Result<(Vec<String>, Vec<String>)> {
+        let mut saved = Vec::new();
+        let mut proposals = Vec::new();
+        for kind in SyncKind::ALL {
+            if kind != self.kind
+                && let Some(other) =
+                    crate::sync_lease::CursorLease::peek(self.config, &self.source.id, kind).await?
+                && let Some(mut cursor) = other.cursor
+            {
+                if let Some(at) = cursor.find("|linear:") {
+                    proposals.push(cursor.split_off(at + 1));
+                    cursor.truncate(at);
+                }
+                if !cursor.is_empty() {
+                    saved.push(cursor);
+                }
+            }
+        }
+        Ok((saved, proposals))
+    }
+
+    /// Announce a new binding under this kind's cursor lease before checking
+    /// the other kinds. Of two competing first reads, the later announcement
+    /// must see the earlier one or its confirmation. No envelope is prepared
+    /// until this succeeds. The two sets of up to 64 bindings fit in 16 KiB.
+    async fn confirm_linear(&self, end: &str) -> Result<()> {
+        let mut prior = self.lease.state().await?;
+        if prior.cursor.as_deref() == Some(end) {
+            return Ok(());
+        }
+        let mut proposal = prior.clone();
+        let old = prior.cursor.as_deref().unwrap_or_default();
+        proposal.cursor = Some(format!("{old}|{end}"));
+        self.lease.write(proposal).await?;
+        let check = self.linear_peers().await.and_then(|(saved, proposals)| {
+            let confirmed: Vec<_> = saved
+                .iter()
+                .map(String::as_str)
+                .chain([old])
+                .flat_map(linear_bindings)
+                .collect();
+            let pending: Vec<_> = proposals.iter().flat_map(|c| linear_bindings(c)).collect();
+            for (key, id) in linear_bindings(end) {
+                let conflicts = |&(k, team): &(&str, &str)| k == key && team != id;
+                // A proposal left by a dead worker cannot overrule an
+                // established binding or hold up its authorization reads.
+                if confirmed.iter().any(conflicts)
+                    || (!confirmed.contains(&(key, id)) && pending.iter().any(conflicts))
+                {
+                    return Err(WriterError::ProviderFailureCause(
+                        Some("linear_team_ids_invalid"),
+                        crate::ProviderReason::Other,
+                    ));
+                }
+            }
+            Ok(())
+        });
+        // Restore the old cursor on failure. Confirmation changes neither the
+        // envelope chain nor the timestamp of the last complete read.
+        if check.is_ok() {
+            prior.cursor = Some(end.to_owned());
+        }
+        self.lease.write(prior).await?;
+        check
+    }
+
     async fn read(
         &self,
         state: &mut CursorState,
@@ -388,7 +507,14 @@ impl Preparation<'_> {
             WriterError::ProviderFailureCause(Some(error.code()), crate::ProviderReason::Other)
         })?;
         let limits = crate::batch::Limits::for_source(self.config, self.source);
-        let source_json = crate::sync::source_json(self.config, self.source, limits, context.full);
+        let mut source = crate::sync::source_json(self.config, self.source, limits, context.full);
+        if self.source.provider == "linear" {
+            source["related_cursors"] = self
+                .linear_cursors(state.cursor.as_deref(), context.full)
+                .await?
+                .into();
+        }
+        let source_json = source.to_string();
         // shortcut: a members snapshot is held whole until the provider read
         // ends, as the commit holds it whole too.
         let mut held: Vec<ConnectorBatch> = Vec::new();
@@ -433,6 +559,9 @@ impl Preparation<'_> {
             policy,
             errors,
             async |mut batch, stats| {
+                if self.source.provider == "linear" && batch.cursor.end.starts_with("linear:") {
+                    self.confirm_linear(&batch.cursor.end).await?;
+                }
                 if let Some(stage) = &mut content {
                     // The checker made the changes of the rows; the batch goes on
                     // without them, as its header was.

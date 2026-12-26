@@ -1,22 +1,29 @@
 """Read each selected team's active issues through Linear's GraphQL API."""
 
+import hashlib
 import re
 from collections.abc import Iterator
+from dataclasses import dataclass, replace
 from datetime import datetime
+from itertools import chain
+from typing import Self
 
 from .. import _http
 from .._delegated import DelegatedSnapshot
 from .._http import entries
-from .._snapshot import Document
+from .._profiles import Principal
+from .._snapshot import MAX_KNOWN, Document
 from .._snapshot_http import client
-from .config import UUID, Scope, Settings
+from ..arrow import Upsert, document_changes
+from ..connector import ContentBatch, ListingBatch, PermissionBatch, PrincipalBatch
+from .config import KEY, UUID, Scope, Settings
 
 # Linear multiplies the cost of the nested connection by 50 issues. Keep
 # the newest 30 comments (including replies) within one GraphQL request.
 _QUERY = """
 query TeamIssues($team: String!, $after: String, $first: Int!) {
   team(id: $team) {
-    id
+    id%s
     issues(first: $first, after: $after, includeArchived: false, includeSubTeams: false) {
       nodes {
         id identifier title description url updatedAt
@@ -35,6 +42,15 @@ query TeamIssues($team: String!, $after: String, $first: Int!) {
       }
       pageInfo { hasNextPage endCursor }
     }
+  }
+}
+"""
+
+_TEAMS = """
+query Teams($keys: [String!]!, $after: String) {
+  teams(filter: {key: {in: $keys}}, first: 50, after: $after) {
+    nodes { id key }
+    pageInfo { hasNextPage endCursor }
   }
 }
 """
@@ -99,7 +115,18 @@ def _comments(connection, issue: str) -> Iterator[str]:
         yield f"{_author(comment)} ({date}): <{url}>\n{comment['body']}"
 
 
-def _issue(node, team: str) -> Document:
+@dataclass(frozen=True)
+class _Issue(Document):
+    binding: str
+
+    def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
+        change = super().upsert(readers, limit)
+        if not self.binding:
+            return change
+        return replace(change, source_revision=self.binding + change.source_revision)
+
+
+def _issue(node, team: str, binding: str) -> Document:
     if _field(node.get("team"), "id") != team:
         raise ValueError("linear_issue_team_mismatch")
     identity, url = _field(node, "id"), _field(node, "url")
@@ -115,7 +142,8 @@ def _issue(node, team: str) -> Document:
     # proofs. Comment changes need not advance the issue's updatedAt.
     parts = [node["description"]] if node["description"] else []
     parts.extend(_comments(node.get("comments"), identity))
-    return Document(
+    return _Issue(
+        binding=binding,
         root_id=f"linear:issue:{identity}",
         source_type="linear-issue",
         source_uri=url,
@@ -127,12 +155,22 @@ def _issue(node, team: str) -> Document:
     )
 
 
-def _page(response, team: str, seen: set[str], first: int):
+def _data(response, *, check=False):
     # A 200 can contain both partial data and GraphQL errors.
+    if check:
+        match response:
+            case {"errors": [{"extensions": {"code": "UNAUTHENTICATED"}}, *_]}:
+                raise _http.ApiError("http_failure", status=401)
+            case {"errors": [{"extensions": {"code": "FORBIDDEN"}}, *_]}:
+                raise _http.ApiError("http_failure", status=403)
     if not isinstance(response, dict) or response.get("errors", []) != []:
         raise ValueError("linear_graphql_error")
-    match response.get("data"):
-        case {"team": {"id": actual, "issues": {"nodes": raw, "pageInfo": info}}} if actual == team:
+    return response.get("data")
+
+
+def _page(connection, seen: set[str], first: int):
+    match connection:
+        case {"nodes": raw, "pageInfo": info}:
             nodes = entries(raw, ValueError("linear_page_invalid"))
         case _:
             raise ValueError("linear_page_invalid")
@@ -156,22 +194,140 @@ class Linear(DelegatedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
+    _resolved: dict[str, str] | None = None
+    _personal = False
+    _start: str | None = None
+    _checkpoint: str | None = None
+
+    def _teams(self, api, *, check=False) -> dict[str, str]:
+        scope = self.context.scope.team_ids
+        keys = [team for team in scope if KEY.fullmatch(team)]
+        if not keys:
+            return {}
+        if self._personal:
+            # Personal credentials may belong to another workspace with the same keys.
+            assert self._resolved is not None
+            return self._resolved
+        found: dict[str, str] = {}
+        seen: set[str] = set()
+        after = None
+        while True:
+            variables = {"keys": keys, "after": after}
+            response = api.post_read("/graphql", json={"query": _TEAMS, "variables": variables})
+            match _data(response, check=check):
+                case {"teams": connection}:
+                    nodes, after = _page(connection, seen, 50)
+                case _:
+                    raise ValueError("linear_page_invalid")
+            for node in nodes:
+                key, team = node.get("key"), node.get("id")
+                if key not in keys or not isinstance(team, str) or not UUID.fullmatch(team):
+                    raise ValueError("linear_page_invalid")
+                if key in found:
+                    raise ValueError("linear_team_ids_invalid")
+                found[key] = team
+            if after is None:
+                break
+            seen.add(after)
+        if (
+            len(found) != len(keys)
+            or len({found.get(t, t) for t in scope}) != len(scope)
+            or (self._resolved is not None and self._resolved != found)
+        ):
+            raise ValueError("linear_team_ids_invalid")
+        self._resolved = found
+        return found
+
+    def _delegate(self, profile: Principal) -> Self:
+        delegate = super()._delegate(profile)
+        delegate._resolved = self._resolved
+        delegate._personal = True
+        return delegate
+
+    def _upserts(self, known: dict[str, str], seen: set[str]) -> Iterator[Upsert]:
+        self._known = known
+        yield from super()._upserts(known, seen)
+
+    def _binding_cursors(self) -> Iterator[str]:
+        for cursor in (self._start, *self.context.related_cursors):
+            if cursor and cursor.startswith("linear:"):
+                yield cursor
+
+    def _bind(self, pinned: dict[str, str]) -> None:
+        # A first read may only have another kind's cursor. A full reset
+        # discards all cursors and needs an indexed revision for each key.
+        saved = []
+        for cursor in self._binding_cursors():
+            saved.extend(cursor.removeprefix("linear:").split(","))
+        verified = set()
+        for revision in chain(saved, getattr(self, "_known", {}).values()):
+            stamp, _, rest = revision.partition(":")
+            if stamp in pinned:
+                if rest.partition(":")[0] != pinned[stamp]:
+                    raise ValueError("linear_team_ids_invalid")
+                verified.add(stamp)
+        if self.context.full and verified != pinned.keys():
+            raise ValueError("linear_team_ids_invalid")
+        self._checkpoint = "linear:" + ",".join(
+            f"{key}:{team}" for key, team in sorted(pinned.items())
+        )
+
+    def content(self, cursor: str | None) -> Iterator[ContentBatch]:
+        self._start = cursor
+        for batch in super().content(cursor):
+            if self._checkpoint:
+                cursor = self._checkpoint
+                batch = replace(batch, cursor=cursor)
+            yield batch
+        # An initially empty team has no document revision to remember it by.
+        if self._checkpoint and self._checkpoint != cursor:
+            yield ContentBatch(changes=document_changes([]), cursor=self._checkpoint)
+
+    def permissions(self, cursor: str | None) -> Iterator[PermissionBatch]:
+        self._start = cursor
+        yield from super().permissions(cursor)
+
+    def members(self, cursor: str | None) -> Iterator[PrincipalBatch]:
+        self._start = cursor
+        yield from super().members(cursor)
+
+    def split_batches(self, kind, cursor, entries, make):
+        # Removing the last profile revokes access without listing teams.
+        # Keep the durable binding even though _bind did not run.
+        checkpoint = self._checkpoint
+        if not checkpoint and not self.context.settings.profiles:
+            checkpoint = next(self._binding_cursors(), None)
+
+        # Size non-content batches with the cursor that will actually be sent.
+        def bound(rows, part, last):
+            batch = make(rows, part, last)
+            return replace(batch, cursor=checkpoint) if checkpoint else batch
+
+        yield from super().split_batches(kind, cursor, entries, bound)
+
+    def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
+        self._start = cursor
+        if any(KEY.fullmatch(team) for team in self.context.scope.team_ids):
+            self._known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
+        yield from super().listing(cursor)
+
     def _check(self) -> Iterator[int]:
         settings = self.context.settings
         query = "query($team: String!) { team(id: $team) { id } }"
         with client(settings.api_endpoint, {"Authorization": settings.api_key.reveal()}) as api:
-            for count, team in enumerate(self.context.scope.team_ids, 1):
+            resolved = self._teams(api, check=True)
+            count = len(resolved)
+            if count:
+                yield count
+            for team in self.context.scope.team_ids:
+                if team in resolved:
+                    continue
                 response = api.post_read(
                     "/graphql", json={"query": query, "variables": {"team": team}}
                 )
-                match response:
-                    case {"errors": [{"extensions": {"code": "UNAUTHENTICATED"}}, *_]}:
-                        raise _http.ApiError("http_failure", status=401)
-                    case {"errors": [{"extensions": {"code": "FORBIDDEN"}}, *_]}:
-                        raise _http.ApiError("http_failure", status=403)
-                    case {"data": {"team": {"id": actual}}} if (
-                        actual == team and response.get("errors", []) == []
-                    ):
+                match _data(response, check=True):
+                    case {"team": {"id": actual}} if actual == team:
+                        count += 1
                         yield count
                     case _:
                         raise ValueError("linear_graphql_error")
@@ -179,7 +335,14 @@ class Linear(DelegatedSnapshot[Settings, Scope]):
     def documents(self) -> Iterator[Document]:
         settings = self.context.settings
         with client(settings.api_endpoint, {"Authorization": settings.api_key.reveal()}) as api:
-            for team in self.context.scope.team_ids:
+            resolved = self._teams(api)
+            stamps = {key: hashlib.sha256(key.encode()).hexdigest() for key in resolved}
+            if stamps and not self._personal:
+                self._bind({stamps[key]: team for key, team in resolved.items()})
+            for selected in self.context.scope.team_ids:
+                team = resolved.get(selected, selected)
+                binding = f"{stamps[selected]}:{team}:" if selected in resolved else ""
+                query = _QUERY % (" key" if binding else "")
                 seen: set[str] = set()
                 after = None
                 first = 50
@@ -187,16 +350,22 @@ class Linear(DelegatedSnapshot[Settings, Scope]):
                     variables = {"team": team, "after": after, "first": first}
                     try:
                         response = api.post_read(
-                            "/graphql", json={"query": _QUERY, "variables": variables}
+                            "/graphql", json={"query": query, "variables": variables}
                         )
                     except ValueError as exc:
                         if exc.args != ("response_limit",) or first == 1:
                             raise
                         first //= 2
                         continue
-                    nodes, after = _page(response, team, seen, first)
+                    match _data(response):
+                        case {"team": {"id": actual, "issues": issues} as result} if actual == team:
+                            if binding and result.get("key") != selected:
+                                raise ValueError("linear_team_ids_invalid")
+                            nodes, after = _page(issues, seen, first)
+                        case _:
+                            raise ValueError("linear_page_invalid")
                     for node in nodes:
-                        yield _issue(node, team)
+                        yield _issue(node, team, binding)
                     if after is None:
                         break
                     seen.add(after)
