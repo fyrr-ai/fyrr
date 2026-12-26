@@ -1,11 +1,14 @@
 """Microsoft Teams channel scans through the installed provider and a loopback Graph."""
 
-from urllib.parse import parse_qs, urlsplit
+import json
+from dataclasses import asdict, replace
+from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
 from fake_http import JsonHandler, Serving
 
-from fyrr_connectors import testkit
+from fyrr_connectors import runtime, testkit
+from fyrr_connectors.config import ConfigError
 
 TEAM = "c5016ea0-d0a7-42db-aa67-463aea143149"
 CHANNEL = "19:abc@thread.tacv2"
@@ -18,17 +21,18 @@ ROOT = f"teams:{TEAM}:{CHANNEL}"
 STAMP = "2026-03-01T10:00:00Z"
 
 
-def message(identity, parent=None):
+def message(identity, parent=None, channel=CHANNEL):
     return {
         "id": identity,
-        "channelIdentity": {"teamId": TEAM, "channelId": CHANNEL},
+        "channelIdentity": {"teamId": TEAM, "channelId": channel},
         "replyToId": parent,
         "messageType": "message",
         "deletedDateTime": None,
         "subject": None if parent else "Přehled",
         "body": {"contentType": "html", "content": "<p>修<b>正</b> &amp; 🦊</p>"},
+        "createdDateTime": STAMP,
         "lastModifiedDateTime": STAMP,
-        "webUrl": f"https://teams.microsoft.com/l/message/19%3Aabc%40thread.tacv2/{identity}",
+        "webUrl": f"https://teams.microsoft.com/l/message/{quote(channel, safe='')}/{identity}",
     }
 
 
@@ -37,7 +41,12 @@ def teams(monkeypatch):
     for token in ("primary", "alice", "bob"):
         monkeypatch.setenv("FYRR_TEAMS_" + token.upper(), token)
     view = {}
-    reply = {**message("81", "7"), "body": {"contentType": "text", "content": "<OK>"}}
+    reply = {
+        **message("81", "7"),
+        "body": {"contentType": "text", "content": "<OK>"},
+        "from": {"application": {"displayName": "Liška 🦊"}},
+        "lastModifiedDateTime": "2026-04-01T10:00:00Z",
+    }
 
     class Handler(JsonHandler):
         def do_GET(self):
@@ -82,40 +91,50 @@ def teams(monkeypatch):
                     return self.send_json(200, {"value": [], "truncated": True})
                 return self.send_json(200, {"value": [dict(member, userId=BOB, roles=["owner"])]})
             match url.path.removeprefix(PATH), parse_qs(url.query):
-                case "", {"$top": ["50"]}:
-                    items = [
-                        *([] if bob else [message("7")]),
-                        {**message("9"), "deletedDateTime": STAMP},
-                        {**message("10"), "messageType": "unknownFutureValue"},
-                        {**message("11"), "@odata.type": "#microsoft.graph.targetedChatMessage"},
-                    ]
-                case "/7/replies", {"$top": ["50"]}:
-                    items = [
+                case "", {"$top": ["50"], "$expand": ["replies"]}:
+                    post = dict(message("7"), **view["post"])
+                    post["from"] = {"user": {"displayName": "Jiří"}}
+                    post["replies@odata.nextLink"] = link.replace("?", "/7/replies?")
+                    post["replies"] = [
                         {**message("78", "7"), "messageType": "systemEventMessage"},
                         {**message("79", "7"), "deletedDateTime": STAMP},
                         {**message("80", "7"), "recipient": {}},
                         {**message("82", "7"), "policyViolation": {}},
+                        {**message("83", "7"), "from": {"user": None}},
+                    ]
+                    items = [
+                        *([] if bob else [post]),
+                        {**message("9"), "deletedDateTime": STAMP, "replies": [message("90", "9")]},
+                        {**message("10"), "messageType": "unknownFutureValue"},
+                        {**message("11"), "@odata.type": "#microsoft.graph.targetedChatMessage"},
                     ]
                 case "", {"$skiptoken": ["next+"]}:
-                    return self.send_json(200, {"value": [message("8")]})
+                    item = message("81", "8")
+                    if bob and not view.get("visible"):
+                        item["body"]["content"] = "redacted"
+                    return self.send_json(200, {"value": [dict(message("8"), replies=[item])]})
                 case "/7/replies", {"$skiptoken": ["next+"]}:
                     if state.get("denied"):
                         return self.send_json(403, {})
                     return self.send_json(200, {"value": [{**reply, **state.get("reply", {})}]})
-                case "/8/replies", {"$top": ["50"]}:
-                    item = message("81", "8")
-                    if bob:
-                        item["body"]["content"] = "redacted"
-                    return self.send_json(200, {"value": [item]})
                 case _:
                     return self.send_json(400, {})
             self.send_json(200, {"value": items, "@odata.nextLink": link})
 
     with Serving(Handler) as server:
 
-        def sync(kind, permissions="fixed", *, alice=None, **changes):
+        def sync(
+            kind,
+            permissions="fixed",
+            *,
+            alice=None,
+            post=None,
+            limits=testkit.DEFAULT_LIMITS,
+            **changes,
+        ):
             view.clear()
             view.update(alice or {})
+            view["post"] = post or {}
             reply.update(changes)
             return testkit.run_sync(
                 "teams",
@@ -129,6 +148,7 @@ def teams(monkeypatch):
                     ],
                 },
                 permissions=permissions,
+                limits=limits,
                 scope={"team_id": TEAM.upper(), "channel_id": CHANNEL},
                 readers=["grp:ops"],
             )
@@ -139,17 +159,27 @@ def teams(monkeypatch):
 def test_channel_posts_and_replies(teams):
     sync, _ = teams
     changes = sync("content").documents[0]["body"]["changes"]
-    roots = [f"{ROOT}:{suffix}" for suffix in ("7", "7:81", "8", "8:81")]
+    roots = [f"{ROOT}:{suffix}" for suffix in ("7", "8")]
     assert [row["root_id"] for row in changes] == roots
     assert all(row["readers"] == ["grp:ops"] for row in changes)
-    assert changes[0]["sections"][0]["text"] == "Přehled\n\n修正 & 🦊"
-    assert changes[1]["sections"][0]["text"] == "Teams message 81\n\n<OK>"
-    assert changes[1]["metadata"] == {
+    post, bot, deleted_account = changes[0]["sections"]
+    assert post["text"] == "Přehled\n\n修正 & 🦊"
+    assert bot["text"] == "<OK>"
+    for index, (section, author, identity) in enumerate(
+        [(post, "Jiří", "7"), (bot, "Liška 🦊", "81"), (deleted_account, "unknown", "83")]
+    ):
+        assert section["location"] == {
+            "kind": "message",
+            "label": f"{message(identity)['webUrl']} · {author} · {STAMP}",
+            "index": index,
+        }
+    assert "unknown" in changes[1]["sections"][0]["location"]["label"]
+    assert changes[0]["metadata"] == {
         "source_type": "teams-message",
-        "source_uri": message("81", "7")["webUrl"],
-        "title": "Teams message 81",
+        "source_uri": message("7")["webUrl"],
+        "title": "Přehled",
         "project": CHANNEL,
-        "updated_at": STAMP,
+        "updated_at": "2026-04-01T10:00:00Z",
         "labels": [],
     }
     listing = sync("reconcile").documents[-1]["body"]
@@ -178,7 +208,7 @@ def test_invalid_reply_aborts_listing(teams, changes, error):
 def test_teams_enabled_channel_members_only(teams):
     sync, prefix = teams
     a, b = "usr:" + prefix + ALICE, "usr:" + prefix + BOB
-    expected = {"7": [a], "7:81": [a], "8": [a, b], "8:81": [a]}
+    expected = {"7": [a], "8": [a]}
 
     def grants(**view):
         docs = sync("permissions", "sync", alice=view).documents[0]["body"]["documents"]
@@ -194,9 +224,8 @@ def test_teams_enabled_channel_members_only(teams):
         {"roles": ["Owner"]},
     ):
         assert grants(member=member) == expected, member
-    assert grants(reply={"subject": "changed"}) == {
-        k: v for k, v in expected.items() if k != "7:81"
-    }
+    assert grants(visible=True) == {"7": [a], "8": [a, b]}
+    assert grants(reply={"subject": "changed"}) == {"8": [a]}
     for view in (
         {"me": {"id": BOB}},
         {"me": {"accountEnabled": False}},
@@ -214,8 +243,155 @@ def test_teams_enabled_channel_members_only(teams):
         {"partial": True},
         {"denied": True},
     ):
-        assert grants(**view) == {"8": [b]}, view
-    users = sync("members", "sync", alice={"denied": True}).documents[0]["body"]["users"]
+        assert grants(**view, visible=True) == {"8": [b]}, view
+    users = sync("members", "sync", alice={"denied": True, "visible": True}).documents[0]["body"][
+        "users"
+    ]
     assert [(entry["id"], entry["active"]) for entry in users] == [(prefix + BOB, True)]
     changes = sync("content", "sync").documents[0]["body"]["changes"]
     assert all(not row["readers"] for row in changes)
+
+
+def test_whole_team(monkeypatch):
+    monkeypatch.setenv("FYRR_TEAMS_PRIMARY", "primary")
+    channels = [CHANNEL, "19:xyz@thread.tacv2"]
+    calls = []
+    broken = None
+
+    class Handler(JsonHandler):
+        def do_GET(self):
+            url = urlsplit(self.path)
+            calls.append(url.path)
+            if url.path == BASE.rsplit("/", 1)[0]:
+                if broken == "channels":
+                    return self.send_json(200, {"value": [], "partial": True})
+                return self.send_json(
+                    200,
+                    {
+                        "value": [
+                            *[dict(id=c, membershipType="standard") for c in channels],
+                            dict(id="19:p@thread.tacv2", membershipType="private"),
+                            dict(id="19:s@thread.tacv2", membershipType="shared"),
+                        ]
+                    },
+                )
+            channel = url.path.split("/")[-2]
+            if channel not in channels or parse_qs(url.query) != {
+                "$top": ["50"],
+                "$expand": ["replies"],
+            }:
+                return self.send_json(400, {})
+            posts = [dict(message(str(i), channel=channel), replies=[]) for i in range(50)]
+            if broken == "replies":
+                del posts[0]["replies"]
+            if broken == "short":
+                posts[0]["replies@odata.count"] = 1
+            if broken == "link":
+                posts[0]["replies@odata.nextLink"] = server.endpoint + PATH + "?x=y"
+            if broken == "messages":
+                return self.send_json(200, {"value": [], "truncated": True})
+            self.send_json(200, {"value": posts})
+
+    with Serving(Handler) as server:
+        source = dict(
+            source_id="teams",
+            provider="teams",
+            permissions="fixed",
+            readers=["grp:ops"],
+            scope={"team_id": TEAM},
+            limits=asdict(testkit.DEFAULT_LIMITS),
+            settings={
+                "api_endpoint": server.endpoint,
+                "access_token": {"env": "FYRR_TEAMS_PRIMARY"},
+            },
+        )
+        with pytest.raises(ConfigError, match=r'channel_id.*required with permissions = "sync"'):
+            runtime.open_connector(dict(source, permissions="sync"))
+
+        known = {}
+
+        def scan():
+            chunks = iter([list(known.items())])
+            connector = runtime.open_connector(
+                source, revision_view=(lambda roots: known, lambda: next(chunks, []))
+            )
+            for batch in connector.content(None):
+                assert len(batch.cursor.encode()) <= 16384
+                yield from batch.changes.to_pylist()
+
+        known.update((row["root_id"], row["source_revision"]) for row in scan())
+        assert len(known) == 100 and len(calls) == 3
+        calls.clear()
+        assert not list(scan()) and len(calls) == 3
+        channels[0] = "19:new@thread.tacv2"
+        for broken in ("channels", "messages", "replies", "short", "link"):
+            with pytest.raises(ValueError, match=r"graph_(response|next_link)_invalid"):
+                for row in scan():
+                    assert row["op"] != "delete", broken
+        broken = None
+        changes = list(scan())
+        assert {r["root_id"] for r in changes if r["op"] == "delete"} == {
+            f"{ROOT}:{i}" for i in range(50)
+        }
+        assert {r["root_id"] for r in changes if r["op"] == "upsert"} == {
+            f"teams:{TEAM}:{channels[0]}:{i}" for i in range(50)
+        }
+
+
+def test_thread_quarantine_and_deletion(teams):
+    sync, _ = teams
+    limits = replace(testkit.DEFAULT_LIMITS, document_max_bytes=72)
+    for size, quarantined in [(9, False), (10, True)]:
+        first, other = sync(
+            "content", limits=limits, body={"contentType": "text", "content": "🦊" * size}
+        ).documents[0]["body"]["changes"]
+        assert (first["sections"][0]["text"] == "\0") == quarantined
+        assert other["sections"][0]["text"] != "\0"
+    change = sync("content", deletedDateTime=STAMP).documents[0]["body"]["changes"][0]
+    assert len(change["sections"]) == 2 and change["metadata"]["updated_at"] == STAMP
+
+
+@pytest.mark.parametrize("kind", ["adaptive", "hero", "thumbnail"])
+def test_card_post(teams, kind):
+    card = {"title": "Rozvrh 🦊", "text": "明日"}
+    if kind == "adaptive":
+        card = {
+            "body": [
+                {
+                    "type": "Container",
+                    "items": [
+                        {"type": "TextBlock", "text": "Rozvrh 🦊"},
+                        {"type": "TextBlock", "text": "明日"},
+                    ],
+                }
+            ]
+        }
+    post = dict(
+        subject=None,
+        body={"contentType": "html", "content": '<attachment id="1"></attachment>'},
+        attachments=[
+            {"contentType": "application/vnd.microsoft.card." + kind, "content": json.dumps(card)}
+        ],
+    )
+    row = teams[0]("content", post=post).documents[0]["body"]["changes"][0]
+    assert row["metadata"]["title"] == "Rozvrh 🦊"
+    assert row["sections"][0]["text"] == "Rozvrh 🦊\n明日"
+
+
+if __name__ == "__main__":
+    # diff-vs-main reads the same post and reply with and without expansion.
+    import sys
+
+    class Graph(JsonHandler):
+        def do_GET(self):
+            path = urlsplit(self.path).path
+            reply = dict(message("81", "7"), lastModifiedDateTime="2026-04-01T10:00:00Z")
+            if path == PATH:
+                return self.send_json(200, {"value": [dict(message("7"), replies=[reply])]})
+            if path == PATH + "/7/replies":
+                return self.send_json(200, {"value": [reply]})
+            self.send_json(400, {})
+
+    with Serving(Graph) as server:
+        print(json.dumps({"endpoint": server.endpoint}), flush=True)
+        sys.stdin.read()

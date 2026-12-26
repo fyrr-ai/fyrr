@@ -68,18 +68,40 @@ use object_store::ObjectStoreExt;
 use std::sync::Arc;
 
 /// Extract only a provider's known permalink. The complete location still
-/// identifies the record, including the display name and time on Slack.
+/// identifies the record, including the display name and time.
 fn record_uri<'a>(
     provider: &str,
     change: &DocumentChange,
     section: &'a fyrr_core::connector::Section,
 ) -> Option<&'a str> {
     let location = section.location.as_ref()?;
-    if provider != "slack" || location.kind != "message" {
+    if location.kind != "message" {
         return None;
     }
     let (uri, _) = location.label.as_deref()?.split_once(" · ")?;
-    let (channel, _) = change.metadata.as_ref()?.source_uri.rsplit_once("/p")?;
+    let source = &change.metadata.as_ref()?.source_uri;
+    if provider == "teams" {
+        let path = source
+            .split('?')
+            .next()?
+            .strip_prefix("https://teams.microsoft.com/l/message/")?;
+        let (channel, _) = path.split_once('/')?;
+        let id = uri
+            .strip_prefix("https://teams.microsoft.com/l/message/")?
+            .strip_prefix(channel)?
+            .strip_prefix('/')?
+            .split('?')
+            .next()?;
+        return (!id.is_empty()
+            && id.bytes().all(|b| b.is_ascii_digit())
+            && !uri.contains(['#', '\\'])
+            && !uri.contains(char::is_whitespace))
+        .then_some(uri);
+    }
+    if provider != "slack" {
+        return None;
+    }
+    let (channel, _) = source.rsplit_once("/p")?;
     let stamp = uri.strip_prefix(channel)?.strip_prefix("/p")?;
     let url = reqwest::Url::parse(uri).ok()?;
     (url.scheme() == "https"

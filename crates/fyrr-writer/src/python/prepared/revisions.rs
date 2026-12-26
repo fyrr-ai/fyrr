@@ -377,6 +377,7 @@ async fn published_pages(
     dataset: &lance::Dataset,
     source: &str,
     access: bool,
+    provider: &str,
 ) -> Result<RevisionStream> {
     let mut scan = root_scan(
         dataset,
@@ -384,6 +385,11 @@ async fn published_pages(
         &["root_id", "source_revision"],
         RootSelection::PublishedFirst { access },
     )?;
+    // Every reply shares the post's revision. Read it with the first-record
+    // filter so a thread costs no extra fetch on an unchanged scan.
+    if provider == "teams" {
+        scan.materialization_style(lance::dataset::scanner::MaterializationStyle::AllEarly);
+    }
     scan.batch_size(256);
     Ok(scan
         .try_into_stream()
@@ -413,7 +419,7 @@ impl Preparation<'_> {
         let revision_paths = &pending.paths;
         let mut revision_batches: RevisionStream = if let Some(dataset) = dataset.clone() {
             let access = matches!(self.kind, SyncKind::Permissions | SyncKind::Members);
-            published_pages(&dataset, &self.source.id, access).await?
+            published_pages(&dataset, &self.source.id, access, &self.source.provider).await?
         } else {
             futures::stream::empty().boxed()
         };
@@ -517,7 +523,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(published_pages(&dataset, "s", false).await.is_err());
+        assert!(published_pages(&dataset, "s", false, "test").await.is_err());
         drop(dataset);
         let _ = std::fs::remove_dir_all(directory);
     }
@@ -980,7 +986,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let mut stream = published_pages(&dataset, "s", false).await.unwrap();
+            let mut stream = published_pages(&dataset, "s", false, "test").await.unwrap();
             let page = stream.next().await.unwrap();
             assert_eq!(
                 page.err(),

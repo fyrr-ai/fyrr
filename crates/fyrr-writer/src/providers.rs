@@ -321,6 +321,12 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
             source.provider.as_str(),
             "sharepoint" | "onedrive" | "teams" | "outlook" | "outlook-calendar"
         ) {
+            if source.provider == "teams" && sync && !source.scope.contains_key("channel_id") {
+                issues.push(Issue::error(
+                    at("scope.channel_id"),
+                    "required with permissions = \"sync\"",
+                ));
+            }
             let app = source.settings.contains_key("app");
             if app == source.settings.contains_key("access_token") {
                 issues.push(Issue::error(

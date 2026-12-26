@@ -731,6 +731,19 @@ mod providers {
                 "sources[0].scope.shared_with_me",
                 "works only with permissions = \"fixed\"",
             ),
+            (
+                r#"
+[[sources]]
+id = "x"
+type = "teams"
+permissions = "sync"
+intervals.permissions = "30m"
+settings.access_token = { env = "KEY" }
+scope.team_id = "c5016ea0-d0a7-42db-aa67-463aea143149"
+"#.to_owned(),
+                "sources[0].scope.channel_id",
+                "required with permissions = \"sync\"",
+            ),
         ] {
             let path_file = sandbox.input("fyrr.toml", &config_with(&extra));
             let output = fyrr(&["--config", &config_arg(&path_file), "config", "check", "--no-env"], false);

@@ -1,7 +1,10 @@
 """Microsoft Teams channel posts and replies."""
 
+import hashlib
+import json
 import re
 from collections.abc import Iterator
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from typing import Self
 from urllib.parse import unquote, urlsplit
@@ -11,20 +14,66 @@ from .._graph_access import GraphSnapshot
 from .._html import text
 from .._profiles import Principal
 from .._snapshot import Document
+from ..arrow import Location, Section, Upsert
+from ..config import ConfigError
+from ..local_files import _fit
+from ..validate import MAX_METADATA_VALUE_BYTES
 from .config import Scope, Settings
 
 
 def _timestamp(value: str) -> datetime:
     try:
         stamp = datetime.fromisoformat(value)
-    except ValueError:
+    except (TypeError, ValueError):
         raise ValueError("teams_timestamp_invalid") from None
     if stamp.tzinfo is None:
         raise ValueError("teams_timestamp_invalid")
     return stamp
 
 
-def _message(item: dict, scope: Scope, parent: str | None = None) -> Document | None:
+def _card_text(node) -> Iterator[str]:
+    if isinstance(node, list):
+        for item in node:
+            yield from _card_text(item)
+    elif isinstance(node, dict):
+        for key, value in node.items():
+            if key in ("title", "subtitle", "text", "summary", "name", "value") and isinstance(
+                value, str
+            ):
+                yield value
+            elif key in ("body", "items", "columns", "facts", "inlines", "sections"):
+                yield from _card_text(value)
+            elif key in ("actions", "buttons") and isinstance(value, list):
+                for action in value:
+                    if isinstance(action, dict) and isinstance(action.get("title"), str):
+                        yield action["title"]
+
+
+def _cards(item: dict) -> Iterator[str]:
+    attachments = item.get("attachments", [])
+    if not isinstance(attachments, list):
+        yield "\0"
+        return
+    for attachment in attachments:
+        match attachment:
+            case {"contentType": str(kind), "content": str(content)} if kind.startswith(
+                "application/vnd.microsoft.card."
+            ):
+                try:
+                    yield from _card_text(json.loads(content))
+                except (ValueError, RecursionError):
+                    yield "\0"
+
+
+@dataclass(frozen=True)
+class _Message:
+    created: datetime
+    modified: datetime
+    label: str
+    body: str
+
+
+def _message(item: dict, scope: Scope, parent: str | None = None) -> _Message | None:
     match item:
         case {
             "id": str(identity),
@@ -61,21 +110,92 @@ def _message(item: dict, scope: Scope, parent: str | None = None) -> Document | 
             pass
         case _:
             raise ValueError("teams_message_invalid")
-    if unquote(urlsplit(url).path) != f"/l/message/{channel}/{identity}":
+    if (
+        unquote(urlsplit(url).path) != f"/l/message/{channel}/{identity}"
+        or any(c.isspace() or not c.isprintable() for c in url)
+        or "#" in url
+        or "\\" in url
+    ):
         raise ValueError("teams_scope_mismatch")
     subject = item.get("subject")
     if not isinstance(subject, str | None):
         raise ValueError("teams_message_invalid")
-    # Graph only guarantees reply IDs are unique within their parent thread.
-    key = f"{parent}:{identity}" if parent else identity
-    return Document(
-        root_id=f"teams:{team}:{channel}:{key}",
+    match item.get("from"):
+        case {"user": {"displayName": str(name)}} | {"application": {"displayName": str(name)}}:
+            author = _fit(name, 256)
+        case _:
+            author = None
+    created = item.get("createdDateTime", modified)
+    body = text(body) if format_ == "html" else body
+    body = "\n".join(filter(None, [body, *_cards(item)]))
+    if subject and subject.strip():
+        body = subject.strip() + ("\n\n" + body if body else "")
+    label = f"{url} · {author or 'unknown'} · {created}"
+    body = body.encode("utf-8", "replace").decode() if body.strip() else label
+    return _Message(_timestamp(created), _timestamp(modified), label, body)
+
+
+@dataclass(frozen=True)
+class _Thread(Document):
+    sections: list[Section]
+
+    def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
+        change = super().upsert(readers, limit)
+        digest = hashlib.sha256(change.source_revision.encode())
+        for section in self.sections:
+            digest.update(json.dumps(asdict(section)).encode())
+        return replace(change, sections=self.sections, source_revision=digest.hexdigest())
+
+
+def _thread(api, path, scope: Scope, post: dict, limit: int) -> _Thread | None:
+    first = _message(post, scope)
+    if first is None:
+        return None
+    parent = post["id"]
+    page = {"value": post.get("replies")}
+    for key in ("@odata.nextLink", "@odata.count", "@odata.deltaLink"):
+        if "replies" + key in post:
+            page[key] = post["replies" + key]
+    messages = [first]
+    modified = first.modified
+    size = len(first.body.encode())
+    seen = set()
+    for reply in pages(api, f"{path}/{parent}/replies", first=page):
+        message = _message(reply, scope, parent)
+        if reply["id"] in seen:
+            raise ValueError("teams_message_invalid")
+        seen.add(reply["id"])
+        if message:
+            modified = max(modified, message.modified)
+            size += len(message.body.encode())
+            if size <= limit:
+                messages.append(message)
+    messages[1:] = sorted(messages[1:], key=lambda m: (m.created, m.label))
+    sections = []
+    for index, message in enumerate(messages):
+        if (
+            size > limit
+            or "\0" in message.body
+            or len(message.label.encode()) > MAX_METADATA_VALUE_BYTES
+        ):
+            sections = [Section(text="\0")]
+            break
+        sections.append(
+            Section(
+                text=message.body,
+                location=Location(kind="message", label=message.label, index=index),
+            )
+        )
+    channel = scope.channel_id
+    return _Thread(
+        root_id=f"teams:{scope.team_id.lower()}:{channel}:{parent}",
         source_type="teams-message",
-        source_uri=url,
-        title=(subject or "").strip() or f"Teams message {identity}",
-        text=text(body) if format_ == "html" else body,
+        source_uri=post["webUrl"],
+        title=first.body.strip().partition("\n")[0] or f"Teams message {parent}",
+        text="",
+        sections=sections,
         project=channel,
-        updated_at=_timestamp(modified),
+        updated_at=modified,
     )
 
 
@@ -93,28 +213,46 @@ class Teams(GraphSnapshot[Scope]):
     Settings = Settings
     Scope = Scope
 
-    def _channel(self) -> str:
+    def __init__(self, context):
+        super().__init__(context)
+        if context.scope.channel_id is None and context.permissions != "fixed":
+            raise ConfigError("scope.channel_id", 'required with permissions = "sync"')
+
+    def _channels(self, api, path: str):
         scope = self.context.scope
-        return f"/v1.0/teams/{scope.team_id.lower()}/channels/{scope.channel_id}"
+        if scope.channel_id is not None:
+            yield scope
+            return
+        seen = set()
+        for item in pages(api, path, params={"$select": "id,membershipType"}):
+            channel = item.get("id")
+            kind = item.get("membershipType")
+            if (
+                not isinstance(channel, str)
+                or not channel
+                or channel in seen
+                or kind not in ("standard", "private", "shared")
+            ):
+                raise ValueError("teams_channel_invalid")
+            seen.add(channel)
+            if kind == "standard":
+                yield Scope.parse({"team_id": scope.team_id, "channel_id": channel})
 
     def documents(self) -> Iterator[Document]:
-        scope = self.context.scope
-        path = self._channel() + "/messages"
+        base = f"/v1.0/teams/{self.context.scope.team_id.lower()}/channels"
         with self._client() as api:
-            for post in pages(api, path, params={"$top": "50"}):
-                document = _message(post, scope)
-                if document is None:
-                    continue
-                yield document
-                parent = post["id"]
-                replies = f"{path}/{parent}/replies"
-                for reply in pages(api, replies, params={"$top": "50"}):
-                    if response := _message(reply, scope, parent):
-                        yield response
+            for scope in self._channels(api, base):
+                path = f"{base}/{scope.channel_id}/messages"
+                for post in pages(api, path, params={"$top": "50", "$expand": "replies"}):
+                    if thread := _thread(
+                        api, path, scope, post, self.context.limits.document_max_bytes
+                    ):
+                        yield thread
 
     def _delegate(self, profile: Principal) -> Self:
         delegate = super()._delegate(profile)
-        path = self._channel()
+        scope = self.context.scope
+        path = f"/v1.0/teams/{scope.team_id.lower()}/channels/{scope.channel_id}"
         with delegate._client() as api:
             # An enabled account can still be a guest in the hosting tenant.
             me = api.get("/v1.0/me", params={"$select": "id,userType"})

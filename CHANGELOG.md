@@ -9,6 +9,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Upgrading
 
+- Upgrading from 0.2.x to v0.3.0 reads and embeds every [Microsoft Teams](docs/connectors/teams.md) source again once. Each thread becomes one document. With fixed readers, one source can now read all standard channels of a team.
 - **Before upgrading to v0.3.0**, raise or remove [`retention_days`](docs/configuration.md#how-retention_days-works) on all writers to keep older documents. The first complete listing and commit after the upgrade remove documents older than the limit from search, even if they have not changed.
 
 ### Breaking

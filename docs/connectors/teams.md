@@ -2,13 +2,13 @@
 
 > **In short**
 >
-> - **Reads** the posts and replies of one Teams channel.
-> - **Leaves out** chats, system messages, attachments, images and reactions.
+> - **Reads** posts and replies in one channel or all standard channels of a team (needs v0.3.0).
+> - **Leaves out** chats, system messages, files, images and reactions.
 > - **Needs** a Microsoft Graph token or [automatic renewal](#automatic-renewal-needs-v030).
 > - **Rights with `sync`** come from
 >   [reader profiles with Microsoft accounts](access.md#microsoft-accounts).
-> - **Tested** only against an imitation of the service, so start with test data
->   ([what this means](README.md#all-connectors)).
+> - **Tested** against a simulation only. We have not checked a real tenant.
+>   [Start with test data](README.md#all-connectors).
 
 ## Setup
 
@@ -20,8 +20,8 @@
      Get the token in the tenant that owns the channel.
    - **For an account:** use a work or school account that can open the channel, with the
      delegated permission `ChannelMessage.Read.All`.
-2. Find the team's ID and the channel's ID in Graph. Write the channel's ID with a plain `:`
-   and `@`, not `%3A` and `%40`.
+2. Find the team's ID in Graph. For one channel, find its ID too. Write the channel ID
+   with a plain `:` and `@`, not `%3A` and `%40`.
 3. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
@@ -43,6 +43,18 @@ channel_id = "19:abc@thread.tacv2"
 - With `fixed`, check a private or shared channel first: everybody in `readers` finds its
   whole history.
 - Replace a pasted token before it expires and restart the writer.
+
+### Read a whole team (needs v0.3.0)
+
+With `permissions = "fixed"`, omit `channel_id` to read all standard channels.
+Everyone in `readers` can search their full history. The next sync picks up new
+channels and removes the documents of deleted channels after two complete scans.
+Private and shared channels stay out. Set `channel_id` to read one of those
+channels or to use `permissions = "sync"`.
+
+To [list channels](https://learn.microsoft.com/en-us/graph/api/channel-list),
+an app needs `ChannelSettings.Read.Group` alongside `ChannelMessage.Read.Group`.
+An account needs `Channel.ReadBasic.All` alongside `ChannelMessage.Read.All`.
 
 ### How often to check for changes
 
@@ -75,23 +87,27 @@ Check any additional protected API approval requirements before deployment.
 
 ## Documents
 
-Each post and each reply is one document. A post has the ID
-`teams:<team-id>:<channel-id>:<post-id>`; a reply adds `:<reply-id>`. The document holds the
-subject, or `Teams message <id>`, and the text.
+In v0.3.0 a post and its replies form one document with the ID
+`teams:<team-id>:<channel-id>:<post-id>`. Each message has its own section with
+the author's name (or `unknown`), time, text and a link back to Teams.
+You can search the text of Adaptive, Hero and Thumbnail cards.
 
 | Field | Value |
 | --- | --- |
 | `source_type` | `teams-message` |
 | `project` | The channel ID |
-| `updated_at` | When the message last changed |
+| `updated_at` | The most recent change to a message in the thread |
 
-Deleted messages are removed, and so are messages that a policy blocked. When a post is
-removed, its replies are removed too.
+`retention_days` applies to the whole thread. A recent reply keeps the original
+post searchable. Deleted and policy-blocked messages disappear. Removing the
+post removes the thread. If a replacement goes into quarantine, the previous
+thread leaves search too.
 
 ## Limits
 
-Each post takes at least one request for its replies, even when it has none, and one scan may
-make 10,000. Choose channels with fewer than about 9,000 posts.
+In v0.3.0 [one request](https://learn.microsoft.com/en-us/graph/api/channel-list-messages)
+reads up to 50 posts with replies. Long threads can take additional requests.
+One scan can make 10,000 requests across all channels.
 
 ## Synchronized access
 
@@ -106,6 +122,7 @@ user_id = "44444444-4444-4444-8444-444444444444"
 access_token = { env = "FYRR_GRAPH_ALICE" }
 ```
 
+Each person must see the same thread as the indexing account, including all its replies.
 Only direct members and owners of the channel, from the tenant that owns it, can read. Being
 in the team is not enough for a private or shared channel. These people find nothing, not even
 recent posts:

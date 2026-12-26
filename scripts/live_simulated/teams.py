@@ -3,7 +3,6 @@
 https://learn.microsoft.com/en-us/graph/api/channel-get
 https://learn.microsoft.com/en-us/graph/api/channel-list-allmembers
 https://learn.microsoft.com/en-us/graph/api/channel-list-messages
-https://learn.microsoft.com/en-us/graph/api/chatmessage-list-replies
 """
 
 from urllib.parse import quote
@@ -61,17 +60,13 @@ def fixture(work, marker):
         "email": "alice@example.com",
         "tenantId": TENANT,
     }
-    page = {"$top": "50"}
+    thread = dict(_message(post, marker), replies=[_message(reply, "Thanks", post)])
     return graph(
         {"team_id": TEAM, "channel_id": CHANNEL},
         {
             base: ({"$select": "id,tenantId,membershipType"}, channel),
             base + "/allMembers": ({}, {"@odata.count": 1, "value": [member]}),
-            base + "/messages": (page, {"@odata.count": 1, "value": [_message(post, marker)]}),
-            f"{base}/messages/{post}/replies": (
-                page,
-                {"@odata.count": 1, "value": [_message(reply, "Thanks", post)]},
-            ),
+            base + "/messages": ({"$top": "50", "$expand": "replies"}, {"value": [thread]}),
         },
         denied=(403, "Forbidden"),
     )
