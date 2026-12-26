@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from documents import pdf, word
 from fake_http import JsonHandler, Serving, WorldAdapter
-from file_scans import check_content, check_quarantine, only_quarantined, scan
+from file_scans import check_blank_retry, check_content, check_quarantine, only_quarantined, scan
 
 from fyrr_connectors import _http, _snapshot, testkit
 from fyrr_connectors.config import ConfigError
@@ -276,6 +276,18 @@ def test_changed_objects(gcs, monkeypatch):
         2,
         edit,
         lambda: item.update(name="docs/新 name.md"),
+    )
+
+
+def test_repeated_blank_confirmation(gcs):
+    _, item, page, media, _, _, settings = gcs
+    page["items"] = [dict(item, name="docs/a.txt"), item]
+    known = {}
+    check_blank_retry(
+        lambda **kw: scan("gcs", settings, SCOPE, known, **kw),
+        known,
+        lambda: media.update(status=200, data=b" " * len(BODY)),
+        lambda: media.update(status=423),
     )
 
 
@@ -594,6 +606,15 @@ def test_reader_generations(monkeypatch, subtests):
         assert len(calls) == 10 + 6
         assert sum(p.startswith(DOWNLOAD) for p in calls) == 6
         assert [user.id for user in run("members").users] == ["profile:docs:alice"]
+        # One list and one download per account. The primary probe after
+        # Bob's failure also verifies the bytes matched by Alice.
+        with monkeypatch.context() as patch:
+            patch.setattr(_http, "MAX_PAGES", 2)
+            patch.setitem(settings, "profiles", [profiles[1], profiles[0]])
+            patch.setitem(failures, "bob", 401)
+            calls.clear()
+            assert run(related_cursors=["a" * 32 + ":*"]).documents == [grant]
+            assert sum(p.startswith(DOWNLOAD) for p in calls) == 2 * 3
         pending = ["a" * 32 + ":" + change["source_revision"].partition(":")[2]]
         failures["primary"] = 423
         for cursors in (pending, ["verify-all-files"]):

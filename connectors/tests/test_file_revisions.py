@@ -5,7 +5,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fake_http import KeepAliveHandler, Serving
-from file_scans import scan
+from file_scans import check_blank_retry, scan
 from test_box import FILE as BOX
 from test_dropbox import DOWNLOAD, FOLDER, LIST, file, metadata
 from test_sharepoint import DRIVE, DRIVES, ITEM, LIBRARY, SITE, SITE_PATH, URL, USERS, library_files
@@ -281,6 +281,18 @@ def test_access_rechecks_pending_downloads(folder, monkeypatch):
     denied.clear()
     assert grants() == [True, True, True]
     assert [calls.count(("download", str(i))) for i in (1, 2, 3)] == [4, 4, 2]
+
+
+@pytest.mark.parametrize("folder", ["dropbox", "onedrive", "sharepoint"], indirect=True)
+def test_repeated_blank_confirmation(folder):
+    _, populate, source, known, _, denied = folder
+    populate(2)
+
+    def blank():
+        denied.clear()
+        populate(2, blank=[1])
+
+    check_blank_retry(source, known, blank, lambda: denied.add(("1", 423)))
 
 
 @pytest.mark.parametrize("folder", ["dropbox", "onedrive", "sharepoint"], indirect=True)

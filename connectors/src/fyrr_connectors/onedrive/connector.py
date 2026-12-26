@@ -331,15 +331,14 @@ class GraphFiles(
             self._failure = error.with_traceback(None)
             change = self._document_change(replace(doc, read=lambda: None))
             retry = True
-        if pending:
-            self._retry.discard(stamp)
-            self._failed.pop(stamp, None)
         if change is None:
             self._accepted = True
             seen.remove(root)
-            if stamp and not self.context.full:
-                known[root] = ""
+            # Keep the retry active for the confirmation walk.
             return None
+        if pending:
+            self._retry.discard(stamp)
+            self._failed.pop(stamp, None)
         if change.sections[0].text == "\0":
             if isinstance(doc, BlockedFile):
                 self._failure = doc.error
@@ -422,6 +421,8 @@ class GraphFiles(
         # and before the primary session closes. Legacy reads already ran.
         if self._primary_reads and root in self._primary_reads and root not in self._verified:
             self._verified.add(root)
+            if self._verify_files:
+                return
             read = self._primary_reads[root]
 
             def check(exc_type, *_):

@@ -135,8 +135,10 @@ class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
             try:
                 visible = self._visible(profile, current)
             except _CheckPrimary as probe:
-                # A primary failure must escape the personal error handlers.
-                probe.read()
+                # Lazy verification combines this probe with any matching
+                # profile after the scans, outside the personal error handlers.
+                if not self._verify_files:
+                    probe.read()
                 continue
             except ValueError as error:
                 if str(error) in self._scan_failures:
@@ -183,8 +185,17 @@ class FileProfiles(DelegatedSnapshot[SettingsT, ScopeT]):
                 grants = super().access()
                 if self._verify_files:
                     batcher = ContentBatcher(self.context.limits)
-                    for root in grants.keys() & self._verify_files.keys():
-                        change = self._retry_revision(self._verify_files[root])
+                    for root in (grants.keys() | self._verified) & self._verify_files.keys():
+                        doc = self._verify_files[root]
+                        if root not in grants:
+                            doc.read()
+                            continue
+                        # A shared failure must still stop the pass.
+                        change = (
+                            self._document_change(doc)
+                            if root in self._verified
+                            else self._retry_revision(doc)
+                        )
                         if (
                             change is None
                             or change.source_revision != grants[root].revision

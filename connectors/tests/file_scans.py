@@ -118,3 +118,27 @@ def check_quarantine(provider, settings, scope, calls, expected, recover, deny):
     recover()
     assert sync() == [unsafe] and len(calls) == len(expected) - 2
     assert sync() == [unsafe] and len(calls) == len(expected) - 3
+
+
+def check_blank_retry(source, known, blank, lock):
+    for batch in source().content(None):
+        known.update((r["root_id"], r["source_revision"]) for r in batch.changes.to_pylist())
+    assert len(known) == 2
+    cursor = None
+
+    def walks():
+        yield from documents()
+        lock()
+
+    # Each first walk finds blank text. Both confirmations fail to read it.
+    for full in (True, False):
+        blank()
+        reader = source(full=full)
+        documents = reader.documents
+        reader.documents = walks
+        for batch in reader.content(cursor):
+            assert not batch.changes.num_rows
+            cursor = batch.cursor
+    blank()
+    [removed] = [r for b in source().content(cursor) for r in b.changes.to_pylist()]
+    assert removed["op"] == "delete" and removed["root_id"] in known

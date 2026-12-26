@@ -34,6 +34,7 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
         self._overflow = next((s for s in stamps if s in ("*", "dbx:*")), "")
         self._retry = {s for s in stamps if re.fullmatch(r"(?:dbx:)?[0-9a-f]{64}", s)}
         self._failed: dict[str, None] = {}
+        self._blank_retries: set[str] = set()
 
     def _retry_list(self, *, complete: bool = False) -> str:
         # Keep new failures in scan order. Earlier retries can still succeed
@@ -100,6 +101,7 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
         failure: Exception | None = None
         batcher = ContentBatcher(self.context.limits)
         retries: set[str] = getattr(self, "_retry", set())
+        blanks: set[str] = getattr(self, "_blank_retries", set())
         errors: tuple[type[Exception], ...] = (ValueError, *self._item_errors)
         for doc in self._scan(seen):
             assert isinstance(doc, File)
@@ -109,8 +111,10 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
             if indexed_only and (readable or not known) and doc.root_id not in known:
                 continue
             stamp = known[doc.root_id].partition(":")[2] if self._unchanged(doc, known) else ""
-            if stamp and (
-                listing or self._defer or (not self.context.full and stamp not in retries)
+            if (
+                stamp
+                and stamp not in blanks
+                and (listing or self._defer or (not self.context.full and stamp not in retries))
             ):
                 # Deletion confirmation can find a file the first walk never tried.
                 if stamp in retries:
@@ -140,14 +144,14 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
                     raise
                 failure = error.with_traceback(None)
                 change = self._document_change(replace(doc, size=None))
-            retries.discard(stamp)
             if change is None:
                 readable = True
                 seen.remove(doc.root_id)
                 if stamp and not self.context.full:
-                    # The second walk must confirm blank text under the same stamp.
-                    known[doc.root_id] = ""
+                    # Confirm the blank without losing the published stamp.
+                    blanks.add(stamp)
                 continue
+            retries.discard(stamp)
             changed = known.get(doc.root_id) != change.source_revision
             if not readable or (stamp and changed):
                 accepted = change.sections[0].text != "\0"
