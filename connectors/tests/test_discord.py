@@ -179,6 +179,7 @@ def test_incomplete_listing_fails(discord, key, response, error):
         (404, b"not JSON"),
         (404, b'{"code":10008,"message":NaN}'),
         (404, b'{"code":10003,"code":10008}'),
+        (404, b'{"code":10008,"message":"\xed\xa0\x80"}'),
         (401, {}),
         (429, {}),
         (503, {"code": 10008}),

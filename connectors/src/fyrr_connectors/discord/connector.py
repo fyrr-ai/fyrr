@@ -247,7 +247,7 @@ class Discord(SyncedSnapshot[Settings, Scope]):
                 if response.status_code != 404:
                     raise error
                 data = json.loads(
-                    _http.read_body(response, 64 << 10, error),
+                    _http.read_body(response, 64 << 10, error).decode("utf-8"),
                     parse_constant=_reject_constant,
                     object_pairs_hook=_unique_keys,
                 )
