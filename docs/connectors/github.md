@@ -133,10 +133,16 @@ exclude = ["acme/sandbox", "acme/archive-*"]
 
 | What changed | When fyrr follows |
 | --- | --- |
-| A new or changed issue, pull request, comment or file | The next content sync |
+| A new issue, pull request or comment, an edit that advances `updated_at`, or a file change | The next content sync |
+| An assignee or issue type changes without advancing `updated_at` (needs v0.3.0) | The next content sync for issues in the one-hour overlap. Older issues update when the rotating refresh reaches them |
 | A deleted comment | Within about 12 hours, later in a large repository. GitHub does not report it, so the connector reads all conversations again in turn |
 | A deleted issue | The connector removes it when it reads it next. With `sync`, nobody finds it after the next permissions run |
 | A repository removed from the App's installation | The next complete listing, once a day by default |
+
+Each content sync looks back one hour before the previous sync started.
+When an issue type or assignee login is renamed, the connector rewrites
+each conversation that stores that filter value on its next read.
+Conversations indexed before v0.3.0 get these filters on their next edit.
 
 ### The first sync takes hours
 

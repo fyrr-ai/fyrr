@@ -651,6 +651,24 @@ def _remove(github, repo_id=1):
         collection.pop((repo_id, "issue", 1), None)
 
 
+def test_older_issue_filters_change_when_the_rotation_reaches_it(github, index):
+    issue = github.topic(assignees=[{"login": "a"}], type={"name": "Bug"})
+    github.topic(number=2)
+    github._tick += 120  # Both issues predate the first sync's one-hour overlap.
+    assert len(index.sync()) == 2
+
+    issue["assignees"][0]["login"] = "b"
+    issue["type"]["name"] = "Task"
+    github.requests.clear()
+    assert index.sync() == {}  # The rotation visits only the unchanged issue.
+    paths = {path for _, path, _ in github.requests}
+    assert REPO + "/issues/2" in paths and REPO + "/issues/1" not in paths
+    [updated] = index.sync().values()
+    assert updated["root_id"] == ISSUE.format(101, 1)
+    assert updated["attributes"] == ["type=Task", "assignee=b"]
+    assert updated["metadata"]["updated_at"] == issue["updated_at"].replace("+00:00", "Z")
+
+
 @pytest.mark.parametrize("change", ["edit", "delete", "move"])
 def test_a_refresh_due_reads_a_conversation_a_feed_read_earlier(github, index, change):
     def apply():
