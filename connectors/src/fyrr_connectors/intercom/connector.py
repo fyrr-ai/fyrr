@@ -55,7 +55,7 @@ def _article(row, scope: Scope, site: str, collection_url: str) -> Document | No
             or not _published(default)
             or ("help_center_audience" in default and default["help_center_audience"] != "everyone")
             or any(
-                key in default and default[key] != row.get(key)
+                key in default and row.get(key) is not None and default[key] != row[key]
                 for key in ("title", "body", "description", "url")
             )
         ):

@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 import requests
 from fake_http import JsonHandler, Serving
-from jsonschema import Draft7Validator, FormatChecker
+from jsonschema import Draft7Validator, FormatChecker, ValidationError, validators
 
 from fyrr_connectors import runtime, testkit
 from fyrr_connectors.config import ConfigError
@@ -159,7 +159,13 @@ def strict(schema):
     return result
 
 
-VALIDATOR = Draft7Validator(
+StrictValidator = validators.extend(
+    Draft7Validator,
+    type_checker=Draft7Validator.TYPE_CHECKER.redefine(
+        "integer", lambda _, value: type(value) is int
+    ),
+)
+VALIDATOR = StrictValidator(
     {"components": {"schemas": {k: strict(v) for k, v in SCHEMAS.items()}}},
     format_checker=FORMATS,
 )
@@ -220,6 +226,9 @@ def test_optional_fields(intercom, subtests, monkeypatch):
     )
     translations = article["translated_content"]
     translations["type"] = "article_translated_content"
+    translations["cs"].update(
+        {k: article[k] for k in SCHEMAS["article_content"]["properties"]}, type="article_content"
+    )
     data["tail"]["prev"] = "https://api.intercom.io/articles?page=1&per_page=50"
     error = data["error"]
     detail = error["errors"][0]
@@ -262,10 +271,6 @@ def test_optional_fields(intercom, subtests, monkeypatch):
         "url": "\0",
     }
     for name, obj in objects:
-        if name == "article_content":
-            # Repeat the default text only for the nested cases. A different
-            # top-level text would independently disqualify the article.
-            obj.update({k: article[k] for k in SCHEMAS[name]["properties"]}, type=name)
         fields = obj | data["tail"] if name == "pages_link" else obj
         for key, null in variants(name, fields):
             with subtests.test(schema=name, field=key, null=null), monkeypatch.context() as patch:
@@ -327,6 +332,8 @@ def test_simulated_answers(monkeypatch, tmp_path):
                 action()
             page = check("/articles?page=1&per_page=50", "article_list")
             assert page["data"][0]["help_center_audience"] == audience
+        with pytest.raises(ValidationError):
+            validate("article_list", {**page, "total_count": 1.0})
 
 
 def test_only_public_articles(intercom):
