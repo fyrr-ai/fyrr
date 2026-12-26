@@ -261,7 +261,7 @@ Each contract has a version `major.minor`:
 
 | Promised | Described by | Its version |
 | --- | --- | --- |
-| HTTP API | [`schemas/openapi.json`](../schemas/openapi.json) | `info.version`, 4.2 for the additional namespace format (needs v0.3.0) |
+| HTTP API | [`schemas/openapi.json`](../schemas/openapi.json) | `info.version`, 4.3 shared with the MCP tools (needs v0.3.0) |
 | MCP tools | [MCP tools](mcp-tools.md), `fixtures/mcp/tools-list.json` | `_meta["fyrr/schema_version"]` of each tool |
 | Configuration file | `schemas/config.schema.json` | `x-fyrr-schema-version` |
 | Command line | [CLI](cli.md) | None of its own |

@@ -229,6 +229,12 @@ pub(crate) fn format_list_filters(output: &ListFiltersOutput) -> String {
         format_filter_line("source_types", &output.source_types),
         format_filter_line("authors", &output.authors),
     ];
+    for (key, values) in &output.attributes {
+        lines.push(format_filter_line(&format!("attributes.{key}"), values));
+    }
+    if output.attributes_truncated {
+        lines.push("more attribute keys omitted".into());
+    }
     append_metadata_notices(&output.metadata, &mut lines);
     lines.join("\n")
 }
@@ -480,6 +486,8 @@ mod tests {
                 status: FilterStatus::TooMany,
                 values: Vec::new(),
             },
+            attributes: Default::default(),
+            attributes_truncated: false,
             authors: FilterValues {
                 status: FilterStatus::Values,
                 values: Vec::new(),

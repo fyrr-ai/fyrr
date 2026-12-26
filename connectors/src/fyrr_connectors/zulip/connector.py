@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
+from .._filters import attributes, name
 from .._html import text
 from .._snapshot import Document, Grant, SyncedSnapshot
 from .._snapshot_http import client
@@ -71,6 +72,7 @@ def _message(item, stream: int, origin: str, anchor: int) -> Document:
         title=topic.strip() or f"Zulip message {identity}",
         text=text(html),
         project=str(stream),
+        attributes=attributes(project_name=name(item, "display_recipient")),
         updated_at=stamp,
     )
 

@@ -51,7 +51,7 @@ class File(Document):
         # Keep the digest but discard the synthetic path and blob section. Only
         # materialize() has the file bytes to which the document limit applies.
         change = self._upsert(f"{FILE_FORMAT}:{self.text}", readers, limit)
-        return replace(change, sections=[Section(text="")])
+        return replace(change, sections=[Section(text="")], attributes=self.attributes)
 
     def materialize(self, change: Upsert, limit: int) -> Upsert | None:
         try:
@@ -85,7 +85,9 @@ def tree_path(entry: dict) -> str:
     return path
 
 
-def files(api, info: dict, project: str, scope: Scope, items) -> Iterator[File]:
+def files(
+    api, info: dict, project: str, scope: Scope, items, labels: tuple[str, ...]
+) -> Iterator[File]:
     if info.get("repository_access_level") == "disabled" or info.get("empty_repo") is True:
         return
     name = info.get("path_with_namespace")
@@ -146,4 +148,5 @@ def files(api, info: dict, project: str, scope: Scope, items) -> Iterator[File]:
                 api,
                 repository,
                 project=project,
+                attributes=labels,
             )

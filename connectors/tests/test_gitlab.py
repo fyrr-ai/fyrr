@@ -170,6 +170,7 @@ def gitlab(api):
 
 def test_project_documents_and_visibility(gitlab):
     sync, respond, issue, mr = gitlab
+    issue["author"] = {"username": "lee"}
     hidden = [{**issue, "id": n, "confidential": True, "title": "secret"} for n in range(8, 108)]
     next_url = urlsplit(issue["web_url"]).netloc + "/api/v4/projects/42/issues?page=2"
     link = {"X-Next-Page": "2", "Link": f'<http://{next_url}>; rel="next"'}
@@ -180,6 +181,9 @@ def test_project_documents_and_visibility(gitlab):
     respond("merge_requests", [mr, {**mr, "id": 8, "internal": True, "title": "secret"}])
     content = sync("content")
     first, second = [row for part in content.documents for row in part["body"]["changes"]]
+    assert first["metadata"]["author"] == "lee"
+    assert first["metadata"]["project"] == "42"
+    assert first["attributes"] == ["project_name=group/repo"]
     assert first["root_id"] == "gitlab:project:42:issue:7"
     assert first["sections"][0]["text"] == "Čas\n\n修正"
     assert first["metadata"]["source_uri"] == issue["web_url"]
@@ -595,7 +599,7 @@ def test_gitlab_com_skips_profile_lookups_even_with_corporate_domains(api, monke
 
 def test_group_membership_and_readers(api):
     settings, respond, issue, _, calls = api
-    projects = [PRIVATE, {**PRIVATE, "id": 43, "visibility": "public"}]
+    projects = [{**PRIVATE, "name": "Hledání"}, {**PRIVATE, "id": 43, "visibility": "public"}]
     respond("projects", projects)
     connector = synced(settings, {})
     [initial] = connector.content(None)
@@ -603,6 +607,9 @@ def test_group_membership_and_readers(api):
     known = {row["root_id"]: row["source_revision"] for row in rows}
     assert list(known) == ["gitlab:project:42:issue:7", "gitlab:project:42:merge-request:7"]
     assert all(row["project"] == "group/repo" for row in rows)
+    assert all(row["attributes"] == ["project_id=42", "project_name=Hledání"] for row in rows)
+    projects[0]["name"] = "Search"
+    assert not list(synced(settings, known).content(initial.cursor))
     assert connector.skipped_projects == 1
 
     nested = "group/東京/část/repo"
@@ -793,6 +800,7 @@ def test_files_follow_branch_by_blob(api):
         path
     )
     assert first["title"] == path and first["source_type"] == "gitlab-file"
+    assert all(row["attributes"] == ["project_name=group/repo"] for row in rows)
     assert [s["location_index"] for s in first["sections"]] == [1, 5]
     assert [s["text"] for s in first["sections"]] == [
         f"{path}\n\n# Přehled\n```\n# A\n```",

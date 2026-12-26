@@ -259,16 +259,18 @@ pub(super) async fn execute(
                 }
                 ToolCall::ListFilters(args) => {
                     let output = reader.list_filters(args).await?;
-                    let filters = [&output.projects, &output.source_types, &output.authors];
-                    *crate::sync::lock(&job.response_claims.outcome) = if filters
-                        .iter()
-                        .any(|f| f.status == fyrr_core::mcp::FilterStatus::TooMany)
+                    let filters = || {
+                        [&output.projects, &output.source_types, &output.authors]
+                            .into_iter()
+                            .chain(output.attributes.values())
+                    };
+                    *crate::sync::lock(&job.response_claims.outcome) = if output
+                        .attributes_truncated
+                        || filters().any(|f| f.status == fyrr_core::mcp::FilterStatus::TooMany)
                     {
                         ToolOutcome::Incomplete
                     } else {
-                        ToolOutcome::Complete(u32::from(
-                            filters.iter().any(|f| !f.values.is_empty()),
-                        ))
+                        ToolOutcome::Complete(u32::from(filters().any(|f| !f.values.is_empty())))
                     };
                     value(output).map(Answer::Other)
                 }

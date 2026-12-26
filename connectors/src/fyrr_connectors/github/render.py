@@ -12,9 +12,11 @@ from typing import Any
 from urllib.parse import quote
 
 from .. import markdown
+from .._filters import attributes
+from .._filters import name as field_name
 from ..arrow import Location, Metadata, Section
 from ..local_files import _FRONTMATTER_TITLE, _frontmatter, _strip_inline_comment
-from ..validate import MAX_LABELS, MAX_METADATA_VALUE_BYTES
+from ..validate import MAX_ATTRIBUTES, MAX_LABELS, MAX_METADATA_VALUE_BYTES
 from .client import instant
 from .feeds import ConversationRef, Repository
 from .tree import FileRef
@@ -57,6 +59,7 @@ class Rendered:
     metadata: Metadata
     sections: list[Section]
     revision: str
+    attributes: tuple[str, ...] = ()
 
 
 def finish(
@@ -107,6 +110,7 @@ def conversation(
     limit: int,
     *,
     by_id: bool = False,
+    known: str | None = None,
 ) -> Rendered:
     uri = f"https://github.com/{repo.name}/{'pull' if ref.kind == 'pr' else 'issues'}/{ref.number}"
     title = text(parent.get("title"), min(limit, 4096))
@@ -179,7 +183,7 @@ def conversation(
         updated_at=max((stamp for stamp in stamps if stamp is not None), default=None),
         connector_map={"repository_id": repo.id, "object_id": ref.id, "number": ref.number},
     )
-    return finish(
+    rendered = finish(
         metadata,
         sections,
         [
@@ -189,6 +193,20 @@ def conversation(
         limit,
         by_id=by_id,
     )
+    kind = "pull request" if ref.kind == "pr" else field_name(parent.get("type"), "name") or "issue"
+    assignees = parent.get("assignees")
+    if not isinstance(assignees, list):
+        assignees = [parent.get("assignee")]
+    logins = sorted({login for user in assignees if (login := field_name(user, "login"))})
+    filters = attributes(type=kind) + tuple(
+        label for login in logins[: MAX_ATTRIBUTES - 1] for label in attributes(assignee=login)
+    )
+    # Keep a pre-attribute revision until the conversation changes. From
+    # then on, assignments and type can change even at the same updated_at.
+    revision = rendered.revision
+    if known != revision:
+        revision = hashlib.sha256(json.dumps([revision, filters]).encode()).hexdigest()
+    return replace(rendered, revision=revision, attributes=filters)
 
 
 def _literal_title(lines: list[str], title: str) -> bool:

@@ -138,7 +138,12 @@ def test_channel_messages(zulip):
     for field in ("api_endpoint", "bot_email"):
         with pytest.raises(ConfigError, match=field):
             Settings.parse({**settings, field: settings[field] + "\n"})
+    api.first["messages"][0]["display_recipient"] = "Vývoj"
     first, middle, last = sync("content").documents[0]["body"]["changes"]
+    assert first["attributes"] == ["project_name=Vývoj"]
+    api.first["messages"][0]["display_recipient"] = "Nový"
+    again = sync("content").documents[0]["body"]["changes"][0]
+    assert first["source_revision"] == again["source_revision"]
     roots = ["zulip:42:5", "zulip:42:7", "zulip:42:9"]
     assert [first["root_id"], middle["root_id"], last["root_id"]] == roots
     assert first["readers"] == last["readers"] == ["grp:ops"]

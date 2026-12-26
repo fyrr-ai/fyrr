@@ -157,6 +157,10 @@ pub struct ListFiltersOutput {
     pub projects: FilterValues,
     pub source_types: FilterValues,
     pub authors: FilterValues,
+    #[serde(default)]
+    pub attributes: std::collections::BTreeMap<String, FilterValues>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub attributes_truncated: bool,
     pub metadata: ResponseMetadata,
 }
 

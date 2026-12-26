@@ -185,3 +185,7 @@ why = "Each check revalidates the unchanged serving head with one conditional GE
 [[expect]]
 match = '^(query|overlap a strong key read with a refresh) \| request GET (not_modified api-keys\.json: 0 -> 1|ok api-keys\.json: (1 -> 0|3 -> 2))$'
 why = "One key read returns 304. The overlap still reads the changed keys and retries after the conflict."
+
+[[expect]]
+match = '^.+ \| answer\.metadata\.schema_version: "4\.2" -> "4\.3"$'
+why = "MCP and HTTP responses share version 4.3 for the new list_filters attribute counts (#1889)."

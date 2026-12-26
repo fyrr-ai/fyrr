@@ -85,7 +85,7 @@ class DocsConnector(Connector):
                     ),
                     connector_map={"note": document.get("note", document["text"])},
                 ),
-                attributes=[f"test.label={document['title']}"],
+                attributes=document.get("attributes", [f"test.label={document['title']}"]),
                 sections=[
                     Section(
                         text=section["text"],

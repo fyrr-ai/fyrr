@@ -18,7 +18,9 @@ from fyrr_connectors.provider import provider_info
 
 
 def test_issues_prs_prose_and_metadata(github, index):
-    github.topic(body="Issue body.")
+    issue = github.topic(
+        body="Issue body.", assignees=[{"login": "a"}, {"login": "b"}], type={"name": "Bug"}
+    )
     github.comment(body="Issue comment.")
     github.topic(kind="pr", number=2, body="PR body.")
     github.comment(kind="pr", number=2, body="PR discussion.")
@@ -31,6 +33,9 @@ def test_issues_prs_prose_and_metadata(github, index):
     )
     changes = index.sync()
     assert len(changes) == 3
+    attrs = {c["metadata"]["source_type"]: c["attributes"] for c in changes.values()}
+    assert attrs["github-issue"] == ["type=Bug", "assignee=a", "assignee=b"]
+    assert attrs["github-pr"] == ["type=pull request"]
     combined = "\n".join(
         section["text"] for change in changes.values() for section in change["sections"]
     )
@@ -55,6 +60,15 @@ def test_issues_prs_prose_and_metadata(github, index):
     )
     assert index.sync() == {}
     assert index.listing() == set(changes)
+    issue["assignees"].reverse()
+    assert index.sync() == {}
+    # Neither the assignment nor the type edit advances updated_at.
+    issue["assignees"] = [{"login": "c"}]
+    [assigned] = index.sync().values()
+    assert assigned["attributes"] == ["type=Bug", "assignee=c"]
+    issue["type"] = {"name": "Task"}
+    [retyped] = index.sync().values()
+    assert retyped["attributes"] == ["type=Task", "assignee=c"]
 
 
 def test_comments_name_their_author_and_association(github, index):
@@ -548,7 +562,9 @@ def valid_document_revisions(renderer):
         return renderer.file(repo, file_ref, source.encode(), None, 1 << 16).revision
 
     return {
-        "multibyte-title": renderer.conversation(repo, ref, topic, [inline], 1 << 16).revision,
+        "multibyte-title": renderer.conversation(
+            repo, ref, topic, [inline], 1 << 16, known=PINNED_REVISIONS["multibyte-title"]
+        ).revision,
         "heading-trailing-spaces": file("a.md", "Intro.\n# Title  \nText."),
         "long-path-label": file("\u00e9" * 300 + ".md", "Text."),
     }
@@ -633,6 +649,24 @@ def _changed_while_issue_2_is_read(github, index, change):
 def _remove(github, repo_id=1):
     for collection in (github.topics, github.comments, github.reviews, github.inline):
         collection.pop((repo_id, "issue", 1), None)
+
+
+def test_older_issue_filters_change_when_the_rotation_reaches_it(github, index):
+    issue = github.topic(assignees=[{"login": "a"}], type={"name": "Bug"})
+    github.topic(number=2)
+    github._tick += 120  # Both issues predate the first sync's one-hour overlap.
+    assert len(index.sync()) == 2
+
+    issue["assignees"][0]["login"] = "b"
+    issue["type"]["name"] = "Task"
+    github.requests.clear()
+    assert index.sync() == {}  # The rotation visits only the unchanged issue.
+    paths = {path for _, path, _ in github.requests}
+    assert REPO + "/issues/2" in paths and REPO + "/issues/1" not in paths
+    [updated] = index.sync().values()
+    assert updated["root_id"] == ISSUE.format(101, 1)
+    assert updated["attributes"] == ["type=Task", "assignee=b"]
+    assert updated["metadata"]["updated_at"] == issue["updated_at"].replace("+00:00", "Z")
 
 
 @pytest.mark.parametrize("change", ["edit", "delete", "move"])

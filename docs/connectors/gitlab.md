@@ -118,6 +118,12 @@ Each issue and each merge request is one document with its title and description
 | `status` | The state of the issue or merge request |
 | `updated_at` | When GitLab last updated the issue or merge request |
 
+**[Search filters](../mcp-tools.md#shared-connector-attributes-needs-v030) (needs v0.3.0).** Use the opener's username in `authors` (display name if the username is missing).
+Use `project_name` for the display name when the scan reads project details,
+or the full path for a single project. In a group, use `project_id`
+for its numeric ID. Changing the display name keeps the same path and revision.
+Moving the project to another path changes its links as before.
+
 **Comments and replies (needs v0.3.0).** To search for decisions in discussions,
 add `comments = true` under `[sources.scope]` for a project or group. It is off by
 default. Follow the link beside the author's name and date to open the comment

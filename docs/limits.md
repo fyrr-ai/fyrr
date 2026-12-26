@@ -99,7 +99,7 @@ A row is a maximum unless it says otherwise. The names are those in
 | `limits::mcp::MAX_FILTER_NODES` | 64 | nodes | Size of a `filter`. Every `and`, `or`, `not` and comparison counts. |
 | `limits::mcp::MAX_FILTER_DEPTH` | 16 | levels | Nesting of a `filter`. |
 | `limits::mcp::MAX_FILTER_VALUES` | 64 | values | Values in one list of a filter, or in a list of sources, projects, authors or attributes. |
-| `limits::mcp::MAX_ATTRIBUTE_FILTERS` | 16 | entries | Entries of the `attributes` filter of a search. |
+| `limits::mcp::MAX_ATTRIBUTE_FILTERS` | 16 | entries | Entries of the `attributes` filter of a search. Also the number of attribute keys in `list_filters` (needs v0.3.0). |
 | `limits::mcp::MAX_ATTRIBUTE_FILTER_VALUE_BYTES` | 384 | bytes | One value in the `attributes` filter. |
 | `limits::mcp::MAX_REGEX_BYTES` | 512 | bytes | The regular expression of a `matches` filter. |
 | `limits::mcp::MAX_REGEX_PROGRAM_BYTES` | 262,144 | bytes | The same expression after compiling (256 KiB). Repetitions and large character classes make it grow. |

@@ -8,9 +8,10 @@ from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, unquote
 
 from .. import _http
+from .._filters import attributes, name
 from .._snapshot import Document, Grant, SyncedSnapshot
 from .._snapshot_http import _Client, client
 from ..arrow import Location, Section, Upsert
@@ -224,7 +225,7 @@ class _Page(Document):
         return replace(change, sections=sections, source_revision=revision.hexdigest())
 
 
-def _document(page, settings, space, api) -> Document:
+def _document(page, settings, space, api, space_name) -> Document:
     if page.get("spaceId") != str(space) or page.get("status") != "current":
         raise ValueError("confluence_page_out_of_scope")
     try:
@@ -241,6 +242,10 @@ def _document(page, settings, space, api) -> Document:
         text = _text(page)
     except (KeyError, TypeError, ValueError, RecursionError):
         raise ValueError("confluence_page_invalid") from None
+    # The v2 page list gives the space key in the link, but no display name.
+    webui = name(page.get("_links"), "webui")
+    if not space_name and webui and (match := re.match(r"^/(?:wiki/)?spaces/([^/?#]+)/", webui)):
+        space_name = unquote(match[1])
     return _Page(
         f"confluence:{settings.cloud_id}:page:{page_id}",
         "confluence-page",
@@ -250,6 +255,8 @@ def _document(page, settings, space, api) -> Document:
         api=api,
         settings=settings,
         project=str(space),
+        author=name(page, "authorId"),
+        attributes=attributes(project_name=space_name),
         status="current",
         updated_at=updated,
     )
@@ -272,11 +279,16 @@ class Confluence(SyncedSnapshot[Settings, Scope]):
     def documents(self) -> Iterator[Document]:
         settings = self.context.settings
         with self._client() as api:
+            names = {s.id: s.name for s in self.context.scope.space_names}
             for space in self.context.scope.spaces:
                 path = f"/wiki/api/v2/spaces/{space}/pages"
                 for page in _results(api, settings, path):
                     yield _document(
-                        page, settings, space, api if self.context.scope.comments else None
+                        page,
+                        settings,
+                        space,
+                        api if self.context.scope.comments else None,
+                        names.get(space),
                     )
 
     def access(self) -> dict[str, Grant]:

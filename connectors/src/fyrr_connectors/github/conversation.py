@@ -23,6 +23,9 @@ FACTS = (
     "state",
     "merged_at",
     "labels",
+    "type",
+    "assignees",
+    "assignee",
     "user",
     "created_at",
     "updated_at",
@@ -129,6 +132,7 @@ def conversation(
                 parts,
                 connector.context.limits.document_max_bytes,
                 by_id=connector.items[repo.id].by_pattern,
+                known=connector._lookup(ref.root),
             )
             if previous is not None and current.revision == previous.revision:
                 return current

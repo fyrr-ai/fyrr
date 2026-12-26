@@ -165,3 +165,7 @@ why = "Strong checks still GET both objects. Unchanged versions return 304, with
 [[expect]]
 match = '^.+ \| answer\.metadata\.telemetry\.(s3_bytes: 2002|stage_s3_bytes\.(admission|output_authorization): 1001) -> 0$'
 why = "Unchanged keys and heads transfer no body during admission or output authorization."
+
+[[expect]]
+match = '^.+ \| answer\.metadata\.schema_version: "4\.2" -> "4\.3"$'
+why = "MCP and HTTP responses share version 4.3 for the new list_filters attribute counts (#1889)."

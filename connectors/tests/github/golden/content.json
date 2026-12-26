@@ -13,7 +13,7 @@
         {
           "op": "upsert",
           "root_id": "github:repo:1:issue:101:1",
-          "source_revision": "bcf829a5637e6b5ec7eca47b5cc1dd2ebb5aad5238ba618b6a0c9a25ce8506f4",
+          "source_revision": "21e93aa65eca01c6f470cf7ed99ffb469eb3458a48fcd19366d3da7b9d8d841f",
           "readers": [
             "grp:testkit"
           ],
@@ -34,7 +34,9 @@
               "number": 1
             }
           },
-          "attributes": [],
+          "attributes": [
+            "type=issue"
+          ],
           "sections": [
             {
               "text": "Synthetic issue 1\n\nGolden body.",
