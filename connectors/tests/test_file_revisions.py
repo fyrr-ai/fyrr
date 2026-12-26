@@ -116,7 +116,7 @@ def folder(request, monkeypatch):
 
         def page(self, start):
             end = min(start + 1000, len(items))
-            entries = [self.listed(str(n)) for n in range(start + 1, end + 1)]
+            entries = [self.listed(key) for key in list(items)[start:end]]
             more = end < len(items)
             if provider == "box":
                 page = dict(entries=entries, next_marker=str(end) if more else None)
@@ -280,6 +280,67 @@ def test_graph_quarantine(folder, monkeypatch):
         with pytest.raises(ValueError, match="http_failure"):
             sync()
         assert len(calls) == lists
+
+
+@pytest.mark.parametrize("folder", ["onedrive", "sharepoint"], indirect=True)
+@pytest.mark.parametrize("flush", [False, True])
+def test_graph_repeated_failure_keeps_missing_files(folder, flush, monkeypatch):
+    _, populate, source, known, calls, denied = folder
+    items = populate(3)
+    cursor = None
+
+    def sync(full=False):
+        nonlocal cursor
+        for batch in source(full=full).content(None if full else cursor):
+            cursor = batch.cursor
+            yield from batch.changes.to_pylist()
+
+    known.update((row["root_id"], row["source_revision"]) for row in sync())
+    denied.add(("2", 404))
+    [bad] = sync(full=True)
+    assert bad["source_revision"].startswith("invalid:")
+    del items["1"], items["3"]
+    if flush:
+        monkeypatch.setattr(_snapshot, "BATCH_SECONDS", 0)
+    for _ in range(2):
+        rows = []
+        with pytest.raises(ValueError, match="http_failure"):
+            rows.extend(sync())
+        assert rows == [bad] and ("download", "2") in calls
+    denied.clear()
+    deletes = list(sync())
+    assert ("download", "2") in calls
+    assert {row["root_id"] for row in deletes if row["op"] == "delete"} == known.keys() - {
+        bad["root_id"]
+    }
+
+
+@pytest.mark.parametrize("folder", ["onedrive", "sharepoint"], indirect=True)
+@pytest.mark.parametrize("case", ["facets", "names", "ignored"])
+def test_graph_listing_changes(folder, case):
+    _, populate, source, known, calls, _ = folder
+    items = populate(3)
+
+    def sync():
+        return [r for batch in source().content(None) for r in batch.changes.to_pylist()]
+
+    known.update((row["root_id"], row["source_revision"]) for row in sync())
+    if case == "facets":
+        for facet in ("folder", "package", "remoteItem", "deleted"):
+            items["2"][facet] = {}
+            with pytest.raises(ValueError, match="onedrive_item_invalid"):
+                sync()
+            del items["2"][facet]
+    elif case == "names":
+        names = ["invoice%2F2024.txt", "　議事録.txt"]
+        for key, name in enumerate(names, 1):
+            items[str(key)].update(name=name, eTag="changed")
+        assert [row["sections"][0]["text"] for row in sync()] == [n + "\n\nx" for n in names]
+    else:
+        populate(2, name="IMG%2F1.png")["2"]["name"] = "unused/path.png"
+        rows = sync()
+        assert {row["root_id"] for row in rows if row["op"] == "delete"} == known.keys()
+        assert not any(isinstance(c, tuple) for c in calls)
 
 
 @pytest.mark.parametrize("folder", ["onedrive", "sharepoint"], indirect=True)

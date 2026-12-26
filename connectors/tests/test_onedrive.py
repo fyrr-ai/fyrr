@@ -105,10 +105,10 @@ def test_direct_files(graph):
         "value": [
             {"folder": {}, "name": "subfolder.txt"},
             {"package": {}},
-            {**FILE, "remoteItem": {}},
-            {**FILE, "deleted": {}},
+            {"remoteItem": {}},
+            {"deleted": {}},
             {**FILE, "name": "notes.txt.pdf"},
-            FILE,
+            {**FILE, "@microsoft.graph.downloadUrl": "https://other.invalid/file"},
         ]
     }
     [file] = run().documents[0]["body"]["changes"]
@@ -193,12 +193,10 @@ def test_reject_incomplete_scan(graph, monkeypatch):
     responses.update({BASE + "/ok": good, BASE + "/ok/content": BODY})
     for invalid in (
         {"name": "a\\b.txt"},
-        {"name": "a%2fb.txt"},
         {"name": "bad\x85.txt"},
         {"name": ""},
         {"file": None},
         {"webUrl": "https://example.org/" + "a" * 4096},
-        {"@microsoft.graph.downloadUrl": "https://other.invalid/file"},
     ):
         calls.clear()
         responses[CHILDREN] = {"value": [{**FILE, **invalid}, good]}

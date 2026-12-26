@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
 from urllib.parse import unquote, urlsplit
+from uuid import uuid4
 
 from .. import _http
 from .._delegated import _PREFIX, CheckpointedFiles
@@ -15,9 +16,9 @@ from .._graph import pages
 from .._graph_access import GraphSnapshot, TokenSettings
 from .._item_scan import ItemError
 from .._snapshot import Document, File
-from ..arrow import Upsert, _instant
+from ..arrow import Upsert, _instant, document_changes
 from ..connector import ContentBatch, ContentBatcher, ScopeT
-from ..validate import MAX_URI_BYTES, check_text
+from ..validate import MAX_CURSOR_BYTES, MAX_URI_BYTES, check_text
 from .config import GRAPH_ID, Scope, Settings, canonical_drive_id
 
 _DOWNLOAD = re.compile(
@@ -56,8 +57,11 @@ class _File:
 def _identity(item, scope: Scope) -> str | None:
     if isinstance(item, dict):
         for facet in ("remoteItem", "deleted", "folder", "package"):
-            if isinstance(item.get(facet), dict) and "error" not in item:
-                return None
+            if isinstance(item.get(facet), dict):
+                if "file" in item:
+                    raise ItemError("onedrive_item_invalid")
+                if "error" not in item:
+                    return None
     match item:
         case {
             "id": str(identity),
@@ -76,9 +80,6 @@ def _file(item, scope: Scope, identity: str) -> _File | None:
         or not isinstance(item.get("file"), dict)
         or not isinstance(name, str)
         or not name
-        or name.strip() != name
-        or re.search(r'[\x00-\x1f\x7f-\x9f\ud800-\udfff/\\:*?"<>|]', name)
-        or re.search(r"%(?:2[fF]|5[cC])", name)
     ):
         raise ItemError("onedrive_item_invalid")
     if not (
@@ -86,8 +87,9 @@ def _file(item, scope: Scope, identity: str) -> _File | None:
         or (scope.include_documents and name.lower().endswith(FORMATS))
     ):
         return None
-    if "@microsoft.graph.downloadUrl" in item:
-        _check_download(item["@microsoft.graph.downloadUrl"])
+    # Graph addresses the file by ID. A percent escape in a name is literal.
+    if re.search(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff/\\]", name):
+        raise ItemError("onedrive_item_invalid")
     match item:
         case {
             "size": int(size),
@@ -182,13 +184,44 @@ class GraphFiles(
     _resume: dict[str, str] | None = None
 
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
-        if cursor and cursor.startswith(_PREFIX):
-            # A folder checkpoint already includes the failed reads in its prefix.
-            self._retry, self._failed = set(), set()
-            yield from CheckpointedFiles.content(self, cursor)
-        else:
-            # FileScan remembers failures under an already published stamp.
-            yield from super().content(cursor)
+        # Keep FileScan's failed stamps on every batch, including a partial
+        # flush before an error. A grouped checkpoint alone cannot distinguish
+        # a failed full read from an unchanged published file.
+        pending = ""
+        if cursor and ":" in cursor and not cursor.startswith(_PREFIX):
+            pending, _, checkpoint = cursor.partition(":")[2].partition(":")
+            cursor = checkpoint or None
+        self._retry = {s for s in pending.split(",") if re.fullmatch("[0-9a-f]{64}", s)}
+        self._failed = set()
+
+        def save(stamps: set[str]) -> str:
+            if not stamps:
+                return cursor or uuid4().hex
+            saved = uuid4().hex + ":" + ",".join(sorted(stamps))
+            if (
+                cursor
+                and cursor.startswith(_PREFIX)
+                and len(saved) + 1 + len(cursor) <= MAX_CURSOR_BYTES
+            ):
+                return saved + ":" + cursor
+            return saved
+
+        saved = self._retry.copy()
+        try:
+            for batch in CheckpointedFiles.content(self, cursor):
+                cursor = batch.cursor
+                saved = self._retry | self._failed
+                yield replace(batch, cursor=save(saved))
+        except ValueError as error:
+            # A timed flush can already cover the entire unreadable folder.
+            # Retry it from the start instead of resuming past the last failure.
+            if error is self._failure and saved and cursor and cursor.startswith(_PREFIX):
+                cursor = None
+                yield ContentBatch(changes=document_changes([]), cursor=save(saved))
+            raise
+        # Only a complete walk can retire retries for files no longer listed.
+        if saved != self._failed:
+            yield ContentBatch(changes=document_changes([]), cursor=save(self._failed))
 
     def _listed_change(self, doc, known, seen, *, listing=False) -> Upsert | None:
         root = doc.root_id
@@ -197,13 +230,12 @@ class GraphFiles(
             prior.partition(":")[2] if isinstance(doc, File) and self._unchanged(doc, known) else ""
         )
         pending = stamp and stamp in getattr(self, "_retry", ())
+        if stamp and listing and (pending or stamp in getattr(self, "_failed", ())):
+            self._failed.add(stamp)
+            return None
         if stamp and (listing or (not self.context.full and not pending)):
-            if pending and len(self._failed) < _MAX_RETRIES:
-                self._failed.add(stamp)
             self._accepted = True
             return None
-        if pending:
-            self._retry.discard(stamp)
         if (
             not listing
             and not self.context.full
@@ -230,6 +262,9 @@ class GraphFiles(
             self._failure = error.with_traceback(None)
             change = self._document_change(replace(doc, read=lambda: None))
             retry = True
+        if pending:
+            self._retry.discard(stamp)
+            self._failed.discard(stamp)
         if change is None:
             seen.remove(root)
             if stamp:
@@ -276,7 +311,8 @@ class GraphFiles(
             yield result
         self._resume = None
         if missing is None and seen and not self._accepted:
-            raise self._failure or ValueError("no_readable_items")
+            self._failure = self._failure or ValueError("no_readable_items")
+            raise self._failure
 
     def _changes(self, revisions, seen, *, listing: bool, indexed_only: bool) -> Iterator[Upsert]:
         # Full reads and reconcile can include SharePoint pages alongside files.
@@ -324,8 +360,16 @@ class GraphFiles(
                 size=None if file.malware else file.size,
                 read=partial(_download, api, path, scope, file, limit),
             )
-            if self._resume and not self._accepted and self._unchanged(doc, self._resume):
-                self._accepted = True
+            if (
+                self._resume
+                and (self._retry or not self._accepted)
+                and self._unchanged(doc, self._resume)
+            ):
+                stamp = self._resume[root].partition(":")[2]
+                if stamp in self._retry:
+                    self._failed.add(stamp)
+                else:
+                    self._accepted = True
             yield doc
 
 
