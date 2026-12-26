@@ -11,6 +11,8 @@ from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 
+SUBTITLES = frozenset({".srt", ".vtt"})
+
 
 def named_revision(revision: str) -> str:
     """Map a v1 digest to the named form, leaving other revisions untouched."""
@@ -64,6 +66,8 @@ def read(
     root: tuple[Path, int] | None = None,
 ) -> tuple[str, bytearray | None, datetime | None]:
     fingerprint = hashlib.sha256(b"documents-v1\0" if extract else b"")
+    if path.suffix.lower() in SUBTITLES:
+        fingerprint.update(b"subtitles-v1\0")
     # Moving an ID to another URI republishes it.
     for token in [*sorted(readers), path.absolute().as_uri()]:
         encoded = token.encode("utf-8")

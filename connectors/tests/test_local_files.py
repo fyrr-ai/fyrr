@@ -1,5 +1,6 @@
 """Local files whose configured roots change between syncs."""
 
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -983,6 +984,133 @@ def test_a_path_that_is_no_valid_id_gets_a_digest(tmp_path: Path) -> None:
         scope = {"paths": [str(path) for path in paths]}
         [listing] = testkit.run_sync("local-files", "reconcile", scope=scope).documents
         assert sorted(listing["body"]["root_ids"]) == sorted(rows)
+
+
+ROLLING = (
+    "WEBVTT\n"
+    "Kind: captions\n"
+    "\n"
+    "00:00:00.160 --> 00:00:02.310 align:start position:0%\n"
+    " \n"
+    "so<00:00:00.480><c> today</c>\n"
+    "\n"
+    "00:00:02.310 --> 00:00:02.320 align:start position:0%\n"
+    "so today\n"
+    " \n"
+    "\n"
+    "00:00:02.330 --> 00:00:05.000 align:start position:0%\n"
+    "so today\n"
+    "we<00:00:02.500><c> start</c>\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("name", "text", "sections"),
+    [
+        (
+            "whisper.vtt",
+            "WEBVTT\n\n00:00.000 --> 00:04.500\nTea &amp; cake\n\n00:29.990 --> 00:33.000\nyet\n\n"
+            "00:30.000 --> 00:35.000\nthen\n\n01:02:05.000 --> 01:02:09.000\nlate\n",
+            [
+                (0, "[0:00:00]\nTea & cake\nyet"),
+                (30, "[0:00:30]\nthen"),
+                (3725, "[1:02:05]\nlate"),
+            ],
+        ),
+        (
+            "studio.SRT",
+            "\ufeff1\r\n00:00:07,000 --> 00:00:09,000\r\n<i>Dobrý den</i> 你好\r\n\r\nstále\r\n\r\n"
+            "2\r\n00:00:37,000 --> 00:00:39,000\r\n42\r\n",
+            [(7, "[0:00:07]\nDobrý den 你好\nstále"), (37, "[0:00:37]\n42")],
+        ),
+        ("rolling.vtt", ROLLING, [(0, "[0:00:00]\nso today\nwe start")]),
+        (
+            "speakers.vtt",
+            "\ufeffWEBVTT - talk\n\nNOTE hidden\nhidden\n\nintro\n00:01.000 --> 00:02.000\n"
+            "<v.loud Anna Nová>Hi</v> 5 &lt; 6\n\nNOTE bye\n",
+            [(1, "[0:00:01]\nAnna Nová: Hi 5 < 6")],
+        ),
+        (
+            "unsorted.srt",
+            "1\n00:01:00,000 --> 00:01:02,000\nb\n2\n00:00:01,000 --> 00:00:02,000\na\n",
+            [(1, "[0:00:01]\na"), (60, "[0:01:00]\nb\n2")],
+        ),
+        (
+            "code.srt",
+            "1\n00:00:01,000-->00:00:02\n{\\an8}File --> Save as Vec<u8> <b>now</b> &gt;&copy=1\n"
+            "2025 --> 2026\n9:00 --> 9:30 talk\n"
+            "0:10:30 --> &#9999999999999999999999999999999999;\n \n"
+            "00:00:02,000 --> 00:00:03,000\n1984\n\n00:00:09,000 --> 00:00:10,000\nyear\n",
+            [
+                (
+                    1,
+                    "[0:00:01]\nFile --> Save as Vec<u8> now >&copy=1\n2025 --> 2026\n"
+                    "9:00 --> 9:30 talk\n"
+                    "0:10:30 --> &#9999999999999999999999999999999999;\n1984\nyear",
+                )
+            ],
+        ),
+        (
+            "repeat.srt",
+            "1\n-00:00:05,500 --> 00:00:01,000\nNo.\n \n2 \n00:00:01,000 --> 00:00:04,0000\nNo.\n\n"
+            "3\n25:00:00,000 --> 25:00:01,000\nNo.\n",
+            [(0, "[0:00:00]\nNo.\nNo."), (90000, "[25:00:00]\nNo.")],
+        ),
+        (
+            "gap.vtt",
+            "WEBVTT\r\r\n\r\r\n00:01.000 --> 00:02.000\r\r\none\r\r\ntwo\r\r\n",
+            [(1, "[0:00:01]\none\ntwo")],
+        ),
+        ("blank.srt", "\ufeff \r\n", []),
+        ("header.vtt", "WEBVTT\n", []),
+        ("silent.vtt", "WEBVTT\n\nid\n00:01.000 --> 00:02.000\n\nNOTE hidden\nhidden\n", []),
+        ("no-header.vtt", "00:01.000 --> 00:02.000\nx\n", None),
+        (
+            "bad-time.vtt",
+            "WEBVTT\n\n00:01.000 --> 00:02.000\nx\n\n00:00:01:12 --> 00:00:02:00\ny\n",
+            None,
+        ),
+        ("stray.vtt", "WEBVTT\n\n00:01.000 --> 00:02.000\n\nspeech\n", None),
+        (
+            "arrow.srt",
+            "00:00:01,000 --> 00:00:02,000\nx\n\n00:00:03, 000 -> 00:00:04,000\ny\n",
+            None,
+        ),
+        ("prose.srt", "not subtitles\n", None),
+    ],
+)
+def test_subtitles_are_grouped_by_time(
+    tmp_path: Path, name: str, text: str, sections: list[tuple[int, str]] | None
+) -> None:
+    (tmp_path / name).write_text(text, newline="")
+
+    changes = Writer().sync([tmp_path])
+
+    if not sections:
+        assert [change["sections"] for change in changes] == (
+            [] if sections == [] else [[{"text": "\0"}]]
+        )
+        return
+    assert [
+        (section["location"]["kind"], section["location"]["index"], section["text"])
+        for section in changes[0]["sections"]
+    ] == [("time", start, body) for start, body in sections]
+    assert all(s["text"].startswith(f"[{s['location']['label']}]") for s in changes[0]["sections"])
+
+
+def test_subtitles_indexed_as_plain_text_are_read_again_once(tmp_path: Path) -> None:
+    writer = Writer()
+    for name in ("talk.vtt", "talk.txt"):
+        path = tmp_path / name
+        path.write_text("WEBVTT\n\n00:01.000 --> 00:02.000\nhi\n")
+        fingerprint = hashlib.sha256()
+        for token in (b"grp:a", path.absolute().as_uri().encode()):
+            fingerprint.update(len(token).to_bytes(8, "big") + token)
+        fingerprint.update(path.read_bytes())
+        writer.published[name] = (fingerprint.hexdigest(), path.absolute().as_uri())
+
+    assert [change["root_id"] for change in writer.sync([tmp_path])] == ["talk.vtt"]
+    assert writer.sync([tmp_path]) == []
 
 
 def test_markdown_heading_sections(tmp_path: Path) -> None:

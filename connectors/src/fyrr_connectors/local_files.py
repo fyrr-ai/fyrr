@@ -14,12 +14,13 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
+from html import unescape
 from pathlib import Path
 from urllib.parse import unquote_to_bytes, urlsplit
 
 from . import _local_probe
 from ._files import FORMATS, FileScope, file_text, require_documents
-from ._local_probe import named_revision
+from ._local_probe import SUBTITLES, named_revision
 from ._snapshot import MAX_ENTRIES, Grant, SyncedSnapshot
 from .arrow import Delete, Location, Metadata, Section, Upsert, rows_to_json
 from .config import ConfigError, ConfigModel, setting
@@ -35,6 +36,20 @@ _YAML_BLOCK_SCALARS = frozenset({"|", ">", "|-", ">-", "|+", ">+"})
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _ATX_HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*))?$")
 _HEX = frozenset("0123456789abcdefABCDEF")
+_STAMP = (
+    r"-?(?:[0-9]{1,4}:[0-9]{1,2}:[0-9]{1,2}(?:[.,][0-9]{1,9})?|[0-9]{1,2}:[0-9]{1,2}[.,][0-9]{1,9})"
+)
+_CUE = re.compile(rf"[ \t]*({_STAMP})[ \t]*-->[ \t]*({_STAMP})(?:[ \t]|$)")
+_BROKEN_CUE = re.compile(r"[ \t]*-?[0-9]+:[0-9]+[:.,][0-9:., \t]*-{1,3}>[ \t]*-?[0-9]")
+_ENTITY = re.compile(r"&#?[a-zA-Z0-9]{1,32};")
+_VOICE = re.compile(r"<v(?:\.[^\s<>]*)?[ \t]+([^\s<>][^<>]*)>")
+_TAG = re.compile(
+    r"</?(?:[bcisu]|rt|ruby)(?:\.[^\s<>]*)?>|</?(?:font|lang|v)(?:[.\s][^<>]*)?>"
+    r"|<[0-9:.]+>|\{\\[^{}]*\}",
+    re.IGNORECASE,
+)
+_SECTION_SECONDS = 30
+_CUE_GAP_SECONDS = 0.1
 
 
 class LocalProfile(ConfigModel):
@@ -380,6 +395,74 @@ def _markdown(
     return title, sections, name
 
 
+def _seconds(stamp: str) -> float:
+    total = 0.0
+    for part in stamp.replace(",", ".").split(":"):
+        total = total * 60 + float(part)
+    return 0.0 if stamp.startswith("-") else total
+
+
+def _subtitles(text: str, *, vtt: bool) -> list[Section] | None:
+    text = text.lstrip("\ufeff").replace("\r\r\n", "\n")
+    if not text.strip():
+        return []
+    lines = _LINES.split(text)
+    if vtt and not re.match(r"WEBVTT(?:[ \t]|$)", lines[0]):
+        return None
+    cues: list[tuple[float, float, list[str]]] = []
+    reading = numbered = ignored = False
+    stray: list[str] = []
+    before = ""
+    for line in lines:
+        if match := _CUE.match(line):
+            if numbered:
+                cues[-1][2].pop()
+            if stray and before.strip():
+                stray.pop()
+            cues.append((_seconds(match[1]), _seconds(match[2]), []))
+            reading, numbered = True, False
+        elif _BROKEN_CUE.match(line):
+            return None
+        elif reading:
+            if line:
+                spoken = _TAG.sub("", _VOICE.sub(r"\1: ", line))
+                spoken = _ENTITY.sub(lambda entity: unescape(entity[0]), spoken)
+                cues[-1][2].append(spoken.strip())
+            elif vtt:
+                reading = False
+            numbered = line.strip().isdigit() and not before.strip()
+        elif line.strip():
+            if not before.strip():
+                ignored = line.startswith(("WEBVTT", "NOTE", "STYLE", "REGION"))
+            if not ignored:
+                stray.append(line)
+        before = line
+    if not cues and not vtt:
+        return None
+    sections: list[tuple[int, list[str]]] = []
+    shown_until, shown = -1.0, set[str]()
+    for start, end, words in sorted(cues, key=lambda cue: cue[0]):
+        fresh = [line for line in words if line and line not in shown]
+        rolling = start <= shown_until + _CUE_GAP_SECONDS and (
+            fresh or end - start < _CUE_GAP_SECONDS
+        )
+        for line in fresh if rolling else filter(None, words):
+            if not sections or int(start) - sections[-1][0] >= _SECTION_SECONDS:
+                sections.append((int(start), []))
+            sections[-1][1].append(line)
+        shown_until, shown = end, set(words)
+    if stray and not sections:
+        return None
+    return [
+        Section(
+            text="\n".join([f"[{label}]", *spoken]),
+            location=Location(kind="time", label=label, index=start),
+        )
+        for start, spoken in sections
+        for label in [f"{start // 3600}:{start % 3600 // 60:02}:{start % 60:02}"]
+    ]
+
+
 def _personal_root(base: Path, expected: str) -> int:
     """Check the directory we actually opened, including search permission."""
     handle = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -699,6 +782,10 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                         text = data.decode("utf-8").translate(_CONTROLS)
                     except UnicodeDecodeError:
                         text = None
+                subtitles: list[Section] | None = None
+                if text and path.suffix.lower() in SUBTITLES:
+                    subtitles = _subtitles(text, vtt=path.suffix.lower() == ".vtt")
+                    text = text if subtitles else None if subtitles is None else ""
                 if text == "" or (
                     settings.metadata and text is not None and not text.lstrip("\ufeff").strip()
                 ):
@@ -716,7 +803,7 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                     )
                 else:
                     title = _fit(stem) if stem else None
-                    sections = [Section(text=text or "\0")]
+                    sections = subtitles or [Section(text=text or "\0")]
                     name = title if text is not None and text != "\0" else None
                 yield from hand(
                     Upsert(
