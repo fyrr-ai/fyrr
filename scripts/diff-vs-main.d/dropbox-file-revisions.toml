@@ -1,0 +1,50 @@
+# Count the two listing pages, direct reads and both personal proofs.
+storage = ["local"]
+
+[fixture]
+documents = 0
+publish = false
+env = { FYRR_TEST_DROPBOX = "synthetic", FYRR_TEST_ALICE = "alice" }
+
+[fixture.fake]
+script = "test_dropbox.py"
+request_log = true
+source = """
+[[sources]]
+id = "docs"
+type = "dropbox"
+permissions = "sync"
+[sources.intervals]
+permissions = "5m"
+members = "5m"
+[sources.settings]
+api_endpoint = "{endpoint}"
+access_token = { env = "FYRR_TEST_DROPBOX" }
+[[sources.settings.profiles]]
+user_id = "alice"
+access_token = { env = "FYRR_TEST_ALICE" }
+[sources.scope]
+folder_path = "/Team/Příručky"
+"""
+
+[[step]]
+name = "read the file"
+run = ["writer", "sync", "docs", "--kind", "content"]
+want = 0
+
+[[step]]
+name = "publish the file"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "verify access and skip unchanged downloads"
+run = ["writer", "sync", "docs", "--kind", "content", "--kind", "permissions", "--kind", "reconcile"]
+want = 0
+
+[[step]]
+name = "publish access"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
