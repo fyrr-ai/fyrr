@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from documents import pdf, word
 from fake_http import Answer, JsonHandler, Serving, WorldAdapter
-from file_scans import check_quarantine, only_quarantined
+from file_scans import TALK, check_quarantine, only_quarantined, talk_sections
 
 from fyrr_connectors import _http, _snapshot, runtime, testkit
 from fyrr_connectors.config import ConfigError
@@ -398,6 +398,15 @@ def test_documents(s3, monkeypatch):
     monkeypatch.setattr(sys, "executable", "/bin/false")
     with pytest.raises(RuntimeError, match="document_worker_failed"):
         run(documents=True)
+
+
+def test_subtitles(s3):
+    run, replies, _, _ = s3
+    page = FIRST.replace("skip.pdf", "skip.vtt").replace("Size>0", f"Size>{len(TALK)}")
+    replies[LIST] = (200, page.encode(), {})
+    replies["/example/Team%20%2B/skip.vtt"] = (200, TALK, {"ETag": '"other"'})
+    change, _ = run()["changes"]
+    assert change["sections"] == talk_sections("skip.vtt")
 
 
 def test_reader_revisions(s3, monkeypatch):

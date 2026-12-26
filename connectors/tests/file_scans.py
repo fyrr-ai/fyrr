@@ -7,6 +7,21 @@ import pytest
 from fyrr_connectors import _snapshot, runtime, testkit
 from fyrr_connectors.arrow import rows_to_json
 
+TALK = b"WEBVTT\n\n00:31.000 --> 00:33.000\nAhoj\n\n01:02.000 --> 01:03.000\nDone\n"
+
+
+def talk_sections(title):
+    return [
+        {
+            "text": f"{title}\n\n[0:00:31]\nAhoj",
+            "location": {"kind": "time", "label": "0:00:31", "index": 31},
+        },
+        {
+            "text": "[0:01:02]\nDone",
+            "location": {"kind": "time", "label": "0:01:02", "index": 62},
+        },
+    ]
+
 
 def scan(provider, settings, scope, known, *, readers=("grp:testkit",), full=False):
     source = dict(

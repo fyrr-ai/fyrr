@@ -9,7 +9,7 @@ from typing import Self
 
 from .. import _http
 from .._delegated import CheckpointedFiles
-from .._files import FORMATS, require_documents
+from .._files import FORMATS, TEXT, require_documents
 from .._http import MAX_RESPONSE, entries
 from .._profiles import Principal
 from .._snapshot import File
@@ -84,7 +84,7 @@ def _items(client, folder: str, scope: Scope, count) -> Iterator[dict]:
             name = item.get("name")
             if not isinstance(name, str) or not name.strip() or "\0" in name:
                 raise ValueError("box_item_invalid")
-            if name.lower().endswith((".txt", ".md")) or (
+            if name.lower().endswith(TEXT) or (
                 scope.include_documents and name.lower().endswith(FORMATS)
             ):
                 yield item

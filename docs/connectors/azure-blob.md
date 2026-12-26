@@ -2,8 +2,9 @@
 
 > **In short**
 >
-> - **Reads** the `.txt` and `.md` blobs under one container prefix, in its subfolders
->   too, and [PDF and Office files](#pdf-and-office-files) if you turn them on.
+> - **Reads** the `.txt`, `.md` and [subtitle](README.md#subtitles-needs-v030) blobs under
+>   one container prefix, in its subfolders too, and
+>   [PDF and Office files](#pdf-and-office-files) if you turn them on.
 > - **Needs** a Microsoft Entra access token that can list and read the blobs.
 > - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
 > - **Tested** only against an imitation of the service, so start with test data

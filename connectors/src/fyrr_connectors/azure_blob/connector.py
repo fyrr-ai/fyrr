@@ -11,7 +11,7 @@ from xml.etree import ElementTree as ET
 from .. import _http
 from .._delegated import DelegatedFiles
 from .._file_scan import BlockedFile, FileScan
-from .._files import FORMATS, require_documents
+from .._files import FORMATS, TEXT, require_documents
 from .._item_scan import ItemError
 from .._snapshot import File
 from .._snapshot_http import client
@@ -86,7 +86,7 @@ def _files(api, scope: Scope, listed) -> Iterator[tuple[str, str, int | None]]:
     params = {"restype": "container", "comp": "list", "prefix": scope.prefix, "maxresults": "1000"}
     seen: set[str] = set()
     names: set[str] = set()
-    extensions = (".txt", ".md") + (FORMATS if scope.include_documents else ())
+    extensions = TEXT + (FORMATS if scope.include_documents else ())
     while True:
         data, _ = _download(api, f"/{scope.container}", params=params)
         page = parse(data, "azure_blob")

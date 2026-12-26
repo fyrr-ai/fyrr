@@ -2,7 +2,8 @@
 
 > **In short**
 >
-> - **Reads** `.txt` and `.md` files in one Dropbox folder. You can include
+> - **Reads** `.txt`, `.md` and [subtitle files](README.md#subtitles-needs-v030) in
+>   one Dropbox folder. You can include
 >   [subfolders or the whole Dropbox root](#scope) and
 >   [PDF and Office files](#pdf-and-office-files).
 > - **Leaves out** symlinks and files that need an export.

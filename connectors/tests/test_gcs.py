@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from documents import pdf, word
 from fake_http import JsonHandler, Serving, WorldAdapter
-from file_scans import check_content, check_quarantine, only_quarantined, scan
+from file_scans import TALK, check_content, check_quarantine, only_quarantined, scan, talk_sections
 
 from fyrr_connectors import _http, _snapshot, testkit
 from fyrr_connectors.config import ConfigError
@@ -227,6 +227,37 @@ def test_optional_documents(gcs):
         worker.return_value.returncode = 127
         with pytest.raises(RuntimeError, match="document_worker_failed"):
             run(documents=True)
+
+
+def test_subtitles(gcs):
+    run, item, page, media, calls, _, settings = gcs
+    page["items"] = [item]
+    srt = b"\xef\xbb\xbf1\r\n00:00:31,000 --> 00:00:33,000\r\nAhoj\r\n\r\n"
+    srt += b"2\r\n00:01:02,000 --> 00:01:03,000\r\nDone\r\n"
+    for name, data in (
+        ("docs/talk.vtt", TALK),
+        ("docs/talk.vtt", TALK.replace(b"33.000\n", b"33.000\f\n") + b"\0"),
+        ("docs/talk.SRT", srt),
+    ):
+        item.update(name=name, size=str(len(data)))
+        media["data"] = data
+        [change] = run()["changes"]
+        assert change["sections"] == talk_sections(name)
+        known = {change["root_id"]: change["source_revision"]}
+        assert not list(scan("gcs", settings, SCOPE, known).content(None))
+    item["name"] = "docs/talk.vtt"
+    for data in (b"", b"WEBVTT\n", b"WEBVTT\n\n00:01.000 --> 00:02.000\n<i></i>\n"):
+        item["size"] = str(len(data))
+        media["data"] = data
+        calls.clear()
+        assert not list(scan("gcs", settings, SCOPE, {}).content(None))
+        assert any(path.startswith("/download") for path, _ in calls) == bool(data)
+        assert run("reconcile")["root_ids"] == []
+    broken = TALK + b"\n00:00:01:12 --> 00:00:02:00\n"
+    for data in (b"\xff" + TALK, b"no subtitles", broken):
+        item["size"] = str(len(data))
+        media["data"] = data
+        only_quarantined("gcs", settings, SCOPE)
 
 
 def test_explicit_scope():

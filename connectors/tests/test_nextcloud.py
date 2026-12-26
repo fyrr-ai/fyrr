@@ -11,7 +11,7 @@ from xml.etree import ElementTree as ET
 import pytest
 from documents import pdf, word
 from fake_http import JsonHandler, Serving, WorldAdapter
-from file_scans import check_quarantine, only_quarantined, scan
+from file_scans import TALK, check_quarantine, only_quarantined, scan, talk_sections
 
 from fyrr_connectors import _http, runtime, testkit
 from fyrr_connectors.config import ConfigError
@@ -353,6 +353,15 @@ def test_mixed_files(dav, name):
     download["status"] = 401
     with pytest.raises(ValueError, match="http_failure"):
         run()
+
+
+def test_subtitles(dav):
+    run, _, listing, download, _, _ = dav
+    entry = response(BASE + "talk.vtt", 2).replace(f"<oc:size>{len(BODY)}", f"<oc:size>{len(TALK)}")
+    listing["entries"] = response(BASE, 1, (1, 0)) + entry
+    download["body"] = TALK
+    [change] = run()["changes"]
+    assert change["sections"] == talk_sections("talk.vtt")
 
 
 def test_documents(dav, monkeypatch):

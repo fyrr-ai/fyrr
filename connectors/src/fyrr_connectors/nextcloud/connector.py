@@ -11,7 +11,7 @@ from xml.etree.ElementTree import Element
 from .. import _http
 from .._delegated import FILE_SCAN_FAILURES, DelegatedSnapshot
 from .._file_scan import BlockedFile, FileScan
-from .._files import FORMATS, require_documents
+from .._files import FORMATS, TEXT, require_documents
 from .._item_scan import ItemError
 from .._profiles import Principal
 from .._snapshot import MAX_ENTRIES, File
@@ -258,7 +258,7 @@ def _files(
         if kind:
             if scope.include_subfolders:
                 children.append(_Folder(key + "/", identity, mounted))
-        elif name.lower().endswith((".txt", ".md")) or (
+        elif name.lower().endswith(TEXT) or (
             scope.include_documents and name.lower().endswith(FORMATS)
         ):
             files.append((identity, name, etag, size))

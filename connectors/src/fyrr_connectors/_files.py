@@ -6,8 +6,10 @@ import subprocess
 import sys
 from importlib.util import find_spec
 
+from ._local_probe import SUBTITLES
 from .config import ConfigModel, setting
 
+TEXT = (".txt", ".md", *sorted(SUBTITLES))
 FORMATS = (".pdf", ".docx", ".xlsx", ".pptx")
 
 

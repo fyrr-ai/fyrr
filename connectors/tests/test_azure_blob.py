@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 import pytest
 from documents import pdf, word
 from fake_http import JsonHandler, Serving
-from file_scans import check_content, check_quarantine, only_quarantined
+from file_scans import TALK, check_content, check_quarantine, only_quarantined, talk_sections
 from file_scans import scan as file_scan
 
 from fyrr_connectors import _http, runtime, testkit
@@ -312,6 +312,16 @@ def test_documents(azure, monkeypatch):
     monkeypatch.setattr(sys, "executable", "/bin/false")
     with pytest.raises(RuntimeError, match="document_worker_failed"):
         run(documents=True)
+
+
+def test_subtitles(azure):
+    run, pages, download, _, _, _ = azure
+    pages[1] = (
+        pages[1].replace(NAME, PREFIX + "talk.vtt").replace(f">{len(BODY)}<", f">{len(TALK)}<")
+    )
+    download["body"] = TALK
+    [change] = run()["changes"]
+    assert change["sections"] == talk_sections("talk.vtt")
 
 
 def test_changed_blobs(azure, monkeypatch):

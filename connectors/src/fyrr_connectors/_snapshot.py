@@ -13,6 +13,8 @@ from time import monotonic
 from typing import Protocol, overload
 from uuid import uuid4
 
+from ._files import FORMATS, TEXT, file_text
+from ._local_probe import SUBTITLES
 from .arrow import Delete, Metadata, Section, Upsert, _instant, rows_to_json
 from .connector import (
     Connector,
@@ -149,13 +151,15 @@ class File(_Entry):
     def render(
         self, readers: tuple[str, ...], limits: Limits, *, legacy: bool = False
     ) -> Upsert | None:
-        from ._files import FORMATS, file_text
+        from .local_files import _CONTROLS, _subtitles
 
         limit = limits.document_max_bytes
         data = self.download(limit)
+        name = self.title.lower()
+        subtitles: list[Section] | None = None
         if data is None:
             text = "\0"
-        elif self.title.lower().endswith(FORMATS):
+        elif name.endswith(FORMATS):
             try:
                 text = file_text(self.title, data, limit)
             except (ValueError, OSError) as error:
@@ -163,6 +167,9 @@ class File(_Entry):
         else:
             try:
                 text = data.decode("utf-8-sig")
+                if name.endswith(tuple(SUBTITLES)):
+                    subtitles = _subtitles(text.translate(_CONTROLS), vtt=name.endswith(".vtt"))
+                    text = "\0" if subtitles is None else "".join(part.text for part in subtitles)
             except UnicodeDecodeError:
                 text = "\0"
         if not text.strip():
@@ -171,6 +178,10 @@ class File(_Entry):
         # A quarantine marker must never be usable as proof of readable content.
         if data is None or change.sections[0].text == "\0":
             return replace(change, source_revision="invalid:" + self.stamp(readers, limits))
+        if subtitles:
+            title = self.title.encode("utf-8", "replace").decode()
+            first = replace(subtitles[0], text=f"{title}\n\n{subtitles[0].text}")
+            change = replace(change, sections=[first, *subtitles[1:]])
         if legacy:
             # Until content migrates this root, both accounts must prove the old
             # digest of the rendered document and its listed version.
@@ -334,7 +345,7 @@ class Snapshot(Connector[SettingsT, ScopeT]):
         return change
 
     def _readable(self, doc: Document) -> bool:
-        """Can this single-section snapshot document survive writer preparation?"""
+        """Can this snapshot document survive writer preparation?"""
         change = self._document_change(doc)
         text = change.sections[0].text
         if text == "\0":
@@ -378,11 +389,7 @@ class Snapshot(Connector[SettingsT, ScopeT]):
             if self._unchanged(doc, known):
                 return None
             # A zero-byte replacement still needs a conditional read before deletion.
-            if (
-                doc.size == 0
-                and doc.root_id not in known
-                and doc.title.lower().endswith((".txt", ".md"))
-            ):
+            if doc.size == 0 and doc.root_id not in known and doc.title.lower().endswith(TEXT):
                 seen.remove(doc.root_id)
                 return None
         change = self._document_change(doc)
