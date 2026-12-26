@@ -227,8 +227,8 @@ async fn file_links(commit: &Path, directory: &DirectorySnapshot, client: &mut M
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(socket, api).await.unwrap() });
-    let run = |ok: bool| {
-        let out = host_command(&path)
+    let pull_links = |path: &Path, ok: bool| {
+        let out = host_command(path)
             .env("TEST_TOKEN", "fixture-token")
             .args(["writer", "sync", "--directory"])
             .output()
@@ -242,6 +242,7 @@ async fn file_links(commit: &Path, directory: &DirectorySnapshot, client: &mut M
             );
         }
     };
+    let run = |ok| pull_links(&path, ok);
     let hits = |client: &mut Mcp| {
         fixture_hits(client)["structuredContent"]["hits"]
             .as_array()
@@ -263,6 +264,44 @@ async fn file_links(commit: &Path, directory: &DirectorySnapshot, client: &mut M
             )
         };
         text.push_str(&format!("links_file='{}'\n", file.display()));
+        if kind != "scim" {
+            // A first pull, also after a copy, must not assume an empty file.
+            use super::namespaces::{copied, elsewhere, storage_of};
+            let (worker, fresh, root) = super::incremental_source::fixture_host_at(
+                8,
+                false,
+                "dense-fixture",
+                setup_sized(Backend::Local, 8),
+            );
+            publish_initial(&worker, &fresh, &root);
+            let settings = text.split_once("[identity.directory]").unwrap().1;
+            write(
+                &fresh,
+                format!(
+                    "{}\n[identity.directory]{settings}",
+                    read_to_string(&fresh).unwrap()
+                ),
+            )
+            .unwrap();
+            let restored = elsewhere(&fresh, "restored", None);
+            for target in [&fresh, &restored] {
+                if target == &restored {
+                    copied(&fresh, &restored);
+                    assert!(artifact(target).await.1.closed().is_some());
+                }
+                let _ = std::fs::remove_file(&file);
+                let before = artifact(target).await.0.identity;
+                pull_links(target, false);
+                assert_eq!(artifact(target).await.0.identity, before, "{kind}");
+                write(&file, json!([link, other]).to_string()).unwrap();
+                pull_links(target, true);
+                assert_eq!(published(target).await.links.len(), 2);
+                if target == &fresh {
+                    assert_eq!(hits(&mut Mcp::open(&worker)), 0);
+                }
+            }
+            std::fs::remove_dir_all(storage_of(&restored)).unwrap();
+        }
         write(&path, text).unwrap();
         for (rows, expected) in [
             (json!([link]), 2),
@@ -296,6 +335,53 @@ async fn file_links(commit: &Path, directory: &DirectorySnapshot, client: &mut M
             assert!(artifact(commit).await.1.principals.is_empty());
             enabled.store(true, Ordering::SeqCst);
             super::directory::snapshot_config(commit, directory);
+        }
+        if kind != "scim" {
+            // No re-enable or membership addition under the previous links.
+            run(false);
+            assert!(artifact(commit).await.1.principals.is_empty());
+            let generation = artifact(commit).await.0.identity.generation;
+            let unrelated =
+                json!({"source":"incremental","account":"other","person":"fixture@example.test"});
+            write(&file, json!(vec![unrelated; 20_000]).to_string()).unwrap();
+            if kind == "snapshot" {
+                // Interrupt just after the first head publication. It must
+                // already carry both the re-enable and the link removal.
+                use super::boundary::{RequestGate, proxied, proxy_at_boundary};
+                let sealed = AtomicBool::new(false);
+                let (gate, hook) = RequestGate::new(move |request, _, after| {
+                    if after && request.starts_with("PUT ") && request.contains("/directory/") {
+                        sealed.store(true, Ordering::SeqCst);
+                    }
+                    after
+                        && request.starts_with("PUT ")
+                        && request.contains("/head.json")
+                        && sealed.load(Ordering::SeqCst)
+                });
+                let (proxy, _guard) = proxy_at_boundary(
+                    std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
+                    Arc::default(),
+                    hook,
+                );
+                let gate = gate;
+                let mut child = host_command(&proxied(&path, &proxy))
+                    .args(["writer", "sync", "--directory"])
+                    .spawn()
+                    .unwrap();
+                gate.entered();
+                child.kill().unwrap();
+                gate.release();
+                child.wait().unwrap();
+                fyrr_core::clock::advance(
+                    fyrr_core::limits::LEASE_TTL + std::time::Duration::from_secs(1),
+                )
+                .unwrap();
+            } else {
+                run(true);
+            }
+            assert_eq!(artifact(commit).await.0.identity.generation, generation + 1);
+            assert_eq!(published(commit).await.links.len(), 20_000);
+            assert_eq!(hits(client), 0);
         }
         write(&file, "[]").unwrap();
         run(true);

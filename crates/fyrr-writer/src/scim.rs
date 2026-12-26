@@ -1314,7 +1314,9 @@ async fn build(
     };
     let mut snapshot = state.snapshot(config)?;
     if let Some(current) = current {
-        snapshot.links = current.links.clone();
+        snapshot.links.clone_from(&current.links);
+    } else {
+        snapshot.links = crate::directory_pull::initial_links(config).await?;
     }
     let bytes = serde_json::to_vec(&state).map_err(|_| ScimError::new(400, "invalidSyntax"))?;
     drop(state);

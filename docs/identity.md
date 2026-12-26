@@ -246,9 +246,10 @@ Slack and Jira sources without `settings.corporate_domains` use `verified_domain
 
 To read a `keycloak` or `snapshot` directory at once, run `fyrr writer sync --directory`.
 
-**The last published directory stays in force** until a newer one replaces it, however old it
-is. A failed read publishes nothing, so people who left keep their access until a later read
-succeeds. [Watch for failed reads](operations.md#causes-of-a-failed-directory-pull).
+**If the provider read fails**, the last published directory stays in force, however old
+it is. People who left can keep their access until a later read succeeds.
+A failure of the [links file](#link-source-accounts-to-people) alone still allows
+revocations. [Watch for failed reads](operations.md#causes-of-a-failed-directory-pull).
 
 ### Link source accounts to people
 
@@ -278,15 +279,22 @@ all links. Publish that change before you stop using the file.
 - To refuse an account even with matching e-mail, list it with two different
   people. Neither gets access through that account.
 - `fyrr writer serve` checks the file every `sync_interval` (default 15 minutes),
-  including with SCIM. SCIM pushes leave links alone. To apply the file now,
-  run `fyrr writer sync --directory`. A successful pull publishes the change
+  including with SCIM. A pull publishes users, groups and links together.
+  After the first publication, SCIM pushes keep the published links. To apply
+  the file now, run `fyrr writer sync --directory`. A successful pull publishes the change
   immediately. A new reader sees it at startup. Allow up to two
   `reader.version_check_interval` periods (60 seconds by default) for a running
   reader to refuse a search that depended on the removed link.
 - `directory_links_invalid` means the file is missing, unreadable or invalid.
-  Check the path, permissions, JSON and `identity.max_snapshot_bytes`. The last
-  published links stay in force. User and group changes still publish, including
-  disables and removals. Fix the file and run the pull again.
+  Check the path, permissions, JSON and `identity.max_snapshot_bytes`. Keycloak
+  and snapshot pulls keep the published links and apply only revocations, such as
+  disabling a user or removing a group member. New grants wait for a valid file.
+  Fix the file and run the pull again.
+- The first directory publication requires a readable, valid file. This also
+  applies after a namespace copy. The first SCIM push returns `503` if it cannot
+  load the file. During recovery the timer waits for provisioning or confirmation
+  before publishing links. `writer namespace recovery confirm --directory` reads
+  the file again, even for an empty SCIM directory.
 
 ### Keycloak
 

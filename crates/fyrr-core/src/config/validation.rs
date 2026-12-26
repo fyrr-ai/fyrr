@@ -831,13 +831,15 @@ fn directory(config: &Config, error: &mut impl FnMut(&str, String)) {
             }
         }
     }
-    if config.identity.directory.provider == DirectoryProvider::None
-        && config.identity.directory.links_file.is_some()
-    {
-        error(
-            "identity.directory.links_file",
-            "requires a directory provider".into(),
-        );
+    if let Some(path) = &config.identity.directory.links_file {
+        if path.as_os_str().is_empty() {
+            error("identity.directory.links_file", "must not be empty".into());
+        } else if config.identity.directory.provider == DirectoryProvider::None {
+            error(
+                "identity.directory.links_file",
+                "requires a directory provider".into(),
+            );
+        }
     }
     if config.identity.directory.provider == DirectoryProvider::Snapshot
         && config.identity.directory.snapshot_file.is_none()

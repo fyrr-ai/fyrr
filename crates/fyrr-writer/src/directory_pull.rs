@@ -798,15 +798,78 @@ fn read_links(
     })
 }
 
+/// Keep only grants common to both directories while the links are unavailable.
+/// Start with the old rows so the result fits wherever the old snapshot did.
+/// Inactive rows and ambiguous names must stay: dropping one owner can itself
+/// grant a verified address or a sign-in subject to the remaining owner.
+fn revocations(old: &DirectorySnapshot, next: &DirectorySnapshot) -> DirectorySnapshot {
+    fn owners(snapshot: &DirectorySnapshot) -> BTreeMap<(bool, &str), Option<&str>> {
+        let mut owners = BTreeMap::new();
+        for user in &snapshot.users {
+            for (subject, id) in std::iter::once(&user.key)
+                .chain(&user.aliases)
+                .map(|id| (false, id))
+                .chain(user.subjects.iter().map(|id| (true, id)))
+            {
+                let key = Some(user.key.as_str());
+                let owner = owners.entry((subject, id.as_str())).or_insert(key);
+                if *owner != key {
+                    *owner = None;
+                }
+            }
+        }
+        owners
+    }
+    let before = owners(old);
+    let after = owners(next);
+    let mut result = old.clone();
+    result.built_at = next.built_at;
+    let active: BTreeSet<_> = next
+        .users
+        .iter()
+        .filter(|u| u.active)
+        .map(|u| (&u.key, &u.token))
+        .collect();
+    for user in &mut result.users {
+        let keep = |id: &str, subject| {
+            let name = (subject, id);
+            before[&name].is_none() || after.get(&name) == Some(&Some(user.key.as_str()))
+        };
+        user.active &= active.contains(&(&user.key, &user.token)) && keep(&user.key, false);
+        user.aliases.retain(|id| keep(id, false));
+        user.subjects.retain(|id| keep(id, true));
+    }
+    let groups: BTreeMap<_, _> = next.groups.iter().map(|g| (&g.token, &g.members)).collect();
+    result.groups.retain_mut(|group| {
+        let Some(members) = groups.get(&group.token) else {
+            return false;
+        };
+        let allowed: BTreeSet<_> = members.iter().collect();
+        group.members.retain(|m| allowed.contains(m));
+        true
+    });
+    result
+}
+
+/// The first SCIM publication (including confirmation of an empty copy)
+/// must use the configured file. Only an unconfigured file means no links.
+pub(crate) async fn initial_links(config: &Config) -> Result<Vec<AccountLink>> {
+    match &config.identity.directory.links_file {
+        Some(path) => read_links(config, path.clone())
+            .await
+            .map_err(|_| WriterError::DirectoryLinksInvalid)?,
+        None => Ok(Vec::new()),
+    }
+}
+
 /// SCIM owns the users, groups and resource pointer. An unchanged file takes
 /// no lease. Fence a change against any publication since before the file read.
-async fn scim_links(config: &Config, path: std::path::PathBuf, timeout: Duration) -> Result<Value> {
+async fn scim_links(config: &Config, timeout: Duration) -> Result<Value> {
     let head = fyrr_storage::optional_head(config)
         .await?
         .ok_or(WriterError::NamespaceUnavailable)?;
-    let links = tokio::time::timeout(timeout, read_links(config, path))
+    let links = tokio::time::timeout(timeout, initial_links(config))
         .await
-        .map_err(|_| WriterError::DirectoryLinksInvalid)?
         .map_err(|_| WriterError::DirectoryLinksInvalid)??;
     let prior = crate::directory::Prior::read(config, &head).await?;
     if prior
@@ -816,11 +879,13 @@ async fn scim_links(config: &Config, path: std::path::PathBuf, timeout: Duration
     {
         return Err(WriterError::DirectoryOfAnotherProvider);
     }
-    if prior
-        .snapshot
-        .as_ref()
-        .map_or(&[][..], |s| s.links.as_slice())
-        == links
+    // A copy must wait for actual provisioning or operator confirmation.
+    if (prior.awaiting_directory() && prior.snapshot.as_ref().is_none_or(|s| s.state.is_none()))
+        || prior
+            .snapshot
+            .as_ref()
+            .map_or(&[][..], |s| s.links.as_slice())
+            == links
     {
         return Ok(crate::directory::Published::Unchanged {
             generation: head.identity.generation,
@@ -872,10 +937,22 @@ pub(crate) async fn pull_during<F: std::future::Future<Output = ()>>(
     ) -> F,
 ) -> Result<Option<Value>> {
     let settings = &config.identity.directory;
-    if settings.provider == DirectoryProvider::Scim
-        && let Some(path) = &settings.links_file
-    {
-        return scim_links(config, path.clone(), timeout).await.map(Some);
+    if settings.provider == DirectoryProvider::Scim && settings.links_file.is_some() {
+        // A push can land between the file read and acquiring the lease.
+        // Retry with both inputs fresh, never replay the earlier file.
+        for attempt in 0.. {
+            if stop.is_some_and(|s| s.is_cancelled()) {
+                return Ok(None);
+            }
+            match scim_links(config, timeout).await {
+                Err(WriterError::DirectorySnapshotStale | WriterError::CommitterBusy)
+                    if attempt < 2 =>
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                result => return result.map(Some),
+            }
+        }
     }
     // The namespace lease is held from before the read until its publication, so
     // an older read can never publish after a newer one and restore a grant that
@@ -929,60 +1006,45 @@ pub(crate) async fn pull_during<F: std::future::Future<Output = ()>>(
         };
         // The directory input carries the instant the read started.
         snapshot.built_at = read_started;
-        // A configured file owns all links. Never let a slow or broken file
-        // hold up a provider revocation. Keep the last published links until
-        // the replacement is complete, including on snapshot pulls.
         let mut prior = None;
         if settings.provider == DirectoryProvider::Keycloak || links.is_some() {
             let previous = crate::directory::Prior::read(config, &lease.head().await?).await?;
-            snapshot.links = previous
-                .snapshot
-                .as_ref()
-                .map_or_default(|s| s.links.clone());
-            prior = Some(previous);
-        }
-        let mut failed = false;
-        if let Some(task) = links {
-            let first = if task.is_finished() {
-                None
-            } else {
-                let published = crate::directory::publish_read(
-                    config,
-                    &snapshot,
-                    &lease,
-                    prior.take(),
-                    Some(made_at),
-                )
-                .await?;
-                snapshot.built_at = fyrr_core::clock::now();
-                Some(published)
-            };
-            match tokio::time::timeout(timeout, task).await {
-                Ok(Ok(Ok(new))) => {
-                    let old = std::mem::replace(&mut snapshot.links, new);
-                    if fyrr_core::limits::json_len(&snapshot, fyrr_core::limits::Json::Contract)
-                        as u64
-                        > config.identity.max_snapshot_bytes.as_u64()
-                    {
-                        snapshot.links = old;
-                        failed = true;
-                    } else if let Some(published) = first
-                        && snapshot.links == old
-                    {
-                        return Ok(Some(published.report(config)));
+            if let Some(task) = links {
+                let loaded = match tokio::time::timeout(timeout, task).await {
+                    Ok(Ok(Ok(new))) => {
+                        snapshot.links = new;
+                        fyrr_core::limits::json_len(&snapshot, fyrr_core::limits::Json::Contract)
+                            as u64
+                            <= config.identity.max_snapshot_bytes.as_u64()
                     }
+                    _ => false,
+                };
+                if !loaded {
+                    // With no baseline there are no grants to revoke. A partial
+                    // refresh can never clear the copy's recovery gate.
+                    if let Some(old) = &previous.snapshot {
+                        if old.namespace != snapshot.namespace || old.hashing != snapshot.hashing {
+                            return Err(WriterError::DirectorySnapshotInvalid);
+                        }
+                        let limited = revocations(old, &snapshot);
+                        crate::directory::publish_read(
+                            config,
+                            &limited,
+                            &lease,
+                            Some(previous),
+                            None,
+                        )
+                        .await?;
+                    }
+                    return Err(WriterError::DirectoryLinksInvalid);
                 }
-                _ => failed = true,
+            } else if let Some(old) = &previous.snapshot {
+                snapshot.links.clone_from(&old.links);
             }
-            if failed && prior.is_none() {
-                return Err(WriterError::DirectoryLinksInvalid);
-            }
+            prior = Some(previous);
         }
         let published =
             crate::directory::publish_read(config, &snapshot, &lease, prior, Some(made_at)).await?;
-        if failed {
-            return Err(WriterError::DirectoryLinksInvalid);
-        }
         Ok(Some(published.report(config)))
     })
     .await
