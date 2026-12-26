@@ -1,4 +1,4 @@
-//! The `fyrr` binary: `reader`, `writer` and `config` subcommands.
+//! The `fyrr` binary: `search`, `reader`, `writer` and `config` subcommands.
 //!
 //! Built twice: the full build (default feature `writer`) for the `fyrr`
 //! image, and the reader-only build (`--no-default-features`) for the
@@ -17,6 +17,7 @@ use fyrr_core::config::{
     self, Config, Issue, LoadedConfig, PermissionsMode, ProcessEnvironment, Severity,
 };
 use fyrr_core::exit;
+use fyrr_reader::cli::ReaderCommand;
 
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
 #[global_allocator]
@@ -82,6 +83,10 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Search as `identity.stdio_user`, the same as `fyrr reader search`.
+    /// On a terminal, leave out the query to search as you type.
+    #[command(visible_alias = "s")]
+    Search(fyrr_reader::cli::SearchArgs),
     /// Search a local folder over MCP stdio for yourself only. Do not serve a team this way.
     #[cfg(feature = "writer")]
     Mcp {
@@ -96,7 +101,7 @@ enum Command {
     },
     /// Read-only serving (the fyrr-reader image).
     #[command(subcommand)]
-    Reader(fyrr_reader::cli::ReaderCommand),
+    Reader(ReaderCommand),
     /// Sync, commit, maintenance and administration (full build only).
     #[cfg(feature = "writer")]
     #[command(subcommand)]
@@ -134,6 +139,10 @@ fn main() -> ExitCode {
         Err(error) => return usage_error(&error),
     };
     match &cli.command {
+        Command::Search(args) => {
+            apply_reader_environment();
+            fyrr_reader::cli::run(&ReaderCommand::Search(args.clone()), &cli.config)
+        }
         #[cfg(feature = "writer")]
         Command::Mcp {
             folder,

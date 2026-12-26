@@ -575,11 +575,13 @@ mod tests;
 
 mod chatgpt;
 pub(crate) mod compact;
+mod interactive;
 pub(crate) mod mcp;
 mod preparation;
 mod request;
 mod scheduler;
 mod stdio;
+pub(crate) use interactive::search_as_you_type;
 use preparation::*;
 use request::execute;
 pub(crate) use request::{RequestAccess, ToolCall, fit_search};

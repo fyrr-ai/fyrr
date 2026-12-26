@@ -64,7 +64,7 @@ sha2 = "0.11"
 # on the thread that waits for it.
 libc = "0.2"
 # Safe Unix process-group signals and committed-memory limits for workers.
-rustix = { version = "1.1", features = ["process", "stdio", "fs", "rand", "net"] }
+rustix = { version = "1.1", features = ["process", "stdio", "fs", "rand", "net", "termios"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 half = "2"
 # Already in the graph through Arrow IPC. Keep excess commit candidates in RAM.

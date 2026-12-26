@@ -3,6 +3,7 @@
 //! permission filtering, maintenance and verification.
 use super::*;
 use fyrr_core::config::StorageBackend;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 
 fn mode(path: &Path) -> u32 {
@@ -11,6 +12,46 @@ fn mode(path: &Path) -> u32 {
         .permissions()
         .mode()
         & 0o777
+}
+
+/// What fyrr writes to a terminal of 24 rows and 80 columns, on which each of
+/// the `keys` is typed once the text before it has appeared.
+fn on_terminal(config: &Path, args: &[&str], keys: &[(&str, &str)]) -> String {
+    let fyrr = crate::common::binary();
+    let mut terminal = Command::new("timeout")
+        .args([
+            "60",
+            "script",
+            "-qec",
+            "exec \"$FYRR\" --config \"$FYRR_CONFIG\" $ARGS",
+            "/dev/null",
+        ])
+        .env("FYRR", fyrr)
+        .env("FYRR_CONFIG", config)
+        .env("ARGS", args.join(" "))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = terminal.stdin.take().unwrap();
+    let mut stdout = terminal.stdout.take().unwrap();
+    let (mut written, mut seen, mut chunk) = (Vec::new(), 0, [0; 4096]);
+    let mut keys = keys.iter();
+    let mut next = keys.next();
+    while let Ok(read @ 1..) = stdout.read(&mut chunk) {
+        written.extend_from_slice(&chunk[..read]);
+        if let Some((after, typed)) = next
+            && String::from_utf8_lossy(&written[seen..]).contains(after)
+        {
+            seen = written.len();
+            stdin.write_all(typed.as_bytes()).unwrap();
+            next = keys.next();
+        }
+    }
+    let status = terminal.wait().unwrap();
+    let written = String::from_utf8(written).unwrap();
+    assert!(status.success(), "{status} {written:?}");
+    written
 }
 
 #[tokio::test]
@@ -94,6 +135,24 @@ async fn local_storage_publishes_and_serves_with_permission_filtering() {
             .unwrap()
             .is_empty()
     );
+
+    // Typed on a terminal, the query finds the same documents as they change.
+    let (open, found) = ("Type to search", "found in ");
+    let keys = [(open, "fixture quality"), (found, "\x17query\r")];
+    let typed = on_terminal(&config, &["search"], &keys);
+    assert!(typed.contains(" fixture query\x1b7"), "{typed:?}");
+    let (screen, printed) = typed.rsplit_once("\x1b[?1049l").unwrap();
+    assert!(screen.contains("found in "), "{screen:?}");
+    let ids = hits.iter().map(|hit| hit["root_id"].as_str().unwrap());
+    for (index, id) in ids.take(10).enumerate() {
+        assert!(
+            printed.contains(&format!("{}. {id} (allowed)\r\n", index + 1)),
+            "{printed:?}"
+        );
+    }
+    assert!(!typed.contains("denied"), "{typed:?}");
+    let left = on_terminal(&config, &["s"], &[(open, "\x1b")]);
+    assert!(left.ends_with("\x1b[?1049l"), "{left:?}");
 
     // The same subject when the file also serves HTTP, and none without one.
     let http = root.join("http.toml");

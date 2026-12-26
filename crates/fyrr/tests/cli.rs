@@ -311,6 +311,8 @@ fn reader_commands_require_configuration() {
         &["reader", "serve"][..],
         &["reader", "check"],
         &["reader", "search", "query"],
+        &["search", "query"],
+        &["s", "query"],
     ] {
         let output = fyrr(args, false);
         let (_, stderr) = text(&output);
