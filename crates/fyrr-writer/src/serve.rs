@@ -21,6 +21,8 @@ struct FolderRecovery {
     marker: PathBuf,
     pending: PathBuf,
     scanned: std::sync::Mutex<Option<Instant>>,
+    /// The last session did not end cleanly, and no scan of ours is published yet.
+    recovering: AtomicBool,
 }
 
 impl FolderRecovery {
@@ -40,8 +42,12 @@ impl FolderRecovery {
             *scanned = None;
             let _ = std::fs::File::create_new(&self.marker);
         } else if report.is_some_and(crate::sync::PreparedReport::failed) {
-            // Only sync_busy. Never clear a previous failure on contention.
-            let _ = std::fs::remove_file(&self.pending);
+            // Only sync_busy. Never clear a previous failure on contention. The
+            // worker of a killed session is no healthy peer: it can take a lease
+            // until its signal arrives, and dies without a scan.
+            if !self.recovering.load(Ordering::Acquire) {
+                let _ = std::fs::remove_file(&self.pending);
+            }
         } else if let Some(report) = report
             && report.kinds.iter().flatten().any(|k| {
                 k.kind == fyrr_core::connector::SyncKind::Content
@@ -64,6 +70,7 @@ impl namespace::Observer for FolderRecovery {
         if scanned.is_some_and(|at| at <= began) && self.root.readable() {
             let _ = std::fs::remove_file(&self.pending);
             let _ = std::fs::remove_file(&self.marker);
+            self.recovering.store(false, Ordering::Release);
             *scanned = None;
         }
     }
@@ -95,24 +102,21 @@ pub(crate) async fn run(
             marker: path.with_extension("failed"),
             pending: path.with_extension("pending"),
             scanned: Default::default(),
+            recovering: Default::default(),
         })
     });
     let _session = if let Some(folder) = &recovery {
         // Only the elected writer reaches here. A surviving marker means that its
         // predecessor or that one's worker was killed and may have left a lease.
-        // Our own scan can start now, and `pending` hides cached answers until it
-        // is published. A lease that stays looks like healthy contention.
+        // End it, so that our own scan can start now. If that fails, it runs out.
         let running = path.with_extension("running");
         if running.exists() {
-            match crate::lease::end_killed(&loaded.config).await {
-                Ok(()) => std::fs::remove_file(&running),
-                Err(_) => std::fs::rename(&running, &folder.marker),
-            }
-            .map_err(|_| WriterError::StorageUnavailable)?;
+            folder.recovering.store(true, Ordering::Release);
+            let _ = crate::lease::end_killed(&loaded.config).await;
         }
         // Standby readers can detect our exit before the next election.
         let session =
-            std::fs::File::create_new(running).map_err(|_| WriterError::StorageUnavailable)?;
+            std::fs::File::create(running).map_err(|_| WriterError::StorageUnavailable)?;
         session
             .lock()
             .map_err(|_| WriterError::StorageUnavailable)?;
@@ -205,7 +209,8 @@ pub(crate) async fn run(
             );
             if let Some(folder) = &folder {
                 // Let the local scan release its lease. `running` outlives a
-                // worker that we stop, so that the next session ends its lease.
+                // worker that we stop and a recovery without a published scan,
+                // so that the next session recovers.
                 let until = Instant::now() + Duration::from_secs(2);
                 let mut stopped = false;
                 for mut worker in running {
@@ -228,7 +233,7 @@ pub(crate) async fn run(
                         }
                     }
                 }
-                if !stopped {
+                if !stopped && !folder.recovering.load(Ordering::Acquire) {
                     let _ = std::fs::remove_file(path.with_extension("running"));
                 }
             }

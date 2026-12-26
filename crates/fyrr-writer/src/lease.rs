@@ -134,7 +134,7 @@ leased!(ServingHead, fyrr_core::connector::CursorState);
 
 /// Ends the live lease of the document at `path`, if there is one, as if it ran
 /// out now: `UNIX_EPOCH` would say that its holder gave it back. Only for a
-/// caller that knows that the holder's process is gone.
+/// caller that knows that the holder is gone or about to end.
 async fn end<D: Leased>(store: &dyn ObjectStore, path: &Path) -> Result<()> {
     let object = match store.get(path).await {
         Ok(object) => object,
@@ -157,7 +157,8 @@ async fn end<D: Leased>(store: &dyn ObjectStore, path: &Path) -> Result<()> {
 
 /// [`end`]s what a killed folder session and its worker held: the lease of the
 /// namespace and those of the cursors. The caller holds the folder's lock, which
-/// admits one writer.
+/// admits one writer. The worker outlives its session by the time its signal takes,
+/// so it can still take a lease after this.
 pub(crate) async fn end_killed(config: &Config) -> Result<()> {
     let (store, root) = namespace_store(config)?;
     end::<ServingHead>(store.as_ref(), &root.clone().join("head.json")).await?;
