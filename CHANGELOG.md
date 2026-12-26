@@ -24,7 +24,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [Microsoft Entra ID and Okta sign-in](docs/identity.md#sign-in-with-microsoft-entra-id-or-okta) can match access tokens to SCIM users by immutable ID (needs v0.3.0).
 - [SCIM provisioning](docs/identity.md#scim) accepts the documented Microsoft Entra ID and Okta requests, including changes without `If-Match` (needs v0.3.0).
 - HTTP readers can show a public [setup page](docs/connect.md#the-team-setup-page) with the server address, Claude connector links and instructions for each assistant (needs v0.3.0).
-- The [team server](docs/team-login.md) can import a Keycloak realm for Google Workspace or Microsoft Entra ID sign-in.
+- The [team server](docs/team-login.md) can import a Keycloak realm for Google Workspace, Microsoft Entra ID or [LDAP and Active Directory](docs/team-login.md#ldap-or-active-directory) sign-in.
 - [Microsoft 365 sources](docs/connectors/README.md#microsoft-365-app-registration-needs-v030) with fixed readers can renew Graph tokens during a scan using an app registration, except for OneNote.
 - The [web connector](docs/connectors/web.md#follow-a-sitemap) can find new pages from a sitemap and respects `robots.txt` for both sitemaps and explicit paths.
 - [GitLab issues and merge requests](docs/connectors/gitlab.md#issues-and-merge-requests) can include searchable comments and replies with links back to GitLab when you set `comments = true`.

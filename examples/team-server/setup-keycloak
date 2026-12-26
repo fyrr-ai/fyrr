@@ -3,6 +3,7 @@
 set -euo pipefail
 set -C
 : "${FYRR_HOST:?}" "${SSO_HOST:?}" "${COMPANY_DOMAIN:?}"
+overlay=
 case "${IDP:?}" in
   google) ;;
   microsoft)
@@ -10,13 +11,30 @@ case "${IDP:?}" in
       echo "Set TENANT_ID to your directory (tenant) ID." >&2
       exit 1
     fi ;;
-  *) echo "Use IDP=google or IDP=microsoft." >&2; exit 1 ;;
+  ldap)
+    : "${LDAP_URL:?}" "${LDAP_USERS_DN:?}" "${LDAP_GROUPS_DN:?}" "${LDAP_BIND_DN:?}"
+    if [[ ! $LDAP_URL =~ ^ldaps?://[[:alnum:]][[:alnum:].-]*(:[0-9]+)?$ ]] ||
+       [[ $LDAP_URL == ldap://* && ${LDAP_STARTTLS:-} != true ]]; then
+      echo "Use ldaps://host[:port] or ldap://host[:port] with LDAP_STARTTLS=true." >&2
+      exit 1
+    fi
+    case "${LDAP_VENDOR:-other}" in
+      other|ad) ;;
+      *) echo "Use LDAP_VENDOR=other or LDAP_VENDOR=ad." >&2; exit 1 ;;
+    esac
+    overlay=:ldap.yaml
+    jq -f ldap.jq team-realm.json > ldap-realm.json
+    mkdir truststores
+    if [[ -n ${LDAP_CA:-} ]]; then
+      openssl x509 -in "$LDAP_CA" -out truststores/ldap.pem
+    fi ;;
+  *) echo "Use IDP=google, IDP=microsoft or IDP=ldap." >&2; exit 1 ;;
 esac
 (
   umask 077
   cat > .env <<EOF
 COMPOSE_PROJECT_NAME=fyrr-login
-COMPOSE_FILE=compose.yaml:keycloak.yaml
+COMPOSE_FILE=compose.yaml:keycloak.yaml$overlay
 FYRR_HOST=$FYRR_HOST
 SSO_HOST=$SSO_HOST
 COMPANY_DOMAIN=$COMPANY_DOMAIN
@@ -30,6 +48,10 @@ FYRR_ENCRYPTION_KEY=$(openssl rand -hex 32)
 FYRR_DIRECTORY_CLIENT_SECRET=$(openssl rand -hex 32)
 EOF
 )
+if [[ $IDP == ldap ]]; then
+  sed -i '/^IDP_CLIENT_ID=/d;s/^IDP_CLIENT_SECRET=/LDAP_BIND_PASSWORD=/' .env
+  sed -i '/^      IDP_CLIENT_/d' keycloak.yaml
+fi
 sed -i -e '/^# BEGIN ada$/,/^# END grace$/d' \
   -e '/^\[identity\]$/a encryption_key = { env = "FYRR_ENCRYPTION_KEY" }' \
   -e '/^# connect_page = true$/a # oauth_client_id = "fyrr-mcp"' \
