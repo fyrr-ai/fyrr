@@ -24,10 +24,11 @@ enum Code {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Failure {
     code: Code,
+    #[serde(default, deserialize_with = "ProviderCause::stored")]
     cause: Option<ProviderCause>,
     at: DateTime<Utc>,
     retry_at: Option<DateTime<Utc>>,
-    kind: Option<SyncKind>,
+    pub(crate) kind: Option<SyncKind>,
 }
 
 impl Failure {
@@ -136,7 +137,9 @@ fn update(path: &Path, event: Update) -> io::Result<()> {
     match event {
         Update::Completed(kinds) => {
             if let Some(failure) = read(path)
-                && failure.kind.is_none_or(|kind| kinds.contains(&kind))
+                // A worker lost without a report may have died in content
+                // before it could read the rights. Reading those alone cannot clear it.
+                && kinds.contains(&failure.kind.unwrap_or(SyncKind::Content))
             {
                 fs::remove_file(path)?;
             }

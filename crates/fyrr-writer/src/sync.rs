@@ -122,6 +122,14 @@ impl ProviderCause {
         ))
     }
 
+    /// A damaged local record is no evidence that Python failed.
+    pub(crate) fn stored<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Self>, D::Error> {
+        Ok(Option::<String>::deserialize(d)?.and_then(|text| {
+            let cause = Self::parse(&text);
+            (cause.as_str() == text).then_some(cause)
+        }))
+    }
+
     pub(crate) const fn as_str(self) -> &'static str {
         self.0
     }
@@ -1237,10 +1245,11 @@ pub(crate) fn prepared(
                 .ok()
                 .and_then(Outcome::failure)
                 .unwrap_or(Diagnostic::WorkerFailure);
-            records.failed(
-                source,
-                Failure::new(None, diagnostic, fyrr_core::clock::now(), None),
-            );
+            let mut failure = Failure::new(None, diagnostic, fyrr_core::clock::now(), None);
+            if let [kind] = kinds[index].as_slice() {
+                failure.kind = Some(*kind);
+            }
+            records.failed(source, failure);
             if let Ok(Outcome::TimedOut(timeout)) = &outcome {
                 eprintln!(
                     "error: worker_failure: timeout after {}ms; increase --timeout",
