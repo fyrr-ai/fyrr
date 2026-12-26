@@ -2118,8 +2118,7 @@ async fn a_scim_directory_is_confirmed_after_its_provider_provisions_it_again_on
             &[(scim, &format!("{scim}links_file='{}'\n", links.display()))],
         )
     };
-    let first = async |config: &Path| {
-        let service = Service::spawn(config, &root, &address).await;
+    let first = async |config: &Path, service: &Service| {
         service
             .request(
                 Method::POST,
@@ -2129,7 +2128,7 @@ async fn a_scim_directory_is_confirmed_after_its_provider_provisions_it_again_on
                 503,
             )
             .await;
-        assert_eq!(users(&service).await, 0);
+        assert_eq!(users(service).await, 0);
         std::fs::write(&links, &refused_account).unwrap();
         service
             .request(
@@ -2141,10 +2140,34 @@ async fn a_scim_directory_is_confirmed_after_its_provider_provisions_it_again_on
             )
             .await;
         assert_eq!(super::directory::published(config).await.links.len(), 2);
-        service
     };
     with_links(&config);
-    let service = first(&config).await;
+    // Let the timer publish links before the first provisioning change.
+    // That change must read the file again, even with a snapshot in place.
+    use std::time::Duration;
+    std::fs::write(
+        &links,
+        r#"[{"source":"incremental","account":"other","person":"kept@example.test"}]"#,
+    )
+    .unwrap();
+    let service = Service::spawn(&config, &root, &address).await;
+    wait_until(
+        "the first SCIM links refresh",
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        || {
+            (served(&config).1["directory"] == true)
+                .then_some(())
+                .ok_or(())
+        },
+    );
+    let snapshot = super::directory::published(&config).await;
+    assert!(snapshot.state.is_none());
+    assert_eq!(snapshot.links.len(), 1);
+    std::fs::remove_file(&links).unwrap();
+    first(&config, &service).await;
+    // Later changes keep the provisioned links until the next refresh.
+    std::fs::remove_file(&links).unwrap();
     service
         .request(
             Method::POST,
@@ -2155,6 +2178,7 @@ async fn a_scim_directory_is_confirmed_after_its_provider_provisions_it_again_on
         )
         .await;
     assert_eq!(users(&service).await, 2);
+    assert_eq!(super::directory::published(&config).await.links.len(), 2);
     drop(service);
 
     let to = elsewhere(&config, "scim-confirmed", None);
@@ -2177,8 +2201,8 @@ async fn a_scim_directory_is_confirmed_after_its_provider_provisions_it_again_on
 
     // The copy's SCIM API starts empty; the provider provisions again the
     // user it still has, which keeps the gate closed.
-    std::fs::remove_file(&links).unwrap();
-    let service = first(&to).await;
+    let service = Service::spawn(&to, &root, &address).await;
+    first(&to, &service).await;
     assert_eq!(users(&service).await, 1);
     // A group push while the file refresh reads the old snapshot must
     // survive, and the same refresh must finish with the new links.

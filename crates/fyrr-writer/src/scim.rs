@@ -1313,7 +1313,10 @@ async fn build(
         MutationResult::Changed(value) => value,
     };
     let mut snapshot = state.snapshot(config)?;
-    if let Some(current) = current {
+    // A timer or empty recovery confirmation can publish links before SCIM starts.
+    if let Some(current) = current
+        && (current.state.is_some() || config.identity.directory.links_file.is_none())
+    {
         snapshot.links.clone_from(&current.links);
     } else {
         snapshot.links = crate::directory_pull::initial_links(config).await?;
