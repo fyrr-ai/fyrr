@@ -44,6 +44,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [`uvx fyrr mcp FOLDER`](docs/deployment.md#run-a-folder-with-uvx) runs without Docker on Linux x86-64 and aarch64, including WSL2 (needs v0.3.0).
 - [`fyrr mcp FOLDER`](docs/cli.md#fyrr-mcp) serves a private folder over stdio with offline keyword search and follows changes (needs v0.3.0).
 - Writers can sync and publish text for keyword search without an embedding service. Omit `[embedding]` when you create the namespace (needs v0.3.0).
+- [Compare keyword and hybrid search](docs/local-cache.md#when-to-add-a-model) on Czech notes with a repeatable local benchmark (needs v0.3.0).
 - Readers can serve keyword-only namespaces (manifest 7.0, policy 6.0) without an embedding service. Namespaces with vectors keep their existing formats.
 
 ### Changed

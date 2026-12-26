@@ -289,6 +289,8 @@ namespace, within its memory budget.
 
 For **keyword search only** (needs v0.3.0), leave out `[embedding]` and vector
 attributes when you create the namespace. Sync the source and commit as usual.
+See [when to add a model](local-cache.md#when-to-add-a-model) for results with
+exact words, missing accents, paraphrases and questions in another language.
 To add a model later, [create a new namespace](upgrades.md#namespace-formats)
 and sync again. Existing namespaces keep their vectors.
 

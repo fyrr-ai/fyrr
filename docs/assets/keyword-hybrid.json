@@ -1,0 +1,48 @@
+{
+  "date": "2026-12-26",
+  "checkout": "50025e8137ea6ee45e9331c2644c40d91701a3f0",
+  "machine": {
+    "kernel": "7.0.0-44-generic",
+    "cpu": "12th Gen Intel(R) Core(TM) i9-12900H",
+    "logical_cpus": 20,
+    "memory_mib": 31309
+  },
+  "storage": "local files",
+  "binary": "fyrr 0.2.1 (full build)",
+  "model": "bekko-embedding-v1-a25m",
+  "image": "ghcr.io/ggml-org/llama.cpp:server@sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1",
+  "dense_weight": 0.8,
+  "notes": 12,
+  "counts": {
+    "exact": {
+      "keyword_off": {"first": 12, "top3": 12},
+      "hybrid_off": {"first": 12, "top3": 12},
+      "keyword_on": {"first": 11, "top3": 12},
+      "hybrid_on": {"first": 12, "top3": 12}
+    },
+    "accented": {
+      "keyword_off": {"first": 12, "top3": 12},
+      "hybrid_off": {"first": 12, "top3": 12},
+      "keyword_on": {"first": 12, "top3": 12},
+      "hybrid_on": {"first": 12, "top3": 12}
+    },
+    "unaccented": {
+      "keyword_off": {"first": 0, "top3": 0},
+      "hybrid_off": {"first": 10, "top3": 11},
+      "keyword_on": {"first": 12, "top3": 12},
+      "hybrid_on": {"first": 10, "top3": 12}
+    },
+    "paraphrase": {
+      "keyword_off": {"first": 5, "top3": 5},
+      "hybrid_off": {"first": 9, "top3": 12},
+      "keyword_on": {"first": 5, "top3": 5},
+      "hybrid_on": {"first": 9, "top3": 12}
+    },
+    "english": {
+      "keyword_off": {"first": 0, "top3": 1},
+      "hybrid_off": {"first": 9, "top3": 12},
+      "keyword_on": {"first": 0, "top3": 1},
+      "hybrid_on": {"first": 9, "top3": 12}
+    }
+  }
+}

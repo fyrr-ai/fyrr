@@ -214,6 +214,63 @@ texts = [
   "lets the request wait up to 2 s.",
 ]
 
+[results."docs/assets/keyword-hybrid.json"]
+date = "date"
+commit = "checkout"
+hardware = "machine.cpu"
+storage = "storage"
+corpus = "notes"
+
+[[figure]]
+doc = "docs/local-cache.md"
+results = "docs/assets/keyword-hybrid.json"
+row = "counts.exact"
+text = "| Names, codes and exact words | {} / {} | {} / {} | {} / {} | {} / {} |"
+values = [
+  "keyword_off.first", "keyword_off.top3", "keyword_on.first", "keyword_on.top3",
+  "hybrid_off.first", "hybrid_off.top3", "hybrid_on.first", "hybrid_on.top3",
+]
+
+[[figure]]
+doc = "docs/local-cache.md"
+results = "docs/assets/keyword-hybrid.json"
+row = "counts.accented"
+text = "| Czech terms with accents | {} / {} | {} / {} | {} / {} | {} / {} |"
+values = [
+  "keyword_off.first", "keyword_off.top3", "keyword_on.first", "keyword_on.top3",
+  "hybrid_off.first", "hybrid_off.top3", "hybrid_on.first", "hybrid_on.top3",
+]
+
+[[figure]]
+doc = "docs/local-cache.md"
+results = "docs/assets/keyword-hybrid.json"
+row = "counts.unaccented"
+text = "| The same terms without accents | {} / {} | {} / {} | {} / {} | {} / {} |"
+values = [
+  "keyword_off.first", "keyword_off.top3", "keyword_on.first", "keyword_on.top3",
+  "hybrid_off.first", "hybrid_off.top3", "hybrid_on.first", "hybrid_on.top3",
+]
+
+[[figure]]
+doc = "docs/local-cache.md"
+results = "docs/assets/keyword-hybrid.json"
+row = "counts.paraphrase"
+text = "| Czech questions in other words | {} / {} | {} / {} | {} / {} | {} / {} |"
+values = [
+  "keyword_off.first", "keyword_off.top3", "keyword_on.first", "keyword_on.top3",
+  "hybrid_off.first", "hybrid_off.top3", "hybrid_on.first", "hybrid_on.top3",
+]
+
+[[figure]]
+doc = "docs/local-cache.md"
+results = "docs/assets/keyword-hybrid.json"
+row = "counts.english"
+text = "| The same questions in English | {} / {} | {} / {} | {} / {} | {} / {} |"
+values = [
+  "keyword_off.first", "keyword_off.top3", "keyword_on.first", "keyword_on.top3",
+  "hybrid_off.first", "hybrid_off.top3", "hybrid_on.first", "hybrid_on.top3",
+]
+
 [[requirement]]
 doc = "docs/local-cache.md"
 texts = ["[Bekko A25M Q8_0 (137 MB)]"]
