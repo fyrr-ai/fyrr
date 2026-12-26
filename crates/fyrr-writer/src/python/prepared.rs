@@ -324,6 +324,15 @@ impl Preparation<'_> {
     }
 }
 
+// Partial listings also advance the schedule.
+fn last_read_at(state: &CursorState) -> Option<chrono::DateTime<chrono::Utc>> {
+    if state.kind == SyncKind::Reconcile {
+        state.last_complete_listing
+    } else {
+        Some(state.updated_at)
+    }
+}
+
 /// A kind that is not due, and when the schedule makes it due again.
 fn not_due(
     kind: SyncKind,
@@ -332,12 +341,7 @@ fn not_due(
 ) -> KindOutcome {
     KindOutcome {
         skipped: Some(crate::sync::Skipped::IntervalNotDue),
-        // Partial listings also advance the schedule.
-        last_read_at: if kind == SyncKind::Reconcile {
-            state.last_complete_listing
-        } else {
-            Some(state.updated_at)
-        },
+        last_read_at: last_read_at(state),
         next_due,
         ..KindOutcome::read(kind, KindStats::default())
     }

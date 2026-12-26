@@ -906,6 +906,35 @@ async fn serve_health_tracks_each_read_and_a_first_read_in_progress() {
         std::fs::remove_file(root.join("entered")).unwrap();
     }
 
+    // The next read is already due and hangs. Its deadline still runs
+    // from the external sync at +15s, not the first read or the retry.
+    for kind in ["content", "reconcile"] {
+        configure(
+            kind,
+            &format!(
+                "type='incremental-test'\npermissions='sync'\nintervals={{permissions='5m',{kind}='20s'}}"
+            ),
+        );
+        input(&root, json!({"epoch":1}));
+        let service = start();
+        permissions_since(1).await;
+        advance(15);
+        input(
+            &root,
+            json!({"epoch":2,"listing":[{"last":true,"complete":true,"roots":[]}]}),
+        );
+        worker_sync(&config, &[kind, "--kind", kind]);
+        input(&root, json!({"mode":"hang"}));
+        advance(30);
+        wait("entered");
+        advance(19);
+        probe(200).await;
+        advance(16);
+        probe(503).await;
+        stop(service);
+        std::fs::remove_file(root.join("entered")).unwrap();
+    }
+
     // With one job, the second source cannot discover its capabilities
     // while the first is hung. Neither provider implements reconcile.
     let content_only = "type='incremental-content-only'\npermissions='fixed'\nreaders=['grp:allow']\nintervals={content='10s',reconcile='1s'}";

@@ -243,6 +243,10 @@ toward the next attempt. An incomplete `reconcile` listing can trigger `503` wit
 `event=worker_failed`. Freezing a namespace with `fyrr writer namespace read-only true`
 stops content reads and listings, so expect an alarm after three intervals.
 
+`writer serve` notices reads completed by another writer on its next check of
+that source, so a stalled worker can miss them until it resumes or restarts.
+For `reconcile` to count, the other writer must run v0.3.0 or later.
+
 Use `fyrr writer status --sources` and look for `event=worker_failed` in the
 writer log to find the source. A successful read can still be waiting for publication.
 

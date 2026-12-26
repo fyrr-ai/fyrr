@@ -150,6 +150,13 @@ pub(super) async fn idle_until(
         .is_some()
         || !within_interval(&state, interval(source, kind))
     {
+        // Another writer may have completed a read since our last check.
+        // Report it before the next attempt can stall.
+        if config.writer.serve.metrics_listen.is_some()
+            && let Some(at) = last_read_at(&state)
+        {
+            Progress::Complete(at.timestamp_millis()).send(kind);
+        }
         return Ok(None);
     }
     Ok(next_due(source, kind, &state).map(|next| not_due(kind, &state, Some(next))))
