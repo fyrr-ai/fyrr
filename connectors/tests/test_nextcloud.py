@@ -11,14 +11,17 @@ from xml.etree import ElementTree as ET
 import pytest
 from documents import pdf, word
 from fake_http import JsonHandler, Serving, WorldAdapter
-from file_scans import check_quarantine, only_quarantined
+from file_scans import check_quarantine, only_quarantined, scan
 
 from fyrr_connectors import _http, runtime, testkit
 from fyrr_connectors.config import ConfigError
+from fyrr_connectors.nextcloud import connector
 from fyrr_connectors.nextcloud.config import Scope, Settings
 
 FOLDER = "Tým/Notes & plans"
 BASE = "/remote.php/dav/files/alice/" + quote(FOLDER) + "/"
+TREE = {"folder": FOLDER, "include_subfolders": True}
+SUB = BASE + "sub.txt/"
 NAME = "Úvod #1?.MD"
 PATH = BASE + quote(NAME)
 BODY = "\ufeffPříručka 🐇".encode()
@@ -81,12 +84,16 @@ def _dav():
     class Handler(JsonHandler):
         def view(self):
             user = self.path.split("/")[4]
-            return user, views.get(user, (listing, download))
+            path = self.path.replace(f"/files/{user}/", "/files/alice/")
+            return user, views.get((user, path), views.get(user, (listing, download)))
 
         def do_PROPFIND(self):
             calls.append((self.path, self.headers.get("Depth"), self.headers.get("Authorization")))
             props = ET.fromstring(self.read_body()).find("{DAV:}prop")
-            if props is None or {child.tag for child in props} != {
+            assert props is not None
+            names = {child.tag for child in props}
+            tree = "{http://nextcloud.org/ns}is-mount-root"
+            if names - {tree} != {
                 "{DAV:}resourcetype",
                 "{DAV:}getetag",
                 "{http://owncloud.org/ns}permissions",
@@ -101,6 +108,13 @@ def _dav():
                 '<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" '
                 'xmlns:nc="http://nextcloud.org/ns">' + page["entries"] + "</d:multistatus>"
             )
+            if tree in names:
+                for permission in ("RG", "RMG", "SG"):
+                    field = f"<oc:permissions>{permission}</oc:permissions>"
+                    mounted = "false" if permission == "RG" else "true"
+                    xml = xml.replace(
+                        field, f"<nc:is-mount-root>{mounted}</nc:is-mount-root>" + field
+                    )
             xml = xml.replace("/files/alice/", f"/files/{user}/")
             self.send_json(
                 page["status"],
@@ -272,6 +286,20 @@ def test_quarantine_keeps_identity(dav):
 
 
 def test_explicit_folder_and_user(monkeypatch):
+    info = testkit.check_provider("nextcloud")
+    valid = dict(
+        username="alice",
+        api_endpoint="https://example.org",
+        app_password={"env": "FYRR_TEST_NEXTCLOUD"},
+    )
+    for scope in ({}, {"include_subfolders": False}):
+        with pytest.raises(ConfigError, match="folder"):
+            Scope.parse(scope)
+        with pytest.raises(AssertionError, match=r"scope.*required"):
+            testkit.check_config(info, valid, scope)
+    for scope in ({"folder": FOLDER}, TREE, {"include_subfolders": True}):
+        Scope.parse(scope)
+        testkit.check_config(info, valid, scope)
     for folder in ("", "/", " ", ".", "docs/", "a//b", "docs/../other", "%2e%2e", "a\\b"):
         with pytest.raises(ConfigError, match="folder"):
             Scope.parse({"folder": folder})
@@ -533,6 +561,259 @@ def test_shared_file_at_reader_path(dav, monkeypatch):
     with pytest.raises(ConfigError, match="duplicate user ID"):
         scan("new")
     assert not calls
+
+
+def test_tree_moves_and_incomplete_listings(dav):
+    _, calls, listing, download, settings, views = dav
+    known = {}
+
+    def sync(scope=TREE):
+        batches = scan("nextcloud", settings, scope, known).content(None)
+        return [row for batch in batches for row in batch.changes.to_pylist()]
+
+    def move_folder(folder):
+        child = folder + quote("Čísla 1") + "/"
+        listing["entries"] = response(BASE, 1, (1, 1)) + FILE + response(folder, 4, (0, 1))
+        branch = response(child, 5, (1, 0))
+        views["alice", folder] = (
+            dict(listing, entries=response(folder, 4, (0, 1)) + branch),
+            download,
+        )
+        page = dict(listing, entries=branch + response(child + "old.md", 6))
+        views["alice", child] = (page, download)
+        return child, page
+
+    child, _ = move_folder(SUB)
+    direct, nested = sync()
+    assert nested["source_uri"].endswith(child + "old.md")
+    for row in (direct, nested):
+        known[row["root_id"]] = row["source_revision"]
+    calls.clear()
+    assert not sync()
+    assert [path for path, _, _ in calls] == [BASE, SUB, child]
+    child, page = move_folder(BASE + "new/")
+    [renamed] = sync()
+    assert renamed["root_id"] == nested["root_id"]
+    assert renamed["source_uri"].endswith(child + "old.md")
+    known[renamed["root_id"]] = renamed["source_revision"]
+    page["entries"] = response(child, 5, (1, 0)) + response(child + "ignore.bin", 7)
+    listing["entries"] = (
+        response(BASE, 1, (2, 1))
+        + FILE
+        + response(BASE + "new.txt", 6)
+        + response(BASE + "new/", 4, (0, 1))
+    )
+    [moved] = sync()
+    assert moved["root_id"] == nested["root_id"] and moved["title"] == "new.txt"
+    assert moved["source_uri"].endswith(BASE + "new.txt")
+    known[moved["root_id"]] = moved["source_revision"]
+
+    # The moved file is gone, but a later incomplete folder must prevent its deletion.
+    listing["entries"] = response(BASE, 1, (1, 1)) + FILE + response(BASE + "new/", 4, (0, 1))
+    page["entries"] = response(child, 5, (1, 0))
+    for status, code in (
+        (403, "http_failure"),
+        (404, "http_failure"),
+        (207, "nextcloud_listing_incomplete"),
+    ):
+        page["status"] = status
+        for kind in ("content", "listing"):
+            with pytest.raises(ValueError, match=code):
+                next(getattr(scan("nextcloud", settings, TREE, known), kind)(None))
+    page["entries"] += response(child + "ignore.bin", 7)
+    [gone] = sync()
+    assert gone["op"] == "delete" and gone["root_id"] == moved["root_id"]
+
+    known.clear()
+    root = "/remote.php/dav/files/alice/"
+    listing["entries"] = response(root, 1, (1, 0)) + response(root + "top.md", 8)
+    [top] = sync({"include_subfolders": True})
+    assert top["source_uri"] == settings["api_endpoint"] + root + "top.md"
+
+
+def test_tree_bounds_and_mounts(dav, monkeypatch):
+    _, calls, listing, download, settings, views = dav
+    branch = response(SUB, 4, (0, 1))
+    listing["entries"] = response(BASE, 1, (1, 1)) + FILE + branch
+    mount = response(SUB + "external/", 5, (1, 0)).replace(
+        "<oc:permissions>RG", "<oc:permissions>RMG"
+    )
+    page = dict(listing, entries=branch + mount)
+    views["alice", SUB] = (page, download)
+
+    def sync():
+        calls.clear()
+        return list(scan("nextcloud", settings, TREE, {}).content(None))
+
+    for module, limit, allowed, code in (
+        (connector, "MAX_DEPTH", 1, "nextcloud_tree_limit"),
+        (connector, "MAX_ENTRIES", 3, "nextcloud_tree_limit"),
+        (_http, "MAX_PAGES", 3, "invalid_page"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(module, limit, allowed)
+            sync()
+            assert [path for path, _, _ in calls] == [BASE, PATH, SUB]
+            patch.setattr(module, limit, allowed - 1)
+            with pytest.raises(ValueError, match=code):
+                sync()
+
+    page["entries"] = response(SUB, 4, (1, 0)) + response(SUB + "bad%5Cname.md", 5)
+    listing["entries"] = response(BASE, 1, (1, 1)) + FILE + response(SUB, 4, (1, 0))
+    [batch] = sync()
+    good, blocked = batch.changes.to_pylist()
+    assert blocked["source_revision"].startswith("invalid:")
+    assert not good["source_revision"].startswith("invalid:")
+    assert [path for path, _, _ in calls] == [BASE, PATH, SUB]
+
+    listing["entries"] = response(BASE, 1, (1, 1)) + FILE + branch
+    for bad in (
+        branch + response(SUB + "loop/", 1, (0, 0)),
+        branch + response(SUB + "%2e%2e/", 5, (0, 0)),
+        branch + response(BASE + "outside/", 5, (0, 0)),
+        response(SUB, 7, (0, 0)),
+    ):
+        page["entries"] = bad
+        with pytest.raises(ValueError, match="nextcloud_"):
+            sync()
+        assert [path for path, _, _ in calls] == [BASE, PATH, SUB]
+
+    # The counts in the parent predate an upload or removal in the child.
+    for entries in (
+        response(SUB, 4, (0, 0)),
+        response(SUB, 4, (1, 1)) + mount + response(SUB + "upload.bin", 6),
+    ):
+        page["entries"] = entries
+        [batch] = sync()
+        assert batch.changes.num_rows == 1
+
+
+def test_tree_readers(dav, monkeypatch):
+    _, calls, listing, download, settings, views = dav
+    monkeypatch.setenv("FYRR_TEST_BOB", "reader")
+    settings["profiles"] = [
+        {"user_id": "bob", "username": "bob", "app_password": {"env": "FYRR_TEST_BOB"}}
+    ]
+    sibling = BASE + "public/"
+    listing["entries"] = (
+        response(BASE, 1, (1, 2)) + FILE + response(SUB, 4, (1, 0)) + response(sibling, 5, (1, 0))
+    )
+    for path, number in ((SUB, 4), (sibling, 5)):
+        page = dict(
+            listing, entries=response(path, number, (1, 0)) + response(path + "a.md", number + 2)
+        )
+        views["alice", path] = views["bob", path] = (page, download)
+    known = {}
+
+    def source():
+        return scan("nextcloud", settings, TREE, known, readers=())
+
+    for batch in source().content(None):
+        for row in batch.changes.to_pylist():
+            known[row["root_id"]] = row["source_revision"]
+    direct, private, public = known
+
+    def grants():
+        return {doc.root_id: doc.readers for doc in next(source().permissions(None)).documents}
+
+    reader = ("usr:profile:docs:bob",)
+    assert grants() == dict.fromkeys(known, reader)
+    allowed = {direct: reader, private: (), public: reader}
+    page, _ = views["alice", SUB]
+    monkeypatch.setenv("FYRR_TEST_EVE", "other")
+    settings["profiles"].append(
+        {"user_id": "eve", "username": "eve", "app_password": {"env": "FYRR_TEST_EVE"}}
+    )
+    for path in (SUB, sibling):
+        views["eve", path] = views["alice", path]
+    assert grants() == dict.fromkeys(known, (*reader, "usr:profile:docs:eve"))
+    views["eve"] = (dict(listing, status=404), download)
+
+    # A denied property belongs to one child of the multistatus response.
+    for entry, prop, value, excluded in (
+        (FILE, "d:getetag", "&quot;v1&quot;", direct),
+        (response(SUB, 4, (1, 0)), "nc:contained-file-count", "1", private),
+        (FILE, "d:resourcetype", "", direct),
+        (response(SUB, 4, (1, 0)), "d:resourcetype", "<d:collection/>", private),
+    ):
+        denied = entry.replace(f"<{prop}>{value}</{prop}>", "").replace(
+            "</d:response>",
+            f"<d:propstat><d:prop><{prop}/></d:prop>"
+            "<d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat></d:response>",
+        )
+        entries = listing["entries"].replace(entry, denied)
+        partial = (dict(listing, entries=entries), download)
+        views["bob"] = partial
+        assert grants() == dict.fromkeys(known, reader) | {excluded: ()}
+        assert [user.id for user in next(source().members(None)).users] == ["profile:docs:bob"]
+        if prop == "d:resourcetype":
+            # A denied child cannot excuse a missing entry or too many of a known type.
+            for counts in ((1, 3), (2, 1) if excluded == direct else (0, 3)):
+                bad = entries.replace(response(BASE, 1, (1, 2)), response(BASE, 1, counts))
+                views["bob"] = (dict(listing, entries=bad), download)
+                with pytest.raises(ValueError, match="nextcloud_listing_incomplete"):
+                    grants()
+        views["alice"] = partial
+        with pytest.raises(ValueError, match="nextcloud_propstat_failed"):
+            grants()
+        del views["alice"]
+
+    # Nextcloud presents an incoming share as a mount at the reader's path.
+    shared = response(SUB, 4, (1, 0)).replace(">RG<", ">SG<")
+    personal = (
+        response(BASE, 1, (1, 3))
+        + FILE
+        + shared
+        + response(sibling, 5, (1, 0))
+        + response(BASE + quote("100%25 unrelated") + "/", 8, (1, 0))
+    )
+    views["bob"] = (dict(listing, entries=personal), download)
+    views["bob", SUB] = (dict(page, entries=shared + response(SUB + "a.md", 6)), download)
+    assert grants() == dict.fromkeys(known, reader)
+    assert not any("unrelated" in path for path, _, _ in calls)
+    views["bob"] = (dict(listing, entries=personal.replace("00000004", "00000009")), download)
+    calls.clear()
+    assert grants() == allowed
+    assert all(path != SUB.replace("alice", "bob") for path, _, _ in calls)
+    del views["bob"]
+    for status in (403, 404):
+        views["bob", SUB] = (dict(page, status=status), download)
+        calls.clear()
+        assert grants() == allowed
+        assert all(path != SUB.replace("alice", "bob") + "a.md" for path, _, _ in calls)
+        views["bob", SUB] = (page, download)
+        views["bob", SUB + "a.md"] = (page, dict(download, status=status))
+        assert grants() == allowed
+    views["bob", SUB] = (dict(page, entries=response(SUB, 4, (1, 0))), download)
+    with pytest.raises(ValueError, match="nextcloud_listing_incomplete"):
+        grants()
+
+    # Eve sees the shared tree and a second incoming share of one of its entries.
+    views["bob"] = (dict(listing, status=404), download)
+    team = response(SUB, 4, (1, 1))
+    listing["entries"] = listing["entries"].replace(response(SUB, 4, (1, 0)), team)
+    inner = response(SUB + "inner/", 9, (0, 0))
+    for user in ("alice", "eve"):
+        root = team if user == "alice" else team.replace(">RG<", ">SG<")
+        entries = root + inner + response(SUB + "a.md", 6)
+        views[user, SUB] = (dict(page, entries=entries), download)
+        views[user, SUB + "inner/"] = (dict(page, entries=inner), download)
+    for counts, extra in (
+        ((1, 3), response(BASE + "alias/", 9, (0, 0))),
+        ((2, 2), response(BASE + "alias.md", 6)),
+    ):
+        entries = (
+            response(BASE, 1, counts)
+            + extra.replace(">RG<", ">SG<")
+            + FILE.replace(">RG<", ">SG<")
+            + team.replace(">RG<", ">SG<")
+            + response(sibling, 5, (1, 0))
+        )
+        views["eve"] = (dict(listing, entries=entries), download)
+        calls.clear()
+        assert grants() == dict.fromkeys(known, ("usr:profile:docs:eve",))
+        assert [user.id for user in next(source().members(None)).users] == ["profile:docs:eve"]
+        assert not any("alias" in path for path, _, _ in calls)
 
 
 def test_resume_past_request_limit(dav, monkeypatch):

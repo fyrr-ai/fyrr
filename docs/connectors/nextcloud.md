@@ -4,7 +4,8 @@
 >
 > - **Reads** the `.txt` and `.md` files directly in one Nextcloud folder, and
 >   [PDF and Office files](#pdf-and-office-files) if you turn them on.
-> - **Leaves out** subfolders and other formats.
+> - **Leaves out** other formats and, by default, subfolders. You can
+>   [include a whole tree](#read-a-tree-needs-v030).
 > - **Needs** an app password of an account that can read the folder.
 > - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
 
@@ -35,20 +36,39 @@ folder = "Team/Docs"
   not under a path.
 - **`username`** is the user ID as it stands in the account's WebDAV address.
 - **`folder`** is the path among the account's files, without a slash at either end. Upper
-  and lower case matter. Write it as it is, not URL-encoded. The account's root and public
-  links do not work.
+  and lower case matter. Write it as it is, not URL-encoded. Public links do not work.
+
+## Read a tree (needs v0.3.0)
+
+By default, `folder` is required and only files directly in it are read.
+Add `include_subfolders = true` under `[sources.scope]` to read all folders below
+`Team/Docs`, including new ones. To start at the account's files root, omit
+`folder` as well.
+
+Choose the starting folder carefully. With fixed readers, everyone in `readers`
+can read every indexed file. Use [synchronized access](#synchronized-access)
+when subfolders have different readers.
+
+The server must report mount points (`nc:is-mount-root`). If an older server
+omits this property, tree sync stops. Leave `include_subfolders` off and select
+one folder at a time until the server supports it.
+
+The scan skips mounts under the starting folder, including incoming shares.
+To index a shared folder, select it directly with `folder`. The connector does
+not follow redirects.
 
 ## Documents
 
 Each file is one document. It holds the file's name and its text; Markdown stays as it is.
-Its ID is `nextcloud:` and Nextcloud's own file ID, so renaming a file keeps it.
+Its ID is `nextcloud:` and Nextcloud's own file ID. Moving or renaming a file or its
+folder inside the scope keeps that ID. After sync and commit only the new path remains.
 
 | Field | Value |
 | --- | --- |
 | `source_type` | `nextcloud-file` |
-| `project` | The folder |
+| `project` | The configured folder, absent when starting at the files root |
 
-A file disappears from fyrr when it leaves the folder or no longer holds any text. If nothing
+A file disappears from fyrr when it leaves the scope or no longer holds any text. If nothing
 at all is left in the folder, see
 [An empty folder or prefix](README.md#an-empty-folder-or-prefix).
 
@@ -68,13 +88,21 @@ Set `include_documents = true` under `[sources.scope]` and install the extra
 - If every matching file fails, the run fails before deleting anything. Refused
   credentials, rate limits, outages and incomplete or conflicting listings also
   stop the run.
-- With `permissions = "sync"`, each account has 10,000 requests per source in each
-  permissions pass. One folder listing leaves room for 9,999 downloads, fewer with
-  retries. If the account runs out of requests or the service fails, the run stops
-  and the last published permissions stay in effect.
-- The listing must fit in 16 MiB and 200,000 XML elements. If the main account
-  exceeds either limit, the run stops. If one person's folder exceeds either limit,
-  only that person loses access (needs v0.3.0).
+- A tree can have 100 levels below the starting folder and 100,000 entries in all,
+  counting files, subfolders and skipped entries. Exceeding either limit stops
+  the scan with `nextcloud_tree_limit`. Choose a smaller folder.
+- Each scan allows 10,000 requests per account, including retries. Each folder
+  costs one listing, including the starting folder. That leaves at most 9,999
+  subfolders without downloads, or 9,999 downloads without subfolders.
+  If content sync stops with `invalid_page`, retry it to skip unchanged indexed
+  files. If the listings alone exceed the budget, choose a smaller tree.
+  A full read and each permissions pass must fit in the budget. A failed
+  permissions run leaves the last published rights in effect.
+- The listing must fit in 16 MiB and 200,000 XML elements per folder.
+  If the main account exceeds either limit (`nextcloud_xml_limit`), cannot open
+  a folder or gets fewer files or folders than Nextcloud reports, the scan
+  stops without deleting anything. If a reader exceeds the XML limit, that
+  reader loses access to the affected folder and everything below it (needs v0.3.0).
 - **Needs v0.3.0.** A file with an unsafe name, such as a path containing `..`,
   goes into quarantine without a download. A missing or duplicate file ID still
   stops the run because fyrr cannot tell which document to keep. An unsafe
@@ -98,3 +126,9 @@ app_password = { env = "FYRR_NEXTCLOUD_BOB_PASSWORD" }
 Bob. The folder must have the same path among his files as among those of the main
 account. A file that is saved again must be confirmed again for each person, even when its
 text is the same.
+
+In a tree, each reader must be able to open the file at the same relative path.
+A shared subfolder in a reader's account must also have the same folder ID.
+A refusal or missing path (HTTP 403 or 404) on one subfolder or file excludes
+that reader there. Other branches remain accessible. The connector checks
+each file with the reader's own credentials in both permissions passes.

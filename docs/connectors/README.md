@@ -118,7 +118,7 @@ supports `fixed`.
 | [Google Drive](google-drive.md) | `google-drive` | Docs, Sheets, Slides and uploaded files | Imported | Simulated |
 | [JSON Lines](jsonl.md) (needs v0.3.0) | `jsonl` | One file of exported documents | Fixed readers only | Local file tests |
 | [Local files](local-files.md) | `local-files` | Files in directories on the writer's host | Linux accounts you list | Daily |
-| [Nextcloud](nextcloud.md) | `nextcloud` | Files in one folder | Profiles | Daily |
+| [Nextcloud](nextcloud.md) | `nextcloud` | Files in a folder or tree | Profiles | Daily |
 | [OneDrive](onedrive.md) | `onedrive` | Files in one folder | Profiles | Simulated |
 | [S3](s3.md) | `s3` | Files under one bucket prefix | Profiles | Reads daily, on a compatible server |
 | [SharePoint](sharepoint.md) | `sharepoint` | Pages of one site, and a library folder | Profiles | Simulated |

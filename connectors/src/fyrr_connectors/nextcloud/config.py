@@ -1,4 +1,4 @@
-"""One account and one explicit path relative to its Nextcloud files."""
+"""One Nextcloud folder or a tree in the account's files."""
 
 import re
 
@@ -46,8 +46,29 @@ class Settings(ConfigModel):
 
 
 class Scope(FileScope):
-    folder: str = setting(description="Folder relative to the user's files", pattern=r"^.{1,1024}$")
+    folder: str | None = setting(
+        description="Folder relative to the user's files. Omit for the whole tree",
+        pattern=r"^.{1,1024}$",
+        default=None,
+    )
+    include_subfolders: bool = setting(
+        description="Read the whole tree below the folder or files root", default=False
+    )
+
+    @classmethod
+    def json_schema(cls) -> dict:
+        return {
+            **super().json_schema(),
+            "if": {
+                "required": ["include_subfolders"],
+                "properties": {"include_subfolders": {"const": True}},
+            },
+            "else": {"required": ["folder"]},
+        }
 
     def __post_init__(self):
-        if not all(valid_name(part) for part in self.folder.split("/")):
+        if self.folder is None:
+            if not self.include_subfolders:
+                raise ConfigError("scope.folder", "required unless include_subfolders is true")
+        elif not all(valid_name(part) for part in self.folder.split("/")):
             raise ConfigError("scope.folder", "expected a relative Nextcloud folder path")
