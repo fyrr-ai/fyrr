@@ -1,0 +1,182 @@
+{
+  "source": "https://raw.githubusercontent.com/miroapp/api-clients/401250420cef2d858a9f9dbfef0fac0a9af666e6/packages/generator/spec.json",
+  "fetched": "2026-12-26",
+  "license": "MIT (see LICENSE)",
+  "operation": "GET /v2/boards/{board_id}/items",
+  "components": {
+    "schemas": {
+      "GenericItemCursorPaged": {
+        "type": "object",
+        "properties": {
+          "data": {"type": "array", "items": {"$ref": "#/components/schemas/GenericItem"}},
+          "total": {"type": "integer", "format": "int64"},
+          "size": {"type": "integer", "format": "int32"},
+          "cursor": {"type": "string"},
+          "limit": {"type": "integer", "format": "int32"},
+          "links": {"$ref": "#/components/schemas/PageLinks"}
+        }
+      },
+      "PageLinks": {
+        "type": "object",
+        "properties": {
+          "first": {"type": "string"},
+          "last": {"type": "string"},
+          "next": {"type": "string"},
+          "prev": {"type": "string"},
+          "self": {"type": "string"}
+        }
+      },
+      "GenericItem": {
+        "type": "object",
+        "properties": {
+          "createdAt": {"type": "string", "format": "date-time"},
+          "createdBy": {"$ref": "#/components/schemas/createdBy"},
+          "data": {"$ref": "#/components/schemas/WidgetDataOutput"},
+          "geometry": {"$ref": "#/components/schemas/Geometry"},
+          "id": {"type": "string"},
+          "modifiedAt": {"type": "string", "format": "date-time"},
+          "modifiedBy": {"$ref": "#/components/schemas/modifiedBy"},
+          "parent": {"$ref": "#/components/schemas/Parent"},
+          "position": {"$ref": "#/components/schemas/Position"},
+          "type": {"type": "string"}
+        },
+        "required": ["id", "type"]
+      },
+      "createdBy": {"type": "object", "properties": {"id": {"type": "string"}, "type": {"type": "string"}}},
+      "modifiedBy": {"type": "object", "properties": {"id": {"type": "string"}, "type": {"type": "string"}}},
+      "Geometry": {
+        "type": "object",
+        "properties": {
+          "height": {"type": "number", "format": "double"},
+          "rotation": {"type": "number", "format": "double"},
+          "width": {"type": "number", "format": "double"}
+        }
+      },
+      "Parent": {"type": "object", "properties": {"id": {"type": "string", "format": "int64"}}},
+      "Position": {
+        "type": "object",
+        "properties": {
+          "origin": {"type": "string", "enum": ["center"]},
+          "relativeTo": {"type": "string", "enum": ["canvas_center", "parent_top_left"]},
+          "x": {"type": "number", "format": "double"},
+          "y": {"type": "number", "format": "double"}
+        }
+      },
+      "TextData": {"type": "object", "properties": {"content": {"type": "string"}}, "required": ["content"]},
+      "StickyNoteData": {
+        "type": "object",
+        "properties": {"content": {"type": "string"}, "shape": {"type": "string", "enum": ["square", "rectangle"]}}
+      },
+      "CardData": {
+        "type": "object",
+        "properties": {
+          "assigneeId": {"type": "string", "format": "int64"},
+          "description": {"type": "string"},
+          "dueDate": {"type": "string", "format": "date-time"},
+          "title": {"type": "string"}
+        }
+      },
+      "FrameData": {
+        "type": "object",
+        "properties": {
+          "format": {
+            "type": "string",
+            "enum": [
+              "custom",
+              "desktop",
+              "phone",
+              "tablet",
+              "a4",
+              "letter",
+              "ratio_1x1",
+              "ratio_4x3",
+              "ratio_16x9"
+            ]
+          },
+          "title": {"type": "string"},
+          "type": {"type": "string", "enum": ["freeform", "heap", "grid", "rows", "columns"]}
+        }
+      },
+      "ShapeData": {
+        "type": "object",
+        "properties": {
+          "content": {"type": "string"},
+          "shape": {
+            "type": "string",
+            "enum": [
+              "rectangle",
+              "round_rectangle",
+              "circle",
+              "triangle",
+              "rhombus",
+              "parallelogram",
+              "trapezoid",
+              "pentagon",
+              "hexagon",
+              "octagon",
+              "wedge_round_rectangle_callout",
+              "star",
+              "flow_chart_predefined_process",
+              "cloud",
+              "cross",
+              "can",
+              "right_arrow",
+              "left_arrow",
+              "left_right_arrow",
+              "left_brace",
+              "right_brace"
+            ]
+          }
+        }
+      },
+      "ImageData": {"type": "object", "properties": {"imageUrl": {"type": "string"}, "title": {"type": "string"}}},
+      "Error400": {
+        "type": "object",
+        "properties": {
+          "status": {"type": "number"},
+          "code": {"type": "string"},
+          "message": {"type": "string"},
+          "type": {"type": "string"}
+        }
+      },
+      "Error401": {
+        "type": "object",
+        "properties": {
+          "status": {"type": "number"},
+          "code": {"type": "string"},
+          "message": {"type": "string"},
+          "type": {"type": "string"}
+        }
+      },
+      "Error404": {
+        "type": "object",
+        "properties": {
+          "status": {"type": "number"},
+          "code": {"type": "string"},
+          "message": {"type": "string"},
+          "type": {"type": "string"}
+        }
+      },
+      "Error429": {
+        "type": "object",
+        "properties": {
+          "status": {"type": "number"},
+          "code": {"type": "string"},
+          "message": {"type": "string"},
+          "type": {"type": "string"}
+        }
+      },
+      "WidgetDataOutput": {
+        "type": "object",
+        "oneOf": [
+          {"$ref": "#/components/schemas/TextData"},
+          {"$ref": "#/components/schemas/CardData"},
+          {"$ref": "#/components/schemas/ImageData"},
+          {"$ref": "#/components/schemas/ShapeData"},
+          {"$ref": "#/components/schemas/FrameData"},
+          {"$ref": "#/components/schemas/StickyNoteData"}
+        ]
+      }
+    }
+  }
+}

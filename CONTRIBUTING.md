@@ -258,6 +258,18 @@ them, and `--isolated simulated --only onedrive` against one. The result
 `SIMULATED` proves what Fyrr does with these answers, not how the provider
 behaves, and never counts as verified. A new stand-in is one module there.
 Prefer a server of the connector tests or a public emulator over new code.
+
+To check a stand-in against a published API description, follow
+[`test_miro.py`](connectors/tests/test_miro.py). Check the licence first.
+If it forbids copying, explain that in the pull request and stop. Otherwise
+keep only the response schemas you use, their exact URL, the fetch date and
+the licence in `connectors/tests/specs/<provider>/`. Validate both stand-ins
+offline. Run the connector with each optional field omitted and each nullable
+field set to `null`, one at a time. Check the indexed text, safe default or
+quarantine. Explain any scan failure in the test. Missing evidence of access
+must grant nobody access. The result stays `SIMULATED` because the test never
+contacts the service.
+
 Run one group with `--isolated storage`, `--isolated knowledge`,
 `--isolated gitlab`, `--isolated discourse` or `--isolated zulip`. GitLab CE removes and
 restores a Reporter on a private project. Discourse moves a topic between
