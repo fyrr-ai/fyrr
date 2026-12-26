@@ -5,6 +5,7 @@
 
 use crate::{ProviderReason, Result, WriterError};
 use std::collections::VecDeque;
+use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -44,6 +45,9 @@ pub(crate) struct KindReport {
     pub kind: SyncKind,
     pub stats: KindStats,
     pub error: Option<Diagnostic>,
+    /// Upper bound on embedding requests for content batches (without retries).
+    #[serde(default)]
+    pub embedding_calls: u64,
 }
 
 pub(crate) fn source_json(
@@ -601,6 +605,11 @@ pub(crate) fn dry_run(loaded: &LoadedConfig, options: &SyncOptions<'_>) -> ExitC
         "dry run: {} source(s) passed, {failed} failed",
         plans.len() - failed
     );
+    if std::io::stdout().is_terminal()
+        && let Some(summary) = dry_run_summary(config, &reports)
+    {
+        println!("{summary}");
+    }
     if failed > 0 {
         ExitCode::from(exit::FAILURE)
     } else {
@@ -908,6 +917,134 @@ fn print_report(plan: &Plan<'_>, report: &SourceReport) {
     }
 }
 
+fn format_thousands(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes < 1_000 {
+        return format!("{bytes} B");
+    }
+    let kb = bytes.div_ceil(1_000);
+    if kb < 1_000 {
+        return format!("{kb} KB");
+    }
+    format!("{} MB", format_thousands(kb.div_ceil(1_000)))
+}
+
+fn format_usd_upper(microusd: u64) -> String {
+    let cents = microusd.div_ceil(10_000);
+    format!("${}.{:02}", format_thousands(cents / 100), cents % 100)
+}
+
+fn format_usd_limit(microusd: u64) -> String {
+    let dollars = microusd / 1_000_000;
+    let frac = microusd % 1_000_000;
+    if frac.is_multiple_of(10_000) {
+        return format!("${}.{:02}", format_thousands(dollars), frac / 10_000);
+    }
+    let trimmed = format!("{frac:06}");
+    let trimmed = trimmed.trim_end_matches('0');
+    format!("${}.{trimmed}", format_thousands(dollars))
+}
+
+/// Upper bound on model-check requests per source before embedding text:
+/// `embeddings/models`, then `models`, then a probe embedding.
+const MODEL_CHECK_CALLS: u64 = 3;
+
+fn dry_run_summary(config: &Config, reports: &[SourceReport]) -> Option<String> {
+    let mut has_content = false;
+    let mut documents = 0u64;
+    let mut text_bytes = 0u64;
+    let mut total_calls = Some(0u64);
+    let mut per_source_calls = Vec::with_capacity(reports.len());
+    for report in reports {
+        if report.error.is_some() {
+            return None;
+        }
+        let mut source_has_content = false;
+        let mut source_calls = Some(0u64);
+        for kind in &report.kinds {
+            if kind.kind != SyncKind::Content {
+                continue;
+            }
+            if kind.error.is_some() {
+                return None;
+            }
+            source_has_content = true;
+            has_content = true;
+            documents = documents.saturating_add(kind.stats.upserts);
+            text_bytes = text_bytes.saturating_add(kind.stats.text_bytes);
+            source_calls = source_calls.and_then(|calls| calls.checked_add(kind.embedding_calls));
+        }
+        if source_has_content {
+            let calls = source_calls.and_then(|calls| calls.checked_add(MODEL_CHECK_CALLS));
+            per_source_calls.push(calls);
+            total_calls = total_calls.and_then(|total| total.checked_add(calls?));
+        }
+    }
+    if !has_content {
+        return None;
+    }
+    let noun = if documents == 1 {
+        "document"
+    } else {
+        "documents"
+    };
+    let base = format!(
+        "{} {noun}, {} of text",
+        format_thousands(documents),
+        format_bytes(text_bytes)
+    );
+    let spend = if config.embedding.omitted || config.embedding.endpoint.is_empty() {
+        None
+    } else {
+        config
+            .embedding
+            .spend
+            .as_ref()
+            .filter(|spend| spend.max_call_microusd > 1)
+    };
+    let Some(spend) = spend else {
+        return Some(base);
+    };
+    let per_source_limit = spend.limit_microusd / reports.len() as u64;
+    let source_over = per_source_calls.iter().any(|calls| {
+        calls
+            .and_then(|calls| calls.checked_mul(spend.max_call_microusd))
+            .is_none_or(|cost| cost > per_source_limit)
+    });
+    match total_calls.and_then(|calls| calls.checked_mul(spend.max_call_microusd)) {
+        Some(cost) if cost <= spend.limit_microusd && !source_over => Some(format!(
+            "{base}, at most {} for embeddings (without retries)",
+            format_usd_upper(cost)
+        )),
+        Some(cost) if cost > spend.limit_microusd => Some(format!(
+            "{base}, at most {} for embeddings (without retries)\nwarning: this is above embedding.spend.limit_microusd ({})",
+            format_usd_upper(cost),
+            format_usd_limit(spend.limit_microusd)
+        )),
+        Some(cost) => Some(format!(
+            "{base}, at most {} for embeddings (without retries)\nwarning: a source is above its share ({}) of embedding.spend.limit_microusd ({})",
+            format_usd_upper(cost),
+            format_usd_limit(per_source_limit),
+            format_usd_limit(spend.limit_microusd)
+        )),
+        None => Some(format!(
+            "{base}, above embedding.spend.limit_microusd for embeddings (without retries)\nwarning: this is above embedding.spend.limit_microusd ({})",
+            format_usd_limit(spend.limit_microusd)
+        )),
+    }
+}
+
 /// The worker side: runs the given kinds of one source in Python hosts of
 /// this process and sends one structured report on its result channel.
 pub(crate) fn worker_sync(
@@ -960,13 +1097,29 @@ async fn sync_source(
     let mut reports = Vec::with_capacity(kinds.len());
     for &kind in kinds {
         let mut checker = BatchChecker::new(&source.id, kind, limits, None);
-        let error = python::run_kind(&mut spare, credentials, &source_json, kind, &mut checker)
-            .await
-            .err();
+        let mut embedding_calls = 0u64;
+        let error = python::run_kind(
+            &mut spare,
+            credentials,
+            &source_json,
+            kind,
+            &mut checker,
+            |batch| {
+                if kind == SyncKind::Content
+                    && let fyrr_core::connector::BatchBody::DocumentChanges { changes } = batch.body
+                {
+                    embedding_calls = embedding_calls
+                        .saturating_add(crate::prepare::embedding_calls(config, source, changes));
+                }
+            },
+        )
+        .await
+        .err();
         reports.push(KindReport {
             kind,
             stats: checker.finish(&source.provider),
             error,
+            embedding_calls,
         });
     }
     SourceReport {
@@ -1459,5 +1612,127 @@ mod report_tests {
         assert!(fail_flag);
         assert!(messages.is_empty());
         assert_eq!(value(fail_report.printed_with(fail_flag))["failed"], true);
+    }
+
+    #[test]
+    fn dry_run_summary_reports_words_price_limit_and_incomplete_runs() {
+        let config_for = |extra: &str| {
+            fyrr_core::config::parse(&format!(
+                "[namespace]\nname='test'\n[storage]\nuri='file:///unused'\n{extra}\n"
+            ))
+            .unwrap()
+            .config
+        };
+        let content = |upserts: u64, text_bytes: u64, embedding_calls: u64, error| SourceReport {
+            kinds: vec![KindReport {
+                kind: SyncKind::Content,
+                stats: KindStats {
+                    upserts,
+                    text_bytes,
+                    ..KindStats::default()
+                },
+                error,
+                embedding_calls,
+            }],
+            error: None,
+        };
+        let paid = config_for(
+            "[embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
+             spend={limit_microusd=150000,max_call_microusd=10000}",
+        );
+        // Includes up to 3 model-check requests per source.
+        assert_eq!(
+            dry_run_summary(&paid, &[content(1_180, 4_000_000, 8, None)]).as_deref(),
+            Some("1,180 documents, 4 MB of text, at most $0.11 for embeddings (without retries)")
+        );
+        assert_eq!(
+            dry_run_summary(&paid, &[content(1, 99, 10, None)]).as_deref(),
+            Some("1 document, 99 B of text, at most $0.13 for embeddings (without retries)")
+        );
+        // Warns when one source exceeds its even share even if the total fits.
+        let split_limit = config_for(
+            "[embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
+             spend={limit_microusd=120000,max_call_microusd=10000}",
+        );
+        assert_eq!(
+            dry_run_summary(
+                &split_limit,
+                &[content(4, 200, 4, None), content(1, 50, 1, None)]
+            )
+            .as_deref(),
+            Some(
+                "5 documents, 250 B of text, at most $0.11 for embeddings (without retries)\n\
+                 warning: a source is above its share ($0.06) of embedding.spend.limit_microusd ($0.12)"
+            )
+        );
+        // Local examples set max_call_microusd = 1 and omit the price.
+        let local_model = config_for(
+            "[embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
+             spend={limit_microusd=100000,max_call_microusd=1}",
+        );
+        assert_eq!(
+            dry_run_summary(&local_model, &[content(2, 1_500, 8, None)]).as_deref(),
+            Some("2 documents, 2 KB of text")
+        );
+        let unpaid = config_for("[embedding]\nendpoint='http://127.0.0.1:9/v1'");
+        assert_eq!(
+            dry_run_summary(&unpaid, &[content(1_180, 4_000_000, 8, None)]).as_deref(),
+            Some("1,180 documents, 4 MB of text")
+        );
+        let keyword_only = config_for("");
+        assert_eq!(
+            dry_run_summary(&keyword_only, &[content(2, 1_500, 0, None)]).as_deref(),
+            Some("2 documents, 2 KB of text")
+        );
+        // Sub-cent excess rounds the price up and keeps the exact limit in the warning.
+        let low_limit = config_for(
+            "[embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
+             spend={limit_microusd=5000,max_call_microusd=3000}",
+        );
+        assert_eq!(
+            dry_run_summary(&low_limit, &[content(2, 99, 2, None)]).as_deref(),
+            Some(
+                "2 documents, 99 B of text, at most $0.02 for embeddings (without retries)\n\
+                 warning: this is above embedding.spend.limit_microusd ($0.005)"
+            )
+        );
+        // Cost overflow warns without panicking.
+        let huge = config_for(
+            "[embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
+             spend={limit_microusd=50000,max_call_microusd=50000}",
+        );
+        assert_eq!(
+            dry_run_summary(&huge, &[content(1, 99, u64::MAX, None)]).as_deref(),
+            Some(
+                "1 document, 99 B of text, above embedding.spend.limit_microusd for embeddings (without retries)\n\
+                 warning: this is above embedding.spend.limit_microusd ($0.05)"
+            )
+        );
+        // A timed-out worker, a failed content kind, or a non-content run gives no total.
+        let timed_out = SourceReport {
+            kinds: Vec::new(),
+            error: Some(Diagnostic::TimedOut),
+        };
+        assert_eq!(
+            dry_run_summary(&paid, &[content(1, 99, 1, None), timed_out]),
+            None
+        );
+        assert_eq!(
+            dry_run_summary(
+                &paid,
+                &[content(1, 99, 1, Some(Diagnostic::ProviderFailure))]
+            ),
+            None
+        );
+        let reconcile_only = SourceReport {
+            kinds: vec![KindReport {
+                kind: SyncKind::Reconcile,
+                stats: KindStats::default(),
+                error: None,
+                embedding_calls: 0,
+            }],
+            error: None,
+        };
+        assert_eq!(dry_run_summary(&paid, &[reconcile_only]), None);
     }
 }
