@@ -70,6 +70,66 @@ edit and uncomment the [MediaWiki](connectors/mediawiki.md) block in
 [fyrr.toml](../examples/team-server/fyrr.toml). The connector is
 [checked daily](connectors/README.md).
 
+## Test your own questions
+
+Before opening search to the team, check that one person can find a page
+and another cannot read it. Run [check-questions](../examples/team-server/check-questions)
+with Python 3.11 or later from the copied `team-server` folder. This command
+uses the two sample keys and trusts the local CA for this run.
+
+```bash
+FYRR_CHECK_ADA="$(sed -n 's/^ADA_KEY=//p' .env)" \
+FYRR_CHECK_GRACE="$(sed -n 's/^GRACE_KEY=//p' .env)" \
+SSL_CERT_FILE="$PWD/root.crt" \
+  ./check-questions https://localhost:19443/v1/namespaces/team questions.jsonl
+```
+
+The first two lines should find the backup and payroll pages. The third
+should say `hidden`. The last line counts each outcome.
+
+Copy [questions.jsonl](../examples/team-server/questions.jsonl) for your
+own checks. Keep it private. Write one JSON object per line, in UTF-8.
+
+```jsonl
+{"person":"GRACE","question":"What are the salary bands for 2026?","expect":"payroll/salaries.md"}
+{"person":"ADA","question":"What are the salary bands for 2026?","expect":"nothing","document":"payroll/salaries.md"}
+```
+
+- Use an uppercase alias like `ADA`. Set `FYRR_CHECK_ADA` to that person's
+  access token or API key in the environment. Keep credentials out of the
+  file and command arguments. For your own server, use its HTTPS address
+  and namespace. Omit `SSL_CERT_FILE` for a publicly trusted certificate.
+- Use the exact `source_uri` link or `source_id/root_id` from a
+  [search hit](http-search.md). A link must start with a URI scheme
+  such as `https://`, `file://` or `urn:`. For a write API document
+  without a scheme, use `_api/<id>`.
+- A match ranks `first` or `top five`
+  (places two through five). Otherwise the script reports `missing`.
+- With `"expect":"nothing"`, name the forbidden page in `document`.
+  Other hits are fine. The page must be absent from all returned hits
+  (up to 75) and [fetch](mcp-tools.md#fetch) must return no document.
+  Check the same page with someone who has access to catch a mistyped ID.
+- The script exits nonzero for `missing`, `exposed` or `error`. A refused,
+  failed, stale, truncated or degraded search is an error. Check the
+  credential, reader and embedding service before repeating the test.
+
+**For a source with `permissions = "sync"`, only real user accounts prove
+access.** Use each person's own access token. API keys test fixed grants.
+
+### Repeat after withdrawing a right
+
+First confirm that the person can find the page. Remove their access at
+the source, keeping the account active. Change their case to
+`"expect":"nothing"`, move the old ID or link to `document` and rerun the
+check with the same account. Expect `hidden`. A revoked token that gets
+`401` cannot prove that the page is hidden.
+
+Allow for any read in progress, the next permissions, membership or directory
+interval, the read itself and the writer's commit. In this example the
+writer can wait five seconds to start the commit. Allow up to two more
+five-second reader checks after publication. If the read or publication
+fails, old rights can remain indefinitely. See [revocation](security.md#revocation).
+
 ## Give the team an address
 
 Set `FYRR_HOST` in `.env` to a name that resolves to the server, without a
