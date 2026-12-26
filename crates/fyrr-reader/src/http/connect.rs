@@ -27,7 +27,8 @@ pub(super) fn page(
     public: &url::Url,
     login: bool,
     client_id: Option<&str>,
-    chatgpt: bool,
+    dedicated: bool,
+    serve_chatgpt_path: bool,
 ) -> impl IntoResponse + Clone + use<> {
     let url = public.as_str();
     let mut cursor = json!({"url":url});
@@ -76,10 +77,13 @@ pub(super) fn page(
     } else {
         (".mcp.json", json!({"mcpServers":{"fyrr":vs_code}}))
     };
-    let chatgpt = match (chatgpt, login) {
+    let chatgpt = match (dedicated, login) {
         (true, true) => "Add a connector with the MCP address above, select OAuth and sign in.",
         (true, false) => {
             "Use the address above and your API key as the bearer token in the Responses API. The ChatGPT app needs company login."
+        }
+        (false, _) if !serve_chatgpt_path => {
+            "Ask your administrator for the ChatGPT connector address."
         }
         (false, true) => {
             "For deep research and company knowledge, add <code>/chatgpt</code> to the MCP address above, select OAuth and sign in. Ask your administrator to check the token audience if sign-in fails."
@@ -143,7 +147,7 @@ mod tests {
     #[tokio::test]
     async fn company_login_keeps_a_leading_hyphen_in_the_codex_id_and_prompts_opencode() {
         let url = "https://team.example/mcp".parse().unwrap();
-        let body = page(&url, true, Some("-team"), false)
+        let body = page(&url, true, Some("-team"), false, true)
             .into_response()
             .into_body();
         let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();

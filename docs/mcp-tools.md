@@ -6,8 +6,8 @@
 >   `list_filters` and `aggregate`. This page is their reference.
 > - Every tool returns only what the caller may read. A document that the caller may not
 >   read looks like one that does not exist.
-> - ChatGPT needs [another setting](#chatgpt-connectors), with a `search` and a `fetch` of
->   its own shape.
+> - [ChatGPT connectors](#chatgpt-connectors) use their own `search` and `fetch`.
+>   One HTTP reader can serve both formats (needs v0.3.0).
 > - To add fyrr to an agent, start with [Connect an agent](connect.md).
 
 | You want to | Go to |
@@ -694,9 +694,11 @@ Do not send a JSON object that names a member twice. fyrr answers it like this:
 ## ChatGPT connectors
 
 ChatGPT's connectors (deep research, company knowledge and MCP tools of the Responses API)
-call a `search` that takes only `query` and a `fetch` that takes only `id`. Set
-[`reader.mcp_format = "chatgpt"`](reader-writer.md#reader) to serve these two tools, and
-no others. [Connect an agent](connect.md#chatgpt) shows the setup.
+call a `search` that takes only `query` and a `fetch` that takes only `id`. A `structured`
+or `compact` HTTP reader serves these two tools at `/mcp/chatgpt` (needs v0.3.0).
+For a dedicated reader over HTTP or stdio, set
+[`reader.mcp_format = "chatgpt"`](reader-writer.md#reader).
+[Connect an agent](connect.md#chatgpt) shows both setups.
 
 They work over stdio and Streamable HTTP, with the same authentication and permissions.
 Each reply carries `structuredContent` and the same JSON in `content[0].text`, but no

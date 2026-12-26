@@ -354,6 +354,8 @@ workspace trial is still pending, including whether ordinary chats can use `/mcp
    Claude's tokens still need `identity.oidc.audience`. Use your own host in both addresses.
    If that setting already names the ChatGPT address, the reader leaves the second
    path off to keep the two audiences separate.
+   If your identity provider cannot put the full ChatGPT URL in `aud`, keep a
+   dedicated ChatGPT reader as shown below.
 3. Sign in and ask about a document you can read. ChatGPT can cite its `url`
    when the source has an HTTP or HTTPS address. The Responses API can also
    use a reader [API key](identity.md#identityapi_keys) as the bearer token.

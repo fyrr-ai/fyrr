@@ -549,6 +549,7 @@ router of its own, and readers do not know of each other.
 | `GET` and `HEAD` on `/v1/namespaces`, the list of namespaces | Any reader. The writer answers `404` |
 | `/mcp` | The readers configured for that namespace |
 | With OIDC, `/.well-known/oauth-protected-resource` and `/.well-known/oauth-protected-resource/mcp` | The same readers as `/mcp` |
+| For [ChatGPT](connect.md#chatgpt), `/mcp/chatgpt` and, with OIDC, `/.well-known/oauth-protected-resource/mcp/chatgpt` (needs v0.3.0) | The same readers as `/mcp` |
 
 - **Hash the path segment after `/v1/namespaces/`.** With consistent hashing, few
   namespaces move when you add or remove a reader. Hash the namespace and a small replica

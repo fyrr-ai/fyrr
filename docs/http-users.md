@@ -296,9 +296,11 @@ codex mcp add fyrr --url https://fyrr.example.com/mcp --oauth-client-id fyrr-mcp
 ```
 
 The ID is needed because Keycloak, as it is installed, does not let unknown clients
-register themselves. The client finds the issuer and the scope on its own, at
-`/.well-known/oauth-protected-resource`. The `WWW-Authenticate` header of a `401` points
-there too. [Connect an agent](connect.md) has the next steps and other clients.
+register themselves. The client finds the issuer and scope by following the
+`WWW-Authenticate` header of a `401`. On 0.2 it points to
+`/.well-known/oauth-protected-resource`. With path-specific discovery (needs v0.3.0),
+a request to `/mcp` points to `/.well-known/oauth-protected-resource/mcp` instead.
+[Connect an agent](connect.md) has the next steps and other clients.
 
 To test without a client, send a search with the access token of a user:
 

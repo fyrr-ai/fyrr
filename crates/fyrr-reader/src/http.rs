@@ -1616,13 +1616,22 @@ pub(crate) async fn serve(
     transport.legacy_session_mode = false;
     transport.json_response = true;
     transport.allowed_hosts = vec![public.authority().to_owned()];
+    let dedicated = config.reader.mcp_format == McpFormat::Chatgpt;
+    let mut chatgpt_url = public.clone();
+    chatgpt_url.set_path(CHATGPT_PATH);
+    // Never give a token for the existing resource a second audience.
+    let serve_chatgpt_path = !dedicated
+        && state
+            .oidc()
+            .is_none_or(|oidc| oidc.audience != chatgpt_url.as_str());
     let mut router = Router::new().route("/readyz", get(readiness));
     if h.connect_page {
         let page = connect::page(
             &public,
             config.identity.oidc.is_some(),
             h.oauth_client_id.as_deref(),
-            config.reader.mcp_format == McpFormat::Chatgpt,
+            dedicated,
+            serve_chatgpt_path,
         );
         router = router.route("/", get(page));
     }
@@ -1661,18 +1670,12 @@ pub(crate) async fn serve(
             .with_state(state)
     };
     let mut router = mount(router, state.clone());
-    if config.reader.mcp_format != McpFormat::Chatgpt {
+    if serve_chatgpt_path {
         let mut chatgpt = (*state).clone();
-        chatgpt.public.set_path(CHATGPT_PATH);
-        // Never give a token for the existing resource a second audience.
-        if state
-            .oidc()
-            .is_none_or(|oidc| oidc.audience != chatgpt.public.as_str())
-        {
-            chatgpt.service.mcp_format = McpFormat::Chatgpt;
-            chatgpt.auth = chatgpt.auth.map(|auth| auth.for_resource(&chatgpt.public));
-            router = router.merge(mount(Router::new(), Arc::new(chatgpt)));
-        }
+        chatgpt.public = chatgpt_url;
+        chatgpt.service.mcp_format = McpFormat::Chatgpt;
+        chatgpt.auth = chatgpt.auth.map(|auth| auth.for_resource(&chatgpt.public));
+        router = router.merge(mount(Router::new(), Arc::new(chatgpt)));
     }
     accept(
         listener,
