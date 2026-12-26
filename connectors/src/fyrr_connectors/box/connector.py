@@ -2,16 +2,15 @@
 
 import re
 from collections.abc import Iterator
-from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import partial
 
 from .. import _http
-from .._delegated import DelegatedSnapshot
-from .._files import FORMATS, file_text, require_documents
+from .._delegated import DelegatedFiles
+from .._files import FORMATS, require_documents
 from .._http import MAX_RESPONSE, entries
-from .._snapshot import Document
+from .._snapshot import File
 from .._snapshot_http import client
-from ..arrow import Upsert
 from .config import Scope, Settings
 
 
@@ -109,17 +108,23 @@ def _fetch(client, url, *, _retry):
     return _read(client, client.session, url, _retry, redirect=True)
 
 
-@dataclass(frozen=True)
-class _File(Document):
-    version: str
+class _File(File):
+    @staticmethod
+    def legacy(known: str) -> bool:
+        return re.fullmatch(r"[1-9][0-9]{0,31}-[a-f0-9]{64}", known) is not None
 
-    def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
-        # Distinct Box versions can render to identical text and metadata.
-        row = super().upsert(readers, limit)
-        return replace(row, source_revision=f"{self.version}-{row.source_revision}")
+    def legacy_revision(self, digest: str) -> str:
+        return f"{self.version}-{digest}"
 
 
-def _document(client, folder: str, item: dict, limit: int) -> Document | None:
+def _download(api, identity: str, version: str, size: int) -> bytes:
+    data = _fetch(api, f"{api.origin}/2.0/files/{identity}/content?version={version}")
+    if len(data) != size:
+        raise ValueError("box_size_mismatch")
+    return data
+
+
+def _document(api, folder: str, item: dict) -> File:
     try:
         identity = item["id"]
         version = item["file_version"]["id"]
@@ -135,45 +140,29 @@ def _document(client, folder: str, item: dict, limit: int) -> Document | None:
             raise ValueError
     except (KeyError, TypeError, ValueError):
         raise ValueError("box_file_invalid") from None
-    text = "\0"  # Quarantine oversized files and invalid UTF-8.
-    if size <= limit:
-        data = _fetch(client, f"{client.origin}/2.0/files/{identity}/content?version={version}")
-        if len(data) != size:
-            raise ValueError("box_size_mismatch")
-        if item["name"].lower().endswith(FORMATS):
-            text = file_text(item["name"], data, limit)
-        else:
-            try:
-                text = data.decode("utf-8-sig")
-            except UnicodeDecodeError:
-                text = "\0"
-        if not text.strip():
-            return None
     return _File(
         version=version,
         root_id=f"box:{folder}:{identity}",
         source_type="box-file",
         source_uri=f"https://app.box.com/file/{identity}",
         title=item["name"],
-        text=text,
+        size=size,
+        read=partial(_download, api, identity, version, size),
         project=folder,
         updated_at=updated,
     )
 
 
-class Box(DelegatedSnapshot[Settings, Scope]):
+class Box(DelegatedFiles[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
-    def documents(self) -> Iterator[Document]:
+    def documents(self) -> Iterator[File]:
         scope = self.context.scope
         if scope.include_documents:
             require_documents()
         settings = self.context.settings
-        limit = min(MAX_RESPONSE, self.context.limits.document_max_bytes)
-        with client(
-            settings.api_endpoint, {"Authorization": f"Bearer {settings.access_token.reveal()}"}
-        ) as api:
+        headers = {"Authorization": f"Bearer {settings.access_token.reveal()}"}
+        with self._session(client(settings.api_endpoint, headers)) as api:
             for item in _files(api, scope.folder_id, scope, self._listed):
-                if doc := _document(api, scope.folder_id, item, limit):
-                    yield doc
+                yield _document(api, scope.folder_id, item)

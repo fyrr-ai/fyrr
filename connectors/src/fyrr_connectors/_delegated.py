@@ -46,7 +46,7 @@ FILE_SCAN_FAILURES = frozenset(
 
 @dataclass
 class _CheckPrimary(Exception):
-    read: Callable[[], bytes]
+    read: Callable[[], bytes | None]
 
 
 class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):

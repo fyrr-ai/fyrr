@@ -38,6 +38,16 @@ def graph_server():
     responses = {ITEM: FILE, CONTENT: BODY, CHILDREN: {"value": [FILE]}}
 
     class Handler(JsonHandler):
+        def do_POST(self):
+            assert self.path == "/fake/request_log"
+            result = {
+                "downloads": calls.count(CONTENT),
+                "checks": calls.count(ITEM),
+                "lists": calls.count(CHILDREN),
+            }
+            calls.clear()
+            self.send_json(200, {"result": result})
+
         def do_GET(self):
             path = urlsplit(self.path).path
             calls.append(path)
@@ -235,7 +245,7 @@ def test_document_extraction(graph, monkeypatch):
         listing = run("reconcile", scope).documents[-1]["body"]
         assert listing["complete"] and not listing.get("root_ids")
     monkeypatch.setattr(sys, "executable", "/bin/false")
-    with pytest.raises(ValueError, match="document_worker_failed"):
+    with pytest.raises(RuntimeError, match="document_worker_failed"):
         run(scope=scope)
 
 

@@ -1,0 +1,210 @@
+"""Count requests across retries and delegated scans of folders with stable file IDs."""
+
+import json
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from fake_http import KeepAliveHandler, Serving
+from file_scans import scan
+from test_box import FILE as BOX
+from test_dropbox import DOWNLOAD, FOLDER, LIST, file
+from test_sharepoint import DRIVE, DRIVES, ITEM, LIBRARY, SITE, SITE_PATH, URL, USERS, library_files
+from test_sharepoint import LIST as PAGES
+
+from fyrr_connectors import _http, _snapshot
+
+SCOPES = {
+    "box": {"folder_id": "42"},
+    "dropbox": {"folder_path": FOLDER},
+    "onedrive": LIBRARY,
+    "sharepoint": {"site_id": SITE, "library": LIBRARY},
+}
+
+
+@pytest.fixture(params=SCOPES)
+def folder(request, monkeypatch):
+    provider = request.param
+    monkeypatch.setenv("PRIMARY", "primary")
+    monkeypatch.setenv("PERSONAL", "personal")
+    calls = []
+    denied = set()
+    items = {}
+    graph = library_files()[ITEM]
+
+    def populate(count, name="Úvod 東京.md", version="9", link=URL + "/guide"):
+        items.clear()
+        for n in range(1, count + 1):
+            key = str(n)
+            title = name if n == 1 else f"{n}.txt"
+            tag = version if n == 1 else "9"
+            if provider == "box":
+                item = dict(BOX, id=key, name=title, file_version={"id": tag}, size=1)
+            elif provider == "dropbox":
+                item = file(title, id="id:" + key, rev=tag * 64, size=1)
+            else:
+                item = dict(
+                    graph,
+                    id=key,
+                    name=title,
+                    size=1,
+                    eTag=tag,
+                    webUrl=link if n == 1 else URL + f"/{n}",
+                )
+            items[key] = item
+
+    class Handler(KeepAliveHandler):
+        def do_POST(self):
+            body = self.read_body()
+            if self.path == DOWNLOAD:
+                key = json.loads(self.headers["Dropbox-API-Arg"])["path"][3:]
+                return self.download(key, {"Dropbox-API-Result": json.dumps(items[key])})
+            assert self.path.startswith(LIST)
+            self.page(int(json.loads(body).get("cursor", 0)))
+
+        def do_GET(self):
+            url = urlsplit(self.path)
+            path = url.path
+            if path.endswith("/content"):
+                return self.download(path.split("/")[-2])
+            calls.append(path)
+            if path == "/v1.0/me":
+                return self.send_json(200, {"id": USERS["alice"], "accountEnabled": True})
+            if path == SITE_PATH:
+                return self.send_json(200, {"id": SITE, "webUrl": URL})
+            if path == DRIVES:
+                return self.send_json(200, {"value": [DRIVE]})
+            if path == PAGES:
+                return self.send_json(200, {"value": []})
+            if path.endswith(("/items", "/children")):
+                return self.page(int(parse_qs(url.query).get("marker", [0])[0]))
+            self.send_json(200, items[path.split("/")[-1]])
+
+        def page(self, start):
+            end = min(start + 1000, len(items))
+            entries = [items[str(n)] for n in range(start + 1, end + 1)]
+            more = end < len(items)
+            if provider == "box":
+                page = dict(entries=entries, next_marker=str(end) if more else None)
+            elif provider == "dropbox":
+                calls.append(self.path)
+                page = dict(entries=entries, cursor=str(end), has_more=more)
+            else:
+                page = {"value": entries}
+                if more:
+                    path = urlsplit(self.path).path
+                    page["@odata.nextLink"] = f"{server.endpoint}{path}?marker={end}"
+            self.send_json(200, page)
+
+        def download(self, key, headers=None):
+            calls.append(("download", key))
+            if self.headers["Authorization"] in denied:
+                return self.send_json(403, {})
+            self.send_json(200, b"x", headers)
+
+    with Serving(Handler) as server:
+        settings = dict(api_endpoint=server.endpoint, access_token={"env": "PRIMARY"})
+        known = {}
+
+        def source(readers=("grp:testkit",), **kwargs):
+            calls.clear()
+            if not readers:
+                settings["profiles"] = [
+                    dict(user_id=USERS["alice"], access_token={"env": "PERSONAL"})
+                ]
+            return scan(provider, settings, SCOPES[provider], known, readers=readers, **kwargs)
+
+        yield provider, populate, source, known, calls, denied
+
+
+def test_file_revisions(folder, monkeypatch):
+    provider, populate, source, known, calls, denied = folder
+    lists = 4 if provider == "sharepoint" else 1
+    graph = provider in ("onedrive", "sharepoint")
+    read = 2 if graph else 1
+    populate(1)
+
+    def content(**kwargs):
+        return [
+            row for batch in source(**kwargs).content(None) for row in batch.changes.to_pylist()
+        ]
+
+    [first] = content(readers=[])
+    root = first["root_id"]
+    known[root] = first["source_revision"]
+    assert not content(readers=[]) and len(calls) == lists
+    for _ in range(2):
+        [grant] = next(source([]).permissions(None)).documents
+        assert grant.readers
+    assert len(calls) == 2 * (2 * lists + graph + read)
+    assert calls.count(("download", "1")) == 2
+    denied.add("Bearer personal")
+    assert not next(source([]).permissions(None)).documents[0].readers
+    denied.add("Bearer primary")
+    with pytest.raises(ValueError, match="http_failure"):
+        next(source([]).permissions(None))
+    denied.clear()
+    assert not content(readers=[], full=True)
+    assert len(calls) == lists + read
+    # Permissions can run before the first content sync after an upgrade.
+    legacy = {
+        "box": "9-48425d2e45a1dbaa24a417673aa860b148a64217bdc52affb6f082bba552340b",
+        "dropbox": "9" * 64 + ":96d137c57c1e6274f0e1e2f45c5ae2753409fcb9a39cdd985c66fbdef674e1ee",
+        "onedrive": "ccd87e0499b59cd23d17cfa856967cf0e2687d287e0ec66a6f3981aa84a2c56e",
+        "sharepoint": "753d62472d408a4b223886626c6620f6135830bfbc580a7525cd6e16f98f42c1",
+    }[provider]
+    known[root] = legacy
+    [grant] = next(source([]).permissions(None)).documents
+    assert grant.permission_revision.startswith(f"fyrr:proof:v1:{legacy}:")
+    assert content(readers=[]) == [first] and len(calls) == lists + read
+    known[root] = first["source_revision"]
+    [fixed] = content()
+    assert fixed["readers"] == ["grp:testkit"] and len(calls) == lists + read
+    known[root] = fixed["source_revision"]
+    [other] = content(readers=["grp:other"])
+    assert other["readers"] == ["grp:other"] and len(calls) == lists + read
+    with monkeypatch.context() as patch:
+        patch.setattr(_snapshot, "EXTRACTION_VERSION", "next")
+        assert content() and len(calls) == lists + read
+    edits = [dict(version="8"), dict(version="8", name="New name.md")]
+    if graph:
+        edits.append(dict(edits[-1], link=URL + "/new"))
+    # A new sibling is fetched once and stays untouched during the edits.
+    populate(2)
+    [sibling] = content()
+    known[sibling["root_id"]] = sibling["source_revision"]
+    for edit in edits:
+        populate(2, **edit)
+        [change] = content()
+        assert change["root_id"] == root and len(calls) == lists + read
+        known[root] = change["source_revision"]
+
+
+def test_resume_past_request_limit(folder):
+    provider, populate, source, known, calls, _ = folder
+    count = _http.MAX_PAGES + 1
+    populate(count)
+    cursor = None
+
+    def sync():
+        nonlocal cursor
+        for batch in source().content(cursor):
+            cursor = batch.cursor
+            known.update(
+                zip(
+                    batch.changes["root_id"].to_pylist(),
+                    batch.changes["source_revision"].to_pylist(),
+                    strict=True,
+                )
+            )
+
+    # Graph needs a metadata check after every download, so it takes three runs.
+    for _ in range(2 if provider in ("onedrive", "sharepoint") else 1):
+        before = len(known)
+        with pytest.raises(ValueError, match="invalid_page"):
+            sync()
+        assert len(calls) == _http.MAX_PAGES and before < len(known) < count
+    sync()
+    assert len(known) == count
+    listing = list(source().listing(None))
+    assert listing[-1].complete and sum(len(batch.root_ids) for batch in listing) == count
+    assert not any(isinstance(call, tuple) for call in calls)

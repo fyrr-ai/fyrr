@@ -97,10 +97,17 @@ If nothing at all is left in the library folder, see
 
 Audience targeting is not a permission, and fyrr ignores it.
 
+For library files, content sync checks the Graph `eTag` in the listing and skips unchanged
+indexed files (needs v0.3.0). It still reads published pages on every run.
+The first run after upgrade reads every file once more. With `permissions = "sync"`,
+run permissions sync after the content commit to restore access.
+
 ## Limits
 
-Each page takes one request and each file three. One scan may make 10,000 for the site, its
-pages and its library together. When a page or a file changes while the connector reads it,
+Each page takes one request. A file download with a redirect and a version check
+takes three. A content sync can continue with the remaining files on the next run.
+Full reads and synchronized access must fit the site, its pages and its library
+in 10,000 requests per pass. When a page or a file changes while the connector reads it,
 the run fails and the next one starts again.
 
 ## Synchronized access
@@ -118,3 +125,6 @@ access_token = { env = "FYRR_GRAPH_ALICE" }
 A person must be able to open the library folder too, if the source has one. Otherwise they
 find nothing from it, not even the pages. A new version of a page or a file must be confirmed
 again for each person, even when its text is the same.
+
+Each [reader profile](access.md#what-a-run-costs) must download the listed
+version in both passes and get the same bytes as the indexer (needs v0.3.0).

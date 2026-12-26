@@ -3,13 +3,13 @@
 import json
 import re
 from collections.abc import Iterator
-from dataclasses import dataclass, replace
+from functools import partial
 
 from .. import _http
-from .._delegated import DelegatedSnapshot
-from .._files import FORMATS, file_text, require_documents
+from .._delegated import DelegatedFiles
+from .._files import FORMATS, require_documents
 from .._http import MAX_RESPONSE, entries
-from .._snapshot import Document
+from .._snapshot import File
 from .._snapshot_http import client
 from ..config import ConfigError
 from .config import API, Scope, Settings
@@ -83,7 +83,7 @@ def _download(api, identity, *, _retry):
         return data, response.headers
 
 
-def _text(api, item: dict, limit: int) -> str:
+def _document(api, folder: str, item: dict) -> File:
     identity, rev, size = item.get("id"), item.get("rev"), item.get("size")
     if (
         not isinstance(identity, str)
@@ -94,10 +94,21 @@ def _text(api, item: dict, limit: int) -> str:
         or size < 0
     ):
         raise ValueError("dropbox_file_invalid")
-    if size > min(limit, MAX_RESPONSE):
-        return "\0"
+    root = f"dropbox:{identity}"
+    return _File(
+        root,
+        "dropbox-file",
+        root,
+        item["name"],
+        project=folder,
+        version=rev,
+        size=size,
+        read=partial(_read, api, item),
+    )
 
-    data, headers = _download(api, identity)
+
+def _read(api, item: dict) -> bytes:
+    data, headers = _download(api, item["id"])
     try:
         result = json.loads(headers.get("Dropbox-API-Result", ""))
     except ValueError:
@@ -109,32 +120,30 @@ def _text(api, item: dict, limit: int) -> str:
         or result.get("symlink_info") is not None
         or result.get("is_downloadable", True) is not True
         or type(result.get("size")) is not int
-        or len(data) != size
+        or len(data) != item["size"]
     ):
         raise ValueError("dropbox_file_changed")
-    if item["name"].lower().endswith(FORMATS):
-        return file_text(item["name"], data, limit)
-    try:
-        return data.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        return "\0"
+    return data
 
 
-@dataclass(frozen=True)
-class _File(Document):
-    rev: str
+class _File(File):
+    def stamp(self, readers, limits) -> str:
+        # A 64-digit Dropbox rev makes the old rev:digest look like digest:stamp.
+        return "dbx:" + super().stamp(readers, limits)
 
-    def upsert(self, readers: tuple[str, ...], limit: int):
-        # Even two versions with identical extracted text require separate proof.
-        change = super().upsert(readers, limit)
-        return replace(change, source_revision=f"{self.rev}:{change.source_revision}")
+    @staticmethod
+    def legacy(known: str) -> bool:
+        return re.fullmatch(r"[0-9a-f]{9,64}:[a-f0-9]{64}", known) is not None
+
+    def legacy_revision(self, digest: str) -> str:
+        return f"{self.version}:{digest}"
 
 
-class Dropbox(DelegatedSnapshot[Settings, Scope]):
+class Dropbox(DelegatedFiles[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
-    def documents(self) -> Iterator[Document]:
+    def documents(self) -> Iterator[File]:
         scope = self.context.scope
         settings = self.context.settings
         if scope.include_documents:
@@ -142,17 +151,7 @@ class Dropbox(DelegatedSnapshot[Settings, Scope]):
         token = settings.access_token.reveal()
         if not token.isascii() or not token.isprintable() or " " in token:
             raise ConfigError("settings.access_token", "invalid Dropbox token")
-        with client(settings.api_endpoint, {"Authorization": f"Bearer {token}"}) as api:
+        headers = {"Authorization": f"Bearer {token}"}
+        with self._session(client(settings.api_endpoint, headers)) as api:
             for item in _files(api, scope, self._listed):
-                text = _text(api, item, self.context.limits.document_max_bytes)
-                if text.strip():
-                    root = f"dropbox:{item['id']}"
-                    yield _File(
-                        root,
-                        "dropbox-file",
-                        root,
-                        item["name"],
-                        text,
-                        item["rev"],
-                        project=scope.folder_path,
-                    )
+                yield _document(api, scope.folder_path, item)

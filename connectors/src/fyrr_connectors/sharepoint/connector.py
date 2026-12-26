@@ -1,18 +1,19 @@
 """SharePoint Online site pages and library files for fixed or delegated readers."""
 
+import hashlib
 import re
 from collections.abc import Iterator
+from dataclasses import dataclass, replace
 from datetime import datetime
 from urllib.parse import unquote, urlsplit
 
 from .._files import require_documents
 from .._graph import pages
-from .._graph_access import GraphSnapshot
 from .._html import text
 from .._http import entries
-from .._snapshot import Document
-from ..onedrive.connector import _Document as VersionedDocument
-from ..onedrive.connector import folder_files
+from .._snapshot import Document, File
+from ..arrow import Upsert
+from ..onedrive.connector import GraphFiles
 from .config import GUID, Scope, Settings
 
 
@@ -82,6 +83,17 @@ def _path(url: str, site: str) -> str:
     return path
 
 
+@dataclass(frozen=True)
+class _Page(Document):
+    etag: str
+
+    def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
+        row = super().upsert(readers, limit)
+        # A new eTag needs fresh proof even if the extracted text hasn't changed.
+        revision = hashlib.sha256((row.source_revision + self.etag).encode()).hexdigest()
+        return replace(row, source_revision=revision)
+
+
 def _document(page, site: str, prefix: str, identity: str, version: str) -> Document:
     if (
         not isinstance(page, dict)
@@ -108,7 +120,7 @@ def _document(page, site: str, prefix: str, identity: str, version: str) -> Docu
             raise ValueError
     except (AttributeError, KeyError, TypeError, ValueError):
         raise ValueError("sharepoint_page_invalid") from None
-    return VersionedDocument(
+    return _Page(
         etag=version,
         root_id=f"sharepoint:{site}:page:{identity.lower()}",
         source_type="sharepoint-page",
@@ -121,20 +133,20 @@ def _document(page, site: str, prefix: str, identity: str, version: str) -> Docu
     )
 
 
-class SharePoint(GraphSnapshot[Scope]):
+class SharePoint(GraphFiles[Scope]):
     Settings = Settings
     Scope = Scope
 
     def _of_files(self, root: str) -> bool:
         return ":file:" in root
 
-    def documents(self) -> Iterator[Document]:
+    def documents(self) -> Iterator[Document | File]:
         site = self.context.scope.site_id.lower()
         library = self.context.scope.library
         if library and library.include_documents:
             require_documents()
         base = f"/v1.0/sites/{site}"
-        with self._client() as api:
+        with self._session(self._client()) as api:
             info = api.get(base, params={"$select": "id,webUrl"})
             if (
                 not isinstance(info, dict)
@@ -178,17 +190,7 @@ class SharePoint(GraphSnapshot[Scope]):
                 or matches[0].get("driveType") != "documentLibrary"
             ):
                 raise ValueError("sharepoint_library_invalid")
-            limit = self.context.limits.document_max_bytes
-            for file, body in folder_files(api, library, limit, self._listed):
-                if not _path(file.url, site).startswith(prefix):
+            for file in self._folder_files(api, library, site):
+                if not _path(file.source_uri, site).startswith(prefix):
                     raise ValueError("sharepoint_file_invalid")
-                yield VersionedDocument(
-                    etag=file.etag,
-                    root_id=f"sharepoint:{site}:file:{library.drive_id}:{file.identity}",
-                    source_type="sharepoint-file",
-                    source_uri=file.url,
-                    title=file.name,
-                    text=body,
-                    project=site,
-                    updated_at=file.updated,
-                )
+                yield file

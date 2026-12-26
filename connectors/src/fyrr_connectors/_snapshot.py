@@ -103,7 +103,7 @@ class File(_Entry):
 
     version: str
     size: int | None  # None when the service cannot deliver the original bytes.
-    read: Callable[[], bytes]
+    read: Callable[[], bytes | None]
 
     def stamp(self, readers: tuple[str, ...], limits: Limits) -> str:
         inputs = [
@@ -440,7 +440,7 @@ class SyncedSnapshot(Snapshot[SettingsT, ScopeT]):
         """
         raise NotImplementedError
 
-    _primary_reads: dict[str, Callable[[], bytes]] | None = None
+    _primary_reads: dict[str, Callable[[], bytes | None]] | None = None
 
     def _access_revisions(self) -> dict[str, str]:
         # A newly eligible reader must not see an older (possibly redacted)

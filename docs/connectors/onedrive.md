@@ -76,6 +76,11 @@ A file disappears from fyrr when it leaves the folder or no longer holds any tex
 at all is left in the folder, see
 [An empty folder or prefix](README.md#an-empty-folder-or-prefix).
 
+Content sync checks the Graph `eTag` in the listing and skips unchanged
+indexed files (needs v0.3.0).
+The first run after upgrade reads every file once more. With `permissions = "sync"`,
+run permissions sync after the content commit to restore access.
+
 ## PDF and Office files
 
 Set `include_documents = true` under `[sources.scope]` and install the extra
@@ -83,8 +88,9 @@ Set `include_documents = true` under `[sources.scope]` and install the extra
 
 ## Limits
 
-- Each file takes three requests, and one scan may make 10,000. Keep a folder well under
-  3,300 files.
+- A download with a redirect and a version check takes three requests. A content sync
+  can continue on the next run. For full reads or synchronized access, keep the folder
+  under 3,300 files so each pass fits in 10,000 requests.
 - A file over 16 MiB or `writer.document_max_bytes` goes into quarantine and is not
   downloaded. So does a file that Microsoft [marked as
   malware](https://learn.microsoft.com/en-us/graph/api/resources/malware?view=graph-rest-1.0).
@@ -106,3 +112,6 @@ access_token = { env = "FYRR_GRAPH_ALICE" }
 A person who can open a file through a group finds it too. Groups and sharing links
 themselves are not copied. A new version of a file must be confirmed again for each
 person, even when its text is the same.
+
+Each [reader profile](access.md#what-a-run-costs) must download the listed
+version in both passes and get the same bytes as the indexer (needs v0.3.0).
