@@ -1,10 +1,10 @@
 //! The `fyrr reader` subcommands.
 
 use crate::error::*;
-use clap::Subcommand;
+use clap::{Args, Subcommand};
 use fyrr_core::config::{LoadedConfig, ProcessEnvironment, Severity};
 use fyrr_core::exit;
-use fyrr_core::mcp::{OutputMode, SearchOutput};
+use fyrr_core::mcp::{OutputMode, SearchHit, SearchOutput};
 use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
@@ -20,19 +20,29 @@ pub enum ReaderCommand {
     /// Verify and prewarm the pinned immutable files without provider calls.
     Prewarm,
     /// Run one search as `identity.stdio_user` and list matching documents.
-    Search {
-        /// Query text; may start with `-`.
-        #[arg(allow_hyphen_values = true)]
-        query: String,
-        #[arg(long, default_value_t = 50)]
-        limit: usize,
-        /// Print MCP search JSON even on a terminal. Pipes always receive JSON.
-        #[arg(long)]
-        json: bool,
-        /// Text per hit.
-        #[arg(long, default_value = "excerpt", value_parser = output_mode())]
-        output: OutputMode,
-    },
+    /// On a terminal, leave out the query to search as you type.
+    Search(SearchArgs),
+}
+
+/// The arguments of `fyrr search` and `fyrr reader search`.
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct SearchArgs {
+    /// Query text; may start with `-`.
+    #[arg(allow_hyphen_values = true, required = !on_terminal())]
+    query: Option<String>,
+    #[arg(long, default_value_t = 50)]
+    limit: usize,
+    /// Print MCP search JSON even on a terminal. Pipes always receive JSON.
+    #[arg(long, requires = "query")]
+    json: bool,
+    /// Text per hit.
+    #[arg(long, default_value = "excerpt", value_parser = output_mode())]
+    output: OutputMode,
+}
+
+/// Whether someone can type a query and see its results.
+fn on_terminal() -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
 /// The values of `--output`, by their names in the tool contract: `fyrr-core`
@@ -73,7 +83,7 @@ pub fn run(command: &ReaderCommand, config: &Path) -> ExitCode {
     };
     // One search has one subject, that of the stdio transport, whatever the
     // file serves: over HTTP a reader admits nobody before a request.
-    if matches!(command, ReaderCommand::Search { .. }) {
+    if matches!(command, ReaderCommand::Search(_)) {
         loaded.config.reader.http = None;
     }
     let serving = matches!(command, ReaderCommand::Serve);
@@ -139,22 +149,30 @@ pub fn run(command: &ReaderCommand, config: &Path) -> ExitCode {
             }
             ReaderCommand::Serve if serving_http => crate::http::serve(reader, None).await,
             ReaderCommand::Serve => crate::serve::serve_stdio(reader).await,
-            ReaderCommand::Search {
+            ReaderCommand::Search(SearchArgs {
                 query,
                 limit,
                 json,
                 output,
-            } => {
-                let args = serde_json::from_value(
-                    serde_json::json!({"query": query, "limit": limit, "output": output}),
-                )
-                .map_err(|_| InvalidArgument)?;
-                let mut output = reader.search(&args).await?;
-                crate::serve::fit_search(
-                    &mut output,
-                    reader.namespace.config.reader.max_response_bytes,
-                    crate::response_budget::Sent::Json,
-                )?;
+            }) => {
+                let output = if let Some(query) = query {
+                    let args = serde_json::from_value(
+                        serde_json::json!({"query": query, "limit": limit, "output": output}),
+                    )
+                    .map_err(|_| InvalidArgument)?;
+                    let mut output = reader.search(&args).await?;
+                    crate::serve::fit_search(
+                        &mut output,
+                        reader.namespace.config.reader.max_response_bytes,
+                        crate::response_budget::Sent::Json,
+                    )?;
+                    output
+                } else {
+                    match crate::serve::search_as_you_type(reader, *limit, *output).await? {
+                        Some(output) => output,
+                        None => return Ok(()),
+                    }
+                };
                 println!(
                     "{}",
                     search_text(&output, std::io::stdout().is_terminal(), *json)?
@@ -166,6 +184,19 @@ pub fn run(command: &ReaderCommand, config: &Path) -> ExitCode {
     finish(result, &loaded.config)
 }
 
+/// Document fields are untrusted. Only the renderer may emit terminal controls.
+pub(crate) fn line(text: &str) -> String {
+    text.replace(char::is_control, " ")
+}
+
+pub(crate) fn title(hit: &SearchHit) -> &str {
+    hit.title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or(&hit.root_id)
+}
+
 fn search_text(output: &SearchOutput, terminal: bool, json: bool) -> Result<String> {
     use std::fmt::Write;
 
@@ -173,8 +204,6 @@ fn search_text(output: &SearchOutput, terminal: bool, json: bool) -> Result<Stri
         return serde_json::to_string(output).map_err(|_| StorageUnavailable);
     }
 
-    // Document fields are untrusted. Only the renderer may emit terminal controls.
-    let line = |text: &str| text.replace(char::is_control, " ");
     let mut list = String::new();
     if output.hits.is_empty() {
         list.push_str("No matching documents.");
@@ -183,17 +212,11 @@ fn search_text(output: &SearchOutput, terminal: bool, json: bool) -> Result<Stri
         if index > 0 {
             list.push_str("\n\n");
         }
-        let title = hit
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .unwrap_or(&hit.root_id);
         let _ = write!(
             list,
             "{}. {} ({})",
             index + 1,
-            line(title),
+            line(title(hit)),
             line(&hit.source_id)
         );
         if !hit.source_uri.trim().is_empty() {

@@ -2,9 +2,9 @@
 
 > **In short**
 >
-> - Look up any `fyrr mcp`, `fyrr config`, `fyrr reader` or `fyrr writer` command here: what it
->   does, its flags, what it prints and what a failure means.
-> - The reader-only build has `reader` and `config` only.
+> - Look up any `fyrr search`, `fyrr mcp`, `fyrr config`, `fyrr reader` or `fyrr writer`
+>   command here: what it does, its flags, what it prints and what a failure means.
+> - The reader-only build has `search`, `reader` and `config` only.
 > - Setting up a deployment? Start with [deployment](deployment.md). Running one? See
 >   [operations](operations.md).
 
@@ -29,7 +29,8 @@ fyrr reader search "refund policy" --limit 5
 | --- | --- |
 | Validate or inspect the configuration | [`fyrr config`](#fyrr-config) |
 | Search one local folder from an agent | [`fyrr mcp`](#fyrr-mcp) (needs v0.3.0) |
-| Search or serve MCP | [`fyrr reader`](#fyrr-reader) |
+| Search from a terminal or a script | [`fyrr search`](#fyrr-search) (needs v0.3.0) |
+| Serve MCP or HTTP | [`fyrr reader`](#fyrr-reader) |
 | Read sources and publish | [Sync sources](#sync-sources), [Commit](#commit), [Serve](#serve) |
 | See what waits or is broken | [Status](#status) |
 | Clean up and check the stored data | [Maintain](#maintain), [Repair sidecars](#repair-sidecars) |
@@ -140,13 +141,64 @@ credential exists.
 - **Exit code:** `78` when the configuration is invalid. That includes missing, malformed
   or duplicate API-key secrets.
 
+## `fyrr search`
+
+| Command | Effect |
+| --- | --- |
+| `search [QUERY] [--limit N] [--output metadata\|excerpt\|content] [--json]` | Runs one [search](#search-from-the-command-line) (needs v0.3.0). Without a query, [searches as you type](#search-as-you-type). `--limit` (default `50`) bounds the documents, at most 75, `--output` (default `excerpt`) selects the text of each hit. |
+
+`fyrr s` is short for `fyrr search`. Before v0.3.0, use `fyrr reader search QUERY`.
+
+### Search from the command line
+
+```sh
+fyrr search "refund policy" --limit 5 --output metadata
+```
+
+- **Terminal output (needs v0.3.0).** Each result shows its title, source and link
+  when available. Use `--json` to print the MCP `search` JSON on a terminal.
+  Pipes and redirected files always get JSON.
+- **Cache diagnostics (needs v0.3.0).** Set `RUST_LOG=debug` to see
+  `authorization_cache` counts on stderr.
+- **Who searches:** the search runs as `identity.stdio_user`, also when the file has
+  `[reader.http]`. If that user is not set or not published, the command fails with
+  `authorization_unavailable`. On a copy, `recovery_gate_closed` means that the user is not
+  known until the [recovery gate](#open-the-recovery-gate-of-a-copy) opens.
+- **`--output`** chooses the text of each hit: `excerpt` for a passage, `content` for the
+  whole text of the record, `metadata` for none.
+- **A script needs a query.** To list documents without one, use
+  [MCP or HTTP](mcp-tools.md#ordering-a-listing).
+- **Queries that start with `-`** are allowed. Put `--` before a query that is exactly an
+  option, such as `--limit`.
+
+### Search as you type
+
+Leave out the query on a terminal:
+
+```sh
+fyrr s
+```
+
+The results change with every key, and the time of the last search stands above them.
+fyrr starts a search when the one before it has ended. The screen shows as many documents as fit,
+at most `--limit`.
+
+- **Keys:** Enter leaves the results in the terminal. Esc and Ctrl-C leave without them.
+  Ctrl-W deletes a word, Ctrl-U the whole query.
+- **Cost:** each search that reaches the embedding model counts against
+  [`embedding.spend`](configuration.md#the-spending-limit). With a hosted model, typing one
+  question can take a call for every key.
+- **Who searches, and what is current:** the same as for an agent over stdio. New
+  publications and withdrawn access apply to the next search. Results already on the screen
+  stay there.
+
 ## `fyrr reader`
 
 | Command | Effect |
 | --- | --- |
 | `reader check` | Checks that the published version opens. [Details](#check-and-prewarm-a-reader). |
 | `reader prewarm` | Downloads the files of the served version into the local mirror, verifies them and prints readiness. It calls no provider. |
-| `reader search QUERY [--limit N] [--output metadata\|excerpt\|content] [--json]` | Runs one [search](#search-from-the-command-line). `--limit` (default `50`) bounds the documents, at most 75, `--output` (default `excerpt`) selects the text of each hit. |
+| `reader search [QUERY] [--limit N] [--output metadata\|excerpt\|content] [--json]` | The same as [`fyrr search`](#fyrr-search), and its name before v0.3.0. `--limit` (default `50`), `--output` (default `excerpt`). |
 | `reader serve` | Serves MCP over stdio for `identity.stdio_user`. With `[reader.http]` it serves HTTP instead: MCP at `/mcp` and the [HTTP API](http-api.md). |
 
 ### Check and prewarm a reader
@@ -164,28 +216,6 @@ check how HTTP callers sign in. To check a running HTTP reader, call `GET /ready
 **`reader prewarm`** also fills the mirror. Look at `warm_ready` in its output: it is `false`
 when the files do not fit the memory of the reader. If it fails with
 `mirror_capacity_exhausted`, raise `reader.mirror_max_bytes` or free disk space.
-
-### Search from the command line
-
-```sh
-fyrr reader search "refund policy" --limit 5 --output metadata
-```
-
-- **Terminal output (needs v0.3.0).** Each result shows its title, source and link
-  when available. Use `--json` to print the MCP `search` JSON on a terminal.
-  Pipes and redirected files always get JSON.
-- **Cache diagnostics (needs v0.3.0).** Set `RUST_LOG=debug` to see
-  `authorization_cache` counts on stderr.
-- **Who searches:** the search runs as `identity.stdio_user`, also when the file has
-  `[reader.http]`. If that user is not set or not published, the command fails with
-  `authorization_unavailable`. On a copy, `recovery_gate_closed` means that the user is not
-  known until the [recovery gate](#open-the-recovery-gate-of-a-copy) opens.
-- **`--output`** chooses the text of each hit: `excerpt` for a passage, `content` for the
-  whole text of the record, `metadata` for none.
-- **A query is required.** To list documents without one, use
-  [MCP or HTTP](mcp-tools.md#ordering-a-listing).
-- **Queries that start with `-`** are allowed. Put `--` before a query that is exactly an
-  option, such as `--limit`.
 
 ## `fyrr writer`
 

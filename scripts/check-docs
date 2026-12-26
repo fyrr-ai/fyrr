@@ -194,9 +194,9 @@ def check_cli(full, reader):
             if path and not set(commands) - hidden:
                 leaves.setdefault(path, {})[build] = (options, positionals)
     reader_top = set(trees["reader-only"][()][0]) - hidden
-    if reader_top != {"reader", "config", "writer"}:
+    if reader_top != {"search", "reader", "config", "writer"}:
         fail(where, f"reader-only top-level commands are {sorted(reader_top)}")
-    if not re.search(r"reader-only build has `reader` and `config` only", text):
+    if not re.search(r"reader-only build has `search`, `reader` and `config` only", text):
         fail(where, "the reader-only command set is not stated")
     unavailable = run(reader, "writer", "status")
     if unavailable.returncode != 69:
@@ -213,7 +213,7 @@ def check_cli(full, reader):
         if not builds:
             fail(where, f"`{name}` is documented but no build has it")
             continue
-        if path[0] in ("reader", "config") and set(builds) != {"full", "reader-only"}:
+        if path[0] in ("search", "reader", "config") and set(builds) != {"full", "reader-only"}:
             fail(where, f"`{name}` is not in both builds: {sorted(builds)}")
         for build, other in builds.items():
             if other != builds["full"]:
