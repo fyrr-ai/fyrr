@@ -674,6 +674,24 @@ impl LocalStore {
             if result.is_err() {
                 let _ = stage.directory.unlink(&stage.name);
             }
+            // APFS can keep a nonzero link count on an open, removed
+            // directory. Check each name against the descriptor we walked,
+            // including when a concurrent put already recreated the name.
+            #[cfg(target_os = "macos")]
+            let removed = || {
+                place
+                    .chain
+                    .windows(2)
+                    .zip(&place.names)
+                    .any(|(pair, name)| match pair[0].entry(name) {
+                        Ok(None) => true,
+                        Ok(Some(named)) => rustix::fs::fstat(&pair[1].file).is_ok_and(|opened| {
+                            (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino)
+                        }),
+                        Err(_) => false,
+                    })
+            };
+            #[cfg(not(target_os = "macos"))]
             let removed = || {
                 place.chain.iter().any(|directory| {
                     directory
@@ -1337,6 +1355,10 @@ impl LocalStore {
                 Some(entry) if is_symlink(&entry) => {
                     return Err(io(std::io::Error::other("symlink in storage path")));
                 }
+                // Darwin reports EPERM for unlinking a directory. Only the
+                // no-follow lookup can distinguish it from a denied unlink.
+                #[cfg(target_os = "macos")]
+                Some(entry) if is_directory(&entry) => false,
                 Some(_) => gone(parent.unlink(&place.name)).map_err(io)?,
                 None => false,
             }
