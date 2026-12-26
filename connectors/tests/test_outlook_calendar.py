@@ -29,6 +29,7 @@ EVENT = {
     "type": "occurrence",
     "isCancelled": False,
     "isDraft": False,
+    "isAllDay": False,
     "sensitivity": "normal",
     "subject": "Přehled",
     "body": {"contentType": "text", "content": "a < b & 東京"},
@@ -70,7 +71,7 @@ def graph(monkeypatch):
                 "endDateTime": ["2026-04-01T00:00:00Z"],
                 "$select": [
                     "id,changeKey,type,isCancelled,isDraft,sensitivity,"
-                    "subject,start,end,body,webLink"
+                    "subject,start,end,body,webLink,location,isAllDay"
                 ],
                 "$top": ["25"],
             }:
@@ -124,6 +125,10 @@ def test_calendar_view(graph):
             "id": "e1",
             "type": "exception",
             "subject": None,
+            "location": {"displayName": " Zlín 東京 "},
+            "isAllDay": True,
+            "start": _midnight("2026-03-02"),
+            "end": _midnight("2026-03-03"),
             "body": {"contentType": "html", "content": "<p>Ré<b>sumé</b> 🦊 &amp; 東京</p>"},
         }
     )
@@ -140,7 +145,10 @@ def test_calendar_view(graph):
     }
     span = "2026-02-28T23:45:00Z to 2026-03-01T00:15:00Z"
     assert first["sections"][0]["text"] == f"Přehled\n\n{span}\n\na < b & 東京"
-    assert second["sections"][0]["text"] == f"(No subject)\n\n{span}\n\nRésumé 🦊 & 東京"
+    assert second["sections"][0]["text"] == (
+        "(No subject)\n\n2026-03-02T00:00:00Z to 2026-03-03T00:00:00Z\n"
+        "All day\nZlín 東京\n\nRésumé 🦊 & 東京"
+    )
     listing = run("reconcile")
     assert listing["complete"] and listing["root_ids"] == roots
     items[0] = EVENT | {"end": {"dateTime": "2026-03-01T00:00:00.0000001", "timeZone": "UTC"}}
@@ -165,6 +173,8 @@ def test_calendar_view(graph):
         ({"start": EVENT["end"], "end": EVENT["start"]}, "range"),
         ({"start": {"dateTime": "2026-03-01T00:00:00Z", "timeZone": "UTC"}}, "time"),
         ({"body": None}, "event"),
+        ({"isAllDay": "false"}, "event"),
+        ({"location": {"displayName": 42}}, "event"),
         ({"webLink": "http://example.org"}, "link"),
     ],
 )
@@ -210,6 +220,15 @@ def test_calendar_access(graph):
         assert not row["readers"] and row["permission_revision"] == "fyrr:require-proof:v1"
         revisions[version] = row["source_revision"]
     assert revisions["v1"] != revisions["v2"]
+    # The old revision of this timed event had no place or all-day marker either.
+    previous = "c15e1866be297f6ad2316c2f5b2dfbb0eb673fce3c1f42db73d17116a0dc7df3"
+    views["primary"] = "v1"
+    for known in (previous, revisions["v1"]):
+        pages = iter([[(row["root_id"], known)]])
+        api = runtime.open_connector(
+            source, revision_view=(None, lambda pages=pages: next(pages, []))
+        )
+        assert bool(list(api.content(None))) == (known == previous)
 
     # A complete read must match both the primary and the indexed event version.
     states = ("v1", "v2", "private", "limited", "partial")

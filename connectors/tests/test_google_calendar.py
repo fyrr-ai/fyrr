@@ -16,6 +16,7 @@ EVENT = {
     "id": "event123",
     "status": "confirmed",
     "summary": "Plán",
+    "htmlLink": "https://calendar.google.com/calendar/event?eid=shared",
     "description": "<p>Tým &amp; 東京</p><script>hidden</script>",
     "location": "Zlín",
     "updated": "2026-03-01T10:00:00Z",
@@ -79,19 +80,55 @@ def test_calendar(calendar, monkeypatch):
         {**EVENT, "id": "secret", "visibility": "confidential"},
         {**EVENT, "id": "copy1", "privateCopy": True},
     ]
-    [event] = run("content")["changes"]
+    last["items"] = [
+        EVENT | {"recurrence": ["EXDATE;VALUE=DATE:20260309", "RRULE:FREQ=WEEKLY;BYDAY=MO"]},
+        EVENT
+        | {
+            "id": "event123_20260316",
+            "recurringEventId": EVENT["id"],
+            "start": {"date": "2026-03-17"},
+            "end": {"date": "2026-03-18"},
+            "htmlLink": "https://calendar.google.com/calendar/event?eid=moved",
+        },
+    ]
+    [event, moved] = run("content")["changes"]
+    assert moved["root_id"] == "google-calendar:team@example.org:event123_20260316"
+    assert moved["sections"] == [{"text": "Plán\n\n2026-03-17 - 2026-03-18\nZlín\nTým & 東京"}]
     assert event["root_id"] == "google-calendar:team@example.org:event123"
     assert event["readers"] == ["grp:testkit"]
-    assert event["sections"] == [{"text": "Plán\n\n2026-03-02 - 2026-03-03\nZlín\nTým & 東京"}]
+    assert event["sections"] == [
+        {
+            "text": "Plán\n\n2026-03-02 - 2026-03-03\nRepeats: FREQ=WEEKLY;BYDAY=MO\n"
+            "EXDATE;VALUE=DATE:20260309\nZlín\nTým & 東京"
+        }
+    ]
     assert event["metadata"] == {
         "source_type": "google-calendar-event",
-        "source_uri": settings["api_endpoint"] + PATH + "/event123",
+        "source_uri": EVENT["htmlLink"],
         "project": "team@example.org",
         "status": "confirmed",
         "title": "Plán",
         "updated_at": EVENT["updated"],
         "labels": [],
     }
+    for link in (
+        None,
+        "javascript:alert(1)",
+        "https:///empty",
+        "https://user@host/",
+        "https://[",
+        "https://bad|host/event",
+        "https://bad%7Chost/event",
+        "https://host/event%2",
+        "https://999.1.1.1/event",
+        "https://host/event name",
+        "https://host/\\event",
+        "https://host:0/event",
+        "https://host/" + "a" * 4096,
+    ):
+        last["items"] = [EVENT | {"htmlLink": link}]
+        [fallback] = run("content")["changes"]
+        assert fallback["metadata"]["source_uri"] == settings["api_endpoint"] + PATH + "/event123"
     last["items"] = [
         {
             **EVENT,
@@ -150,6 +187,8 @@ def test_calendar_refuses_unknown_visibility_and_invalid_events(calendar):
         {"id": "../other"},
         {"start": {"dateTime": "2026-01-02T03:04:05"}},
         {"updated": "2026-01-01"},
+        {"recurrence": "RRULE:FREQ=WEEKLY"},
+        {"recurrence": [None]},
     ):
         last["items"] = [EVENT | change]
         with pytest.raises(ValueError, match="google_calendar_event_invalid"):
@@ -192,6 +231,7 @@ def test_delegated_calendar(calendar, monkeypatch):
         "original": (full, last),
         "edited": ({**first, "items": [{**EVENT, "location": "Praha"}]}, last),
         "redacted": ({**first, "items": [{**EVENT, "description": ""}]}, last),
+        "repeating": ({**first, "items": [EVENT | {"recurrence": ["RRULE:FREQ=DAILY"]}]}, last),
         "private": ({**first, "items": [{**EVENT, "visibility": "private"}]}, last),
         "partial": (full, {**PAGE, "items": []}),
         "missing": (first, last),
@@ -206,10 +246,18 @@ def test_delegated_calendar(calendar, monkeypatch):
         revisions[version] = row["source_revision"]
     assert revisions["original"] != revisions["edited"]
 
-    # Version labels are independent of the SDK digest. Bob always sees the original.
-    views["Bearer bob"] = states["original"]
+    other = EVENT | {"htmlLink": "https://calendar.google.com/calendar/event?eid=other"}
+    alternate = (first | {"items": [other]}, last)
+    views["Bearer synthetic"] = alternate
+    [relinked] = next(scan({root: revisions["original"]}).content(None)).changes.to_pylist()
+    assert relinked["source_revision"] != revisions["original"]
+    assert not list(scan({root: relinked["source_revision"]}).content(None))
+    # Both profiles see the original event through distinct personal links.
+    bob_event = EVENT | {"htmlLink": EVENT["htmlLink"] + "&authuser=1"}
+    views["Bearer bob"] = (first | {"items": [bob_event]}, last)
     for primary, alice, indexed in product(("original", "edited", "private"), states, revisions):
-        views["Bearer synthetic"], views["Bearer alice"] = states[primary], states[alice]
+        views["Bearer synthetic"] = states[primary]
+        views["Bearer alice"] = alternate if alice == "original" else states[alice]
         revision = revisions[indexed]
         [grant] = next(scan({root: revision}).permissions(None)).documents
         expected = tuple(
