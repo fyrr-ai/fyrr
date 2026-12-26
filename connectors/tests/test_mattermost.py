@@ -160,6 +160,19 @@ def test_paged_history(api):
     with pytest.raises(ValueError, match="mattermost_page_invalid"):
         next(run(api, {}, "reconcile"))
 
+    posts = {n: post(n, str(n)) for n in range(204, 0, -1)}
+    first = page(*list(posts.values())[:200], prev=posts[4]["id"])
+    api.pages = [first, page(posts[4], posts[3], posts[2], posts[1], following=posts[5]["id"])]
+    [batch] = run(api, {})
+    [window] = batch.changes.to_pylist()
+    known = {window["root_id"]: window["source_revision"]}
+    # Post 4 is missing and one cursor skips a neighbour with a distinct timestamp.
+    for older, newer in ((2, 5), (3, 6)):
+        first["prev_post_id"] = posts[older]["id"]
+        api.pages[1] = page(posts[3], posts[2], posts[1], following=posts[newer]["id"])
+        with pytest.raises(ValueError, match="mattermost_page_invalid"):
+            next(run(api, known))
+
 
 def test_scope_and_history_fail_closed(api):
     with pytest.raises(ValueError, match="fixed_readers_required"):

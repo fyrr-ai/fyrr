@@ -74,7 +74,8 @@ check the account's history access.
 ## Check locally
 
 1. Start [Mattermost Docker Preview](https://docs.mattermost.com/deployment-guide/quick-start-evaluation/docker-preview)
-   on loopback. Create a team, a public channel and a test account. Follow
+   on loopback. Create a team, a public channel and a test account. In the
+   System Console, enable personal access tokens (`EnableUserAccessTokens`). Follow
    the token setup above. Run the writer on the host with
    `api_endpoint = "http://127.0.0.1:8065"` and give your test reader `grp:ops`.
 2. Post a question, reply with `quartz` and post `amber` outside the thread.

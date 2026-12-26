@@ -128,15 +128,14 @@ def _history(api, channel_id):
             posts[key] = post
             parents.add(post["root_id"])
             previous = key
-        # Cursors skip timestamps equal to the boundary. An empty cursor is
-        # valid only if there are no strictly older (or newer) neighbours.
+        # Each cursor must point to the nearest post across the boundary
+        # after skipping posts with the same timestamp.
         if boundary and order:
-            if not expected and posts[boundary]["create_at"] != posts[order[-1]]["create_at"]:
+            last = posts[boundary]["create_at"]
+            first = posts[order[0]]["create_at"]
+            if expected != next((k for k in order if posts[k]["create_at"] < last), ""):
                 raise invalid
-            if (
-                not newer
-                and next(iter(posts.values()))["create_at"] != posts[order[0]]["create_at"]
-            ):
+            if newer != next((k for k in reversed(posts) if posts[k]["create_at"] > first), ""):
                 raise invalid
         # The server may also send parents outside this page. Only ordered posts count.
         if items.keys() - set(order) - parents:
