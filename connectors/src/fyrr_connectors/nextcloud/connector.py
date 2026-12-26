@@ -89,7 +89,7 @@ def _properties(
             missing = True
         else:
             raise ValueError("nextcloud_listing_incomplete")
-    if denied and _D + "resourcetype" in good:
+    if denied:
         return good, True
     required = _FIELDS | {_MOUNT} if tree else _FIELDS
     if good.keys() not in (required, required | _COUNTS) or (missing and good.keys() != required):
@@ -155,7 +155,7 @@ def _files(
     paths: set[str] = set()
     expected = None
     files = []
-    file_count = folder_count = 0
+    file_count = folder_count = denied_unknown = 0
     for response in page:
         hrefs = response.findall(_D + "href")
         if (
@@ -172,7 +172,8 @@ def _files(
             r"[\udc80-\udcff]", path
         )
         props, denied = _properties(response, scope.include_subfolders, personal and path != folder)
-        kind = _children(props[_D + "resourcetype"])
+        resource_type = props.get(_D + "resourcetype")
+        kind = _children(resource_type) if resource_type is not None else None
         if kind and (kind.keys() != {_D + "collection"} or _text(kind[_D + "collection"])):
             raise ValueError("nextcloud_type_invalid")
         key = path.removesuffix("/")
@@ -181,9 +182,12 @@ def _files(
         paths.add(key)
         if not path.startswith(folder):
             raise ValueError("nextcloud_out_of_scope")
-        name = (key if kind else path).removeprefix(folder)
+        name = (key if kind is None or kind else path).removeprefix(folder)
         if path != folder:
-            if kind:
+            if kind is None:
+                # Only a personal denial can omit the type. Do not infer it from the href.
+                denied_unknown += 1
+            elif kind:
                 folder_count += 1
             else:
                 file_count += 1
@@ -258,9 +262,15 @@ def _files(
             scope.include_documents and name.lower().endswith(FORMATS)
         ):
             files.append((identity, name, etag, size))
-    if expected != (file_count, folder_count):
+    entries = file_count + folder_count + denied_unknown
+    if (
+        expected is None
+        or entries != sum(expected)
+        or file_count > expected[0]
+        or folder_count > expected[1]
+    ):
         raise ValueError("nextcloud_listing_incomplete")
-    return files, children, file_count + folder_count
+    return files, children, entries
 
 
 def _read(api, path: str, etag: str, size: int, personal: bool) -> bytes | None:

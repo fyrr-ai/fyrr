@@ -720,19 +720,39 @@ def test_tree_readers(dav, monkeypatch):
     assert grants() == dict.fromkeys(known, reader)
     allowed = {direct: reader, private: (), public: reader}
     page, _ = views["alice", SUB]
+    monkeypatch.setenv("FYRR_TEST_EVE", "other")
+    settings["profiles"].append(
+        {"user_id": "eve", "username": "eve", "app_password": {"env": "FYRR_TEST_EVE"}}
+    )
+    for path in (SUB, sibling):
+        views["eve", path] = views["alice", path]
+    assert grants() == dict.fromkeys(known, (*reader, "usr:profile:docs:eve"))
+    views["eve"] = (dict(listing, status=404), download)
+
     # A denied property belongs to one child of the multistatus response.
     for entry, prop, value, excluded in (
         (FILE, "d:getetag", "&quot;v1&quot;", direct),
         (response(SUB, 4, (1, 0)), "nc:contained-file-count", "1", private),
+        (FILE, "d:resourcetype", "", direct),
+        (response(SUB, 4, (1, 0)), "d:resourcetype", "<d:collection/>", private),
     ):
         denied = entry.replace(f"<{prop}>{value}</{prop}>", "").replace(
             "</d:response>",
             f"<d:propstat><d:prop><{prop}/></d:prop>"
             "<d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat></d:response>",
         )
-        partial = (dict(listing, entries=listing["entries"].replace(entry, denied)), download)
+        entries = listing["entries"].replace(entry, denied)
+        partial = (dict(listing, entries=entries), download)
         views["bob"] = partial
         assert grants() == dict.fromkeys(known, reader) | {excluded: ()}
+        assert [user.id for user in next(source().members(None)).users] == ["profile:docs:bob"]
+        if prop == "d:resourcetype":
+            # A denied child cannot excuse a missing entry or too many of a known type.
+            for counts in ((1, 3), (2, 1) if excluded == direct else (0, 3)):
+                bad = entries.replace(response(BASE, 1, (1, 2)), response(BASE, 1, counts))
+                views["bob"] = (dict(listing, entries=bad), download)
+                with pytest.raises(ValueError, match="nextcloud_listing_incomplete"):
+                    grants()
         views["alice"] = partial
         with pytest.raises(ValueError, match="nextcloud_propstat_failed"):
             grants()
@@ -769,10 +789,6 @@ def test_tree_readers(dav, monkeypatch):
         grants()
 
     # Eve sees the shared tree and a second incoming share of one of its entries.
-    monkeypatch.setenv("FYRR_TEST_EVE", "other")
-    settings["profiles"].append(
-        {"user_id": "eve", "username": "eve", "app_password": {"env": "FYRR_TEST_EVE"}}
-    )
     views["bob"] = (dict(listing, status=404), download)
     team = response(SUB, 4, (1, 1))
     listing["entries"] = listing["entries"].replace(response(SUB, 4, (1, 0)), team)
@@ -782,7 +798,6 @@ def test_tree_readers(dav, monkeypatch):
         entries = root + inner + response(SUB + "a.md", 6)
         views[user, SUB] = (dict(page, entries=entries), download)
         views[user, SUB + "inner/"] = (dict(page, entries=inner), download)
-    views["eve", sibling] = views["alice", sibling]
     for counts, extra in (
         ((1, 3), response(BASE + "alias/", 9, (0, 0))),
         ((2, 2), response(BASE + "alias.md", 6)),
