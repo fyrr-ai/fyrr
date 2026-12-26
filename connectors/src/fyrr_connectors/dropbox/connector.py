@@ -26,7 +26,13 @@ from .config import API, Scope, Settings
 MAX_DEPTH = 100
 
 
+def _dropbox_lower(path: str) -> str:
+    # Dropbox lowercases each character independently, including Σ and İ.
+    return "".join("i" if c == "İ" else c.lower() for c in path)
+
+
 def _items(api, folder: str, scope: Scope, listed) -> Iterator[dict]:
+    prefix = _dropbox_lower(folder) + "/"
     extensions = (".txt", ".md") + (FORMATS if scope.include_documents else ())
     path = "/2/files/list_folder"
     page = api.post_read(path, json={"path": folder, "recursive": False})
@@ -61,8 +67,8 @@ def _items(api, folder: str, scope: Scope, listed) -> Iterator[dict]:
                 or not isinstance(name, str)
                 or not name
                 or not isinstance(lower, str)
-                or not lower.startswith(folder.lower() + "/")
-                or lower.casefold() != f"{folder}/{name}".casefold()
+                or not lower.startswith(prefix)
+                or lower.casefold() != (prefix + _dropbox_lower(name)).casefold()
                 or not isinstance(item.get("is_downloadable", True), bool)
             ):
                 raise ValueError("dropbox_entry_invalid")
@@ -103,7 +109,7 @@ def _download(api, identity, *, _retry):
 def _unsafe(folder: str, item: dict) -> bool:
     name = item["name"]
     return (
-        item["path_lower"] != f"{folder}/{name}".lower()
+        item["path_lower"] != _dropbox_lower(f"{folder}/{name}")
         or name != name.strip()
         or re.search(r"[/\\\x00-\x1f\x7f-\x9f\ud800-\udfff]|%(25|2[eEfF]|5[cC])", name) is not None
     )
@@ -300,7 +306,7 @@ class Dropbox(CheckpointedFiles[Settings, Scope], FileScan[Settings, Scope]):
     def _files(self, api) -> Iterator[tuple[str, dict]]:
         scope = self.context.scope
         root = scope.folder_path or ""
-        self._paths = {root.lower()}
+        self._paths = {_dropbox_lower(root)}
         visited: set[str] = set()
         pending = deque([(root, 0, False)])
         while pending:
@@ -319,15 +325,18 @@ class Dropbox(CheckpointedFiles[Settings, Scope], FileScan[Settings, Scope]):
                     if not traverse:
                         yield folder, item
                     continue
+                if self._personal is not None:
+                    # Private names outside the primary tree cannot invalidate a profile.
+                    path = item.get("path_lower")
+                    if not isinstance(path, str) or path not in self._personal:
+                        continue
                 identity, lower, denied, limited = _child(folder, item)
                 if identity in visited or lower in self._paths:
                     raise ValueError("dropbox_entry_invalid")
-                if self._personal is not None:
-                    # Do not walk unrelated folders in a reader's Dropbox.
-                    if denied or lower not in self._personal:
-                        continue
-                elif limited or denied:
+                if self._personal is None and (limited or denied):
                     raise ValueError("dropbox_folder_unreadable")
+                if denied:
+                    continue
                 if depth >= MAX_DEPTH or len(self._paths) >= _http.MAX_PAGES:
                     raise ValueError("dropbox_tree_limit")
                 visited.add(identity)

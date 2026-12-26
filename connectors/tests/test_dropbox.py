@@ -679,10 +679,18 @@ def test_tree_readers(tree):
     personal[FOLDER] = page(
         pages[FOLDER]["entries"][0],
         folder(CHILD, "child", sharing_info={"traverse_only": True}),
-        folder(FOLDER + "/Unrelated", "other"),
     )
-    assert grants() == dict.fromkeys(known, reader)
-    assert ("personal", FOLDER + "/Unrelated") not in calls
+    # A reader's private folders are outside the primary tree.
+    for extra in (
+        folder(FOLDER + "/plans%2F2026", "denied", sharing_info={"no_access": True}),
+        folder(FOLDER + "/Old stuff ", "space"),
+        folder(FOLDER + "/100%25", "percent"),
+        folder(FOLDER + "/İK", "other", path_lower=FOLDER.lower() + "/ik"),
+    ):
+        personal[FOLDER]["entries"].append(extra)
+        assert grants() == dict.fromkeys(known, reader)
+        assert ("personal", FOLDER + "/" + extra["name"]) not in calls
+        personal[FOLDER]["entries"].pop()
     personal[CHILD] = page(folder(LEAF, "manuals", sharing_info={"no_access": True}))
     assert grants() == direct and ("personal", LEAF) not in calls
     personal[CHILD] = page(folder(LEAF, "manuals", sharing_info={"traverse_only": True}))
@@ -691,6 +699,25 @@ def test_tree_readers(tree):
         pages[CHILD] = page(folder(LEAF, "manuals", sharing_info={flag: True}))
         with pytest.raises(ValueError, match="dropbox_folder_unreadable"):
             next(source(sync=True).permissions(None))
+
+
+@pytest.mark.parametrize(("name", "lower"), [("ΠΕΛΑΤΗΣ", "πελατησ"), ("İK", "ik")])
+def test_tree_path_lower(tree, name, lower):
+    source, scope, known, pages, downloads, _, calls = tree
+    del scope["folder_path"]
+    parent = "/" + name
+    pages[""] = page(folder(parent, "team", path_lower="/" + lower))
+    entry = nested(parent, "leaf", name + ".md")
+    entry["path_lower"] = f"/{lower}/{lower}.md"
+    pages[parent] = page(entry)
+    downloads["id:leaf"] = entry
+    [batch] = source(sync=True).content(None)
+    [row] = batch.changes.to_pylist()
+    assert row["project"] == parent and row["sections"][0]["text"].endswith(BODY.decode())
+    known[row["root_id"]] = row["source_revision"]
+    [grant] = next(source(sync=True).permissions(None)).documents
+    assert grant.readers == ("usr:profile:docs:reader",)
+    assert calls.count(("personal", "id:leaf")) == 2
 
 
 if __name__ == "__main__":
