@@ -270,7 +270,8 @@ class Web(PublicSnapshot[Settings, Scope]):
                     # An empty validator forces a fresh read even with an old lastmod.
                     self._checked[path] = ""
                     if self.context.scope.sitemap:
-                        self._unresolved = True
+                        # Only an address without an answer can hide a redirect to another page.
+                        self._unresolved |= status != 200
                         self._hold_redirects(chain)
                 yield doc
         if readable is False:

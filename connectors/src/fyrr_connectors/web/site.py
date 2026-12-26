@@ -41,6 +41,12 @@ def encoded(path: str) -> str:
     return quote(path, safe="%/:@!$&'()*+,;=")
 
 
+def _target(path: str) -> str:
+    # Only the query of a child sitemap follows a literal "?".
+    path, mark, query = path.partition("?")
+    return encoded(path) + mark + query
+
+
 def _decoded(path: str) -> str:
     # Keep escaped URI delimiters distinct from their literal spellings.
     def protect(match):
@@ -129,7 +135,7 @@ class Site:
         self.validators: dict[str, str] = {}
         self.deadline = time.monotonic() + 600
 
-    def _path(self, url, *, robots=False):
+    def _path(self, url, kind="page"):
         if re.search(r"[\x00-\x1f\x7f-\x9f]", url):
             return None
         try:
@@ -141,7 +147,7 @@ class Site:
         if (
             target.scheme != self.origin.scheme
             or target.netloc.lower() != self.origin.netloc.lower()
-            or target.query
+            or (target.query and kind != "map")
         ):
             return None
         if re.search(r"%(?![0-9a-fA-F]{2})|%25", target.path):
@@ -152,10 +158,10 @@ class Site:
             return None
         if not valid_path(path, discovered=True):
             return None
-        if robots or any(
+        if kind == "robots" or any(
             path == p or path.startswith(p.rstrip("/") + "/") for p in self.scope.prefixes
         ):
-            return path
+            return path + ("?" + target.query if target.query else "")
         return None
 
     def _check_budget(self):
@@ -168,7 +174,7 @@ class Site:
         for destination in _destinations(self.origin):
             self._check_budget()
             self.requests_left -= 1
-            url = f"{self.origin.scheme}://{destination}{encoded(path)}"
+            url = f"{self.origin.scheme}://{destination}{_target(path)}"
             request = requests.Request("GET", url, headers=headers).prepare()
             try:
                 return self.adapter.send(request, stream=True, timeout=(10, 30))
@@ -226,7 +232,7 @@ class Site:
                     body.extend(chunk)
             except HTTPError:
                 raise requests.RequestException from None
-            if kind == "map" and (compressed or path.endswith(".gz")):
+            if kind == "map" and (compressed or path.partition("?")[0].endswith(".gz")):
                 try:
                     with gzip.GzipFile(fileobj=BytesIO(body)) as stream:
                         data = stream.read(
@@ -284,16 +290,16 @@ class Site:
                     not in ("web_page_invalid", "web_content_type_invalid", "response_limit")
                 ):
                     raise
-                return chain, 0, {}, error.with_traceback(None)
+                # A failure without a status is a page that answered with 200.
+                status = 0 if hasattr(error, "status") else 200
+                return chain, status, {}, error.with_traceback(None)
             if status in (200, 304) or status >= 400:
                 return chain, status, headers, data
             if kind == "page" and not self.scope.sitemap:
                 break
             try:
                 location = headers["Location"].encode("latin1").decode("utf-8")
-                path = self._path(
-                    urljoin(self.origin.geturl() + encoded(path), location), robots=kind == "robots"
-                )
+                path = self._path(urljoin(self.origin.geturl() + _target(path), location), kind)
             except ValueError:
                 path = None
             if not path:
@@ -325,7 +331,7 @@ class Site:
             loc = entry.findall(ns + "loc")
             if entry.tag != ns + ("sitemap" if children else "url") or len(loc) != 1 or len(loc[0]):
                 raise ValueError("web_sitemap_invalid")
-            target = self._path((loc[0].text or "").strip())
+            target = self._path((loc[0].text or "").strip(), "map" if children else "page")
             if children:
                 if not target:
                     raise ValueError("web_destination")

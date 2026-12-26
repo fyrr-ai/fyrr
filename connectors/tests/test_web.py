@@ -554,7 +554,7 @@ def test_public_revisions(site):
 
 def test_sitemap_snapshots(site, monkeypatch):
     _, replies, calls, origin = site
-    index, child = "/index.xml", "/docs/map.xml.gz"
+    index, child = "/index.xml", "/docs/map.xml.gz?page=1"
     escaped = "/docs/%C4%8Das%20dnes"
     root = "web:/docs/čas dnes"
     html = {"Content-Type": "text/html"}
@@ -625,7 +625,7 @@ def test_sitemap_snapshots(site, monkeypatch):
     replies["/docs/gone"] = (410, b"", {})
     del replies["/docs/missing"]
     # An unreadable new entry cannot cancel direct evidence of removal.
-    replies["/docs/pdf"] = 200, b"pdf", {"Content-Type": "application/pdf"}
+    replies["/docs/pdf"] = 403, b"", {}
     for body, headers in (
         (b'<meta name="robots" content="noindex">', html),
         (b"page", {**html, "X-Robots-Tag": "noindex"}),
@@ -634,7 +634,15 @@ def test_sitemap_snapshots(site, monkeypatch):
         replies[child] = sitemap("old", "pdf", "gone", "missing", "removed")
         rows = [r for b in scan().content(cursor) for r in b.changes.to_pylist()]
         assert {r["root_id"] for r in rows if r["op"] == "delete"} == known.keys() - {root}
+    # A page that answered without readable text hides no redirect: what is not listed is gone.
+    replies[child] = sitemap("old", "pdf")
+    for body, headers in ((b"pdf", {"Content-Type": "application/pdf"}), (b"\0", html)):
+        replies["/docs/pdf"] = 200, body, headers
+        rows = [r for b in scan().content(cursor) for r in b.changes.to_pylist()]
+        assert {r["root_id"] for r in rows if r["op"] == "delete"} == known.keys() - {root}
+        assert next(scan().listing(None)).complete
     calls.clear()
+    downloads.clear()
     replies[child] = sitemap("old", "new", "gone", "missing")
     sync()
     assert set(known) == {root, "web:/docs/new"}
