@@ -198,10 +198,22 @@ Know these limits before you rely on it:
 ### Match by company e-mail (needs v0.3.0)
 
 With `permissions = "sync"` on **self-managed GitLab**, you can link members
-automatically. Use an instance administrator's personal access token with
-`read_api` and set `corporate_domains = ["example.com"]` under `[sources.settings]`.
+automatically by their company e-mail address.
+
+**Before enabling this, require e-mail confirmation and check existing accounts.**
+In **Admin > Settings > General**, expand **New user account restrictions**
+and set [Email confirmation settings](https://docs.gitlab.com/administration/settings/sign_up_restrictions/#confirm-user-email)
+to **Hard**. With the default **Off**, GitLab sets `confirmed_at` at sign-up
+without checking that the person owns the address. Switching to **Hard** leaves
+those accounts marked as confirmed. Verify their addresses before you proceed.
+
+Use an instance administrator's personal access token with `read_api`. If
+[Admin Mode](https://docs.gitlab.com/administration/settings/sign_in_restrictions/#admin-mode)
+is enabled, the token needs both `read_api` and `admin_mode`. With `read_api`
+alone, GitLab omits `email` and `confirmed_at`, so nobody links automatically.
+
+Set `corporate_domains = ["example.com"]` under `[sources.settings]`.
 List only domains you control, in lowercase. List subdomains separately.
-Enable this only if you trust how your instance confirms primary addresses.
 
 The default is `corporate_domains = []`, even when you set
 `identity.directory.verified_domains`. It makes no extra requests.

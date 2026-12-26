@@ -64,13 +64,16 @@ document lists the tokens that may read it. The reader filters by them
 - **`permissions = "sync"`**: fyrr copies the rights of the source, with its people and
   groups. It resolves groups inside groups.
 
-**Whose account is whose.** A [directory](identity.md#identitydirectory) names the people. An
-account at a source belongs to a person when
+**Whose account is whose.** A [directory](identity.md#identitydirectory) names the people.
+An explicit link in a directory snapshot takes precedence over e-mail matching.
 
-- a directory snapshot links the two, or
-- Google Drive, Slack or Jira Cloud confirms the person's e-mail address as one that your
-  organization manages. Slack and Jira Cloud check it against the source's
-  `corporate_domains`, which default to `verified_domains`.
+- Google Drive, Slack and Jira Cloud can match a verified company e-mail address.
+  Slack and Jira Cloud check it against the source's `corporate_domains`, which
+  default to `verified_domains`.
+- [Self-managed GitLab](connectors/gitlab.md#match-by-company-e-mail-needs-v030)
+  can match a confirmed primary address in a domain you list in
+  `settings.corporate_domains` (empty by default, needs v0.3.0). Require **Hard**
+  e-mail confirmation and verify existing accounts before enabling this.
 
 A personal or unverified address links nobody. A person who is inactive in the directory is
 refused over stdio and after signing in. An API key that they hold works until you

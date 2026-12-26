@@ -279,6 +279,9 @@ publishes the source on schedule. To do it at once, run
 - **Google Drive, Slack and Jira Cloud** find out by verified corporate e-mail. You do nothing.
   Slack and Jira Cloud use `verified_domains`, unless you set their `corporate_domains`. Google
   Drive uses its Workspace domain.
+- **[Self-managed GitLab](connectors/gitlab.md#match-by-company-e-mail-needs-v030)** can
+  match by company e-mail after you check e-mail confirmation and set
+  `settings.corporate_domains`. It defaults to `[]` (needs v0.3.0).
 - **Every other connector** needs [links between accounts and
   people](connectors/access.md#connect-accounts-to-people). Keycloak does not provide
   them, so use `permissions = "fixed"` for these sources.

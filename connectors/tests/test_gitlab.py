@@ -10,6 +10,7 @@ from itertools import product
 from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
+import requests
 from fake_http import JsonHandler, Serving
 
 from fyrr_connectors import runtime, testkit
@@ -568,6 +569,28 @@ def test_member_email_evidence(api):
     settings["corporate_domains"] = ["*.invalid"]
     with pytest.raises(ValueError, match="corporate_domains"):
         users()
+
+
+def test_gitlab_com_skips_profile_lookups_even_with_corporate_domains(api, monkeypatch):
+    settings, _, issue, mr, calls = api
+    endpoint = settings.pop("api_endpoint")
+    settings["corporate_domains"] = ["corp.invalid"]
+    for item in (issue, mr):
+        item["web_url"] = item["web_url"].replace(endpoint, "https://gitlab.com")
+
+    # Keep the default GitLab.com origin in the connector, but send only to the fixture.
+    request = requests.Session.request
+
+    def local(session, method, url, **kwargs):
+        return request(session, method, endpoint + urlsplit(url).path, **kwargs)
+
+    monkeypatch.setattr(requests.Session, "request", local)
+    result = testkit.run_sync(
+        "gitlab", "members", settings=settings, scope={"project_id": 42}, permissions="sync"
+    )
+    [part] = result.documents
+    assert part["body"]["users"] == [{"id": "gitlab:gitlab.com:101", "active": True}]
+    assert not any(path.startswith("/api/v4/users/") for path in calls)
 
 
 def test_group_membership_and_readers(api):
