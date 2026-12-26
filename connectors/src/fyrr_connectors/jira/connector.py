@@ -232,6 +232,7 @@ class Jira(Connector[Settings, Scope]):
         targets: tuple[tuple, ...] = ()
         dynamic = False
         groups = ()
+        changed = self._restrictions_changed(identity, comments)
         fits = True
         if self.context.permissions == "sync":
             targets, dynamic, groups = self._content_binding(issue, comments)
@@ -244,7 +245,16 @@ class Jira(Connector[Settings, Scope]):
                 revision, meta, sections = render.document(*rendered, (), dynamic, groups)
             change = Upsert(
                 root_id=self._root(identity),
-                source_revision=revision,
+                # Use the separator as a transient marker. A binding can
+                # already occupy every byte of the revision.
+                source_revision=revision.replace(":", "!", 1) if changed else revision,
+                # A first version handed over in this run is absent from
+                # the writer's initial revision view.
+                expected_prior_revision=(
+                    self.known[self._root(identity)]
+                    if changed and identity not in self.ids
+                    else None
+                ),
                 metadata=meta,
                 sections=sections,
                 attributes=("jira.key=" + issue["key"],),
@@ -293,7 +303,7 @@ class Jira(Connector[Settings, Scope]):
             encoded = ContentBatcher.encode(change)
         if encoded.rows.get_total_buffer_size() > self.context.limits.max_bytes:
             raise ValueError("jira_batch_limit")
-        if not fits and self._restrictions_changed(identity, comments):
+        if not fits and changed:
             # Quarantine would keep the indexed text, which no permission or
             # member read may go past while its restrictions are the old ones.
             return ContentBatcher.encode(
@@ -385,7 +395,7 @@ class Jira(Connector[Settings, Scope]):
                     if isinstance(change, Delete):
                         self.known.pop(change.root_id, None)
                     elif change.sections[0].text != "\0":
-                        self.known[change.root_id] = change.source_revision
+                        self.known[change.root_id] = change.source_revision.replace("!", ":", 1)
                 due = False
                 # What changes meanwhile is left to the next pass, with a place of its own.
                 if not sweep:

@@ -141,8 +141,11 @@ New messages and corrections in other conversations still group as
 usual. Before the oldest published conversation, the connector checks up to 10,000
 messages for edits.
 
-In a conversation that stays together, a refused edit keeps the last good version,
-including any messages deleted since then, until you edit that message again (needs v0.3.0).
+A refused edit keeps the last good version when fyrr can confirm that all published
+messages are still present in order. If a conversation or thread loses a message and
+the replacement goes into quarantine, the same commit removes the document (needs
+v0.3.0). The same applies when an older revision lacks message timestamps or a thread
+exceeds the size limit before fyrr can check all published messages.
 
 ### The first sync
 

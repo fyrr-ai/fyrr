@@ -54,3 +54,23 @@ why = "only the delete of the original window waits for acknowledgment"
 [[expect]]
 match = '^prepare the thread \| (request GET ok dataset\.lance/_indices/\{uuid\}/page_data\.lance: 1 -> 0|requests by kind GET dataset\.lance: 13 -> 12)$'
 why = "preparing the thread alone does not look up the old window for deletion"
+
+[[step]]
+name = "publish the thread"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "remove the reply"
+snapshot = false
+fake = [{ op = "remove", args = { channel = "C001", ts = "1767225602.000000" } }]
+
+[[step]]
+name = "sync the thread without its reply"
+run = ["writer", "sync", "slack", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "publish the parent alone"
+host = "commit"
+run = ["writer", "commit"]

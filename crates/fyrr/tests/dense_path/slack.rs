@@ -334,3 +334,89 @@ async fn slack_sync_silent_content_and_revoke_on_storage() {
         assert_eq!(publish(&commit), expired);
     }
 }
+
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn slack_window_and_thread_replacements_after_removals_on_storage() {
+    let fake = Fake::start("slack/fake_slack.py");
+    let (worker, commit, root) = fixture(&fake, SYNC);
+    fake.call(
+        "channel",
+        json!({"identity":"C001","name":"private-room","private":true}),
+    );
+    super::directory::link_account(&worker, "slack", "slack.com:T001:U001").await;
+    let first = fake.call("post", json!({"text":"fixture document 0"}));
+    let second = fake.call("post", json!({"text":"fixture document 1"}));
+    let parent = fake.call("post", json!({"text":"fixture document 2","seconds":400}));
+    let reply = fake.call(
+        "post",
+        json!({"text":"fixture document 3","thread":parent["ts"]}),
+    );
+    synced(
+        &worker,
+        &[
+            "--kind",
+            "content",
+            "--kind",
+            "permissions",
+            "--kind",
+            "members",
+        ],
+    );
+    publish(&commit);
+
+    let content = &["--kind", "content"];
+    let readable = |kind: &str, message: &Value| {
+        let stamp = message["ts"].as_str().unwrap().replace('.', "");
+        let id = format!("slack:T001:C001:{kind}:{stamp}");
+        let mut reader = super::mcp::Mcp::open(&worker);
+        let result = reader.call("fetch", json!({"source_id":"slack","root_id":id}));
+        !super::mcp::body(result)["documents"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    };
+    fake.call("remove", json!({"channel":"C001","ts":second["ts"]}));
+    fake.call("remove", json!({"channel":"C001","ts":reply["ts"]}));
+    synced(&worker, content);
+    publish(&commit);
+    assert_eq!(source_rows(&worker, "slack").await.num_rows(), 2);
+    assert!(readable("window", &first) && readable("thread", &parent));
+
+    let next = fake.call(
+        "post",
+        json!({"text":"fixture document 1","ts":second["ts"]}),
+    );
+    let reply = fake.call(
+        "post",
+        json!({"text":"fixture document 3","thread":parent["ts"]}),
+    );
+    synced(&worker, content);
+    publish(&commit);
+    assert_eq!(source_rows(&worker, "slack").await.num_rows(), 4);
+    fake.call("remove", json!({"channel":"C001","ts":next["ts"]}));
+    fake.call("remove", json!({"channel":"C001","ts":reply["ts"]}));
+    fake.call(
+        "edit",
+        json!({"channel":"C001","ts":first["ts"],"text":"Updated window"}),
+    );
+    fake.call(
+        "edit",
+        json!({"channel":"C001","ts":parent["ts"],"text":"Updated thread"}),
+    );
+    root.embedding.insert_both(
+        "fyrr model verification",
+        root.embedding.vector("fixture query"),
+    );
+    root.embedding
+        .state
+        .mode
+        .store(7, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        synced(&worker, content)["stats"]["embedding_text_refused"],
+        2
+    );
+    publish(&commit);
+    assert!(source_roots(&worker, "slack").await.is_empty());
+    assert!(!readable("window", &first) && !readable("thread", &parent));
+}

@@ -42,9 +42,16 @@ def read(client, channel, start, bots, limit):
                             )
                         except UnicodeError:
                             size = limit + 1
-                        if size > limit:
-                            return Thread(start, (replace(item, body="\0", eligible=True),))
                     found[stamp] = item
+            if size > limit:
+                # Keep the timestamps already read, including the rest of
+                # this page. Do not fetch another page or render its text.
+                shown = tuple(
+                    replace(found[key], body="\0") for key in sorted(found) if found[key].shown
+                )
+                if not seen_root or not shown:
+                    raise ValueError("slack_thread_incomplete")
+                return Thread(start, shown)
     except ApiError:
         raise
     if not seen_root:
