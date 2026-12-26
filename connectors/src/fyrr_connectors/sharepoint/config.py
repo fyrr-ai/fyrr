@@ -13,7 +13,8 @@ class Scope(ConfigModel):
     site_id: str = setting(description="Graph site ID (hostname,site collection GUID,web GUID)")
 
     library: Library | None = setting(
-        description="Also read a folder from one document library on this site", default=None
+        description="Also read a folder or tree from one document library on this site",
+        default=None,
     )
 
     def __post_init__(self):

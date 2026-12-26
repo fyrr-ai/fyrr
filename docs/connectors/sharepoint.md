@@ -3,7 +3,7 @@
 > **In short**
 >
 > - **Reads** the published pages and news posts of one site, and the files in one library
->   folder if you [add it](#add-a-library-folder).
+>   folder or tree if you [add it](#add-a-library-folder).
 > - **Leaves out** drafts, lists, comments, subsites, and web parts other than text.
 > - **Needs** a Microsoft Graph token or [automatic renewal](#automatic-renewal-needs-v030).
 > - **Rights with `sync`** come from
@@ -75,6 +75,12 @@ The connector reads the `.txt` and `.md` files directly in that folder. Set
 [limits of OneDrive](onedrive.md#limits) hold for these files too, and the writer needs to
 reach the same hosts.
 
+**Needs v0.3.0.** Set `include_subfolders = true` under `[sources.scope.library]`
+to include all subfolders. To read the whole library, keep `drive_id` and omit
+`folder_id`. Page selection stays the same. Shortcuts are skipped. Files keep
+their IDs when moved or renamed inside the tree and leave the index when moved
+outside it. If the main account cannot list a folder, the run deletes nothing.
+
 ## Documents
 
 | | Page or news post | File in the library folder |
@@ -109,6 +115,11 @@ text. For a scan, add a text layer with OCR, then sync and commit again.
 
 ## Limits
 
+A library tree can have 100 levels below the starting folder, 10,000 folders
+including that folder and 100,000 entries including skipped items (needs v0.3.0).
+Each folder listing takes at least one request. Starting at the library root
+takes one extra request.
+
 Each page takes one request. A file download with a redirect and a version check
 takes three. A content sync can continue with the remaining files on the next run.
 Full reads and synchronized access must fit the site, its pages and its library
@@ -133,9 +144,14 @@ user_id = "44444444-4444-4444-8444-444444444444"
 access_token = { env = "FYRR_GRAPH_ALICE" }
 ```
 
-A person must be able to open the library folder too, if the source has one. Otherwise they
-find nothing from it, not even the pages. A new version of a page or a file must be confirmed
-again for each person, even when its text is the same.
+For a single folder, a person must be able to open it to find anything from
+the source, including pages. In a tree (needs v0.3.0), each person must still
+have access to the site and library. A denied folder or file does not hide
+other files or pages. The connector checks directly shared subfolders even
+when a person cannot list the parent.
+
+The connector checks each person’s access again for every new version of a
+page or file, even when its text is the same.
 
 Each [reader profile](access.md#what-a-run-costs) must download the listed
 version in both passes and get the same bytes as the indexer (needs v0.3.0).

@@ -119,9 +119,9 @@ supports `fixed`.
 | [JSON Lines](jsonl.md) (needs v0.3.0) | `jsonl` | One file of exported documents | Fixed readers only | Local file tests |
 | [Local files](local-files.md) | `local-files` | Files in directories on the writer's host | Linux accounts you list | Daily |
 | [Nextcloud](nextcloud.md) | `nextcloud` | Files in a folder or tree | Profiles | Daily |
-| [OneDrive](onedrive.md) | `onedrive` | Files in one folder | Profiles | Simulated |
+| [OneDrive](onedrive.md) | `onedrive` | Files in a folder or tree | Profiles | Simulated |
 | [S3](s3.md) | `s3` | Files under one bucket prefix | Profiles | Reads daily, on a compatible server |
-| [SharePoint](sharepoint.md) | `sharepoint` | Pages of one site, and a library folder | Profiles | Simulated |
+| [SharePoint](sharepoint.md) | `sharepoint` | Pages of one site and a library folder or tree | Profiles | Simulated |
 | [SMB](smb.md) | `smb` | Files in a folder or tree on an encrypted share | Profiles | Daily |
 
 ### Documents and wikis

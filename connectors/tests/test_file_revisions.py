@@ -30,6 +30,7 @@ def folder(request, monkeypatch):
     calls = []
     denied = set()
     items = {}
+    tree = False
     graph = library_files()[ITEM]
     blanks = set()
     invalid = set()
@@ -99,6 +100,9 @@ def folder(request, monkeypatch):
                 return self.download(path.split("/")[-2])
             calls.append(path)
             if path.endswith("/children"):
+                if tree and path.endswith("/folder/children"):
+                    child = dict(id="child", folder={}, parentReference=graph["parentReference"])
+                    return self.send_json(200, {"value": [child]})
                 for status in (401, 403):
                     if ("folder", status) in denied:
                         return self.send_json(status, {})
@@ -146,13 +150,19 @@ def folder(request, monkeypatch):
         settings = dict(api_endpoint=server.endpoint, access_token={"env": "PRIMARY"})
         known = {}
 
-        def source(readers=("grp:testkit",), **kwargs):
+        def source(readers=("grp:testkit",), *, nested=False, **kwargs):
+            nonlocal tree
+            tree = nested
+            scope = SCOPES[provider]
+            if tree:
+                library = dict(LIBRARY, include_subfolders=True)
+                scope = library if provider == "onedrive" else {"site_id": SITE, "library": library}
             calls.clear()
             if not readers:
                 settings["profiles"] = [
                     dict(user_id=USERS["alice"], access_token={"env": "PERSONAL"})
                 ]
-            return scan(provider, settings, SCOPES[provider], known, readers=readers, **kwargs)
+            return scan(provider, settings, scope, known, readers=readers, **kwargs)
 
         yield provider, populate, source, known, calls, denied
 
@@ -401,25 +411,29 @@ def test_graph_retries_fully_flushed_quarantine(folder, monkeypatch):
 
 
 @pytest.mark.parametrize("folder", ["onedrive", "sharepoint"], indirect=True)
-def test_graph_resume_download_failure(folder, monkeypatch):
+@pytest.mark.parametrize("nested", [False, True])
+def test_graph_resume_download_failure(folder, monkeypatch, nested):
     provider, populate, source, known, calls, denied = folder
-    populate(4, blank=[1])
+    items = populate(4, blank=[1])
+    if nested:
+        for item in items.values():
+            item["parentReference"] = {"driveId": "b!docs", "id": "child"}
     denied.add(("2", 412))
-    monkeypatch.setattr(_http, "MAX_PAGES", 4 + 3 * (provider == "sharepoint"))
+    monkeypatch.setattr(_http, "MAX_PAGES", 4 + nested + 3 * (provider == "sharepoint"))
     cursor = None
     with pytest.raises(ValueError, match="invalid_page"):
-        for batch in source().content(cursor):
+        for batch in source(nested=nested).content(cursor):
             cursor = batch.cursor
             assert batch.changes.num_rows == 1
     assert cursor
     monkeypatch.setattr(_http, "MAX_PAGES", 10)
-    for batch in source().content(cursor):
+    for batch in source(nested=nested).content(cursor):
         cursor = batch.cursor
         for row in batch.changes.to_pylist():
             known[row["root_id"]] = row["source_revision"]
     assert len(known) == 2 and ("download", "2") not in calls
     denied.clear()
-    rows = [r for batch in source().content(cursor) for r in batch.changes.to_pylist()]
+    rows = [r for batch in source(nested=nested).content(cursor) for r in batch.changes.to_pylist()]
     assert len(rows) == 1 and rows[0]["root_id"].endswith(":2")
     assert [c for c in calls if isinstance(c, tuple)] == [("download", "2")]
 

@@ -8,6 +8,8 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from documents import word
 from fake_http import JsonHandler, Serving
+from file_scans import scan
+from jsonschema import Draft202012Validator
 
 from fyrr_connectors import runtime, testkit
 from fyrr_connectors.config import ConfigError
@@ -75,11 +77,17 @@ def graph(monkeypatch):
             if token not in views and token != "synthetic":
                 return self.send_json(401, {})
             if url.path in views.get(token, {}):
-                return self.send_json(200, views[token][url.path])
+                value = views[token][url.path]
+                if url.query == "after":
+                    return self.send_json(403, {})
+                if isinstance(value, int):
+                    return self.send_json(value, {})
+                return self.send_json(200, value)
             if url.path == LIST and "$skiptoken" in query:
                 return self.send_json(200, {"value": [PAGE]})
             if url.path in responses:
-                return self.send_json(200, responses[url.path])
+                value = responses[url.path]
+                return self.send_json(200, value.pop(0) if isinstance(value, list) else value)
             self.send_json(404, {})
 
     with Serving(Handler) as server:
@@ -240,6 +248,105 @@ def test_site_library_and_pages(graph):
     assert same == page and blocked["root_id"] == item["root_id"]
     assert blocked["sections"] == [{"text": "\0"}]
     assert graph.calls[-1][0] == CHILDREN
+
+
+@pytest.mark.parametrize("provider", ["onedrive", "sharepoint"])
+def test_tree_moves_and_profiles(graph, provider):
+    files, views = graph.responses, graph.views
+    files.update(library_files())
+    settings = graph.source["settings"]
+    library = {"drive_id": "b!docs", "include_subfolders": True}
+    scope = library if provider == "onedrive" else {"site_id": SITE, "library": library}
+    if provider == "sharepoint":
+        schema = Draft202012Validator(Scope.json_schema())
+        assert schema.is_valid(scope) and schema.is_valid({"site_id": SITE})
+        assert not schema.is_valid({"site_id": SITE, "library": {"drive_id": "b!docs"}})
+    base = ITEM.rsplit("/", 1)[0]
+    root = base.removesuffix("/items") + "/root"
+    sub = base + "/sub/children"
+    deep = base + "/deep/children"
+    files[root] = {"id": "folder", "folder": {}, "root": {}}
+    parent = files[ITEM]["parentReference"]
+    child = {"id": "sub", "folder": {}, "parentReference": parent}
+    files[CHILDREN]["value"].append(child)
+    nested = dict(files[ITEM], id="nested", parentReference=dict(parent, id="sub"))
+    files[sub] = {
+        "value": [nested, dict(child, id="deep", parentReference=nested["parentReference"])]
+    }
+    shared = dict(files[ITEM], id="shared", parentReference=dict(parent, id="deep"))
+    files[deep] = {"value": [shared]}
+    for item in (nested, shared):
+        path = base + "/" + item["id"]
+        files[path] = item
+        files[path + "/content"] = files[ITEM + "/content"]
+    known = {}
+
+    def source():
+        return scan(provider, settings, scope, known, readers=())
+
+    def sync():
+        result = []
+        for batch in source().content(None):
+            for row in batch.changes.to_pylist():
+                known[row["root_id"]] = row["source_revision"]
+                result.append((row["op"], row["root_id"].split(":")[-1]))
+        return result
+
+    suffixes = ([ID] if provider == "sharepoint" else []) + ["01ABC", "nested", "shared"]
+    assert sync() == [("upsert", key) for key in suffixes]
+    graph.calls.clear()
+    assert sync() == []
+    assert [path for path, _ in graph.calls if path.startswith("/v1.0/drives/")] == [
+        root,
+        CHILDREN,
+        sub,
+        deep,
+    ]
+    for token, uid in USERS.items():
+        views[token]["/v1.0/me"] = {"id": uid, "accountEnabled": True}
+
+    def grants():
+        return {
+            doc.root_id.split(":")[-1]: {reader.split(":")[-1] for reader in doc.readers}
+            for doc in next(source().permissions(None)).documents
+        }
+
+    # Direct invitations to a grandchild survive a denied parent. Even a late
+    # refusal discards the first page, and duplicate shares do not grant twice.
+    views["bob"][CHILDREN] = 404
+    views["bob"][base + "/shared/content"] = 403
+    views["alice"][CHILDREN] = {"value": [files[ITEM], dict(nested, parentReference=parent)]}
+    for denied in (
+        403,
+        404,
+        {**files[sub], "@odata.nextLink": settings["api_endpoint"] + sub + "?after"},
+    ):
+        views["alice"][sub] = denied
+        expected = {"01ABC": {USERS["alice"]}, "nested": {USERS["bob"]}, "shared": {USERS["alice"]}}
+        if provider == "sharepoint":
+            expected[ID] = set(USERS.values())
+        assert grants() == expected
+
+    library["folder_id"] = "folder"
+    child["name"] = "Čtení 東京"
+    files[sub]["value"].remove(nested)
+    nested.update(name="Moved.md", parentReference=shared["parentReference"])
+    files[deep]["value"].append(nested)
+    assert sync() == [("upsert", "nested")]
+    assert len(known) == len(suffixes)
+    del files[deep]
+    for code in ("http_failure", "graph_response_invalid"):
+        with pytest.raises(ValueError, match=code):
+            next(source().content(None))
+        with pytest.raises(ValueError, match=code):
+            next(source().listing(None))
+        files[deep] = {"value": [], "partial": True}
+    # The first walk missed the file. An incomplete confirmation cannot delete it.
+    files[deep] = [{"value": [shared]}, {"value": [], "partial": True}]
+    with pytest.raises(ValueError, match="graph_response_invalid"):
+        next(source().content(None))
+    files[deep] = {"value": [shared]}
+    assert sync() == [("delete", "nested")]
 
 
 def test_refuse_unverified_library_before_download(graph):
