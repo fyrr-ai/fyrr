@@ -79,7 +79,7 @@ for (const system of comparison.systems) {
 }
 await writeFile('dist/404.html', await page('404.html', '/', undefined, 'footer', []));
 await writeFile('dist/use-cases.html', await page('use-cases.html', '/', 'use-cases', 'end', ['chart.js', 'live.js', 'fog.js', 'ships.js']));
-// The README banner is not part of the site: scripts/render-banner.mjs photographs .banner/index.html.
+// The README banner is not part of the site: scripts/render-pictures.mjs photographs .banner/index.html.
 await mkdir('.banner', { recursive: true });
 await writeFile('.banner/index.html', (await read('banner.html')).replace('<!--HEAD-->', () => head).replace('/*BASE*/', () => style)
   .replace('<!--LOGO-->', () => logo).replace('<!--SCRIPTS-->', () => (['chart.js', 'live.js'].map(name => `<script src="${name}"></script>`).join('\n'))));

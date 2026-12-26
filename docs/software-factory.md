@@ -176,6 +176,6 @@ The agents cannot write to fyrr. What they learn returns through the sources:
 - **fyrr is not a code index.** The [GitHub connector](connectors/github.md) reads issues,
   pull requests and documents, and source code only if you turn it on for a repository.
   Keep the agent's own code search for the repository it works in.
-- **The general [limits](../README.md#when-fyrr-is-not-a-fit)** apply: fyrr is before
-  1.0, runs on Linux only, and many cloud connectors are tested only against an imitation
+- **fyrr is [before 1.0](upgrades.md#compatibility)** and runs on Linux only. Many cloud
+  connectors are [tested only against an imitation](connectors/README.md#all-connectors)
   of the service.

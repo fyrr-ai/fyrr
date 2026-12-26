@@ -39,50 +39,33 @@ corpus = "benchmark.documents"
 
 [results."site/data/compare-results.json".values]
 documents = "benchmark.documents"
-searchable = "systems[id=fyrr,variant=default].metrics.ingest_searchable_docs.value"
-submitted = "systems[id=fyrr,variant=default].metrics.ingest_submitted_docs.value"
 repeat_p50 = "systems[id=fyrr,variant=default].metrics.warm_c1_p50_ms.value"
 repeat_p95 = "systems[id=fyrr,variant=default].metrics.warm_c1_p95_ms.value"
 searches = "systems[id=fyrr,variant=default].metrics.warm_c1_p50_ms.n"
-first_ask_p50 = "systems[id=fyrr,variant=default].metrics.first_ask_c1_p50_ms.value"
 recall = "systems[id=fyrr,variant=default].metrics.recall_at_10.value"
 other_a_recall = "systems[id=onyx,variant=default].metrics.recall_at_10.value"
 
-[results."docs/assets/handbook-run.json"]
+[results."docs/assets/demo-run.json"]
 date = "date"
 commit = "commit"
 hardware = "hardware"
 storage = "storage"
 corpus = "documents"
 
-[results."docs/assets/handbook-run.json".values]
+[results."docs/assets/demo-run.json".values]
 download = "download.total_bytes"
-idle = "memory.total_mib"
-documents = "documents"
 
 [[figure]]
 doc = "README.md"
-results = "docs/assets/handbook-run.json"
-text = "{} MB for both images and the embedding model"
+results = "docs/assets/demo-run.json"
+text = "The first start downloads {} MB."
 values = [{ at = "download", scale = 0.000001 }]
 
 [[figure]]
 doc = "README.md"
-results = "docs/assets/handbook-run.json"
-text = "{} MiB idle after searching {} documents"
-values = ["idle", "documents"]
-
-[[figure]]
-doc = "README.md"
 results = "site/data/compare-results.json"
-text = "{} of {} submitted documents searchable"
-values = ["searchable", "submitted"]
-
-[[figure]]
-doc = "README.md"
-results = "site/data/compare-results.json"
-text = "Median latency was {} ms for a repeated search and {} ms for a first search"
-values = ["repeat_p50", "first_ask_p50"]
+text = "[~{}&nbsp;ms](https://fyrr.dev/compare)"
+values = ["repeat_p50"]
 
 [[figure]]
 doc = "site/src/page.html"
