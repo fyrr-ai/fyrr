@@ -11,7 +11,7 @@ from test_dropbox import DOWNLOAD, FOLDER, LIST, file
 from test_sharepoint import DRIVE, DRIVES, ITEM, LIBRARY, SITE, SITE_PATH, URL, USERS, library_files
 from test_sharepoint import LIST as PAGES
 
-from fyrr_connectors import _http, _snapshot
+from fyrr_connectors import _delegated, _http, _snapshot
 from fyrr_connectors.validate import MAX_CURSOR_BYTES
 
 SCOPES = {
@@ -275,6 +275,8 @@ def test_resume_past_request_limit(folder):
         ("sharepoint", "blocked"),
         ("onedrive", "refused"),
         ("onedrive", "many-refused"),
+        ("onedrive", "replay-limit"),
+        ("box", "replay-timeout"),
     ],
     indirect=["folder"],
 )
@@ -341,6 +343,40 @@ def test_resume_without_indexed_text(folder, case, monkeypatch):
             assert known["onedrive:b!docs:5"] == "old"
         sync()
         assert [c for c in calls if isinstance(c, tuple)] == [("download", str(n)) for n in files]
+    elif case in ("replay-limit", "replay-timeout"):
+        slow = case == "replay-timeout"
+        n = 600 if slow else 5100
+        # Fit the mandatory checkpoint but drop the optional readable mask.
+        monkeypatch.setattr(_delegated, "MAX_CURSOR_BYTES", 160 if slow else 900)
+        bad = [*range(1, n), n + 1]
+        root = f"box:42:{n}" if slow else f"onedrive:b!docs:{n}"
+        refused.add(root)
+        populate(n + 1, bad=bad)
+        if not slow:
+            with pytest.raises(ValueError, match="invalid_page"):
+                sync()
+        sync()
+        assert not known and len(quarantined) == n
+        refused.clear()
+        if slow:
+            populate(n + 2, bad=bad)
+            monkeypatch.setattr(_snapshot, "monotonic", lambda: len(calls) * 0.2)
+            batches = source().content(cursor)
+            batch = next(batches)
+            batches.close()
+            assert not batch.changes.num_rows and 60 <= len(calls) * 0.2 < 75
+            cursor = batch.cursor
+        else:
+            with pytest.raises(ValueError, match="invalid_page"):
+                sync()
+            assert len(calls) == _http.MAX_PAGES
+        sync()
+        assert root in known and ("download", "1") not in calls
+        assert len(quarantined) == n
+        if slow:
+            assert f"box:42:{n + 2}" in known and len(calls) * 0.2 < 75
+        sync()
+        assert not any(isinstance(call, tuple) for call in calls)
     elif case == "changed":
         # The first run's pending documents all turn blank before commit.
         populate(count)

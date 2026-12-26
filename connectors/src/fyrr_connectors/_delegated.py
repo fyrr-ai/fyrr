@@ -225,14 +225,15 @@ def _decode(walk: str) -> list[_Proof]:
 class CheckpointedFiles(DelegatedFiles[SettingsT, ScopeT]):
     """Resume a folder walk across batches, including files with no published text."""
 
+    def _advance(self, position: int) -> None:
+        self._position = position
+
     def _blocks(
         self,
         known: dict[str, str],
         seen: set[str],
         saved: list[_Proof],
         missing: set[str] | None = None,
-        *,
-        resume: bool = False,
     ) -> Iterator[Upsert | tuple[Upsert, Callable[[], None]] | None]:
         docs = self._scan(seen)
         settled: list[_Proof] = []
@@ -246,6 +247,7 @@ class CheckpointedFiles(DelegatedFiles[SettingsT, ScopeT]):
             identified = True
             if block < len(saved) and saved[block].stamps:
                 proof = saved[block]
+                readable = proof.kept if proof.roots == _NO_QUARANTINES else proof.readable
                 # Include every listed file, even if the writer has since
                 # published its revision or refused to embed its text.
                 buffered: list[File] = []
@@ -259,32 +261,41 @@ class CheckpointedFiles(DelegatedFiles[SettingsT, ScopeT]):
                         continue
                     buffered.append(doc)
                     bit = 1 << offset
-                    if (
-                        proof.roots != _NO_QUARANTINES
-                        and proof.kept & bit
-                        and not proof.readable & bit
-                    ):
-                        reported.add(doc.root_id)
-                        roots.update(doc.root_id.encode() + b"\0")
+                    if proof.kept & bit and not readable & bit:
+                        # A recovered file's published revision can reconstruct
+                        # a missing mask. The root digest still has to match.
+                        if not proof.readable and self._unchanged(doc, known):
+                            readable |= bit
+                        else:
+                            reported.add(doc.root_id)
+                            roots.update(doc.root_id.encode() + b"\0")
                     offset += 1
                     digest.update(doc.stamp(self._fixed_readers, self.context.limits).encode())
                     if digest.digest() == proof.stamps:
                         kept = proof.kept
-                        readable = kept if proof.roots == _NO_QUARANTINES else proof.readable
                         if readable != (1 << offset) - 1:
                             stable = proof
                         identified = not kept or roots.digest() == proof.roots
                         if not identified:
                             reported.clear()
                         for i, file in enumerate(buffered):
+                            position = block * _BLOCK + i + 1
                             if not kept & (1 << i):
                                 seen.remove(file.root_id)
-                            elif not resume and missing is None and file.root_id not in reported:
-                                # Retry refused text on the next walk. A missing
-                                # optional mask can cost a read, never a skip.
+                            elif (
+                                missing is None
+                                and position > self._position
+                                and file.root_id not in reported
+                            ):
+                                # A verified prefix can still need thousands of reads
+                                # when the optional mask did not fit. Checkpoint each
+                                # replayed row only once its batch contains it.
                                 change = self._listed_change(file, known, seen)
                                 if change and not change.source_revision.startswith("invalid:"):
-                                    yield change
+                                    yield change, partial(self._advance, position)
+                                elif change:
+                                    self._advance(position)
+                                    yield None
                         break
                 else:
                     # An edit forces fresh reads. If the same roots are still
@@ -293,7 +304,7 @@ class CheckpointedFiles(DelegatedFiles[SettingsT, ScopeT]):
                         reported.clear()
                     digest = hashlib.blake2b(digest_size=16)
                     roots = hashlib.blake2b(digest_size=12)
-                    offset = 0
+                    readable = offset = 0
                     saved[block] = _Proof()
                     size -= len(buffered)
                     group = iter(buffered)
@@ -327,6 +338,9 @@ class CheckpointedFiles(DelegatedFiles[SettingsT, ScopeT]):
                 offset += 1
                 if not change and doc.root_id in seen:
                     continue
+                if missing is None:
+                    # The saved digest bounds this position until the row is added.
+                    self._advance(block * _BLOCK + offset)
                 if block >= len(saved):
                     saved.extend([_Proof()] * (block + 1 - len(saved)))
                 root_digest = roots.digest() if identified else bytes(12)
@@ -345,6 +359,7 @@ class CheckpointedFiles(DelegatedFiles[SettingsT, ScopeT]):
                 settled.append(stable)
             if size < _BLOCK:
                 saved[:] = settled
+                self._position = 0
                 return
 
     def _confirm(
@@ -363,8 +378,7 @@ class CheckpointedFiles(DelegatedFiles[SettingsT, ScopeT]):
             return
         first: list[_Proof] = []
         second: list[_Proof] = []
-        resume = False
-        complete = False
+        self._position = 0
         if cursor and cursor.startswith(_PREFIX):
             try:
                 a, b, state, *masks = cursor.removeprefix(_PREFIX).split(":")
@@ -374,7 +388,9 @@ class CheckpointedFiles(DelegatedFiles[SettingsT, ScopeT]):
                     if i >= len(first) or len(raw) > _BLOCK // 8:
                         raise ValueError
                     first[i] = replace(first[i], readable=int.from_bytes(raw, "little"))
-                resume = state == "1"
+                if not state.isdecimal() or int(state) > _snapshot.MAX_ENTRIES:
+                    raise ValueError
+                self._position = int(state)
             except ValueError:
                 first, second = [], []
 
@@ -382,7 +398,7 @@ class CheckpointedFiles(DelegatedFiles[SettingsT, ScopeT]):
             saved = (
                 _PREFIX
                 + ":".join(",".join(p.encode() for p in walk) for walk in (first, second))
-                + (":0" if complete else ":1")
+                + f":{self._position}"
             )
             # The retained mask is sufficient to resume. In mixed blocks
             # optional positions help distinguish quarantines from refusals.
@@ -399,20 +415,13 @@ class CheckpointedFiles(DelegatedFiles[SettingsT, ScopeT]):
                 if updated != cursor:
                     yield ContentBatch(changes=document_changes([]), cursor=updated)
 
-        def changes(
-            known: dict[str, str], seen: set[str]
-        ) -> Iterator[Upsert | tuple[Upsert, Callable[[], None]] | None]:
-            nonlocal complete
-            yield from self._blocks(known, seen, first, resume=resume)
-            complete = True
-
         def scan() -> Iterator[ContentBatch]:
             started = _snapshot.monotonic()
             known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
             seen: set[str] = set()
             batcher = ContentBatcher(self.context.limits)
             yield from _scan_batches(
-                self._batches(changes(known, seen), batcher),
+                self._batches(self._blocks(known, seen, first), batcher),
                 batcher,
                 cursor,
             )
