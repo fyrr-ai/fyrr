@@ -96,11 +96,11 @@ fn call(
     tokio::runtime::Handle::current()
         .block_on(read(loaded, selector))
         .map_err(|error| {
-            let mut answer = json!({"code":error.as_str()});
-            if let Some(hint) = fyrr_storage::code_hint(error.as_str(), None) {
-                answer["next"] = json!(hint);
+            let code = error.as_str();
+            match fyrr_storage::code_hint(code, None) {
+                Some(next) => json!({"code":code, "next":next}),
+                None => json!({"code":code}),
             }
-            answer
         })
 }
 
