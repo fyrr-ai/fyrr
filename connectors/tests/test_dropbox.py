@@ -13,6 +13,7 @@ from file_scans import scan as file_scan
 
 from fyrr_connectors import _http, runtime, testkit
 from fyrr_connectors.config import ConfigError
+from fyrr_connectors.dropbox import connector
 from fyrr_connectors.dropbox.config import Scope
 
 FOLDER = "/Team/Příručky"
@@ -324,6 +325,11 @@ def test_resume_after_source_failure(dropbox, monkeypatch, status, code):
 
 
 def test_explicit_folder():
+    assert not Scope.parse(SCOPE).include_subfolders
+    assert Scope.parse({"include_subfolders": True}).folder_path is None
+    for scope in ({}, {"include_subfolders": False}):
+        with pytest.raises(ConfigError, match="folder_path"):
+            Scope.parse(scope)
     for path in ("", "/", "Docs", "id:folder", "/Docs/", "/Docs//a", "/.", "/Docs/..", "/ "):
         with pytest.raises(ConfigError, match="folder_path"):
             Scope.parse({"folder_path": path})
@@ -433,6 +439,294 @@ def test_reader_revisions(monkeypatch):
         profiles[1]["user_id"] = "alice"
         with pytest.raises(ConfigError, match="duplicate user ID"):
             scan(known)
+
+
+CHILD = FOLDER + "/Tým 東京"
+LEAF = CHILD + "/Manuals"
+
+
+def folder(path, identity, **extra):
+    return {
+        ".tag": "folder",
+        "name": path.rsplit("/", 1)[1],
+        "id": "id:" + identity,
+        "path_lower": path.lower(),
+        **extra,
+    }
+
+
+def nested(parent, key, name):
+    return dict(sibling(key, name), path_lower=f"{parent}/{name}".lower())
+
+
+def page(*items, cursor=None):
+    return {"entries": list(items), "cursor": cursor or "end", "has_more": cursor is not None}
+
+
+@pytest.fixture
+def tree(monkeypatch):
+    monkeypatch.setenv("PRIMARY", "primary")
+    monkeypatch.setenv("PERSONAL", "personal")
+    direct = sibling("direct")
+    leaf = nested(LEAF, "leaf", "Čtení.md")
+    pages = {
+        FOLDER: page(direct, folder(CHILD, "child")),
+        CHILD: page(folder(LEAF, "manuals")),
+        LEAF: page(leaf),
+    }
+    downloads = {item["id"]: item for item in (direct, leaf)}
+    personal = {}
+    calls = []
+
+    class Handler(JsonHandler):
+        def do_POST(self):
+            user = self.headers["Authorization"].removeprefix("Bearer ")
+            if self.path == DOWNLOAD:
+                key = json.loads(self.headers["Dropbox-API-Arg"])["path"]
+                value = downloads.get(key)
+            else:
+                arg = json.loads(self.read_body())
+                if self.path == LIST:
+                    assert arg["recursive"] is False
+                    key = arg["path"]
+                else:
+                    assert self.path == LIST + "/continue"
+                    key = arg["cursor"]
+                value = pages.get(key)
+            calls.append((user, key))
+            if user == "personal":
+                value = personal.get(key, value)
+            if isinstance(value, list):
+                value = value.pop(0)
+            if isinstance(value, int):
+                return self.send_json(value, {})
+            if value is None:
+                return self.send_json(400, {})
+            if self.path == DOWNLOAD:
+                return self.send_json(200, BODY, {"Dropbox-API-Result": json.dumps(value)})
+            self.send_json(200, value)
+
+    with Serving(Handler) as server:
+        settings = {"api_endpoint": server.endpoint, "access_token": {"env": "PRIMARY"}}
+        scope = dict(SCOPE, include_subfolders=True)
+        known = {}
+
+        def source(*, sync=False):
+            calls.clear()
+            if sync:
+                settings["profiles"] = [{"user_id": "reader", "access_token": {"env": "PERSONAL"}}]
+            return file_scan(
+                "dropbox", settings, scope, known, readers=() if sync else ("grp:testkit",)
+            )
+
+        yield source, scope, known, pages, downloads, personal, calls
+
+
+def test_tree_moves_and_incomplete_walk(tree):
+    source, scope, known, pages, downloads, _, calls = tree
+
+    def sync():
+        rows = [r for batch in source().content(None) for r in batch.changes.to_pylist()]
+        for row in rows:
+            if row["op"] == "delete":
+                del known[row["root_id"]]
+            else:
+                known[row["root_id"]] = row["source_revision"]
+        return [(r["op"], r["root_id"]) for r in rows]
+
+    del scope["include_subfolders"]
+    assert sync() == [("upsert", "dropbox:id:direct")]
+    assert calls == [("primary", FOLDER), ("primary", "id:direct")]
+    assert not sync() and calls == [("primary", FOLDER)]
+    scope["include_subfolders"] = True
+    assert sync() == [("upsert", "dropbox:id:leaf")]
+    assert not sync() and len(calls) == 3
+    moved = FOLDER + "/Renamed"
+    pages[CHILD] = page()
+    pages[FOLDER]["entries"].append(folder(moved, "manuals"))
+    leaf = downloads["id:leaf"]
+    leaf.update(nested(moved, "leaf", "Čtení.md"))
+    pages[moved] = pages.pop(LEAF)
+    assert sync() == [("upsert", "dropbox:id:leaf")]
+    pages[moved] = page()
+    leaf.update(nested(CHILD, "leaf", "New.md"))
+    pages[CHILD] = page(leaf)
+    assert sync() == [("upsert", "dropbox:id:leaf")]
+    [listing] = source().listing(None)
+    assert listing.complete and list(listing.root_ids) == sorted(known)
+    pages[CHILD] = page(cursor="continue")
+    for failure, code in (
+        (403, "http_failure"),
+        (409, "http_failure"),
+        ({}, "dropbox_cursor_invalid"),
+        (dict(page(), partial=True), "dropbox_page_invalid"),
+    ):
+        pages["continue"] = failure
+        with pytest.raises(ValueError, match=code):
+            next(source().content(None))
+        with pytest.raises(ValueError, match=code):
+            next(source().listing(None))
+    pages["continue"] = [page(), 409]
+    with pytest.raises(ValueError, match="http_failure"):
+        next(source().content(None))
+    pages["continue"] = page()
+    assert sync() == [("delete", "dropbox:id:leaf")]
+    assert len(calls) == 8
+
+    del scope["folder_path"]
+    pages[""] = page(folder("/Team", "team"))
+    pages["/Team"] = page(folder(FOLDER, "start"))
+    assert not sync() and calls[0] == ("primary", "")
+
+
+def test_tree_links_and_limits(tree, monkeypatch):
+    source, _, _, pages, _, _, calls = tree
+    pages[LEAF]["entries"].extend(
+        [
+            folder(LEAF + "/link", "child", symlink_info={"target": FOLDER}),
+            dict(nested(LEAF, "link", "link.txt"), symlink_info={"target": "/other"}),
+            dict(nested(LEAF, "cloud", "export.md"), is_downloadable=False),
+        ]
+    )
+    for module, name, maximum, code in (
+        (connector, "MAX_DEPTH", 2, "dropbox_tree_limit"),
+        (_http, "MAX_ENTRIES", 7, "dropbox_tree_limit"),
+        (_http, "MAX_PAGES", 5, "invalid_page"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(module, name, maximum)
+            assert sum(b.changes.num_rows for b in source().content(None)) == 2
+            assert len(calls) == 5
+            patch.setattr(module, name, maximum - 1)
+            with pytest.raises(ValueError, match=code):
+                list(source().content(None))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_http, "MAX_PAGES", 2)
+        pages[FOLDER]["entries"].append(folder(FOLDER + "/Another", "another"))
+        with pytest.raises(ValueError, match="dropbox_tree_limit"):
+            list(source().content(None))
+        assert calls[-1] == ("primary", "id:direct")
+        pages[FOLDER]["entries"].pop()
+
+    for entry in (
+        folder(LEAF, "child"),
+        folder("/other/Manuals", "outside"),
+        folder(CHILD + "/..", "parent"),
+        folder(CHILD + "/unsafe%2Fname", "escape"),
+        nested(CHILD + "2", "wrong", "Notes.txt"),
+        {".tag": "deleted"},
+    ):
+        pages[CHILD] = page(entry)
+        with pytest.raises(ValueError, match="dropbox_entry_invalid"):
+            list(source().content(None))
+        assert calls[-1] == ("primary", CHILD)
+
+
+def test_tree_quarantine_and_resume(tree, monkeypatch):
+    source, _, known, pages, downloads, _, calls = tree
+    pages[CHILD]["entries"].extend(
+        [nested(CHILD, "space", "bad.txt "), nested(CHILD, "slash", "a%2fb.md")]
+    )
+    monkeypatch.setattr(_http, "MAX_PAGES", 4)
+    batches = source().content(None)
+    first = next(batches)
+    direct, space, slash = first.changes.to_pylist()
+    assert all(r["source_revision"].startswith("invalid:") for r in (space, slash))
+    assert [key for _, key in calls if key.startswith("id:")] == ["id:direct"]
+    known[direct["root_id"]] = direct["source_revision"]
+    with pytest.raises(ValueError, match="invalid_page"):
+        next(batches)
+    [batch] = source().content(first.cursor)
+    [leaf] = batch.changes.to_pylist()
+    assert leaf["root_id"] == "dropbox:id:leaf"
+    assert calls[-1] == ("primary", "id:leaf")
+    known[leaf["root_id"]] = leaf["source_revision"]
+    downloads["id:leaf"] = 409
+    pages[LEAF]["entries"][0]["rev"] = "999999999"
+    rows = [r for b in source().content(batch.cursor) for r in b.changes.to_pylist()]
+    assert [r["root_id"] for r in rows] == [
+        "dropbox:id:space",
+        "dropbox:id:slash",
+        "dropbox:id:leaf",
+    ]
+    assert all(r["source_revision"].startswith("invalid:") for r in rows)
+
+
+def test_tree_readers(tree):
+    source, _, known, pages, _, personal, calls = tree
+    [batch] = source(sync=True).content(None)
+    known.update((row["root_id"], row["source_revision"]) for row in batch.changes.to_pylist())
+
+    def grants():
+        return {
+            doc.root_id: doc.readers for doc in next(source(sync=True).permissions(None)).documents
+        }
+
+    reader = ("usr:profile:docs:reader",)
+    assert grants() == dict.fromkeys(known, reader)
+    assert calls.count(("personal", "id:leaf")) == 2
+    direct = {"dropbox:id:direct": reader, "dropbox:id:leaf": ()}
+    for key in (LEAF, "id:leaf"):
+        for status in (403, 404, 409):
+            personal[key] = status
+            assert grants() == direct
+        del personal[key]
+    personal[LEAF] = dict(pages[LEAF], has_more=True, cursor="late")
+    personal["late"] = 409
+    assert grants() == direct and ("personal", "id:leaf") not in calls
+    personal.clear()
+    personal[FOLDER] = page(
+        pages[FOLDER]["entries"][0],
+        folder(CHILD, "child", sharing_info={"traverse_only": True}),
+    )
+    # A reader's private folders are outside the primary tree.
+    for extra in (
+        folder(FOLDER + "/plans%2F2026", "denied", sharing_info={"no_access": True}),
+        folder(FOLDER + "/Old stuff ", "space"),
+        folder(FOLDER + "/100%25", "percent"),
+        folder(FOLDER + "/İK", "other", path_lower=FOLDER.lower() + "/ik"),
+    ):
+        personal[FOLDER]["entries"].append(extra)
+        assert grants() == dict.fromkeys(known, reader)
+        assert ("personal", FOLDER + "/" + extra["name"]) not in calls
+        personal[FOLDER]["entries"].pop()
+    personal[CHILD] = page(folder(LEAF, "manuals", sharing_info={"no_access": True}))
+    assert grants() == direct and ("personal", LEAF) not in calls
+    personal[CHILD] = page(folder(LEAF, "manuals", sharing_info={"traverse_only": True}))
+    assert grants() == direct
+    for flag in ("no_access", "traverse_only"):
+        pages[CHILD] = page(folder(LEAF, "manuals", sharing_info={flag: True}))
+        with pytest.raises(ValueError, match="dropbox_folder_unreadable"):
+            next(source(sync=True).permissions(None))
+
+
+@pytest.mark.parametrize(
+    ("name", "lower"),
+    [
+        ("ΠΕΛΑΤΗΣ", "πελατησ"),
+        ("İK", "ik"),
+        ("STRAẞE", "straẞe"),
+        ("ӀꙊ", "ӀꙊ"),
+        ("ႠɁ", "ⴀʔ"),
+    ],
+)
+def test_tree_path_lower(tree, name, lower):
+    source, scope, known, pages, downloads, _, calls = tree
+    del scope["folder_path"]
+    parent = "/" + name
+    pages[""] = page(folder(parent, "team", path_lower="/" + lower))
+    entry = nested(parent, "leaf", name + ".md")
+    entry["path_lower"] = f"/{lower}/{lower}.md"
+    pages[parent] = page(entry)
+    downloads["id:leaf"] = entry
+    [batch] = source(sync=True).content(None)
+    [row] = batch.changes.to_pylist()
+    assert row["project"] == parent and row["sections"][0]["text"].endswith(BODY.decode())
+    known[row["root_id"]] = row["source_revision"]
+    [grant] = next(source(sync=True).permissions(None)).documents
+    assert grant.readers == ("usr:profile:docs:reader",)
+    assert calls.count(("personal", "id:leaf")) == 2
 
 
 if __name__ == "__main__":

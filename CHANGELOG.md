@@ -27,6 +27,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [SCIM provisioning](docs/identity.md#scim) accepts the documented Microsoft Entra ID and Okta requests, including changes without `If-Match` (needs v0.3.0).
 - HTTP readers can show a public [setup page](docs/connect.md#the-team-setup-page) with the server address, Claude connector links and instructions for each assistant (needs v0.3.0).
 - The [team server](docs/team-login.md) can import a Keycloak realm for Google Workspace, Microsoft Entra ID or [LDAP and Active Directory](docs/team-login.md#ldap-or-active-directory) sign-in.
+- [Dropbox](docs/connectors/dropbox.md#scope) can index a folder tree or the whole token root with `include_subfolders = true` (needs v0.3.0).
 - [Box](docs/connectors/box.md#scope) can index a folder tree or the whole account with `include_subfolders = true` (needs v0.3.0).
 - [Nextcloud](docs/connectors/nextcloud.md#read-a-tree-needs-v030) can index a tree starting at a folder or the account's files root with `include_subfolders = true` (needs v0.3.0).
 - [SMB](docs/connectors/smb.md#read-a-tree-needs-v030) can index a folder tree or a whole share with `include_subfolders = true` (needs v0.3.0).
