@@ -19,6 +19,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 - [Compare alternatives](docs/alternatives.md) covers permissions, hosting, prices and a side-by-side trial.
 - [Open WebUI](docs/team-chat.md) adds browser chat to the team server with a shared key or each person's Keycloak login.
+- [Test your own questions](docs/team-server.md#test-your-own-questions) on the team server to check search rankings and verify that a second person cannot find or fetch a restricted page.
 - The [offline setup](docs/network.md#run-offline) indexes and searches local notes with preloaded images and a model file.
 - [`writer explain`](docs/cli.md#explain-access) shows why a person cannot see a document and what to check next on the writer host (needs v0.3.0).
 - [Microsoft Entra ID and Okta sign-in](docs/identity.md#sign-in-with-microsoft-entra-id-or-okta) can match access tokens to SCIM users by immutable ID (needs v0.3.0).

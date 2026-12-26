@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Check ranked answers and document access with each person's own credential."""
+
+import json
+import os
+import re
+import sys
+from collections import Counter
+from contextlib import closing
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
+from urllib.parse import urlsplit
+
+
+class CheckError(Exception):
+    """Only fixed diagnostics and HTTP status numbers may reach the report."""
+
+
+def decode(data):
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError
+        return fields
+
+    def invalid_number(_):
+        raise ValueError
+
+    return json.loads(
+        data.decode("utf-8"), object_pairs_hook=unique_fields, parse_constant=invalid_number
+    )
+
+
+def parse_case(line):
+    case = decode(line)
+    fields = {"person", "question", "expect"}
+    if not isinstance(case, dict) or not all(
+        isinstance(v, str) and v.strip() for v in case.values()
+    ):
+        raise CheckError("invalid case")
+    forbidden = case.get("expect") == "nothing"
+    if forbidden:
+        fields.add("document")
+    if case.keys() != fields or not re.fullmatch(r"[A-Z][A-Z0-9_]*", case["person"]):
+        raise CheckError("check case fields and person alias")
+
+    document = case["document"] if forbidden else case["expect"]
+    if document != document.strip():
+        raise CheckError("remove whitespace around the document")
+    if re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*://", document):
+        lookup = {"uri": document}
+    else:
+        source, _, root = document.partition("/")
+        if not source or not root:
+            raise CheckError("use source_id/root_id or a document link")
+        lookup = {"source_id": source, "root_id": root}
+
+    token = os.environ.get("FYRR_CHECK_" + case["person"])
+    if not token or not re.fullmatch(r"[!-~]+", token):
+        raise CheckError("check FYRR_CHECK_<person> in the environment")
+    return case["question"], forbidden, lookup, token
+
+
+def post(url, token, route, body):
+    # Never follow a redirect with the person's Authorization header.
+    connection = HTTPSConnection if url.scheme == "https" else HTTPConnection
+    headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+    try:
+        with closing(connection(url.hostname, url.port, timeout=15)) as client:
+            client.request("POST", f"{url.path}/{route}", json.dumps(body), headers)
+            with client.getresponse() as response:
+                if response.status != 200:
+                    raise CheckError(f"{route} HTTP {response.status}")
+                result = decode(response.read())
+    except (OSError, HTTPException, ValueError, RecursionError) as exc:
+        raise CheckError(f"{route} failed or returned invalid JSON") from exc
+
+    meta = result.get("metadata") if isinstance(result, dict) else None
+    if (
+        not isinstance(meta, dict)
+        or meta.get("degraded") != []
+        or meta.get("stale_version") is not False
+        # Metadata-only hits omit all text, even when the ranking is complete.
+        or type(meta.get("omitted_bytes")) is not int
+        or meta["omitted_bytes"] < 0
+        or (not result.get("hits") and meta["omitted_bytes"] != 0)
+        or result.get("truncated") is not None
+        or "error" in result
+    ):
+        raise CheckError(f"{route} incomplete or degraded")
+    return result
+
+
+def check(url, question, forbidden, lookup, token):
+    body = {"query": question, "output": "metadata", "limit": 75 if forbidden else 5}
+    hits = post(url, token, "query", body).get("hits")
+    if not isinstance(hits, list):
+        raise CheckError("invalid query response")
+    rank = None
+    for i, hit in enumerate(hits, 1):
+        if not isinstance(hit, dict) or not all(
+            isinstance(hit.get(k), str) and hit[k] for k in ("source_id", "root_id", "source_uri")
+        ):
+            raise CheckError("invalid search hit")
+        if "uri" in lookup:
+            matches = hit["source_uri"] == lookup["uri"]
+        else:
+            matches = (
+                hit["source_id"] == lookup["source_id"] and hit["root_id"] == lookup["root_id"]
+            )
+        if matches and rank is None:
+            rank = i
+
+    if forbidden:
+        result = post(url, token, "fetch", lookup)
+        if (
+            not isinstance(result.get("documents"), list)
+            or "next_cursor" not in result
+            or result["next_cursor"] is not None
+        ):
+            raise CheckError("invalid or incomplete fetch response")
+        if rank or result["documents"]:
+            return "exposed"
+        return "hidden"
+    if rank == 1:
+        return "first"
+    if rank and rank <= 5:
+        return "top five"
+    return "missing"
+
+
+def main():
+    if len(sys.argv) != 3:
+        sys.exit("usage: check-questions https://HOST/v1/namespaces/NAME CASES.jsonl")
+    try:
+        url = urlsplit(sys.argv[1].rstrip("/"))
+        if (
+            not url.hostname
+            or url.username is not None
+            or url.query
+            or url.fragment
+            or not re.fullmatch(r"/v1/namespaces/[^/]+", url.path)
+            or not (
+                url.scheme == "https"
+                or (url.scheme == "http" and url.hostname in ("127.0.0.1", "::1"))
+            )
+        ):
+            sys.exit("use an HTTPS namespace URL (HTTP allowed on loopback)")
+    except ValueError:
+        sys.exit("invalid namespace URL")
+
+    counts: Counter[str] = Counter()
+    try:
+        with open(sys.argv[2], "rb") as cases:
+            for number, line in enumerate(cases, 1):
+                try:
+                    outcome = check(url, *parse_case(line))
+                    report = outcome
+                except (CheckError, ValueError, RecursionError) as exc:
+                    outcome = "error"
+                    report = "error - " + (
+                        str(exc) if isinstance(exc, CheckError) else "invalid JSON"
+                    )
+                counts[outcome] += 1
+                print(f"line {number}: {report}")
+    except OSError:
+        sys.exit("cannot read cases file")
+    if not counts:
+        sys.exit("empty cases file")
+    labels = ("first", "top five", "missing", "hidden", "exposed", "error")
+    print("summary: " + ", ".join(f"{counts[label]} {label}" for label in labels))
+    return int(any(counts[label] for label in ("missing", "exposed", "error")))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
