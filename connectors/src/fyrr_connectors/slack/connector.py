@@ -80,10 +80,15 @@ def decode(value, workspace):
     return None
 
 
+# The document digest, the last message of a window and, for pieces of
+# a split with edits, the original conversation's bounds.
+REVISION = re.compile(r"[0-9a-f]{64}(?::([0-9]{1,18}))?(?::split:([0-9]{1,18}):([0-9]{1,18}))?")
+
+
 def published_end(revision):
     """The newest message time in a window's revision, or None."""
-    match = re.fullmatch(r"[0-9a-f]{64}:([0-9]{1,18})", revision)
-    return int(match[1]) if match else None
+    match = REVISION.fullmatch(revision)
+    return int(match[1]) if match and match[1] else None
 
 
 def quarantined(change):
@@ -143,13 +148,21 @@ class Slack(Connector[Settings, Scope]):
         self.roots: dict[tuple[str, str], set[int]] = {}
         #: The first and the last message time of each window, by channel and start.
         self.ledger: dict[str, dict[int, list[int]]] = defaultdict(dict)
+        self.origins: dict[tuple[str, int], tuple[int, int]] = {}
+        runs: dict[str, set[tuple[int, int]]] = defaultdict(set)
         for key, revision in self.known.items():
             if parts := decode(key, self.settings.workspace_id):
                 live.add(parts[0])
                 self.roots.setdefault(parts[:2], set()).add(parts[2])
-                end = published_end(revision) if parts[1] == "window" else None
-                if end is not None and parts[2] <= end < 10**18:
-                    self.ledger[parts[0]][parts[2]] = [parts[2], end]
+                if match := REVISION.fullmatch(revision):
+                    channel, kind, stamp = parts
+                    if kind == "window" and match[1] and stamp <= (end := int(match[1])):
+                        self.ledger[channel][stamp] = [stamp, end]
+                    if match[2] and int(match[2]) <= stamp <= int(match[3]):
+                        span = int(match[2]), int(match[3])
+                        self.origins[channel, stamp] = span
+                        runs[channel].add(span)
+        self.split_runs = {key: merged(spans) for key, spans in runs.items()}
         self.known_ids = live | set(self.state.channels)
         self.client = Client(self.settings.api_endpoint, self.settings.token.reveal())
         self.identity = Identity.read(self.client, self.settings)
@@ -298,6 +311,8 @@ class Slack(Connector[Settings, Scope]):
             if kind == "window"
             else rendered.revision
         )
+        if origin := self.origins.get((channel.id, stamp)):
+            revision += f":split:{origin[0]}:{origin[1]}"
         return Upsert(
             root_id=identity,
             source_revision=revision,
@@ -344,7 +359,6 @@ class Slack(Connector[Settings, Scope]):
         built: dict[int, int] = {}
         published = self.roots.get((channel.id, "window"), set())
 
-        changed = signs(messages)
         # Keep published parents in windows until their threads have revisions.
         waiting: set[int] = set()
         splitting: list[tuple[int, int]] = []
@@ -367,35 +381,22 @@ class Slack(Connector[Settings, Scope]):
                         old = self._change(channel, "window", start, parts)
                         if self.known.get(old.root_id) != old.source_revision:
                             self.split.add(old.root_id)
-            # Corrections to new messages stay in their conversation. Without
-            # a cursor, allow for a split up to the latest thread activity or
-            # just beyond the last window if the reply has since disappeared.
-            saved = self.state.channels.get(channel.id)
-            if saved:
-                seen = saved.since
-            else:
-                last = max((end for _, end in own), default=0)
-                seen = max(last + WINDOW_GAP_SECONDS * 1_000_000, max(changed.values(), default=0))
-            edits = [
-                m
-                for m in messages
-                if m.edited is not None
-                and m.ts <= seen
-                and m.thread is None
-                and m.eligible
-                and m.ts not in isolated
-            ]
-            if edits and (published or known_threads):
-                bounds = []
-                for start, _ in own:
-                    key = root(self.identity.workspace, channel.id, "window", start)
-                    if (end := published_end(self.known.get(key, ""))) is not None:
-                        bounds.append((start, end))
-                covered = merged(bounds)
-                for item in edits:
-                    i = bisect_right(covered, item.ts, key=lambda span: span[0])
-                    if not i or item.ts > covered[i - 1][1]:
-                        isolated[item.ts] = self._rendered(item)
+                        # A deletion can leave a gap longer than the conversation
+                        # limit. Remember the original bounds on surviving pieces.
+                        # A partial batch can already have shortened the window.
+                        if any(m.edited is not None for m in parts):
+                            span = self.origins.setdefault((channel.id, start), (start, end))
+                            for m in parts:
+                                self.origins.setdefault((channel.id, m.ts), span)
+            if runs := self.split_runs.get(channel.id):
+                for m in messages:
+                    if m.thread is not None or not m.eligible or m.ts in isolated:
+                        continue
+                    i = bisect_right(runs, m.ts, key=lambda span: span[0])
+                    if i and m.ts <= runs[i - 1][1]:
+                        first, last = runs[i - 1]
+                        self.origins[channel.id, m.ts] = (first, last)
+                        isolated[m.ts] = self._rendered(m)
             for item in build(messages, own, self._rendered, isolated):
                 built[item.start] = item.end
                 ledger[item.start] = [item.start, item.end]
@@ -441,6 +442,7 @@ class Slack(Connector[Settings, Scope]):
             # Otherwise a restart can group them with a refused last message.
             reach = end + WINDOW_GAP_SECONDS * 1_000_000 if parents else end
             spans.append((start, 4, reach, partial(emptied, start, end, stamps)))
+        changed = signs(messages)
         due = {thread for thread, sign in changed.items() if sign >= look}
         due |= {thread for _, thread in shown} - known_threads
         if news and self.large:

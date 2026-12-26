@@ -774,26 +774,36 @@ def test_an_edit_before_the_first_read_stays_in_the_conversation(
 ):
     for n in range(2, channels + 1):
         slack.channel(f"C{n:03}", f"room-{n}")
-    slack.post(text="Earlier.")
+    earlier = slack.post(text="Earlier.")
+    if full_first:
+        slack.post(text="Reply.", thread=earlier["ts"])
     slack_index.sync()
     slack.post(text="First.", seconds=7200)
     middle = slack.post(text="Middel.")
     slack.edit("C001", middle["ts"], "Middle.")
     slack.post(text="Last.")
 
+    if full_first:
+        slack.post(text="Follow-up.", thread=earlier["ts"])
     for full in (full_first, False, True):
         if full:
             slack_index.cursor = None
         slack_index.sync()
         assert [bodies({key: doc}).split() for key, doc in slack_index.published.items()] == [
-            ["Earlier."],
+            ["Earlier.", "Reply.", "Follow-up."] if full_first else ["Earlier."],
             ["First.", "Middle.", "Last."],
         ]
 
 
 @pytest.mark.parametrize(
     ("channels", "change", "full"),
-    [(65, "edit", False), (1, "edit", True), (10, "append", False)],
+    [
+        (65, "edit", False),
+        (1, "edit", True),
+        (10, "append", False),
+        (10, "gap", True),
+        (10, "restart", True),
+    ],
 )
 def test_a_split_keeps_a_refused_edit_apart_from_later_changes(
     slack, slack_index, channels, change, full
@@ -803,21 +813,40 @@ def test_a_split_keeps_a_refused_edit_apart_from_later_changes(
     slack_index.mode = "sync"
     slack.channels["C001"].update(is_private=True)
     messages = ["Healthy.", "Before.", "Parent."]
-    if change == "append":
+    if change != "edit":
         messages = ["Parent.", "Healthy.", "Before."]
-    stamps = {text: slack.post(text=text)["ts"] for text in messages}
+    gap = change in ("gap", "restart")
+    if gap:
+        messages.insert(2, "Deleted.")
+    stamps = {
+        text: slack.post(text=text, seconds=190 if gap and i >= 2 else 1)["ts"]
+        for i, text in enumerate(messages)
+    }
     slack_index.sync()
     slack.edit("C001", stamps["Before."], "Refused.")
     slack_index.refused.add("Refused.")
-    slack.post(text="Reply.", thread=stamps["Parent."])
+    if gap:
+        slack.remove("C001", stamps["Deleted."])
+    reply = slack.post(text="Reply.", thread=stamps["Parent."])
+    if change == "restart":
+        # Stop just after the thread. Its parent will be absent when
+        # the remaining messages inherit the original window ID.
+        slack.edit("C001", stamps["Healthy."], "Changed.")
+        slack_index.limits = replace(slack_index.limits, max_rows=1)
+        batches = slack_index.run(cursor=slack_index.cursor)
+        slack_index.apply(next(batches))
+        batches.close()
     slack_index.sync()
     slack_index.sync()
 
     expected = ["Parent.", "Reply."]
-    if change == "append":
+    if gap:
+        slack.remove("C001", reply["ts"])
+        expected.remove("Reply.")
+    if change != "edit":
         slack.post(text="New.")
         slack.post(text="Next.", seconds=200)
-        expected += ["Healthy.", "New.", "Next."]
+        expected += ["Changed." if change == "restart" else "Healthy.", "New.", "Next."]
     else:
         slack.edit("C001", stamps["Healthy."], "Updated.")
         expected.append("Updated.")
@@ -826,7 +855,7 @@ def test_a_split_keeps_a_refused_edit_apart_from_later_changes(
     for _ in range(3):
         slack_index.sync()
         assert sorted(bodies(slack_index.published).split()) == sorted(expected)
-        if change == "append":
+        if change != "edit":
             assert any(
                 bodies({key: doc}).split() == ["New.", "Next."]
                 for key, doc in slack_index.published.items()

@@ -80,6 +80,40 @@ def sync(slack, monkeypatch):
     return run
 
 
+@pytest.mark.parametrize("stop", ["reply error", "checkpoint"])
+def test_corrected_conversations_stay_whole_after_a_partial_import(slack, slack_index, sync, stop):
+    slack.post(text="Seed.")
+    count = 5 if stop == "reply error" else 24
+    for n in range(count):
+        if stop == "checkpoint" or n == 0:
+            parent = slack.post(text="Question.", seconds=400)
+            slack.post(text="Answer.", thread=parent["ts"])
+        slack.post(text="First.", seconds=86400 if stop == "reply error" else 400)
+        middle = slack.post(text="Middel.")
+        slack.edit("C001", middle["ts"], "Middle.")
+        slack.post(text="Last.")
+    if stop == "reply error":
+        parent = slack.post(text="Question.", seconds=400)
+        slack.post(text="Answer.", thread=parent["ts"])
+        slack.fail("conversations.replies", "internal_error")
+        with pytest.raises(client.ApiError):
+            slack_index.sync()
+        assert len(slack_index.published) == 1
+    else:
+        assert sync(slack_index, 29) is None
+        assert slack_index.cursor
+    for _ in range(2):
+        slack_index.sync()
+        conversations = [
+            [section["text"] for section in doc["sections"]]
+            for key, doc in slack_index.published.items()
+            if ":window:" in key
+        ]
+        assert conversations.count(["First.", "Middle.", "Last."]) == count
+        assert len(slack_index.published) == (8 if stop == "reply error" else 49)
+        slack_index.cursor = None
+
+
 def talk(slack, channel, threads, windows=True):
     """Threads, each with a window before it and one around it, or none after the first."""
     for number in range(threads):

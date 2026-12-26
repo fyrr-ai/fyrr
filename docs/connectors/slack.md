@@ -131,12 +131,12 @@ messages (needs v0.3.0). The original message stays searchable until a sync sees
 published thread, even if the embedding service refuses the reply. The writer replaces
 the conversation in place. If the conversation also changed and the replacement goes
 into quarantine, the writer removes the outdated conversation in the same commit.
-An interrupted split can resume even with `--full`. A correction to a new message stays
-in its conversation on an incremental sync. An older edit outside the published
-conversations can be a refused part of a split. fyrr indexes it separately so it does
-not hold up later changes. Without a cursor, fyrr checks for these edits up to the latest
-thread activity or five minutes past the last published conversation, whichever is later.
-Before the oldest published conversation, this check covers up to 10,000 messages.
+An interrupted split can resume even with `--full`. When the conversation contains an
+edit, the published parts keep its original start and end times in their source revisions.
+That lets fyrr retry a refused message on its own even if a deletion leaves a gap longer
+than five minutes. New messages and corrections in other conversations still group as
+usual. Before the oldest published conversation, the connector checks up to 10,000
+messages for edits.
 
 In a conversation that stays together, a refused edit keeps the last good version,
 including any messages deleted since then, until you edit that message again (needs v0.3.0).
