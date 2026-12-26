@@ -1,0 +1,73 @@
+# Splitting a two-message conversation on its first reply keeps the original
+# message searchable until the thread is acknowledged. One envelope suffices.
+storage = ["local"]
+
+[fixture]
+documents = 3
+env = { FYRR_TEST_SLACK_TOKEN = "xoxp-synthetic-only" }
+
+[fixture.fake]
+script = "slack/fake_slack.py"
+source = """
+[[sources]]
+id = "slack"
+type = "slack"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+workspace_id = "T001"
+token = { env = "FYRR_TEST_SLACK_TOKEN" }
+api_endpoint = "{endpoint}"
+[sources.scope]
+include = ["*"]
+"""
+
+[[step]]
+name = "post two messages"
+snapshot = false
+fake = [
+  { op = "post", args = { text = "fixture document 0", seconds = 1 } },
+  { op = "post", args = { text = "fixture document 2" } },
+]
+
+[[step]]
+name = "sync the window"
+run = ["writer", "sync", "slack", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "publish the window"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "post a first reply"
+snapshot = false
+fake = [{ op = "post", args = { text = "fixture document 1", thread = "1767225601.000000" } }]
+
+[[step]]
+name = "prepare the thread"
+run = ["writer", "sync", "slack", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "publish the thread"
+run = ["writer", "commit"]
+host = "commit"
+ignore_requests = ['auxiliary\.idx$']
+
+[[expect]]
+match = '^prepare the thread \| report\[0\]: (.*)"sections": 3, "text_bytes": 54, "upserts": 2(.*)"sections": 3, "text_bytes": 54, "upserts": 2(.*) -> \1"sections": 4, "text_bytes": 72, "upserts": 3\2"sections": 4, "text_bytes": 72, "upserts": 3\3$'
+why = "the parent also stays in a window, using the same cached vector"
+
+[[expect]]
+match = '^publish the thread \| state.history: (.*)#3 v13 rows=9 (.*) -> \1#3 v13 rows=10 \2$'
+why = "one additional row until the thread is acknowledged"
+
+[[expect]]
+match = '^publish the thread \| state.rows.slack/slack:T001:C001:window:176722560[12]000000: '
+why = "the parent and its neighbor have separate windows"
+
+[[expect]]
+match = '^publish the thread \| (request GET ok dataset\.lance/data/\{hex\}\.lance: 22 -> 25|requests by kind GET dataset\.lance: 68 -> 71)$'
+why = "the commit reads three more data ranges for the additional window"

@@ -21,7 +21,7 @@ type Summary = (u64, Option<String>, Option<(u64, u64)>);
 
 /// Whether `doc` is a same-revision zero-record intent: only presence, as the
 /// committer preserves its published records.
-fn presence_only(doc: &fyrr_core::envelope::EnvelopeDocument) -> bool {
+pub(super) fn presence_only(doc: &fyrr_core::envelope::EnvelopeDocument) -> bool {
     doc.intent == DocumentIntent::Replace
         && doc.records == 0
         && doc.source_revision.is_some()

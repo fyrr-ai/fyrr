@@ -220,78 +220,64 @@ impl Preparation<'_> {
         // Whether the commit takes each change as it follows: one whose provider states
         // another prior revision is refused there, and stages nothing.
         let mut refused = std::collections::BTreeSet::new();
-        let mut judged = Vec::with_capacity(changes.len());
-        for (at, mut change) in changes.into_iter().enumerate() {
+        // Each root occurs once per batch. Check the limit before paying for
+        // vectors, then account only for the rows that make it onto each page.
+        let project = |budget: &RowBudget, total: u64, root: &str, rows: u64| {
+            let previous = budget
+                .known_counts
+                .get(root)
+                .or_else(|| counts.get(root))
+                .copied()
+                .unwrap_or(0);
+            total
+                .checked_sub(previous)
+                .and_then(|n| n.checked_add(rows))
+                .filter(|&n| source.row_error.is_none_or(|max| n <= max))
+                .ok_or(WriterError::SourceRowLimit)
+        };
+        for mut change in changes {
             let follows = effective(&change.root_id).cloned();
             match &change.expected_prior_revision {
                 None => change.expected_prior_revision = follows,
                 Some(stated) if Some(stated) != follows.as_ref() => {
-                    refused.insert(at);
+                    refused.insert(change.root_id.clone());
                 }
                 Some(_) => {}
             }
             // Judged as it is written, with the prior revision it follows.
-            let crate::prepare::Judged { change, verdict } =
-                crate::prepare::Judged::new(config, source, change);
-            if budget.limited && verdict.is_none() {
-                let rows = change
-                    .sections
-                    .iter()
-                    .map(|s| crate::chunk::chunks(&s.text).len() as u64)
-                    .sum::<u64>();
-                // Of a root that neither waits nor was written by this read, its rows in
-                // the same pinned version: what `source_counts` would count.
-                let previous = budget
-                    .known_counts
-                    .get(&change.root_id)
-                    .or_else(|| counts.get(&change.root_id))
-                    .copied()
-                    .unwrap_or(0);
-                let projected = budget
-                    .source_rows
-                    .checked_sub(previous)
-                    .and_then(|n| n.checked_add(rows))
-                    .ok_or(WriterError::SourceRowLimit)?;
-                if source.row_error.is_some_and(|max| projected > max) {
-                    return Err(WriterError::SourceRowLimit);
-                }
-                budget.known_counts.insert(change.root_id.clone(), rows);
-                budget.source_rows = projected;
-            }
-            judged.push(crate::prepare::Judged { change, verdict });
+            let judged = crate::prepare::Judged::new(config, source, change);
+            prepared_changes.push(crate::prepare::ContentChange::Write(judged, None));
         }
-        // What this batch stages: not a quarantined change, which writes nothing, nor one
-        // the commit refuses.
-        for (at, crate::prepare::Judged { change, verdict }) in judged.iter().enumerate() {
-            let Some(staged) = staged.as_mut() else {
-                break;
-            };
-            let root = &change.root_id;
-            if refused.contains(&at) || staged.unknown.contains(root) || verdict.is_some() {
-                continue;
-            }
-            match change.op {
-                fyrr_core::connector::ChangeOp::Upsert
-                    if !staged.left.contains_key(root) && !known.contains_key(root) =>
+        let check_limit = |changes: &[crate::prepare::ContentChange]| {
+            let mut projected = budget.source_rows;
+            for change in changes {
+                if let crate::prepare::ContentChange::Write(judged, _) = change
+                    && judged.verdict.is_none()
                 {
-                    staged.unknown.insert(root.clone());
-                }
-                _ if self.revision_orders => continue,
-                fyrr_core::connector::ChangeOp::Upsert => {
-                    staged
-                        .left
-                        .insert(root.clone(), change.source_revision.clone());
-                }
-                _ => {
-                    staged.left.insert(root.clone(), None);
+                    let rows = judged
+                        .change
+                        .sections
+                        .iter()
+                        .map(|s| crate::chunk::chunks(&s.text).len() as u64)
+                        .sum();
+                    projected = project(budget, projected, &judged.change.root_id, rows)?;
                 }
             }
+            Ok::<_, WriterError>(())
+        };
+        if budget.limited && check_limit(&prepared_changes).is_err() {
+            // A previous scan may already have quarantined one of these texts.
+            // Only consult the local cache early when the batch would not fit.
+            for change in &mut prepared_changes {
+                let texts = crate::prepare::section_texts(config, std::slice::from_ref(change));
+                if cache.has_cached_refusal(&texts).await?
+                    && let crate::prepare::ContentChange::Write(judged, _) = change
+                {
+                    judged.verdict = Some(WriterError::EmbeddingTextRefused.as_str());
+                }
+            }
+            check_limit(&prepared_changes)?;
         }
-        prepared_changes.extend(
-            judged
-                .into_iter()
-                .map(|change| crate::prepare::ContentChange::Write(change, None)),
-        );
         stats.quarantined += crate::prepare::content(
             config,
             source,
@@ -302,6 +288,49 @@ impl Preparation<'_> {
             base.clone(),
             cache,
             permission_stream,
+            |page| {
+                for entry in &page.quarantined {
+                    if entry.reason == WriterError::EmbeddingTextRefused.as_str() {
+                        *stats.embedding_text_refused.get_or_insert(0) += 1;
+                    }
+                }
+                // A quarantined change has no document on this page. In
+                // particular the next batch must not follow its revision.
+                for doc in &page.documents {
+                    if revisions::presence_only(doc) {
+                        continue;
+                    }
+                    let root = &doc.root_id;
+                    if budget.limited {
+                        let rows = u64::from(doc.records);
+                        budget.source_rows = project(budget, budget.source_rows, root, rows)?;
+                        budget.known_counts.insert(root.clone(), rows);
+                    }
+                    let Some(staged) = staged.as_mut() else {
+                        continue;
+                    };
+                    if refused.contains(root) || staged.unknown.contains(root) {
+                        continue;
+                    }
+                    match doc.intent {
+                        DocumentIntent::Replace
+                            if !staged.left.contains_key(root) && !known.contains_key(root) =>
+                        {
+                            staged.unknown.insert(root.clone());
+                        }
+                        _ if self.revision_orders => continue,
+                        DocumentIntent::Replace => {
+                            staged
+                                .left
+                                .insert(root.clone(), doc.source_revision.clone());
+                        }
+                        _ => {
+                            staged.left.insert(root.clone(), None);
+                        }
+                    }
+                }
+                Ok(())
+            },
         )
         .await?;
         Ok(())

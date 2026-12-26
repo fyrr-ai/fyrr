@@ -12,6 +12,7 @@ pub(super) async fn content_page(
     cache: &mut WriterEmbedding,
     advances_cursor: bool,
     permission_stream: bool,
+    check_page: impl FnOnce(&ContentPayload) -> Result<()>,
 ) -> Result<u64> {
     let (store, root) = namespace_store(config)?;
     // The next sequence is checked before its rows are written: a cursor at
@@ -31,6 +32,7 @@ pub(super) async fn content_page(
         &[],
     )
     .await?;
+    check_page(&payload)?;
     if let Some(rows) = rows {
         payload
             .fragments
@@ -98,10 +100,11 @@ pub(super) async fn stage(
             return Err(WriterError::LocalFilesReadersInvalid);
         }
     }
-    // Each change was judged once, when it was made: the texts it sends to embed
-    // and the rows it writes follow that verdict.
+    // Embed only changes that passed the document checks. A refusal
+    // below can still quarantine the whole document.
     let embedding_texts = section_texts(config, &changes);
     let mut embedded = cache.embed(&embedding_texts).await?.into_iter();
+    let refusals = embedded.as_slice().iter().any(Vec::is_empty);
     let filled;
     let attributes = if config
         .namespace
@@ -125,7 +128,22 @@ pub(super) async fn stage(
         attributes,
     };
     let mut rows = PageRows::default();
-    for change in changes {
+    for mut change in changes {
+        if refusals {
+            // Skip every vector of a refused document, including the good
+            // chunks, so the next document still takes its own vectors.
+            let count = section_texts(config, std::slice::from_ref(&change)).len();
+            let vectors = embedded
+                .as_slice()
+                .get(..count)
+                .ok_or(WriterError::EmbeddingBatchInvalid)?;
+            if vectors.iter().any(Vec::is_empty)
+                && let ContentChange::Write(judged, _) = &mut change
+            {
+                judged.verdict = Some(WriterError::EmbeddingTextRefused.as_str());
+                embedded.nth(count - 1);
+            }
+        }
         rows.append(&page, change, &mut embedded)?;
     }
     let batch = rows.columns.batch(&page)?;
@@ -187,7 +205,7 @@ struct RowColumns {
 }
 /// The texts of the sections without a vector of the upserts that are not
 /// quarantined, chunk by chunk: what [`stage`] embeds of the documents.
-fn section_texts<'a>(config: &Config, changes: &'a [ContentChange]) -> Vec<&'a str> {
+pub(crate) fn section_texts<'a>(config: &Config, changes: &'a [ContentChange]) -> Vec<&'a str> {
     if config.embedding.omitted {
         return Vec::new();
     }
@@ -358,7 +376,7 @@ impl PageRows {
         change: ContentChange,
         embedded: &mut impl Iterator<Item = Vec<f32>>,
     ) -> Result<()> {
-        let (change, verdict, condition) = match change {
+        let (mut change, verdict, condition) = match change {
             ContentChange::Write(Judged { change, verdict }, condition) => {
                 (*change, verdict, condition)
             }
@@ -371,16 +389,36 @@ impl PageRows {
                 return Ok(());
             }
         };
-        if let Some(reason) = verdict {
+        // A Slack conversation splitting after an edit or deletion is no
+        // longer a valid fallback. Consume the connector's marker here so
+        // a successful replacement keeps the ordinary revision and grants.
+        let split = if page.source.provider == "slack"
+            && let Some(revision) = change
+                .source_revision
+                .as_deref()
+                .and_then(|r| r.strip_prefix("split:"))
+        {
+            change.source_revision = Some(revision.to_owned());
+            true
+        } else {
+            false
+        };
+        let count = if let Some(reason) = verdict {
             self.quarantined.push(QuarantineEntry {
                 root_digest: digest(change.root_id.as_bytes()),
                 revision_digest: digest(change.source_revision.as_deref().unwrap_or("").as_bytes()),
                 reason: reason.into(),
             });
-            return Ok(());
-        }
-        let rows = DocumentRows::new(page, &change)?;
-        let count = self.columns.append(page, &rows, embedded)?;
+            if !split {
+                return Ok(());
+            }
+            change.op = ChangeOp::Delete;
+            change.source_revision = Some("empty".into());
+            0
+        } else {
+            let rows = DocumentRows::new(page, &change)?;
+            self.columns.append(page, &rows, embedded)?
+        };
         self.documents.push(EnvelopeDocument {
             root_id: change.root_id,
             intent: if change.op == ChangeOp::Delete {
@@ -1007,6 +1045,7 @@ mod tests {
             &mut cache,
             true,
             false,
+            |_| Ok(()),
         )
         .await;
         assert_eq!(written.unwrap(), 0);
@@ -1028,6 +1067,7 @@ mod tests {
             &mut cache,
             true,
             false,
+            |_| Ok(()),
         )
         .await;
         assert_eq!(refused.err(), Some(WriterError::CursorSequenceOverflow));

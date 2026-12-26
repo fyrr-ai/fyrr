@@ -46,6 +46,125 @@ impl Fixture {
 }
 
 #[test]
+#[ignore = "real sync, commit and search on local storage; scripts/ci"]
+fn embedding_refusals_isolate_documents_on_storage() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let sandbox = Sandbox::new("embedding-refusals");
+    let provider = Provider::start("BAAI/bge-m3", false);
+    let limit = &provider.state.max_input_bytes;
+    let notes = sandbox.output().join("my notes");
+    std::fs::create_dir(&notes).unwrap();
+    let config = sandbox.input("fyrr.toml", &format!(
+        "[namespace]\nname='notes'\n[storage]\nuri='file://{}'\n[embedding]\nendpoint='{}'\nreader_live=true\napi_key={{env='FYRR_TEST_SECRET'}}\nspend={{limit_microusd=100,max_call_microusd=1}}\n[identity]\nstdio_user='fixture'\nstdio_readers=['grp:fixture']\nhashing_key={{env='FYRR_IDENTITY_KEY'}}\n[[sources]]\nid='notes'\ntype='local-files'\npermissions='fixed'\nreaders=['grp:fixture']\n[sources.scope]\npaths=['{}']\n",
+        sandbox.output().join("storage").display(), provider.endpoint, notes.display()
+    ));
+    let run = |args: &[&str]| {
+        let out = sandbox.configured(&config, args, &[]);
+        let (stdout, stderr) = common::text(&out);
+        assert!(out.status.success(), "{args:?} {stdout} {stderr}");
+        if args[0] == "writer" {
+            for marker in ["private.txt", "PRIVATE_TEXT"] {
+                assert!(!stdout.contains(marker) && !stderr.contains(marker));
+            }
+        }
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let sync = &["writer", "sync"];
+    let commit = &["writer", "commit"];
+    run(&["writer", "namespace", "create"]);
+    let original = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        original.replace("[[sources]]", "[[sources]]\nrow_error=2"),
+    )
+    .unwrap();
+    limit.store(32, SeqCst);
+    std::fs::write(notes.join("edit.txt"), "first").unwrap();
+    std::fs::write(notes.join("private.txt"), "PRIVATE_TEXT".repeat(450)).unwrap();
+    assert_eq!(run(sync)["stats"]["embedding_text_refused"], 1);
+    run(commit);
+    std::fs::write(notes.join("edit.txt"), "before").unwrap();
+    std::fs::write(notes.join("gone.txt"), "gone").unwrap();
+    assert_eq!(run(sync)["stats"]["embedding_text_refused"], 1);
+    run(commit);
+    std::fs::write(notes.join("private.txt"), "previous").unwrap();
+    let out = sandbox.configured(&config, sync, &[]);
+    let error: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(error["error"], "source_row_limit");
+    assert_eq!(error["paid_calls"], 0);
+    std::fs::write(&config, original).unwrap();
+    run(sync);
+    run(commit);
+    std::fs::remove_file(notes.join("gone.txt")).unwrap();
+    std::fs::write(notes.join("private.txt"), "PRIVATE_TEXT".repeat(500)).unwrap();
+    std::fs::write(notes.join("edit.txt"), "after").unwrap();
+    std::fs::write(notes.join("new.txt"), "new").unwrap();
+    let before = provider.calls();
+    let report = run(sync);
+    assert_eq!(report["stats"]["embedding_text_refused"], 1);
+    assert_eq!(report["stats"]["quarantined"], 1);
+    assert_eq!(report["reserved_microusd"], provider.calls() - before);
+    run(commit);
+    assert_eq!(
+        run(&["writer", "status"])["quarantine"]["embedding_text_refused"],
+        3,
+        "the two scans at the row limit and this scan"
+    );
+    let hits = run(&["reader", "search", "previous new after"]);
+    let hits = hits["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 3);
+    for text in ["previous", "after", "new"] {
+        assert!(
+            hits.iter().any(|hit| hit.to_string().contains(text)),
+            "{hits:?}"
+        );
+    }
+    let again = run(sync);
+    assert_eq!(again["stats"]["embedding_text_refused"], 1);
+    assert_eq!(again["paid_calls"], 0);
+    run(commit);
+    std::fs::write(notes.join("private.txt"), "PRIVATE_TEXT".repeat(501)).unwrap();
+    let only = run(sync);
+    assert_eq!(only["stats"]["upserts"], 1);
+    assert_eq!(only["stats"]["embedding_text_refused"], 1);
+    assert!(only["paid_calls"].as_u64().unwrap() > 0);
+    run(commit);
+    limit.store(8192, SeqCst);
+    // The first record ends two bytes short of 16 KiB. Its midpoint
+    // falls inside the first Hebrew character.
+    let left = "ა".repeat(2730);
+    let right = "א".repeat(4096);
+    let mut vector = vec![0.0; 1024];
+    vector[0] = 1.0;
+    provider.insert_both(&left, vector.clone());
+    vector[0] = 0.0;
+    vector[1] = 1.0;
+    provider.insert_both(&right, vector.clone());
+    vector[0] = 1.0;
+    provider.insert_both("meaning", vector);
+    std::fs::write(
+        notes.join("private.txt"),
+        format!("{left}{right}ა אבג word"),
+    )
+    .unwrap();
+    run(sync);
+    run(commit);
+    for (query, record) in [("meaning", "private.txt:0"), ("word", "private.txt:1")] {
+        assert_eq!(
+            run(&["reader", "search", query])["hits"][0]["record_id"],
+            record
+        );
+    }
+    limit.store(1, SeqCst);
+    std::fs::write(notes.join("new.txt"), "different").unwrap();
+    let out = sandbox.configured(&config, sync, &[]);
+    assert!(!out.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["error"], "embedding_provider_refused");
+    assert_eq!(report["paid_calls"], 2);
+}
+
+#[test]
 #[ignore = "real worker and RustFS; scripts/ci"]
 fn prepared_errors_preserve_batch_invalid_and_provider_failure_on_storage() {
     // The connector's own code is on stderr, and only when it is a listed one.

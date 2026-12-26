@@ -465,7 +465,10 @@ impl Contract for PreparedEnvelope {
                 for entry in &content.quarantined {
                     check_digest("quarantined[].root_digest", &entry.root_digest)?;
                     check_digest("quarantined[].revision_digest", &entry.revision_digest)?;
-                    if entry.reason != "document_invalid" && entry.reason != "document_oversized" {
+                    if !matches!(
+                        entry.reason.as_str(),
+                        "document_invalid" | "document_oversized" | "embedding_text_refused"
+                    ) {
                         return Err("quarantine reason invalid".into());
                     }
                 }

@@ -41,6 +41,7 @@ from .feeds import (
     PER_CHANNEL_ANCHORS,
     SMALL_SCOPE,
     TARGET,
+    WINDOW_GAP_SECONDS,
     Channel,
     ChannelCursor,
     Cursor,
@@ -79,10 +80,15 @@ def decode(value, workspace):
     return None
 
 
+# The document digest, the last message of a window and, for pieces of
+# a split with edits, the original conversation's bounds.
+REVISION = re.compile(r"[0-9a-f]{64}(?::([0-9]{1,18}))?(?::split:([0-9]{1,18}):([0-9]{1,18}))?")
+
+
 def published_end(revision):
     """The newest message time in a window's revision, or None."""
-    match = re.fullmatch(r"[0-9a-f]{64}:([0-9]{1,18})", revision)
-    return int(match[1]) if match else None
+    match = REVISION.fullmatch(revision)
+    return int(match[1]) if match and match[1] else None
 
 
 def quarantined(change):
@@ -142,13 +148,21 @@ class Slack(Connector[Settings, Scope]):
         self.roots: dict[tuple[str, str], set[int]] = {}
         #: The first and the last message time of each window, by channel and start.
         self.ledger: dict[str, dict[int, list[int]]] = defaultdict(dict)
+        self.origins: dict[tuple[str, int], tuple[int, int]] = {}
+        runs: dict[str, set[tuple[int, int]]] = defaultdict(set)
         for key, revision in self.known.items():
             if parts := decode(key, self.settings.workspace_id):
                 live.add(parts[0])
                 self.roots.setdefault(parts[:2], set()).add(parts[2])
-                end = published_end(revision) if parts[1] == "window" else None
-                if end is not None and parts[2] <= end < 10**18:
-                    self.ledger[parts[0]][parts[2]] = [parts[2], end]
+                if match := REVISION.fullmatch(revision):
+                    channel, kind, stamp = parts
+                    if kind == "window" and match[1] and stamp <= (end := int(match[1])):
+                        self.ledger[channel][stamp] = [stamp, end]
+                    if match[2] and int(match[2]) <= stamp <= int(match[3]):
+                        span = int(match[2]), int(match[3])
+                        self.origins[channel, stamp] = span
+                        runs[channel].add(span)
+        self.split_runs = {key: merged(spans) for key, spans in runs.items()}
         self.known_ids = live | set(self.state.channels)
         self.client = Client(self.settings.api_endpoint, self.settings.token.reveal())
         self.identity = Identity.read(self.client, self.settings)
@@ -176,7 +190,6 @@ class Slack(Connector[Settings, Scope]):
             elif self.cutoff is not None and value.empty:
                 self.filled.discard(key)
                 if key not in live:
-                    # No published windows remain for the rotation to finish.
                     value.windows = 0
                     value.anchors.clear()
         # With retention an empty channel may have a long expired history.
@@ -298,6 +311,8 @@ class Slack(Connector[Settings, Scope]):
             if kind == "window"
             else rendered.revision
         )
+        if origin := self.origins.get((channel.id, stamp)):
+            revision += f":split:{origin[0]}:{origin[1]}"
         return Upsert(
             root_id=identity,
             source_revision=revision,
@@ -320,9 +335,8 @@ class Slack(Connector[Settings, Scope]):
     def _parts(self, channel, low, high, look, news=None):
         """The changes that the messages from `low` to `high` make, in parts in the order of
         time, each with the time of the next: all before it is in this part or an earlier one.
-        A part holds the threads within its windows, as they are and as they were published,
-        then the new windows, then the others: a message never leaves its window before the
-        document that it moves to is there.
+        A part holds the windows and their threads, as they are and as they were published.
+        A message never leaves its window before the document that it moves to is there.
         A published window is within the range as a whole or not at all.
 
         Of the threads, those are read that show a change since `look` and those that must become
@@ -340,13 +354,50 @@ class Slack(Connector[Settings, Scope]):
         for item in messages:
             if item.thread is not None:
                 found[item.thread] = min(item.ts, found.get(item.thread, item.ts))
-        # The messages that a thread's document shows, and a window's no more.
+        # The messages shown in thread documents, including broadcast replies.
         shown = sorted((m.ts, m.thread) for m in messages if m.thread is not None and m.shown)
         built: dict[int, int] = {}
         published = self.roots.get((channel.id, "window"), set())
 
+        # Keep published parents in windows until their threads have revisions.
+        waiting: set[int] = set()
+        splitting: list[tuple[int, int]] = []
+
         def windows():
-            for item in build(messages, own, self._rendered):
+            isolated: dict[int, Message] = {}
+            if splitting:
+                ordered = sorted(
+                    (m for m in messages if m.eligible and (m.thread is None or m.ts in waiting)),
+                    key=lambda m: m.ts,
+                )
+                for start, end in merged(splitting):
+                    left = bisect_left(ordered, start, key=lambda m: m.ts)
+                    right = bisect_right(ordered, end, key=lambda m: m.ts)
+                    parts = [self._rendered(m) for m in ordered[left:right]]
+                    isolated.update((m.ts, m) for m in parts)
+                    if parts and start in published and start != end:
+                        # If the conversation is unchanged, it can safely stay
+                        # until the writer accepts the individual messages.
+                        old = self._change(channel, "window", start, parts)
+                        if self.known.get(old.root_id) != old.source_revision:
+                            self.split.add(old.root_id)
+                        # A deletion can leave a gap longer than the conversation
+                        # limit. Remember the original bounds on surviving pieces.
+                        # A partial batch can already have shortened the window.
+                        if any(m.edited is not None for m in parts):
+                            span = self.origins.setdefault((channel.id, start), (start, end))
+                            for m in parts:
+                                self.origins.setdefault((channel.id, m.ts), span)
+            if runs := self.split_runs.get(channel.id):
+                for m in messages:
+                    if m.thread is not None or not m.eligible or m.ts in isolated:
+                        continue
+                    i = bisect_right(runs, m.ts, key=lambda span: span[0])
+                    if i and m.ts <= runs[i - 1][1]:
+                        first, last = runs[i - 1]
+                        self.origins[channel.id, m.ts] = (first, last)
+                        isolated[m.ts] = self._rendered(m)
+            for item in build(messages, own, self._rendered, isolated):
                 built[item.start] = item.end
                 ledger[item.start] = [item.start, item.end]
                 make = partial(self._change, channel, "window", item.start, item.messages)
@@ -368,25 +419,37 @@ class Slack(Connector[Settings, Scope]):
             return Delete(root_id=identity, source_revision="empty")
 
         spans = []
+        interior = set()
         for start, end in own:
             if end > high:
                 continue
-            stamps = {
-                thread
-                for _, thread in shown[
-                    bisect_left(shown, (start, 0)) : bisect_right(shown, (end, end))
-                ]
+            within = shown[bisect_left(shown, (start, 0)) : bisect_right(shown, (end, end))]
+            # A short batch may already have published a thread at a
+            # window boundary. Older threads between two ordinary messages
+            # need not have belonged to that conversation.
+            parents = {
+                ts
+                for ts, thread in within
+                if ts == thread
+                and (ts not in known_threads or ts in (start, end) or ts in published)
             }
-            spans.append((start, 3, end, partial(emptied, start, end, stamps)))
+            if parents:
+                waiting.update(parents - known_threads)
+                interior.update(parents - known_threads - {start, end})
+                splitting.append((start, end))
+            stamps = {thread for _, thread in within}
+            # Anchor nearby new messages before replacing a split window.
+            # Otherwise a restart can group them with a refused last message.
+            reach = end + WINDOW_GAP_SECONDS * 1_000_000 if parents else end
+            spans.append((start, 4, reach, partial(emptied, start, end, stamps)))
         changed = signs(messages)
         due = {thread for thread, sign in changed.items() if sign >= look}
         due |= {thread for _, thread in shown} - known_threads
         if news and self.large:
             # A quarantined thread has no revision, even inside a published
             # window. Resume only if the same threads precede the checkpoint.
-            # A first reply behind it changes the prefix, so its parent moves
-            # to a thread before the window is rebuilt. Replies to existing
-            # threads leave the order intact.
+            # A first reply behind it changes the prefix. Replies to
+            # existing threads leave the order intact.
             saved = self.state.channels.get(channel.id)
             marker = saved.threads if saved and len(saved.look) == 2 else 0
             self.thread_markers: dict[int, int] = {}
@@ -417,17 +480,28 @@ class Slack(Connector[Settings, Scope]):
             if root(self.identity.workspace, channel.id, "thread", thread) not in self.read
         )
         part: list = []
+        windows_first = False
         reach = 0
         for start, rank, end, make in merge(reads, windows(), spans, key=lambda item: item[:2]):
             if part and start > reach:
-                yield start, self._made(part)
+                yield start, self._made(part, windows_first)
                 part = []
+                windows_first = False
+            if rank == 0 and start in interior:
+                windows_first = True
             part.append((rank, make))
             reach = max(reach, end)
-        yield high, self._made(part)
+        yield high, self._made(part, windows_first)
 
-    def _made(self, part):
-        for _, make in sorted(part, key=lambda item: item[0]):
+    def _made(self, part, windows_first):
+        # After a stop, a published thread inside a window looks like one
+        # that always stood apart. Hand over the separate messages first,
+        # keeping the threads in checkpoint order.
+        def order(item):
+            rank = item[0]
+            return 3 if windows_first and rank == 0 else rank
+
+        for _, make in sorted(part, key=order):
             if (change := make()) is not None:
                 yield change
 
@@ -599,6 +673,14 @@ class Slack(Connector[Settings, Scope]):
                         self.unchecked.add(channel.id)
                         change = self._change(channel, "window", window.start, window.messages)
                         yield from hand(channel, [change], place)
+        else:
+            # A refused message from a split can precede every published window.
+            # Its edit is visible in this history even after its anchor ages out.
+            for item in messages:
+                if item.thread is None and item.shown and item.edited is not None:
+                    self.unchecked.add(channel.id)
+                    change = self._change(channel, "window", item.ts, [self._rendered(item)])
+                    yield from hand(channel, [change], place)
         unread = {
             thread: sign for thread, sign in signs(messages).items() if thread not in known_threads
         }
@@ -659,6 +741,7 @@ class Slack(Connector[Settings, Scope]):
 
     def content(self, cursor):
         self._open(cursor)
+        self.split: set[str] = set()
         self.state.seen = self.note
         # A channel can disappear during the scan. Use one cursor format
         # throughout the run, even if the remaining count falls to 64.
@@ -733,13 +816,21 @@ class Slack(Connector[Settings, Scope]):
                 and self.known.get(change.root_id) == change.source_revision
             ):
                 return
-            if (
-                document_changes([change]).get_total_buffer_size() > self.context.limits.max_bytes
-                or document_changes([change]).num_rows > self.context.limits.max_rows
-            ) and isinstance(change, Upsert):
+            # A changed conversation may include removed messages. Mark
+            # its replacement so the writer retires it only on quarantine.
+            split = isinstance(change, Upsert) and change.root_id in self.split
+            if split:
+                self.split.remove(change.root_id)
+                change = replace(change, source_revision="split:" + change.source_revision)
+            encoded = document_changes([change])
+            if isinstance(change, Upsert) and (
+                encoded.get_total_buffer_size() > self.context.limits.max_bytes
+                or encoded.num_rows > self.context.limits.max_rows
+            ):
                 change = replace(
                     change,
-                    source_revision=hashlib.sha256(
+                    source_revision=("split:" if split else "")
+                    + hashlib.sha256(
                         ("envelope_bad:" + change.source_revision).encode()
                     ).hexdigest()
                     + ":quarantine",
@@ -747,7 +838,7 @@ class Slack(Connector[Settings, Scope]):
                     sections=(Section(text="\0"),),
                 )
                 bad.add(change.root_id)
-            encoded = document_changes([change])
+                encoded = document_changes([change])
             if encoded.get_total_buffer_size() > self.context.limits.max_bytes:
                 raise ValueError("slack_batch_limit")
             weight = batch_weight(encoded)
@@ -764,19 +855,9 @@ class Slack(Connector[Settings, Scope]):
             targets = (
                 self.migrations.get(change.root_id, set()) if isinstance(change, Delete) else set()
             )
-            if targets & bad:
-                return
-            # Keep a replacement and its delete together, in that order.
-            # If they cannot fit, defer deletion until the replacement's
-            # acknowledged envelope is available on the next pass.
-            if targets - acknowledged and (
-                not targets.issubset(pending)
-                or any(
-                    not isinstance(prepared := pending[key], Upsert) or quarantined(prepared)
-                    for key in targets
-                )
-                or over()
-            ):
+            # A pending replacement can still go into quarantine in the writer.
+            # Keep the window until a later read sees the replacement's revision.
+            if targets & bad or targets - acknowledged:
                 return
             if pending and over():
                 yield flush()
@@ -792,7 +873,9 @@ class Slack(Connector[Settings, Scope]):
                     self.cutoff is None or updated is None or updated >= render.date(self.cutoff)
                 ):
                     self.filled.add(identity)
-                self.known[change.root_id] = change.source_revision
+                self.known[change.root_id] = change.source_revision.removeprefix("split:")
+                if split:
+                    yield flush()
             else:
                 self.known.pop(change.root_id, None)
 

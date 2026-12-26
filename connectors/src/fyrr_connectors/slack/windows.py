@@ -113,25 +113,33 @@ def merged(spans):
     return result
 
 
-def build(messages, spans, prepare=lambda item: item):
+def build(messages, spans, prepare=lambda item: item, isolated=None):
     """The windows of `messages`, oldest first, each message as `prepare` returns it. A
     window keeps the start and the bounds that it has in `spans`."""
+    isolated = isolated or {}
     ordered = sorted(
-        (item for item in messages if item.eligible and item.thread is None),
+        (
+            item
+            for item in messages
+            if item.eligible and (item.thread is None or item.ts in isolated)
+        ),
         key=lambda item: item.ts,
     )
     ahead = deque(merged(spans))
     current: list[Message] = []
     used: set[int] = set()
     start, bytes_used = 0, 0
-    for item in map(prepare, ordered):
+    for message in ordered:
+        item = isolated.get(message.ts) or prepare(message)
+        # Each message leaving a mixed window can publish independently.
+        weight = UNIT + 1 if item.ts in isolated else size(item)
         last, begun = current[-1].ts if current else 0, 0
         while ahead and ahead[0][1] < item.ts:
             begun = ahead.popleft()[0]
         anchor = ahead[0][0] if ahead and ahead[0][0] <= item.ts else None
         if current and (
             item.ts - last > WINDOW_GAP_SECONDS * 1_000_000
-            or bytes_used + size(item) > UNIT
+            or bytes_used + weight > UNIT
             or max(begun, anchor or 0) > last  # Another span began in between.
         ):
             yield Window(start, tuple(current))
@@ -140,6 +148,6 @@ def build(messages, spans, prepare=lambda item: item):
             start = item.ts if anchor is None or anchor in used else anchor
             used.add(start)
         current.append(item)
-        bytes_used += size(item)
+        bytes_used += weight
     if current:
         yield Window(start, tuple(current))

@@ -249,6 +249,7 @@ writer_errors! {
     EmbeddingTimeout => ("embedding_timeout", false),
     EmbeddingProviderUnavailable => ("embedding_provider_unavailable", false),
     EmbeddingProviderRefused => ("embedding_provider_refused", false),
+    EmbeddingTextRefused => ("embedding_text_refused", false),
     EmbeddingResponseInvalid => ("embedding_response_invalid", false),
     EmbeddingModelMismatch => ("embedding_model_mismatch", false),
     EmbeddingBatchInvalid => ("embedding_batch_invalid", false),

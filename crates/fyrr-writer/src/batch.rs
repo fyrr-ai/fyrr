@@ -57,6 +57,8 @@ pub(crate) struct KindStats {
     pub oversized: u64,
     #[serde(default)]
     pub quarantined: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_text_refused: Option<u64>,
     pub permission_documents: u64,
     pub container_grants: u64,
     pub users: u64,

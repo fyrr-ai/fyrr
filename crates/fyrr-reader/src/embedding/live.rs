@@ -34,7 +34,7 @@ const CATALOG_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// provider failing.
 fn unanswered(status: u16) -> super::EmbeddingError {
     match status {
-        400 | 401 | 403 | 404 | 422 => EmbeddingProviderRefused,
+        400 | 401 | 403 | 404 | 413 | 422 => EmbeddingProviderRefused,
         _ => EmbeddingProviderUnavailable,
     }
 }
@@ -1008,6 +1008,9 @@ impl EmbeddingClient {
         }
         Err(last)
     }
+    #[cfg(feature = "writer-support")]
+    pub const MODEL_PROBE: &'static str = "fyrr model verification";
+
     /// Check the configured model against the provider's catalog, or with one
     /// probe embedding where it has none. The writer does this at startup and
     /// before its first document embedding; a query never does (see
@@ -1060,13 +1063,9 @@ impl EmbeddingClient {
             // embedding; the response's model, dimension and vector are checked.
             // The fixed input contains no document or query text.
             drop(_memory);
-            self.post_embeddings(
-                &["fyrr model verification"],
-                Role::Document,
-                stats,
-                deadline,
-            )
-            .await?;
+            self.post_embeddings(&[Self::MODEL_PROBE], Role::Document, stats, deadline)
+                .await?
+                .ok_or(EmbeddingProviderRefused)?;
             *verified = true;
             return Ok(());
         }
@@ -1092,6 +1091,19 @@ impl EmbeddingClient {
         role: Role,
         stats: &mut ProviderStats,
     ) -> Result<Vec<Vec<f32>>> {
+        self.try_embed(texts, role, stats)
+            .await?
+            .ok_or(EmbeddingProviderRefused)
+    }
+
+    /// A document POST refused with 400, 413 or 422 may fit as smaller inputs.
+    /// Only that response returns None. Verification and query errors stay final.
+    pub async fn try_embed(
+        &self,
+        texts: &[&str],
+        role: Role,
+        stats: &mut ProviderStats,
+    ) -> Result<Option<Vec<Vec<f32>>>> {
         let deadline = Instant::now() + self.config.timeout.as_duration();
         match tokio::time::timeout_at(deadline, self.embed_inner(texts, role, stats, deadline))
             .await
@@ -1106,9 +1118,9 @@ impl EmbeddingClient {
         role: Role,
         stats: &mut ProviderStats,
         deadline: Instant,
-    ) -> Result<Vec<Vec<f32>>> {
+    ) -> Result<Option<Vec<Vec<f32>>>> {
         if texts.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         let maximum_batch = match role {
             #[cfg(feature = "writer-support")]
@@ -1137,7 +1149,7 @@ impl EmbeddingClient {
         role: Role,
         stats: &mut ProviderStats,
         deadline: Instant,
-    ) -> Result<Vec<Vec<f32>>> {
+    ) -> Result<Option<Vec<Vec<f32>>>> {
         let prefix = self.role(role).prefix.as_deref().unwrap_or("");
         let request = EmbeddingRequest {
             model: &self.config.model,
@@ -1170,6 +1182,10 @@ impl EmbeddingClient {
             .send("embeddings", Some(&body), maximum, stats, deadline)
             .await?;
         drop(body);
+        #[cfg(feature = "writer-support")]
+        if role == Role::Document && matches!(status, 400 | 413 | 422) {
+            return Ok(None);
+        }
         // Another query may be waiting for only part of this shared batch.
         // Its subset can fit the provider's limit even though this POST did not.
         if status == 413 && role == Role::Query {
@@ -1206,7 +1222,8 @@ impl EmbeddingClient {
         vectors
             .into_iter()
             .map(|vector| vector.ok_or(EmbeddingResponseInvalid))
-            .collect()
+            .collect::<Result<_>>()
+            .map(Some)
     }
 }
 

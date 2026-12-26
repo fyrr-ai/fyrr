@@ -3553,6 +3553,21 @@ async fn identity_write_api_names_a_refusal_of_the_embedding_provider_on_storage
             .await,
         (424, json!({"error": "embedding_provider_refused"}))
     );
+    root.embedding
+        .insert_both("fyrr model verification", vector(0, 1024));
+    let limit = &root.embedding.state.max_input_bytes;
+    limit.store(32, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        writer
+            .post(
+                WRITE_KEY,
+                "dense-fixture",
+                &json!({"upserts": [{"id": "c", "text": "x".repeat(1024)}]})
+            )
+            .await,
+        (424, json!({"error": "embedding_text_refused"}))
+    );
+    limit.store(0, std::sync::atomic::Ordering::SeqCst);
     let mut reader = super::http_reader::Reader::start_http(&config, &root).await;
     let lexical = ask(&reader, json!({"query": "alpha", "limit": 2})).await;
     assert_eq!(lexical.0, 200, "{}", lexical.1);

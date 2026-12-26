@@ -322,6 +322,12 @@ should read it:
   damaged.
 - The object keys under `members/`, `grants/` and `directory/`.
 
+Before downgrading from v0.3.0, let the new writer publish pending batches.
+An older writer cannot read a batch with the quarantine reason
+`embedding_text_refused`. It reports `envelope=unreadable` and lists the source in
+[`blocked_sources`](blocked-sources.md#blocked-sources). Run the new writer to
+publish the batch and unblock the source.
+
 ### Refusal codes
 
 fyrr describes a namespace in *metadata files*: the serving head, manifests, policies,

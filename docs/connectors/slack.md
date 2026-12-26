@@ -80,8 +80,8 @@ a document's metadata when the connector reads that document again.
 A single message says little, so fyrr keeps related messages together:
 
 - **A conversation** is a run of messages outside threads, without a gap of more than 5
-  minutes and with up to 16 KiB of text. Once published, it keeps its bounds, unless an edit
-  makes it too long.
+  minutes and with up to 16 KiB of text. Once published, it keeps its bounds unless an edit
+  makes it too long or a message starts a thread.
 - **A thread** is its first message with all the replies.
 
 Every message has its author, its time and a link to it. Messages such as "joined the channel"
@@ -125,6 +125,24 @@ workspace.
 
 A message is *recent* when it belongs to the newest conversation of its channel, or came
 at most an hour before the last sync.
+
+When a published message gets its first reply, fyrr splits its conversation into individual
+messages (needs v0.3.0). The original message stays searchable until a sync sees the
+published thread, even if the embedding service refuses the reply. The writer replaces
+the conversation in place. If the conversation also changed and the replacement goes
+into quarantine, the writer removes the outdated conversation in the same commit.
+An interrupted split can resume even with `--full`. When the conversation contains an
+edit, the published parts keep its original start and end times in their source revisions.
+That lets fyrr retry a refused message on its own even if a deletion leaves a gap longer
+than five minutes. If a conversation was never published or a sync has removed its
+last published part after a deletion, a refused message groups with new messages until
+you edit it or the gap between messages exceeds five minutes.
+New messages and corrections in other conversations still group as
+usual. Before the oldest published conversation, the connector checks up to 10,000
+messages for edits.
+
+In a conversation that stays together, a refused edit keeps the last good version,
+including any messages deleted since then, until you edit that message again (needs v0.3.0).
 
 ### The first sync
 

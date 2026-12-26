@@ -1,0 +1,56 @@
+# A first reply moves a message to a thread. Keep the old window until
+# the writer acknowledges the thread, which can still go into quarantine.
+storage = ["local"]
+
+[fixture]
+documents = 2
+env = { FYRR_TEST_SLACK_TOKEN = "xoxp-synthetic-only" }
+
+[fixture.fake]
+script = "slack/fake_slack.py"
+source = """
+[[sources]]
+id = "slack"
+type = "slack"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+workspace_id = "T001"
+token = { env = "FYRR_TEST_SLACK_TOKEN" }
+api_endpoint = "{endpoint}"
+[sources.scope]
+include = ["*"]
+"""
+
+[[step]]
+name = "post a message"
+snapshot = false
+fake = [{ op = "post", args = { text = "fixture document 0", seconds = 1 } }]
+
+[[step]]
+name = "sync the window"
+run = ["writer", "sync", "slack", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "publish the window"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "post a first reply"
+snapshot = false
+fake = [{ op = "post", args = { text = "fixture document 1", thread = "1767225601.000000" } }]
+
+[[step]]
+name = "prepare the thread"
+run = ["writer", "sync", "slack", "--kind", "content"]
+snapshot = false
+
+[[expect]]
+match = '^prepare the thread \| report\[0\]: (.+)"deletes": 1(.+)"deletes": 1(.+) -> \1"deletes": 0\2"deletes": 0\3$'
+why = "only the delete of the original window waits for acknowledgment"
+
+[[expect]]
+match = '^prepare the thread \| (request GET ok dataset\.lance/_indices/\{uuid\}/page_data\.lance: 1 -> 0|requests by kind GET dataset\.lance: 13 -> 12)$'
+why = "preparing the thread alone does not look up the old window for deletion"
