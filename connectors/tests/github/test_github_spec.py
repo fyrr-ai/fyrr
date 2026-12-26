@@ -41,7 +41,8 @@ def timestamp(value):
     if not isinstance(value, str):
         return True
     if not re.fullmatch(
-        r"\d{4}-\d\d-\d\d[Tt]\d\d:[0-5]\d:[0-5]\d(?:\.\d+)?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)",
+        r"\d{4}-\d\d-\d\d[Tt](?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?"
+        r"(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)",
         value,
         re.ASCII,
     ):
@@ -160,6 +161,7 @@ def test_optional_fields(github, monkeypatch, subtests):
         {"extra": True},
         {"date": "2026-01-01 12:00:00Z"},
         {"date": "2026-02-30T12:00:00Z"},
+        {"date": "2026-01-01T24:00:00Z"},
         {"date": "2026-01-01T12:00:00+12:60"},
     ):
         with pytest.raises(ValidationError):
