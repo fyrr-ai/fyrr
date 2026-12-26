@@ -36,6 +36,13 @@ pub(crate) fn pools(threads: usize) -> Pools {
 }
 
 /// Whether this process currently has exactly one OS thread.
+#[cfg(target_os = "macos")]
+pub(crate) fn single_threaded() -> bool {
+    crate::worker::macos::info(std::process::id())
+        .is_some_and(|info| info.ptinfo.pti_threadnum == 1)
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn single_threaded() -> bool {
     let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
         return false;
@@ -76,7 +83,7 @@ pub(crate) fn apply(writer: &fyrr_core::config::WriterConfig) -> bool {
     }
     for (name, value) in target {
         // SAFETY: `single_threaded()` just confirmed this process has exactly
-        // one OS thread (`/proc/self/task` has one entry), so no other thread
+        // one OS thread, so no other thread
         // can read or write the process environment concurrently.
         unsafe { std::env::set_var(name, value) };
     }

@@ -241,7 +241,7 @@ no caller or group name.
 | `purge_window` | `1d` | How long old versions stay in use and in storage. Must exceed 1 hour. See [the purge window](#the-purge-window). |
 | `document_max_bytes` | `8MiB` | Larger documents are [quarantined](architecture.md#terms). See [document size](#document-size). |
 | `threads` | absent | At least 1: the CPU threads of each writer process. Absent, it uses every CPU. See [CPU threads](#cpu-threads). |
-| `worker_memory_max_bytes` | `2GiB` | Memory that one [provider](architecture.md#terms) worker may commit (`RLIMIT_DATA`). The Python host that it starts has the same limit of its own, so plan for twice the value. |
+| `worker_memory_max_bytes` | `2GiB` | Memory that one [provider](architecture.md#terms) worker may commit on Linux (`RLIMIT_DATA`). On [macOS](security.md#worker-limits-on-apple-silicon-needs-v030) the writer checks resident memory (needs v0.3.0). The Python host that it starts has the same limit of its own, so plan for twice the value. |
 | `credentials` | `{}` | Maps the environment reference of a provider to the name of a [stored credential](cli.md#store-a-credential). |
 
 ### The purge window

@@ -58,11 +58,11 @@ pub(super) const MIN_PYTHON: (u32, u32) = (3, 11);
 /// 2. exit with [`EXIT_OLD_PYTHON`] when the interpreter is older than
 ///    `minimum`, before any other import, so that an old interpreter says why
 ///    instead of failing on an option or a module it lacks. `posix`, the
-///    module behind `os`, is built into the interpreter on Linux, so nothing
+///    module behind `os`, is built into the interpreter, so nothing
 ///    from the path or the environment is imported before the next step;
 /// 3. move the socket (stdin) to a non-inheritable descriptor, point stdin at
 ///    `/dev/null` and close every other inheritable descriptor above stderr,
-///    found in `/proc/self/fd` with no numeric ceiling. Descriptors the
+///    found in `/proc/self/fd` or `/dev/fd` on macOS. Descriptors the
 ///    interpreter opened itself are not inheritable and stay, so objects that
 ///    own them keep working. A hook closes the socket in every process forked
 ///    from here on, so a fork by site code has already let go of it; the
@@ -83,12 +83,12 @@ if sys.version_info < ({major}, {minor}):
     sys.exit({EXIT_OLD_PYTHON})
 import posix
 try:
-    fd = posix.dup(0)
+    fd = posix.dup(0)  # Non-inheritable, including on Darwin.
     null = posix.open('/dev/null', posix.O_RDWR)
     posix.dup2(null, 0)
     if null != 0:
         posix.close(null)
-    names = posix.listdir('/proc/self/fd')
+    names = posix.listdir('/dev/fd' if sys.platform == 'darwin' else '/proc/self/fd')
 except OSError:
     sys.exit({EXIT_DETACH})
 def leave():
@@ -107,8 +107,10 @@ for name in names:
         try:
             if posix.get_inheritable(number):
                 posix.close(number)
-        except OSError:
-            pass
+        except OSError as error:
+            # listdir can include its own already closed directory fd.
+            if sys.platform == 'darwin' and error.errno != {bad_fd}:
+                sys.exit({EXIT_DETACH})
 import site
 site.main()
 import importlib.util
@@ -123,7 +125,8 @@ try:
 except ImportError:
     sys.exit({EXIT_NO_HOST})
 sys.exit(host.main(fd))
-"#
+"#,
+        bad_fd = libc::EBADF,
     );
     ["-S".to_owned(), "-c".to_owned(), source]
 }
@@ -907,9 +910,12 @@ os._exit(0)
             .parse()
             .unwrap();
         let _ = std::fs::remove_file(&pid_file);
-        assert!(std::path::Path::new(&format!("/proc/{desc_pid}/stat")).exists());
+        assert!(crate::worker::proc_starttime(desc_pid).is_some());
         drop(host);
         let deadline = Instant::now() + Duration::from_secs(2);
+        #[cfg(target_os = "macos")]
+        let alive = || crate::worker::proc_starttime(desc_pid).is_some();
+        #[cfg(target_os = "linux")]
         let alive = || {
             std::fs::read_to_string(format!("/proc/{desc_pid}/stat"))
                 .ok()

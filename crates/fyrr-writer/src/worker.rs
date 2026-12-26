@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -15,10 +17,18 @@ use std::time::{Duration, Instant};
 use fyrr_core::connector::SyncKind;
 use rustix::process::{
     Pid, Resource, Rlimit, Signal, WaitOptions, getpgrp, getpid, getppid,
-    kill_current_process_group, kill_process, kill_process_group, set_child_subreaper,
-    set_parent_process_death_signal, setrlimit, waitpid,
+    kill_current_process_group, kill_process, kill_process_group, setrlimit, waitpid,
 };
+#[cfg(target_os = "linux")]
+use rustix::process::{set_child_subreaper, set_parent_process_death_signal};
 use serde::{Deserialize, Serialize};
+
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::follow_supervisor;
+#[cfg(target_os = "macos")]
+use macos::{direct_children_of, proc_stat, signal_verified};
 
 pub(crate) const POLL: Duration = Duration::from_millis(20);
 pub(crate) const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(120);
@@ -210,6 +220,8 @@ fn detach_result_channel() -> io::Result<()> {
     if rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::Socket {
         let fd = rustix::io::fcntl_dupfd_cloexec(stdin, 3)?;
         let stream = UnixStream::from(fd);
+        #[cfg(target_os = "macos")]
+        rustix::net::sockopt::set_socket_nosigpipe(&stream, true)?;
         *RESULT_CHANNEL
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(stream);
@@ -219,9 +231,9 @@ fn detach_result_channel() -> io::Result<()> {
 
 /// Single-threaded worker process setup: detaches the private result channel
 /// onto a close-on-exec descriptor, redirects stdio to `/dev/null`, applies
-/// memory/core limits, installs subreaper for detached provider children, and
-/// arms parent-death termination immediately so a worker cannot hang orphaned
-/// while reading configuration.
+/// the core limit and checks the parent. Linux also sets the data limit,
+/// installs the subreaper and arms parent-death termination before reading
+/// configuration. On Darwin the supervisor monitors resident memory.
 ///
 /// Spawns no threads so the caller can apply `writer.threads` before calling
 /// [`follow_supervisor`].
@@ -234,10 +246,12 @@ pub(crate) fn initialize_process() -> io::Result<WorkerCleanup> {
     rustix::stdio::dup2_stdin(&null)?;
     rustix::stdio::dup2_stdout(&null)?;
     rustix::stdio::dup2_stderr(&null)?;
+    #[cfg(target_os = "linux")]
     let memory = std::env::var("FYRR_WORKER_MEMORY")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_MEMORY);
+    #[cfg(target_os = "linux")]
     setrlimit(
         Resource::Data,
         Rlimit {
@@ -252,13 +266,17 @@ pub(crate) fn initialize_process() -> io::Result<WorkerCleanup> {
             maximum: Some(0),
         },
     )?;
+    #[cfg(target_os = "linux")]
     set_child_subreaper(Some(Pid::INIT))?;
     if let Some(supervisor) = supervisor_pid() {
         // Unblock SIGTERM before arming parent-death signal so a launcher that
         // started the supervisor with SIGTERM blocked cannot keep parent-death
         // pending while the worker loads configuration.
-        unblock_terminate();
-        set_parent_process_death_signal(Some(Signal::TERM))?;
+        #[cfg(target_os = "linux")]
+        {
+            unblock_terminate();
+            set_parent_process_death_signal(Some(Signal::TERM))?;
+        }
         if getppid() != Some(supervisor) {
             end_worker_group();
         }
@@ -274,6 +292,7 @@ pub(crate) fn initialize_process() -> io::Result<WorkerCleanup> {
 /// supervisor spawns and reaps its workers on one thread. The supervisor's PID
 /// is in `FYRR_WORKER_RESULT` (`fyrr-worker-<pid>-0`); a worker started
 /// any other way is left alone.
+#[cfg(target_os = "linux")]
 pub(crate) fn follow_supervisor() -> io::Result<()> {
     let Some(supervisor) = supervisor_pid() else {
         return Ok(());
@@ -303,6 +322,7 @@ pub(crate) fn follow_supervisor() -> io::Result<()> {
 /// Lets the calling thread take `SIGTERM`; other threads keep their mask. A
 /// signal that arrived while it was blocked is delivered now.
 #[allow(unsafe_code)]
+#[cfg(target_os = "linux")]
 fn unblock_terminate() {
     // SAFETY: `set` is initialized by `sigemptyset` before `sigaddset` and
     // `pthread_sigmask` read it, and `pthread_sigmask` changes only this
@@ -317,6 +337,7 @@ fn unblock_terminate() {
 }
 
 /// `(ppid, pgrp, starttime)` from `/proc/<pid>/stat`, or `None` if gone.
+#[cfg(target_os = "linux")]
 fn proc_stat(pid: u32) -> Option<(u32, u32, u64)> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let mut fields = stat.rsplit_once(") ")?.1.split_whitespace();
@@ -326,7 +347,7 @@ fn proc_stat(pid: u32) -> Option<(u32, u32, u64)> {
     Some((ppid, pgrp, starttime))
 }
 
-/// Start time of `pid` from `/proc/<pid>/stat`, or `None` if gone.
+/// Start time of `pid`, or `None` if gone.
 pub(crate) fn proc_starttime(pid: u32) -> Option<u64> {
     proc_stat(pid).map(|(_, _, start)| start)
 }
@@ -335,6 +356,7 @@ pub(crate) fn proc_starttime(pid: u32) -> Option<u64> {
 /// Linux `pidfd` pinned *before* verifying `starttime` so PID reuse cannot
 /// redirect the signal to an unrelated process.
 #[allow(unsafe_code)]
+#[cfg(target_os = "linux")]
 fn signal_verified(pid: u32, expected_start: u64, signal: libc::c_int) {
     let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
         return;
@@ -392,6 +414,7 @@ fn child_exited_unreaped(pid: u32) -> io::Result<bool> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn direct_children_of(pid: u32, deadline: Option<Instant>) -> Vec<u32> {
     if deadline.is_some_and(|d| Instant::now() >= d) {
         return Vec::new();
@@ -505,6 +528,7 @@ pub(crate) fn extend_descendants_verified(
 /// namespaces, a direct `setsid` child spawned and orphaned via worker
 /// `SIGKILL` before any `poll()` observes it is an inherent Linux trade-off
 /// accepted so unrelated supervisor children are never killed.
+#[cfg(target_os = "linux")]
 fn extend_children_in_pgrp(
     collected: &mut BTreeMap<u32, u64>,
     supervisor_pid: u32,
@@ -530,7 +554,7 @@ fn extend_children_in_pgrp(
     }
 }
 
-/// Sends `SIGKILL` (via verified `pidfd`) to every recorded `(pid, starttime)`
+/// Sends `SIGKILL` after verifying process identity to every recorded `(pid, starttime)`
 /// descendant, collecting any newly spawned verified grandchildren first in a
 /// single visited pass bounded by `deadline`.
 pub(crate) fn kill_verified_descendants(
@@ -628,7 +652,10 @@ impl Progress {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(stream) = guard.as_ref() {
-            let _ = send(stream, bytes, SendFlags::DONTWAIT | SendFlags::NOSIGNAL);
+            let flags = SendFlags::DONTWAIT;
+            #[cfg(target_os = "linux")]
+            let flags = flags | SendFlags::NOSIGNAL;
+            let _ = send(stream, bytes, flags);
         }
     }
 }
@@ -694,6 +721,8 @@ impl Outcome {
 #[derive(Debug)]
 pub(crate) struct Running {
     child: Child,
+    #[cfg(target_os = "macos")]
+    memory: u64,
     child_start: Option<u64>,
     descendants: BTreeMap<u32, u64>,
     stream: UnixStream,
@@ -713,6 +742,7 @@ pub(crate) struct Running {
 
 impl Running {
     pub(crate) fn spawn_with_memory(job: &Job, timeout: Duration, memory: u64) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
         set_child_subreaper(Some(Pid::INIT))?;
         let (stream, child_end) = UnixStream::pair()?;
         stream.set_nonblocking(true)?;
@@ -734,6 +764,8 @@ impl Running {
         let kill_at = deadline - timeout.min(POLL * 5);
         Ok(Self {
             child,
+            #[cfg(target_os = "macos")]
+            memory,
             child_start,
             descendants: BTreeMap::new(),
             stream,
@@ -825,6 +857,11 @@ impl Running {
         if !self.reaped && child_exited_unreaped(self.child.id())? {
             return Ok(Some(self.finish_exited()?));
         }
+        #[cfg(target_os = "macos")]
+        if macos::over_limit(self.child.id(), &self.descendants, self.memory) {
+            self.cleanup()?;
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
         if Instant::now() >= self.kill_at {
             return Ok(Some(self.handle_deadline()?));
         }
@@ -897,6 +934,9 @@ impl Running {
                 self.child_start,
                 Some(self.deadline),
             );
+            #[cfg(target_os = "macos")]
+            macos::extend_group(&mut self.descendants, worker_pid, self.deadline);
+            #[cfg(target_os = "linux")]
             extend_children_in_pgrp(
                 &mut self.descendants,
                 std::process::id(),
@@ -921,6 +961,7 @@ impl Running {
     /// exited worker, reaps the worker itself to obtain its exit status, and
     /// reaps verified descendants within `self.deadline`.
     fn cleanup_and_reap(&mut self) -> io::Result<ExitStatus> {
+        #[cfg(target_os = "linux")]
         let worker_pid = self.child.id();
         self.freeze_descendants();
         // Kill the process group while the leader PID is still unreaped so it
@@ -953,6 +994,7 @@ impl Running {
         };
         // Re-scan once for any group member reparented to this subreaper right
         // as the worker died.
+        #[cfg(target_os = "linux")]
         extend_children_in_pgrp(
             &mut self.descendants,
             std::process::id(),
@@ -998,16 +1040,18 @@ impl Running {
 
     /// Freezes and collects the worker's own descendant tree (including
     /// `setsid`-detached children and reparented group members), kills them and
-    /// the worker's process group using verified pidfds, and reaps only the
+    /// the worker's process group, and reaps only the
     /// worker and its own verified descendants — never unrelated children of
     /// this process.
     fn cleanup(&mut self) -> io::Result<()> {
         if self.cleaned {
             return Ok(());
         }
+        #[cfg(target_os = "linux")]
         let worker_pid = self.child.id();
         self.stop_and_freeze();
         self.kill_group();
+        #[cfg(target_os = "linux")]
         extend_children_in_pgrp(
             &mut self.descendants,
             std::process::id(),
@@ -1062,6 +1106,7 @@ mod tests {
 
     #[test]
     fn private_result_pair_delivers_report_and_drops_oversized_with_detached_cleanup() {
+        #[cfg(target_os = "linux")]
         set_child_subreaper(Some(Pid::INIT)).unwrap();
         let python = crate::repo().join("connectors/.venv/bin/python");
         assert!(python.exists(), "run scripts/doctor");
@@ -1081,6 +1126,8 @@ mod tests {
         drop(cmd);
         let child_start = proc_starttime(child.id());
         let running = Running {
+            #[cfg(target_os = "macos")]
+            memory: DEFAULT_MEMORY,
             child,
             child_start,
             descendants: BTreeMap::new(),
@@ -1132,6 +1179,8 @@ time.sleep(60)
         drop(cmd);
         let child_start = proc_starttime(child.id());
         let running = Running {
+            #[cfg(target_os = "macos")]
+            memory: DEFAULT_MEMORY,
             child,
             child_start,
             descendants: BTreeMap::new(),
@@ -1165,6 +1214,7 @@ time.sleep(60)
 
     #[test]
     fn cleanup_kills_surviving_descendants_after_worker_dies_abnormally() {
+        #[cfg(target_os = "linux")]
         set_child_subreaper(Some(Pid::INIT)).unwrap();
         let python = crate::repo().join("connectors/.venv/bin/python");
         assert!(python.exists(), "run scripts/doctor");
@@ -1240,6 +1290,8 @@ os.kill(os.getpid(), signal.SIGKILL)
             drop(cmd);
             let child_start = proc_starttime(child.id());
             let mut running = Running {
+                #[cfg(target_os = "macos")]
+                memory: DEFAULT_MEMORY,
                 child,
                 child_start,
                 descendants: BTreeMap::new(),
@@ -1327,6 +1379,8 @@ os.kill(os.getpid(), signal.SIGKILL)
         let mut innocent_detached = innocent_detached_cmd.spawn().unwrap();
 
         let mut running = Running {
+            #[cfg(target_os = "macos")]
+            memory: DEFAULT_MEMORY,
             child: worker_child,
             child_start,
             descendants: BTreeMap::new(),
@@ -1378,7 +1432,7 @@ os.kill(os.getpid(), signal.SIGKILL)
         stream.set_nonblocking(true).unwrap();
         child_end.write_all(b"{\"ok\":true}").unwrap();
         drop(child_end);
-        let worker_child = Command::new("/bin/true")
+        let worker_child = Command::new("true")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1392,6 +1446,8 @@ os.kill(os.getpid(), signal.SIGKILL)
             std::thread::sleep(Duration::from_millis(1));
         }
         let mut running = Running {
+            #[cfg(target_os = "macos")]
+            memory: DEFAULT_MEMORY,
             child: worker_child,
             child_start,
             descendants: BTreeMap::new(),

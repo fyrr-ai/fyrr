@@ -1,4 +1,4 @@
-name: macOS reader trial
+name: macOS on Apple silicon
 
 on:
   pull_request:
@@ -11,6 +11,8 @@ on:
       - "crates/fyrr-storage/**"
       - "crates/fyrr-reader/**"
       - "crates/fyrr/**"
+      - "crates/fyrr-writer/**"
+      - "connectors/**"
   workflow_dispatch:
 
 permissions:
@@ -21,7 +23,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  reader:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [reader-only, full]
     runs-on: macos-15
     timeout-minutes: 120
     env:
@@ -38,11 +44,15 @@ jobs:
           rustc -vV | tee "$RUNNER_TEMP/rustc"
           grep -Fx 'host: aarch64-apple-darwin' "$RUNNER_TEMP/rustc"
           sysctl hw.memsize
+          # Local storage refuses symlink ancestors, including /var on macOS.
+          echo "TMPDIR=$(cd "$RUNNER_TEMP" && pwd -P)" >> "$GITHUB_ENV"
 
-      - name: Measure the reader build and link
+      - name: Measure the build and link
         shell: bash
         run: |
-          /usr/bin/time -l cargo build --locked -p fyrr --no-default-features 2>&1 |
+          args=()
+          if [[ "${{ matrix.build }}" == reader-only ]]; then args+=(--no-default-features); fi
+          /usr/bin/time -l cargo build --locked -p fyrr "${args[@]}" 2>&1 |
             tee "$RUNNER_TEMP/build.log"
 
       - name: Record elapsed time and peak resident memory
@@ -52,21 +62,52 @@ jobs:
                /maximum resident set size/ {print "- Maximum RSS (bytes)", $1; rss=1}
                END {exit !(elapsed && rss)}' "$RUNNER_TEMP/build.log" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Run the arm64 reader and check dynamic libraries
+      - name: Run the arm64 binary and check dynamic libraries
         shell: bash
         run: |
           lipo target/debug/fyrr -verify_arch arm64
-          target/debug/fyrr --version | grep -F '(reader-only build)'
+          target/debug/fyrr --version | grep -F '(${{ matrix.build }} build)'
           otool -L target/debug/fyrr | tee "$RUNNER_TEMP/libraries"
           if grep -qi python "$RUNNER_TEMP/libraries"; then
-            echo "::error::Reader links Python"
+            echo "::error::fyrr links Python"
             exit 1
           fi
 
       - name: Run unit and local storage tests without the writer
+        if: matrix.build == 'reader-only'
         run: |
-          # Local storage refuses symlink ancestors, including /var on macOS.
-          TMPDIR="$(cd "$RUNNER_TEMP" && pwd -P)"
-          export TMPDIR
           cargo test --locked --no-default-features -p fyrr-storage -p fyrr-reader --lib -- --test-threads=1
           cargo test --locked --no-default-features -p fyrr --test integration
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: matrix.build == 'full'
+
+      - name: Prepare the provider host and verify local account permissions
+        if: matrix.build == 'full'
+        working-directory: connectors
+        run: |
+          uv sync --locked --all-extras
+          uv run --locked --all-extras pytest tests/test_local_files.py -k kernel_read
+
+      - name: Run writer storage and process containment tests
+        if: matrix.build == 'full'
+        run: |
+          cargo test --locked --workspace --lib -- --test-threads=1 local:: worker::tests:: \
+            threads::tests:: scratch::tests:: directory_pull::tests::status_ host_drop_kills_descendants
+          cargo test --locked -p fyrr --test integration -- --test-threads=1 \
+            worker_groups_are_cleaned_on_every_exit_path a_worker_group_ends_with_its_supervisor \
+            a_worker_of_a_dead_supervisor_ends_at_once
+
+      - name: Publish and query local namespaces
+        if: matrix.build == 'full'
+        env:
+          FYRR_TEST_BACKEND: local
+          FYRR_TEST_LOCAL_SECRET: fyrr-local-test-secret
+          FYRR_TEST_SECRET: fyrr-local-test-secret
+          FYRR_TEST_S3_ENDPOINT: local-storage
+        run: |
+          FYRR_TEST_ENCRYPTION_KEY="$(printf fyrr-local-test | shasum -a 256 | cut -c1-64)"
+          export FYRR_TEST_ENCRYPTION_KEY
+          cargo test --locked -p fyrr --test integration -- --ignored --test-threads=1 \
+            dense_path_and_namespace_contracts_on_local_storage tools_vectorless_publication_on_storage \
+            local_storage_reaps_abandoned_uploads_but_protects_live_staging

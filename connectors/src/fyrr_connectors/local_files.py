@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
@@ -60,7 +61,7 @@ class LocalProfile(ConfigModel):
 
 
 class LocalFilesSettings(ConfigModel):
-    """Local file metadata, Markdown sections and Linux access profiles."""
+    """Local file metadata, Markdown sections and local access profiles."""
 
     metadata: bool = setting(
         description="Index the file name and populate title and updated_at",
@@ -873,7 +874,7 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
         settings = self.context.settings
         if not settings.profiles:
             return {}
-        if not sys.platform.startswith("linux"):
+        if sys.platform != "darwin" and not sys.platform.startswith("linux"):
             raise ValueError("local_permissions_require_linux")
         import fcntl
         import pwd
@@ -935,18 +936,35 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
             # without site, inherited environment or writer descriptors and
             # gets paths through stdin. Never send the expected revisions.
             try:
-                # Limit stdout before switching users. A probe writes at most
-                # one hex SHA-256 digest and a newline per file.
+                # One hex SHA-256 digest and a newline per file. On Darwin,
+                # cap the anonymous file before the isolated probe runs.
                 size = 65 * len(files)
-                fd = os.memfd_create("local-probe", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
-                with os.fdopen(fd, "w+b", buffering=0) as output:
-                    os.ftruncate(fd, size)
-                    # Some standalone Python builds omit these Linux UAPI constants.
-                    fcntl.fcntl(
-                        fd, getattr(fcntl, "F_ADD_SEALS", 1033), getattr(fcntl, "F_SEAL_GROW", 4)
+                with (
+                    tempfile.TemporaryFile(buffering=0)
+                    if sys.platform == "darwin"
+                    else os.fdopen(
+                        os.memfd_create("local-probe", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING),
+                        "w+b",
+                        buffering=0,
                     )
+                ) as output:
+                    fd = output.fileno()
+                    script = code
+                    if sys.platform == "darwin":
+                        script = (
+                            "import resource\n"
+                            f"resource.setrlimit(resource.RLIMIT_FSIZE, ({size}, {size}))\n" + code
+                        )
+                    else:
+                        os.ftruncate(fd, size)
+                        # Some standalone Python builds omit these Linux UAPI constants.
+                        fcntl.fcntl(
+                            fd,
+                            getattr(fcntl, "F_ADD_SEALS", 1033),
+                            getattr(fcntl, "F_SEAL_GROW", 4),
+                        )
                     probe = subprocess.run(
-                        [sys.executable, "-I", "-S", "-c", code],
+                        [sys.executable, "-I", "-S", "-c", script],
                         user=profile.uid if switch else None,
                         group=account.pw_gid if switch else None,
                         extra_groups=groups if switch else None,

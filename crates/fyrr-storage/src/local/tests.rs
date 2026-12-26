@@ -8,6 +8,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command};
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
+const DESCRIPTORS: &str = "/dev/fd";
+#[cfg(target_os = "linux")]
+const DESCRIPTORS: &str = "/proc/self/fd";
+
 const CHILD: &str = "local::tests::local_store_child_process";
 
 /// The pause, hold or sync record of `point`, under the stage names the
@@ -376,7 +381,7 @@ fn local_store_child_process() {
         let store = store.cleanup_batch();
         // Room for the descriptors a batch holds, the chain of one delete and a
         // few more; not for a second chain opened while all of them are held.
-        let open = std::fs::read_dir("/proc/self/fd").unwrap().count() as u64;
+        let open = std::fs::read_dir(DESCRIPTORS).unwrap().count() as u64;
         let mut limit = getrlimit(Resource::Nofile);
         limit.current = Some(open + CLEANUP_DIRECTORIES as u64 + 9);
         setrlimit(Resource::Nofile, limit).unwrap();
@@ -1884,7 +1889,7 @@ async fn cleanup_batch_holds_few_directories_and_removes_the_emptied_ones() {
         std::fs::create_dir_all(dataset.join(segment)).unwrap();
         std::fs::write(dataset.join(segment).join("part.idx"), b"retired").unwrap();
     }
-    let descriptors = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+    let descriptors = || std::fs::read_dir(DESCRIPTORS).unwrap().count();
     let before = descriptors();
     for segment in &segments {
         let file = at(

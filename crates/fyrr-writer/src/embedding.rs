@@ -970,10 +970,7 @@ fn temp_file_is_stale(name: &str, metadata: &fs::Metadata, current_scope: Option
     {
         // Same host boot and PID namespace: reap only when the owning PID is
         // confirmed gone so a live peer's temp file is never deleted.
-        return matches!(
-            fs::symlink_metadata(format!("/proc/{pid}")),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound
-        );
+        return crate::scratch::process_gone(pid);
     }
     // Foreign scope, unscoped, or legacy `.pid-key` name: never trust local
     // `/proc/<pid>` across PID namespaces; reap only after `STALE_TEMP_AGE`.

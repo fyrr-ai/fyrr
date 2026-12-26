@@ -8,7 +8,7 @@
 > - **Leaves out** symlinks inside the directories.
 > - **Needs** no credential and no extra. The writer must be able to read the directories.
 > - **Rights with `sync`** come from the file system, for
->   [the Linux accounts you list](#synchronized-access).
+>   [the local accounts you list](#synchronized-access).
 
 To search your own notes with a local embedding model, follow
 [Local cache with Docker Compose](../local-cache.md).
@@ -177,7 +177,9 @@ text. For a scan, add a text layer with OCR, then sync and commit again.
 
 With `sync`, the operating system decides. For each account that you list, the connector
 starts a separate process that opens every file as that account. The rights of directories
-and files, with ACLs, apply as they are. This works on Linux only.
+and files, with ACLs, apply as they are. This works on Linux and on macOS (needs v0.3.0).
+On macOS use the physical path, such as `/private/tmp` for `/tmp`. The process refuses
+symlinks in any part of the path.
 
 1. The writer must be able to act as the accounts. A writer without root rights can check
    only its own.

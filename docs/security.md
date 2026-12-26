@@ -294,7 +294,7 @@ writer's user and can read whatever that user can read.
 - **Limits.** The worker and the Python process each have the memory limit
   `writer.worker_memory_max_bytes`. They write no core dumps, and inherit no stdin, stdout or
   stderr.
-- **Timeout.** It kills the Python process and everything that this started.
+- **Timeout.** The writer stops the worker group and its tracked descendants.
 - **A failure stays with its source.** This holds for a crash or a lack of memory
   (`the provider failed`), for a hang, and for data that fyrr refuses.
 - **Data is checked before it is used.** The length of every message is limited before fyrr
@@ -307,6 +307,21 @@ writer's user and can read whatever that user can read.
 - **The end of a run.** The connector's generator is closed, so that its `finally` blocks
   run. The process is killed five seconds later, or at once when the conversation with it
   is out of step.
+
+### Worker limits on Apple silicon (needs v0.3.0)
+
+On Linux the kernel limits each process with `RLIMIT_DATA`. On macOS the writer samples
+resident memory per process while it polls the worker. If the worker, Python host or an
+observed child exceeds the limit, the writer stops the whole group. Memory can exceed
+the limit between samples. A short spike can go undetected.
+
+The writer also stops the group on a crash or timeout. It tracks descendants with
+`libproc` and checks their start times before sending signals. Keep helpers in the
+worker group. macOS has no Linux subreaper to adopt orphans and no `pidfd` to pin a
+detached process while signaling it. A helper that starts a new session and loses its
+parent before the first observation can escape cleanup. The system reaps orphans.
+After configuration, the worker checks for a lost supervisor by polling its parent
+instead of receiving a Linux parent-death signal.
 
 ### Which variables a connector sees
 
