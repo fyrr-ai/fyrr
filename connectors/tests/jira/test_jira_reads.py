@@ -15,6 +15,7 @@ import pytest
 
 from fyrr_connectors.arrow import rows_to_json
 from fyrr_connectors.jira.client import ApiError
+from fyrr_connectors.jira.feeds import Cursor
 
 GOLDEN = Path(__file__).parent / "golden/readers.json"
 
@@ -125,7 +126,8 @@ def test_jira_a_run_reads_each_project_and_catalog_once(jira, jira_index):
         assert counts["/group/bulk"] == 4
     _, listing = _run(jira, jira_index, "reconcile")
     assert listing["/issue/N"] == 100
-    assert listing["/project/N"] == 3
+    assert listing["/project/N"] == 2
+    assert listing["/project/N/permissionscheme"] == 1
     assert listing["/search/jql"] == 4
 
 
@@ -135,6 +137,31 @@ def _issues_read(jira, jira_index, kind, cursor):
     batches = list(jira_index.run(kind, cursor))
     reads = {path.split("/")[2] for _, path, _ in jira.requests if path.startswith("/issue/")}
     return {int(identity) for identity in reads}, batches[-1].cursor
+
+
+@pytest.mark.parametrize("mode", ["fixed", "sync"])
+def test_jira_large_jql_selection_keeps_incremental_reads(jira, jira_index, mode):
+    jira_index.mode = mode
+    jira_index.scope = {"jql": "status != Closed"}
+    for identity in range(101, 109):
+        jira.issue(identity)
+    jira.clock += 901
+    jira_index.sync()
+    body = json.loads(jira_index.cursor)
+    if mode == "fixed":
+        assert "projects" not in body
+    state = Cursor.decode(jira_index.cursor, body["scope"][2:])
+    if mode == "sync":
+        state.projects = dict.fromkeys(range(2, 20002), "team_managed")
+        state.projects[1] = ""
+    cursor = state.encode()
+    for _ in range(2):
+        jira.clock += 901
+        read, cursor = _issues_read(jira, jira_index, "content", cursor)
+        assert len(read) == 1
+        assert json.loads(cursor)["full"] == state.full
+        if mode == "sync":
+            assert json.loads(cursor)["skipped_projects"]["team_managed"] == 20000
 
 
 @pytest.mark.parametrize("kind", ["content", "permissions", "members"])
@@ -278,7 +305,9 @@ def test_jira_an_application_role_that_moves_during_a_run_hands_over_nothing(jir
         next(jira_index.run("permissions"))
 
 
-def test_jira_a_listing_drops_a_project_archived_during_a_pass(jira, jira_index):
+@pytest.mark.parametrize("mode", ["fixed", "sync"])
+def test_jira_a_listing_drops_a_project_archived_during_a_pass(jira, jira_index, mode):
+    jira_index.mode = mode
     jira_index.scope = {"projects": [1, 2]}
     _two_projects(jira)
     jira.after(_get("/issue/201"), lambda: jira.projects[2].update(archived=True))

@@ -1,5 +1,7 @@
 """Complete member snapshots, identity evidence and bounded policies."""
 
+import json
+
 import pytest
 
 from fyrr_connectors.connector import EmailVerification
@@ -100,15 +102,77 @@ def test_jira_incomplete_acl_reads_yield_nothing(jira, jira_index, path):
         next(iterator)
 
 
-def test_jira_company_managed_only_sync_fixed_accepts_other_project_types(jira, jira_index):
+@pytest.mark.parametrize(
+    ("attrs", "reason"),
+    [({"simplified": True}, "team_managed"), ({"projectTypeKey": "service_desk"}, "service")],
+)
+def test_jira_sync_skips_a_changed_project_but_fixed_keeps_it(jira, jira_index, attrs, reason):
+    jira_index.mode = "sync"
     jira.issue(101)
-    for attrs in ({"simplified": True}, {"projectTypeKey": "service_desk"}):
-        jira.projects[1].update(attrs)
-        jira_index.mode = "sync"
-        with pytest.raises(ValueError, match="company_managed_only"):
-            list(jira_index.run("permissions"))
-        jira_index.mode = "fixed"
-        jira_index.sync()
+    jira_index.sync()
+    jira.projects[1].update(attrs)
+    batch = next(jira_index.run("permissions"))
+    skipped = json.loads(batch.cursor)["skipped_projects"]
+    assert skipped[reason] == 1 and skipped["configuration_error"]
+    assert not batch.container_grants[0].readers
+    assert not batch.documents[0].readers and not batch.documents[0].containers
+    assert not jira_index.listing()
+    jira_index.mode = "fixed"
+    assert jira_index.listing() == set(jira_index.published)
+
+
+def test_jira_jql_skips_projects_only_after_a_successful_read(jira, jira_index):
+    jira_index.mode = "sync"
+    jira_index.scope = {"jql": "status != Closed"}
+    jira.project(2, simplified=True)
+    jira.project(3)
+    jira.browse(3, {"type": "anyone"})
+    jira.issue(101)
+    jira.issue(102, project=2)
+    jira.issue(103, project=2)
+    jira.issue(104, project=3)
+    jira.fail("/project/1", 503, times=6)
+    with pytest.raises(ApiError):
+        next(jira_index.run("permissions"))
+    assert list(jira_index.sync()) == [f"jira:{jira.cloud}:issue:101"]
+    assert jira_index.listing() == set(jira_index.published)
+    cursors = dict.fromkeys(("content", "permissions", "members"))
+    for step in range(5):
+        if step == 3:
+            jira.projects[1]["simplified"] = True
+        for kind, cursor in cursors.items():
+            batch = list(jira_index.run(kind, cursor))[-1]
+            cursors[kind] = batch.cursor
+            assert json.loads(batch.cursor)["skipped_projects"] == {
+                "team_managed": 1 + (step >= 3),
+                "service": 0,
+                "public_browse": 1,
+                "configuration_error": step >= 3,
+            }
+        jira.clock += 901
+
+
+@pytest.mark.parametrize("kind", ["permissions", "members", "content"])
+def test_jira_skipped_scope_counts_only_current_projects(jira, jira_index, kind):
+    jira_index.mode = "sync"
+    jira.issue(101)
+    jira.issue(303)
+    jira_index.sync()
+    jira.project(2, simplified=True)
+    jira.issue(304, project=2, labels=["production"])
+    if kind == "content":
+        jira.project(9)
+        jira.browse(9, {"type": "public"})
+        jira_index.scope = {"projects": [2, 9], "labels": ["production"]}
+    else:
+        jira_index.scope = {"jql": "project = 2"}
+    batch = list(jira_index.run(kind))[-1]
+    skipped = json.loads(batch.cursor)["skipped_projects"]
+    assert skipped["public_browse"] == int(kind == "content")
+    assert skipped["team_managed"] == 1 and skipped["configuration_error"]
+    if kind == "permissions":
+        revoked = {d.root_id for d in batch.documents if not d.readers and not d.containers}
+        assert jira_index.published.keys() <= revoked
 
 
 def test_jira_fixed_all_kinds_make_no_acl_reads(jira, jira_index):

@@ -57,6 +57,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - HTTP readers now allow 120 requests per minute per user or key and 1,200 per reader by default. [Group limits](docs/reader-writer.md#request-limits) apply only when configured. The log names the limit behind a `429`.
 - `reader search` lists hits on a terminal and keeps JSON for pipes and `--json`. Set `RUST_LOG=debug` to see `authorization_cache` counts.
 - The examples, Helm chart and `fyrr mcp FOLDER` enable [search without accents](docs/tuning.md#the-analyzer-of-the-text) for new namespaces. Existing namespaces keep their setting. If you copy a new example over an old configuration, `writer status` warns when `namespace.analyzer.ascii_folding` differs.
+- [Jira](docs/connectors/jira.md#permissions) with `permissions = "sync"` skips team-managed, service and publicly browsable projects. Each run and `writer status` show counts by reason (needs v0.3.0).
 - `writer status` shows a table on terminals and keeps JSON for pipes and `--json`. Use `--sources` for content read times, published document counts, skipped entries and unlinked account counts.
 - [`writer sync`](docs/cli.md#sync-sources) summarizes each source on a terminal and keeps JSON for pipes and `--json`. Only a complete listing gives a total.
 - `writer sync` and `reader search` suggest fixes for first-run errors, and `writer sync` names a local source whose file patterns match nothing.

@@ -4,10 +4,35 @@ import base64
 import hashlib
 import json
 import zlib
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 
+from .._http import MAX_ENTRIES
 from ..validate import MAX_CURSOR_BYTES, MAX_REVISION_BYTES
+
+REASONS = ("", "team_managed", "service", "public_browse")
+
+
+def _cursor_map(entries, *, moves):
+    if isinstance(entries, str):
+        stream = zlib.decompressobj()
+        # Two numeric IDs and JSON punctuation per entry.
+        raw = stream.decompress(base64.b64decode(entries, validate=True), 42 * MAX_ENTRIES)
+        if not stream.eof or stream.unused_data:
+            raise ValueError
+        entries = json.loads(raw)
+    if not isinstance(entries, dict) or len(entries) > MAX_ENTRIES:
+        raise ValueError
+    for key, value in entries.items():
+        if not key.isascii() or not key.isdecimal() or len(key) > 18 or key.startswith("0"):
+            raise ValueError
+        if moves:
+            if type(value) is not int or not 0 < value < 10**18:
+                raise ValueError
+        elif value not in REASONS:
+            raise ValueError
+    return {int(k): v for k, v in entries.items()}
 
 
 def stamp(value):
@@ -43,11 +68,38 @@ class Cursor:
     holder_types: str = ""
     #: The last issue the unfinished pass handed over; 0, and not written, when there is none.
     position: int = 0
+    #: Projects seen in scope since the full read. An empty reason means supported.
+    projects: dict[int, str] = field(default_factory=dict)
+    counts: dict[str, int] = field(default_factory=dict)
+    #: Only issues whose permission project differs from the published content.
+    moves: dict[int, int] = field(default_factory=dict)
+    refresh_moves: bool = False
 
-    def encode(self):
-        body = {key: value for key, value in self.__dict__.items() if value or key != "position"}
-        value = json.dumps(body, sort_keys=True, separators=(",", ":"))
-        if len(value.encode()) > MAX_CURSOR_BYTES:
+    def encode(self, skipped=None):
+        body = {
+            key: value
+            for key, value in self.__dict__.items()
+            if value or key not in ("position", "projects", "counts", "moves", "refresh_moves")
+        }
+        if skipped:
+            body["skipped_projects"] = skipped
+
+        def dump(data):
+            return json.dumps(data, sort_keys=True, separators=(",", ":"))
+
+        # Compress the maps independently so counts remain readable to the writer.
+        value = dump(body)
+        for key in ("projects", "moves"):
+            if key in body and len(value) > MAX_CURSOR_BYTES:
+                body[key] = base64.b64encode(zlib.compress(dump(body[key]).encode())).decode()
+                value = dump(body)
+        if len(value) > MAX_CURSOR_BYTES and body.pop("projects", None):
+            body["counts"] = Counter(self.projects.values()) | Counter(self.counts)
+            value = dump(body)
+        if len(value) > MAX_CURSOR_BYTES and body.pop("moves", None):
+            body["refresh_moves"] = True
+            value = dump(body)
+        if len(value) > MAX_CURSOR_BYTES:
             raise ValueError("jira_cursor_limit")
         return value
 
@@ -60,10 +112,23 @@ class Cursor:
             raise ValueError("jira_cursor_invalid")
         try:
             body = json.loads(value)
-        except (ValueError, TypeError):
+            if isinstance(body, dict):
+                body.setdefault("position", 0)
+                body["projects"] = _cursor_map(body.get("projects", {}), moves=False)
+                body["moves"] = _cursor_map(body.get("moves", {}), moves=True)
+                counts = body.setdefault("counts", {})
+                if (
+                    type(body.setdefault("refresh_moves", False)) is not bool
+                    or not isinstance(counts, dict)
+                    or any(
+                        k not in REASONS or type(v) is not int or not 0 <= v <= MAX_ENTRIES
+                        for k, v in counts.items()
+                    )
+                ):
+                    raise ValueError
+                body.pop("skipped_projects", None)
+        except (ValueError, TypeError, zlib.error):
             raise ValueError("jira_cursor_invalid") from None
-        if isinstance(body, dict):
-            body.setdefault("position", 0)
         if (
             not isinstance(body, dict)
             or set(body) != set(cls(key).__dict__)

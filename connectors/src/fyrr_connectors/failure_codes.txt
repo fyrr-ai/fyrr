@@ -300,7 +300,6 @@ jira_policy_member_limit
 jira_project_changed_during_read
 jira_project_identity_mismatch
 jira_project_invalid
-jira_public_browse_refused
 jira_published_visibility_stale
 jira_rate_header_invalid
 jira_rate_limited

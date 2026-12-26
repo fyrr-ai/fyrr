@@ -636,7 +636,7 @@ impl Preparation<'_> {
         // replaces a rejected generation: it alone consumes the rejection
         // markers. Any other members read writes nothing beyond its parts.
         self.members_end(&held, state, context).await?;
-        Ok(checker.stats)
+        Ok(checker.finish(&self.source.provider))
     }
 
     /// The end of a members read: the whole snapshot it held is written only

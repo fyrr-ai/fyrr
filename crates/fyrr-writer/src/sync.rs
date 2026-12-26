@@ -253,6 +253,9 @@ impl PreparedReport {
                         parts.push(format!("{} read", kind.kind.as_str()));
                     }
                 }
+                if let Some(skipped) = &stats.skipped_projects {
+                    parts.push(format!("{} {skipped}", kind.kind.as_str()));
+                }
             }
         }
         if parts.is_empty() {
@@ -872,6 +875,9 @@ fn print_report(plan: &Plan<'_>, report: &SourceReport) {
             kind.kind.as_str(),
             stats.cursor_advanced
         );
+        if let Some(skipped) = &stats.skipped_projects {
+            println!("  {skipped}");
+        }
         if let Some(error) = &kind.error {
             println!("  {:<12} error: {error}", kind.kind.as_str());
         }
@@ -941,7 +947,7 @@ async fn sync_source(
             .err();
         reports.push(KindReport {
             kind,
-            stats: checker.stats,
+            stats: checker.finish(&source.provider),
             error,
         });
     }
@@ -1061,6 +1067,17 @@ fn prepared_outcome(
         .find(|kind| kind.kind == SyncKind::Reconcile && kind.skipped.is_none() && !failed)
         .and_then(|kind| kind.stats.as_ref());
     messages.extend(provider_hint(source, failures, listing));
+    if kinds.iter().any(|kind| {
+        kind.stats
+            .as_ref()
+            .and_then(|stats| stats.skipped_projects.as_ref())
+            .is_some_and(|skipped| skipped.configuration_error)
+    }) {
+        messages.push(format!(
+            "Source {} has no supported Jira project. Check the source scope or use fixed readers.",
+            source.id
+        ));
+    }
     if let Some(hint) = kinds
         .iter()
         .filter_map(|kind| kind.error)

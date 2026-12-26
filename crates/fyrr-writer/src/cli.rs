@@ -590,6 +590,12 @@ fn report_error(error: &WriterError) {
 
 fn status_table(report: &serde_json::Value) -> String {
     use std::fmt::Write;
+    let projects = |row: &serde_json::Value| {
+        serde_json::from_value::<crate::batch::SkippedProjects>(
+            row.get("skipped_projects")?.clone(),
+        )
+        .ok()
+    };
     let mut table = String::new();
     let _ = writeln!(
         table,
@@ -682,6 +688,9 @@ fn status_table(report: &serde_json::Value) -> String {
                 "{id:<width$}  {at:<20}  {age:>9}  {:>5}  {accounts:>8}  {skipped}{gap}",
                 row["documents"].to_string()
             );
+            if let Some(skipped) = projects(row) {
+                let _ = writeln!(table, "  {id} content: {skipped}");
+            }
             if let Some(unread) = row["unread_channels"].as_u64() {
                 let _ = writeln!(table, "  {id}: {unread} unread channels");
             }
@@ -705,6 +714,10 @@ fn status_table(report: &serde_json::Value) -> String {
     }
     for read in report["source_reads"].as_array().into_iter().flatten() {
         let id = read["source_id"].as_str().unwrap_or_default();
+        if let Some(skipped) = projects(read) {
+            let kind = read["kind"].as_str().unwrap_or_default();
+            let _ = writeln!(table, "{id} {kind}: {skipped}");
+        }
         if let Some(count) = read["skipped_repositories"].as_u64() {
             let _ = writeln!(
                 table,
