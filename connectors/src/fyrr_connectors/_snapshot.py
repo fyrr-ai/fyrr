@@ -581,6 +581,10 @@ class SyncedSnapshot(Snapshot[SettingsT, ScopeT]):
             lambda rows, part, last: PermissionBatch(documents=rows, cursor=end),
         )
 
+    def _member_users(self, ids: list[str]) -> Iterator[SourceUser]:
+        for user in ids:
+            yield SourceUser(id=user, active=True)
+
     def members(self, cursor: str | None) -> Iterator[PrincipalBatch]:
         if self.context.permissions == "fixed":
             return
@@ -590,7 +594,7 @@ class SyncedSnapshot(Snapshot[SettingsT, ScopeT]):
         yield from self.split_batches(
             SyncKind.MEMBERS,
             cursor,
-            (SourceUser(id=user, active=True) for user in ids),
+            self._member_users(ids),
             lambda rows, part, last: PrincipalBatch(
                 snapshot_id=snapshot, part=part, last=last, users=rows, cursor=snapshot
             ),

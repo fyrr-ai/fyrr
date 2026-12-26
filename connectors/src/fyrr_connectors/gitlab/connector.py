@@ -10,6 +10,7 @@ from .. import _http
 from .._snapshot import Document, Grant, SyncedSnapshot
 from .._snapshot_http import client
 from ..arrow import Delete, Upsert
+from ..connector import EmailVerification, SourceUser, corporate_email
 from ..validate import MAX_METADATA_VALUE_BYTES, check_text
 from .config import Scope, Settings
 from .tree import File, files, tree_path
@@ -62,6 +63,31 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
         return tuple(
             sorted(f"usr:gitlab:{host}:{member['id']}" for member in members if _eligible(member))
         )
+
+    def _member_users(self, ids: list[str]) -> Iterator[SourceUser]:
+        settings = self.context.settings
+        users = super()._member_users(ids)
+        if (
+            not settings.corporate_domains
+            or urlsplit(settings.api_endpoint).hostname == "gitlab.com"
+        ):
+            yield from users
+            return
+
+        # Only look up distinct readers from the two access scans, never the whole instance.
+        with self._client() as client:
+            for user in users:
+                identity = user.id.rsplit(":", 1)[1]
+                profile = client.get(f"/api/v4/users/{identity}", params={})
+                if not isinstance(profile, dict) or str(_id(profile.get("id"))) != identity:
+                    raise ValueError("gitlab_identity_invalid")
+                if _confirmed(profile, settings.corporate_domains):
+                    user = replace(
+                        user,
+                        email=profile["email"],
+                        email_verification=EmailVerification.VERIFIED_CORPORATE,
+                    )
+                yield user
 
     def access(self) -> dict[str, Grant]:
         project = self.context.scope.project_id
@@ -374,6 +400,22 @@ class _Conversation(Document):
                 break
             parts.append(comment)
         return Document.upsert(replace(self, text="\n\n".join(parts)), readers, limit)
+
+
+def _confirmed(profile: dict, domains: list[str]) -> bool:
+    # Only the administrator response pairs the primary email with confirmed_at.
+    if (
+        profile.get("state") != "active"
+        or profile.get("locked") is not False
+        or profile.get("bot") is not False
+        or not corporate_email(profile.get("email"), domains)
+    ):
+        return False
+    try:
+        _timestamp(profile.get("confirmed_at"))
+    except ValueError:
+        return False
+    return True
 
 
 def _eligible(member: dict) -> bool:

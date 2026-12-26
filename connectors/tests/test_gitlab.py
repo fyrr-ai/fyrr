@@ -90,6 +90,9 @@ def server_fixture():
             path = f"/api/v4/projects/{project}/{feed}".rstrip("/")
             if feed == "projects":
                 path = "/api/v4/groups/9/projects"
+            if feed.startswith("users/"):
+                path = "/api/v4/" + feed
+                page = None
             if feed.startswith("repository/branches/") and status == 200:
                 heads[str(project)] = items["commit"]["id"]
             responses[path, (str(page),) if feed and page else ()] = (
@@ -498,6 +501,73 @@ def test_project_roles_and_feature_gates(gitlab):
             assert grant.permission_revision.startswith(f"fyrr:proof:v1:{published}:") == bool(
                 grant.readers
             )
+
+
+def test_member_email_evidence(api):
+    settings, respond, issue, _, calls = api
+    address = "reader@corp.invalid"
+    confirmed = {
+        "state": "active",
+        "locked": False,
+        "bot": False,
+        "email": address,
+        "confirmed_at": issue["updated_at"],
+    }
+    profiles = [
+        confirmed,
+        {**confirmed, "confirmed_at": None},
+        {**confirmed, "email": "other@outside.invalid"},
+        {"state": "active", "locked": False, "bot": False, "public_email": address},
+        {**confirmed, "email": None, "public_email": address},
+        {**confirmed, "bot": True},
+        {**confirmed, "state": "blocked"},
+        {**confirmed, "locked": True},
+        {**confirmed, "confirmed_at": "invalid"},
+    ]
+    members = [{**MEMBER, "id": i} for i in range(1, len(profiles) + 1)]
+    respond("members/all", [*members, {**MEMBER, "id": 99, "access_level": 10}])
+    for i, profile in enumerate(profiles, 1):
+        respond(f"users/{i}", {**profile, "id": i})
+
+    def users():
+        calls.clear()
+        result = testkit.run_sync(
+            "gitlab", "members", settings=settings, scope={"project_id": 42}, permissions="sync"
+        )
+        return [user for part in result.documents for user in part["body"]["users"]]
+
+    host = urlsplit(settings["api_endpoint"]).netloc
+    plain = [{"id": f"gitlab:{host}:{m['id']}", "active": True} for m in members]
+    assert users() == plain and len(calls) == 8
+    settings["corporate_domains"] = []
+    assert users() == plain and len(calls) == 8
+    settings["corporate_domains"] = ["corp.invalid"]
+    calls.clear()
+    testkit.run_sync(
+        "gitlab", "permissions", settings=settings, scope={"project_id": 42}, permissions="sync"
+    )
+    assert len(calls) == 8
+    linked = {**plain[0], "email": address, "email_verification": "verified_corporate"}
+    assert users() == [linked, *plain[1:]]
+    assert calls[8:] == [f"/api/v4/users/{m['id']}" for m in members]
+
+    # Keep both IDs and their evidence so the writer can reject the ambiguous match.
+    respond("users/2", {**confirmed, "id": 2, "email": address.upper()})
+    assert users()[:2] == [linked, {**linked, **plain[1], "email": address.upper()}]
+    respond("users/1", {**confirmed, "id": 1, "email": "new@corp.invalid"})
+    assert users()[0] == {**linked, "email": "new@corp.invalid"}
+    del confirmed["confirmed_at"]
+    respond("users/1", {**confirmed, "id": 1})
+    assert users()[0] == plain[0]
+    respond("users/1", {**confirmed, "id": 2})
+    with pytest.raises(ValueError, match="gitlab_identity_invalid"):
+        users()
+    respond("users/1", {}, status=403)
+    with pytest.raises(ValueError, match="http_failure"):
+        users()
+    settings["corporate_domains"] = ["*.invalid"]
+    with pytest.raises(ValueError, match="corporate_domains"):
+        users()
 
 
 def test_group_membership_and_readers(api):
