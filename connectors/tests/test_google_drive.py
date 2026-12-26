@@ -23,6 +23,8 @@ def test_files_shared_with_the_service_account(monkeypatch: pytest.MonkeyPatch) 
     drive.drive("joined", "Joined", [SERVICE_ACCOUNT])
     drive.put("minutes", b"Minutes", drive="joined")
     drive.put("other", b"Other", drive="company")
+    drive.drive("archive", "Archive", [owner])
+    drive.put("old", b"Before joining", drive="archive")
 
     with FakeServer(drive, delegation=False) as server:
         monkeypatch.setenv("FYRR_TEST_GDRIVE_KEY", server.service_account)
@@ -45,6 +47,7 @@ def test_files_shared_with_the_service_account(monkeypatch: pytest.MonkeyPatch) 
         first = run()
         rows = {r["root_id"]: r for b in first.documents for r in b["body"]["changes"]}
         assert rows.keys() == {"direct", "nested", "brief", "minutes"}
+        assert all("revision_order" not in row for row in rows.values())
         assert rows["nested"]["sections"][0]["text"] == "Plán týmu\n\nPříliš žluťoučký"
         assert all(r["readers"] == ["grp:team"] for r in rows.values())
         assert rows["brief"]["metadata"]["connector_map"]["drive_id"] == "company"
@@ -54,11 +57,28 @@ def test_files_shared_with_the_service_account(monkeypatch: pytest.MonkeyPatch) 
         assert scoped.documents[-1]["body"]["complete"]
         assert scoped.documents[-1]["body"]["root_ids"] == ["nested"]
 
+        # Joined drives have their own change logs. Joining reports no file edits.
+        drive.put("minutes", b"Revised")
+        drive.put("new", b"New", drive="joined")
+        drive.join("archive", type="user", emailAddress=SERVICE_ACCOUNT)
+        changed = run(cursor=first.cursor)
+        edits = {r["root_id"]: r for b in changed.documents for r in b["body"]["changes"]}
+        assert edits.keys() == {"minutes", "new", "old"}
+        assert edits["minutes"]["sections"][0]["text"] == "minutes\n\nRevised"
+        assert all("revision_order" not in row for row in edits.values())
+        assert drive.paths().count("/drive/v3/files/minutes/export") == 2
+
+        drive.touch("new", trashed=True)
+        trashed = run(cursor=changed.cursor)
+        assert [
+            (r["root_id"], r["op"]) for b in trashed.documents for r in b["body"]["changes"]
+        ] == [("new", "delete")]
+
         # Drive reports the newly shared folder alone, not its existing children.
         drive.put("later", owner=owner, mime=FOLDER)
         drive.put("child", b"Child", owner=owner, parent="later")
         drive.share("later", type="user", emailAddress=SERVICE_ACCOUNT)
-        added = run(cursor=first.cursor)
+        added = run(cursor=trashed.cursor)
         assert [r["root_id"] for b in added.documents for r in b["body"]["changes"]] == ["child"]
 
         drive.unshare("direct", f"p-{SERVICE_ACCOUNT}")
@@ -67,15 +87,18 @@ def test_files_shared_with_the_service_account(monkeypatch: pytest.MonkeyPatch) 
         drive.fail(lambda path, p: path.endswith("/files") and "pageToken" in p, 403)
         with pytest.raises(ApiError):
             run("reconcile")
-        drive.fail(lambda path, p: "'inside' in parents" in p.get("q", ""), 403)
-        with pytest.raises(ApiError):
-            run("reconcile")
+        for status in (403, 404):
+            drive.fail(lambda path, p: "'inside' in parents" in p.get("q", ""), status)
+            with pytest.raises(ApiError) as error:
+                run("reconcile")
+            assert error.value.status == status
         listing = run("reconcile")
         assert listing.documents[-1]["body"]["complete"]
         assert sorted(r for b in listing.documents for r in b["body"]["root_ids"]) == [
             "brief",
             "child",
             "minutes",
+            "old",
         ]
         assert {subject for subject, _, _ in drive.requests} == {SERVICE_ACCOUNT}
         assert all(

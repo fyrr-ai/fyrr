@@ -1,7 +1,8 @@
 """Feeds: what is read as whom, where each feed stands, and what is in scope.
 
-A fixed source without owners follows the service account's own changes,
-including files shared from drives it has not joined. Otherwise a feed is
+A fixed source without owners follows the service account's own changes
+and each joined drive's changes. Its own feed includes direct shares from
+drives it has not joined. Otherwise a feed is
 one user's Drive (`u:<digest of the address>`, only the files that user owns) or one
 shared drive (`d:<id>`, read through one member), so every file belongs to
 exactly one feed. With `scope.shared_with_me` a user's feed also takes the
@@ -70,6 +71,7 @@ class Feed:
     peers: frozenset[str] = frozenset()
     #: Direct shares may come from drives the service account is not a member of.
     shared_drives: frozenset[str] = frozenset()
+    joined_drives: frozenset[str] = frozenset()
     #: Of a shared drive under `sync`: its first user with the highest `rank`,
     #: and that rank.
     editor: str = ""
@@ -89,8 +91,10 @@ class Feed:
         """Whether this feed reports `file`."""
         if self.drive_id is not None:
             return file.get("driveId") == self.drive_id
-        if file.get("driveId"):
-            return ALL_DRIVES in self.shared_drives or file["driveId"] in self.shared_drives
+        if drive := file.get("driveId"):
+            return drive not in self.joined_drives and (
+                ALL_DRIVES in self.shared_drives or drive in self.shared_drives
+            )
         if file.get("ownedByMe"):
             return self.owned
         owners = {str(owner.get("emailAddress", "")).lower() for owner in file.get("owners", [])}
@@ -251,16 +255,6 @@ def discover(
     users = sorted({user.strip().lower() for user in users})
     if "" in users:
         raise ValueError("google_drive_listing_invalid")
-    if not sync and not users:
-        return [
-            Feed(
-                key=f"u:{_digest(client.service_account_email)}",
-                subject="",
-                owned=False,
-                shared=scope.my_drive or scope.shared_with_me,
-                shared_drives=frozenset(scope.shared_drives),
-            )
-        ]
     feeds = [
         Feed(
             key=f"u:{_digest(user)}",
@@ -272,6 +266,9 @@ def discover(
         for user in users
         if scope.my_drive or scope.shared_with_me
     ]
+    service_account = client.service_account_email if not sync and not users else None
+    if service_account:
+        users = [""]
     wanted = set(scope.shared_drives)
     drives: dict[str, Feed] = {}
     fields = f"id,name,{CAPABILITIES}" if sync else "id,name"
@@ -279,7 +276,7 @@ def discover(
         pages = client.pages(
             user, "drives", pageSize=PAGE_SIZE, fields=f"nextPageToken,drives({fields})"
         )
-        for page in _available(pages, f"u:{_digest(user)}", refused):
+        for page in _available(pages, f"u:{_digest(user)}", None if service_account else refused):
             for drive in page.get("drives", []):
                 if ALL_DRIVES in wanted or drive["id"] in wanted:
                     feed = drives.setdefault(
@@ -293,12 +290,23 @@ def discover(
                     )
                     if rank(drive) > feed.rank:
                         drives[drive["id"]] = replace(feed, editor=user, rank=rank(drive))
+    if service_account:
+        feeds.append(
+            Feed(
+                key=f"u:{_digest(service_account)}",
+                subject="",
+                owned=False,
+                shared=scope.my_drive or scope.shared_with_me,
+                shared_drives=frozenset(wanted),
+                joined_drives=frozenset(drives),
+            )
+        )
     return feeds + [drives[drive_id] for drive_id in sorted(drives)]
 
 
 def _query(feed: Feed, mime_types: Iterable[str], parent: str | None = None) -> str:
     kinds = " or ".join(f"mimeType = '{mime}'" for mime in sorted(mime_types))
-    if not feed.subject and parent is None:
+    if not feed.subject and feed.drive_id is None and parent is None:
         # Outside joined drives only the shared folder itself may be listed.
         kinds += f" or (mimeType = '{FOLDER}' and sharedWithMe)"
     clauses = ["trashed = false", f"({kinds})"]

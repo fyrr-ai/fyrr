@@ -318,7 +318,8 @@ class FakeDrive:
         if file["drive"] and all_drives:
             # A fresh account sees direct shares, plus joined drives in allDrives.
             joined = subject in self.drives[file["drive"]]["members"]
-            if not direct and not (params["corpora"] == "allDrives" and joined):
+            within = " in parents" in query
+            if not direct and not (params["corpora"] == "allDrives" and (joined or within)):
                 return False
         if file["mime"] == FOLDER and "sharedWithMe" in query and not direct:
             return False
@@ -398,6 +399,9 @@ class FakeDrive:
                 return 404, _error("notFound")
             return 200, self._drive(subject, drive, fields)
         elif path == "files":
+            drive_id = params.get("driveId")
+            if drive_id and subject not in self.drives[drive_id]["members"]:
+                return 403, _error("teamDriveMembershipRequired")
             found = [f for f in self.files.values() if self._matches(subject, f, params)]
             page, following = self._page(found, params)
             body = {"files": [self._resource(subject, file, fields) for file in page]}

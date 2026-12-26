@@ -330,7 +330,7 @@ class GoogleDrive(Connector[Settings, Scope]):
                 self._folders.learn(feed, file)
         yield files
         # A new share may report only the folder, with no change for its children.
-        every_folder = every_folder or not feed.subject
+        every_folder = every_folder or (not feed.subject and feed.drive_id is None)
         if every_folder or self._folders:
             for file in files:
                 if (
@@ -340,13 +340,8 @@ class GoogleDrive(Connector[Settings, Scope]):
                 ):
                     if not feed.subject and not feed.owns(file):
                         continue
-                    # Search inside a shared folder's drive even without membership.
-                    parent_feed = feed
-                    if not feed.subject and file.get("driveId"):
-                        parent_feed = replace(feed, drive_id=file["driveId"])
-                    yield from beneath(
-                        self._client, parent_feed, file["id"], self._mime_types, fields
-                    )
+                    # A directly shared folder does not grant membership in its drive.
+                    yield from beneath(self._client, feed, file["id"], self._mime_types, fields)
 
     @_run
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
