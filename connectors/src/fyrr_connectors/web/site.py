@@ -241,45 +241,78 @@ class Site:
             return status, fields, bytes(body)
 
     def fetch(self, path, kind, visited, modified=None):
-        chain = set()
+        chain = []
         for _ in range(6):
             if path in chain:
-                raise ValueError("http_failure")
-            chain.add(path)
+                break
+            chain.append(path)
             name = encoded(path)
             allowed = kind == "robots" or next(
                 (allow for _, allow, pattern in self.rules if fnmatchcase(name, pattern)),
                 True,
             )
-            if path in visited or not allowed:
+            if path in visited:
+                # Count cached redirects against this entry's own allowance.
+                if target := visited[path]:
+                    path, modified = target, None
+                    continue
+                return chain, None, {}, None
+            if not allowed:
                 if kind == "page":
                     return None
                 raise ValueError("web_sitemap_invalid")
+            visited[path] = None
             validator = None
-            if kind == "page" and self.since and "web:" + path in self.known:
+            if (
+                kind == "page"
+                and self.since
+                and "web:" + path in self.known
+                and self.validators.get(path) != ""
+            ):
                 if modified is not None:
                     if modified < self.since:
-                        visited.update(chain)
-                        return path, 304, {}, b""
+                        return chain, 304, {}, b""
                     self.earliest_checked = min(self.earliest_checked, modified)
                 validator = self.validators.get(path) or formatdate(self.since - 1, usegmt=True)
-            status, headers, data = self._get(path, kind, validator)
+            try:
+                status, headers, data = self._get(path, kind, validator)
+            except ValueError as error:
+                if kind != "page" or (
+                    getattr(error, "status", None)
+                    not in (204, 206, 301, 302, 303, 307, 308, 403, 404, 410)
+                    and str(error)
+                    not in ("web_page_invalid", "web_content_type_invalid", "response_limit")
+                ):
+                    raise
+                return chain, 0, {}, error.with_traceback(None)
             if status in (200, 304) or status >= 400:
-                visited.update(chain)
-                return path, status, headers, data
+                return chain, status, headers, data
             if kind == "page" and not self.scope.sitemap:
-                raise ValueError("http_failure")
-            location = headers["Location"].encode("latin1").decode("utf-8")
-            path = self._path(
-                urljoin(self.origin.geturl() + encoded(path), location), robots=kind == "robots"
-            )
-            modified = None
+                break
+            try:
+                location = headers["Location"].encode("latin1").decode("utf-8")
+                path = self._path(
+                    urljoin(self.origin.geturl() + encoded(path), location), robots=kind == "robots"
+                )
+            except ValueError:
+                path = None
             if not path:
-                raise ValueError("web_destination")
-        raise ValueError("http_failure")
+                if kind != "page":
+                    raise ValueError("web_destination")
+                break
+            visited[chain[-1]] = path
+            modified = None
+        else:
+            # Only the starting address exhausted its redirect allowance.
+            if kind == "page":
+                return chain[:1], 0, {}, ValueError("http_failure")
+        if kind != "page":
+            raise ValueError("http_failure")
+        visited[chain[-1]] = None
+        return chain, 0, {}, ValueError("http_failure")
 
     def _map(self, path, pages, *, index=True):
-        _, _, _, data = self.fetch(path, "map", set())
+        _, _, _, data = self.fetch(path, "map", {})
         self.xml_left -= len(data)
         if self.xml_left < 0:
             raise ValueError("web_run_limit")
@@ -312,14 +345,14 @@ class Site:
                 adapter.poolmanager.connection_pool_kw.update(
                     server_hostname=self.origin.hostname, assert_hostname=self.origin.hostname
                 )
-            _, _, _, data = self.fetch("/robots.txt", "robots", set())
+            _, _, _, data = self.fetch("/robots.txt", "robots", {})
             self.rules = _robots(data)
             paths: dict[str, float | None] = dict.fromkeys(self.scope.paths or ())
             if self.scope.sitemap:
                 self._map(self.scope.sitemap, paths)
                 if not paths:
                     raise ValueError("web_sitemap_empty")
-            visited: set[str] = set()
+            visited: dict[str, str | None] = {}
             for path, modified in paths.items():
                 if result := self.fetch(path, "page", visited, modified):
                     yield result

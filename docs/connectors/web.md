@@ -51,13 +51,14 @@ prefixes = ["/guide/", "/reference/"]
   (`.gz`). Use absolute URLs in the XML. Set `prefixes = ["/"]` for the whole site.
 - Only pages under the given prefixes count. Child sitemaps and redirect targets
   must also be under those prefixes, on the same origin. The connector follows up to
-  five redirects. Two addresses that lead to the same path give one document with
-  the final address. Page paths can include spaces and percent-encoded UTF-8.
+  five redirects per listed address. Two addresses that lead to the same path give
+  one document with the final address. Page paths can include spaces and
+  percent-encoded UTF-8.
   Escaped reserved characters stay distinct, so `a+b` and `a%2Bb` are two pages.
 - The limit is 2,048 distinct page paths. An unreadable, empty or over-limit sitemap
   stops the scan without deleting anything. If no pages match, check the prefixes.
 - A page disappears after two complete passes omit it or get `404` or `410` and the
-  writer commits. Other page errors stop the scan.
+  writer commits. With explicit `paths`, remove the path yourself to delete the page.
 - Content sync skips a known page if its sitemap `lastmod` predates the last
   completed scan. A date without a time counts as the end of that UTC day.
   Otherwise it asks the server to check the page's `ETag` or `Last-Modified` value.
@@ -97,8 +98,22 @@ only `nofollow` is indexed.
 
 ## Limits
 
-With `paths`, a missing page or page redirect stops the scan. Update the list and retry.
-In either mode, each page to index must:
+An unreadable page goes into [quarantine](../architecture.md#terms) while the other
+pages sync (needs v0.3.0). This includes a missing page or a redirect in `paths`,
+and a redirect the [sitemap scan](#follow-a-sitemap) cannot follow. The next content
+sync retries the page even if it has not changed. With `fixed`, readers keep the
+last good version.
+
+A quarantined sitemap page may have redirected to another address before.
+Reconciliation reports an incomplete listing. Deletions based on an omitted
+address or a `Disallow` rule in `robots.txt` wait for a complete scan.
+Content sync still removes a page when two passes confirm
+`404`, `410` or a robots directive such as `noindex` at that address.
+
+For a page request, `403` puts the page in quarantine. Apart from `404` and `410`,
+other `4xx` errors stop the scan because the site may be rejecting all requests.
+The scan also fails if every page to index goes into quarantine or an outage
+persists. Each page to index must:
 
 - answer with status 200;
 - be `text/html` in UTF-8, uncompressed, and at most 16 MiB;
@@ -127,5 +142,5 @@ With `sync`, fyrr checks that anybody can read the pages, and you decide who fin
    people who sign in, use `fixed` instead.** A directory snapshot can link this account
    to one person only: linked to several, it gives access to none of them.
 
-All of them see the same pages. If one page fails in both passes, nobody can read the source
-until a later run succeeds.
+All of them see the same pages. The next permissions sync hides a quarantined page
+until both passes confirm public access to the indexed version.

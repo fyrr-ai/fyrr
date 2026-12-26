@@ -59,8 +59,17 @@ that is deleted or moved to another section is removed.
 
 ## Limits
 
-Each page takes two requests, and one scan may make 10,000. When a page changes while the
-connector reads it, the run fails and the next one starts again.
+If a listed page cannot be opened, has invalid content or changes during the read,
+it goes into [quarantine](../architecture.md#terms) while the other pages sync
+(needs v0.3.0). The next run retries it even if it has not changed. With `fixed`,
+readers keep the last good version. With `sync`, the next permissions run hides it
+until both accounts confirm access to the indexed version.
+
+Each page takes up to two requests before retries. A scan may make 10,000 requests.
+The scan fails if every page goes into quarantine, Graph refuses the token, or a
+rate limit or outage persists. The page list must be complete for safe deletions.
+A duplicate ID, a page in the wrong section or a null title or modification date
+in the list stops the scan.
 
 ## Synchronized access
 
