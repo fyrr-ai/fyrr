@@ -22,11 +22,25 @@ CHILDREN = f"{BASE}/folder/children"
 ITEM = f"{BASE}/01ABC"
 CONTENT = f"{ITEM}/content"
 BODY = "\ufeff# Úvod 東京".encode()
+
+
+def graph_object(kind, **fields):
+    return {"@odata.type": f"#microsoft.graph.{kind}", **fields}
+
+
+DRIVE_ROOT = graph_object(
+    "driveItem", id="folder", folder=graph_object("folder"), root=graph_object("root")
+)
 FILE = {
+    "@odata.type": "#microsoft.graph.driveItem",
     "id": "01ABC",
     "name": "Příručka.MD",
-    "file": {},
-    "parentReference": {"driveId": "b!docs", "id": "folder"},
+    "file": {"@odata.type": "#microsoft.graph.file"},
+    "parentReference": {
+        "@odata.type": "#microsoft.graph.itemReference",
+        "driveId": "b!docs",
+        "id": "folder",
+    },
     "size": len(BODY) + 1,  # SharePoint can rewrite a file on download.
     "eTag": '"v1"',
     "webUrl": "https://contoso.sharepoint.com/docs/guide.md",
@@ -54,9 +68,11 @@ def graph_server():
             path = urlsplit(self.path).path
             calls.append(path)
             if self.headers.get("Authorization") != "Bearer synthetic":
-                return self.send_json(401, {})
+                return self.send_json(
+                    401, {"error": {"code": "InvalidAuthenticationToken", "message": ""}}
+                )
             if path not in responses:
-                return self.send_json(404, {})
+                return self.send_json(404, {"error": {"code": "itemNotFound", "message": ""}})
             if isinstance(responses[path], tuple):
                 length, body = responses[path]
                 self.send_response_only(200)
@@ -101,18 +117,24 @@ def graph(monkeypatch):
         yield run, responses, calls
 
 
-def test_direct_files(graph):
-    run, responses, calls = graph
-    responses[CHILDREN] = {
+def direct_files():
+    return {
         "value": [
-            {"folder": {}, "file": None, "name": "subfolder.txt"},
-            {**FILE, "package": {}},
-            {**FILE, "remoteItem": {}},
-            {**FILE, "deleted": {}},
+            graph_object(
+                "driveItem", folder=graph_object("folder"), file=None, name="subfolder.txt"
+            ),
+            {**FILE, "package": graph_object("package")},
+            {**FILE, "remoteItem": graph_object("remoteItem")},
+            {**FILE, "deleted": graph_object("deleted")},
             {**FILE, "name": "notes.txt.pdf"},
-            {**FILE, "@microsoft.graph.downloadUrl": "https://other.invalid/file"},
+            FILE,
         ]
     }
+
+
+def test_direct_files(graph):
+    run, responses, calls = graph
+    responses[CHILDREN] = direct_files()
     [file] = run().documents[0]["body"]["changes"]
     assert calls == [CHILDREN, CONTENT, ITEM]
     assert file["root_id"] == "onedrive:b!docs:01ABC"
@@ -134,7 +156,7 @@ def test_direct_files(graph):
 
     # OneDrive Personal can return uppercase hex on creation and lowercase on lookup.
     drive = "0123456789abcdef"
-    personal = {**FILE, "parentReference": {"driveId": drive, "id": "folder"}}
+    personal = dict(FILE, parentReference=dict(FILE["parentReference"], driveId=drive))
     responses.update(
         {
             CHILDREN.replace("b!docs", drive): {"value": [personal]},
@@ -214,7 +236,7 @@ def test_reject_incomplete_scan(graph, monkeypatch):
         {"eTag": '"v2"'},
         {"size": 1},
         {"malware": {}},
-        {"remoteItem": {}},
+        {"remoteItem": graph_object("remoteItem")},
     ):
         responses[ITEM] = {**FILE, **after_download}
         with pytest.raises(ValueError, match=r"^onedrive_(item_invalid|file_changed)$"):
@@ -262,21 +284,28 @@ def test_explicit_folder():
 def test_tree_membership_and_bounds(graph, monkeypatch):
     run, responses, calls = graph
     scope = dict(SCOPE, include_subfolders=True)
-    child = {"id": "sub", "folder": {}, "parentReference": FILE["parentReference"]}
+    child = graph_object(
+        "driveItem",
+        id="sub",
+        folder=graph_object("folder"),
+        parentReference=FILE["parentReference"],
+    )
     sub = BASE + "/sub/children"
-    deep = dict(child, id="end", parentReference={"driveId": "b!docs", "id": "sub"})
-    responses[CHILDREN] = {"value": [child, dict(child, id="skip", remoteItem={})]}
+    deep = dict(child, id="end", parentReference=dict(FILE["parentReference"], id="sub"))
+    responses[CHILDREN] = {
+        "value": [child, dict(child, id="skip", remoteItem=graph_object("remoteItem"))]
+    }
     responses[sub] = {"value": [deep]}
     responses[BASE + "/end/children"] = {"value": []}
     assert not run().documents and calls == [CHILDREN]
     root = BASE.removesuffix("/items") + "/root"
     for extra in (
-        {"parentReference": {"driveId": "other"}},
-        {"remoteItem": {}},
+        {"parentReference": graph_object("itemReference", driveId="other")},
+        {"remoteItem": graph_object("remoteItem")},
         {"id": "../other"},
     ):
         calls.clear()
-        responses[root] = {"id": "folder", "folder": {}, "root": {}, **extra}
+        responses[root] = {**DRIVE_ROOT, **extra}
         with pytest.raises(ValueError, match="onedrive_item_invalid"):
             run(scope={"drive_id": "b!docs", "include_subfolders": True})
         assert calls == [root]
@@ -299,19 +328,19 @@ def test_tree_membership_and_bounds(graph, monkeypatch):
             run(scope=scope)
         with pytest.raises(ValueError, match="graph_response_invalid"):
             run()
-    child["folder"] = {"childCount": 2}
+    child["folder"]["childCount"] = 2
     for fresh in (
         child,
-        dict(child, id="other", folder={"childCount": 1}),
-        dict(child, folder={}),
-        dict(child, folder={"childCount": True}),
+        dict(child, id="other", folder=graph_object("folder", childCount=1)),
+        dict(child, folder=graph_object("folder")),
+        dict(child, folder=graph_object("folder", childCount=True)),
     ):
         calls.clear()
         responses[BASE + "/sub"] = fresh
         with pytest.raises(ValueError, match="graph_response_invalid"):
             run(scope=scope)
         assert calls == [CHILDREN, sub, BASE + "/sub"]
-    child["folder"] = {"childCount": 1}
+    child["folder"]["childCount"] = 1
     for change in (
         {"id": "folder"},
         {"id": "../other"},
@@ -381,6 +410,8 @@ def test_anonymous_download_redirect(graph, monkeypatch, tmp_path):
 
     monkeypatch.setattr(_http, "session", session)
     again = False
+    # An unselected download URL in the listing cannot override the redirect checks.
+    responses[CHILDREN] = {"value": [{**FILE, "@microsoft.graph.downloadUrl": signed}]}
     for target in (
         "https://dl.sharepoint.com.invalid/path",
         "https://user@dl.sharepoint.com/path",
@@ -394,6 +425,7 @@ def test_anonymous_download_redirect(graph, monkeypatch, tmp_path):
         responses[CONTENT] = target
         with pytest.raises(ValueError, match="invalid_download_redirect"):
             run()
+    responses[CHILDREN] = {"value": [FILE]}
     for host in ("dl.sharepoint.com", "dl.files.1drv.com", "my.microsoftpersonalcontent.com"):
         responses[CONTENT] = signed.replace("dl.sharepoint.com", host)
         run()

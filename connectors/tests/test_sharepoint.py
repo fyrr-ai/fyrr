@@ -1,5 +1,8 @@
 """SharePoint pages and library files through the installed provider and loopback Graph."""
 
+import json
+import sys
+from contextlib import contextmanager
 from dataclasses import asdict
 from itertools import product
 from types import SimpleNamespace
@@ -10,10 +13,12 @@ from documents import word
 from fake_http import JsonHandler, Serving
 from file_scans import scan
 from jsonschema import Draft202012Validator
+from test_onedrive import DRIVE_ROOT, graph_object
 
 from fyrr_connectors import runtime, testkit
 from fyrr_connectors.config import ConfigError
 from fyrr_connectors.sharepoint.config import Scope
+from fyrr_connectors.sharepoint.connector import _canvas_text
 
 SITE = (
     "contoso.sharepoint.com,11111111-1111-4111-8111-111111111111,"
@@ -25,17 +30,26 @@ URL = "https://contoso.sharepoint.com/sites/docs"
 BASE = SITE_PATH + "/pages"
 LIST = BASE + "/microsoft.graph.sitePage"
 DETAIL = f"{BASE}/{ID}/microsoft.graph.sitePage"
-PAGE: dict = {"id": ID, "publishingState": {"level": "published", "versionId": "2.0"}}
+PAGE: dict = {
+    "@odata.type": "#microsoft.graph.sitePage",
+    "id": ID,
+    "publishingState": {
+        "@odata.type": "#microsoft.graph.publicationFacet",
+        "level": "published",
+        "versionId": "2.0",
+    },
+}
+DRAFT = dict(PAGE, publishingState=graph_object("publicationFacet", level="draft"))
 TEXT = {
     "@odata.type": "#microsoft.graph.textWebPart",
     "innerHtml": "<p>na<b>sta</b>vení &amp; 東京</p>",
 }
 OTHER = {"@odata.type": "#microsoft.graph.standardWebPart", "innerHtml": "private"}
-SIDE = {"@odata.type": "#oneDrive.textWebPart", "innerHtml": "<p>Více</p>"}
+SIDE = graph_object("textWebPart", innerHtml="<p>Více</p>")
 
 DRIVES = SITE_PATH + "/drives"
 LIBRARY = {"drive_id": "b!docs", "folder_id": "folder"}
-DRIVE = {"id": "b!docs", "driveType": "documentLibrary"}
+DRIVE = {"@odata.type": "#microsoft.graph.drive", "id": "b!docs", "driveType": "documentLibrary"}
 USERS = {
     "alice": "44444444-4444-4444-8444-444444444444",
     "bob": "55555555-5555-4555-8555-555555555555",
@@ -47,50 +61,80 @@ CHILDREN = "/v1.0/drives/b!docs/items/folder/children"
 @pytest.fixture
 def graph(monkeypatch):
     monkeypatch.setenv("FYRR_TEST_SHAREPOINT", "synthetic")
-    calls = []
-    responses: dict = {SITE_PATH: {"id": SITE, "webUrl": URL}}
-    views = {}
     profiles = []
     for token, uid in USERS.items():
         env = "FYRR_TEST_" + token.upper()
         monkeypatch.setenv(env, token)
-        views[token] = {}
         profiles.append({"user_id": uid, "access_token": {"env": env}})
+    with graph_server(profiles) as server:
+        yield server
+
+
+@contextmanager
+def graph_server(profiles):
+    calls = []
+    responses: dict = {
+        SITE_PATH: {"@odata.type": "#microsoft.graph.site", "id": SITE, "webUrl": URL}
+    }
+    views = {token: {} for token in USERS}
     responses[DETAIL] = {
         **PAGE,
         "title": "Příručka",
         "webUrl": URL + "/SitePages/Home.aspx",
         "lastModifiedDateTime": "2026-03-01T10:00:00Z",
-        "parentReference": {"siteId": SITE},
+        "parentReference": {"@odata.type": "#microsoft.graph.itemReference", "siteId": SITE},
         "canvasLayout": {
-            "horizontalSections": [{"columns": [{"webparts": [TEXT, OTHER]}]}],
-            "verticalSection": {"webParts": [SIDE]},
+            "@odata.type": "#microsoft.graph.canvasLayout",
+            "horizontalSections": [
+                {
+                    "@odata.type": "#microsoft.graph.horizontalSection",
+                    "columns": [
+                        {
+                            "@odata.type": "#microsoft.graph.horizontalSectionColumn",
+                            "webparts": [TEXT, OTHER],
+                        }
+                    ],
+                }
+            ],
+            "verticalSection": {
+                "@odata.type": "#microsoft.graph.verticalSection",
+                "webparts": [SIDE],
+            },
         },
     }
 
     class Handler(JsonHandler):
+        def do_POST(self):
+            assert self.path == "/fake/request_log"
+            self.send_json(200, {"result": calls})
+            calls.clear()
+
         def do_GET(self):
             url = urlsplit(self.path)
             query = parse_qs(url.query)
             calls.append((url.path, query))
             token = self.headers.get("Authorization", "").removeprefix("Bearer ")
             if token not in views and token != "synthetic":
-                return self.send_json(401, {})
+                return self.send_json(
+                    401, {"error": {"code": "InvalidAuthenticationToken", "message": ""}}
+                )
             if url.path in views.get(token, {}):
                 value = views[token][url.path]
                 if isinstance(value, list):
                     value = value.pop(0)
                 if url.query == "after":
-                    return self.send_json(403, {})
+                    return self.send_json(403, {"error": {"code": "accessDenied", "message": ""}})
                 if isinstance(value, int):
-                    return self.send_json(value, {})
+                    return self.send_json(
+                        value, {"error": {"code": "requestFailed", "message": ""}}
+                    )
                 return self.send_json(200, value)
             if url.path == LIST and "$skiptoken" in query:
                 return self.send_json(200, {"value": [PAGE]})
             if url.path in responses:
                 value = responses[url.path]
                 return self.send_json(200, value.pop(0) if isinstance(value, list) else value)
-            self.send_json(404, {})
+            self.send_json(404, {"error": {"code": "itemNotFound", "message": ""}})
 
     with Serving(Handler) as server:
         responses[LIST] = {
@@ -126,14 +170,22 @@ def graph(monkeypatch):
         yield SimpleNamespace(run=run, responses=responses, calls=calls, views=views, source=source)
 
 
-def test_published_pages(graph):
-    detail = graph.responses[DETAIL]
-    graph.responses[LIST]["value"] = [
-        {"id": str(i) + ID[1:], "publishingState": {"level": level, "versionId": version}}
+def unpublished_pages():
+    return [
+        dict(
+            PAGE,
+            id=str(i) + ID[1:],
+            publishingState=dict(PAGE["publishingState"], level=level, versionId=version),
+        )
         for i, (level, version) in enumerate(
             [("draft", "1.0"), ("checkout", "2.0"), ("published", "1.2")]
         )
     ]
+
+
+def test_published_pages(graph):
+    detail = graph.responses[DETAIL]
+    graph.responses[LIST]["value"] = unpublished_pages()
     [page] = graph.run("content").documents[0]["body"]["changes"]
     assert graph.calls == [
         (SITE_PATH, {"$select": ["id,webUrl"]}),
@@ -155,6 +207,11 @@ def test_published_pages(graph):
     }
     listing = graph.run("reconcile").documents[-1]["body"]
     assert listing["complete"] and listing["root_ids"] == [page["root_id"]]
+
+    # Keep the legacy spellings separate from the Graph v1.0 responses.
+    legacy = {**SIDE, "@odata.type": "#oneDrive.textWebPart"}
+    canvas = {"horizontalSections": [], "verticalSection": {"webParts": [legacy]}}
+    assert _canvas_text(canvas) == "Více"
 
 
 @pytest.mark.parametrize(
@@ -196,7 +253,7 @@ def test_explicit_site(graph):
         graph.run("reconcile")
     assert [path for path, _ in graph.calls] == [SITE_PATH]
     site["id"] = SITE
-    graph.responses[LIST]["value"] = [{"id": ID, "publishingState": {"level": "draft"}}]
+    graph.responses[LIST]["value"] = [DRAFT]
     with pytest.raises(ValueError, match="sharepoint_id_invalid"):
         graph.run("reconcile")
     for site in ("root", ID, "https://" + SITE, SITE + "/pages", SITE + "?query"):
@@ -207,21 +264,33 @@ def test_explicit_site(graph):
 def library_files():
     content = "Tým 🦊".encode()
     file = {
+        "@odata.type": "#microsoft.graph.driveItem",
         "id": "01ABC",
         "name": "Notes.md",
-        "file": {},
-        "parentReference": {"driveId": "b!docs", "id": "folder"},
+        "file": {"@odata.type": "#microsoft.graph.file"},
+        "parentReference": {
+            "@odata.type": "#microsoft.graph.itemReference",
+            "driveId": "b!docs",
+            "id": "folder",
+        },
         "size": len(content),
         "eTag": '"v1"',
         "webUrl": URL + "/Notes.md",
         "lastModifiedDateTime": "2026-03-01T10:00:00Z",
     }
     return {
-        DRIVES: {"value": [{"id": "other"}, DRIVE]},
+        DRIVES: {"value": [{"@odata.type": "#microsoft.graph.drive", "id": "other"}, DRIVE]},
         CHILDREN: {"value": [file]},
         ITEM: file,
         ITEM + "/content": content,
     }
+
+
+if __name__ == "__main__":
+    with graph_server([]) as server:
+        server.responses.update(library_files())
+        print(json.dumps({"endpoint": server.source["settings"]["api_endpoint"]}), flush=True)
+        sys.stdin.read()
 
 
 def test_site_library_and_pages(graph):
@@ -267,9 +336,11 @@ def test_tree_moves_and_profiles(graph, provider):
     root = base.removesuffix("/items") + "/root"
     sub = base + "/sub/children"
     deep = base + "/deep/children"
-    files[root] = {"id": "folder", "folder": {}, "root": {}}
+    files[root] = DRIVE_ROOT
     parent = files[ITEM]["parentReference"]
-    child = {"id": "sub", "folder": {}, "parentReference": parent}
+    child = graph_object(
+        "driveItem", id="sub", folder=graph_object("folder"), parentReference=parent
+    )
     files[CHILDREN]["value"].append(child)
     nested = dict(files[ITEM], id="nested", parentReference=dict(parent, id="sub"))
     files[sub] = {
@@ -305,7 +376,7 @@ def test_tree_moves_and_profiles(graph, provider):
         deep,
     ]
     for token, uid in USERS.items():
-        views[token]["/v1.0/me"] = {"id": uid, "accountEnabled": True}
+        views[token]["/v1.0/me"] = graph_object("user", id=uid, accountEnabled=True)
 
     def grants():
         return {
@@ -357,7 +428,7 @@ def test_tree_moves_and_profiles(graph, provider):
     assert len(known) == len(suffixes)
     # A duplicate can match childCount while hiding the other indexed file.
     [branch] = files[sub]["value"]
-    branch["folder"] = {"childCount": 2}
+    branch["folder"] = graph_object("folder", childCount=2)
     files[deep] = {"value": [shared, shared]}
     with pytest.raises(ValueError, match="onedrive_item_invalid"):
         next(source().content(None))
@@ -365,7 +436,7 @@ def test_tree_moves_and_profiles(graph, provider):
     files[deep] = [{"value": [shared], "@odata.nextLink": link}, {"value": [shared]}] * 2
     with pytest.raises(ValueError, match="onedrive_item_invalid"):
         next(source().listing(None))
-    branch["folder"] = {}
+    branch["folder"] = graph_object("folder")
     del files[deep]
     for code in ("http_failure", "graph_response_invalid"):
         with pytest.raises(ValueError, match=code):
@@ -391,7 +462,9 @@ def test_tree_changes_during_scan(graph, provider, event):
     scope = library if provider == "onedrive" else {"site_id": SITE, "library": library}
     base = ITEM.rsplit("/", 1)[0]
     parent = files[ITEM]["parentReference"]
-    child = dict(id="sub", folder={"childCount": 1}, parentReference=parent)
+    child = graph_object(
+        "driveItem", id="sub", folder=graph_object("folder", childCount=1), parentReference=parent
+    )
     files[CHILDREN]["value"].append(child)
     nested = dict(files[ITEM], id="nested", parentReference=dict(parent, id="sub"))
     files[base + "/nested"] = nested
@@ -420,7 +493,7 @@ def test_tree_changes_during_scan(graph, provider, event):
         files[base + "/sub/children"]["value"].append(added)
         files[base + "/added"] = added
         files[base + "/added/content"] = files[ITEM + "/content"]
-        files[base + "/sub"] = dict(child, folder={"childCount": 2})
+        files[base + "/sub"] = dict(child, folder=graph_object("folder", childCount=2))
         [row] = [r for batch in source().content(None) for r in batch.changes.to_pylist()]
         assert row["root_id"].endswith(":added")
     else:
@@ -431,7 +504,7 @@ def test_tree_changes_during_scan(graph, provider, event):
         files[ITEM] = moved
         assert not list(source().content(None))
     for token, uid in USERS.items():
-        graph.views[token]["/v1.0/me"] = {"id": uid, "accountEnabled": True}
+        graph.views[token]["/v1.0/me"] = graph_object("user", id=uid, accountEnabled=True)
         graph.views[token][CHILDREN] = {"value": [child]}
     [grants] = source().permissions(None)
     readers = {doc.root_id.split(":")[-1]: doc.readers for doc in grants.documents}
@@ -476,13 +549,15 @@ def test_only_matching_delegated_versions(graph):
         for (token, uid), state in zip(USERS.items(), (alice, bob), strict=True):
             view = graph.views[token]
             view.clear()
-            view["/v1.0/me"] = {"id": ID if state == "wrong-user" else uid, "accountEnabled": True}
+            view["/v1.0/me"] = graph_object(
+                "user", id=ID if state == "wrong-user" else uid, accountEnabled=True
+            )
             if state == "partial":
                 view[DRIVES] = {"value": [DRIVE], "partial": True}
             elif state == "draft":
-                view[LIST] = {"value": [{"id": ID, "publishingState": {"level": "draft"}}]}
+                view[LIST] = {"value": [DRAFT]}
             elif state == "old-page":
-                old = dict(PAGE, publishingState={"level": "published", "versionId": "1.0"})
+                old = dict(PAGE, publishingState=dict(PAGE["publishingState"], versionId="1.0"))
                 view[LIST] = {"value": [old]}
                 view[DETAIL] = {**files[DETAIL], **old}
             elif state in versions:
@@ -501,8 +576,8 @@ def test_only_matching_delegated_versions(graph):
 
     # Microsoft marks the indexed file as malware. Only the file loses its readers.
     for token, uid in USERS.items():
-        graph.views[token] = {"/v1.0/me": {"id": uid, "accountEnabled": True}}
-    files[ITEM].update(eTag="1", malware={})
+        graph.views[token] = {"/v1.0/me": graph_object("user", id=uid, accountEnabled=True)}
+    files[ITEM].update(eTag="1", malware=graph_object("malware"))
     del files[ITEM + "/content"]
     known = iter([versions["1"]])
     api = runtime.open_connector(source, revision_view=(None, lambda: next(known, [])))

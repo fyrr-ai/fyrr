@@ -1,0 +1,211 @@
+{
+  "source": "https://raw.githubusercontent.com/microsoftgraph/msgraph-metadata/b6cd925918d9cdb2a6b05399c0b332aa42315681/openapi/v1.0/openapi.yaml",
+  "fetched": "2026-12-26",
+  "license": "MIT (see LICENSE)",
+  "projection": "Graph v1.0 GET responses for OneDrive and SharePoint. Flattened allOf, shortened microsoft.graph names, retained selected fields and required annotations. Nullable anyOf references use nullable on the reference. Web parts include the textWebPart fields. Graph spells the sitePage cast graph.sitePage in paths.",
+  "responses": {
+    "/me": "user",
+    "/drives/{drive-id}/root": "driveItem",
+    "/drives/{drive-id}/items/{driveItem-id}": "driveItem",
+    "/drives/{drive-id}/items/{driveItem-id}/children": "driveItemCollectionResponse",
+    "/drives/{drive-id}/items/{driveItem-id}/content": "binary",
+    "/sites/{site-id}": "site",
+    "/sites/{site-id}/drives": "driveCollectionResponse",
+    "/sites/{site-id}/pages/graph.sitePage": "sitePageCollectionResponse",
+    "/sites/{site-id}/pages/{baseSitePage-id}/graph.sitePage": "sitePage"
+  },
+  "components": {
+    "schemas": {
+      "user": {
+        "type": "object",
+        "required": ["@odata.type"],
+        "properties": {
+          "@odata.type": {"type": "string"},
+          "id": {"type": "string"},
+          "accountEnabled": {"type": "boolean", "nullable": true}
+        }
+      },
+      "site": {
+        "type": "object",
+        "required": ["@odata.type"],
+        "properties": {
+          "@odata.type": {"type": "string"},
+          "id": {"type": "string"},
+          "webUrl": {"type": "string", "nullable": true}
+        }
+      },
+      "driveCollectionResponse": {
+        "type": "object",
+        "properties": {
+          "value": {"type": "array", "items": {"$ref": "#/components/schemas/drive"}},
+          "@odata.nextLink": {"type": "string", "nullable": true}
+        }
+      },
+      "drive": {
+        "type": "object",
+        "required": ["@odata.type"],
+        "properties": {
+          "@odata.type": {"type": "string"},
+          "id": {"type": "string"},
+          "driveType": {"type": "string", "nullable": true}
+        }
+      },
+      "driveItemCollectionResponse": {
+        "type": "object",
+        "properties": {
+          "value": {"type": "array", "items": {"$ref": "#/components/schemas/driveItem"}},
+          "@odata.nextLink": {"type": "string", "nullable": true}
+        }
+      },
+      "driveItem": {
+        "type": "object",
+        "required": ["@odata.type"],
+        "properties": {
+          "@odata.type": {"type": "string"},
+          "id": {"type": "string"},
+          "name": {"type": "string", "nullable": true},
+          "file": {"$ref": "#/components/schemas/file", "nullable": true},
+          "folder": {"$ref": "#/components/schemas/folder", "nullable": true},
+          "package": {"$ref": "#/components/schemas/package", "nullable": true},
+          "remoteItem": {"$ref": "#/components/schemas/remoteItem", "nullable": true},
+          "deleted": {"$ref": "#/components/schemas/deleted", "nullable": true},
+          "parentReference": {"$ref": "#/components/schemas/itemReference", "nullable": true},
+          "size": {"type": "number", "format": "int64", "nullable": true},
+          "eTag": {"type": "string", "nullable": true},
+          "webUrl": {"type": "string", "nullable": true},
+          "lastModifiedDateTime": {"pattern": "^[0-9]{4,}-(0[1-9]|1[012])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,12})?(Z|[+-][0-9][0-9]:[0-9][0-9])$", "type": "string", "format": "date-time"},
+          "malware": {"$ref": "#/components/schemas/malware", "nullable": true},
+          "root": {"$ref": "#/components/schemas/root", "nullable": true}
+        }
+      },
+      "itemReference": {
+        "type": "object",
+        "required": ["@odata.type"],
+        "properties": {
+          "@odata.type": {"type": "string"},
+          "id": {"type": "string", "nullable": true},
+          "driveId": {"type": "string", "nullable": true},
+          "siteId": {"type": "string", "nullable": true}
+        }
+      },
+      "folder": {
+        "type": "object",
+        "required": ["@odata.type"],
+        "properties": {
+          "@odata.type": {"type": "string"},
+          "childCount": {"maximum": 2147483647, "minimum": -2147483648, "type": "number", "format": "int32", "nullable": true}
+        }
+      },
+      "file": {
+        "type": "object",
+        "required": ["@odata.type"],
+        "properties": {
+          "@odata.type": {"type": "string"},
+          "mimeType": {"type": "string", "nullable": true}
+        }
+      },
+      "package": {"type": "object", "required": ["@odata.type"], "properties": {"@odata.type": {"type": "string"}}},
+      "remoteItem": {"type": "object", "required": ["@odata.type"], "properties": {"@odata.type": {"type": "string"}}},
+      "deleted": {"type": "object", "required": ["@odata.type"], "properties": {"@odata.type": {"type": "string"}}},
+      "malware": {"type": "object", "required": ["@odata.type"], "properties": {"@odata.type": {"type": "string"}}},
+      "root": {"type": "object", "required": ["@odata.type"], "properties": {"@odata.type": {"type": "string"}}},
+      "sitePageCollectionResponse": {
+        "type": "object",
+        "properties": {
+          "value": {"type": "array", "items": {"$ref": "#/components/schemas/sitePage"}},
+          "@odata.nextLink": {"type": "string", "nullable": true}
+        }
+      },
+      "sitePage": {
+        "type": "object",
+        "required": ["@odata.type"],
+        "properties": {
+          "@odata.type": {"type": "string"},
+          "id": {"type": "string"},
+          "publishingState": {"$ref": "#/components/schemas/publicationFacet", "nullable": true},
+          "title": {"type": "string", "nullable": true},
+          "webUrl": {"type": "string", "nullable": true},
+          "lastModifiedDateTime": {"pattern": "^[0-9]{4,}-(0[1-9]|1[012])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,12})?(Z|[+-][0-9][0-9]:[0-9][0-9])$", "type": "string", "format": "date-time"},
+          "parentReference": {"$ref": "#/components/schemas/itemReference", "nullable": true},
+          "canvasLayout": {"$ref": "#/components/schemas/canvasLayout", "nullable": true}
+        }
+      },
+      "publicationFacet": {
+        "type": "object",
+        "required": ["@odata.type"],
+        "properties": {
+          "@odata.type": {"type": "string"},
+          "level": {"type": "string", "nullable": true},
+          "versionId": {"type": "string", "nullable": true},
+          "checkedOutBy": {"$ref": "#/components/schemas/identitySet", "nullable": true}
+        }
+      },
+      "identitySet": {"type": "object", "required": ["@odata.type"], "properties": {"@odata.type": {"type": "string"}}},
+      "canvasLayout": {
+        "type": "object",
+        "required": ["@odata.type"],
+        "properties": {
+          "@odata.type": {"type": "string"},
+          "horizontalSections": {"type": "array", "items": {"$ref": "#/components/schemas/horizontalSection"}},
+          "verticalSection": {"$ref": "#/components/schemas/verticalSection", "nullable": true}
+        }
+      },
+      "horizontalSection": {
+        "type": "object",
+        "required": ["@odata.type"],
+        "properties": {
+          "@odata.type": {"type": "string"},
+          "columns": {"type": "array", "items": {"$ref": "#/components/schemas/horizontalSectionColumn"}}
+        }
+      },
+      "horizontalSectionColumn": {
+        "type": "object",
+        "required": ["@odata.type"],
+        "properties": {
+          "@odata.type": {"type": "string"},
+          "webparts": {"type": "array", "items": {"$ref": "#/components/schemas/textWebPart"}}
+        }
+      },
+      "verticalSection": {
+        "type": "object",
+        "required": ["@odata.type"],
+        "properties": {
+          "@odata.type": {"type": "string"},
+          "webparts": {"type": "array", "items": {"$ref": "#/components/schemas/textWebPart"}}
+        }
+      },
+      "textWebPart": {
+        "type": "object",
+        "required": ["@odata.type"],
+        "properties": {
+          "@odata.type": {"type": "string"},
+          "innerHtml": {"type": "string", "nullable": true}
+        }
+      },
+      "ODataErrors.ODataError": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {"$ref": "#/components/schemas/ODataErrors.MainError"}
+        }
+      },
+      "ODataErrors.MainError": {
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {"type": "string"},
+          "message": {"type": "string"}
+        }
+      },
+      "binary": {
+        "type": "string",
+        "format": "binary"
+      }
+    }
+  }
+}
