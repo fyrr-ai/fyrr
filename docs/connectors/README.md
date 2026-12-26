@@ -100,7 +100,7 @@ supports `fixed`.
 | Connector | `type` | Reads | Rights with `sync` | Tested |
 | --- | --- | --- | --- | --- |
 | [Azure Blob Storage](azure-blob.md) | `azure-blob` | Files under one container prefix | Profiles | Simulated |
-| [Box](box.md) | `box` | Files in one folder | Profiles | Daily |
+| [Box](box.md) | `box` | Files in a folder or tree | Profiles | Daily |
 | [Dropbox](dropbox.md) | `dropbox` | Files in one folder | Profiles | Simulated |
 | [Google Cloud Storage](gcs.md) | `gcs` | Files under one bucket prefix | Profiles | Simulated |
 | [Google Drive](google-drive.md) | `google-drive` | Docs, Sheets, Slides and uploaded files | Imported | Simulated |

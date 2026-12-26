@@ -1,4 +1,4 @@
-"""One Box folder with a stable ID per source."""
+"""One Box folder or the tree below it."""
 
 from .._files import FileScope
 from .._profiles import Principal, profiles
@@ -31,8 +31,29 @@ class Settings(ConfigModel):
 
 
 class Scope(FileScope):
-    folder_id: str = setting(description="Non-root Box folder ID", pattern="^[1-9][0-9]*$")
+    folder_id: str | None = setting(
+        description="Box folder ID. Omit for the whole tree",
+        default=None,
+        pattern="^[1-9][0-9]*$",
+    )
+    include_subfolders: bool = setting(
+        description="Read the tree below the folder or account root", default=False
+    )
+
+    @classmethod
+    def json_schema(cls) -> dict:
+        return {
+            **super().json_schema(),
+            "if": {
+                "required": ["include_subfolders"],
+                "properties": {"include_subfolders": {"const": True}},
+            },
+            "else": {"required": ["folder_id"]},
+        }
 
     def __post_init__(self):
-        if self.folder_id != self.folder_id.strip():
+        if self.folder_id is None:
+            if not self.include_subfolders:
+                raise ConfigError("scope.folder_id", "required unless include_subfolders is true")
+        elif self.folder_id != self.folder_id.strip():
             raise ConfigError("scope.folder_id", "unexpected whitespace")
