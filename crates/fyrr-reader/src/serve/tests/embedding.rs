@@ -1241,7 +1241,7 @@ async fn a_policy_change_before_a_cancellation_refuses_the_request_on_storage() 
                 "stdio".to_owned(),
                 rmcp::model::NumberOrString::Number(id.into()),
             );
-            let token = crate::sync::lock(&fixture.service.cancellations)[&key].clone();
+            let token = crate::sync::lock(&fixture.service.cancellations)[&key][0].clone();
             fixture.wire.cancel(id).await;
             tokio::time::timeout(Duration::from_secs(5), token.cancelled())
                 .await
