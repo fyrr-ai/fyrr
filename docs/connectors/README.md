@@ -3,7 +3,7 @@
 > **In short**
 >
 > - A connector copies documents, and who may read them, from one service into
->   fyrr. There are 59 of them, listed [below](#all-connectors).
+>   fyrr. There are 60 of them, listed [below](#all-connectors).
 > - To add one, install it, give it a read-only credential, describe it in
 >   `fyrr.toml`, then sync and commit.
 > - For other services, [import a JSON Lines file](jsonl.md) (needs v0.3.0) or
@@ -139,6 +139,7 @@ supports `fixed`.
 | [Notion](notion.md) | `notion` | Pages and database rows under the pages you select | Profiles | Daily |
 | [OneNote](onenote.md) | `onenote` | Pages in one section | Profiles | Simulated |
 | [Outline](outline.md) | `outline` | Published documents in one collection | Imported | Daily |
+| [Paperless-ngx](paperless-ngx.md) (needs v0.3.0) | `paperless-ngx` | Current OCR text and metadata of visible documents | Fixed readers only | Simulated |
 
 ### Issues and code
 
