@@ -52,7 +52,8 @@ Only allow the hosts of the sources you configure.
 | Google service account for those four sources (needs v0.3.0) | `oauth2.googleapis.com` | Signed assertion, scopes and delegated user if any | `service_account`, default API origin only |
 | OneDrive, SharePoint, OneNote, Outlook, Outlook Calendar, Teams | `graph.microsoft.com` | Drive, site, section, mailbox, calendar and channel requests | `api_endpoint` |
 | Granola | `public-api.granola.ai` | Space, folder and note IDs, update timestamps and page cursors | `api_endpoint` |
-| Box, Dropbox, Zoom | `api.box.com`, `api.dropboxapi.com` and `content.dropboxapi.com`, `api.zoom.us` and `zoom.us` or regional recording hosts | File paths, folder, meeting and transcript IDs | `api_endpoint` |
+| Box, Dropbox, Zoom | `api.box.com`, `api.dropboxapi.com` and `content.dropboxapi.com`, `api.zoom.us` and `zoom.us` or regional recording hosts | File paths, folder, meeting and transcript IDs | `api_endpoint`, Dropbox downloads can use `content_endpoint` (needs v0.3.0) |
+| Dropbox offline access (needs v0.3.0) | `api.dropboxapi.com/oauth2/token` | App key, app secret and refresh token | `app`, default API and download origins only |
 | Box app (needs v0.3.0) | `api.box.com/oauth2/token` | Client ID, client secret, subject type and enterprise or user ID | `app`, default API origin only |
 | Box, OneDrive, SharePoint, Zoom downloads | `*.boxcloud.com`, `*.sharepoint.com`, `*.files.1drv.com`, `my.microsoftpersonalcontent.com`, `*.zoom.us` | Download URL, which can carry its own authorization | File or transcript in scope and API redirect |
 | S3 source | `s3.<region>.amazonaws.com` | Signed list and file requests | `region` or `api_endpoint`, independent of index storage |

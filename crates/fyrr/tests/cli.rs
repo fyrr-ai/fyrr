@@ -859,7 +859,26 @@ scope.team_id = "c5016ea0-d0a7-42db-aa67-463aea143149"
                 }
             }
         }
+        let check_app = |provider: &str, scope: &str, login: &str, error: &str| {
+            let path = sandbox.input(
+                "fyrr.toml",
+                &config_with(&format!(
+                    "\n[[sources]]\nid='{provider}'\ntype='{provider}'\n{sync}\nscope.{scope}\n[sources.settings]\n{login}\nprofiles=[{{user_id='alice',access_token={{env='ALICE'}}}}]\n"
+                )),
+            );
+            let config = config_arg(&path);
+            let output = fyrr(&["--config", &config, "config", "check", "--no-env"], false);
+            let (_, stderr) = text(&output);
+            if error.is_empty() {
+                assert!(output.status.success(), "{stderr}");
+            } else {
+                assert_eq!(output.status.code(), Some(EXIT_CONFIG), "{stderr}");
+                assert!(stderr.contains(&format!("sources[0].{error}")), "{stderr}");
+            }
+        };
         let app = "app = {client_id='client', client_secret={env='KEY'}, subject_type='enterprise', subject_id='42'}";
+        let dropbox =
+            "app = {client_id='client', client_secret={env='KEY'}, refresh_token={env='REFRESH'}}";
         let choice = "settings: set exactly one of access_token or app";
         for (login, error) in [
             ("", choice),
@@ -876,21 +895,31 @@ scope.team_id = "c5016ea0-d0a7-42db-aa67-463aea143149"
             (app, ""),
             (token, ""),
         ] {
-            let path = sandbox.input(
-                "fyrr.toml",
-                &config_with(&format!(
-                    "\n[[sources]]\nid='box'\ntype='box'\n{sync}\nscope.folder_id='42'\n[sources.settings]\n{login}\nprofiles=[{{user_id='alice',access_token={{env='ALICE'}}}}]\n"
-                )),
-            );
-            let config = config_arg(&path);
-            let output = fyrr(&["--config", &config, "config", "check", "--no-env"], false);
-            let (_, stderr) = text(&output);
-            if error.is_empty() {
-                assert!(output.status.success(), "{stderr}");
-            } else {
-                assert_eq!(output.status.code(), Some(EXIT_CONFIG), "{stderr}");
-                assert!(stderr.contains(&format!("sources[0].{error}")), "{stderr}");
-            }
+            check_app("box", "folder_id='42'", login, error);
+        }
+        for (login, error) in [
+            ("", choice),
+            (&format!("{dropbox}\n{token}"), choice),
+            (
+                &format!("{dropbox}\napi_endpoint='https://other.example'"),
+                "settings.api_endpoint: use the default Dropbox endpoint with app",
+            ),
+            (
+                &format!("{dropbox}\ncontent_endpoint='https://other.example'"),
+                "settings.content_endpoint: use the default Dropbox endpoint with app",
+            ),
+            (
+                &dropbox.replace("'client'", "'bad id'"),
+                "settings.app.client_id",
+            ),
+            (
+                &dropbox.replace("{env='REFRESH'}", "'inline'"),
+                "settings.app.refresh_token",
+            ),
+            (dropbox, ""),
+            (token, ""),
+        ] {
+            check_app("dropbox", "folder_path='/Docs'", login, error);
         }
         let graph = r#"type = "onedrive"
 [sources.settings.app]

@@ -331,7 +331,7 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
             source.provider.as_str(),
             "sharepoint" | "onedrive" | "teams" | "outlook" | "outlook-calendar"
         );
-        if graph || source.provider == "box" {
+        if graph || matches!(source.provider.as_str(), "box" | "dropbox") {
             if source.provider == "teams" && sync && !source.scope.contains_key("channel_id") {
                 issues.push(Issue::error(
                     at("scope.channel_id"),
@@ -358,20 +358,25 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
                     "cannot be used with app",
                 ));
             }
-            let endpoint = source.settings.get("api_endpoint").and_then(Value::as_str);
-            let (default, message) = if graph {
-                (
-                    "https://graph.microsoft.com",
-                    "use the default Graph endpoint with app",
-                )
-            } else {
-                (
-                    "https://api.box.com",
-                    "use the default Box endpoint with app",
-                )
-            };
-            if app && endpoint.is_some_and(|url| url != default) {
-                issues.push(Issue::error(at("settings.api_endpoint"), message));
+            if app {
+                let (default, name) = match source.provider.as_str() {
+                    "box" => ("https://api.box.com", "Box"),
+                    "dropbox" => ("https://api.dropboxapi.com", "Dropbox"),
+                    _ => ("https://graph.microsoft.com", "Graph"),
+                };
+                let mut check_endpoint = |field: &str, expected: &str| {
+                    let endpoint = source.settings.get(field).and_then(Value::as_str);
+                    if endpoint.is_some_and(|url| url != expected) {
+                        issues.push(Issue::error(
+                            at(&format!("settings.{field}")),
+                            format!("use the default {name} endpoint with app"),
+                        ));
+                    }
+                };
+                check_endpoint("api_endpoint", default);
+                if source.provider == "dropbox" {
+                    check_endpoint("content_endpoint", "https://content.dropboxapi.com");
+                }
             }
         }
         if let Some(default) = google_endpoint(&source.provider) {

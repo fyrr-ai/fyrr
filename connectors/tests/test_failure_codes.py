@@ -23,6 +23,11 @@ SHARED = ("http_failure", "rate_header_invalid", "rate_limited", "response_inval
 COMPOSED = {
     *host.CHECK_CONFIG_CODES.values(),
     "source_config_invalid",
+    *(
+        f"{provider}_token_{reason}"
+        for provider in ("box", "dropbox")
+        for reason in ("invalid", "refused")
+    ),
     *(prefix + code for prefix in ("", "jira_", "slack_") for code in SHARED),
     *(prefix + "response_limit" for prefix in ("jira_", "slack_")),
     *("transient_failure", "jira_transient_failure", "jira_auth_failure"),

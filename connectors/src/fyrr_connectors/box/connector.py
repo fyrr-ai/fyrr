@@ -5,7 +5,6 @@ from collections import deque
 from collections.abc import Iterator
 from datetime import datetime
 from functools import cached_property, partial
-from time import monotonic
 from typing import Self
 
 from .. import _http
@@ -14,45 +13,10 @@ from .._files import FORMATS, TEXT, require_documents
 from .._http import MAX_RESPONSE, entries
 from .._profiles import Principal
 from .._snapshot import File
-from .._snapshot_http import client
-from .config import App, Scope, Settings
+from .._snapshot_http import OAuthToken, client
+from .config import Scope, Settings
 
 MAX_DEPTH = 100
-
-
-class AppToken:
-    def __init__(self, app: App):
-        self.app = app
-        self._token = ""
-        self._renew_at = 0.0
-
-    def __call__(self, refresh: bool) -> str:
-        now = monotonic()
-        if not refresh and self._token and now < self._renew_at:
-            return self._token
-        self._token = ""
-        form = {
-            "grant_type": "client_credentials",
-            "client_id": self.app.client_id,
-            "client_secret": self.app.client_secret.reveal(),
-            "box_subject_type": self.app.subject_type,
-            "box_subject_id": self.app.subject_id,
-        }
-        # Never send API headers, cookies or .netrc credentials to the token endpoint.
-        with _http.session() as login:
-            login.auth = lambda request: request
-            with _http.response(
-                login, "POST", "https://api.box.com/oauth2/token", data=form
-            ) as response:
-                if response.status_code in (400, 401):
-                    raise _http.ApiError("box_token_refused", status=401)
-                if response.status_code != 200:
-                    raise _http.ApiError("http_failure", status=response.status_code)
-                invalid = ValueError("box_token_invalid")
-                raw = _http.read_body(response, 64 << 10, invalid)
-        self._token, seconds = _http.bearer_token(raw, invalid)
-        self._renew_at = now + seconds - min(60, seconds / 10)
-        return self._token
 
 
 def _items(client, folder: str, scope: Scope, count) -> Iterator[dict]:
@@ -227,8 +191,17 @@ class Box(CheckpointedFiles[Settings, Scope]):
     @cached_property
     def _client(self):
         settings = self.context.settings
-        if settings.app:
-            return partial(client, settings.api_endpoint, {}, token=AppToken(settings.app))
+        if app := settings.app:
+            token = OAuthToken(
+                "box",
+                "https://api.box.com/oauth2/token",
+                grant_type="client_credentials",
+                client_id=app.client_id,
+                client_secret=app.client_secret,
+                box_subject_type=app.subject_type,
+                box_subject_id=app.subject_id,
+            )
+            return partial(client, settings.api_endpoint, {}, token=token)
         assert settings.access_token
         headers = {"Authorization": f"Bearer {settings.access_token.reveal()}"}
         return partial(client, settings.api_endpoint, headers)

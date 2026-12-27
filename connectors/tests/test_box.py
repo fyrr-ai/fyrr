@@ -12,7 +12,7 @@ from documents import pdf, word
 from fake_http import JsonHandler, Serving, WorldAdapter
 from file_scans import scan
 
-from fyrr_connectors import _http, host, runtime, testkit
+from fyrr_connectors import _http, _snapshot_http, host, runtime, testkit
 from fyrr_connectors.box import connector
 from fyrr_connectors.box.config import Scope
 from fyrr_connectors.config import ConfigError
@@ -189,7 +189,7 @@ def test_app_renewal(monkeypatch, caplog, capsys):
         return opened
 
     monkeypatch.setattr(_http, "session", session)
-    monkeypatch.setattr(connector, "monotonic", lambda: now, raising=False)
+    monkeypatch.setattr(_snapshot_http, "monotonic", lambda: now, raising=False)
     monkeypatch.setattr(_http.time, "sleep", lambda wait: None)
     monkeypatch.setattr("requests.sessions.get_netrc_auth", lambda url: ("user", "password"))
     [batch] = scan("box", settings, scope, {}, readers=[]).content(None)

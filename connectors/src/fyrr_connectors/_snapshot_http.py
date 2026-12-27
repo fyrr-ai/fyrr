@@ -2,29 +2,73 @@
 
 import re
 from contextlib import contextmanager
+from time import monotonic
 
 from . import _http
-from .config import ORIGIN
+from .config import ORIGIN, Secret
+
+
+class OAuthToken:
+    """Renew a bearer in memory from a reusable grant on a fixed token endpoint."""
+
+    def __init__(self, provider: str, url: str, **fields: str | Secret):
+        self.provider = provider
+        self.url = url
+        self.fields = fields
+        self._token = ""
+        self._renew_at = 0.0
+
+    def __call__(self, refresh: bool) -> str:
+        now = monotonic()
+        if not refresh and self._token and now < self._renew_at:
+            return self._token
+        self._token = ""
+        form = {
+            key: value.reveal() if isinstance(value, Secret) else value
+            for key, value in self.fields.items()
+        }
+        # Never send API headers, cookies or .netrc credentials to the token endpoint.
+        with _http.session() as login:
+            login.auth = lambda request: request
+            with _http.response(login, "POST", self.url, data=form) as response:
+                if response.status_code in (400, 401):
+                    raise _http.ApiError(f"{self.provider}_token_refused", status=401)
+                if response.status_code != 200:
+                    raise _http.ApiError("http_failure", status=response.status_code)
+                invalid = ValueError(f"{self.provider}_token_invalid")
+                raw = _http.read_body(response, 64 << 10, invalid)
+        self._token, seconds = _http.bearer_token(raw, invalid)
+        self._renew_at = now + seconds - min(60, seconds / 10)
+        return self._token
 
 
 @contextmanager
-def client(origin, headers, *, quota=None, token=None):
+def client(origin, headers, *, quota=None, token=None, content_origin=None):
     """`quota`: the context of a source whose API has a quota per minute. With fixed readers a
     request waits for it. A permissions run that waits for one reader would hold up the
     revocations of the others."""
     origin = origin.rstrip("/")
-    if not re.fullmatch(ORIGIN, origin):
+    if not re.fullmatch(ORIGIN, origin) or (
+        content_origin is not None and not re.fullmatch(ORIGIN, content_origin)
+    ):
         raise ValueError("invalid_api_endpoint")
     with _http.session(headers) as session:
         # Keep proxy and CA settings, but never let .netrc supply or replace credentials.
         session.auth = lambda request: request
-        yield _Client(session, origin, quota is not None and quota.permissions == "fixed", token)
+        yield _Client(
+            session,
+            origin,
+            quota is not None and quota.permissions == "fixed",
+            token,
+            content_origin,
+        )
 
 
 class _Client:
     """Access tokens stay on trusted API origins. Only read operations may be retried."""
 
-    def __init__(self, session, origin, quota, token):
+    def __init__(self, session, origin, quota, token, content_origin):
+        self.content_origin = content_origin or origin
         self.token = token
         self.session = session
         self.origin = origin
@@ -41,14 +85,15 @@ class _Client:
         """Only for read-only operations safe to repeat after a lost response."""
         return self._request("POST", path, json=json)[0]
 
-    def response(self, method, path, retry, **kwargs):
+    def response(self, method, path, retry, *, download=False, **kwargs):
+        origin = self.content_origin if download else self.origin
         refresh = False
         while True:
             self.pages += 1
             if self.pages > _http.MAX_PAGES or not path.startswith("/"):
                 raise ValueError("invalid_page")
             token = self.token(refresh) if self.token else None
-            response = _http.response(self.session, method, self.origin + path, token, **kwargs)
+            response = _http.response(self.session, method, origin + path, token, **kwargs)
             if response.status_code != 401 or not self.token or retry.refreshed:
                 return response
             response.close()

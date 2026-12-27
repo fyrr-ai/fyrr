@@ -219,11 +219,13 @@ def retry(policy: RetryPolicy, transport_error, budget_error=None):
     return decorate
 
 
-def response(opened, method, url, token=None, *, timeout=(10, 30), **kwargs):
+def response(opened, method, url, token=None, *, headers=None, timeout=(10, 30), **kwargs):
+    if token is not None:
+        headers = {**(headers or {}), "Authorization": f"Bearer {token}"}
     return opened.request(
         method,
         url,
-        headers={"Authorization": f"Bearer {token}"} if token is not None else {},
+        headers=headers,
         timeout=request_timeout(timeout),
         stream=True,
         allow_redirects=False,

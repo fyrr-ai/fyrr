@@ -36,16 +36,21 @@ fn writer_terminal(config: &Path, args: &[&str]) -> Vec<String> {
 fn login_failures_in_writer_status_on_storage() {
     let chat = synthetic::Server::start("test_google_chat.py");
     let box_api = synthetic::Server::start("test_box.py");
+    let dropbox = synthetic::Server::start("test_dropbox.py");
     let (config, _root) = setup_sized(Backend::selected(), 0);
     let source = format!(
         "[[sources]]\nid='chat'\ntype='google-chat'\n{}\nscope.space_id='AAAA'\n\
          settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_ACCESS'}}\n\
          [[sources]]\nid='box'\ntype='box'\n{}\nscope.folder_id='42'\n\
+         settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_ACCESS'}}\n\
+         [[sources]]\nid='dropbox'\ntype='dropbox'\n{}\nscope.folder_path='/Docs'\n\
          settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_ACCESS'}}",
         synthetic::FIXED,
         chat.endpoint,
         synthetic::FIXED,
-        box_api.endpoint
+        box_api.endpoint,
+        synthetic::FIXED,
+        dropbox.endpoint
     );
     let base = std::fs::read_to_string(&config).unwrap();
     std::fs::write(&config, format!("{base}\n{source}\n")).unwrap();
@@ -56,6 +61,19 @@ fn login_failures_in_writer_status_on_storage() {
             "expired-marker",
             "box_token_refused",
             "refused authentication",
+        ),
+        (
+            "dropbox",
+            "expired-marker",
+            "dropbox_token_refused",
+            "refresh token",
+        ),
+        ("dropbox", "denied-marker", "http_failure", "denied access"),
+        (
+            "dropbox",
+            "limited-marker",
+            "rate_header_invalid",
+            "rate limit",
         ),
         ("box", "denied-marker", "http_failure", "denied access"),
         ("box", "limited-marker", "rate_header_invalid", "rate limit"),
@@ -86,7 +104,7 @@ fn login_failures_in_writer_status_on_storage() {
             failure["next"].as_str().unwrap().contains(hint),
             "{failure}"
         );
-        if id == "box" {
+        if id != "chat" {
             let table = writer_terminal(&config, &["status", "--sources"]).join("\n");
             assert!(table.contains(cause) && table.contains(hint), "{table}");
             for text in [table, status.to_string(), report(&output)] {
