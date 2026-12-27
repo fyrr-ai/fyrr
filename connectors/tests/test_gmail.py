@@ -283,7 +283,7 @@ def test_attachments(gmail):
     assert read() == plain
 
 
-@pytest.mark.parametrize("failure", [403, 404, "changed", "different bytes"])
+@pytest.mark.parametrize("failure", [403, 404, "changed", "different bytes", "deep forward"])
 def test_attachment_proof(gmail, monkeypatch, failure):
     from file_scans import scan
 
@@ -311,6 +311,22 @@ def test_attachment_proof(gmail, monkeypatch, failure):
     views["Bearer bob"] = mail.copy()
     both = next(source().permissions(None)).documents[0].readers
     assert len(both) == 2
+    if failure == "deep forward":
+        # Send raw JSON so the test server need not recurse through the forwarded mail.
+        forward = {"mimeType": "message/rfc822", "filename": "fwd.eml", "parts": [None]}
+        message = {**MESSAGE, "payload": _multipart("mixed", *parts, forward)}
+        nested = b'{"mimeType":"multipart/mixed","parts":[' * 1100 + b"{}" + b"]}" * 1100
+        mail["messages/ca11"] = json.dumps(message).encode().replace(b"null", nested)
+        views["Bearer alice"] = mail
+        views["Bearer bob"] = {}
+        fresh = scan("gmail", settings, scope, {}, readers=())
+        invalid, sibling = next(fresh.content(None)).changes.to_pylist()
+        assert invalid["root_id"] == first["root_id"] and invalid["sections"][0]["text"] == "\0"
+        assert sibling == second
+        withheld, other = next(source().permissions(None)).documents
+        assert not withheld.readers and other.readers == both[:1]
+        assert [user.id for user in next(source().members(None)).users] == [both[0][4:]]
+        return
     failed = path
     if failure == "changed":
         failed = "messages/ca11"

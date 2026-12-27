@@ -152,8 +152,13 @@ def attach(api, parent: str, item: dict, row: Upsert, limit: int) -> Upsert:
         for section in parts:
             digest.update(hashlib.sha256(section.text.encode()).digest())
     if downloaded:
-        current = api.get(parent, params={"format": "full"})
-        if not isinstance(current, dict) or _stable_message(current) != _stable_message(item):
+        try:
+            current = api.get(parent, params={"format": "full"})
+            same = isinstance(current, dict) and _stable_message(current) == _stable_message(item)
+        except RecursionError:
+            # The recheck also visits nested parts skipped during text extraction.
+            same = False
+        if not same:
             raise ItemError
     return (
         replace(row, sections=sections, source_revision=digest.hexdigest())
