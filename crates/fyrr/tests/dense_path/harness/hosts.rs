@@ -208,7 +208,10 @@ pub(super) async fn hidden_rows(config: &Path) -> Vec<u64> {
     .unwrap();
     let ids = policy
         .hidden_at(manifest.lance_version)
-        .expect("current withdrawal mask");
+        .expect("current withdrawal mask")
+        .iter()
+        .flat_map(|&[start, end]| start..end)
+        .collect::<Vec<_>>();
     let dataset = fyrr_storage::pinned(&loaded, &head).await.unwrap();
     let batch = dataset
         .scan()

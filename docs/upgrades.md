@@ -74,6 +74,7 @@ These changes also affect older writers. Upgrade all readers and then all writer
 
 | Feature | What it writes | An older writer then |
 | --- | --- | --- |
+| [Hidden documents](cli.md#hide-one-document) | Policy 7.0 while any document is hidden. | A 0.2.1 writer refuses to sync, commit or maintain that namespace. |
 | [Retryable writes](http-write.md#retrying-a-write) | An idempotency key needs a [serving head](#what-is-promised) of at least 4.3. A write that skips every row counts too. | Refuses every write to that namespace, ordinary ones included, if it supports heads only up to 4.2. |
 | New write API namespaces [without some indexes](#indexes-that-a-namespace-can-leave-out) | A [content manifest](#what-is-promised) of version 6.1. | Refuses to publish to that namespace, if it supports only 6.0. |
 
@@ -287,7 +288,7 @@ need no migration.
 | Keyword search only (needs v0.3.0) | [7.0](../schemas/content-manifest-vectorless.schema.json) | [6.0](../schemas/policy-artifact-vectorless.schema.json) | Explicit `null` |
 
 **Before [hiding a document](cli.md#hide-one-document) (needs v0.3.0), upgrade
-every reader.** Both formats use [policy 7.0](../schemas/policy-artifact-hidden.schema.json)
+all readers and then all writers.** Both formats use [policy 7.0](../schemas/policy-artifact-hidden.schema.json)
 while any document is hidden. At their next version check, within 60 seconds,
 readers of 0.2.1 refuse policy 7.0 with `authorization_unavailable`. They already
 refuse keyword-only manifests.

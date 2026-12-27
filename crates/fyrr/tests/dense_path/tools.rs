@@ -1471,7 +1471,7 @@ async fn tools_vectorless_publication_on_storage() {
     change_policy(&config, |policy| {
         policy.hidden_rows = Some(fyrr_core::publication::HiddenRows {
             dataset_version: manifest.lance_version + 1,
-            hidden_row_addrs: Vec::new(),
+            ranges: Vec::new(),
         });
     })
     .await;

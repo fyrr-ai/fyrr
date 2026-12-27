@@ -93,16 +93,17 @@ A change that you make in fyrr yourself, such as a retired source or a removed k
 step 2.
 
 To [hide one document](cli.md#hide-one-document) from everyone (needs v0.3.0),
-upgrade all readers first. A 0.2.1 reader refuses the whole namespace under
+upgrade all readers and writers first. Version 0.2.1 refuses the whole namespace under
 policy 7.0. The command publishes the rule without waiting for a sync or commit.
 It applies at the next check, at most 60 seconds after publication. Readers
 exclude the document before ranking and treat it as missing in fetch, counts
 and filter lists. The rule leaves the data in storage.
 
-While a rule is active, the writer publishes the matching row IDs with each
-new dataset version. Readers use them only for that version. If the IDs are
-missing, belong to another version or exceed the limit of 65,536 rows across
-all rules, readers check the document keys instead. This can take extra reads.
+While a rule is active, the writer publishes ranges of matching row IDs with
+each dataset version. A policy can hold up to 65,536 ranges covering at most
+64 million rows in total. Above either limit the writer omits the ranges.
+If they are missing or belong to another version, readers check the document
+keys instead. This can take extra reads.
 
 **fyrr never ends a right because it is old.** The rights published last stay in force until
 newer ones replace them. A failed or partial read publishes nothing. So watch the reads:

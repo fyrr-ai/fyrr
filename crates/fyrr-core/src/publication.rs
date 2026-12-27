@@ -296,17 +296,39 @@ pub struct RetiredSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HiddenRows {
     pub dataset_version: u64,
-    pub hidden_row_addrs: Vec<u64>,
+    /// Sorted, disjoint, nonadjacent [start, end) row ID ranges.
+    pub ranges: Vec<[u64; 2]>,
+}
+
+impl HiddenRows {
+    pub const MAX_RANGES: usize = 65_536;
+    // Bound the bitmap built from even a tiny serialized policy.
+    pub const MAX_ROWS: u64 = 64_000_000;
+
+    fn valid(&self) -> bool {
+        if self.dataset_version == 0 || self.ranges.len() > Self::MAX_RANGES {
+            return false;
+        }
+        let mut previous = None;
+        let mut remaining = Self::MAX_ROWS;
+        for &[start, end] in &self.ranges {
+            if previous.is_some_and(|last| start <= last) || start >= end || end - start > remaining
+            {
+                return false;
+            }
+            remaining -= end - start;
+            previous = Some(end);
+        }
+        true
+    }
 }
 
 impl PolicyArtifact {
-    pub const MAX_HIDDEN_ROWS: usize = 65_536;
-
-    pub fn hidden_at(&self, version: u64) -> Option<&[u64]> {
+    pub fn hidden_at(&self, version: u64) -> Option<&[[u64; 2]]> {
         self.hidden_rows
             .as_ref()
             .filter(|rows| rows.dataset_version == version)
-            .map(|rows| rows.hidden_row_addrs.as_slice())
+            .map(|rows| rows.ranges.as_slice())
     }
 
     pub const VECTORLESS_VERSION: SchemaVersion = SchemaVersion::new(6, 0);
@@ -364,13 +386,7 @@ impl Contract for PolicyArtifact {
             return Err("too many hidden documents".into());
         }
         if let Some(rows) = &self.hidden_rows
-            && (self.hidden_documents.is_empty()
-                || rows.dataset_version == 0
-                || rows.hidden_row_addrs.len() > Self::MAX_HIDDEN_ROWS
-                || !rows
-                    .hidden_row_addrs
-                    .windows(2)
-                    .all(|pair| pair[0] < pair[1]))
+            && (self.hidden_documents.is_empty() || !rows.valid())
         {
             return Err("invalid hidden row mask".into());
         }

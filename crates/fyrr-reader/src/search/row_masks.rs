@@ -7,6 +7,15 @@
 //! row-by-row steps they replaced.
 use super::*;
 
+/// Apply compressed withdrawals without expanding them to individual IDs.
+pub(crate) fn withdrawn(ranges: &[[u64; 2]]) -> RowAddrTreeMap {
+    let mut rows = RowAddrTreeMap::new();
+    for &[start, end] in ranges {
+        rows.insert_range(start..end);
+    }
+    rows
+}
+
 pub(super) fn containers(rows: &RowAddrTreeMap) -> usize {
     rows.iter()
         .map(|(fragment, _)| {

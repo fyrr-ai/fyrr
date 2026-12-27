@@ -447,8 +447,9 @@ fn hidden_policy_schema() -> GeneratedFile {
     });
     let mut rows = schema::<fyrr_core::publication::HiddenRows>();
     rows["properties"]["dataset_version"]["minimum"] = json!(1);
-    rows["properties"]["hidden_row_addrs"]["maxItems"] = json!(PolicyArtifact::MAX_HIDDEN_ROWS);
-    rows["properties"]["hidden_row_addrs"]["uniqueItems"] = json!(true);
+    rows["properties"]["ranges"]["maxItems"] =
+        json!(fyrr_core::publication::HiddenRows::MAX_RANGES);
+    rows["properties"]["ranges"]["uniqueItems"] = json!(true);
     value["properties"]["hidden_rows"] = rows;
     let settings = &mut value["$defs"]["NamespaceSettings"];
     let profile = settings["properties"]["embedding"].take();

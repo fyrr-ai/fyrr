@@ -170,6 +170,7 @@ impl PreparedReader {
         scan.project(&["vector"]).map_err(|_| IncompatibleIndex)?;
         scan.filter(predicate)
             .map_err(|_| IncompatibleIndex)?
+            .with_row_id_prefilter(self.selected_rows().as_ref().clone())
             .with_row_id();
         scan.limit(Some(i64::from(args.count)), None)
             .map_err(|_| IncompatibleIndex)?;

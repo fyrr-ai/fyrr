@@ -691,8 +691,7 @@ impl AdmissionFlight {
             .unwrap_or_default();
         let withdraw = apply_hidden && !hidden.is_empty();
         if withdraw {
-            let blocked: RowAddrTreeMap = hidden.iter().copied().collect();
-            eligible = eligible - blocked;
+            eligible = eligible - row_masks::withdrawn(hidden);
         }
         // Converts containers to runs where that is smaller; the rows are unchanged.
         eligible.optimize();
@@ -1341,7 +1340,7 @@ impl PreparedReader {
         )
     }
 
-    pub(crate) fn hidden_rows(&self) -> &[u64] {
+    pub(crate) fn hidden_rows(&self) -> &[[u64; 2]] {
         self.policy
             .hidden_at(self.manifest.lance_version)
             .unwrap_or_default()

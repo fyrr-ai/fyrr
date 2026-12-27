@@ -932,9 +932,10 @@ With each of these codes, nothing but the lease was written.
 
 ### Hide one document
 
-**Needs v0.3.0. Upgrade every reader before the first hide.** With any document
-hidden, [policy 7.0](upgrades.md#namespace-formats) makes a 0.2.1 reader refuse
-the whole namespace. The writer publishes the change immediately. Readers apply
+**Needs v0.3.0. Upgrade all readers and then all writers before the first hide.**
+While any document is hidden, readers and writers of 0.2.1 refuse
+[policy 7.0](upgrades.md#namespace-formats) for the whole namespace.
+The writer publishes the change immediately. Readers apply
 it at their next version check, [within 60 seconds](security.md#revocation).
 
 ```sh

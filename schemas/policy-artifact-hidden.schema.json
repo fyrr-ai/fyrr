@@ -84,20 +84,26 @@
           "format": "uint64",
           "minimum": 1
         },
-        "hidden_row_addrs": {
+        "ranges": {
           "type": "array",
           "items": {
-            "type": "integer",
-            "format": "uint64",
-            "minimum": 0
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "minItems": 2,
+            "maxItems": 2
           },
+          "description": "Sorted, disjoint, nonadjacent [start, end) row ID ranges.",
           "maxItems": 65536,
           "uniqueItems": true
         }
       },
       "required": [
         "dataset_version",
-        "hidden_row_addrs"
+        "ranges"
       ],
       "title": "HiddenRows",
       "$schema": "https://json-schema.org/draft/2020-12/schema"

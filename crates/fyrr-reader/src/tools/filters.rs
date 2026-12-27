@@ -484,8 +484,7 @@ impl PreparedReader {
             } else {
                 let rows =
                     Self::filter_rows(&self.dataset, &predicate, &RowAddrMask::all_rows()).await?;
-                let blocked: RowAddrTreeMap = hidden.iter().copied().collect();
-                let visible = rows - blocked;
+                let visible = rows - crate::search::row_masks::withdrawn(hidden);
                 if !admitted.selects_all(&visible) {
                     return Err(AuthorizationUnavailable);
                 }
@@ -836,12 +835,10 @@ impl PreparedReader {
         if hidden.is_empty() {
             return Ok(batch);
         }
-        let keep = arrow_array::BooleanArray::from_iter(
-            ids(&batch)?
-                .values()
-                .iter()
-                .map(|id| Some(hidden.binary_search(id).is_err())),
-        );
+        let keep = arrow_array::BooleanArray::from_iter(ids(&batch)?.values().iter().map(|id| {
+            let i = hidden.partition_point(|[_, end]| end <= id);
+            Some(hidden.get(i).is_none_or(|[start, _]| id < start))
+        }));
         lance::deps::datafusion::arrow::compute::filter_record_batch(&batch, &keep)
             .map_err(|_| PublicationRowsInvalid)
     }
@@ -966,18 +963,14 @@ impl PreparedReader {
             scan.project(&projection.into_iter().collect::<Vec<_>>())
                 .map_err(|_| IncompatibleIndex)?;
             scan.filter(&predicate).map_err(|_| IncompatibleIndex)?;
-            if !self.hidden_rows().is_empty() {
+            let hidden = self.hidden_rows();
+            if !hidden.is_empty() {
                 scan.with_row_id();
             }
-            scan.limit(
-                Some(
-                    (self.namespace.config.reader.filter_count_max_rows
-                        + self.hidden_rows().len()
-                        + 1) as i64,
-                ),
-                None,
-            )
-            .map_err(|_| IncompatibleIndex)?;
+            let skipped = hidden.iter().map(|[start, end]| end - start).sum::<u64>();
+            let limit = self.namespace.config.reader.filter_count_max_rows as u64 + skipped + 1;
+            scan.limit(Some(limit as i64), None)
+                .map_err(|_| IncompatibleIndex)?;
             let mut stream = scan
                 .try_into_stream()
                 .await

@@ -780,6 +780,15 @@ async fn identity_write_api_reports_recall_to_an_admin_key_on_storage() {
             .unwrap();
         assert_eq!(response.status(), status, "{body}");
     }
+    // The sample limit applies after removing the first stored row.
+    super::hosts::command(
+        &config,
+        &["writer", "document", "hide", "--source=_api", "--root-id=a"],
+    );
+    let (status, answer) = ask(RECALL_KEY, json!({"count": 3})).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["samples"], 3);
+    assert_eq!(answer["rows"], 3);
     let tied: Vec<_> = (0..150)
         .map(|i| {
             json!({"id":format!("tie-{i}"),

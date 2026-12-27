@@ -928,3 +928,69 @@ async fn cold_search_reads_only_the_winning_fragment_with_withdrawals() {
     cold("sources-both", json!({"query":"only","limit":1}), "one.txt");
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_large_hidden_document_keeps_cold_search_within_budget() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let text = crate::common::without_embedding(&std::fs::read_to_string(&config).unwrap())
+        .replace_exactly(
+            "readers = [\"grp:allow\"]\n[sources.scope]",
+            "readers = [\"grp:allow\"]\n[sources.settings]\nmarkdown_sections = true\n[sources.scope]",
+            1,
+        );
+    std::fs::write(&config, &text).unwrap();
+    std::fs::write(
+        root.join("sources/large.md"),
+        "# hiddenword\n".repeat(65_537),
+    )
+    .unwrap();
+    std::fs::write(root.join("sources/visible.txt"), "visibleword").unwrap();
+    success(&config, &["writer", "namespace", "create"]);
+    super::hosts::worker_sync(&config, &["allowed", "--full"]);
+    success(&config, &["writer", "commit"]);
+    let cold = |label: &str, query: &str| {
+        let seen = Seen::default();
+        let fresh = text.replace_exactly(
+            &root.join("mirror").display().to_string(),
+            &root.join(label).display().to_string(),
+            1,
+        );
+        let (reader, stop, _observer) =
+            behind(root.join(format!("{label}.toml")), &fresh, seen.hook());
+        // A one-shot reader has no background warming racing the count.
+        let answer = success(&reader, &["reader", "search", query, "--limit", "1"]);
+        assert_eq!(
+            answer["hits"].as_array().unwrap().len(),
+            usize::from(query == "visibleword")
+        );
+        stop.store(true, Ordering::SeqCst);
+        seen.all(0)
+            .iter()
+            .filter(|op| op.starts_with("GET "))
+            .count()
+    };
+    let miss = cold("miss", "absent");
+    let hit = cold("hit", "visibleword");
+    assert!(miss > 0 && hit > miss);
+    success(
+        &config,
+        &[
+            "writer",
+            "document",
+            "hide",
+            "--source=allowed",
+            "--root-id=large.md",
+        ],
+    );
+    assert_eq!(cold("hidden-miss", "absent"), miss);
+    assert_eq!(cold("hidden-hit", "visibleword"), hit);
+    cold("hidden-term", "hiddenword");
+    let (head, _) = super::hosts::publication(&config).await;
+    let policy = super::namespaces::storage_of(&config)
+        .join("namespaces/dense-fixture")
+        .join(head.policy.object);
+    assert!(std::fs::metadata(policy).unwrap().len() < 4096);
+    assert_eq!(super::hosts::hidden_rows(&config).await.len(), 65_537);
+    std::fs::remove_dir_all(root).unwrap();
+}

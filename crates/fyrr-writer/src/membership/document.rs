@@ -107,24 +107,40 @@ pub(crate) async fn hidden_rows(
     scan.project::<&str>(&[])?
         .with_row_id()
         .filter(&predicate)?
-        .limit(Some((PolicyArtifact::MAX_HIDDEN_ROWS + 1) as i64), None)?;
+        .limit(Some((HiddenRows::MAX_ROWS + 1) as i64), None)?;
     let mut stream = scan.try_into_stream().await?;
-    let mut ids = Vec::new();
+    let mut ids = lance::dataset::scanner::RowAddrTreeMap::new();
+    let mut count = 0;
     while let Some(batch) = stream.try_next().await? {
         let column = batch
             .column_by_name("_rowid")
             .and_then(|a| a.as_any().downcast_ref::<UInt64Array>())
             .filter(|a| a.null_count() == 0)
             .ok_or(WriterError::PublicationInvalid)?;
-        ids.extend_from_slice(column.values());
-        if ids.len() > PolicyArtifact::MAX_HIDDEN_ROWS {
+        count += column.len() as u64;
+        if count > HiddenRows::MAX_ROWS {
             return Ok(None);
         }
+        ids.extend(column.values().iter().copied());
     }
-    ids.sort_unstable();
+    // Scan batches need not arrive in address order. Lance returns sorted,
+    // merged runs within each fragment, even across batch boundaries.
+    let mut ranges = Vec::new();
+    for (fragment, offsets) in ids.iter_runs() {
+        if ranges.len() == HiddenRows::MAX_RANGES {
+            return Ok(None);
+        }
+        let base = u64::from(fragment) << 32;
+        let start = base + u64::from(*offsets.start());
+        let last = base + u64::from(*offsets.end());
+        ranges.push([
+            start,
+            last.checked_add(1).ok_or(WriterError::PublicationInvalid)?,
+        ]);
+    }
     Ok(Some(HiddenRows {
         dataset_version: dataset.version().version,
-        hidden_row_addrs: ids,
+        ranges,
     }))
 }
 

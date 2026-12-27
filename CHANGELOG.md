@@ -14,7 +14,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Breaking
 
-- [Hide a document](docs/cli.md#hide-one-document) from every reader within 60 seconds of publication (needs v0.3.0). Upgrade all readers first. While any document is hidden, policy 7.0 makes readers of 0.2.1 refuse the whole namespace.
+- [Hide a document](docs/cli.md#hide-one-document) from every reader within 60 seconds of publication (needs v0.3.0). Upgrade all readers and writers first. While any document is hidden, readers and writers of 0.2.1 refuse policy 7.0 for the whole namespace.
 
 - Omitting `[embedding]` now creates a keyword-only namespace by default (needs v0.3.0). In 0.2 it created a vector namespace. If your connector or HTTP client supplies vectors, [add an explicit table before creating a new namespace](docs/upgrades.md#namespace-formats). Existing 0.2 vector namespaces keep working unchanged.
 
