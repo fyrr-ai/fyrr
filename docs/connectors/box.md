@@ -2,7 +2,8 @@
 
 > **In short**
 >
-> - **Reads** `.txt`, `.md` and [subtitle files](README.md#subtitles-needs-v030) in
+> - **Reads** `.txt`, `.md`, [HTML](README.md#html-files-needs-v030)
+>   and [subtitle files](README.md#subtitles-needs-v030) in
 >   one Box folder. You can include
 >   [subfolders or the whole account](#scope) and
 >   [PDF and Office files](#pdf-and-office-files).

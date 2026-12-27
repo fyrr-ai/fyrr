@@ -384,6 +384,23 @@ def test_subtitles(dav):
     assert change["sections"] == talk_sections("talk.vtt")
 
 
+def test_html_file(dav):
+    run, _, listing, download, _, _ = dav
+    data = " \ufeff \n<h4>Tým</h4>Čtení<style>noise</style>".encode()
+    listing["entries"] = response(BASE, 1, (1, 0)) + response(BASE + "manual.HTM", 2).replace(
+        f"<oc:size>{len(BODY)}", f"<oc:size>{len(data)}"
+    )
+    download["body"] = data
+    [row] = run()["changes"]
+    assert row["readers"] == ["grp:testkit"]
+    assert row["sections"] == [
+        {
+            "text": "manual.HTM\n\nTým\n\nČtení",
+            "location": {"kind": "heading", "label": "Tým", "index": 0},
+        }
+    ]
+
+
 def test_documents(dav, monkeypatch):
     run, calls, listing, download, settings, _ = dav
     for suffix, data, expected in (
@@ -437,11 +454,14 @@ def test_documents(dav, monkeypatch):
     assert next(scan.permissions(None)).documents[0].readers == ("usr:profile:docs:bob",)
 
 
-@pytest.mark.parametrize("suffix", ["pdf", "docx"])
+@pytest.mark.parametrize("suffix", ["pdf", "docx", "html"])
 def test_full_read_of_published_document_near_limit(dav, monkeypatch, suffix, subtests):
     _, calls, listing, download, settings, _ = dav
     # The published text and filename fit in 64 KiB, but repeated labels do not.
-    data = pdf("x" * 65_510) if suffix == "pdf" else word("", ("Chapter", "x" * 65_501))
+    if suffix == "html":
+        data = b"<h2>Chapter</h2>" + b"x" * 65_503
+    else:
+        data = pdf("x" * 65_510) if suffix == "pdf" else word("", ("Chapter", "x" * 65_501))
     data += b"\n"
     entry = response(BASE + "manual." + suffix, 2)
     listing["entries"] = response(BASE, 1, (1, 0)) + entry.replace(
@@ -500,7 +520,7 @@ def test_full_read_of_published_document_near_limit(dav, monkeypatch, suffix, su
     assert row["source_revision"].startswith("invalid:")
     assert not next(indexed(retry).permissions(None)).documents[0].readers
     reconcile(indexed())
-    download["body"] = b"x" * len(data)
+    download["body"] = b"\xff" * len(data)
     with pytest.raises(ValueError, match="no_readable_items"):
         list(indexed().listing(None))
 

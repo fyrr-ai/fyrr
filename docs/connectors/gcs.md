@@ -2,7 +2,8 @@
 
 > **In short**
 >
-> - **Reads** the `.txt`, `.md` and [subtitle](README.md#subtitles-needs-v030) objects under
+> - **Reads** the `.txt`, `.md`, [HTML](README.md#html-files-needs-v030)
+>   and [subtitle](README.md#subtitles-needs-v030) objects under
 >   one bucket prefix, in its subfolders too, and
 >   [PDF and Office files](#pdf-and-office-files) if you turn them on.
 > - **Needs** a service account (needs v0.3.0) or a token that can list and read objects.

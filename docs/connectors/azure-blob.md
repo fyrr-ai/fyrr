@@ -2,7 +2,8 @@
 
 > **In short**
 >
-> - **Reads** the `.txt`, `.md` and [subtitle](README.md#subtitles-needs-v030) blobs under
+> - **Reads** the `.txt`, `.md`, [HTML](README.md#html-files-needs-v030)
+>   and [subtitle](README.md#subtitles-needs-v030) blobs under
 >   one container prefix, in its subfolders too, and
 >   [PDF and Office files](#pdf-and-office-files) if you turn them on.
 > - **Needs** a Microsoft Entra access token that can list and read the blobs.

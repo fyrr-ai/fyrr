@@ -69,7 +69,8 @@ omits `Sites.Selected`. Try delta reads on a real tenant before relying on them.
    include_documents = false
    ```
 
-The connector reads the `.txt`, `.md` and [subtitle files](README.md#subtitles-needs-v030)
+The connector reads the `.txt`, `.md`, [HTML](README.md#html-files-needs-v030)
+and [subtitle files](README.md#subtitles-needs-v030)
 directly in that folder. Set
 `include_documents = true` and install the extra `documents` for
 [PDF and Office files](README.md#pdf-and-office-files). The

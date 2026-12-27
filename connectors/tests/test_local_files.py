@@ -1203,6 +1203,87 @@ def test_markdown_heading_sections(tmp_path: Path) -> None:
     assert "empty.md" not in named
 
 
+def test_html_sections_and_replacements(tmp_path, monkeypatch, subtests) -> None:
+    import sys
+
+    path = tmp_path / "Field guide.HTML"
+    writer = Writer()
+    path.write_text("<script>old</script>")
+    # The published file used the ordinary UTF-8 revision, even for script-only text.
+    _publish_v1(writer, path)
+    assert not writer.sync([tmp_path], metadata=True)
+    assert writer.listing([tmp_path]) == [path.name]
+
+    path.write_text(
+        "<head>noise<title>noise</title><style>noise</style></head>"
+        "<nav>noise</nav><!--noise--><p>Úvod &amp; text</p>"
+        "<H1>Žluťoučký <b>k&#x16f;ň</b></H1><script>noise</script>"
+        "<p>Malý <i>kůň</i><br>東京</p><noscript><h2>noise</h2></noscript>"
+        "<div hidden>noise</div><template>noise</template>"
+        + "<span>" * 2000
+        + "Konec"
+        + "</span>" * 2000
+        + "<h6>Dodatek<p>Missing end tags"
+    )
+    [row] = writer.sync([tmp_path])
+    assert row["readers"] == ["grp:a"]
+    assert row["sections"] == [
+        {"text": "Úvod & text"},
+        {
+            "text": "Žluťoučký kůň\n\nMalý kůň\n東京\nKonec",
+            "location": {"kind": "heading", "index": 1, "label": "Žluťoučký kůň"},
+        },
+        {
+            "text": "Dodatek\n\nMissing end tags",
+            "location": {"kind": "heading", "index": 2, "label": "Dodatek"},
+        },
+    ]
+    writer.commit()
+    for data in (b"<p>partial<script>noise", b"\xff", b"\0", b"x" * 65537):
+        with subtests.test(size=len(data)):
+            path.write_bytes(data)
+            [row] = writer.sync([tmp_path])
+            assert row["sections"] == [{"text": "\0"}]
+            writer.pending.clear()  # A refused edit leaves the published revision in place.
+    path.write_text("<script>noise</script><style>noise</style><!--noise--><p> </p>")
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "executable", "/bin/false")
+        with pytest.raises(ValueError, match="document_worker_failed"):
+            writer.sync([tmp_path])
+    files = writer.connector([tmp_path])
+    [batch] = files.content(None)
+    [change] = rows_to_json(batch.changes)
+    assert change["op"] == "delete" and files._without_text() == 1
+
+
+@pytest.mark.parametrize("heading", ["", "Čtení", "中" * 6000])
+def test_html_record_budget(tmp_path, heading) -> None:
+    from fyrr_connectors.validate import MAX_METADATA_VALUE_BYTES
+
+    body = "🦊" * 4500
+    title = f"<h3>{heading}</h3>" if heading else ""
+    (tmp_path / "Příručka.htm").write_text("\ufeff \n  " + title + body)
+    [row] = Writer().sync([tmp_path], metadata=True)
+    sections = row["sections"]
+    assert all(len(s["text"].encode()) <= 16_384 for s in sections)
+    assert sections[0]["text"].startswith("Příručka\n\n")
+    label = heading.encode()[:MAX_METADATA_VALUE_BYTES].decode(errors="ignore")
+    repeated = label + "\n\n" if label else ""
+    for index, section in enumerate(sections):
+        if heading:
+            suffix = f" (part {index + 1})" if index else ""
+            name = heading.encode()[: MAX_METADATA_VALUE_BYTES - len(suffix)].decode(
+                errors="ignore"
+            )
+            assert section["location"] == {"kind": "heading", "index": 0, "label": name + suffix}
+        if index:
+            assert section["text"].startswith(repeated)
+    assert (
+        sections[0]["text"] + "".join(s["text"].removeprefix(repeated) for s in sections[1:])
+        == "Příručka\n\n" + (heading + "\n\n" if heading else "") + body
+    )
+
+
 def test_document_locations_survive_record_boundaries_and_upgrades(tmp_path) -> None:
     from documents import PAGE_ONE, pdf, word
 
@@ -1533,20 +1614,36 @@ def test_kernel_read_requires_the_published_file_and_configured_uid(monkeypatch,
         settings["metadata"] = False
         changes = []
         for filename, data in (
+            ("manual.htm", b"<h2>Chapter</h2>" + b"x" * 65_514),
             ("manual.pdf", pdf("x" * 65_524)),
             ("manual.docx", word("", ("Chapter", "x" * 65_515))),
         ):
             doc = base / filename
             doc.write_bytes(data)
             doc.chmod(0o644)
-            revision, raw, _ = _local_probe.read(doc, LIMITS.document_max_bytes, True, False, True)
+            revision, raw, _ = _local_probe.read(
+                doc, LIMITS.document_max_bytes, not filename.endswith(".htm"), False, True
+            )
             assert raw is not None
             changes.append({"root_id": filename, "source_revision": revision})
-        expected = {"manual.pdf": ("usr:" + user,), "manual.docx": ("usr:" + user,)}
+        expected = {c["root_id"]: ("usr:" + user,) for c in changes}
         fresh = {c["root_id"]: c["sections"] for c in run("content")["changes"]}
         for filename in expected:
             assert fresh[filename] == [{"text": "\0"}]
         assert {k: v[0] for k, v in grants().items()} == expected
         doc.write_bytes(word("", ("Edited", "x" * 65_516)))
         expected["manual.docx"] = ()
+        (base / "manual.htm").chmod(0)
+        expected["manual.htm"] = ()
         assert {k: v[0] for k, v in grants().items()} == expected
+
+        # Markup may fit the input limit but overflow a batch with the row metadata.
+        # The published text still fits, so the profile must be able to prove it.
+        scope["include"] = ["*.html"]
+        page = base / " short.html"  # A leading space gives the file a hashed root ID.
+        page.write_bytes(b"<script>" + b"x" * 65_500 + b"</script><h1>Title</h1>")
+        page.chmod(0o644)
+        changes = run("content")["changes"]
+        assert changes[0]["sections"][0]["text"] == "Title"
+        tight = Limits(max_rows=256, document_max_bytes=65_536, max_bytes=65_537)
+        assert grants(tight)[changes[0]["root_id"]][0] == ("usr:" + user,)
