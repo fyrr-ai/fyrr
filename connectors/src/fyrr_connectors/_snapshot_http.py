@@ -48,7 +48,9 @@ class OAuthToken:
                     raise _http.ApiError("http_failure", status=response.status_code)
                 invalid = ValueError(f"{self.provider}_token_invalid")
                 raw = _http.read_body(response, 64 << 10, invalid)
-        self._token, seconds = _http.bearer_token(raw, invalid)
+        self._token, seconds = _http.bearer_token(
+            raw, invalid, salesforce=self.provider == "salesforce"
+        )
         self._renew_at = now + seconds - min(60, seconds / 10)
         return self._token
 

@@ -44,6 +44,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - The [team server](docs/team-login.md) can import a Keycloak realm for Google Workspace, Microsoft Entra ID or [LDAP and Active Directory](docs/team-login.md#ldap-or-active-directory) sign-in.
 - [Azure Blob Storage](docs/connectors/azure-blob.md#renew-the-content-token) can renew its content token during a scan with a Microsoft Entra app (needs v0.3.0).
 - [Azure DevOps](docs/connectors/azure-devops.md#renew-the-content-token) can renew its content token during a scan with a Microsoft Entra service principal (needs v0.3.0).
+- [Salesforce](docs/connectors/salesforce.md#renew-the-content-token) can renew its content token during a scan with OAuth client credentials (needs v0.3.0).
 - [Zoom](docs/connectors/zoom.md#renew-the-content-token) can renew its content token during a scan with a Server-to-Server OAuth app (needs v0.3.0).
 - [Dropbox](docs/connectors/dropbox.md#renew-the-content-token) can renew its content token during a scan with an offline refresh token (needs v0.3.0).
 - [Dropbox](docs/connectors/dropbox.md#scope) can index a folder tree or the whole token root with `include_subfolders = true` (needs v0.3.0).

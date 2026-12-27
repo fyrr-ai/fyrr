@@ -64,6 +64,7 @@ Only allow the hosts of the sources you configure.
 | Azure Blob | Your account's Blob service | Container, prefix and blob names | `api_endpoint`, [Azure account origins only](connectors/azure-blob.md#renew-the-content-token) with `app` |
 | Azure Blob app (needs v0.3.0) | `https://login.microsoftonline.com/<tenant_id>/oauth2/v2.0/token` | Tenant ID, client ID, client secret and Azure Storage scope | `app` |
 | Nextcloud, BookStack, Outline, Jira and Confluence Data Center, YouTrack, Zulip | Your server | File paths, book, collection, project, space and channel IDs | `api_endpoint` |
+| [Salesforce app](connectors/salesforce.md#renew-the-content-token) (needs v0.3.0) | `POST /services/oauth2/token` on your Salesforce My Domain | Client ID and client secret | `app`, HTTPS My Domain `api_endpoint` only |
 | Dynamics 365, Salesforce, ServiceNow, Zendesk, Snowflake | Your instance | Record filters, fields, knowledge base and ticket IDs or SQL for the selected view | `api_endpoint` |
 | Discourse, MediaWiki, RSS, Web | Your site | Public topic, page or feed paths | `api_endpoint` |
 | IMAP, PostgreSQL, SMB | Your mail, database or file server | Mailbox and message IDs, read-only SQL or share and file paths | `settings.host` and `settings.port` |

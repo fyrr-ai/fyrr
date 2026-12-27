@@ -38,6 +38,13 @@ static AZURE_BLOB_ORIGIN: LazyLock<regex::Regex> = LazyLock::new(|| {
     )
 });
 
+// My Domain, including partitioned orgs such as sandboxes.
+static SALESFORCE_ORIGIN: LazyLock<regex::Regex> = LazyLock::new(|| {
+    compiled(
+        r"^https://[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[a-z]{1,63})?\.my\.salesforce\.com$",
+    )
+});
+
 /// Distribution names shown in listings.
 static DISPLAYABLE: LazyLock<regex::Regex> =
     LazyLock::new(|| compiled(r"^[A-Za-z0-9][A-Za-z0-9._+!-]{0,99}$"));
@@ -341,7 +348,7 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
         if graph
             || matches!(
                 source.provider.as_str(),
-                "azure-blob" | "azure-devops" | "box" | "dropbox" | "zoom"
+                "azure-blob" | "azure-devops" | "box" | "dropbox" | "salesforce" | "zoom"
             )
         {
             if source.provider == "teams" && sync && !source.scope.contains_key("channel_id") {
@@ -394,12 +401,29 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
                     "cannot be used with app",
                 ));
             }
-            if app && source.provider == "azure-blob" {
+            if source.provider == "salesforce"
+                && let Some(secret) = source
+                    .settings
+                    .get("app")
+                    .and_then(|a| a.get("client_secret"))
+                && profiles.is_some_and(|p| p.iter().any(|r| r.get("access_token") == Some(secret)))
+            {
+                issues.push(Issue::error(
+                    at("settings.profiles"),
+                    "use a dedicated token for each account",
+                ));
+            }
+            if app && matches!(source.provider.as_str(), "azure-blob" | "salesforce") {
+                let (pattern, name) = if source.provider == "salesforce" {
+                    (&SALESFORCE_ORIGIN, "a Salesforce My Domain")
+                } else {
+                    (&AZURE_BLOB_ORIGIN, "an Azure Blob account")
+                };
                 let endpoint = source.settings.get("api_endpoint").and_then(Value::as_str);
-                if endpoint.is_some_and(|url| !AZURE_BLOB_ORIGIN.is_match(url)) {
+                if endpoint.is_some_and(|url| !pattern.is_match(url)) {
                     issues.push(Issue::error(
                         at("settings.api_endpoint"),
-                        "use an Azure Blob account endpoint with app",
+                        format!("use {name} endpoint with app"),
                     ));
                 }
             } else if app {

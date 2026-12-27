@@ -39,11 +39,13 @@ fn login_failures_in_writer_status_on_storage() {
     let dropbox = synthetic::Server::start("test_dropbox.py");
     let azure = synthetic::Server::start("test_azure_blob.py");
     let devops = synthetic::Server::start("test_azure_devops.py");
+    let salesforce = synthetic::Server::start("test_salesforce.py");
     let zoom = synthetic::Server::start("test_zoom.py");
     let (config, root) = setup_sized(Backend::selected(), 0);
     embed(
         &root,
         &[
+            "Name: 東京 🦊",
             "Výpadek\n\nDéjà & 東京",
             "Úvod #1?.MD\n\nPříručka 🦊",
             "Standup\n\nEva: Příliš\nžlutý\nYuki: 東京",
@@ -60,6 +62,8 @@ fn login_failures_in_writer_status_on_storage() {
          settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_ACCESS'}}\n\
          [[sources]]\nid='devops'\ntype='azure-devops'\n{}\nscope.organization='fyrr'\nscope.project='Ops team'\nscope.work_item_ids=[42]\n\
          settings.api_endpoint='{}'\nsettings.personal_access_token={{env='FYRR_TEST_ACCESS'}}\n\
+         [[sources]]\nid='sales'\ntype='salesforce'\n{}\nscope.object_name='Account'\nscope.record_ids=['001000000000000AAA']\nscope.fields=['Name']\n\
+         settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_ACCESS'}}\n\
          [[sources]]\nid='zoom'\ntype='zoom'\n{}\nscope.host_id='host1'\n\
          scope.from_date='2026-03-01'\nscope.to_date='2026-03-10'\n\
          settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_ACCESS'}}",
@@ -73,6 +77,8 @@ fn login_failures_in_writer_status_on_storage() {
         azure.endpoint,
         synthetic::FIXED,
         devops.endpoint,
+        synthetic::FIXED,
+        salesforce.endpoint,
         synthetic::FIXED,
         zoom.endpoint
     );
@@ -131,6 +137,19 @@ fn login_failures_in_writer_status_on_storage() {
             "azure_devops_token_refused",
             "service principal",
         ),
+        ("sales", "denied-marker", "http_failure", "denied access"),
+        (
+            "sales",
+            "limited-marker",
+            "rate_header_invalid",
+            "rate limit",
+        ),
+        (
+            "sales",
+            "expired-marker",
+            "salesforce_token_refused",
+            "Run As",
+        ),
         ("zoom", "denied-marker", "http_failure", "denied access"),
         (
             "zoom",
@@ -181,7 +200,7 @@ fn login_failures_in_writer_status_on_storage() {
             }
         }
     }
-    for id in ["zoom", "azure", "devops"] {
+    for id in ["zoom", "azure", "devops", "sales"] {
         synthetic::synced(&synthetic::sync(
             &config,
             id,

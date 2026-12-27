@@ -942,6 +942,11 @@ scope.team_id = "c5016ea0-d0a7-42db-aa67-463aea143149"
             }
         }
         let check_app = |provider: &str, scope: &str, login: &str, error: &str| {
+            let user = if provider == "salesforce" {
+                "005000000000001AAA"
+            } else {
+                "alice"
+            };
             let field = if provider == "azure-devops" {
                 "personal_access_token"
             } else {
@@ -950,7 +955,7 @@ scope.team_id = "c5016ea0-d0a7-42db-aa67-463aea143149"
             let path = sandbox.input(
                 "fyrr.toml",
                 &config_with(&format!(
-                    "\n[[sources]]\nid='{provider}'\ntype='{provider}'\n{sync}\nscope.{scope}\n[sources.settings]\n{login}\nprofiles=[{{user_id='alice',{field}={{env='ALICE'}}}}]\n"
+                    "\n[[sources]]\nid='{provider}'\ntype='{provider}'\n{sync}\nscope.{scope}\n[sources.settings]\n{login}\nprofiles=[{{user_id='{user}',{field}={{env='ALICE'}}}}]\n"
                 )),
             );
             let config = config_arg(&path);
@@ -1077,6 +1082,51 @@ scope.team_id = "c5016ea0-d0a7-42db-aa67-463aea143149"
             check_app(
                 "azure-blob",
                 "container='docs'\nscope.prefix='team/'",
+                &format!("api_endpoint='{origin}'\n{login}"),
+                error,
+            );
+        }
+        let salesforce = "app = {client_id='client', client_secret={env='KEY'}}";
+        let domain = "https://example.my.salesforce.com";
+        let wrong = "settings.api_endpoint: use a Salesforce My Domain endpoint with app";
+        for (origin, login, error) in [
+            (domain, "", choice),
+            (domain, &format!("{salesforce}\n{token}"), choice),
+            (custom, salesforce, wrong),
+            (&format!("{domain}.other.test"), salesforce, wrong),
+            (&format!("{domain}:443"), salesforce, wrong),
+            ("https://login.salesforce.com", salesforce, wrong),
+            (
+                domain,
+                &salesforce.replace("'client'", "'bad id'"),
+                "settings.app.client_id",
+            ),
+            (
+                domain,
+                &salesforce.replace("{env='KEY'}", "'inline'"),
+                "settings.app.client_secret",
+            ),
+            (
+                domain,
+                &salesforce.replace(", client_secret={env='KEY'}", ""),
+                "settings.app",
+            ),
+            (
+                domain,
+                &salesforce.replace("KEY", "ALICE"),
+                "settings.profiles: use a dedicated token",
+            ),
+            (domain, salesforce, ""),
+            (
+                "https://example--dev.sandbox.my.salesforce.com",
+                salesforce,
+                "",
+            ),
+            (custom, token, ""),
+        ] {
+            check_app(
+                "salesforce",
+                "object_name='Account'\nscope.record_ids=['001000000000000AAA']\nscope.fields=['Name']",
                 &format!("api_endpoint='{origin}'\n{login}"),
                 error,
             );

@@ -3,11 +3,14 @@
 import math
 import re
 from collections.abc import Iterator
+from contextlib import contextmanager
+from functools import cached_property
+from http.cookiejar import DefaultCookiePolicy
 
 from .._delegated import DelegatedSnapshot
 from .._profiles import Principal
 from .._snapshot import Document
-from .._snapshot_http import client
+from .._snapshot_http import OAuthToken, client
 from .config import Profile, Scope, Settings
 
 
@@ -19,9 +22,8 @@ def _value(value) -> str:
     return str(value)
 
 
-def _identity(endpoint: str, token: str) -> tuple[str, str]:
-    with client(endpoint, {"Authorization": f"Bearer {token}"}) as api:
-        info = api.get("/services/oauth2/userinfo", params={})
+def _identity(api) -> tuple[str, str]:
+    info = api.get("/services/oauth2/userinfo", params={})
     if (
         not isinstance(info, dict)
         or info.get("active") is not True
@@ -39,16 +41,39 @@ class Salesforce(DelegatedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
-    def _access_revisions(self) -> dict[str, str]:
+    @cached_property
+    def _token(self):
         settings = self.context.settings
-        self._primary = _identity(settings.api_endpoint, settings.access_token.reveal())
+        if app := settings.app:
+            return OAuthToken(
+                "salesforce",
+                f"{settings.api_endpoint}/services/oauth2/token",
+                grant_type="client_credentials",
+                client_id=app.client_id,
+                client_secret=app.client_secret,
+            )
+        return None
+
+    @contextmanager
+    def _client(self, profile: Profile | None = None):
+        settings = self.context.settings
+        pasted = profile.access_token if profile else settings.access_token
+        headers = {"Authorization": f"Bearer {pasted.reveal()}"} if pasted else {}
+        with client(settings.api_endpoint, headers, token=None if pasted else self._token) as api:
+            api.session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=()))
+            yield api
+
+    def _access_revisions(self) -> dict[str, str]:
+        with self._client() as api:
+            self._primary = _identity(api)
         return super()._access_revisions()
 
     def _visible(self, profile: Principal, current: dict[str, str]) -> set[str]:
         # A second token can still run as the integration user.
         if not isinstance(profile, Profile):
             raise ValueError("salesforce_profile_invalid")
-        org, user = _identity(self.context.settings.api_endpoint, profile.access_token.reveal())
+        with self._client(profile) as api:
+            org, user = _identity(api)
         if org != self._primary[0] or user == self._primary[1] or user != profile.user_id:
             return set()
         return super()._visible(profile, current)
@@ -59,9 +84,7 @@ class Salesforce(DelegatedSnapshot[Settings, Scope]):
         # The object-specific POST retrieves records, with one result per requested ID.
         path = f"/services/data/v64.0/composite/sobjects/{scope.object_name}"
         body = {"ids": scope.record_ids, "fields": ["Id", *scope.fields]}
-        with client(
-            settings.api_endpoint, {"Authorization": f"Bearer {settings.access_token.reveal()}"}
-        ) as api:
+        with self._client() as api:
             records = api.post_read(path, json=body)
         if not isinstance(records, list) or len(records) != len(scope.record_ids):
             raise ValueError("salesforce_collection_invalid")

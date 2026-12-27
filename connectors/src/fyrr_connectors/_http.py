@@ -317,7 +317,7 @@ def strict_json(raw: bytes, invalid: ValueError):
         raise invalid from None
 
 
-def bearer_token(raw: bytes, invalid: ValueError) -> tuple[str, int]:
+def bearer_token(raw: bytes, invalid: ValueError, *, salesforce: bool = False) -> tuple[str, float]:
     data = strict_json(raw, invalid)
     if (
         not isinstance(data, dict)
@@ -325,10 +325,15 @@ def bearer_token(raw: bytes, invalid: ValueError) -> tuple[str, int]:
         or not isinstance(kind := data.get("token_type", "Bearer"), str)
         or kind.lower() != "bearer"
         or not isinstance(token := data.get("access_token"), str)
-        or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token)
-        or type(seconds := data.get("expires_in")) is not int
-        or not 0 < seconds <= 2**31 - 1
+        or not re.fullmatch(r"[A-Za-z0-9._~+!/-]+=*", token)
+        or ("!" in token and not salesforce)
     ):
+        raise invalid
+    # Salesforce session tokens can contain ! and omit a lifetime. Renew those on 401.
+    if salesforce and "expires_in" not in data:
+        return token, math.inf
+    seconds = data.get("expires_in")
+    if type(seconds) is not int or not 0 < seconds <= 2**31 - 1:
         raise invalid
     return token, seconds
 

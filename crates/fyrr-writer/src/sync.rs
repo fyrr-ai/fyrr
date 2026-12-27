@@ -865,6 +865,9 @@ pub(crate) fn provider_hint(
             (false, _) if code == Some("dropbox_token_refused") => Some(
                 "Dropbox refused authentication. Check the app key, secret and refresh token or replace the pasted access token.",
             ),
+            (false, _) if code == Some("salesforce_token_refused") => Some(
+                "Salesforce refused authentication. Check My Domain, the consumer key, consumer secret and Run As user or replace the pasted access token.",
+            ),
             (false, _) if code == Some("zoom_token_refused") => Some(
                 "Zoom refused authentication. Check the account ID, client ID, secret and required app scopes or replace the pasted access token.",
             ),

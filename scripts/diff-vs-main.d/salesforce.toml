@@ -1,0 +1,73 @@
+# Count record and identity requests across content and personal token rotation.
+storage = ["local"]
+
+[fixture]
+documents = 0
+publish = false
+
+[fixture.fake]
+script = "test_salesforce.py"
+request_log = true
+source = """
+[writer.credentials]
+FYRR_SALESFORCE_ACCESS_TOKEN = "sales-content"
+FYRR_SALESFORCE_ALICE_TOKEN = "sales-alice"
+
+[[sources]]
+id = "sales-accounts"
+type = "salesforce"
+permissions = "sync"
+[sources.intervals]
+permissions = "5m"
+members = "5m"
+[sources.settings]
+api_endpoint = "{endpoint}"
+access_token = { env = "FYRR_SALESFORCE_ACCESS_TOKEN" }
+[[sources.settings.profiles]]
+user_id = "005000000000001AAA"
+access_token = { env = "FYRR_SALESFORCE_ALICE_TOKEN" }
+[sources.scope]
+object_name = "Account"
+record_ids = ["001000000000000AAA"]
+fields = ["Name"]
+"""
+
+[[step]]
+name = "store the content token"
+env = { FYRR_SALESFORCE_ACCESS_TOKEN = "synthetic" }
+run = ["writer", "credential", "--name", "sales-content", "--from-env", "FYRR_SALESFORCE_ACCESS_TOKEN"]
+want = 0
+
+[[step]]
+name = "store the old personal token"
+env = { FYRR_SALESFORCE_ALICE_TOKEN = "expired" }
+run = ["writer", "credential", "--name", "sales-alice", "--from-env", "FYRR_SALESFORCE_ALICE_TOKEN"]
+want = 0
+
+[[step]]
+name = "read the account and check the expired personal token"
+run = ["writer", "sync", "sales-accounts", "--kind", "content", "--kind", "permissions"]
+want = 0
+
+[[step]]
+name = "publish without Alice"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "replace the personal token"
+env = { FYRR_SALESFORCE_ALICE_TOKEN = "alice" }
+run = ["writer", "credential", "--name", "sales-alice", "--from-env", "FYRR_SALESFORCE_ALICE_TOKEN"]
+want = 0
+
+[[step]]
+name = "verify access and reconcile the account"
+run = ["writer", "sync", "sales-accounts", "--kind", "permissions", "--kind", "reconcile"]
+want = 0
+
+[[step]]
+name = "publish access"
+host = "commit"
+run = ["writer", "commit"]
+want = 0

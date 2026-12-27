@@ -483,6 +483,8 @@ salesforce_field_invalid
 salesforce_identity_invalid
 salesforce_profile_invalid
 salesforce_record_invalid
+salesforce_token_invalid
+salesforce_token_refused
 servicenow_article_invalid
 servicenow_comment_invalid
 servicenow_identity_invalid
