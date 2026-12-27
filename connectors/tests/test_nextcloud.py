@@ -438,7 +438,7 @@ def test_documents(dav, monkeypatch):
 
 
 @pytest.mark.parametrize("suffix", ["pdf", "docx"])
-def test_full_read_of_published_document_near_limit(dav, monkeypatch, suffix):
+def test_full_read_of_published_document_near_limit(dav, monkeypatch, suffix, subtests):
     _, calls, listing, download, settings, _ = dav
     # The published text and filename fit in 64 KiB, but repeated labels do not.
     data = pdf("x" * 65_510) if suffix == "pdf" else word("", ("Chapter", "x" * 65_501))
@@ -465,11 +465,26 @@ def test_full_read_of_published_document_near_limit(dav, monkeypatch, suffix):
     [doc] = old.documents()
     revision = doc.revision(data, (), old.context.limits)
 
-    def indexed(*cursors):
+    def indexed(*cursors, full=True):
         pages = iter([[(doc.root_id, revision)]])
         return runtime.open_connector(
-            dict(source, related_cursors=cursors), revision_view=(None, lambda: next(pages, []))
+            dict(source, related_cursors=cursors, full=full),
+            revision_view=(None, lambda: next(pages, [])),
         )
+
+    def reconcile(connector):
+        calls.clear()
+        [page] = connector.listing(None)
+        assert page.complete and list(page.root_ids) == [doc.root_id]
+        assert [tag for _, tag, _ in calls] == ["1", ETAG, "1"]
+
+    for full in (False, True):
+        with subtests.test(full=full):
+            reconcile(indexed(full=full))
+    # A listing can keep an ID without accepting the file for publication.
+    reconcile(runtime.open_connector(source))
+    [new] = next(runtime.open_connector(source).content(None)).changes.to_pylist()
+    assert new["source_revision"].startswith("invalid:")
 
     calls.clear()
     assert not list(indexed().content(None))
@@ -484,6 +499,10 @@ def test_full_read_of_published_document_near_limit(dav, monkeypatch, suffix):
     [row] = next(indexed().content(None)).changes.to_pylist()
     assert row["source_revision"].startswith("invalid:")
     assert not next(indexed(retry).permissions(None)).documents[0].readers
+    reconcile(indexed())
+    download["body"] = b"x" * len(data)
+    with pytest.raises(ValueError, match="no_readable_items"):
+        list(indexed().listing(None))
 
 
 def test_shared_file_at_reader_path(dav, monkeypatch):

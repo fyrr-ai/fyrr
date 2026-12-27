@@ -178,6 +178,7 @@ class File(_Entry):
         *,
         legacy: bool = False,
         published: str | None = None,
+        listing: bool = False,
     ) -> Upsert | None:
         from .local_files import _CONTROLS, _subtitles
 
@@ -194,7 +195,11 @@ class File(_Entry):
                     [Section(text=file_text(self.title, data, limit))]
                     if legacy
                     else file_sections(
-                        self.title, data, limit, title=self.title, published=revision == published
+                        self.title,
+                        data,
+                        limit,
+                        title=self.title,
+                        allow_flat=listing or revision == published,
                     )
                 )
             except (ValueError, OSError) as error:
@@ -334,7 +339,7 @@ class Snapshot(Connector[SettingsT, ScopeT]):
             if indexed_only and doc.root_id not in known:
                 continue
             if not self._unchanged(doc, known):
-                change = self._document_change(doc)
+                change = self._document_change(doc, listing=True)
                 if change is None:
                     roots.remove(doc.root_id)
                 else:
@@ -372,20 +377,39 @@ class Snapshot(Connector[SettingsT, ScopeT]):
 
     @overload
     def _document_change(
-        self, doc: Document, *, legacy: bool = False, published: str | None = None
+        self,
+        doc: Document,
+        *,
+        legacy: bool = False,
+        published: str | None = None,
+        listing: bool = False,
     ) -> Upsert: ...
 
     @overload
     def _document_change(
-        self, doc: File, *, legacy: bool = False, published: str | None = None
+        self,
+        doc: File,
+        *,
+        legacy: bool = False,
+        published: str | None = None,
+        listing: bool = False,
     ) -> Upsert | None: ...
 
     def _document_change(
-        self, doc: Document | File, *, legacy: bool = False, published: str | None = None
+        self,
+        doc: Document | File,
+        *,
+        legacy: bool = False,
+        published: str | None = None,
+        listing: bool = False,
     ) -> Upsert | None:
         if isinstance(doc, File):
             change = doc.render(
-                self._fixed_readers, self.context.limits, legacy=legacy, published=published
+                self._fixed_readers,
+                self.context.limits,
+                legacy=legacy,
+                published=published,
+                listing=listing,
             )
             if change is None:
                 if self._listing_blanks is not None:

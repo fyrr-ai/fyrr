@@ -127,15 +127,15 @@ def file_sections(
     *,
     title: str | None = None,
     reserve: int = 0,
-    published: bool = False,
+    allow_flat: bool = False,
 ) -> list[Section]:
     """Empty text removes a document. Rejected or timed-out files go to quarantine."""
     quarantine = [Section(text="\0")]
     parts = _parse(name, data, limit)
     prefix = f"{title}\n\n".encode(errors="replace").decode() if title else ""
-    if published and parts:
-        # A full read or permission retry can prove a pre-label revision.
-        # New Word layouts may also fit when the old paragraph separators did not.
+    if allow_flat and parts:
+        # Listings prove readability and return only IDs. Labels count when
+        # publishing new content, never when checking a pre-label revision.
         flat = prefix + "\n\n".join(text for _, text in parts)
         if len(flat.encode()) <= limit and "\0" not in flat:
             return [Section(text=flat)]

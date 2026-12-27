@@ -135,7 +135,9 @@ class FileScan(SyncedSnapshot[SettingsT, ScopeT]):
                 seen.remove(doc.root_id)
                 continue
             try:
-                change = self._document_change(doc, published=known.get(doc.root_id))
+                change = self._document_change(
+                    doc, published=known.get(doc.root_id), listing=listing
+                )
             except errors as error:
                 item_error = isinstance(error, self._item_errors) or (
                     isinstance(error, ValueError)
