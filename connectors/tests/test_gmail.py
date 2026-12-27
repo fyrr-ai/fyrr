@@ -981,6 +981,8 @@ def team(monkeypatch):
             body = _file(data)["body"]
             if status == "wrong size":
                 return 200, body | {"size": len(data) + 1}, {}
+            if status == "response_invalid":
+                return 200, b"{", {}
             return status, body, {}
         remote = _file(b"", body={"attachmentId": "file", "size": len(data)})
         payload = _multipart("mixed", _part("text/plain", text), remote)
@@ -1250,16 +1252,27 @@ def test_team_attachment_limit(team, monkeypatch):
         assert not any("/messages/" in path for _, path in team.calls)
 
 
-def test_team_malformed_attachment_retry(team):
+@pytest.mark.parametrize("failure", ["wrong size", "response_invalid", "response_limit"])
+def test_team_attachment_retry(team, monkeypatch, failure):
     team.scope["include_attachments"] = True
-    team.downloads = iter(["wrong size"])
+    oversized = failure == "response_limit"
+    if oversized:
+        # The file fits before base64 encoding, but its JSON response does not.
+        monkeypatch.setattr(_http, "MAX_RESPONSE", 4096)
+        team.copies = 250
+    else:
+        team.downloads = iter([failure])
     [batch] = team.source().content(None)
     rows = batch.changes.to_pylist()
-    assert len(rows[0]["sections"]) == 1
+    assert [s["text"] for s in rows[0]["sections"]] == ["(No subject)\n\nPřehled 東京"]
     team.known.update((r["root_id"], r["source_revision"]) for r in rows)
-    assert not team.grants()["gmail:a:shared"]
-    cursor = team.sync(batch.cursor)
-    assert all(team.grants().values())
+    marker = f"body:files:{testkit.DEFAULT_LIMITS.document_max_bytes}:"
+    assert team.known["gmail:a:shared"].startswith(marker) == oversized
+    assert bool(team.grants()["gmail:a:shared"]) == oversized
+    cursor = batch.cursor
+    if not oversized:
+        cursor = team.sync(cursor)
+        assert all(team.grants().values())
     team.sync(cursor)
     assert not any("/messages/" in path for _, path in team.calls)
 

@@ -132,7 +132,9 @@ def attach(
             try:
                 body = api.get(f"{parent}/attachments/{identity}", params={})
             except ValueError as error:
-                if str(error) in ("response_limit", "response_invalid"):
+                if str(error) == "response_limit":
+                    continue
+                if str(error) == "response_invalid":
                     malformed = True
                     continue
                 raise
