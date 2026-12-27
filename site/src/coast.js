@@ -152,17 +152,16 @@
     }, { threshold: [0, .01, .5, .6] }).observe(canvas);
   }
 
+  /* A canvas in a screen: .bottom lies at its lower edge, the other at the upper one; it fills half of the black there, the rest stays empty.
+     data-ink is the colour of land, without it the coast is sea; data-ship: a ship sails past the text, so the sea may come closer. */
   const top = el => el.getBoundingClientRect().top, bottom = el => el.getBoundingClientRect().bottom;
-  const say = document.querySelector('.say'), access = document.querySelector('.access'), teams = document.querySelector('.teams');
-  const above = screen => (top(screen.querySelector('h2')) - top(screen)) / 2;   // half of the black, the rest stays empty
-  const coasts = [
-    [say.querySelector('canvas'), { up: true, seed: 3, ship: say.querySelector('p'), room: () => bottom(say) - bottom(say.querySelector('p')) - 24 }],
-    [access.querySelector('.top'), { seed: 41, room: () => above(access) }],
-    [access.querySelector('.bottom'), { up: true, seed: 77, ink: RED, room: () => (bottom(access) - bottom(access.lastElementChild)) / 2 }],
-    [teams.querySelector('canvas'), { seed: 23, ink: RED, room: () => above(teams) }],
-    ...[...document.querySelectorAll('.sand canvas')].map((canvas, i) => [canvas, { up: i % 2 === 0, seed: 5 + i * 13, ink: SAND, low: .25, room: () => canvas.parentElement.clientHeight / 2 }]),
-  ];
-  mapDrawn.then(async () => {   // one at a time, so scrolling stays smooth
+  const coasts = [...document.querySelectorAll('.screen > canvas')].map(canvas => {
+    const screen = canvas.parentElement, { seed, ink } = canvas.dataset, up = canvas.matches('.bottom'), ship = 'ship' in canvas.dataset && screen.querySelector('p');
+    const above = () => (top(screen.querySelector('h2, p')) - top(screen)) / 2, below = () => bottom(screen) - bottom(screen.lastElementChild);
+    return [canvas, { up, seed: Number(seed), ink: ink && RED, ship, room: () => !up ? above() : ship ? below() - 24 : below() / 2 }];
+  });
+  document.querySelectorAll('.sand canvas').forEach((canvas, i) => coasts.push([canvas, { up: i % 2 === 0, seed: 5 + i * 13, ink: SAND, low: .25, room: () => canvas.parentElement.clientHeight / 2 }]));
+  Promise.resolve(window.mapDrawn).then(async () => {   // after the map of the homepage, and one at a time, so scrolling stays smooth
     for (const [canvas, options] of coasts) { coast(canvas, options); await new Promise(next => setTimeout(next, 0)); }
   });
 })();

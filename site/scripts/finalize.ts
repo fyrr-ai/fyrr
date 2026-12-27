@@ -9,6 +9,7 @@ const read = (name: string) => readFile(`src/${name}`, 'utf8');
 const style = await read('base.css');
 const geist = await readFile('.content/geist-sans.css', 'utf8');
 const familjen = `@font-face { font-family: Familjen; src: url(data:font/woff2;base64,${await readFile('src/fonts/familjen.woff2', 'base64')}) format('woff2'); font-weight: 400 700; font-display: block; }\n`;
+const screens = familjen + await read('screens.css');   // large type on flat colours
 async function page(template: string, root: string, current: Parameters<typeof renderHeader>[1], ending: 'end' | 'footer', scripts: string[], font = geist) {
   let html = await read(template);
   const parts: [string, string][] = [['<!--HEAD-->', head], ['/*BASE*/', style + font], ['<!--HEADER-->', renderHeader(root, current)],
@@ -21,7 +22,7 @@ async function page(template: string, root: string, current: Parameters<typeof r
   return html;
 }
 const runs = await readFile('data/homepage-runs.json', 'utf8');
-await writeFile('dist/index.html', (await page('page.html', '', undefined, 'end', ['chart.js', 'live.js', 'page.js', 'table.js', 'coast.js'], familjen))
+await writeFile('dist/index.html', (await page('page.html', '', undefined, 'end', ['chart.js', 'live.js', 'page.js', 'table.js', 'coast.js'], screens))
   .replace('/*RUNS*/', () => JSON.stringify(JSON.parse(runs))));
 await writeFile('dist/homepage-runs.json', runs);
 await writeFile('dist/404.html', await page('404.html', '/', undefined, 'footer', []));

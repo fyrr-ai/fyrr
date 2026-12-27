@@ -8,21 +8,6 @@
 <meta property="og:description" content="Connect your apps, index them in your own S3 bucket, and everyone finds only what they may read.">
 <style>
 /*BASE*/
-  :root { --font: Familjen, "Geist Fallback", sans-serif; }
-
-  /* ===== the header, in the type and between the edges of the screens below ===== */
-  .header { letter-spacing: -.01em; }
-  @media (min-width: 641px) {
-    :root { --header: 64px; }
-    .header { padding-inline: max(40px, calc(50vw - 640px)); font-size: 18px; font-weight: 500; }
-    .logo svg { height: 46px; }
-    .nav__item { padding-inline: 16px; line-height: 24px; }
-    .nav__gh { gap: 8px; height: 40px; margin-left: 16px; padding-inline: 16px; }
-    .nav__gh svg { width: 18px; height: 18px; }
-  }
-  @media (min-width: 641px) and (max-width: 1240px), (min-width: 641px) and (max-height: 800px) { :root { --header: 56px; } .header { font-size: 16px; } .logo svg { height: 40px; } .nav__item { padding-inline: 12px; } .nav__gh { height: 36px; margin-left: 12px; padding-inline: 14px; } }
-  @media (min-width: 641px) and (max-width: 860px) { :root { --header: 52px; } .header { padding-inline: 20px; } }
-
   /* ===== hero: the chart fills the first screen ===== */
   .hero-wrapper { position: relative; overflow: hidden; }
   .under { position: absolute; inset: 0; overflow: hidden; background: var(--paper); }
@@ -40,20 +25,6 @@
   .scale-title { font-size: 11px; line-height: 1; text-transform: uppercase; letter-spacing: .08em; }
   @media (max-width: 860px) { .hero { padding-inline: 8px; } }
   @media (max-width: 640px) { .caption { font-size: 24px; } .scale { display: none; } }
-
-  /* ===== a screen: one topic, as high as the window ===== */
-  .screen { position: relative; display: flex; flex-direction: column; justify-content: center; min-height: 100vh; min-height: 100svh; padding: 88px max(40px, calc(50vw - 640px)); overflow: clip; background: #000; color: #fff; font-weight: 500; letter-spacing: -.01em; }
-  .screen > canvas { position: absolute; left: 0; image-rendering: pixelated; image-rendering: crisp-edges; }   /* a coast, drawn by coast.js */
-  .screen > :not(canvas) { position: relative; }
-  .screen .top { top: 0; }
-  .screen .bottom { bottom: 0; }
-  .screen h2, #start .title { font-size: 48px; line-height: 1.2; font-weight: 600; letter-spacing: -.035em; }
-  .screen h2 span { display: block; color: #7f7f84; }
-  .face { display: block; flex: none; image-rendering: pixelated; image-rendering: crisp-edges; }
-  #start { --gutter: max(40px, calc(50vw - 640px)); }
-  #start .wrap { max-width: 1280px; }
-  @media (max-width: 1240px), (max-height: 800px) { .screen h2, #start .title { font-size: 44px; } }
-  @media (max-width: 860px) { .screen { padding-inline: 20px; } .screen h2, #start .title { font-size: min(34px, 7.2vw); } #start { --gutter: 20px; } }
 
   /* ===== what fyrr is: white says what, grey says how, yellow is the result ===== */
   .say { padding-bottom: 200px; }
@@ -202,8 +173,6 @@
   @media (max-width: 380px) { .setups > :last-child .box { font-size: 13px; line-height: 15px; } }
 
   /* ===== connectors: the best known apps, the full list is in the docs ===== */
-  .sand { height: 56px; overflow: clip; background: #000; }   /* a bar of sand keeps two black screens apart */
-  .sand canvas { display: block; image-rendering: pixelated; image-rendering: crisp-edges; }
   .apps { padding-block: 88px 72px; }
   .tiles { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 16px; margin-top: 56px; }
   .tiles li { display: grid; place-items: center; height: 124px; background: #19191c; }
@@ -235,7 +204,7 @@
 
 <main>
 <section class="screen say" id="how">
-  <canvas class="bottom" aria-hidden="true"></canvas>
+  <canvas class="bottom" data-seed="3" data-ship aria-hidden="true"></canvas>
   <p>fyrr is open source full&#8209;text and vector search for teams and their agents: blazing fast, scalable and cheap. <span>Connect <span class="marks" role="img" aria-label="Slack, Notion, Jira, Google Drive and 53 more"><i><img src="/art/logos/slack.svg" alt=""></i><i><img src="/art/logos/notion.svg" alt=""></i><i><img src="/art/logos/jira.svg" alt=""></i><i><img src="/art/logos/google-drive.svg" alt=""></i><i><small>+53</small></i></span> apps, index them in your own S3 bucket and get the right context from a million documents in&nbsp;</span><b>~13&nbsp;ms.</b></p>
 </section>
 
@@ -250,7 +219,7 @@
 </section>
 
 <section class="screen access" id="access">
-  <canvas class="top" aria-hidden="true"></canvas><canvas class="bottom" aria-hidden="true"></canvas>
+  <canvas class="top" data-seed="41" aria-hidden="true"></canvas><canvas class="bottom" data-seed="77" data-ink="red" aria-hidden="true"></canvas>
   <h2>Everyone finds only what they may read. <span>fyrr respects the permissions from your apps.</span></h2>
   <p class="ask"><small>Everyone asks the same question:</small>Why did we stop retrying failed payments?</p>
   <div class="fork" aria-hidden="true"></div>
@@ -279,7 +248,7 @@
 </section>
 
 <section class="screen teams" id="teams">
-  <canvas class="top" aria-hidden="true"></canvas>
+  <canvas class="top" data-seed="23" data-ink="red" aria-hidden="true"></canvas>
   <h2>From one laptop to the whole company. <span>No server until everyone joins.</span></h2>
   <ul class="setups">
     <li><header><h3>Just you</h3><b>no server</b></header>

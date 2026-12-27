@@ -89,7 +89,8 @@ copying. Install Chromium once with
 
 | Path | Content |
 | --- | --- |
-| `src/base.css` | The one shared stylesheet: tokens, font, header, sections, panels, buttons, call to action and footer. Pages add only their own layout |
+| `src/base.css` | Styles of every page: tokens, font, header, sections, panels, buttons, call to action and footer. Pages add only their own layout |
+| `src/screens.css` | Large type on flat colours: the screens of the homepage |
 | `src/head.html`, `src/header.html`, `src/cta.html`, `src/footer.html` | Shared charset/viewport/favicon, header, call to action and footer markup |
 | `src/site.js` | Shared reveal, footer sea and lighthouse, and the chart behind a page's opening copy |
 | `lib/site.ts` | Assembles the shared pieces for the static pages (`scripts/finalize.ts`) and the docs layout |
