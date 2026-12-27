@@ -5,7 +5,8 @@ from base64 import urlsafe_b64encode
 from copy import deepcopy
 from dataclasses import asdict, replace
 from itertools import product, repeat
-from time import monotonic
+from time import monotonic, time
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -871,7 +872,8 @@ def test_reader_revisions(gmail, monkeypatch):
     assert [(r["op"], r["root_id"]) for r in deleted] == [("delete", first), ("delete", second)]
 
 
-def test_team_mailboxes(monkeypatch):
+@pytest.fixture
+def team(monkeypatch):
     from file_scans import scan
     from google_drive.fake_drive import ADMIN, TOKEN_AUDIENCE, FakeDrive, FakeServer
 
@@ -883,14 +885,22 @@ def test_team_mailboxes(monkeypatch):
         members.append({"id": uid, "type": "USER", "status": "ACTIVE", "email": email})
     settings = {"service_account": {"env": "FYRR_KEY"}}
     scope = {"group": "team@example.com", "admin": ADMIN, "label_id": LABEL, "since_days": 7}
-    known = {}
-    calls, windows = [], []
-    failure = None
-    tail = {}
+    state = SimpleNamespace(
+        scope=scope,
+        members=members,
+        known={},
+        calls=[],
+        windows=[],
+        failure=None,
+        tail={},
+        directory=iter(()),
+        damaged=False,
+        downloads=iter(()),
+    )
     original = _http.session
 
-    def source():
-        return scan("gmail", settings, scope, known, readers=())
+    def source(*, full=False):
+        return scan("gmail", settings, scope, state.known, readers=(), full=full)
 
     def answer(request):
         if request.method == "POST":
@@ -903,7 +913,7 @@ def test_team_mailboxes(monkeypatch):
         account, scopes = login._tokens[token]
         url = urlsplit(request.url)
         query = parse_qs(url.query)
-        calls.append((account, url.path))
+        state.calls.append((account, url.path))
         if account == ADMIN:
             assert scopes == {
                 "https://www.googleapis.com/auth/admin.directory.group.member.readonly"
@@ -912,7 +922,7 @@ def test_team_mailboxes(monkeypatch):
             assert url.path.endswith("/groups/team%40example.com/members")
             assert query["includeDerivedMembership"] == ["false"]
             if not members:
-                return 200, {"members": []}, {}
+                return 200, {"kind": "admin#directory#members", "etag": "empty", **state.tail}, {}
             if "pageToken" not in query:
                 return (
                     200,
@@ -920,18 +930,18 @@ def test_team_mailboxes(monkeypatch):
                     {},
                 )
             assert query["pageToken"] == [TOKEN]
-            return 200, {"members": members, **tail}, {}
+            return 200, {"members": next(state.directory, members), **state.tail}, {}
         assert scopes == {"https://www.googleapis.com/auth/gmail.readonly"}
         assert url.netloc == "gmail.googleapis.com"
         path = url.path.removeprefix("/gmail/v1/users/me/")
-        if account == failure:
+        if account == state.failure:
             return 403, {}, {}
         if path == "profile":
             return 200, {"emailAddress": account}, {}
         if path == f"labels/{LABEL}":
             return 200, {"id": LABEL}, {}
         if path == "messages":
-            windows.append(query["q"][0])
+            state.windows.append(query["q"][0])
             assert query["labelIds"] == [LABEL]
             if "pageToken" not in query:
                 return 200, {"messages": [{"id": "shared"}], "nextPageToken": TOKEN}, {}
@@ -939,9 +949,17 @@ def test_team_mailboxes(monkeypatch):
             return 200, {"messages": [{"id": "private"}]}, {}
         identity = path.split("/")[1]
         text = "Přehled 東京" if identity == "shared" else account
-        payload = _multipart(
-            "mixed", _part("text/plain", text), _part("text/plain", account, filename="owner.txt")
-        )
+        if "/attachments/" in path:
+            status = (
+                next(state.downloads, 200)
+                if account == "a@example.com" and identity == "shared"
+                else 200
+            )
+            return status, _file(account.encode())["body"], {}
+        remote = _file(b"", body={"attachmentId": "file", "size": len(account)})
+        payload = _multipart("mixed", _part("text/plain", text), remote)
+        if state.damaged and account == "a@example.com" and identity == "shared":
+            payload["headers"] = [{"name": "X Mailer", "value": "broken"}]
         return 200, MESSAGE | {"id": identity, "payload": payload}, {}
 
     def session(headers=None):
@@ -958,75 +976,132 @@ def test_team_mailboxes(monkeypatch):
         return {root for batch in source().listing(None) for root in batch.root_ids}
 
     with FakeServer(world) as login:
-        from time import time
-
         key = json.loads(login.service_account)
         monkeypatch.setenv("FYRR_KEY", json.dumps(key | {"token_uri": TOKEN_AUDIENCE}))
         monkeypatch.setattr(_http, "session", session)
-        start = int(time()) - 7 * 86400
-        cursor = None
-        with monkeypatch.context() as patch:
-            patch.setattr(_http, "MAX_PAGES", 9)
-            for _ in range(10):
-                calls.clear()
-                batches = list(source().content(cursor))
-                assert len(calls) <= 9
-                for batch in batches:
-                    cursor = batch.cursor
-                    assert len(cursor.encode()) <= 16384
-                    for row in batch.changes.to_pylist():
-                        assert row["root_id"] not in known and not row["readers"]
-                        assert row["permission_revision"] == "fyrr:require-proof:v1"
-                        known[row["root_id"]] = row["source_revision"]
-                if len(known) == 6:
-                    break
-        assert windows and all(
-            q.startswith("-in:drafts after:")
-            and start <= int(q.split(":")[-1]) <= int(time()) - 7 * 86400
-            for q in windows
-        )
-        expected = {
-            f"gmail:{u}:{msg}": (f"usr:gmail:docs:{u}",)
-            for u in "abc"
-            for msg in ("shared", "private")
-        }
-        assert known.keys() == listed() == expected.keys()
-        assert grants() == expected
-        assert {u.id for b in source().members(None) for u in b.users} == {
-            f"gmail:docs:{u}" for u in "abc"
-        }
-        scope["include_attachments"] = True
-        for batch in source().content(cursor):
+        state.source = source
+        state.grants = grants
+        state.listed = listed
+        yield state
+
+
+def test_team_mailboxes(team, monkeypatch):
+    known, calls, windows = team.known, team.calls, team.windows
+    source, grants, listed = team.source, team.grants, team.listed
+    members = team.members
+    start = int(time()) - 7 * 86400
+    cursor = None
+    with monkeypatch.context() as patch:
+        patch.setattr(_http, "MAX_PAGES", 9)
+        for _ in range(10):
+            calls.clear()
+            batches = list(source().content(cursor))
+            assert len(calls) <= 9
+            for batch in batches:
+                cursor = batch.cursor
+                assert len(cursor.encode()) <= 16384
+                for row in batch.changes.to_pylist():
+                    assert row["root_id"] not in known and not row["readers"]
+                    assert row["permission_revision"] == "fyrr:require-proof:v1"
+                    known[row["root_id"]] = row["source_revision"]
+            if len(known) == 6:
+                break
+    assert windows and all(
+        q.startswith("-in:drafts after:")
+        and start <= int(q.split(":")[-1]) <= int(time()) - 7 * 86400
+        for q in windows
+    )
+    expected = {
+        f"gmail:{u}:{msg}": (f"usr:gmail:docs:{u}",) for u in "abc" for msg in ("shared", "private")
+    }
+    assert known.keys() == listed() == expected.keys()
+    assert grants() == expected
+    assert {u.id for b in source().members(None) for u in b.users} == {
+        f"gmail:docs:{u}" for u in "abc"
+    }
+    members.pop(0)
+    for invalid in (
+        {"partial": True},
+        {"nextPageToken": TOKEN},
+        {"members": [members[0] | {"email": "bad"}]},
+        {"members": members * 501},
+    ):
+        team.tail = invalid
+        for kind in ("content", "reconcile", "permissions", "members"):
+            with pytest.raises(ValueError, match="gmail_group"):
+                next(source().run(kind, None))
+    team.tail = {}
+    team.failure = "b@example.com"
+    retained = {r for r in known if not r.startswith("gmail:a:")}
+    assert listed() == retained
+    assert grants() == {r: v if r.startswith("gmail:c:") else () for r, v in expected.items()}
+    known["gmail:c:shared"] = "previous"
+    changes = [r for b in source().content(None) for r in b.changes.to_pylist()]
+    assert {r["root_id"] for r in changes if r["op"] == "delete"} == known.keys() - retained
+    assert [r["root_id"] for r in changes if r["op"] == "upsert"] == ["gmail:c:shared"]
+    team.failure = None
+    assert grants() == {r: v if r in retained else () for r, v in expected.items()}
+    members[0]["status"] = "SUSPENDED"
+    assert listed() == {r for r in known if r.startswith("gmail:c:")}
+    team.directory = iter([members, members[:1]])
+    with pytest.raises(ValueError, match="gmail_group_changed"):
+        grants()
+    members.clear()
+    team.tail = {"members": None}
+    with pytest.raises(ValueError, match="gmail_group_invalid"):
+        listed()
+    team.tail = {}
+    assert not listed() and not any(grants().values())
+
+
+def test_team_external_member(team):
+    team.members.append({"type": "USER", "email": "external@example.net"})
+    assert len(team.listed()) == 6
+
+
+def test_team_malformed_message(team):
+    team.damaged = True
+    rows = [r for b in team.source().content(None) for r in b.changes.to_pylist()]
+    assert [r["root_id"] for r in rows if r["sections"][0]["text"] == "\0"] == ["gmail:a:shared"]
+    assert len(rows) == 6 and rows[1]["root_id"] == "gmail:a:private"
+
+
+@pytest.mark.parametrize("failure", [403, 404, "refresh", "full"])
+def test_team_attachments(team, monkeypatch, failure):
+    if failure == "full":
+        [plain] = team.source().content(None)
+    team.scope["include_attachments"] = True
+    [initial] = team.source().content(None)
+    for row in initial.changes.to_pylist():
+        uid = row["root_id"].split(":")[1]
+        assert row["sections"][1]["text"].endswith(f"{uid}@example.com")
+        team.known[row["root_id"]] = row["source_revision"]
+    if isinstance(failure, int):
+        assert all(team.grants().values())
+        # Deny content, then deny only one of the two permissions passes.
+        team.downloads = iter([403, 403, 200] if failure == 403 else [404, 200, 404])
+        [batch] = team.source().content(initial.cursor)
+        [bad] = batch.changes.to_pylist()
+        assert bad["root_id"] == "gmail:a:shared" and bad["sections"][0]["text"] == "\0"
+        assert [r for r, readers in team.grants().items() if not readers] == ["gmail:a:shared"]
+        assert all(team.grants().values())
+        return
+
+    team.scope["include_attachments"] = False
+    monkeypatch.setattr(_http, "MAX_PAGES", 9)
+    cursor = plain.cursor if failure == "full" else initial.cursor
+    refreshed = set()
+    for i in range(10):
+        source = team.source(full=i == 0 and failure == "full")
+        for batch in source.content(cursor):
+            cursor = batch.cursor
             for row in batch.changes.to_pylist():
-                uid = row["root_id"].split(":")[1]
-                assert row["sections"][1]["text"].endswith(f"{uid}@example.com")
-        members.pop(0)
-        for invalid in (
-            {"partial": True},
-            {"nextPageToken": TOKEN},
-            {"members": [members[0] | {"email": "bad"}]},
-            {"members": members * 501},
-        ):
-            tail = invalid
-            for kind in ("content", "reconcile", "permissions", "members"):
-                with pytest.raises(ValueError, match="gmail_group"):
-                    next(source().run(kind, None))
-        tail = {}
-        failure = "b@example.com"
-        retained = {r for r in known if not r.startswith("gmail:a:")}
-        assert listed() == retained
-        assert grants() == {r: v if r.startswith("gmail:c:") else () for r, v in expected.items()}
-        changes = [r for b in source().content(None) for r in b.changes.to_pylist()]
-        assert {r["root_id"] for r in changes if r["op"] == "delete"} == known.keys() - retained
-        assert {r["root_id"] for r in changes if r["op"] == "upsert"} == {
-            r for r in known if r.startswith("gmail:c:")
-        }
-        failure = None
-        assert grants() == {r: v if r in retained else () for r, v in expected.items()}
-        members[0]["status"] = "SUSPENDED"
-        assert listed() == {r for r in known if r.startswith("gmail:c:")}
-        members.clear()
-        assert not listed() and not any(grants().values())
+                assert len(row["sections"]) == 1
+                refreshed.add(row["root_id"])
+                team.known[row["root_id"]] = row["source_revision"]
+        if refreshed == team.known.keys():
+            break
+    assert refreshed == team.known.keys()
 
 
 def test_team_configuration():

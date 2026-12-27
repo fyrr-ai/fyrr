@@ -394,6 +394,37 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
                     "use the default API with service_account",
                 ));
             }
+            if source.provider == "gmail" {
+                let team = source.scope.contains_key("group");
+                if team == source.scope.contains_key("account") {
+                    issues.push(Issue::error(
+                        at("scope"),
+                        "set exactly one of account or group",
+                    ));
+                }
+                if team {
+                    if !source.scope.contains_key("admin") {
+                        issues.push(Issue::error(at("scope.admin"), "required with group"));
+                    }
+                    if !sync {
+                        issues.push(Issue::error(at("permissions"), "team mail requires sync"));
+                    }
+                    let profiles = source.settings.get("profiles").and_then(Value::as_array);
+                    if !account || profiles.is_some_and(|p| !p.is_empty()) {
+                        issues.push(Issue::error(
+                            at("settings"),
+                            "team mail requires service_account without profiles",
+                        ));
+                    }
+                } else if source.scope.contains_key("admin")
+                    || source.scope.contains_key("since_days")
+                {
+                    issues.push(Issue::error(
+                        at("scope"),
+                        "admin and since_days require group",
+                    ));
+                }
+            }
             if account
                 && source.provider == "google-chat"
                 && !source.settings.contains_key("subject")

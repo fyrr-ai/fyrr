@@ -816,6 +816,43 @@ scope.team_id = "c5016ea0-d0a7-42db-aa67-463aea143149"
         let fixed = "permissions = \"fixed\"\nreaders = [\"grp:x\"]";
         let account = "service_account = {env='KEY'}";
         let token = "access_token = {env='TOKEN'}";
+        let group = "group='team@example.org'";
+        let team = "group='team@example.org'\nadmin='admin@example.org'";
+        let single = "account='ops@example.org'";
+        let profiles = "profiles=[{user_id='reader',access_token={env='READER'}}]";
+        for (mode, login, scope, valid) in [
+            (sync, account, "", false),
+            (sync, account, group, false),
+            (sync, account, &format!("{single}\nsince_days=7"), false),
+            (
+                sync,
+                account,
+                &format!("{single}\nadmin='admin@example.org'"),
+                false,
+            ),
+            (sync, account, &format!("{team}\n{single}"), false),
+            (fixed, account, team, false),
+            (sync, token, team, false),
+            (sync, &format!("{account}\n{profiles}"), team, false),
+            (sync, account, team, true),
+            (sync, &format!("{account}\n{profiles}"), single, true),
+            (fixed, token, single, true),
+        ] {
+            let path = sandbox.input(
+                "fyrr.toml",
+                &config_with(&format!(
+                    "\n[[sources]]\nid='mail'\ntype='gmail'\n{mode}\n[sources.scope]\nlabel_id='INBOX'\n{scope}\n[sources.settings]\n{login}\n"
+                )),
+            );
+            let config = config_arg(&path);
+            let output = fyrr(&["--config", &config, "config", "check", "--no-env"], false);
+            let (_, stderr) = text(&output);
+            assert_eq!(
+                output.status.code(),
+                Some(if valid { 0 } else { EXIT_CONFIG }),
+                "{mode} {login} {scope}: {stderr}"
+            );
+        }
         let choice = "settings: set exactly one of access_token or service_account";
         let endpoint = "settings.api_endpoint: use the default API with service_account";
         let subject = "settings.subject: required with service_account";

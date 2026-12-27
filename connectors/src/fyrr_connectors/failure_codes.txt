@@ -193,6 +193,8 @@ gitlab_tree_invalid
 gitlab_visibility_invalid
 gmail_account_mismatch
 gmail_body_invalid
+gmail_group_changed
+gmail_group_invalid
 gmail_header_invalid
 gmail_id_invalid
 gmail_label_mismatch
@@ -201,6 +203,7 @@ gmail_message_invalid
 gmail_message_mismatch
 gmail_page_invalid
 gmail_part_invalid
+gmail_team_limit
 gmail_timestamp_invalid
 gmail_token_invalid
 google_calendar_event_invalid

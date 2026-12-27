@@ -11,10 +11,10 @@ from .._files import require_documents
 from .._google import ServiceToken
 from .._snapshot import Grant
 from .._snapshot_http import client
-from ..arrow import Delete, document_changes
+from ..arrow import Delete, Upsert, document_changes
 from ..connector import ContentBatch, ContentBatcher
 from .config import address
-from .connector import Gmail, _ids, _read, _verify
+from .connector import Gmail, _document, _ids, _read, _verify
 
 
 def _members(api, group: str) -> dict[str, str]:
@@ -30,7 +30,7 @@ def _members(api, group: str) -> dict[str, str]:
             raise invalid
         if "kind" in page and page["kind"] != "admin#directory#members":
             raise invalid
-        items = _http.entries(page.get("members"), invalid)
+        items = _http.entries(page.get("members", [] if "kind" in page else None), invalid)
         count += len(items)
         if count > 1000 or (not items and ("nextPageToken" in page or seen)):
             raise invalid
@@ -39,7 +39,7 @@ def _members(api, group: str) -> dict[str, str]:
                 continue
             if item.get("type") != "USER":
                 raise invalid
-            if item.get("status") in ("SUSPENDED", "ARCHIVED"):
+            if "status" not in item or item["status"] in ("SUSPENDED", "ARCHIVED"):
                 continue
             if item.get("status") != "ACTIVE":
                 raise invalid
@@ -105,23 +105,57 @@ class Team:
                 yield uid, api, ids
                 self.pages = api.pages
 
+    def _row(self, api, uid: str, identity: str) -> Upsert | None:
+        account = self.accounts[uid]
+        scope = self.context.scope
+        try:
+            doc = _read(api, identity, account, scope.label_id, scope.include_attachments)
+        except ValueError as error:
+            if not str(error).startswith("gmail_"):
+                raise
+            # One malformed message must not hide the rest of the mailbox.
+            doc = _document(account, identity, "", "\0", None)
+        if doc is None:
+            return None
+        return self.gmail._document_change(replace(doc, root_id=f"gmail:{uid}:{identity}"))
+
     def roots(self, known: dict[str, str], *, permissions: bool = False) -> set[str]:
         roots: set[str] = set()
         failed: set[str] = set()
-        for uid, _, ids in self._walk():
-            prefix = f"gmail:{uid}:"
-            if ids is not None:
-                roots.update(prefix + identity for identity in ids)
-            elif not permissions:
-                failed.add(uid)
+        prove_files = permissions and self.context.scope.include_attachments
+        if prove_files:
+            require_documents()
+        for uid, api, ids in self._walk():
+            if ids is None:
+                if not permissions:
+                    failed.add(uid)
+                continue
+            for identity in ids:
+                root = f"gmail:{uid}:{identity}"
+                if prove_files:
+                    if root not in known:
+                        continue
+                    try:
+                        row = self._row(api, uid, identity)
+                    except (ValueError, _http.ApiError) as error:
+                        if str(error) == "invalid_page":
+                            raise
+                        continue
+                    if (
+                        not row
+                        or row.sections[0].text == "\0"
+                        or row.source_revision != known[root]
+                    ):
+                        continue
+                roots.add(root)
         if failed:
             roots.update(r for r in known if r.split(":")[1] in failed)
         return roots
 
     def access(self, known: dict[str, str]) -> tuple[set[str], dict[str, Grant]]:
         owners = {uid: f"usr:gmail:{self.context.source_id}:{uid}" for uid in self.accounts}
-        # Only the impersonated owner can read a copy. Outside drafts the message
-        # ID names immutable content. Both filtered lists must still contain it.
+        # Both filtered lists must contain the immutable message ID. A separate
+        # attachment download must also prove the indexed revision on each pass.
         present = self.roots(known, permissions=True) & self.roots(known, permissions=True)
         return set(owners.values()), {
             root: Grant(known[root], (owners[root.split(":")[1]],))
@@ -136,10 +170,12 @@ class Team:
             f"gmail-team1:{int(scope.include_attachments)}:{self.context.limits.document_max_bytes}"
         )
         resume = not self.context.full and re.fullmatch(
-            stamp + r":([a-zA-Z0-9_-]{1,128}):([a-zA-Z0-9_-]{0,512})", cursor or ""
+            stamp + r":(refresh|scan):([a-zA-Z0-9_-]{1,128}):([a-zA-Z0-9_-]{0,512})", cursor or ""
         )
-        start, after = resume.groups() if resume else ("", "")
-        refresh = scope.include_attachments or self.context.full or (cursor != stamp and not resume)
+        refresh = scope.include_attachments or self.context.full or cursor != stamp
+        mode, start, after = (
+            resume.groups() if resume else ("refresh" if refresh else "scan", "", "")
+        )
         position = ""
         missing = set(known)
         failed: set[str] = set()
@@ -147,7 +183,7 @@ class Team:
 
         def advance(uid, identity):
             nonlocal position
-            position = f"{stamp}:{uid}:{identity}"
+            position = f"{stamp}:{mode}:{uid}:{identity}"
 
         def changes():
             nonlocal position
@@ -161,27 +197,16 @@ class Team:
                 offset = ids.index(after) + 1 if uid == start and after in ids else 0
                 for identity in ids[offset:]:
                     root = prefix + identity
-                    if not refresh and root in known:
+                    if mode == "scan" and root in known:
                         continue
                     try:
-                        doc = _read(
-                            api,
-                            identity,
-                            self.accounts[uid],
-                            scope.label_id,
-                            scope.include_attachments,
-                        )
-                        row = (
-                            self.gmail._listed_change(replace(doc, root_id=root), known, set())
-                            if doc
-                            else None
-                        )
+                        row = self._row(api, uid, identity)
                     except (ValueError, _http.ApiError) as error:
                         if str(error) == "invalid_page":
                             raise
                         failed.add(uid)
                         break
-                    if row:
+                    if row and row.source_revision != known.get(root):
                         yield row, lambda u=uid, i=identity: advance(u, i)
                     else:
                         advance(uid, identity)

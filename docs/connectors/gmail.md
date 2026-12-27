@@ -72,7 +72,8 @@ same message. Team mail has **not been checked against a live Google
 Workspace account**.
 
 1. Make a Workspace group for people who opt in. Add each person directly.
-   fyrr skips nested groups, domain entries and suspended users.
+   fyrr skips nested groups, domain entries, suspended users and external
+   addresses that Directory returns without a status.
 2. Enable Gmail and the Admin SDK Directory API. Set up the [service
    account](#automatic-renewal-for-content-needs-v030) with domain-wide
    delegation for `https://www.googleapis.com/auth/gmail.readonly` and
@@ -114,7 +115,8 @@ successful permissions sync and commit.
 Allow up to 1,000 group entries and 100,000 message IDs across the team.
 Each sync has 10,000 API requests including retries, apart from OAuth.
 Repeat content sync and commit to resume. The cursor saves one user and
-message position. Each mailbox list must fit in a run. Permissions,
+message position and whether a refresh is in progress. Resume an interrupted
+`--full` with a normal sync. Each mailbox list must fit in a run. Permissions,
 members and reconcile each need room for two walks of the filtered IDs.
 
 **Calculated for 100 mailboxes** with 10 messages each, one page per list,
@@ -123,6 +125,12 @@ requests plus 100 × (profile, label, list and 10 message reads), or 1,302.
 Permissions and members each take 602. Add 101 token exchanges per sync.
 That is 2,809 requests, about 281 seconds before embedding and commit.
 Actual time depends on latency and quotas.
+
+With `include_attachments = true`, each permissions and members pass also
+reads every indexed message still in scope, downloads up to eight separate
+files and rechecks the message after any downloads. Both passes must match
+the indexed revision. Budget up to 20 extra requests per message per sync.
+If the checks exceed 10,000 requests, shorten the window or split the group.
 
 ## Documents
 
