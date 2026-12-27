@@ -161,7 +161,7 @@ fn http_reader_configuration_and_startup_keep_identity_and_credentials_private()
         vec![
             "writer",
             "audit",
-            "--person",
+            "--document",
             &subject,
             input.to_str().unwrap(),
         ],
@@ -176,6 +176,9 @@ fn http_reader_configuration_and_startup_keep_identity_and_credentials_private()
         );
         assert_clean(&sentinels, &output, &sandbox, "HTTP reader diagnostics");
         if args.contains(&"audit") {
+            if cfg!(feature = "writer") {
+                assert!(String::from_utf8_lossy(&output.stderr).contains("audit.jsonl:1"));
+            }
             assert_eq!(
                 output.status.code(),
                 Some(if cfg!(feature = "writer") { 1 } else { 69 })

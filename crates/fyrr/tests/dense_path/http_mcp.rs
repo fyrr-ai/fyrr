@@ -1015,6 +1015,27 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
             ),
         )
         .unwrap();
+        if max == 4096 {
+            // The saved signed ID, path and URI no longer fit even without text.
+            let log = root.join("oversized.jsonl");
+            let capped = Reader::start_appended(&limited, &root, |address, base| {
+                format!("\n[identity.oidc]\nissuer='{0}'\naudience='fyrr-http-test'\njwks_url='{0}/jwks'\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\naudit_log='{1}'\n", issuer.url, log.display())
+            }).await;
+            let reply = capped.call(&owner, 15, "fetch", args.clone()).await;
+            let bytes = reply.to_string().len();
+            assert!(bytes <= max, "{bytes} bytes");
+            assert_eq!(reply["isError"], true);
+            assert_eq!(reply["structuredContent"]["code"], "busy");
+            let event: Value =
+                wait_until("refused fetch", WATCHDOG, Duration::from_millis(20), || {
+                    serde_json::from_slice(&std::fs::read(&log).unwrap_or_default())
+                });
+            assert_eq!(event["status"], 200);
+            assert_eq!(event["result"], "refused");
+            assert_eq!(event["hits"], 0);
+            assert_eq!(event["documents"], json!([]));
+            continue;
+        }
         let capped = Reader::start(&limited, &root, &issuer, 1000, 1000).await;
         if max == exact || max == exact - 1 {
             let reply = capped.call(&owner, 16, "fetch", json!({"id": id})).await;
@@ -1026,15 +1047,6 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
                 assert_eq!(reply["isError"], true);
                 assert_eq!(reply["structuredContent"]["code"], "busy");
             }
-            continue;
-        }
-        if max == 4096 {
-            // The saved signed ID, path and URI no longer fit even without text.
-            let reply = capped.call(&owner, 15, "fetch", args.clone()).await;
-            let bytes = reply.to_string().len();
-            assert!(bytes <= max, "{bytes} bytes");
-            assert_eq!(reply["isError"], true);
-            assert_eq!(reply["structuredContent"]["code"], "busy");
             continue;
         }
         for (query, expected) in [(needle, &tail), (early_needle, &early)] {

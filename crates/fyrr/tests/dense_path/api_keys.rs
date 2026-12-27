@@ -736,6 +736,9 @@ async fn audit(deployment: &Deployment, key: &Key, team: &fyrr_core::directory::
             })
             .await;
             reader.stop().await;
+            let warning = reader.stderr_text();
+            assert_eq!(warning.matches("cannot open reader audit log").count(), 1);
+            assert!(!warning.contains(destination.to_str().unwrap()));
             continue;
         }
         let expected = json!([
@@ -844,13 +847,16 @@ async fn audit(deployment: &Deployment, key: &Key, team: &fyrr_core::directory::
     }
     let people = root.join("people");
     std::fs::write(&people, "http-1@example.test\nhttp-2@example.test\n").unwrap();
-    let lookup = |args: &[&str]| {
-        let out = writer(&deployment.commit, &[key])
+    let command = |args: &[&str]| {
+        writer(&deployment.commit, &[key])
             .args(["writer", "audit"])
             .arg(&log)
             .args(args)
             .output()
-            .unwrap();
+            .unwrap()
+    };
+    let lookup = |args: &[&str]| {
+        let out = command(args);
         assert!(out.status.success(), "{}", report(&out));
         String::from_utf8(out.stdout).unwrap()
     };
@@ -865,6 +871,17 @@ async fn audit(deployment: &Deployment, key: &Key, team: &fyrr_core::directory::
     let found = lookup(&["--person", "http-2@example.test", "--since", then]);
     assert!(found.contains(&deployment.doc(2)) && !found.contains(&id));
     assert!(lookup(&["--document", &id, "--until", then]).is_empty());
+    assert!(lookup(&["--person", &key.name.to_uppercase()]).contains(&id));
+    assert!(lookup(&["--person", "http-3@example.test"]).is_empty());
+    for name in ["", "unknown@example.test"] {
+        let out = command(&["--person", name]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("person or API key"));
+    }
+    for flag in ["--source", "--people"] {
+        let out = command(&["--person", key.name, flag, people.to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(2));
+    }
 }
 
 #[tokio::test]

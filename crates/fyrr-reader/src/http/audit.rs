@@ -17,6 +17,11 @@ pub(super) fn start(path: String) -> Sender {
     add(&DROPPED, &[], 0);
     // Even opening a file can block. A failed spawn disconnects the channel.
     let _ = std::thread::Builder::new().spawn(move || {
+        if path != "stdout" && open(&path).is_err() {
+            crate::telemetry::emit(format_args!(
+                "warning: cannot open reader audit log, check ownership and permissions"
+            ));
+        }
         for line in receive {
             if line.write(&path).is_err() {
                 add(&DROPPED, &[], 1);
@@ -24,6 +29,28 @@ pub(super) fn start(path: String) -> Sender {
         }
     });
     send
+}
+
+fn open(path: &str) -> io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags};
+    use std::os::unix::fs::MetadataExt;
+    let flags = OFlags::CREATE
+        | OFlags::WRONLY
+        | OFlags::APPEND
+        | OFlags::NOFOLLOW
+        | OFlags::CLOEXEC
+        | OFlags::NONBLOCK
+        | OFlags::NOCTTY;
+    let file = std::fs::File::from(rustix::fs::open(path, flags, Mode::RUSR | Mode::WUSR)?);
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mode() & 0o077 != 0
+        || meta.nlink() != 1
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(file)
 }
 
 #[derive(Default, serde::Serialize)]
@@ -45,8 +72,6 @@ pub(super) struct Entry {
 
 impl Entry {
     fn write(mut self, path: &str) -> io::Result<()> {
-        use rustix::fs::{Mode, OFlags};
-        use std::os::unix::fs::MetadataExt;
         self.hits = self.documents.len();
         self.sources = self.documents.iter().map(|d| d.source_id.clone()).collect();
         let mut bytes = serde_json::to_vec(&self)?;
@@ -54,23 +79,20 @@ impl Entry {
         if path == "stdout" {
             return io::stdout().write_all(&bytes);
         }
-        let flags = OFlags::CREATE
-            | OFlags::WRONLY
-            | OFlags::APPEND
-            | OFlags::NOFOLLOW
-            | OFlags::CLOEXEC
-            | OFlags::NONBLOCK
-            | OFlags::NOCTTY;
-        let mut file = std::fs::File::from(rustix::fs::open(path, flags, Mode::RUSR | Mode::WUSR)?);
-        let meta = file.metadata()?;
-        if !meta.is_file()
-            || meta.uid() != rustix::process::geteuid().as_raw()
-            || meta.mode() & 0o077 != 0
-            || meta.nlink() != 1
+        let mut file = open(path)?;
+        // Serialize cooperating appenders so rollback cannot remove another reader's line.
+        file.lock()?;
+        let start = file.metadata()?.len();
+        // Retrying a short write at RLIMIT_FSIZE would signal the entire reader.
+        if rustix::process::getrlimit(rustix::process::Resource::Fsize)
+            .current
+            .is_some_and(|limit| limit.saturating_sub(start) < bytes.len() as u64)
         {
-            return Err(io::ErrorKind::PermissionDenied.into());
+            return Err(io::ErrorKind::FileTooLarge.into());
         }
-        file.write_all(&bytes)
+        file.write_all(&bytes).inspect_err(|_| {
+            let _ = file.set_len(start);
+        })
     }
 
     pub(super) fn finish(

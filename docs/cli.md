@@ -614,9 +614,15 @@ contain only hashes. For a document lookup, supply `--people` with a private
 UTF-8 directory export, one canonical login per line. A person lookup needs
 only that person's login.
 
-An unresolved name is null. Rotated keys and changed or reassigned logins can
-make current names incomplete or misleading. A malformed line stops the
-command with a nonzero exit. Discard partial reports and check the input.
+With `--person`, an unknown name or a key without a usable secret returns a
+nonzero exit. You cannot look up a departed or deactivated person once the
+directory drops their login binding. A successful empty report means the
+name resolved but no events matched.
+
+With `--document`, an unresolved name is null. Rotated keys and changed or
+reassigned logins can make current names incomplete or misleading. A malformed
+line stops the command with a nonzero exit and reports the file and line
+number. Discard partial reports and check the input.
 
 ### Explain access
 

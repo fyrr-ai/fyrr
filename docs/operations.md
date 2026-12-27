@@ -225,13 +225,18 @@ A refusal before reading an MCP body has `tool: "unknown"`.
 The reader queues up to 32 lines in memory. A separate thread opens the file
 for each append, creating it with mode `0600`. Use a regular file owned by the reader
 without links or group or other permissions. Rotate by renaming it. The next
-append creates a new file. Keep stdout separate from ordinary logs.
+append creates a new file. Give the reader exclusive use of the destination.
+Keep stdout separate from ordinary logs. The audit worker warns once at startup
+if it cannot open or validate the file. It tries again on every line.
 
 Alert on any increase in `fyrr_reader_audit_dropped_total`. A full or disconnected
 queue drops the incoming line. An open or write failure loses that line without
-retry. Neither delays or fails the search. Check permissions, free space and the
-collector. A partial write can leave a broken line. Process exit can lose queued
-lines without a count. The audit stream makes no object-store requests.
+retry. Neither delays or fails the search. Bursts of refused requests (401 or
+403) share the same queue and can cause drops. Check permissions, free space
+and the collector. After a failed append the worker tries to truncate the file
+to its previous size. Failed recovery or a partial stdout write can leave a
+broken line. Process exit can lose queued lines without a count. The audit
+stream makes no object-store requests.
 
 ## Metrics
 

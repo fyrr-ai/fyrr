@@ -24,10 +24,10 @@ pub struct Audit {
     #[arg(long)]
     document: Option<String>,
     /// Limit a root ID to one source.
-    #[arg(long, requires = "document")]
+    #[arg(long, requires = "document", conflicts_with = "person")]
     source: Option<String>,
     /// Directory export with one canonical person per line.
-    #[arg(long, requires = "document")]
+    #[arg(long, requires = "document", conflicts_with = "person")]
     people: Option<PathBuf>,
     /// Include events at or after this RFC 3339 instant.
     #[arg(long)]
@@ -46,7 +46,7 @@ struct Event {
 }
 
 impl Audit {
-    async fn names(&self, config: &Config) -> Result<HashMap<String, String>> {
+    async fn names(&self, config: &Config, export: &str) -> Result<HashMap<String, String>> {
         let mut names = HashMap::new();
         for (key, _, hash) in crate::membership::usable_api_keys(config)? {
             names.insert(hash, key.name.clone());
@@ -68,13 +68,8 @@ impl Audit {
         if let Some(person) = &self.person {
             add(person)?;
         }
-        if let Some(path) = &self.people {
-            for name in std::fs::read_to_string(path)
-                .map_err(|_| WriterError::ConfigurationInvalid)?
-                .lines()
-            {
-                add(name)?;
-            }
+        for name in export.lines() {
+            add(name)?;
         }
         if self.document.is_some() && config.identity.directory.provider == DirectoryProvider::Scim
         {
@@ -96,12 +91,24 @@ impl Audit {
         Ok(names)
     }
 
-    fn report(&self, config: &Config, names: &HashMap<String, String>) -> std::io::Result<()> {
+    fn report(&self, config: &Config, names: &HashMap<String, String>) -> Result<(), String> {
         let person = self.person.as_ref().map(|p| p.trim().to_lowercase());
+        if let Some(person) = &person
+            && (person.is_empty() || !names.values().any(|name| name == person))
+        {
+            return Err(
+                "person or API key not found in the current directory or configuration".into(),
+            );
+        }
         let mut out = std::io::stdout().lock();
         for path in &self.files {
-            for line in BufReader::new(std::fs::File::open(path)?).lines() {
-                let event: Event = serde_json::from_str(&line?)?;
+            let file = std::fs::File::open(path)
+                .map_err(|_| format!("cannot open audit file {}", path.display()))?;
+            for (index, line) in BufReader::new(file).split(b'\n').enumerate() {
+                let location = || format!("{}:{}", path.display(), index + 1);
+                let bytes = line.map_err(|_| format!("cannot read audit file {}", location()))?;
+                let event: Event = serde_json::from_slice(&bytes)
+                    .map_err(|_| format!("invalid audit JSONL at {}", location()))?;
                 let name = event.principal.as_ref().and_then(|hash| names.get(hash));
                 if event.namespace.as_ref() != Some(&config.namespace.name)
                     || self.since.is_some_and(|t| event.time < t)
@@ -117,7 +124,7 @@ impl Audit {
                     continue;
                 }
                 let row = serde_json::json!({"time":event.time,"person":name,"principal":event.principal,"documents":event.documents});
-                writeln!(out, "{row}")?;
+                writeln!(out, "{row}").map_err(|_| "cannot write audit report")?;
             }
         }
         Ok(())
@@ -125,10 +132,20 @@ impl Audit {
 
     #[allow(clippy::print_stderr)]
     pub(super) async fn run(&self, config: &Config) -> ExitCode {
-        match self.names(config).await {
+        let mut export = String::new();
+        if let Some(path) = &self.people {
+            let Ok(text) = std::fs::read_to_string(path) else {
+                eprintln!("error: cannot read --people file as UTF-8");
+                return ExitCode::FAILURE;
+            };
+            export = text;
+        }
+        match self.names(config, &export).await {
             Err(error) => super::report_error(&error),
-            Ok(names) if self.report(config, &names).is_ok() => return ExitCode::SUCCESS,
-            Ok(_) => eprintln!("error: cannot read audit JSONL or write the report"),
+            Ok(names) => match self.report(config, &names) {
+                Ok(()) => return ExitCode::SUCCESS,
+                Err(message) => eprintln!("error: {message}"),
+            },
         }
         ExitCode::FAILURE
     }
