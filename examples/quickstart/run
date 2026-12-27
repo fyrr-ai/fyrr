@@ -58,7 +58,7 @@ if [[ "$MODE" == s3 ]]; then
 fi
 
 # Replace only the storage boundary; both variants exercise the same sources,
-# permissions, embeddings and discover-then-initialize MCP handshake.
+# permissions, embeddings, MCP discovery and legacy handshake.
 fresh() {
   local name="$1" copy="$WORK/$1" namespace="${1%.toml}"
   python3 - "$EXAMPLE/$name" "$copy" "$MODE" "$WORK/$namespace" "$EMBEDDINGS_ENDPOINT" <<'CONFIG' || return 1
@@ -122,17 +122,18 @@ open_mcp() {
   # Coprocess descriptors do not reach subshells; duplicates do.
   MCP_IN="${MCP[1]}"
   exec {TO_MCP}>&"$MCP_IN" {FROM_MCP}<&"${MCP[0]}"
-  # Like Claude Code, probe the stateless protocol first: the refusal must
-  # leave the session free to fall back to initialize.
+  # Check stateless discovery first, then use the 2025-11-25 handshake
+  # on the same connection for the tool calls below.
   local line
   printf '%s\n' '{"jsonrpc":"2.0","id":0,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"quickstart","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}}}}' >&"$TO_MCP"
   IFS= read -r -t 60 line <&"$FROM_MCP" || fail "server/discover: no response; server log: $(cat "$WORK/serve.log")"
-  jq -e '.id == 0 and .error != null' >/dev/null <<<"$line" || fail "server/discover: expected a refusal, got $line"
+  jq -e '.id == 0 and .result.supportedVersions[0] == "2026-07-28"' >/dev/null <<<"$line" ||
+    fail "server/discover: expected 2026-07-28 first, got $line"
   request 1 '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"quickstart","version":"1"}}}' |
     jq -e '.instructions | contains("call search first")' >/dev/null || fail "initialize: no instructions for the agent"
   printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}' >&"$TO_MCP"
   [[ "$(request 9 '{"jsonrpc":"2.0","id":9,"method":"tools/list","params":{}}' | jq -c '[.tools[].name]')" == '["search","fetch","list_filters","aggregate"]' ]] ||
-    fail "tools/list after the discover fallback"
+    fail "tools/list after discovery and initialization"
 }
 close_mcp() {
   exec {TO_MCP}>&- {MCP_IN}>&-

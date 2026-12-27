@@ -160,7 +160,8 @@ These settings apply over stdio and HTTP. The HTTP JSON routes do not change.
 | `compact` | Short plain text in `content[0].text`, without `outputSchema` and `structuredContent`. It [saves tokens](mcp-tools.md#transport) for LLM agents. |
 | `chatgpt` | Only the `search` and `fetch` tools that [ChatGPT connectors](mcp-tools.md#chatgpt-connectors) call. |
 
-`instructions` is part of the `initialize` result. If the key is absent, the reader sends the
+`instructions` appears in the `initialize` result and, with MCP `2026-07-28`, in the
+`server/discover` result (needs v0.3.0). If the key is absent, the reader sends the
 [built-in text](mcp-tools.md#transport). Your own text replaces it, and an empty string `""`
 sends none. Clients see the text, so do not put a secret into it.
 
