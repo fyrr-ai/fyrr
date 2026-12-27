@@ -8,6 +8,7 @@ import math
 import os
 import random
 import secrets
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -30,21 +31,33 @@ IDENTIFIERS = {
     "digits64": "7" * 64,
     "utf8": "ř" * 20,
 }
-# Root, query, required passage, expected ranks by mode (0 = miss).
+# Question and required documents with their passage and ranks in MODES order.
+# Zero means a miss. Orchid ranks first but its window misses the answer.
 CASES = [
-    (root, token, token, (int(root == "ascii39"), 1, 1))
-    for root, token in IDENTIFIERS.items()
+    (token, {root: (token, (int(root == "ascii39"), 1, 1))}) for root, token in IDENTIFIERS.items()
 ] + [
+    ("Who pays for my train?", {"paraphrase": ("Finance reimburses rail fares.", (0, 2, 2))}),
+    ("Solstice", {"title": ("Doors open at noon.", (1, 2, 1))}),
+    ("Orchid", {"distractor": ("The shipment arrives Friday.", (1, 1, 1))}),
+    ("Cobalt", {"private": ("Only Ann approves Cobalt.", (1, 1, 1))}),
+    ("Kdy začíná školení?", {"training": ("Školení začíná v úterý.", (1, 1, 1))}),
+    ("Kdo prevezme zasilku?", {"delivery": ("Zásilku převezme Jiří.", (0, 1, 1))}),
     (
-        "paraphrase",
-        "Who pays for my train?",
-        "Finance reimburses rail fares.",
-        (0, 2, 2),
+        "Which team owns Atlas and when does it ship?",
+        {
+            "ticket": ("Platform owns Atlas.", (1, 1, 1)),
+            "discussion": ("Atlas ships on Tuesday.", (2, 2, 2)),
+        },
     ),
-    ("title", "Solstice", "Doors open at noon.", (1, 2, 1)),
-    ("distractor", "Orchid", "The shipment arrives Friday.", (1, 1, 1)),
-    ("private", "Cobalt", "Only Ann approves Cobalt.", (1, 1, 1)),
+    (
+        "Which port did Lumen replace and which port should clients use?",
+        {
+            "change": ("Lumen replaced port 8080.", (1, 1, 1)),
+            "correction": ("Lumen now listens on 9443.", (2, 2, 2)),
+        },
+    ),
 ]
+PASSAGE_MISSES = {"distractor"}
 
 
 def axis(i):
@@ -89,8 +102,15 @@ def corpus():
     )
     add("private", "Only Ann approves Cobalt.", axis(7), readers=("ann",))
 
+    add("training", "Školení začíná v úterý.", axis(8))
+    add("delivery", "Zásilku převezme Jiří.", axis(9))
+    add("ticket", "Platform owns Atlas.", axis(10))
+    add("discussion", "Atlas ships on Tuesday.", [0] * 10 + [1, 0, 0.25] + [0] * (DIM - 13))
+    add("change", "Lumen replaced port 8080.", axis(11))
+    add("correction", "Lumen now listens on 9443.", [0] * 11 + [1, 0.25] + [0] * (DIM - 13))
+
     for i in range(4):
-        add(f"other{i}", f"Lunch menu {i}", axis(10 + i))
+        add(f"other{i}", f"Lunch menu {i}", axis(13 + i))
     rng = random.Random(1729)
     for i in range(800):
         add(
@@ -106,9 +126,7 @@ def corpus():
 
 
 def post(server, key, route, **body):
-    status, answer, _ = server.call(
-        "POST", PATH + route, key, json.dumps(body).encode()
-    )
+    status, answer, _ = server.call("POST", PATH + route, key, json.dumps(body).encode())
     if status != 200:
         raise RuntimeError(f"{route} HTTP {status} {answer}")
     return answer
@@ -126,9 +144,7 @@ def serve(base, env, role, address):
                 if child.poll() is not None:
                     raise RuntimeError(f"{role} exited {child.returncode}")
                 try:
-                    status, _, _ = server.call(
-                        "GET", "/readyz", env["EVAL_ANN"], timeout=5
-                    )
+                    status, _, _ = server.call("GET", "/readyz", env["EVAL_ANN"], timeout=5)
                     # Only the reader exposes readiness. The writer just needs to listen.
                     if role == "writer" or status == 200:
                         break
@@ -179,17 +195,15 @@ group_requests_per_minute = 10000
     for name in ("writer", *READERS):
         var = "EVAL_" + name.upper()
         env[var] = "fyrr_key_" + secrets.token_hex(32)
+        settings += f'[[identity.api_keys]]\nname = "{name}"\nkey = {{ env = "{var}" }}\n'
         settings += (
-            f'[[identity.api_keys]]\nname = "{name}"\nkey = {{ env = "{var}" }}\n'
-        )
-        settings += (
-            'roles = ["write"]\n' if name == "writer" else f'readers = ["usr:{name}"]\n'
+            'roles = ["write"]\n'
+            if name == "writer"
+            else f'roles = ["read", "admin"]\nreaders = ["usr:{name}"]\n'
         )
     config.write_text(settings)
     base = [str(binary), "--config", str(config)]
-    subprocess.run(
-        [*base, "writer", "keys"], env=env, check=True, stdout=subprocess.DEVNULL
-    )
+    subprocess.run([*base, "writer", "keys"], env=env, check=True, stdout=subprocess.DEVNULL)
     with serve(base, env, "writer", writer) as server:
         result = post(
             server,
@@ -255,7 +269,9 @@ class Evaluation:
         return hits, result["metadata"]["telemetry"]
 
     def passage(self, name, hit):
-        root, text = hit["root_id"], hit["excerpt"]
+        root, text = hit["root_id"], hit.get("excerpt")
+        if not text:
+            raise RuntimeError(f"{root}: expected an excerpt, got none")
         record = root + ":0"
         original = self.rows[root]["text"]
         data = json.dumps(
@@ -269,7 +285,10 @@ class Evaluation:
             or not 0 <= start < end <= len(original)
             or original[start:end] != text["text"]
         ):
-            raise RuntimeError(f"{name} {root}: invalid excerpt or revision")
+            raise RuntimeError(
+                f"{root}: expected {record} {revision} {original[start:end]!r}, "
+                f"got {hit['record_id']} {hit['revision']} {text!r}"
+            )
         window = {"record_id": record, "revision": revision, "start": start, "end": end}
         answer = self.read(name, "fetch", source_id="_api", root_id=root, window=window)
         (doc,) = answer["documents"]
@@ -283,47 +302,58 @@ class Evaluation:
             or span["revision"] != revision
             or span["text"] != text["text"]
         ):
-            raise RuntimeError(f"{name} {root}: wrong fetch")
+            raise RuntimeError(
+                f"{root}: expected {window} {text['text']!r}, got {answer['window']} {span!r}"
+            )
         return span["text"]
 
-    def judged(self, name, mode, i, root, query, expected, ranks):
+    def judged(self, name, mode, i, query, references):
         body = {"query": query, "limit": K, "text_hits": K, "excerpt_chars": 80}
         if mode != "hybrid":
             body["retrieval"] = mode
         if mode != "lexical":
             body["vector"] = axis(i)
-        if mode != "vector" and root == "title":
+        if mode != "vector" and "title" in references:
             body["query_attributes"] = [{"attribute": "title"}]
         hits, _ = self.query(name, "docs", **body)
-        rank = 0
-        correct = False
-        for position, hit in enumerate(hits, 1):
-            passage = self.passage(name, hit)
-            if hit["root_id"] == root:
-                rank = position
-                correct = expected in passage
-        denied = name == "ben" and root == "private"
-        wanted = 0 if denied else ranks[MODES.index(mode)]
-        if expected not in self.rows[root]["text"]:
-            raise RuntimeError(f"{root}: reference passage missing from corpus")
-        # Orchid currently misses the answer. Review the baseline if excerpts improve.
-        want_passage = wanted > 0 and root != "distractor"
-        if rank != wanted or correct != want_passage:
-            raise RuntimeError(
-                f"{name} {mode} {root}: rank={rank}, passage={correct}, "
-                f"expected rank={wanted}, passage={want_passage}"
-            )
-        if mode == "lexical" and len(hits) != (1 if wanted else 0):
-            raise RuntimeError(f"{name} {root}: unexpected lexical matches")
-        if denied:
-            return {"no_answer": True, "returned": len(hits)}
-        return {"rank": rank, "passage_revision": correct}
+        passages = {
+            hit["root_id"]: (position, self.passage(name, hit))
+            for position, hit in enumerate(hits, 1)
+        }
+        results = {}
+        wanted_hits = 0
+        for root, (expected, ranks) in references.items():
+            if expected not in self.rows[root]["text"]:
+                raise RuntimeError(f"{root}: reference passage missing from corpus")
+            rank, passage = passages.get(root, (0, ""))
+            correct = expected in passage
+            denied = name == "ben" and root == "private"
+            wanted = 0 if denied else ranks[MODES.index(mode)]
+            wanted_hits += bool(wanted)
+            want_passage = wanted > 0 and root not in PASSAGE_MISSES
+            if rank != wanted or correct != want_passage:
+                worse = (wanted and (not rank or rank > wanted)) or (want_passage and not correct)
+                hint = (
+                    "Regression."
+                    if worse
+                    else "Improvement: update the expected baseline in this PR."
+                )
+                raise RuntimeError(
+                    f"{root}: expected rank={wanted}, passage={want_passage}, "
+                    f"actual rank={rank}, passage={correct}. {hint}"
+                )
+            if not denied:
+                results[root] = {"rank": rank, "passage_revision": correct}
+        if mode == "lexical" and len(hits) != wanted_hits:
+            raise RuntimeError(f"expected {wanted_hits} lexical hits, got {len(hits)}")
+        return results, len(hits)
 
     def neighbors(self, name, group, vector):
         eligible = len(self.eligible(name, group))
         expected = min(eligible, K)
         body = {
             "retrieval": "vector",
+            "diagnostics": True,
             "vector": vector,
             "output": "metadata",
             "fields": {"scores": True},
@@ -334,24 +364,11 @@ class Evaluation:
         exhaustive = exact.get("dense_candidates_fetched", 0)
         if len(reference) != min(eligible, K + 1) or exhaustive != eligible:
             raise RuntimeError("incomplete exact reference")
-        tied = (
-            len(reference) > K
-            and reference[K - 1]["distance"] == reference[K]["distance"]
-        )
-        overlap = len(
-            {h["root_id"] for h in hits} & {h["root_id"] for h in reference[:K]}
-        )
+        tied = len(reference) > K and reference[K - 1]["distance"] == reference[K]["distance"]
+        overlap = len({h["root_id"] for h in hits} & {h["root_id"] for h in reference[:K]})
 
-        # dense.rs: filtered, warm and <= 1,200 rows. A scan fetches all
-        # eligible vectors. The four-bit index rescores 75 * 4 candidates.
-        if not eligible:
-            path = "empty"
-        elif fetched == eligible:
-            path = "exact"
-        elif fetched == 300 < eligible and not telemetry["unindexed_rows_scanned"]:
-            path = "ann"
-        else:
-            path = "unknown"
+        # Empty responses omit diagnostics.
+        path = telemetry["diagnostics"]["dense"]["route"] if hits else "empty"
         return {
             "path": path,
             "eligible": eligible,
@@ -371,24 +388,33 @@ def scores(cases):
         "n": count,
         "recall_at_10": sum(bool(rank) for rank in ranks) / count,
         "ndcg_at_10": sum(1 / math.log2(rank + 1) for rank in ranks if rank) / count,
-        "passage_revision_at_10": sum(case["passage_revision"] for case in cases)
-        / count,
+        "passage_revision_at_10": sum(case["passage_revision"] for case in cases) / count,
     }
 
 
 def relevance(ev, mode):
-    judged, unanswered = {}, {}
+    judged, unanswered, pairs = {}, {}, {}
     for name in READERS:
-        for i, case in enumerate(CASES):
-            root = case[0]
-            result = ev.judged(name, mode, i, *case)
-            if "no_answer" in result:
-                unanswered[name + "/" + root] = result["returned"]
+        for i, (query, references) in enumerate(CASES):
+            try:
+                result, returned = ev.judged(name, mode, i, query, references)
+            except RuntimeError as error:
+                raise SystemExit(
+                    f"{query!r} ({name}, {mode}): {error}\nRepeat: {shlex.join(sys.argv)}"
+                ) from error
+            if len(references) > 1:
+                pairs[name + "/" + query] = result
+                continue
+            (root,) = references
+            if result:
+                judged[name + "/" + root] = result[root]
             else:
-                judged[name + "/" + root] = result
+                unanswered[name + "/" + root] = returned
     slices = {
         root: scores([v for key, v in judged.items() if key.endswith("/" + root)])
-        for root, *_ in CASES
+        for _, references in CASES
+        if len(references) == 1
+        for root in references
     }
     return {
         "overall": scores(judged.values()),
@@ -398,6 +424,7 @@ def relevance(ev, mode):
         },
         "slices": slices,
         "judgments": judged,
+        "two_documents": pairs,
         "no_answer": {"n": len(unanswered), "returned": unanswered},
     }
 
@@ -405,7 +432,7 @@ def relevance(ev, mode):
 def held_out(ev):
     cases, errors = {}, {}
     rng = random.Random(1994)
-    paths = {"wide": "ann", "docs": "exact", "tie": "exact", "empty": "empty"}
+    paths = {"wide": "indexed", "docs": "exact_fallback", "tie": "exact_fallback", "empty": "empty"}
     for i in range(2):
         vector = [rng.uniform(-1, 1) for _ in range(DIM)]
         for name in READERS:
@@ -420,13 +447,13 @@ def held_out(ev):
                 except (RuntimeError, OSError, KeyError, ValueError) as error:
                     errors[key] = str(error)
 
-    ann = [r for r in cases.values() if r["path"] == "ann" and not r["cutoff_tie"]]
+    ann = [r for r in cases.values() if r["path"] == "indexed" and not r["cutoff_tie"]]
     expected = sum(r["expected"] for r in ann)
     overlap = sum(r["overlap"] for r in ann)
     return {
         "queries": len(cases.keys() | errors.keys()),
         "errors": errors,
-        "exact_fallbacks": sum(r["path"] == "exact" for r in cases.values()),
+        "exact_fallbacks": sum(r["path"] == "exact_fallback" for r in cases.values()),
         "empty": sum(not r["expected"] for r in cases.values()),
         "cutoff_ties": sum(r["cutoff_tie"] for r in cases.values()),
         "short": sum(r["returned"] < r["expected"] for r in cases.values()),

@@ -195,6 +195,9 @@ reference_docs() {
   ensure_build && "$ROOT/scripts/check-docs" \
     "$ROOT/target/ci-build/full/fyrr" "$ROOT/target/ci-build/reader/fyrr"
 }
+retrieval_evaluation() {
+  ensure_build && scripts/eval-retrieval --binary target/ci-build/full/fyrr
+}
 quickstart() {
   ensure_build && TMPDIR="${FYRR_TEST_TMP:-${TMPDIR:-/tmp}}" FYRR_CI_PREBUILT=1 FYRR_CI_BINARY_DIR="$ROOT/target/ci-build/full" "$ROOT/examples/quickstart/run" "$@"
 }
@@ -548,10 +551,12 @@ cases_start
 if ((CASE_SHARD_INDEX > 1 && !ONLY_STEPS)); then
   not_evaluated "test-case ownership guard" "handled by shard 1/$CASE_SHARD_COUNT"
   not_evaluated "reference docs" "handled by shard 1/$CASE_SHARD_COUNT"
+  not_evaluated "retrieval evaluation" "handled by shard 1/$CASE_SHARD_COUNT"
   not_evaluated "reader-only link check" "handled by shard 1/$CASE_SHARD_COUNT"
 else
   step "test-case ownership guard" none ownership_check
   step "reference docs" none reference_docs
+  step "retrieval evaluation" none retrieval_evaluation
   if ((PREBUILT && !ONLY_STEPS)); then
     not_evaluated "reader-only link check" "handled outside --prebuilt"
   else
