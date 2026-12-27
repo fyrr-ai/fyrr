@@ -986,7 +986,8 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                         ).encode(),
                     )
                     data = os.pread(fd, size, 0).rstrip(b"\0")
-            except (OSError, subprocess.TimeoutExpired):
+            except (OSError, subprocess.TimeoutExpired, ValueError):
+                # CPython rejects an extra_groups list longer than NGROUPS_MAX.
                 continue
             if probe.returncode or not data.isascii() or not data.endswith(b"\n"):
                 continue

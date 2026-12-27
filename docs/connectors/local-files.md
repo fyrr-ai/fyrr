@@ -182,7 +182,9 @@ On macOS use the physical path, such as `/private/tmp` for `/tmp`. The process r
 symlinks in any part of the path.
 
 1. The writer must be able to act as the accounts. A writer without root rights can check
-   only its own.
+   only its own. On macOS, when root switches accounts, Python accepts at most
+   16 group IDs (`NGROUPS_MAX`). If the account needs more, it receives no
+   file grants on this sync. The writer continues checking the other accounts.
 2. Use this source, with the login name and the number of each account (`id -u alice`):
 
    ```toml

@@ -1338,6 +1338,18 @@ def test_kernel_read_requires_the_published_file_and_configured_uid(monkeypatch,
         with monkeypatch.context() as patch:
             patch.setattr(sys, "platform", "darwin")
             assert grants() == first_grants
+        # CPython rejects too many supplementary groups before it starts a
+        # subprocess. The next account must still get its own kernel check.
+        with monkeypatch.context() as patch:
+            other = pwd.struct_passwd(("crowded", "x", account.pw_uid + 1, *account[3:]))
+            extra = {"username": other.pw_name, "uid": other.pw_uid}
+            groups = os.getgrouplist(account.pw_name, account.pw_gid)
+            patch.setitem(settings, "profiles", [extra, profile])
+            patch.setattr(pwd, "getpwnam", lambda name: other if name == "crowded" else account)
+            patch.setattr(
+                os, "getgrouplist", lambda name, gid: [gid] * 65537 if name == "crowded" else groups
+            )
+            assert grants() == first_grants
         # A permissions sync before the content upgrade must still prove the published v1.
         legacy, _, _ = _local_probe.read(file, LIMITS.document_max_bytes, False, True, True)
         assert legacy != file_rev
