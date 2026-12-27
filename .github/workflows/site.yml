@@ -36,7 +36,6 @@ jobs:
       - name: Generated docs match their sources
         run: ../scripts/check-docs --static
       - run: bun install --frozen-lockfile
-      - run: bun run test:compare
       - run: bun run build
       - run: bun run typecheck
       - run: bun run audit

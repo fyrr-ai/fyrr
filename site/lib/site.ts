@@ -11,7 +11,7 @@ const meta = (property: string) => head.match(new RegExp(`property="${property}"
 export const ogImage = { url: meta('og:image'), width: Number(meta('og:image:width')), height: Number(meta('og:image:height')), alt: meta('og:image:alt') };
 
 /** The one header. `root` prefixes local links; `current` marks the active section. */
-export function renderHeader(root: string, current?: 'use-cases' | 'compare' | 'docs') {
+export function renderHeader(root: string, current?: 'use-cases' | 'docs') {
   const template = read('header.html');
   const html = current ? template.replace(new RegExp(`href="\\{ROOT\\}${current}([/"])`), `aria-current="page" href="{ROOT}${current}$1`) : template;
   if (current && html === template) throw new Error(`The header has no ${current} link`);

@@ -30,20 +30,15 @@
 #   page describes, or text that only looks like a figure (`$1` in a shell).
 # A measured figure with no committed results file is "not yet measured".
 
-[results."site/data/compare-results.json"]
-date = "systems[id=fyrr,variant=default].date"
-commit = "systems[id=fyrr,variant=default].version.commit"
-hardware = "website.hardware.cpu_model"
-storage = "systems[id=fyrr,variant=default].footprint.monthly_cost_estimate.notes[5]"
-corpus = "benchmark.documents"
+[results."site/data/homepage-runs.json"]
+date = "products[name=fyrr].runs[documents=1000000].date"
+commit = "products[name=fyrr].commit"
+hardware = "hardware"
+storage = "notes[0]"
+corpus = "documents"
 
-[results."site/data/compare-results.json".values]
-documents = "benchmark.documents"
-repeat_p50 = "systems[id=fyrr,variant=default].metrics.warm_c1_p50_ms.value"
-repeat_p95 = "systems[id=fyrr,variant=default].metrics.warm_c1_p95_ms.value"
-searches = "systems[id=fyrr,variant=default].metrics.warm_c1_p50_ms.n"
-recall = "systems[id=fyrr,variant=default].metrics.recall_at_10.value"
-other_a_recall = "systems[id=onyx,variant=default].metrics.recall_at_10.value"
+[results."site/data/homepage-runs.json".values]
+million_repeat_p50 = "products[name=fyrr].runs[documents=1000000].repeat_c1_ms.p50"
 
 [results."docs/assets/demo-run.json"]
 date = "date"
@@ -63,21 +58,15 @@ values = [{ at = "download", scale = 0.000001 }]
 
 [[figure]]
 doc = "README.md"
-results = "site/data/compare-results.json"
-text = "[~{}&nbsp;ms](https://fyrr.dev/compare)"
-values = ["repeat_p50"]
+results = "site/data/homepage-runs.json"
+text = "get the right context from a million documents in [~{}&nbsp;ms](https://fyrr.dev/#numbers)"
+values = ["million_repeat_p50"]
 
 [[figure]]
 doc = "site/src/page.html"
-results = "site/data/compare-results.json"
-text = "~{}&nbsp;ms."
-values = ["repeat_p50"]
-
-[[figure]]
-doc = "site/src/page.html"
-results = "site/data/compare-results.json"
-text = "fyrr finds {} of the right documents in the first ten results, Onyx {}."
-values = [{ at = "recall", format = ".1%" }, { at = "other_a_recall", format = ".1%" }]
+results = "site/data/homepage-runs.json"
+text = "get the right context from a million documents in&nbsp;</span><b>~{}&nbsp;ms.</b>"
+values = ["million_repeat_p50"]
 
 # Amazon S3 Standard list prices in dollars per request: GET and HEAD $0.0004
 # per 1,000; PUT, COPY, POST and LIST $0.005 per 1,000.

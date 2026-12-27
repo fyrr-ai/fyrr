@@ -44,7 +44,6 @@ ol, ul { list-style: none; }
 @keyframes rise { from { opacity: 0; transform: translateY(10px); } }
 
 /* ===== shared building blocks: every page uses these, none redefines them ===== */
-.section { padding: 96px var(--gutter); }
 .wrap { max-width: 1120px; margin: 0 auto; }
 .eyebrow { margin-bottom: 20px; font-size: 12px; line-height: 1; letter-spacing: .08em; text-transform: uppercase; color: var(--yellow); }
 .title { font-size: clamp(32px, 4.4vw, 56px); line-height: 1.04; font-weight: 400; letter-spacing: -.05em; text-wrap: balance; }
@@ -74,8 +73,6 @@ ol, ul { list-style: none; }
 /* labels chart.js lays over a sea chart */
 .chart-label { position: absolute; transform: translate(-50%, -50%); padding: 2px 4px; background: var(--paper); color: var(--fg); font-size: 11px; line-height: 1.15; letter-spacing: .08em; text-transform: uppercase; white-space: nowrap; }
 .chart-label--big { font-size: 14px; }
-.skip { position: fixed; top: -100px; left: 20px; z-index: 30; padding: 12px; background: var(--yellow); color: #000; }
-.skip:focus { top: 56px; }
 
 /* ===== the end: call to action on open water, then the footer ===== */
 .end { position: relative; padding: 96px var(--gutter) 0; overflow: hidden; }
@@ -96,7 +93,6 @@ ol, ul { list-style: none; }
 .legal a:hover { color: var(--fg); }
 
 @media (max-width: 991px) {
-  .section { padding: 80px var(--gutter); }
   .stage { padding: 32px; }
   .stage--wide { padding: 32px; }
   .start { grid-template-columns: 1fr; }
@@ -105,7 +101,6 @@ ol, ul { list-style: none; }
 }
 @media (max-width: 640px) {
   :root { --gutter: 20px; }
-  .section { padding: 64px var(--gutter); }
   .head { margin-bottom: 32px; }
   .stage { padding: 16px; }
   .stage--wide { padding: 16px; }

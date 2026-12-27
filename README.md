@@ -6,13 +6,12 @@
   <a href="https://fyrr.dev">Website</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="https://fyrr.dev/docs">Docs</a> ·
-  <a href="https://fyrr.dev/compare">Compare</a> ·
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
 fyrr is open source full-text and vector search for teams and their agents: blazing fast, scalable
-and cheap. Connect your apps, index them in your own S3 bucket and get the right context in
-[~15&nbsp;ms](https://fyrr.dev/compare).
+and cheap. Connect your apps, index them in your own S3 bucket and get the right context from a
+million documents in [~13&nbsp;ms](https://fyrr.dev/#numbers).
 
 ![A terminal. fyrr search finds the right files among 20,000 while the words are typed. Then Claude Code asks fyrr why GPUs ran out in us-east and answers with the ticket IDs INC-2025-0112 and INT-517.](docs/assets/demo.gif)
 
