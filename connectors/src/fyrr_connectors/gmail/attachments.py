@@ -80,6 +80,21 @@ def _named(part: dict, path: str = "") -> Iterator[tuple[str, str, dict]]:
         yield path or "1", name, part
 
 
+def _stable_message(item: dict) -> dict:
+    # Gmail can issue a fresh download ID on every full read, even for nested files.
+    def stable_part(part):
+        if not isinstance(part, dict):
+            return part
+        result = part.copy()
+        if isinstance(body := part.get("body"), dict) and "attachmentId" in body:
+            result["body"] = {key: value for key, value in body.items() if key != "attachmentId"}
+        if isinstance(children := part.get("parts"), list):
+            result["parts"] = [stable_part(child) for child in children]
+        return result
+
+    return item | {"payload": stable_part(item.get("payload"))}
+
+
 def attach(api, parent: str, item: dict, row: Upsert, limit: int) -> Upsert:
     budget = min(limit, MAX_RESPONSE)
     remaining = limit - len(row.sections[0].text.encode())
@@ -136,8 +151,10 @@ def attach(api, parent: str, item: dict, row: Upsert, limit: int) -> Upsert:
         digest.update(hashlib.sha256(raw).digest())
         for section in parts:
             digest.update(hashlib.sha256(section.text.encode()).digest())
-    if downloaded and api.get(parent, params={"format": "full"}) != item:
-        raise ItemError
+    if downloaded:
+        current = api.get(parent, params={"format": "full"})
+        if not isinstance(current, dict) or _stable_message(current) != _stable_message(item):
+            raise ItemError
     return (
         replace(row, sections=sections, source_revision=digest.hexdigest())
         if len(sections) > len(row.sections)

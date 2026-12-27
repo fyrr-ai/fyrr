@@ -47,17 +47,33 @@ def _headers(part: dict) -> Message:
     return headers
 
 
+def _attachment(part: dict) -> bool:
+    # A broken sibling header or body must not hide a later inline part.
+    if part.get("filename") or (
+        isinstance(body := part.get("body"), dict) and "attachmentId" in body
+    ):
+        return True
+    fields = part.get("headers")
+    if not isinstance(fields, list):
+        return False
+    headers = Message()
+    for header in fields:
+        match header:
+            case {"name": str(name), "value": str(value)} if name.lower() in (
+                "content-disposition",
+                "content-type",
+            ):
+                headers[name] = value
+    return headers.get_content_disposition() == "attachment" or headers.get_filename() is not None
+
+
 def _body(part: dict, attachments: bool, headers: Message | None = None) -> _mail.Body:
     """Choose one inline representation. Never descend into attached messages."""
-    body = part.get("body", {})
-    if attachments and (
-        part.get("filename") or (isinstance(body, dict) and "attachmentId" in body)
-    ):
+    if attachments and _attachment(part):
         return ""
     if headers is None:
         headers = _headers(part)
-    if attachments and headers.get_content_disposition() == "attachment":
-        return ""
+    body = part.get("body", {})
     if not isinstance(body, dict) or not isinstance(part.get("filename", ""), str):
         raise ValueError("gmail_body_invalid")
     if (
@@ -394,6 +410,8 @@ class Gmail(AttachmentSnapshot[Settings, Scope]):
                 yield ContentBatch(changes=document_changes([]), cursor=checkpoint())
             if not attachments:
                 return
+            # _scan_batches already emitted the pending upserts on exhaustion.
+            batcher = ContentBatcher(self.context.limits)
         for batch in self._batches(self._deletes(known, seen), batcher):
             sent = checkpoint()
             yield replace(batch, cursor=sent)

@@ -102,8 +102,9 @@ distinguishes files with the same name. Nested parts use numbers like `2.1`.
   exceeds the commit budget, fyrr keeps the original message alone.
 - Each content pass reads the messages again. Files included in the message
   cost no extra requests. For separate files, each account makes up to eight
-  extra GET requests and reads the message once more to check it. Use a small
-  label and raise [`--timeout`](../cli.md#sync-sources) for `writer sync` or
+  extra GET requests and reads the message once more to check it. These
+  requests leave room for fewer messages per run. Use a small label and
+  raise [`--timeout`](../cli.md#sync-sources) for `writer sync` or
   `writer serve` if downloads and extraction take too long.
 - With `fixed`, everyone in `readers` can search the attachments. With `sync`,
   each reader and the primary account must prove the indexed message revision,
@@ -178,6 +179,9 @@ already indexed and leaves excess messages unindexed.
 With attachments on, the content sync reserves ten requests per indexed
 message after the mailbox, label and list pages. For example, with 21 pages
 there is room for 997 messages. Each reader needs the same headroom.
+If you enable attachments on a large label already indexed with `sync`,
+the downloads and message rechecks can push a permissions or members
+walk past 10,000 requests. Reduce the label before enabling the option.
 
 Shorter pages, label growth and retries can leave less room on a later
 walk. If the indexed messages no longer fit, the rights check can fail.

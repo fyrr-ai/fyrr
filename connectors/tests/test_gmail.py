@@ -2,6 +2,7 @@
 
 import json
 from base64 import urlsafe_b64encode
+from copy import deepcopy
 from dataclasses import asdict, replace
 from itertools import product, repeat
 from time import monotonic
@@ -78,11 +79,28 @@ def _label():
     }
 
     views = {"Bearer test-token": responses}
+    issued = {}
 
     class Handler(JsonHandler):
+        def send_json(self, status, body, headers=None):
+            # Each messages.get issues fresh download IDs. Earlier IDs still work.
+            if isinstance(body, dict) and isinstance(body.get("payload"), dict):
+                body = deepcopy(body)
+                pending = [body["payload"]]
+                while pending:
+                    part = pending.pop()
+                    pending.extend(part.get("parts", []))
+                    if isinstance(data := part.get("body"), dict) and "attachmentId" in data:
+                        prefix = f"messages/{body['id']}/attachments/"
+                        token = f"download-{len(issued)}"
+                        issued[prefix + token] = prefix + data["attachmentId"]
+                        data["attachmentId"] = token
+            super().send_json(status, body, headers)
+
         def do_GET(self):
             url = urlsplit(self.path)
             path = url.path.removeprefix("/gmail/v1/users/me/")
+            path = issued.get(path, path)
             query = parse_qs(url.query)
             expected = {}
             if path == "messages":
@@ -236,6 +254,20 @@ def test_attachments(gmail):
         assert read()["sections"][1]["text"] == "Attachment 2 · Přehled.txt\nok"
     parts[1:] = [_file(b" " * 99), _file(b"ok")]
     assert read(document_max_bytes=100) == plain
+    body = parts[0]
+    for disposition in ("inline", "attachment"):
+        headers = [{"name": "Content-Disposition", "value": f'{disposition}; filename="p.txt"'}]
+        damaged = _file(b"ignored", "", headers=headers)
+        if disposition == "attachment":
+            headers.append({"name": "Content-Type"})
+        else:
+            damaged["body"] = None
+        for order in ([damaged, body], [body, damaged]):
+            parts[:] = order
+            assert read() == plain
+        parts[:] = [damaged | {"mimeType": "text/plain", "headers": headers[1:]}]
+        with pytest.raises(ValueError, match=r"gmail_(header|body)_invalid"):
+            read()
     parts[:] = [
         _file(b"", body=None),
         _file(b"", headers=[{"name": "Content-Disposition"}]),
@@ -246,7 +278,7 @@ def test_attachments(gmail):
         _file(b"\xff"),
         _file(b" "),
         _multipart("encrypted", _file(b"hidden")),
-        parts[0],
+        body,
     ]
     assert read() == plain
 
@@ -263,7 +295,8 @@ def test_attachment_proof(gmail, monkeypatch, failure):
         settings["profiles"].append({"user_id": user, "access_token": {"env": user.upper()}})
     path = "messages/ca11/attachments/file"
     mail[path] = _file(b"before")["body"]
-    parts = [_part("text/plain", "body"), _file(b"", body={"attachmentId": "file", "size": 6})]
+    remote = _file(b"", body={"attachmentId": "file", "size": 6})
+    parts = [_part("text/plain", "body"), _multipart("mixed", remote)]
     mail["messages/ca11"]["payload"] = _multipart("mixed", *parts)
     mail[TOKEN] = {"messages": [{"id": "ca12"}]}
     known = {}
@@ -347,6 +380,7 @@ def test_attachment_budget(gmail, monkeypatch):
             mail["calls"] = []
             for batch in source().content(cursor):
                 for row in batch.changes.to_pylist():
+                    assert row["root_id"] not in known
                     assert len(row["sections"]) == 9
                     known[row["root_id"]] = row["source_revision"]
                 cursor = batch.cursor
