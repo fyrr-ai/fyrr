@@ -136,23 +136,30 @@ class _VisibleArticle(_Article):
 
 
 _HEADINGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
-_CLOSES_P = (_BLOCKS - {"br", "caption", "dd", "dt", "li", "td", "th", "tr"}) | {
+_CLOSES_P = (_BLOCKS - {"br"}) | {
+    "center",
     "details",
+    "dialog",
     "fieldset",
     "form",
     "hgroup",
     "menu",
     "search",
 }
+_P_SCOPE = _SKIP | {"button"}
+_REQUIRES_P_END = {"a", "audio", "del", "ins", "map", "noscript", "video"}
+_OPTIONAL_ITEMS = {"li", "dt", "dd", "th", "td", "tr", "thead", "tbody", "tfoot", "option"}
+_ITEM_CONTAINERS = {"ul", "ol", "menu", "dl", "table", "select", "tbody", "thead", "tfoot", "tr"}
 MAX_HTML_SECTIONS = 10_000
 
 
 class _FileArticle(_VisibleArticle):
-    _blocks = _BLOCKS | _CLOSES_P | {"summary", "option", "button"}
+    _blocks = _BLOCKS | _CLOSES_P | {"summary", "option", "button", "label", "input"}
 
     def __init__(self):
         super().__init__()
         self.parts: list[tuple[str | None, str]] = []
+        self.parents: list[str] = []
         self.heading = self.has_text = False
         self.sections = 0
 
@@ -176,11 +183,11 @@ class _FileArticle(_VisibleArticle):
         self.heading = self.has_text = False
 
     def handle_starttag(self, tag, attrs):
-        # A block closes a hidden paragraph, except inside skipped content.
+        # A block closes a hidden paragraph, except inside a button or skipped content.
         if self.hidden and self.hidden[-1] == "p":
             if tag in _CLOSES_P:
                 self.hidden.pop()
-            elif tag in _SKIP:
+            elif tag in _P_SCOPE or (self.parents and self.parents[-1] == tag):
                 self.hidden.append(tag)
                 return
         if self._hide(tag, {key: value or "" for key, value in reversed(attrs)}):
@@ -195,8 +202,21 @@ class _FileArticle(_VisibleArticle):
             self.flush()
             self.heading = tag in _HEADINGS
         super().handle_starttag(tag, attrs)
+        if not self.hidden and tag not in _VOID and tag != "p":
+            self.parents.append(tag)
 
     def handle_endtag(self, tag):
+        if not self.hidden or self.hidden == ["p"]:
+            # A container can end both the item and its last paragraph.
+            if tag in _ITEM_CONTAINERS:
+                while (
+                    self.parents and self.parents[-1] in _OPTIONAL_ITEMS and self.parents[-1] != tag
+                ):
+                    self.parents.pop()
+            if self.parents and self.parents[-1] == tag:
+                self.parents.pop()
+                if self.hidden and tag not in _REQUIRES_P_END:
+                    self.hidden.pop()
         if not self.hidden and self.heading and tag in _HEADINGS:
             self.flush()
         super().handle_endtag(tag)
@@ -215,7 +235,7 @@ def file_parts(data: bytes) -> list[tuple[str | None, str]]:
     page = _FileArticle()
     page.feed(data.decode("utf-8-sig").translate(_CONTROLS))
     page.close()
-    if page.hidden:
+    if page.hidden and page.hidden != ["p"]:
         raise ValueError
     page.flush()
     return page.parts

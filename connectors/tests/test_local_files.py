@@ -1250,6 +1250,16 @@ def test_html_sections_and_replacements(tmp_path, monkeypatch, subtests) -> None
         ("<p hidden>noise<p>Visible</p>", "Visible"),
         ("<p hidden><template><div>noise</div></template><p>Visible</p>", "Visible"),
         ("<p style='display:none'>noise<div>Visible block</div>", "Visible block"),
+        ("<p hidden>note<dialog open>Visible</dialog><hr>", "Visible"),
+        ("<p hidden>note<center>Visible</center>", "Visible"),
+        ("<div><p hidden>note</div>Visible<footer>f</footer>", "Visible"),
+        ("<div hidden><p>note</div>Visible", "Visible"),
+        ("<ul><li><p hidden>note<li>Visible</ul><footer>f</footer>", "Visible"),
+        ("<ul><li><p hidden>note</ul>Visible", "Visible"),
+        ("<dl><dt><p hidden>note<dd>A<dt>B</dl>", "A\nB"),
+        ("<table><tr><td><p hidden>note<td>A<tr><td>B</table><p>more", "A\nB\nmore"),
+        ("<p hidden>note<button><div>noise</div></button></p>Visible", "Visible"),
+        ("<label>Name</label><input><label>Mail</label>", "Name\nMail"),
         (
             "<summary>Refunds</summary>Within <button>Send</button>Today",
             "Refunds\nWithin\nSend\nToday",
@@ -1261,16 +1271,20 @@ def test_html_sections_and_replacements(tmp_path, monkeypatch, subtests) -> None
             [row] = writer.sync([tmp_path])
             writer.pending.clear()
             assert row["op"] == "upsert" and row["sections"] == [{"text": expected}]
-    with subtests.test(heading="wrapped"):
-        path.write_text("<h2><div>Uninstall</div></h2>Steps")
-        [row] = writer.sync([tmp_path])
-        writer.pending.clear()
-        assert row["sections"] == [
-            {
-                "text": "Uninstall\n\nSteps",
-                "location": {"kind": "heading", "index": 0, "label": "Uninstall"},
-            }
-        ]
+    for markup, label, expected in (
+        ("<h2><div>Uninstall</div></h2>Steps", "Uninstall", "Uninstall\n\nSteps"),
+        ("<h1>New guide</h1><p hidden>note", "New guide", "New guide"),
+    ):
+        with subtests.test(heading=label):
+            path.write_text(markup)
+            [row] = writer.sync([tmp_path])
+            writer.pending.clear()
+            assert row["sections"] == [
+                {
+                    "text": expected,
+                    "location": {"kind": "heading", "index": 0, "label": label},
+                }
+            ]
     for data in (b"<p>partial<script>noise", b"\xff", b"\0", b"x" * 65537, b"<h1>a" * 10_001):
         with subtests.test(size=len(data)):
             path.write_bytes(data)
