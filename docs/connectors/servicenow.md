@@ -74,8 +74,12 @@ client_secret = { env = "FYRR_SERVICENOW_SECRET" }
 ```
 
 The writer renews the token in memory before expiry and retries a refused read
-once with a new token on HTTP 401. A second 401 stops the scan and leaves
-published documents and grants in place. Check `fyrr writer status --sources`.
+once with a new token on HTTP 401. A second 401 stops the scan without deleting
+documents or granting access. The writer can still commit updates read before
+the failure. With `permissions = "sync"`, updated documents stay hidden until
+a permissions run confirms access to the new versions.
+
+Check `fyrr writer status --sources`.
 
 - `servicenow_token_refused` means to check the instance, client ID, secret and
   OAuth Application User, or replace the pasted token.
