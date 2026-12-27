@@ -715,7 +715,9 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
         "příloha ".repeat(500),
         " ".repeat(5120 - 5000 - end.len())
     );
-    let mut handbook = super::incremental_source::doc("handbook", "r1", &tail);
+    let handbook_path = format!("{}a.md", "dir/".repeat(94));
+    let mut handbook = super::incremental_source::doc(&handbook_path, "r1", &tail);
+    handbook["uri"] = json!(format!("file:///{}{handbook_path}", "ab/".repeat(41)));
     handbook["readers"] = json!(["usr:u0"]);
     let mut sections = vec![section.as_str(); 39];
     let early_needle = "červenobílý jelen";
@@ -978,7 +980,7 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
         .as_array()
         .unwrap()
         .iter()
-        .find(|hit| hit["title"] == "handbook")
+        .find(|hit| hit["title"] == handbook_path)
         .unwrap();
     let args = json!({"id": hit["id"]});
     let fetched = reader.call(&owner, 8, "fetch", args.clone()).await;
@@ -993,7 +995,7 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
     // way to the matching record, even when it was on the first page.
     let config = std::fs::read_to_string(&worker).unwrap();
     let limited = root.join("limited.toml");
-    for max in [16384, 32768, 65536, 100000] {
+    for max in [16384, 32768, 65536, 100000, 4096] {
         std::fs::write(
             &limited,
             config.replace_exactly(
@@ -1004,6 +1006,15 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
         )
         .unwrap();
         let capped = Reader::start(&limited, &root, &issuer, 1000, 1000).await;
+        if max == 4096 {
+            // The saved signed ID, path and URI no longer fit even without text.
+            let reply = capped.call(&owner, 15, "fetch", args.clone()).await;
+            let bytes = reply.to_string().len();
+            assert!(bytes <= max, "{bytes} bytes");
+            assert_eq!(reply["isError"], true);
+            assert_eq!(reply["structuredContent"]["code"], "busy");
+            continue;
+        }
         for (query, expected) in [(needle, &tail), (early_needle, &early)] {
             let found = capped
                 .call(&owner, 13, "search", json!({"query": query}))
@@ -1012,7 +1023,7 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|hit| hit["title"] == "handbook")
+                .find(|hit| hit["title"] == handbook_path)
                 .unwrap();
             let reply = capped
                 .call(&owner, 14, "fetch", json!({"id": result["id"]}))

@@ -82,6 +82,9 @@ fn fitted(
     let text = std::mem::take(&mut document.text);
     document.metadata.truncated = true;
     let (_, fixed) = sent(&document)?;
+    if fixed > max || text.is_empty() {
+        return Some(tool_error(ReaderError::Busy, None));
+    }
     document.text = text;
     while len > max && !document.text.is_empty() {
         let keep = document.text.len() * max.saturating_sub(fixed) / len.saturating_sub(fixed);
