@@ -331,6 +331,31 @@ impl Reader {
         )
         .await;
     }
+    /// What an operator does after publishing: `POST /admin/refresh` makes the
+    /// reader read the serving head and apply the identity in it. The route allows
+    /// one refresh every five seconds.
+    pub(super) async fn refresh(&self) {
+        wait_until_async(
+            "a refresh is not rate limited",
+            Duration::from_secs(30),
+            Duration::from_secs(1),
+            async || {
+                let response = self
+                    .client
+                    .post(format!("{}/admin/refresh", self.base))
+                    .bearer_auth("owned-http-operator-canary")
+                    .send()
+                    .await
+                    .unwrap();
+                match response.status().as_u16() {
+                    200 => Ok(()),
+                    429 => Err(429),
+                    status => panic!("refresh answered {status}"),
+                }
+            },
+        )
+        .await
+    }
     /// `POST /v1/namespaces/{path}` as `key`: the status and the body.
     pub(super) async fn post(
         &self,

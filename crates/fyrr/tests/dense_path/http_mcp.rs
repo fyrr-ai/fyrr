@@ -959,7 +959,7 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
     super::incremental_source::input(&root, input.clone());
     worker_sync(&worker, &["incremental", "--kind", "content"]);
     super::incremental_source::publish(&commit);
-    super::api_keys::refresh(&reader).await;
+    reader.refresh().await;
     let edited = reader.call(&owner, 9, "fetch", args.clone()).await;
     let current = &edited["structuredContent"];
     assert!(current["text"].as_str().unwrap().starts_with(text));
@@ -977,7 +977,7 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
     super::incremental_source::input(&root, input);
     worker_sync(&worker, &["incremental", "--kind", "permissions"]);
     super::incremental_source::publish(&commit);
-    super::api_keys::refresh(&reader).await;
+    reader.refresh().await;
     assert_eq!(reader.call(&owner, 10, "fetch", args).await, refused);
 }
 #[tokio::test]

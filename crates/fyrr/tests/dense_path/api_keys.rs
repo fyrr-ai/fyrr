@@ -61,32 +61,6 @@ async fn unknown_credentials(reader: &Reader, bearers: &[String]) -> Vec<String>
     others
 }
 
-/// What an operator does after publishing: `POST /admin/refresh` makes the
-/// reader read the serving head and apply the identity in it. The route allows
-/// one refresh every five seconds.
-pub(super) async fn refresh(reader: &Reader) {
-    wait_until_async(
-        "a refresh is not rate limited",
-        Duration::from_secs(30),
-        Duration::from_secs(1),
-        async || {
-            let response = reader
-                .client
-                .post(format!("{}/admin/refresh", reader.base))
-                .bearer_auth("owned-http-operator-canary")
-                .send()
-                .await
-                .unwrap();
-            match response.status().as_u16() {
-                200 => Ok(()),
-                429 => Err(429),
-                status => panic!("refresh answered {status}"),
-            }
-        },
-    )
-    .await
-}
-
 fn roots(result: &Value) -> Vec<String> {
     assert_eq!(result["isError"], false, "{result}");
     result["structuredContent"]["hits"]
@@ -463,7 +437,7 @@ async fn roles_are_isolated_without_oidc() {
     let keys = [&rotated, &two];
     let published = deployment.publish(&keys, &keys, "");
     assert!(published.status.success(), "{}", report(&published));
-    refresh(&reader).await;
+    reader.refresh().await;
     let replacement = reader.call(&rotated.secret, 9, "fetch", fetch(big)).await;
     assert_eq!(
         replacement["structuredContent"]["documents"],
@@ -511,7 +485,7 @@ async fn last_key_revocation_reaches_a_running_reader() {
     let (_, after) = identity(&deployment.commit).await;
     assert!(after.subjects.iter().all(|b| b.subject != bound));
     // The running reader refuses the key once an operator has refreshed it.
-    refresh(&reader).await;
+    reader.refresh().await;
     assert_eq!(refusal(&reader, &key.secret).await.0, 401);
     // `config check` warns, and a fresh reader does not start.
     let check = worker_command(&deployment.commit)
@@ -624,7 +598,7 @@ async fn bad_secret_does_not_block_revocation() {
     assert!(revoked.status.success(), "{}", report(&revoked));
     let keyed = deployment.keys(&[&good]);
     assert!(keyed.status.success(), "{}", report(&keyed));
-    refresh(&reader).await;
+    reader.refresh().await;
     assert_eq!(refusal(&reader, &other.secret).await, wrong, "revoked");
     assert_eq!(refusal(&reader, &good.secret).await.0, 200);
     reader.stop().await;
