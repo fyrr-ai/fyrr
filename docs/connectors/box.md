@@ -41,7 +41,7 @@ sends every download.
 
 ## Renew the content token
 
-**Needs v0.3.0.** A [Client Credentials Grant (CCG) app](https://developer.box.com/guides/authentication/client-credentials-grant/)
+**Needs v0.3.0.** A [Client Credentials Grant (CCG) app](https://developer.box.com/guides/authentication/client-credentials)
 lets fyrr request a new token before expiry, even during a long scan. There
 is no refresh token to store or rotate. We have tested CCG with a simulated
 service only. We have not tested it against a live Box account.
@@ -61,9 +61,11 @@ subject_type = "enterprise"
 subject_id = "123456"
 ```
 
-To read as a user the app can represent, set `subject_type = "user"` and
-`subject_id` to that user's numeric Box ID. Check that the selected account
-can list the folder and download a file.
+To read as a user, set `subject_type = "user"` and `subject_id` to that user's
+numeric Box ID. In the Box Developer Console, enable **Generate User Access
+Tokens**. For managed users, also select **App + Enterprise Access**. Have an
+admin reauthorize the app after changing these settings. Check that the
+selected account can list the folder and download a file.
 
 If a content read fails, run `fyrr writer status --sources` on the writer.
 For `box_token_refused`, check the app credentials, authorization and subject
