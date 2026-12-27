@@ -91,7 +91,9 @@ fn github_record_uri<'a>(source: &str, source_type: &str, label: &'a str) -> Opt
         _ => return None,
     };
     // Only inline comments append a display path and optional line to the link.
-    let uri = label.split_once(": ").map_or(label, |(uri, _)| uri);
+    // Trimming a whitespace-only path without a line leaves just the colon.
+    let uri = label.strip_suffix(':').unwrap_or(label);
+    let uri = uri.split_once(": ").map_or(uri, |(uri, _)| uri);
     let fragment = uri.strip_prefix(source)?.strip_prefix('#')?;
     if let Some(id) = fragment.strip_prefix("discussion_r") {
         return (pull && number(id)).then_some(uri);
@@ -419,9 +421,14 @@ mod tests {
         assert_eq!(link(pr, &comment), None);
         let inline = format!("{pr}#discussion_r44");
         assert_eq!(link(pr, &format!("{inline}: src/čaj 2.rs:7")), Some(inline));
+        let file = format!("{pr}#discussion_r901");
+        assert_eq!(link(pr, &format!("{file}:foo")), None);
+        assert_eq!(link(pr, &format!("{file}x:")), None);
+        assert_eq!(link(pr, &format!("{file}:")), Some(file));
         for suffix in [
             "#discussion_r44",
             "#pullrequestreview-43",
+            "#issuecomment-42:",
             "#issuecomment-42: suffix",
             "#issuecomment-",
             "#issuecomment-0",
