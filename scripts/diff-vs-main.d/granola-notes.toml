@@ -1,0 +1,45 @@
+# Exercise the new provider without staging changes in either namespace.
+storage = ["local"]
+
+[fixture]
+documents = 0
+publish = false
+sources = false
+env = { FYRR_GRANOLA_TOKEN = "synthetic" }
+
+[fixture.fake]
+script = "test_granola.py"
+request_log = true
+source = """
+[[sources]]
+id = "meetings"
+type = "granola"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+api_endpoint = "{endpoint}"
+api_token = { env = "FYRR_GRANOLA_TOKEN" }
+[sources.scope]
+space_id = "spa_8kTq2mWxLp4Rz7"
+folder_id = "fol_4y6LduVdwSKC27"
+"""
+
+[[step]]
+name = "read notes"
+run = ["writer", "sync", "meetings", "--dry-run"]
+want = { head = 0 }
+snapshot = false
+ignore_messages = ["^warning: "]
+
+[[expect]]
+match = '^read notes \| (exit: 78 -> 0|messages: - -> \[\]|messages\[0\]: ".*no installed connector provider.*" -> -|messages\[1\]: "sync: 1 configuration error\(s\); nothing ran" -> -|report: \[\] -> -)$'
+why = "The new provider accepts the source."
+
+[[expect]]
+match = '^read notes \| provider_requests: \[\] -> \["(/v1/notes\?page_size=30&space_id=spa_8kTq2mWxLp4Rz7&folder_id=fol_4y6LduVdwSKC27)", "/v1/notes/not_1d3tmYTlCICgjy\?include=transcript", "\1"\]$'
+why = "List, read the note with its transcript and reconcile the same scope."
+required = true
+
+[[expect]]
+match = '^read notes \| report\[\d\]: - -> "(  content +batches=1 upserts=1 deletes=0 sections=1 text_bytes=30 oversized=0 cursor_advanced=true|  reconcile +batches=1 root_ids=1 complete=true cursor_advanced=true|dry run: 1 source.*|source meetings \(provider granola [0-9.]+\): ok)"$'
+why = "One note passes both dry-run checks."

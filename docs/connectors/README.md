@@ -3,7 +3,7 @@
 > **In short**
 >
 > - A connector copies documents, and who may read them, from one service into
->   fyrr. There are 60 of them, listed [below](#all-connectors).
+>   fyrr. There are 61 of them, listed [below](#all-connectors).
 > - To add one, install it, give it a read-only credential, describe it in
 >   `fyrr.toml`, then sync and commit.
 > - For other services, [import a JSON Lines file](jsonl.md) (needs v0.3.0) or
@@ -166,6 +166,7 @@ supports `fixed`.
 | [Gmail](gmail.md) | `gmail` | Messages with one label in one mailbox | Profiles | Simulated |
 | [Google Calendar](google-calendar.md) | `google-calendar` | Events on one calendar | Profiles | Simulated |
 | [Google Chat](google-chat.md) | `google-chat` | Text messages in one named space | Profiles | Simulated |
+| [Granola](granola.md) (needs v0.3.0) | `granola` | Meeting summaries and transcripts | Fixed readers only | Simulated |
 | [IMAP](imap.md) | `imap` | Messages in one mailbox | Profiles | Daily |
 | [Mattermost](mattermost.md) (needs v0.3.0) | `mattermost` | Threads and conversations in one public channel | Fixed readers only | Simulated |
 | [Microsoft Teams](teams.md) | `teams` | One channel or all standard channels of a team (needs v0.3.0) | Profiles for one channel | Simulated |
@@ -240,8 +241,8 @@ everywhere:
   [the next permissions run](access.md#what-readers-see-when-something-changes).
 - **Deleted documents** disappear after a sync that is sure they are gone. Most connectors
   read the whole source every time. When a document is missing, they read it all again in
-  the same run before they delete. GitHub, Google Drive, Jira Cloud, Notion and Slack read
-  only what changed. They find some deletions only in a complete listing, once a day by
+  the same run before they delete. GitHub, Google Drive, Granola, Jira Cloud, Notion and Slack
+  read only what changed. They find some deletions only in a complete listing, once a day by
   default (`intervals.reconcile`). To run it at once:
   `fyrr writer sync SOURCE --kind reconcile`.
 - **An empty folder or prefix** of a file service does not delete its documents. See

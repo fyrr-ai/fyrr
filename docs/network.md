@@ -51,6 +51,7 @@ Only allow the hosts of the sources you configure.
 | Gmail, Google Calendar, Google Chat, GCS | `gmail.googleapis.com`, `www.googleapis.com`, `chat.googleapis.com`, `storage.googleapis.com` | Label, message, calendar, space and object requests | `api_endpoint` with a pasted token |
 | Google service account for those four sources (needs v0.3.0) | `oauth2.googleapis.com` | Signed assertion, scopes and delegated user if any | `service_account`, default API origin only |
 | OneDrive, SharePoint, OneNote, Outlook, Outlook Calendar, Teams | `graph.microsoft.com` | Drive, site, section, mailbox, calendar and channel requests | `api_endpoint` |
+| Granola | `public-api.granola.ai` | Space, folder and note IDs, update timestamps and page cursors | `api_endpoint` |
 | Box, Dropbox, Zoom | `api.box.com`, `api.dropboxapi.com` and `content.dropboxapi.com`, `api.zoom.us` and `zoom.us` or regional recording hosts | File paths, folder, meeting and transcript IDs | `api_endpoint` |
 | Box, OneDrive, SharePoint, Zoom downloads | `*.boxcloud.com`, `*.sharepoint.com`, `*.files.1drv.com`, `my.microsoftpersonalcontent.com`, `*.zoom.us` | Download URL, which can carry its own authorization | File or transcript in scope and API redirect |
 | S3 source | `s3.<region>.amazonaws.com` | Signed list and file requests | `region` or `api_endpoint`, independent of index storage |

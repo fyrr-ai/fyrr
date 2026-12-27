@@ -353,6 +353,11 @@ export const navigation = [
         "Docs, Sheets, Slides and uploaded files, with the rights people have in Drive."
       ],
       [
+        "connectors/granola.md",
+        "Granola",
+        "Meeting summaries and transcripts."
+      ],
+      [
         "connectors/guru.md",
         "Guru",
         "Published cards in one collection."
