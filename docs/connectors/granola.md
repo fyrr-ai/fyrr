@@ -56,10 +56,11 @@ at least one GET even when empty.
   one GET for the note alone and one GET per transcript page of up to
   100 segments.
 - Later runs use `updated_after` with a one-second overlap. They fetch
-  details for new and changed notes and every live note at the last
-  saved timestamp. This catches edits even when the title and timestamp
-  stay the same. With one list page and inline transcripts, an unchanged
-  content sync costs one GET plus one per live note at that timestamp.
+  details for new and changed notes and every live note at or after the
+  saved timestamp. This catches edits even when quarantine holds the
+  cursor back and the title and timestamp stay the same. With one list
+  page and inline transcripts, an unchanged content sync costs one GET
+  plus one per live note at or after that timestamp.
   For one note, that is two GETs on repeat and three on the first sync
   including reconciliation.
 - Only keys with access to all workspace notes see `deleted_at`. Other

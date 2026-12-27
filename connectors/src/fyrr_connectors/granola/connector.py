@@ -221,7 +221,11 @@ class Granola(Snapshot[Settings, Scope]):
                     continue
                 stamp = prefix + version + ":"
                 # The summary and transcript can change at the same listed timestamp.
-                if not ctx.full and updated != boundary and known.get(key, "").startswith(stamp):
+                if (
+                    boundary is not None
+                    and updated < boundary
+                    and known.get(key, "").startswith(stamp)
+                ):
                     continue
                 try:
                     row = self._row(api, key, updated, stamp, batcher, known)

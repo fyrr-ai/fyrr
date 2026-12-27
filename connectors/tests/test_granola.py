@@ -149,9 +149,21 @@ def test_notes(monkeypatch, subtests, request):
         [edit] = batch.changes.to_pylist()
         assert edit["sections"][0]["text"] == "Úterý\n\nAmended\n\nplum"
     notes[0] = dict(NOTE, updated_at="2026-01-27T15:40:00Z")
+    other["web_url"] = "bad"
     [batch] = connector.content(first.cursor)
-    [edit] = batch.changes.to_pylist()
+    edit, bad = batch.changes.to_pylist()
     assert edit["sections"][0]["text"] == "Úterý\n\nBudget\n\n東京 quartz"
+    assert bad["sections"][0]["text"] == "\0"
+    assert batch.cursor == first.cursor
+    with subtests.test(case="same timestamp edit above a cursor held by quarantine"):
+        known[edit["root_id"]] = edit["source_revision"]
+        notes[0]["summary_text"] = "Revised"
+        [retry] = connector.content(batch.cursor)
+        revised, bad = retry.changes.to_pylist()
+        assert revised["sections"][0]["text"] == "Úterý\n\nRevised\n\n東京 quartz"
+        assert bad["sections"][0]["text"] == "\0"
+        assert retry.cursor == first.cursor
+    other["web_url"] = LINK
     other["deleted_at"] = WHEN
     removed = run().documents[-1]["body"]["changes"][-1]
     assert (removed["op"], removed["root_id"]) == ("delete", other["id"])
