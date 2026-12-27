@@ -1253,6 +1253,7 @@ def test_html_sections_and_replacements(tmp_path, monkeypatch, subtests) -> None
         ("<p hidden>note<dialog open>Visible</dialog><hr>", "Visible"),
         ("<p hidden>note<center>Visible</center>", "Visible"),
         ("<div><p hidden>note</div>Visible<footer>f</footer>", "Visible"),
+        ('<object data="fallback.png" type="image/png"><p hidden>note</object>Visible', "Visible"),
         ("<div hidden><p>note</div>Visible", "Visible"),
         ("<ul><li><p hidden>note<li>Visible</ul><footer>f</footer>", "Visible"),
         ("<ul><li><p hidden>note</ul>Visible", "Visible"),
@@ -1260,6 +1261,25 @@ def test_html_sections_and_replacements(tmp_path, monkeypatch, subtests) -> None
         ("<table><tr><td><p hidden>note<td>A<tr><td>B</table><p>more", "A\nB\nmore"),
         ("<table><colgroup><col><tr><td><p hidden>note</table>Visible", "Visible"),
         ("<table><caption>Prices<tr><td>A<p hidden>note</table>Visible", "Prices\nA\nVisible"),
+        ("<ul><li><ul><li hidden>note</ul>Visible</li></ul>", "Visible"),
+        ("<ul><li>Team <ul><li hidden>note</ul>Visible</li></ul><p>End", "Team\nVisible\nEnd"),
+        ("<ul><li hidden>note<li>Visible</ul>", "Visible"),
+        ("<li hidden>a<ul><li>note</li></ul>noise</li>Visible", "Visible"),
+        ("<div hidden><ul><li>a</ul>noise</div>Visible", "Visible"),
+        ("<template><tbody><tr><td>note</template>Visible", "Visible"),
+        ("<dl><dt hidden>note<dd>A<dt>B<dd hidden>note</dl>Visible", "A\nB\nVisible"),
+        (
+            "<table><tr><td><table><tr><td hidden>note</table>Visible</td></tr></table>",
+            "Visible",
+        ),
+        (
+            "<table><thead hidden><tr><th>note<tbody><tr hidden><td>note"
+            "<tr><th hidden>note<td>Visible<tfoot hidden><tr><td>note</table>",
+            "Visible",
+        ),
+        ("<select><optgroup hidden><option>note<optgroup><option>Visible</select>", "Visible"),
+        ("<datalist><option hidden>note<option>Visible</datalist>", "Visible"),
+        ("<ruby>A<rt hidden>note<rp>(<rt>B<rp hidden>)</ruby>", "A(B"),
         ("<div><span>Intro<p hidden>note</div>Visible", "Intro\nVisible"),
         ("<my-card><p hidden>note</my-card>noise<p>Visible", "Visible"),
         (
@@ -1283,6 +1303,7 @@ def test_html_sections_and_replacements(tmp_path, monkeypatch, subtests) -> None
     for markup, label, expected in (
         ("<h2><div>Uninstall</div></h2>Steps", "Uninstall", "Uninstall\n\nSteps"),
         ("<h1>New guide</h1><p hidden>note", "New guide", "New guide"),
+        ("<h1>Menu</h1><ul><li hidden>note", "Menu", "Menu"),
     ):
         with subtests.test(heading=label):
             path.write_text(markup)
@@ -1294,7 +1315,14 @@ def test_html_sections_and_replacements(tmp_path, monkeypatch, subtests) -> None
                     "location": {"kind": "heading", "index": 0, "label": label},
                 }
             ]
-    for data in (b"<p>partial<script>noise", b"\xff", b"\0", b"x" * 65537, b"<h1>a" * 10_001):
+    for data in (
+        b"<p>partial<script>noise",
+        b"Visible<li hidden><div hidden>note",
+        b"\xff",
+        b"\0",
+        b"x" * 65537,
+        b"<h1>a" * 10_001,
+    ):
         with subtests.test(size=len(data)):
             path.write_bytes(data)
             [row] = writer.sync([tmp_path])

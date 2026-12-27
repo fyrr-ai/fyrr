@@ -120,18 +120,22 @@ class _VisibleArticle(_Article):
         if tag != "svg":
             self.handle_starttag(tag, attrs)
 
+    @staticmethod
+    def _is_hidden(tag, fields) -> bool:
+        return tag not in _VOID and (
+            tag == "svg"
+            or "hidden" in fields
+            or "data-nosnippet" in fields
+            or fields.get("aria-hidden", "").strip().lower() == "true"
+            or _HIDDEN_STYLE.search(fields.get("style", "")) is not None
+        )
+
     def _hide(self, tag, fields) -> bool:
         if self.hidden:
             # Nested elements with the same tag must not end the outer suppression.
             if tag == self.hidden[-1]:
                 self.hidden.append(tag)
-        elif tag not in _VOID and (
-            tag == "svg"
-            or "hidden" in fields
-            or "data-nosnippet" in fields
-            or fields.get("aria-hidden", "").strip().lower() == "true"
-            or _HIDDEN_STYLE.search(fields.get("style", ""))
-        ):
+        elif self._is_hidden(tag, fields):
             self.hidden.append(tag)
         return bool(self.hidden)
 
@@ -147,10 +151,24 @@ _CLOSES_P = (_BLOCKS - {"br"}) | {
     "menu",
     "search",
 }
-_P_SCOPE = _SKIP | {"button", "svg", "math", "object", "marquee", "applet"}
-_P_PARENTS = (
-    (_CLOSES_P | {"summary", "tbody", "thead", "tfoot", "button", "body", "html"}) - _VOID - {"p"}
-)
+_EMBEDDED = {"button", "object", "marquee", "applet"}
+_ROW_GROUPS = {"tbody", "thead", "tfoot"}
+_ROWS = _ROW_GROUPS | {"tr"}
+_P_PARENTS = (_CLOSES_P | _EMBEDDED | _ROW_GROUPS | {"summary", "body", "html"}) - _VOID - {"p"}
+# Each optional end tag can be implied by a sibling start or a parent end.
+_OPTIONAL = {
+    "p": (_CLOSES_P, _P_PARENTS),
+    "li": ({"li"}, {"ul", "ol", "menu"}),
+    **dict.fromkeys(("dt", "dd"), ({"dt", "dd"}, {"dl"})),
+    "option": ({"option", "optgroup"}, {"select", "datalist", "optgroup"}),
+    "optgroup": ({"optgroup"}, {"select"}),
+    **dict.fromkeys(("td", "th"), (_ROWS | {"td", "th"}, _ROWS | {"table"})),
+    "tr": (_ROWS, _ROW_GROUPS | {"table"}),
+    **dict.fromkeys(_ROW_GROUPS, (_ROW_GROUPS, {"table"})),
+    **dict.fromkeys(("rt", "rp"), ({"rt", "rp"}, {"ruby"})),
+}
+_SCOPE = _SKIP | _EMBEDDED | {"svg", "math"}
+_SCOPE.update(*(parents for item, (_, parents) in _OPTIONAL.items() if item != "p"))
 MAX_HTML_SECTIONS = 10_000
 
 
@@ -185,19 +203,21 @@ class _FileArticle(_VisibleArticle):
         self.heading = self.has_text = False
 
     def handle_starttag(self, tag, attrs):
-        # A block can close a hidden paragraph only in the same scope.
-        if self.hidden and self.hidden[-1] == "p":
-            if tag in _CLOSES_P:
-                self.hidden.pop()
-            elif tag in _P_SCOPE:
-                self.hidden.append(tag)
-                return
-        if self._hide(tag, {key: value or "" for key, value in reversed(attrs)}):
+        while self.hidden and (rule := _OPTIONAL.get(self.hidden[-1])) and tag in rule[0]:
+            self.hidden.pop()
+        # Inside a template or another element with a required end tag,
+        # an optional item cannot end the suppression.
+        if self.hidden and tag in _OPTIONAL and self.hidden[-1] not in _OPTIONAL:
             return
         # Skip metadata elements individually. With optional head and body
         # tags, even plain text after the title starts the body.
-        if tag in {"title", "noframes", "nav", "footer"}:
+        if (
+            (self.hidden and (tag in _SCOPE or tag == self.hidden[-1]))
+            or tag in {"title", "noframes", "nav", "footer"}
+            or self._is_hidden(tag, {key: value or "" for key, value in reversed(attrs)})
+        ):
             self.hidden.append(tag)
+        if self.hidden:
             return
         # A new block also ends a heading whose closing tag was omitted.
         if tag in _HEADINGS or (self.heading and self.has_text and tag in _BLOCKS and tag != "br"):
@@ -209,14 +229,17 @@ class _FileArticle(_VisibleArticle):
             self.open_blocks[tag] += 1
 
     def handle_endtag(self, tag):
+        while self.hidden and (rule := _OPTIONAL.get(self.hidden[-1])) and tag in rule[1]:
+            if self.hidden == ["p"] and not self.open_blocks[tag]:
+                break
+            self.hidden.pop()
         # Counts avoid scanning the whole stack for unmatched end tags.
-        if self.open_blocks[tag] and (not self.hidden or self.hidden == ["p"]):
+        if not self.hidden and self.open_blocks[tag]:
             while True:
                 parent = self.parents.pop()
                 self.open_blocks[parent] -= 1
                 if parent == tag:
                     break
-            self.hidden.clear()
         if not self.hidden and self.heading and tag in _HEADINGS:
             self.flush()
         super().handle_endtag(tag)
@@ -235,7 +258,7 @@ def file_parts(data: bytes) -> list[tuple[str | None, str]]:
     page = _FileArticle()
     page.feed(data.decode("utf-8-sig").translate(_CONTROLS))
     page.close()
-    if page.hidden and page.hidden != ["p"]:
+    if any(tag not in _OPTIONAL for tag in page.hidden):
         raise ValueError
     page.flush()
     return page.parts
