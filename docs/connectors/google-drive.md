@@ -35,8 +35,8 @@ account. To restrict the source to one folder, set `folders = ["FOLDER_ID"]`
 under `[sources.scope]`. Use the ID after `/folders/` in its Drive URL.
 
 fyrr reads Google Docs, Sheets and Slides by default. You can add uploaded
-PDF and Office files. It skips shortcuts, images, speaker notes and other
-file types.
+[CSV and plain text files](#csv-and-plain-text-needs-v030), PDF and Office files.
+It skips shortcuts, images, speaker notes and other file types.
 
 ## Read a whole Google Workspace
 
@@ -89,10 +89,27 @@ extensions = ["gdoc", "gsheet", "gslides"]
 | `scope.owners` | Addresses of people to act as. Omitted or empty means the service account itself with `fixed` and every active user with `sync` |
 | `scope.folders` | IDs of folders: only files beneath them are read. Empty means everywhere |
 | `scope.shared_with_me` | Read files too that others shared with an owner. Only for `fixed`, off by default |
-| `scope.extensions` | Types to read: `gdoc`, `gsheet`, `gslides`, `pdf`, `docx`, `xlsx`, `pptx`. By default the first three |
+| `scope.extensions` | Types to read: `gdoc`, `gsheet`, `gslides`, `pdf`, `docx`, `xlsx`, `pptx`, `csv`, `txt`. By default the first three |
 
-After you widen the scope of a source that has synced before, run
-`fyrr writer sync drive --full` once.
+## CSV and plain text (needs v0.3.0)
+
+To search uploaded files too, add `csv` or `txt` to `extensions` under
+`[sources.scope]`. Keep the types you already read. For example, to keep
+the defaults and add both, set `extensions = ["gdoc", "gsheet", "gslides", "csv", "txt"]`.
+Neither type needs the `documents` extra.
+
+fyrr uses the MIME type reported by Drive. `csv` reads `text/csv` and
+`application/csv`. `txt` reads `text/plain`. Both use UTF-8 with an optional
+byte order mark. Each file keeps its original text, including CSV quotes
+and line breaks. A CSV with only blank cells counts as empty.
+
+**Already indexed a drive?** Upgrading alone leaves the scope unchanged.
+After widening it, a normal sync picks up new and changed files. To include
+older files too, run `fyrr writer sync drive --full && fyrr writer commit` once.
+This lists the source again and, with `sync`, reads permissions again.
+It skips downloads and embedding for unchanged documents already indexed.
+Each new upload takes a download and a version check. With embeddings enabled,
+the new text also costs tokens.
 
 ## Documents
 
@@ -100,7 +117,7 @@ Each file is one document. Its ID is the Drive file ID.
 
 | Field | Value |
 | --- | --- |
-| `source_type` | `google-doc`, `google-sheet`, `google-slides`, or `google-drive-` with `pdf`, `docx`, `xlsx` or `pptx` |
+| `source_type` | `google-doc`, `google-sheet`, `google-slides`, or `google-drive-` with `pdf`, `docx`, `xlsx`, `pptx`, `csv` or `txt` |
 | `author` | The owner's e-mail address, or that of whoever changed the file last |
 | `project` | The shared drive's name when the service account or delegated user is a member |
 | `created_at`, `updated_at` | When the file was created and last changed |
@@ -109,9 +126,9 @@ Each file is one document. Its ID is the Drive file ID.
 - **Sheets** give one section for each group of rows of a sheet, up to 16 KiB. Each group
   repeats the header row. A row too long to fit beside the header stands alone, without it.
 - **Slides** give one section for each slide.
-- **Uploaded files** give one section for each file. Install the extra `documents`, and add
-  their types to `extensions`. [PDF and Office files](README.md#pdf-and-office-files) says
-  what is read.
+- **Uploaded files** give one section for each file. For [PDF and Office
+  files](README.md#pdf-and-office-files), install the `documents` extra and add
+  their types to `extensions`.
 - **The file's name** can be searched too. A file without any text is not published.
 
 **Sync counts (needs v0.3.0).** A complete listing reports how many files in scope
@@ -206,6 +223,11 @@ that exceed the connector's memory budget.
 `document_invalid`. A refused drive counts once, since Google gave no file IDs.
 
 - Google exports a document of up to 10 MB. A larger one goes into quarantine.
+- CSV and plain text uploads must fit the [response size limit](README.md#what-every-connector-does).
+  Both the download and the indexed text including the file name must fit
+  [`writer.document_max_bytes`](../reader-writer.md#document-size).
+  Invalid UTF-8, binary control characters, an unclosed CSV quote or a CSV
+  field over 131,072 characters also send the file to quarantine.
 - A workbook may have 20 million cells.
 - A refused credential, an account rate limit or an outage stops the run. With
   `fixed`, Google can refuse the credential for a suspended owner (`invalid_grant`).

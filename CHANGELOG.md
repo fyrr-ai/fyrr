@@ -39,6 +39,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [Nextcloud](docs/connectors/nextcloud.md#read-a-tree-needs-v030) can index a tree starting at a folder or the account's files root with `include_subfolders = true` (needs v0.3.0).
 - [SMB](docs/connectors/smb.md#read-a-tree-needs-v030) can index a folder tree or a whole share with `include_subfolders = true` (needs v0.3.0).
 - [Google Drive](docs/connectors/google-drive.md) sources with fixed readers can index files and folders shared with a service account without domain-wide delegation (needs v0.3.0).
+- [Google Drive](docs/connectors/google-drive.md#csv-and-plain-text-needs-v030) can index UTF-8 CSV and plain text uploads. Add `csv` and `txt` to `extensions` and run a full sync once to include existing files (needs v0.3.0).
 - [Microsoft 365 sources](docs/connectors/README.md#microsoft-365-app-registration-needs-v030) with fixed readers can renew Graph tokens during a scan using an app registration, except for OneNote.
 - [Outlook](docs/connectors/outlook.md#search-attachments-needs-v030) can search text in attachments with the message’s permissions when you set `include_attachments = true` (needs v0.3.0).
 - The [JSON Lines connector](docs/connectors/jsonl.md) imports exported documents from one file with fixed readers and links hits to the original pages.

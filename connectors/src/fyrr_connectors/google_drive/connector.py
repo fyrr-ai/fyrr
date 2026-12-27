@@ -1,4 +1,4 @@
-"""The Google Drive connector: Docs, Sheets and Slides as text.
+"""The Google Drive connector: native documents and uploaded files as text.
 
 With `permissions = "sync"` the permission stream is the only source of
 permission state: content carries no readers, and a document is readable once
@@ -48,8 +48,8 @@ from ..connector import (
 from . import acl, bounds
 from .bounds import Budget
 from .client import DIRECTORY, ApiError, Client
-from .config import MIME_TYPES, UPLOADS, Scope, Settings
-from .export import FORMATS, Unexportable, clean
+from .config import DOCUMENT_TYPES, MIME_TYPES, UPLOAD_ALIASES, UPLOADS, Scope, Settings
+from .export import FORMATS, Unexportable, clean, text_upload
 from .feeds import (
     FILE_FIELDS,
     FOLDER,
@@ -146,6 +146,9 @@ class GoogleDrive(Connector[Settings, Scope]):
             raise ValueError("google_drive_shared_with_me_requires_fixed_permissions")
         self._admin = settings.admin_email or ""
         self._mime_types = {MIME_TYPES[extension] for extension in scope.extensions}
+        self._mime_types.update(
+            mime for mime, ext in UPLOAD_ALIASES.items() if ext in scope.extensions
+        )
         self._client = Client(settings.service_account.reveal(), settings.api_endpoint)
         self._folders = Folders(self._client, scope.folders)
         #: The domain's shared drives, once a drive's members were refused.
@@ -219,7 +222,11 @@ class GoogleDrive(Connector[Settings, Scope]):
                     current.get(k) != file[k] for k in ("version", "mimeType")
                 ):
                     return QUARANTINE
-                body = file_text("." + ext, data, limit)
+                body = (
+                    file_text("." + ext, data, limit)
+                    if ext in DOCUMENT_TYPES
+                    else text_upload(data, ext)
+                )
                 if not body.strip():
                     return []
                 text = f"{title}\n\n{body}" if title else body
@@ -359,7 +366,7 @@ class GoogleDrive(Connector[Settings, Scope]):
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
         refused: set[str] = set()
         feeds = self._open(refused=refused)
-        if self._mime_types.intersection(UPLOADS):
+        if self._mime_types.intersection(DOCUMENT_TYPES.values()):
             require_documents()
         limits = self.context.limits
         state = Cursor.decode(cursor)

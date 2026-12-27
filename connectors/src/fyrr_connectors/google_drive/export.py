@@ -13,6 +13,7 @@ without text has no sections, whatever its name.
 
 from __future__ import annotations
 
+import csv
 import io
 import re
 import unicodedata
@@ -74,11 +75,34 @@ class _Budget:
         return text
 
 
-def document(data: bytes, limit: int, title: str | None = None) -> list[Section]:
+def _utf8(data: bytes) -> str:
     try:
-        text = data.decode("utf-8-sig")
+        return data.decode("utf-8-sig")
     except UnicodeDecodeError:
         raise Unexportable("export is not UTF-8") from None
+
+
+def text_upload(data: bytes, ext: str) -> str:
+    """Keep the original text, including quoted CSV fields and line breaks."""
+    text = _utf8(data)
+    if re.search(r"[\x00-\x08\x0b\x0e-\x1f\x7f]", text):
+        raise Unexportable("binary upload")
+    if ext == "csv":
+        # Check the whole file even if the first row already contains text.
+        populated = False
+        try:
+            for row in csv.reader(io.StringIO(text, newline=""), strict=True):
+                if not populated:
+                    populated = any(cell.strip() for cell in row)
+        except csv.Error:
+            raise Unexportable("unreadable CSV") from None
+        if not populated:
+            return ""
+    return text
+
+
+def document(data: bytes, limit: int, title: str | None = None) -> list[Section]:
+    text = _utf8(data)
     budget = _Budget(limit)
     sections: list[Section] = []
     label: str | None = None

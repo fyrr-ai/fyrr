@@ -8,14 +8,17 @@ NATIVE_TYPES = {
     "gsheet": "application/vnd.google-apps.spreadsheet",
     "gslides": "application/vnd.google-apps.presentation",
 }
-MIME_TYPES = {
-    **NATIVE_TYPES,
+DOCUMENT_TYPES = {
     "pdf": "application/pdf",
     "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 }
-UPLOADS = {mime: ext for ext, mime in MIME_TYPES.items() if ext not in NATIVE_TYPES}
+MIME_TYPES = {**NATIVE_TYPES, **DOCUMENT_TYPES, "csv": "text/csv", "txt": "text/plain"}
+UPLOAD_ALIASES = {"application/csv": "csv"}
+UPLOADS = {
+    mime: ext for ext, mime in MIME_TYPES.items() if ext not in NATIVE_TYPES
+} | UPLOAD_ALIASES
 ALL_DRIVES = "*"
 
 
@@ -59,7 +62,7 @@ class Scope(ConfigModel):
         default_factory=list,
     )
     extensions: list[str] = setting(
-        description="File types to read: gdoc, gsheet, gslides, pdf, docx, xlsx, pptx",
+        description="File types to read: " + ", ".join(MIME_TYPES),
         default_factory=lambda: list(NATIVE_TYPES),
         min_items=1,
     )
