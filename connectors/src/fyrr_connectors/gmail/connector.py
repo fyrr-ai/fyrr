@@ -332,7 +332,11 @@ class Gmail(DelegatedSnapshot[Settings, Scope]):
                     elif refresh:
                         first = first or identity
                         published += 1
-                        revision = change.source_revision if change else known[root]
+                        revision = (
+                            change.source_revision
+                            if change and change.sections[0].text != "\0"
+                            else known[root]
+                        )
                         digest.update(f"{identity}:{revision}\n".encode())
                     if change or (refresh and root not in verified):
                         yield change

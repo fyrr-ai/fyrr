@@ -306,6 +306,8 @@ def test_large_label(monkeypatch, size, width):
     synchronized = size == 10500
     label = [str(i) for i in range(60 if synchronized else size)]
     revoked = False
+    invalid = {"bad"}
+    quarantined: set[str] = set()
     if synchronized:
         monkeypatch.setenv("FYRR_GMAIL_READER", "reader")
         source.update(permissions="sync", readers=[])
@@ -353,7 +355,7 @@ def test_large_label(monkeypatch, size, width):
             assert path.startswith("messages/")
             identity = path.split("/")[1]
             body = {**MESSAGE, "id": identity, "payload": _part("text/plain", "Příloha 東京")}
-            if identity == "bad":
+            if identity in invalid:
                 body["payload"]["body"] = {"size": 1, "data": "_w"}
             if retry:
                 retry = False
@@ -383,7 +385,7 @@ def test_large_label(monkeypatch, size, width):
                 if row["op"] == "delete":
                     del known[row["root_id"]]
                 elif row["sections"][0]["text"] == "\0":
-                    assert row["root_id"] == f"gmail:{ACCOUNT}:bad"
+                    quarantined.add(row["root_id"])
                 else:
                     assert row["readers"] == source["readers"]
                     known[row["root_id"]] = row["source_revision"]
@@ -437,14 +439,18 @@ def test_large_label(monkeypatch, size, width):
         assert len(calls) == 2 + (len(label) + width - 1) // width + new
 
     if not interrupted:
-        # A forced refresh spans two reads. A quarantine has no indexed
-        # revision, and new mail can shift every page before the restart.
+        # A quarantine leaves a new message unindexed and an indexed
+        # message at its prior revision. Neither should restart the refresh.
         if size == 9899:
             label.insert(0, "bad")
+            invalid.add("0")
+            prior = known[f"gmail:{ACCOUNT}:0"]
         settled = cursor
         source["full"] = True
         load()
         assert cursor != settled
+        if size == 9899:
+            assert quarantined == {f"gmail:{ACCOUNT}:{i}" for i in invalid}
         source["full"] = False
         if size == 9900:
             label.insert(0, "newest")
@@ -455,6 +461,7 @@ def test_large_label(monkeypatch, size, width):
         assert "messages/0" not in calls and f"messages/{size - 1}" in calls
         assert ("messages/bad" if size == 9899 else "messages/newest") in calls
         if size == 9899:
+            assert known[f"gmail:{ACCOUNT}:0"] == prior
             label.remove("bad")
 
     if interrupted:
