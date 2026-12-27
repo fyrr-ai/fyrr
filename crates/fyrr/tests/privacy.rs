@@ -319,6 +319,22 @@ fn dense_reader_and_namespace_paths_keep_identity_and_query_values_private() {
     let mut sentinels = Sentinels::new();
     let sandbox = Sandbox::new("privacy-dense");
     let missing = sentinels.mark("missing-folder");
+    let note = sandbox.run(
+        [
+            "writer",
+            "note",
+            "--url",
+            "http://127.0.0.1:9/mcp",
+            "1",
+            &missing,
+        ],
+        &[("FYRR_NOTE_KEY", &missing)],
+    );
+    assert_clean(&sentinels, &note, &sandbox, "private note");
+    assert_eq!(
+        note.status.code(),
+        Some(if cfg!(feature = "writer") { 1 } else { 69 })
+    );
     let expected_exit = if cfg!(feature = "writer") { 78 } else { 2 };
     for folder in ["/", "..", "../home", &missing] {
         let output = sandbox.run(["mcp", folder], &[]);

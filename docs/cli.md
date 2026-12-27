@@ -254,6 +254,7 @@ when the files do not fit the memory of the reader. If it fails with
 | `writer document list` | List hidden source and root IDs (needs v0.3.0). |
 | `writer source retire SOURCE` | Stops serving a source, for good. [Details](#retire-and-purge-a-source). |
 | `writer source purge SOURCE [--confirm]` | Without `--confirm`, prints the plan. With it, retires the source and deletes its data. [Details](#retire-and-purge-a-source). |
+| `writer note --url URL SLOT [FILE] [--remove]` | [Save or remove a private note](#save-a-private-note) (needs v0.3.0). |
 | `writer keys` | Publishes the configured API keys. [Details](#publish-api-keys). |
 | `writer credential --name NAME --from-env VARIABLE` | Stores the value of a variable as an encrypted credential. [Details](#store-a-credential). |
 
@@ -983,6 +984,17 @@ fyrr writer source purge asana-ops --confirm   # retire it and delete its data
 the others need a purge: see [recover a blocked
 source](blocked-sources.md#recover-a-blocked-source). Never delete, copy or restore cursor
 objects by hand.
+
+### Save a private note
+
+Set `FYRR_NOTE_KEY` to your personal write key. Use the [writer MCP address](http-api.md#private-notes)
+over HTTPS or loopback HTTP. Save a UTF-8 text file in slot 1, replacing anything there,
+or remove it. Only the text is sent, with client label `fyrr-cli`.
+
+```sh
+fyrr writer note --url http://127.0.0.1:8081/mcp 1 "meeting notes.txt"
+fyrr writer note --url http://127.0.0.1:8081/mcp 1 --remove
+```
 
 ### Publish API keys
 

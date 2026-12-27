@@ -52,7 +52,7 @@ fn bearer_matches(expected: Option<&hmac::Tag>, headers: &axum::http::HeaderMap)
         (Some(tag), Some(value)) if hmac::verify(&token_key(), value.as_bytes(), tag.as_ref()).is_ok()
     )
 }
-async fn read_body<E>(
+pub(crate) async fn read_body<E>(
     request: Request,
     limit: usize,
     too_large: E,
@@ -530,8 +530,21 @@ fn scim_router(state: Arc<AdminState>) -> Router<Arc<AdminState>> {
 }
 
 fn router(state: Arc<AdminState>) -> Router {
-    Router::new()
-        .merge(v1_router())
+    let mut routes = v1_router();
+    if state.config.writer.serve.notes.is_some() {
+        routes = routes.route(
+            "/mcp",
+            axum::routing::post(|State(s): State<Arc<AdminState>>, req| async move {
+                match &s.write {
+                    Some(api) => crate::write_api::notes::handle(api, &s.config, req)
+                        .await
+                        .unwrap_or_else(ApiError::response),
+                    None => not_found().await,
+                }
+            }),
+        );
+    }
+    routes
         .nest("/admin/", admin_router(state.clone()))
         .nest("/scim/v2/", scim_router(state.clone()))
         .fallback(not_found)

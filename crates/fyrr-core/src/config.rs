@@ -1077,11 +1077,24 @@ pub struct WriterServeConfig {
     pub maintenance: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin: Option<WriterAdminConfig>,
+    /// Reserve this namespace for private notes over MCP on the writer listener.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<NotesConfig>,
     /// Address of an extra listener that serves `GET /metrics` in the
     /// Prometheus text format; absent, there is none. It has no authentication
     /// and carries no namespace name, identity, query or document text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics_listen: Option<String>,
+}
+
+/// Slots and UTF-8 bytes per private note.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotesConfig {
+    #[schemars(range(min = 1, max = 16384))]
+    pub max_bytes: u16,
+    #[schemars(range(min = 1))]
+    pub max_notes: u16,
 }
 
 /// Optional writer administration; production uses a TLS-terminating proxy.

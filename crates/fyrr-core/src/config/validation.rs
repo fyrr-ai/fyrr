@@ -753,6 +753,25 @@ fn metrics(config: &Config, error: &mut impl FnMut(&str, String)) {
 
 fn administration(config: &Config, error: &mut impl FnMut(&str, String)) {
     let writer = &config.writer;
+    if let Some(notes) = &writer.serve.notes {
+        if writer.serve.admin.is_none()
+            || !writer.serve.committer
+            || config
+                .namespace
+                .settings
+                .write_api
+                .as_ref()
+                .is_none_or(|api| api.open || api.text_attribute != "text")
+        {
+            error("writer.serve.notes", "requires writer.serve.admin, a committer and a private namespace.write_api with text_attribute = 'text'".into());
+        }
+        if !(1..=16_384).contains(&notes.max_bytes) || notes.max_notes == 0 {
+            error(
+                "writer.serve.notes",
+                "max_bytes must be 1..16384 and max_notes must be positive".into(),
+            );
+        }
+    }
     if let Some(admin) = &writer.serve.admin {
         match admin.listen.parse::<std::net::SocketAddr>() {
             Ok(address) if address.ip().is_loopback() || admin.tls_terminated => {}

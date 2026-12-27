@@ -133,6 +133,35 @@ credential. The tool `list_filters` has no JSON route.
   without a credential, and only in the configured namespace. Such a reader answers
   `403 forbidden` for every other namespace and for the list, also to a valid key.
 
+### Private notes
+
+With [private notes](configuration.md#private-notes) enabled (needs v0.3.0), connect
+a separate MCP client to `POST /mcp` on the **writer** administration address. Use a
+personal bearer API key. Missing or unknown keys get 401. The writer checks the
+`write` role, namespace prefix, expiry and source scope on every request. It requires
+exactly one configured reader token of the form `usr:<id>`. A failed permission check
+returns 403. The writer refuses `documents` and `write-key` in this namespace to keep
+ordinary writes from bypassing ownership.
+
+Use stateless JSON-RPC over HTTP (MCP `2025-11-25`). `tools/list` reports the slot and
+text limits. Send either of these `tools/call` requests, with a different request ID
+for each call.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"put_note","arguments":{"slot":1,"text":"Ship on Monday","client":"editor"}}}
+```
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"remove_note","arguments":{"slot":1}}}
+```
+
+A slot belongs to one person across all their keys. Repeating a save replaces the same
+document. Removing it frees that slot. The writer sets the only reader, the source
+`_api`, the keyed owner hash `added_by` and the supplied `client` label (1–64 ASCII
+letters, digits, dots, underscores or hyphens). Success returns `saved` or `removed`.
+For `isError: true`, check the text result. Use a configured slot for `note_limit` and
+shorten the text for `text_too_large`.
+
 ### Requests and answers of the reader
 
 - **Body.** `query`, `fetch` and `aggregate` take the arguments of the

@@ -67,6 +67,29 @@ example of the format and leaves out keys that a running deployment may need, su
 | `[namespace]` | Name, language, accents, attributes, vectors, ranking | [Namespace settings](tuning.md) |
 | `[reader]`, `[writer]` | HTTP, cache, limits, schedules, maintenance | [Reader and writer settings](reader-writer.md), and for search depth and memory [Search performance and memory](performance.md) |
 
+### Private notes
+
+To let a person save text from an agent or a local file (needs v0.3.0), start with a
+fresh [write API deployment](http-write.md). Use a dedicated namespace, no connector
+sources and the default `[namespace.write_api]` settings. Keep the administration
+listener and committer enabled. Add this table to every writer serving that storage.
+
+```toml
+[writer.serve.notes]
+max_bytes = 16384
+max_notes = 100
+```
+
+The table enables [writer MCP](http-api.md#private-notes) and reserves `namespace.name`.
+Without it the endpoint is off. The defaults above allow 100 numbered slots per person,
+each holding one UTF-8 text. Set `max_notes` from 1 to 65535 and `max_bytes`
+from 1 to 16384. Clear higher slots before lowering the limit. Changing a limit never
+deletes stored notes.
+
+Issue each person a [key](identity.md#identityapi_keys) with `roles = ["read", "write"]`,
+one unique `usr:` token in `readers` and access to `_api`. Publish the keys and restart
+the services. Review [the risks](security.md#private-notes) before connecting an agent.
+
 ### How fyrr reads the file
 
 - **Where it looks:** `fyrr.toml` in the working directory, `--config PATH`, or the path in

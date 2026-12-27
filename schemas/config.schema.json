@@ -1509,6 +1509,17 @@
             }
           ]
         },
+        "notes": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NotesConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Reserve this namespace for private notes over MCP on the writer listener."
+        },
         "metrics_listen": {
           "type": [
             "string",
@@ -1540,6 +1551,27 @@
         "operator_token"
       ],
       "description": "Optional writer administration; production uses a TLS-terminating proxy."
+    },
+    "NotesConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_bytes": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 1,
+          "maximum": 16384,
+          "default": 16384
+        },
+        "max_notes": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 100
+        }
+      },
+      "description": "Slots and UTF-8 bytes per private note."
     },
     "SourceConfig": {
       "type": "object",

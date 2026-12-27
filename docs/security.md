@@ -34,6 +34,19 @@
 | The reranker (`[namespace.rerank]`) | It gets the query, and the text of candidates that the caller may read | The same |
 | Names of people and groups | The published files hold them only as keyed hashes (HMAC-SHA256 with `identity.hashing_key`). This hides who they are. It does not protect the text of documents | Keep the key secret |
 
+## Private notes
+
+A document can contain instructions that trick an agent into saving, replacing or
+deleting a note. Keep the reader read-only. Enable [private notes](configuration.md#private-notes)
+only on a separate writer address and require confirmation for each change. Expose
+only its MCP route to agents. Use an isolated storage root so another writer cannot
+accept general writes to this namespace. Revoke write keys before disabling notes.
+
+Each `usr:` token must identify one person. Every credential granted that token can
+read the same notes. Never share or reassign it. The writer derives ownership from
+the key configuration. Treat the client label as self-reported. Deletion removes the
+note from the current publication. Retained versions can still contain it.
+
 ## Who may read what
 
 **Who is asking:**

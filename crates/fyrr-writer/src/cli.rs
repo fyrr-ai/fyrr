@@ -1,6 +1,7 @@
 //! The `fyrr writer` subcommands, full build only.
 
 mod connect;
+mod note;
 pub use connect::Connect;
 
 use crate::{Result, WriterError};
@@ -32,6 +33,8 @@ pub enum WriterCommand {
         #[arg(long)]
         allow_explain: bool,
     },
+    /// Save a UTF-8 file in a private slot, or remove it. Uses FYRR_NOTE_KEY.
+    Note(note::Note),
     /// Sign in to OneDrive, choose a folder and print a source without indexing.
     Connect(Connect),
     /// Check one source's credentials and scope without syncing or writing.
@@ -303,6 +306,7 @@ pub fn run(
         WriterCommand::Mcp { allow_explain } => {
             return diagnostics::run(path, *allow_explain, issues);
         }
+        WriterCommand::Note(note) => return note.run(),
         WriterCommand::Providers => return providers(),
         WriterCommand::Worker(job) => return worker(job, path),
         _ => {}
@@ -334,7 +338,10 @@ pub fn run(
         let config = &loaded.config;
         let left_out = keys_left_out(command, config);
         match command {
-            WriterCommand::Mcp { .. } | WriterCommand::Providers | WriterCommand::Worker(_) => {
+            WriterCommand::Note(_)
+            | WriterCommand::Mcp { .. }
+            | WriterCommand::Providers
+            | WriterCommand::Worker(_) => {
                 unreachable!("handled before config")
             }
             WriterCommand::Connect(args) => runtime.block_on(args.run(config)),

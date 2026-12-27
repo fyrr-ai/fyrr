@@ -312,12 +312,22 @@ impl Default for MaintenanceConfig {
     }
 }
 
+impl Default for NotesConfig {
+    fn default() -> Self {
+        Self {
+            max_bytes: 16_384,
+            max_notes: 100,
+        }
+    }
+}
+
 impl Default for WriterServeConfig {
     fn default() -> Self {
         Self {
             committer: default_true(),
             maintenance: default_true(),
             admin: None,
+            notes: None,
             metrics_listen: None,
         }
     }

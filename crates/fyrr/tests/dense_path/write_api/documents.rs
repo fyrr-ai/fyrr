@@ -1089,3 +1089,156 @@ async fn identity_write_api_stores_the_request_revision_on_every_document_on_sto
     );
     assert_ne!(revision, &earlier, "the request's own revision");
 }
+
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn private_notes_on_the_writer() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "");
+    let disabled = Writer::start(&config, &root, address).await;
+    let url = format!("{}/mcp", disabled.base);
+    let status = async |w: &Writer| w.client.post(&url).send().await.unwrap().status();
+    assert_eq!(status(&disabled).await, 404);
+    drop(disabled);
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replacen(
+            "roles=['write']",
+            "roles=['write','read']\nreaders=['usr:x']",
+            1,
+        )
+        .replace(
+            "roles=['write','admin']",
+            "roles=['write','read']\nreaders=['usr:y']",
+        );
+    std::fs::write(
+        &config,
+        format!("{text}\n[writer.serve.notes]\nmax_bytes=12\nmax_notes=1\n"),
+    )
+    .unwrap();
+    let writer = Writer::start(&config, &root, address).await;
+    assert_eq!(status(&writer).await, 401);
+    let rpc = async |key, method: &str, params: Value| {
+        let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+        let reply = writer
+            .client
+            .post(&url)
+            .bearer_auth(secret(key))
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        if !reply.status().is_success() {
+            return json!({"status":reply.status().as_u16()});
+        }
+        let answer = reply.json::<Value>().await.unwrap();
+        assert_eq!(answer["id"], 1);
+        answer["result"].clone()
+    };
+    for (method, field) in [("initialize", "serverInfo"), ("tools/list", "tools")] {
+        let result = rpc(WRITE_KEY, method, json!({})).await;
+        assert!(!result[field].is_null(), "{result}");
+    }
+    let call = async |key, name: &str, args: Value| {
+        let result = rpc(key, "tools/call", json!({"name":name,"arguments":args})).await;
+        if let Some(code) = result.get("status") {
+            return code.to_string();
+        }
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert_eq!(result["isError"], !matches!(text, "saved" | "removed"));
+        text.to_owned()
+    };
+    let note = json!({"slot":1,"client":"editor","text":"žluťoučký"});
+    for key in [READ_KEY, SCOPED_KEY] {
+        assert_eq!(call(key, "put_note", note.clone()).await, "403");
+    }
+    let put = async |args| call(WRITE_KEY, "put_note", args).await;
+    for field in ["readers", "groups", "source", "namespace", "added_by", "id"] {
+        let mut bad = note.clone();
+        bad[field] = json!("other");
+        assert_eq!(put(bad).await, "invalid_arguments");
+    }
+    for (client, text) in [("a\nb", "x"), ("a", "")] {
+        assert_eq!(
+            put(json!({"slot":1,"text":text,"client":client})).await,
+            "invalid_arguments"
+        );
+    }
+    assert_eq!(put(note.clone()).await, "text_too_large");
+    let file = root.join("můj soubor.txt");
+    let upload = |text: &str| {
+        std::fs::write(&file, text).unwrap();
+        host_command(&config)
+            .args(["writer", "note", "--url", &url, "1"])
+            .arg(&file)
+            .env("FYRR_NOTE_KEY", secret(WRITE_KEY))
+            .output()
+            .unwrap()
+    };
+    assert!(!upload("0123456789abc").status.success());
+    let loaded = fyrr_core::config::load(&config).unwrap();
+    assert!(
+        fyrr_storage::optional_head(&loaded.config)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    embed(&root, &["čaj", "coffee", "other"]);
+    let mut note = note;
+    note["text"] = json!("čaj");
+    for _ in 0..2 {
+        assert_eq!(put(note.clone()).await, "saved");
+    }
+    note["slot"] = json!(2);
+    assert_eq!(put(note).await, "note_limit");
+    assert_eq!(stored(&config, "client = 'editor'").await.num_rows(), 1);
+    let added_by = fyrr_storage::hash_principal(&loaded.config, "note", "usr:x").unwrap();
+    let id = format!("{added_by}:1");
+    let direct = writer
+        .post(ADMIN_KEY, "dense-fixture", &json!({"deletes":[id]}))
+        .await;
+    assert_eq!(direct.0, 403);
+    let other = json!({"slot":1,"client":"editor","text":"other"});
+    assert_eq!(call(ADMIN_KEY, "put_note", other).await, "saved");
+    let remove = async |key| call(key, "remove_note", json!({"slot":1})).await;
+    assert_eq!(remove(ADMIN_KEY).await, "removed");
+    assert_eq!(
+        stored(&config, "searchable_text = 'čaj'").await.num_rows(),
+        1
+    );
+    let output = upload("coffee");
+    assert!(output.status.success(), "{}", report(&output));
+    let filter =
+        format!("added_by = '{added_by}' AND client = 'fyrr-cli' AND searchable_text = 'coffee'");
+    assert_eq!(stored(&config, &filter).await.num_rows(), 1);
+    let reader = super::super::http_reader::Reader::start_http(&config, &root).await;
+    let catalog = reader
+        .rpc(&secret(WRITE_KEY), 1, "tools/list", json!({}))
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    let names = catalog["result"]["tools"].as_array().unwrap();
+    assert!(
+        names
+            .iter()
+            .all(|t| t["name"] != "put_note" && t["name"] != "remove_note")
+    );
+    for (name, args, field) in [
+        (
+            "fetch",
+            json!({"source_id":"_api","root_id":id}),
+            "documents",
+        ),
+        ("search", json!({"query":"coffee"}), "hits"),
+    ] {
+        for (key, n) in [(WRITE_KEY, 1), (ADMIN_KEY, 0)] {
+            let result = body(reader.call(&secret(key), 1, name, args.clone()).await);
+            assert_eq!(result[field].as_array().unwrap().len(), n, "{result}");
+        }
+    }
+    assert_eq!(remove(WRITE_KEY).await, "removed");
+    assert_eq!(stored(&config, "true").await.num_rows(), 0);
+    assert!(upload("čaj").status.success());
+}
