@@ -2693,10 +2693,11 @@ async fn tools_mcp_follows_a_private_folder_on_storage() {
             },
         );
     };
+    let sha = "0123456789abcdef0123456789abcdef01234567";
     let gap = "další text ".repeat(20);
     fs::write(
         &note,
-        format!("hello světe {gap}reklamační řád {gap}mlčenlivosti {gap}byt"),
+        format!("{sha} hello světe {gap}reklamační řád {gap}mlčenlivosti {gap}byt"),
     )
     .unwrap();
     for client in [&mut first, &mut second] {
@@ -2711,6 +2712,7 @@ async fn tools_mcp_follows_a_private_folder_on_storage() {
         ("reklamacni rad", "reklamační řád"),
         ("mlcenlivosti", "mlčenlivosti"),
         ("být", "byt"),
+        (sha, sha),
     ] {
         let page = body(first.call("search", json!({"query":query,"excerpt_chars":40})));
         let excerpt = &page["hits"][0]["excerpt"];

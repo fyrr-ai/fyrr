@@ -101,10 +101,13 @@ Folding also makes different words match, such as Czech `být` and `byt`, German
 `schon` and `schön`, or Swedish `får` and `far`. If those differences matter, set
 `ascii_folding = false` before you create the namespace.
 
-If you reuse a Compose volume with a newer example, keep the original setting.
-For a namespace created without `ascii_folding`, set it to `false` in the example
-before restarting. Otherwise [namespace creation](#what-is-fixed) fails with
-`namespace_settings_fixed`.
+The same examples and new folder indexes set `max_token_length = 128` to find full
+commit hashes and other long identifiers. Existing indexes keep their limit.
+
+If you reuse a Compose volume with a newer example, keep the original settings.
+If you omitted `ascii_folding` or `max_token_length` when you created the namespace,
+omit that setting again before restarting. Otherwise
+[namespace creation](#what-is-fixed) fails with `namespace_settings_fixed`.
 
 - **Default:** the `simple` tokenizer, lowercase, tokens under 40 bytes, no stemming, no
   stop words and no folding of accents.

@@ -135,6 +135,7 @@ fn setup(root: &Root, home: &Path, include: bool) -> io::Result<(PathBuf, File, 
 name = "folder"
 [namespace.analyzer]
 ascii_folding = true
+max_token_length = 128  # Find commit hashes and other long identifiers.
 [storage]
 uri = "{uri}"
 [identity]
@@ -244,7 +245,7 @@ async fn session(
             }
         }
         // The generated settings are defaults for new folders. Workers and
-        // readers use the stored analyzer for an index created without folding.
+        // readers use the stored analyzer for existing indexes.
         match crate::commit::create(&loaded.config).await {
             Ok(()) | Err(crate::WriterError::NamespaceSettingsFixed) => {}
             Err(error) => return Err(error.into()),
