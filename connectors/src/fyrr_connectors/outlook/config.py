@@ -18,6 +18,9 @@ class Scope(ConfigModel):
         description="Case-sensitive Graph mailFolder ID, not a display name or alias",
         pattern=MAIL_ID,
     )
+    include_attachments: bool = setting(
+        default=False, description="Extract text from named attachments with the documents extra"
+    )
 
     def __post_init__(self):
         if not re.fullmatch(_MAILBOX, self.mailbox_id):

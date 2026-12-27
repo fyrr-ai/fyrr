@@ -40,6 +40,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [SMB](docs/connectors/smb.md#read-a-tree-needs-v030) can index a folder tree or a whole share with `include_subfolders = true` (needs v0.3.0).
 - [Google Drive](docs/connectors/google-drive.md) sources with fixed readers can index files and folders shared with a service account without domain-wide delegation (needs v0.3.0).
 - [Microsoft 365 sources](docs/connectors/README.md#microsoft-365-app-registration-needs-v030) with fixed readers can renew Graph tokens during a scan using an app registration, except for OneNote.
+- [Outlook](docs/connectors/outlook.md#search-attachments-needs-v030) can search text in attachments with the message’s permissions when you set `include_attachments = true` (needs v0.3.0).
 - The [JSON Lines connector](docs/connectors/jsonl.md) imports exported documents from one file with fixed readers and links hits to the original pages.
 - [Google Calendar](docs/connectors/google-calendar.md#documents) results open the event and show how it repeats. [Outlook Calendar](docs/connectors/outlook-calendar.md#documents) shows the location and marks all-day events. The first content sync after upgrading to v0.3.0 republishes every event once. With `permissions = "sync"`, run `fyrr writer sync && fyrr writer commit` to publish the events and their rights together.
 - The [web connector](docs/connectors/web.md#follow-a-sitemap) can find new pages from a sitemap and respects `robots.txt` for both sitemaps and explicit paths.

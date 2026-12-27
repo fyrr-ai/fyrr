@@ -1,8 +1,12 @@
 """Outlook folder scans through the installed provider and a loopback Graph API."""
 
-from urllib.parse import parse_qs, urlsplit
+import base64
+from dataclasses import replace
+from io import BytesIO
+from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
+from documents import pdf, word
 from fake_http import JsonHandler, Serving
 from mail_parts import headers
 
@@ -29,8 +33,25 @@ MESSAGE = {
 }
 
 
+def _file(identity, data, name="Přehled 1.txt"):
+    return {
+        "@odata.type": "#microsoft.graph.fileAttachment",
+        "id": identity,
+        "name": name,
+        "isInline": False,
+        "size": len(data),
+        "contentType": "application/octet-stream",
+        "contentBytes": base64.b64encode(data).decode(),
+    }
+
+
 @pytest.fixture
-def outlook(monkeypatch):
+def mail():
+    return {"files": [], "requests": []}
+
+
+@pytest.fixture
+def outlook(monkeypatch, mail):
     monkeypatch.setenv("FYRR_OUTLOOK_TOKEN", "test-token")
     profiles = []
     for n in ("4", "5"):
@@ -46,6 +67,7 @@ def outlook(monkeypatch):
         def do_GET(self):
             url = urlsplit(self.path)
             token = self.headers["Authorization"].removeprefix("Bearer ")
+            mail["requests"].append(url.path)
             if url.path == "/v1.0/me":
                 return self.send_json(200, {"id": token, "accountEnabled": True})
             if (
@@ -55,7 +77,37 @@ def outlook(monkeypatch):
             ):
                 return self.send_json(400, {})
             if url.path == path and parse_qs(url.query) == {"$select": ["id,isHidden"]}:
+                if mail.get("denied") and token == profiles[0]["user_id"]:
+                    return self.send_json(403, {})
                 return self.send_json(200, folder)
+            parent = path + "/messages/AAkx"
+            if url.path == parent and parse_qs(url.query) == {
+                "$select": ["id,parentFolderId,changeKey"]
+            }:
+                return self.send_json(200, last | mail.get("current", {}))
+            files = mail["files"]
+            if token == profiles[1]["user_id"]:
+                files = mail.get("other", files)
+            if url.path == parent + "/attachments":
+                query = parse_qs(url.query)
+                if "$skip" not in query and query != {
+                    "$select": ["id,name,size,isInline,contentType,lastModifiedDateTime"],
+                    "$top": ["8"],
+                }:
+                    return self.send_json(400, {})
+                start = int(query.get("$skip", ["0"])[0])
+                page = [] if mail.get("empty_pages") else files[start : start + 1]
+                result = {
+                    "value": [{k: v for k, v in f.items() if k != "contentBytes"} for f in page]
+                }
+                if start + 1 < len(files) or "next" in mail:
+                    result["@odata.nextLink"] = mail.get(
+                        "next", server.endpoint + url.path + f"?$skip={start + 1}"
+                    )
+                return self.send_json(200, result)
+            for file in files:
+                if url.path == parent + "/attachments/" + quote(file["id"], safe=""):
+                    return self.send_json(200, file)
             if url.path != path + "/messages" or folder.get("isHidden"):
                 return self.send_json(400, {})
             if url.query == "$skip=25":
@@ -63,10 +115,11 @@ def outlook(monkeypatch):
                 if token == profiles[0]["user_id"]:
                     row = {**last, "toRecipients": last["toRecipients"][::-1]}
                 return self.send_json(200, {"value": [row]})
+            suffix = ",hasAttachments" if mail.get("enabled") else ""
             if parse_qs(url.query) != {
                 "$select": [
                     "id,parentFolderId,isDraft,changeKey,subject,body,webLink,"
-                    "from,toRecipients,ccRecipients,sentDateTime,receivedDateTime"
+                    "from,toRecipients,ccRecipients,sentDateTime,receivedDateTime" + suffix
                 ],
                 "$expand": [
                     "singleValueExtendedProperties($filter=id eq 'Integer 0x0036' or "
@@ -78,18 +131,26 @@ def outlook(monkeypatch):
             self.send_json(
                 200,
                 {
-                    "value": [MESSAGE, {**MESSAGE, "id": "draft", "isDraft": True}],
+                    "value": [
+                        {**MESSAGE, "hasAttachments": False},
+                        {**MESSAGE, "id": "draft", "isDraft": True, "hasAttachments": True},
+                    ],
                     "@odata.nextLink": server.endpoint + url.path + "?$skip=25",
                 },
             )
 
     with Serving(Handler) as server:
 
-        def sync(kind, *, account=MAILBOX, metadata=None, **changes):
+        def sync(kind, *, account=MAILBOX, metadata=None, enabled=None, limit=8 << 20, **changes):
             nonlocal last, path, folder
             path = f"/v1.0/users/{account}/mailFolders/AAMk%2B%2FA%3D"
             folder = {"id": FOLDER, "isHidden": False, **(metadata or {})}
-            last = {**MESSAGE, "id": "AAkx", **changes}
+            mail["enabled"] = enabled
+            mail["requests"].clear()
+            last = {**MESSAGE, "id": "AAkx", "hasAttachments": bool(mail["files"]), **changes}
+            scope = {"mailbox_id": account.upper(), "folder_id": FOLDER}
+            if enabled is not None:
+                scope["include_attachments"] = enabled
             return testkit.run_sync(
                 "outlook",
                 kind,
@@ -99,7 +160,10 @@ def outlook(monkeypatch):
                     "profiles": profiles if kind == "permissions" else [],
                 },
                 permissions="sync" if kind == "permissions" else "fixed",
-                scope={"mailbox_id": account.upper(), "folder_id": FOLDER},
+                scope=scope,
+                limits=replace(
+                    testkit.DEFAULT_LIMITS, document_max_bytes=limit, **mail.get("limits", {})
+                ),
                 readers=[] if kind == "permissions" else ["grp:ops"],
             )
 
@@ -147,6 +211,115 @@ def test_folder_messages(outlook):
         outlook("content", changeKey=key).documents[0]["body"]["changes"][1] for key in ("v1", "v2")
     ]
     assert prior["source_revision"] != changed["source_revision"]
+
+
+def test_attachments(outlook, mail):
+    from pypdf import PdfWriter
+
+    def read(**kwargs):
+        return outlook("content", **kwargs).documents[0]["body"]["changes"][1]
+
+    first = _file("A+/=", b"first")
+    text = "東京 " * 3000 + "second"
+    second = _file("B", text.encode())
+    mail["files"] = [first, second]
+    plain = read()
+    assert len(mail["requests"]) == 3
+    assert read(enabled=False) == plain and len(mail["requests"]) == 3
+    row = read(enabled=True)
+    assert row["readers"] == ["grp:ops"] and row["metadata"] == plain["metadata"]
+    assert row["source_revision"] != plain["source_revision"]
+    body, one, *two = row["sections"]
+    assert [body] == plain["sections"]
+    assert one["text"] == "Attachment A+/= · Přehled 1.txt\nfirst"
+    assert len(two) == 2
+    for i, section in enumerate(two):
+        assert section["location"] == {"kind": "attachment", "label": "B", "index": i}
+        assert section["text"].startswith("Attachment B · Přehled 1.txt\n")
+        assert len(section["text"].encode()) <= 16384
+    assert "".join(section["text"].split("\n", 1)[1] for section in two) == text
+    assert len(mail["requests"]) == 8
+    for limits in ({"max_bytes": 2048}, {"change_max_bytes": 4096, "record_bytes": 256}):
+        mail["limits"] = limits
+        assert read(enabled=True) == plain
+    del mail["limits"]
+    for change in (
+        {"id": "C"},
+        {"name": "other.md"},
+        {"contentType": "text/plain"},
+        # A BOM changes only the bytes, with the same reported size and rendered text.
+        {"contentBytes": base64.b64encode(b"\xef\xbb\xbf" + text.encode()).decode()},
+    ):
+        mail["files"] = [first, second | change]
+        assert read(enabled=True)["source_revision"] != row["source_revision"]
+    mail["files"] = []
+    assert read(enabled=True) == plain and len(mail["requests"]) == 3
+
+    writer = PdfWriter(clone_from=BytesIO(pdf()))
+    writer.encrypt("test")
+    encrypted = BytesIO()
+    writer.write(encrypted)
+    mail["files"] = [
+        first | {"@odata.type": "#microsoft.graph.itemAttachment"},
+        first
+        | {
+            "id": "ref",
+            "@odata.type": "#microsoft.graph.referenceAttachment",
+            "sourceUrl": "https://example.org",
+        },
+        first | {"id": "inline", "isInline": True},
+        _file("zip", b"bad", "file.zip"),
+        _file("bad", b"bad", "broken.docx"),
+        _file("locked", encrypted.getvalue(), "locked.pdf"),
+        first | {"id": "invalid", "contentBytes": "!!!!"},
+        _file("ok", word("clause"), "file.DOCX"),
+        second,
+    ]
+    assert [s["text"] for s in read(enabled=True)["sections"]] == [
+        body["text"],
+        "Attachment ok · file.DOCX\nclause",
+    ]
+    assert len(mail["requests"]) == 3 + 8 + 4 + 1
+    mail["empty_pages"] = True
+    assert read(enabled=True) == plain and len(mail["requests"]) == 3 + 8 + 1
+    del mail["empty_pages"]
+    mail["files"] = [_file("0full", b" " * 99), first, second]
+    assert read(enabled=True, limit=100) == plain
+    assert len(mail["requests"]) == 3 + 3 + 1 + 1
+    mail["files"] = [_file("large", b"a" * 90), _file("lie", b"x" * 1000) | {"size": 1}]
+    assert read(enabled=True, limit=100) == plain
+    mail["files"] = [first | {"contentType": "application/pkcs7-mime"}, _file("0", b"")]
+    assert read(enabled=True) == plain
+    mail["next"] = "https://example.org/attachments?$skip=2"
+    with pytest.raises(ValueError, match="graph_next_link_invalid"):
+        read(enabled=True)
+
+
+def test_attachment_access(outlook, mail):
+    first = _file("A", b"one")
+    second = _file("B", b"two")
+    mail["files"] = [first, second]
+
+    def readers():
+        grants = outlook("permissions", enabled=True, toRecipients=[]).documents[0]["body"]
+        return grants["documents"][1]["readers"]
+
+    both = readers()
+    assert len(both) == 2
+    for other in ([first], [first, _file("B", b"bad")], [first, second | {"id": "C"}]):
+        mail["other"] = other
+        assert readers() == both[:1]
+    mail["denied"] = True
+    mail["files"] = mail["other"] = [first]
+    assert readers() == both[1:]
+    with pytest.raises(ValueError, match="outlook_message_invalid"):
+        outlook("content", enabled=True, hasAttachments=1)
+    for change in ({"changeKey": "v2"}, {"parentFolderId": "other"}, {"id": "AAkX"}):
+        mail["current"] = change
+        with pytest.raises(ValueError, match="outlook_message_changed"):
+            outlook("content", enabled=True)
+    outlook("content", enabled=True, isDraft=True)
+    assert len(mail["requests"]) == 3
 
 
 def test_visibility(outlook):

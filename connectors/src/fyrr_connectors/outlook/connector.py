@@ -2,17 +2,21 @@
 
 import hashlib
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import partial
 from urllib.parse import quote, urlsplit
 
 from .. import _mail
+from .._files import require_documents
 from .._graph import pages
 from .._graph_access import GraphSnapshot
 from .._html import text
 from .._snapshot import Document
 from ..arrow import Upsert
+from ..connector import ContentBatcher
+from .attachments import attach
 from .config import MAIL_ID, Scope, Settings
 
 _PREFER = 'IdType="ImmutableId", outlook.body-content-type="text"'
@@ -36,6 +40,7 @@ _PARAMS = {
 @dataclass(frozen=True)
 class _Message(Document):
     change_key: str
+    attach: Callable[[Upsert, int], Upsert] | None = None
 
     def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
         row = super().upsert(readers, limit)
@@ -101,7 +106,7 @@ def _header(item: dict, name: str) -> _mail.Header:
     return people
 
 
-def _message(item: dict, mailbox: str) -> Document:
+def _message(item: dict, mailbox: str) -> _Message:
     match item:
         case {
             "id": str(identity),
@@ -140,10 +145,28 @@ class Outlook(GraphSnapshot[Scope]):
     Settings = Settings
     Scope = Scope
 
+    def _document_change(self, doc, *, legacy=False):
+        row = super()._document_change(doc, legacy=legacy)
+        if not isinstance(doc, _Message) or not doc.attach or row.sections[0].text == "\0":
+            return row
+        limits = self.context.limits
+        candidate = doc.attach(row, limits.document_max_bytes)
+        if candidate is not row:
+            # Even text that fits can push the whole message over the commit budget.
+            batcher = ContentBatcher(limits)
+            encoded = batcher.encode(candidate)
+            if batcher.oversized(encoded) or not self._fits_preparation(encoded):
+                return row
+        return candidate
+
     def documents(self) -> Iterator[Document]:
         scope = self.context.scope
         mailbox = scope.mailbox_id.lower()
         path = f"/v1.0/users/{mailbox}/mailFolders/{quote(scope.folder_id, safe='')}"
+        params = _PARAMS
+        if scope.include_attachments:
+            require_documents()
+            params = _PARAMS | {"$select": _PARAMS["$select"] + ",hasAttachments"}
         with self._client(Prefer=_PREFER) as api:
             folder = api.get(path, params={"$select": "id,isHidden"})
             if (
@@ -155,10 +178,18 @@ class Outlook(GraphSnapshot[Scope]):
                 raise ValueError("outlook_folder_invalid")
             if folder["isHidden"]:
                 return
-            for item in pages(api, path + "/messages", params=_PARAMS):
+            for item in pages(api, path + "/messages", params=params):
                 if "error" in item or "@removed" in item:
                     raise ValueError("outlook_message_invalid")
                 if item.get("parentFolderId") != scope.folder_id:
                     raise ValueError("outlook_folder_mismatch")
-                if _visible(item):
-                    yield _message(item, mailbox)
+                if not _visible(item):
+                    continue
+                message = _message(item, mailbox)
+                if scope.include_attachments:
+                    if not isinstance(item.get("hasAttachments"), bool):
+                        raise ValueError("outlook_message_invalid")
+                    if item["hasAttachments"]:
+                        # Reconciliation needs only IDs. Read files on content and proof passes.
+                        message = replace(message, attach=partial(attach, api, path, item))
+                yield message

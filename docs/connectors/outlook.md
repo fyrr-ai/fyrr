@@ -4,9 +4,9 @@
 >
 > - **Reads** the messages of one mail folder.
 > - **Indexes** the subject and body. You can also search for senders, recipients
->   and sent dates (needs v0.3.0).
+>   and sent dates, and opt into attachment text (needs v0.3.0).
 > - **Leaves out** drafts, hidden messages, messages marked private, personal or
->   confidential, attachments and subfolders.
+>   confidential, subfolders and, by default, attachments.
 > - **Needs** a Microsoft Graph token or [automatic renewal](#automatic-renewal-needs-v030).
 > - **Rights with `sync`** come from
 >   [reader profiles with Microsoft accounts](access.md#microsoft-accounts).
@@ -95,6 +95,45 @@ hidden folder gives no messages.
 
 Sensitivity labels of Microsoft Purview are **not** checked, only Outlook's own
 sensitivity setting.
+
+## Search attachments (needs v0.3.0)
+
+To find a message by words in its attachments, install the `documents` extra
+in the writer's Python environment. Set `include_attachments = true` next to
+`folder_id` under `[sources.scope]`. Run a content sync and, with synchronized
+access, a permissions sync. Commit both together.
+
+fyrr reads UTF-8 `.txt` and `.md` files and
+[PDF and Office files](README.md#pdf-and-office-files) (`.pdf`, `.docx`,
+`.xlsx`, `.pptx`). A hit opens the message. Each attachment record starts
+with the Graph attachment ID and filename, for example
+`Attachment AAMkAA== · report.docx`. Two files with the same name have
+different IDs.
+
+- Only visible messages with `hasAttachments = true` get extra Graph reads.
+  Per message and account on each pass, fyrr reads up to eight pages of
+  metadata, considers the first eight entries, downloads up to eight files
+  in ID order and checks the message version and folder once more.
+  That adds at most 17 GET requests before retries.
+  [Scan and retry limits](README.md#what-every-connector-does) still apply.
+- Only non-inline file attachments qualify. fyrr skips attached messages,
+  events, contacts and cloud links. It never follows links or marks mail as read.
+- Decoded files together must fit `writer.document_max_bytes` and the
+  16 MiB response limit. Each encoded response must also fit that limit. The subject,
+  body and attachment text together must fit `writer.document_max_bytes`.
+  A file that does not fit is skipped in full. If the combined document
+  exceeds the commit budget, fyrr keeps just the original message.
+- Unsupported, encrypted, empty, damaged or timed-out files add no text.
+  If the parser cannot start, check the `documents` extra. If the message
+  changes during the read, retry the sync.
+
+Attachments share the message's readers. With `fixed`, everyone in `readers`
+can search them. With `sync`, the primary account and each reader must see
+the indexed revision, including the attachment IDs, metadata and file bytes.
+Losing folder access removes the reader's access to the whole message on
+the next permissions sync and commit. Replacing or detaching a file updates
+the message on the next content sync and commit. Turning the option off
+removes attachment text the same way.
 
 ## Synchronized access
 

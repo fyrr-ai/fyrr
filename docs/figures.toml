@@ -1988,7 +1988,7 @@ texts = [
 
 [[limit]]
 doc = "docs/connectors/outlook.md"
-texts = ["name or address over 1 KiB"]
+texts = ["name or address over 1 KiB", "16 MiB response limit"]
 
 [[limit]]
 doc = "docs/connectors/jsonl.md"
