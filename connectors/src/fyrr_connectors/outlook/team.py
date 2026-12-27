@@ -20,11 +20,7 @@ from .config import MAIL_ID
 from .connector import _PARAMS, Outlook, _message, _optional, _visible
 
 
-def _members(api, group: str) -> dict[str, str]:
-    invalid = ValueError("outlook_group_invalid")
-    path = f"/v1.0/groups/{group}/members"
-    params = {"$select": "id,accountEnabled,userType,mail,userPrincipalName", "$top": "999"}
-    accounts: dict[str, str] = {}
+def _counted_pages(api, path: str, params: dict, invalid: ValueError) -> Iterator[dict]:
     expected = None
 
     def get_page(target, *, params):
@@ -37,9 +33,21 @@ def _members(api, group: str) -> dict[str, str]:
             expected = count
         return data
 
+    # Count the whole collection before filtering out drafts or non-users.
     total = 0
-    for member in pages(api, path, params=params, get_page=get_page):
+    for item in pages(api, path, params=params, get_page=get_page):
         total += 1
+        yield item
+    if expected is not None and total != expected:
+        raise invalid
+
+
+def _members(api, group: str) -> dict[str, str]:
+    invalid = ValueError("outlook_group_invalid")
+    path = f"/v1.0/groups/{group}/members"
+    params = {"$select": "id,accountEnabled,userType,mail,userPrincipalName", "$top": "999"}
+    accounts: dict[str, str] = {}
+    for total, member in enumerate(_counted_pages(api, path, params, invalid), 1):
         kind = member.get("@odata.type")
         if total > 1000 or member.keys() & {"error", "@removed"} or not kind:
             raise invalid
@@ -73,8 +81,6 @@ def _members(api, group: str) -> dict[str, str]:
         if not isinstance(email, str) or not _mail.mailbox(email, ""):
             raise invalid
         accounts[uid.lower()] = email.lower()
-    if expected is not None and total != expected:
-        raise invalid
     return accounts
 
 
@@ -112,7 +118,8 @@ class Team:
         ids: dict[str, str] = {}
         if folder["isHidden"]:
             return fid, ids
-        for item in pages(self.api, path + "/messages", params=self.params):
+        invalid = ValueError("outlook_message_invalid")
+        for item in _counted_pages(self.api, path + "/messages", self.params, invalid):
             identity = item.get("id")
             if (
                 item.keys() & {"error", "@removed"}
@@ -121,7 +128,7 @@ class Team:
                 or not re.fullmatch(MAIL_ID, identity)
                 or identity in ids
             ):
-                raise ValueError("outlook_message_invalid")
+                raise invalid
             try:
                 visible, _ = _visible(item)
             except ValueError:
@@ -177,7 +184,7 @@ class Team:
                 return self.source._document_change(_message({"id": identity}, uid))
             item = self.api.get(path + "/messages/" + quote(identity, safe=""), params=params)
         except ValueError as error:
-            if str(error) != "response_invalid":
+            if str(error) not in ("response_invalid", "response_limit"):
                 raise
             item = None
         try:
@@ -309,6 +316,10 @@ class Team:
                                 position = uid
                             raise
                         failed.add(uid)
+                        # A listed message can disappear before its detail read.
+                        # Its missing revision will still need a read next time.
+                        if getattr(error, "status", 0) == 404:
+                            continue
                         break
 
                     def advance(u=uid, i=identity, full=refresh):

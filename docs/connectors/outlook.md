@@ -117,8 +117,9 @@ Allow up to 1,000 group entries and 100,000 message IDs across the team.
 Each sync kind has 10,000 Graph requests including retries. Repeat content
 sync and commit to resume, including after an interrupted `--full`. If the
 unfinished positions exceed 16 KiB, fyrr repeats the remaining range.
-Each mailbox listing must fit in a run. Permissions, members and reconcile
-need room for two walks. With attachments on, permissions and members
+Each mailbox listing must fit in a run. A content sync needs room for a
+second mailbox walk to confirm deletions. Permissions, members and
+reconcile always need two walks. With attachments on, permissions and members
 also reread each indexed message and verify its files on both walks.
 After changing `include_attachments` or `writer.document_max_bytes`, sync
 content and permissions and commit together.

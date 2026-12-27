@@ -511,6 +511,7 @@ def team(monkeypatch):
         calls=[],
         members=[],
         pages=iter(()),
+        listings=iter(()),
         denied={},
         quota={},
         messages={},
@@ -582,6 +583,9 @@ def team(monkeypatch):
             expected = datetime.now(UTC) - timedelta(days=scope.get("since_days", 30))
             assert abs((cutoff - expected).total_seconds()) < 10
             assert "body" not in query["$select"][0]
+            if letter == "a" and (listing := next(state.listings, None)):
+                length, count = listing
+                return 200, {"value": items[:length], "@odata.count": count}, {}
             return 200, {"value": items}, {}
         identity = path.split("/")[2]
         item = next(m for m in items if m["id"] == identity)
@@ -592,7 +596,10 @@ def team(monkeypatch):
             if isinstance(state.download, int):
                 return state.download, {}, {}
             return 200, state.download or file, {}
-        return 200, item | state.damaged.get((letter, identity), {}), {}
+        damage = state.damaged.get((letter, identity), {})
+        if isinstance(damage, int):
+            return damage, {}, {}
+        return 200, damage if isinstance(damage, bytes) else item | damage, {}
 
     original = _http.session
 
@@ -656,6 +663,13 @@ def test_team_mailboxes(team):
     assert len(rows) == 6 and team.listed() == rows.keys()
     assert team.grants() == {r: (f"usr:graph:graph.microsoft.com:{r.split(':')[1]}",) for r in rows}
     assert not team.sync() and not any("/messages/" in p for _, p in team.calls)
+    # One sighting prevents deletion. Both walks must agree to grant access.
+    team.listings = iter([(1, 1), (2, 2)])
+    assert team.listed() == rows.keys()
+    team.listings = iter([(1, 1), (2, 2)])
+    assert not team.sync()
+    team.listings = iter([(2, 2), (1, 1)])
+    assert not team.grants()[f"outlook:{_user('a')}:private"]
     del team.scope["since_days"]
     team.changes["a", "private"] = "v2"
     changed = f"outlook:{_user('a')}:private"
@@ -683,6 +697,39 @@ def test_team_mailboxes(team):
     assert not any(team.grants().values()) and team.listed() == kept
     team.members.clear()
     assert not any(team.grants().values()) and not team.listed()
+
+
+@pytest.mark.parametrize("length", [0, 1])
+def test_team_incomplete_folder(team, length):
+    known = team.sync()
+    team.listings = iter([(length, 2)] * 6)
+    assert team.listed() == known.keys()
+    assert not team.sync()
+    assert {root for root, readers in team.grants().items() if not readers} == {
+        root for root in known if _user("a") in root
+    }
+
+
+@pytest.mark.parametrize("failure", [404, "response_limit"])
+def test_team_message_failure(team, failure):
+    prefix = f"outlook:{_user('a')}:"
+    team.messages["a"] = ["first", "lost", "last"]
+    team.sync()
+    team.messages["a"].append("new")
+    for identity in ("lost", "last"):
+        team.changes["a", identity] = "v2"
+    team.damaged["a", "lost"] = 404 if failure == 404 else b"x" * ((16 << 20) + 1)
+    rows = team.sync()
+    assert {prefix + "last", prefix + "new"} <= rows.keys()
+    if failure == 404:
+        assert prefix + "lost" not in rows
+        team.messages["a"].extend(f"m{i}" for i in range(130))
+        team.quota["a"] = 101  # One repeated 404 leaves room for 100 messages.
+        assert [len(team.sync()) for _ in range(3)] == [100, 30, 0]
+    else:
+        assert rows[prefix + "lost"][0]["text"] == "\0"
+    team.damaged.clear()
+    assert list(team.sync()) == [prefix + "lost"]
 
 
 def test_team_attachments(team):
