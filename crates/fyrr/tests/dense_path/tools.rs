@@ -553,7 +553,7 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
     );
     drop(compact);
     // The ChatGPT profile on stdio: an id from search fetches the document's
-    // first page of text, cut at a character; denied, unknown and malformed
+    // matching passage. Denied, unknown and malformed
     // ids are refused alike.
     use fyrr_core::mcp::chatgpt::{document_id, tools_list};
     let chatgpt_cfg = root.join("chatgpt.toml");
@@ -565,7 +565,15 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
     root.embedding
         .insert_both("αβγδ exactneedle", root.embedding.vector("fixture query"));
     let found = body(chatgpt.call("search", json!({"query":"αβγδ exactneedle"})));
-    let split = document_id("allowed", "split");
+    let split = found["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|hit| hit["title"] == "split")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    assert_ne!(split, document_id("allowed", "split"));
     assert!(
         found["results"]
             .as_array()
@@ -576,7 +584,7 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
     let document = body(chatgpt.call("fetch", json!({"id": split})));
     let fetched = document["text"].as_str().unwrap();
     assert!(!fetched.is_empty() && fetched.len() <= 64 * 1024);
-    assert!("αβγδ exactneedle ".repeat(10000).starts_with(fetched));
+    assert!("αβγδ exactneedle ".repeat(10000).contains(fetched));
     assert_eq!(document["metadata"]["truncated"], true);
     assert!(document.get("url").is_none(), "{document}");
     let visible = body(chatgpt.call("fetch", json!({"id": document_id("allowed", "restricted")})));

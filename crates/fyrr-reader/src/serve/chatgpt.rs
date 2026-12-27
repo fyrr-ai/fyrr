@@ -2,8 +2,8 @@
 //! `search` and `fetch` in the shape of `fyrr_core::mcp::chatgpt`.
 
 use fyrr_core::limits::{Json, json_len};
-use fyrr_core::mcp::chatgpt::{Document, SearchResults, unknown_id};
-use fyrr_core::mcp::{FetchOutput, SearchOutput};
+use fyrr_core::mcp::FetchOutput;
+use fyrr_core::mcp::chatgpt::{Document, unknown_id};
 use rmcp::model::CallToolResult;
 use serde_json::Value;
 
@@ -16,19 +16,25 @@ use crate::error::{ReaderError, Result};
 pub(super) fn tool_result(
     tool: &str,
     answer: Result<Value>,
+    id: Option<String>,
     max_bytes: Option<usize>,
 ) -> CallToolResult {
     let value = match answer {
         Ok(value) => value,
+        Err(ReaderError::InvalidArgument) if tool == "fetch" => {
+            return tool_error(ReaderError::InvalidArgument, unknown_id().member.as_ref());
+        }
         Err(code) => return tool_error(code, None),
     };
     let result = match tool {
-        "search" => serde_json::from_value::<SearchOutput>(value)
-            .ok()
-            .and_then(|output| serde_json::to_value(SearchResults::from(&output)).ok())
-            .map(CallToolResult::structured),
+        "search" => Some(CallToolResult::structured(value)),
         "fetch" => match serde_json::from_value::<FetchOutput>(value).map(Document::of) {
-            Ok(Some(document)) => fitted(document, max_bytes),
+            Ok(Some(mut document)) => {
+                if let Some(id) = id {
+                    document.id = id;
+                }
+                fitted(document, max_bytes)
+            }
             Ok(None) => {
                 return tool_error(ReaderError::InvalidArgument, unknown_id().member.as_ref());
             }
@@ -94,14 +100,14 @@ mod tests {
     #[test]
     fn fetch_text_is_cut_at_a_character_to_the_byte_budget() {
         let text = "Přílohy ž 😀 \"quoted\"\n".repeat(400);
-        let whole = tool_result("fetch", Ok(fetched(&text)), None);
+        let whole = tool_result("fetch", Ok(fetched(&text)), None, None);
         let document = whole.structured_content.as_ref().unwrap();
         assert_eq!(document["text"], text);
         assert_eq!(document["metadata"]["truncated"], false);
         assert_eq!(document["id"], document_id("notes", "a.md"));
         assert_eq!(document["title"], "a.md");
         for max in [4096, 5000, 6001, 20_000] {
-            let mut cut = tool_result("fetch", Ok(fetched(&text)), Some(max));
+            let mut cut = tool_result("fetch", Ok(fetched(&text)), None, Some(max));
             cut.result_type = None;
             let len = json_len(&cut, Json::Compact);
             assert!(len <= max && len + 200 > max, "{max}: {len}");
@@ -112,7 +118,7 @@ mod tests {
         }
         let mut none = fetched("");
         none["documents"] = json!([]);
-        let empty = tool_result("fetch", Ok(none), None);
+        let empty = tool_result("fetch", Ok(none), None, None);
         assert_eq!(empty.is_error, Some(true));
         assert_eq!(
             empty,

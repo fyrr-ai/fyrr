@@ -681,7 +681,7 @@ impl Scheduler {
         }
         let next = self.pending.iter().position(|job| {
             !self.checks.awaits_check(job, now)
-                && matches!(&job.request, ToolCall::Search(args) if template.is_plain(args))
+                && matches!(&job.request, ToolCall::Search(args) | ToolCall::ChatgptSearch(args) if template.is_plain(args))
         })?;
         let reservation = &template.generation.reservation;
         Some((next, reservation.extra_copy(&namespace.budget)?))

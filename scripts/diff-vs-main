@@ -1619,7 +1619,10 @@ fixture = "{self.root / "input.json"}"
         for name, field in saved.items():
             value = answer
             for key in field.split("."):
-                value = value.get(key) if isinstance(value, dict) else None
+                if isinstance(value, list) and key.isdecimal() and int(key) < len(value):
+                    value = value[int(key)]
+                else:
+                    value = value.get(key) if isinstance(value, dict) else None
             if not isinstance(value, str):
                 die(f"{field} in the HTTP response is not a string")
             self.http_values[name] = value

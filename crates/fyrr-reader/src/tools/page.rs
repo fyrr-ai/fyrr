@@ -127,6 +127,46 @@ impl PreparedReader {
         Ok(scan)
     }
 
+    /// Keep the ordinary first page for a short or changed document. For
+    /// a longer one, locate the winning record among the authorized keys
+    /// before taking any text. One record is at most 16 KiB.
+    async fn match_page(
+        scan: &mut lance::dataset::scanner::Scanner,
+        place: &str,
+        limits: FetchPageLimits,
+    ) -> Result<(RecordBatch, bool, bool)> {
+        use lance::deps::datafusion::arrow::compute::concat_batches;
+        use lance_io::stream::RecordBatchStream;
+        scan.batch_size(limits.records + 1).batch_readahead(1);
+        let mut stream = scan
+            .try_into_stream()
+            .await
+            .map_err(|_| Self::scan_failed(scan))?;
+        let mut prefix = Vec::new();
+        let mut matched = None;
+        let mut bytes = 0usize;
+        while let Some(keys) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
+            let metadata = strings(&keys, "metadata_json")?;
+            for row in 0..keys.num_rows() {
+                let meta = metadata.value(row);
+                if prefix.len() <= limits.records && bytes <= limits.bytes {
+                    bytes = bytes.saturating_add(text_size(meta).ok_or(PublicationRowsInvalid)?);
+                    prefix.push(keys.slice(row, 1));
+                }
+                if match_revision(meta)? == place {
+                    matched = Some(keys.slice(row, 1));
+                }
+                if (prefix.len() > limits.records || bytes > limits.bytes)
+                    && let Some(hit) = matched
+                {
+                    return Ok((hit, false, true));
+                }
+            }
+        }
+        let first = concat_batches(&stream.schema(), &prefix).map_err(|_| StorageUnavailable)?;
+        Ok((first, matched.is_none(), false))
+    }
+
     /// A page of the document `selector` names, from `position` on, and the
     /// position the next page starts at when one follows.
     #[allow(clippy::too_many_arguments)]
@@ -141,6 +181,8 @@ impl PreparedReader {
         shared: Option<&SharedFetch>,
     ) -> Result<(FetchOutput, Option<CursorPosition>)> {
         let continues = !position.after.0.is_empty();
+        let mut changed = false;
+        let mut partial = false;
         let (keys, stage, counters) = {
             let mut predicate = self.request_predicate()?;
             match selector {
@@ -198,11 +240,19 @@ impl PreparedReader {
             } else {
                 // Keep text out of the sorted lookup and its lookahead row.
                 let mut scan = self.locator_scan(&predicate, lookup)?;
-                scan.limit(Some((limits.records + 1) as i64), None)
-                    .map_err(|_| IncompatibleIndex)?;
-                scan.try_into_batch()
-                    .await
-                    .map_err(|_| Self::scan_failed(&scan))?
+                if let Some(place) = &self.current.chatgpt_place
+                    && lookup.max_len() != Some(1)
+                {
+                    let keys;
+                    (keys, changed, partial) = Self::match_page(&mut scan, place, limits).await?;
+                    keys
+                } else {
+                    scan.limit(Some((limits.records + 1) as i64), None)
+                        .map_err(|_| IncompatibleIndex)?;
+                    scan.try_into_batch()
+                        .await
+                        .map_err(|_| Self::scan_failed(&scan))?
+                }
             };
             (keys, stage, counters)
         };
@@ -269,13 +319,32 @@ impl PreparedReader {
                     .await?
             }
         };
-        self.format_fetch_page(
+        if let Some(place) = &self.current.chatgpt_place
+            && meta.is_none()
+        {
+            changed = match_revision(strings(&batch, "metadata_json")?.value(0))? != *place;
+        }
+        let (mut output, next) = self.format_fetch_page(
             window,
             position.clone(),
             limits,
             (keys, batch, row_ids),
             result,
-        )
+        )?;
+        if partial {
+            let hit = output
+                .documents
+                .first()
+                .and_then(|d| d.records.first())
+                .ok_or(StorageUnavailable)?;
+            output.window = Some(ServedWindow {
+                record_id: hit.record_id.clone(),
+                start: 0,
+                end: u32::try_from(hit.text.chars().count()).map_err(|_| StorageUnavailable)?,
+            });
+        }
+        output.document_changed |= changed;
+        Ok((output, next))
     }
 
     pub(super) async fn fetch_payload(

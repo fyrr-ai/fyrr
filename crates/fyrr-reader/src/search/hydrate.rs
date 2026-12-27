@@ -556,7 +556,11 @@ impl PreparedReader {
                 RowMetadata {
                     common,
                     record_uri: stored.record_uri,
-                    revision: stored.revision,
+                    revision: if self.current.chatgpt_search {
+                        crate::tools::match_revision(texts.value(row))?
+                    } else {
+                        stored.revision
+                    },
                     bytes: stored.bytes,
                     attributes: (!returned.is_empty())
                         .then(|| self.row_attributes(&batch, row, returned))

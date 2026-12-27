@@ -706,8 +706,26 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
     cited["readers"] = json!(["usr:u0"]);
     cited["title"] = json!("Příručka záloh");
     cited["uri"] = json!("https://docs.example.test/zálohy?část=1");
+    // 200 KiB, with the match beyond both the byte and record limits of a page.
+    let section = "Příliš ".repeat(512);
+    let needle = "žluťoučký koník";
+    let end = format!("😀 {needle}.");
+    let tail = format!(
+        "{}{}{end}",
+        "příloha ".repeat(500),
+        " ".repeat(5120 - 5000 - end.len())
+    );
+    let mut handbook = super::incremental_source::doc("handbook", "r1", &tail);
+    handbook["readers"] = json!(["usr:u0"]);
+    let mut sections = vec![section.as_str(); 39];
+    sections.push(&tail);
+    assert_eq!(sections.concat().len(), 200 * 1024);
+    handbook["texts"] = json!(sections);
+    handbook["section_readers"] = json!(vec![false; sections.len()]);
     let (worker, commit, root, mut snapshot) =
-        fixture_with_documents(&issuer.url, Backend::selected(), vec![cited]).await;
+        fixture_with_documents(&issuer.url, Backend::selected(), vec![cited, handbook]).await;
+    root.embedding
+        .insert_both(needle, root.embedding.vector(&tail));
     let query = "zálohy obnova";
     root.embedding
         .insert_both(query, root.embedding.vector(text));
@@ -820,7 +838,7 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
     .unwrap();
     let metrics = free_address();
     let reader = Reader::start_appended(&worker, &root, |address, base| {
-        format!("\n[identity.oidc]\nissuer='{0}'\naudience='fyrr-http-test'\njwks_url='{0}/jwks'\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\nmetrics_listen='{metrics}'\n", issuer.url)
+        format!("\n[identity.oidc]\nissuer='{0}'\naudience='fyrr-http-test'\njwks_url='{0}/jwks'\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\nmetrics_listen='{metrics}'\noperator_credential={{env='FYRR_HTTP_OPERATOR'}}\n", issuer.url)
     }).await;
     let owner = issuer.token("subject-0", json!({}), json!({}));
     let other = issuer.token("subject-2", json!({}), json!({}));
@@ -841,6 +859,10 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
     let copy: Value = serde_json::from_str(found["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(copy, *results);
     let results = results["results"].as_array().unwrap();
+    let id = results.iter().find(|r| r["url"] == url).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert!(results.contains(&json!({"id": id, "title": "Příručka záloh", "url": url})));
     // The fixture's other documents have `test://` URIs: nothing to cite.
     assert!(
@@ -874,10 +896,13 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
     assert_eq!(refused["isError"], true, "{refused}");
     assert_eq!(refused["structuredContent"]["code"], "invalid_argument");
     assert_eq!(refused["structuredContent"]["member"], "id");
+    let mut tampered = id.clone();
+    let last = tampered.pop().unwrap();
+    tampered.push(if last == 'a' { 'b' } else { 'a' });
     for (token, id) in [
         (&owner, document_id("incremental", "missing")),
         (&owner, document_id("allowed", "cited")),
-        (&owner, format!("{id}x")),
+        (&owner, tampered),
         (&owner, id.replacen('.', "", 1)),
         (&other, "not an id".to_owned()),
     ] {
@@ -902,6 +927,58 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
         .await;
     assert_eq!(theirs["isError"], false, "{theirs}");
     assert!(!theirs.to_string().contains(&id), "{theirs}");
+
+    let found = reader
+        .call(&owner, 7, "search", json!({"query": needle}))
+        .await;
+    let hit = found["structuredContent"]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|hit| hit["title"] == "handbook")
+        .unwrap();
+    let args = json!({"id": hit["id"]});
+    let fetched = reader.call(&owner, 8, "fetch", args.clone()).await;
+    let document = &fetched["structuredContent"];
+    let part = document["text"].as_str().unwrap();
+    assert!(part.contains(&end), "missing late match");
+    assert!(part.len() <= 64 * 1024 && sections.concat().ends_with(part));
+    assert_eq!(document["metadata"]["truncated"], true);
+    assert_eq!(document["id"], hit["id"]);
+
+    let mut input: Value =
+        serde_json::from_slice(&std::fs::read(root.join("input.json")).unwrap()).unwrap();
+    input["epoch"] = json!(2);
+    let edit = input["content"][0]
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap();
+    edit["revision"] = json!("r2");
+    edit["texts"][0] = json!(text);
+    super::incremental_source::input(&root, input.clone());
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    super::incremental_source::publish(&commit);
+    super::api_keys::refresh(&reader).await;
+    let edited = reader.call(&owner, 9, "fetch", args.clone()).await;
+    let current = &edited["structuredContent"];
+    assert!(current["text"].as_str().unwrap().starts_with(text));
+    assert_eq!(current["metadata"]["truncated"], true);
+    assert_eq!(current["metadata"]["document_changed"], true);
+
+    input["epoch"] = json!(3);
+    let permissions = input["permissions"][0]
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap();
+    permissions["revision"] = json!("p2");
+    permissions["readers"] = json!(["usr:u2"]);
+    super::incremental_source::input(&root, input);
+    worker_sync(&worker, &["incremental", "--kind", "permissions"]);
+    super::incremental_source::publish(&commit);
+    super::api_keys::refresh(&reader).await;
+    assert_eq!(reader.call(&owner, 10, "fetch", args).await, refused);
 }
 #[tokio::test]
 #[ignore = "real HTTP MCP executable, pinned JWKS and local storage; scripts/ci"]

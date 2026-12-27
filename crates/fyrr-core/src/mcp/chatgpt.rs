@@ -3,10 +3,8 @@
 //! knowledge connectors call. Each runs the fyrr tool of its name and changes
 //! only the arguments and the answer.
 //!
-//! A result's `id` names its document: the URL-safe base64 of `source_id`, a
-//! dot and that of `root_id`, without padding. It grants nothing: `fetch`
-//! looks the document up with the caller's permissions, so an id the caller
-//! made up or took from another caller finds no more than its own search would.
+//! An id names a document and, since v0.3.0, a signed match in it. The
+//! reader verifies the signature and checks the caller's permissions anew.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -20,8 +18,8 @@ use super::{
 };
 use crate::limits::mcp::{FETCH_MAX_CONTENT_BYTES, MAX_ID_BYTES, MAX_QUERY_BYTES};
 
-/// The longest `id`: two encoded IDs of `MAX_ID_BYTES` and the dot.
-pub const MAX_DOCUMENT_ID_BYTES: usize = 2 * (4 * MAX_ID_BYTES).div_ceil(3) + 1;
+/// Two base64 IDs, a hex revision and MAC, and their separators.
+pub const MAX_DOCUMENT_ID_BYTES: usize = 2 * (4 * MAX_ID_BYTES).div_ceil(3) + 2 * 64 + 3;
 
 /// `search` arguments.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
@@ -86,8 +84,11 @@ pub struct DocumentMetadata {
     pub created_at: Option<McpTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<McpTime>,
-    /// `text` ends before the document does.
+    /// Only part of the document is present in `text`.
     pub truncated: bool,
+    /// The search passage is no longer current. Text starts at the beginning.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub document_changed: bool,
 }
 
 /// The `id` of the document `source_id`/`root_id`.
@@ -99,8 +100,7 @@ pub fn document_id(source_id: &str, root_id: &str) -> String {
     )
 }
 
-/// The `source_id` and `root_id` that `id` names, if [`document_id`] made it.
-/// The decoder refuses padding and stray low bits, so one document has one id.
+/// Decode a document id without a match.
 pub fn document_key(id: &str) -> Option<(String, String)> {
     let part = |encoded: &str| {
         let text = String::from_utf8(URL_SAFE_NO_PAD.decode(encoded).ok()?).ok()?;
@@ -126,15 +126,50 @@ pub fn search_input(arguments: Value) -> Result<SearchInput, Refused> {
     })
 }
 
-/// The `fetch` arguments as a lookup of the document their id names. Every
-/// refusal is [`unknown_id`], so that a malformed id answers as one that names
-/// a document the caller may not read.
-pub fn fetch_input(arguments: Value) -> Result<FetchInput, Refused> {
-    let (source_id, root_id) = decode::<FetchArguments>(arguments)
-        .ok()
-        .and_then(|arguments| document_key(&arguments.id))
-        .ok_or_else(unknown_id)?;
-    Ok(FetchInput {
+/// A match is a digest of the winning record revision and the document
+/// revision. Its signature covers the document key as well as the match.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub payload: String,
+    pub signature: [u8; 32],
+}
+
+impl Place {
+    pub fn revision(&self) -> &str {
+        self.payload.rsplit('.').next().unwrap_or_default()
+    }
+
+    pub fn id(&self) -> String {
+        format!("{}.{}", self.payload, hex::encode(self.signature))
+    }
+}
+
+/// Parse both generations of ids. The reader must verify a place before use.
+pub fn fetch_input(arguments: Value) -> Result<(FetchInput, Option<Place>), Refused> {
+    let FetchArguments { id } = decode(arguments).map_err(|_| unknown_id())?;
+    let (key, place) = if id.matches('.').count() == 3 {
+        let (payload, signature) = id.rsplit_once('.').ok_or_else(unknown_id)?;
+        let (key, revision) = payload.rsplit_once('.').ok_or_else(unknown_id)?;
+        let mut bytes = [0; 32];
+        if revision.len() != 64
+            || !revision.bytes().all(|b| b.is_ascii_hexdigit())
+            || signature.bytes().any(|b| b.is_ascii_uppercase())
+            || hex::decode_to_slice(signature, &mut bytes).is_err()
+        {
+            return Err(unknown_id());
+        }
+        (
+            key,
+            Some(Place {
+                payload: payload.into(),
+                signature: bytes,
+            }),
+        )
+    } else {
+        (id.as_str(), None)
+    };
+    let (source_id, root_id) = document_key(key).ok_or_else(unknown_id)?;
+    let input = FetchInput {
         documents: None,
         uri: None,
         source_id: Some(source_id),
@@ -142,7 +177,9 @@ pub fn fetch_input(arguments: Value) -> Result<FetchInput, Refused> {
         cursor: None,
         window: None,
         deadline_ms: None,
-    })
+    };
+    input.validate().map_err(|_| unknown_id())?;
+    Ok((input, place))
 }
 
 /// `title` when it holds more than white space, else `root_id`.
@@ -161,18 +198,27 @@ fn citation(source_uri: &str) -> Option<String> {
         .map(String::from)
 }
 
-impl From<&SearchOutput> for SearchResults {
-    fn from(output: &SearchOutput) -> Self {
+impl SearchResults {
+    /// Sign a place for each hit without including the query or the text.
+    pub fn of<E>(
+        output: &SearchOutput,
+        mut sign: impl FnMut(&str) -> Result<String, E>,
+    ) -> Result<Self, E> {
         let results = output
             .hits
             .iter()
-            .map(|hit| SearchResult {
-                id: document_id(&hit.source_id, &hit.root_id),
-                title: title_or(hit.title.as_deref(), &hit.root_id),
-                url: citation(&hit.source_uri),
+            .map(|hit| {
+                let key = document_id(&hit.source_id, &hit.root_id);
+                let payload = format!("{key}.{}", hit.revision);
+                let signature = sign(&payload)?;
+                Ok(SearchResult {
+                    id: format!("{payload}.{signature}"),
+                    title: title_or(hit.title.as_deref(), &hit.root_id),
+                    url: citation(&hit.source_uri),
+                })
             })
-            .collect();
-        Self { results }
+            .collect::<Result<_, E>>()?;
+        Ok(Self { results })
     }
 }
 
@@ -181,7 +227,9 @@ impl Document {
     /// order, as one text; `None` when the page has none. A record ends where
     /// the next one starts, so nothing is put between them.
     pub fn of(output: FetchOutput) -> Option<Self> {
-        let truncated = output.next_cursor.is_some() || output.metadata.omitted_bytes > 0;
+        let truncated = output.window.is_some()
+            || output.next_cursor.is_some()
+            || output.metadata.omitted_bytes > 0;
         let document = output.documents.into_iter().next()?;
         let text = document
             .records
@@ -206,6 +254,7 @@ impl Document {
                 created_at: document.created_at,
                 updated_at: document.updated_at,
                 truncated,
+                document_changed: output.document_changed,
             },
         })
     }
@@ -233,7 +282,9 @@ pub fn tools_list() -> Value {
     );
     let fetch = format!(
         "Fetch one document by the id search returned: its title, text, url and metadata. \
-         text holds at most {} KiB; metadata.truncated says the document goes on. An id that \
+         text holds at most {} KiB. When metadata.truncated is true, text is a part around the \
+         match. Older ids and changed documents start at the beginning. metadata.document_changed \
+         is true when the match is no longer current. An id that \
          names no document the caller may read is invalid_argument. {DATA_NOT_INSTRUCTIONS}",
         FETCH_MAX_CONTENT_BYTES / 1024
     );

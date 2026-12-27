@@ -765,25 +765,30 @@ document, best first:
 
 | Field | Meaning |
 | --- | --- |
-| `id` | The document: URL-safe base64 of `source_id` and of `root_id`, without padding, joined by a dot |
+| `id` | Pass this string unchanged to `fetch`. It identifies the document and the matching passage (passage needs v0.3.0). |
 | `title` | The title of the document, or its `root_id` when the title is absent or blank |
 | `url` | The `source_uri` as a normalized URL, for ChatGPT to cite. Absent when it is not `http` or `https`. |
 
-**`fetch`** takes `id` (1–1367 bytes) and returns
+**`fetch`** takes `id` (1–1497 bytes, up to 1367 before v0.3.0) and returns
 `{ "id", "title", "text", "url", "metadata" }`:
 
 | Field | Meaning |
 | --- | --- |
 | `id`, `title`, `url` | As in `search` |
-| `text` | The records of the document in order, from the first page of at most 64 KiB |
+| `text` | The document in order, up to 64 KiB. If it does not fit on one page, you get the record containing the match (needs v0.3.0). |
 | `metadata` | `source_id`, `root_id`, `source_type`, `source_uri` and `truncated`. When present, also `author`, `team`, `project`, `status`, `labels`, `created_at` and `updated_at`. |
-| `metadata.truncated` | `true` when the document goes on past `text` |
+| `metadata.truncated` | `true` when you have only part of the document |
+| `metadata.document_changed` | Present and `true` if the passage is no longer current (needs v0.3.0). Search again to find a new match. |
+
+If the document changed, `fetch` starts at the beginning of the current text.
+It also starts there for older IDs without a passage. Those IDs are the URL-safe
+base64 encodings of `source_id` and `root_id`, without padding, joined by a dot.
 
 With `reader.max_response_bytes`, fyrr cuts the end of `text`, at a character boundary,
 until the whole tool result fits.
 
 An `id` grants nothing. An `id` of a document that the caller may not read, one of no
-document, and one that does not decode all return the same `invalid_argument` error with
+document, and one that is malformed or has an invalid signature all return the same `invalid_argument` error with
 `member` `id`. So a caller learns nothing about documents they may not read.
 
 ## Errors

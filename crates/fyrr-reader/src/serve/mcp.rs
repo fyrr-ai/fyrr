@@ -58,8 +58,13 @@ impl ToolCall {
             return Self::parse(name, args);
         }
         let call = match name {
-            "search" => Self::Search(Box::new(QueryRequest::from(chatgpt::search_input(args)?))),
-            "fetch" => Self::Fetch(chatgpt::fetch_input(args)?),
+            "search" => {
+                Self::ChatgptSearch(Box::new(QueryRequest::from(chatgpt::search_input(args)?)))
+            }
+            "fetch" => match chatgpt::fetch_input(args)? {
+                (input, Some(place)) => Self::ChatgptFetch(input, Box::new(place)),
+                (input, None) => Self::Fetch(input),
+            },
             _ => return Err(Refused::default()),
         };
         call.validated()
@@ -303,6 +308,10 @@ impl ServerHandler for McpService {
             0
         };
         let tool = call.name();
+        let id = match &call {
+            ToolCall::ChatgptFetch(_, place) => Some(place.id()),
+            _ => None,
+        };
         let access = subject.map_or(RequestAccess::Stdio, RequestAccess::Authenticated);
         // MCP returns tool errors inside HTTP 200, even after a worker built an answer.
         let failed = |code: &ReaderError| {
@@ -325,7 +334,7 @@ impl ServerHandler for McpService {
                     .await
                     .inspect_err(failed);
                 if format == fyrr_core::config::McpFormat::Chatgpt {
-                    let result = chatgpt::tool_result(tool, answer, self.max_response_bytes);
+                    let result = chatgpt::tool_result(tool, answer, id, self.max_response_bytes);
                     // ChatGPT refuses an empty fetch as an unknown id.
                     if tool == "fetch" && result.is_error == Some(true) {
                         let mut outcome = crate::sync::lock(&admitted.claims.outcome);

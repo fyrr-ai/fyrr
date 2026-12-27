@@ -1970,7 +1970,8 @@ fn chatgpt_tools_ids_and_results() {
         let id = document_id(source, root);
         assert!(id.len() <= MAX_DOCUMENT_ID_BYTES, "{id}");
         assert_eq!(document_key(&id), Some((source.into(), root.into())));
-        let input = chatgpt::fetch_input(json!({ "id": id })).unwrap();
+        let (input, place) = chatgpt::fetch_input(json!({ "id": id })).unwrap();
+        assert_eq!(place, None);
         assert_eq!(input.source_id.as_deref(), Some(source));
         assert_eq!(input.root_id.as_deref(), Some(root));
         assert!(input.validate().is_ok());
@@ -2018,6 +2019,8 @@ fn chatgpt_tools_ids_and_results() {
     .unwrap();
     let hit = output.hits[0].clone();
     output.hits.clear();
+    let results_for =
+        |output: &SearchOutput| SearchResults::of(output, |_| Ok::<_, ()>("a".repeat(64))).unwrap();
     for (title, uri, want_title, want_url) in [
         (
             Some("Costs"),
@@ -2041,21 +2044,28 @@ fn chatgpt_tools_ids_and_results() {
             title: title.map(str::to_owned),
             source_uri: uri.into(),
             root_id: "r".into(),
+            revision: "b".repeat(64),
             ..hit.clone()
         });
-        let results = SearchResults::from(&output);
+        let results = results_for(&output);
         let last = results.results.last().unwrap();
         assert_eq!(last.title, want_title, "{uri}");
         assert_eq!(last.url.as_deref(), want_url, "{uri}");
-        assert_eq!(last.id, document_id(&hit.source_id, "r"));
+        let (input, place) = chatgpt::fetch_input(json!({"id": last.id})).unwrap();
+        assert_eq!(input.root_id.as_deref(), Some("r"));
+        let place = place.unwrap();
+        assert_eq!(place.revision(), "b".repeat(64));
+        assert_eq!(place.id(), last.id);
     }
-    let results = serde_json::to_value(SearchResults::from(&output)).unwrap();
+    let results = serde_json::to_value(results_for(&output)).unwrap();
     assert!(schema("search").is_valid(&results), "{results}");
 
     // A document's records are one text; a page that goes on is truncated.
     let mut fetched: FetchOutput =
         serde_json::from_value(common::read_json("fixtures/mcp/examples/fetch-output.json"))
             .unwrap();
+    assert!(Document::of(fetched.clone()).unwrap().metadata.truncated);
+    fetched.window = None;
     let mut second = fetched.documents[0].records[0].clone();
     second.text = "Žluťoučký kůň 😀".into();
     fetched.documents[0].records.push(second);

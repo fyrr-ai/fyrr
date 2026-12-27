@@ -254,6 +254,8 @@ impl PublicationResources {
 /// a filter or permits for an in-flight request.
 #[derive(Debug, Default)]
 pub(crate) struct RequestState {
+    pub(crate) chatgpt_search: bool,
+    pub(crate) chatgpt_place: Option<String>,
     pub(crate) public: bool,
     pub(crate) admission_build_us: u64,
     /// Nonempty rankings before deduplication or fusion. Listings and empty

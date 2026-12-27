@@ -64,7 +64,7 @@ async fn unknown_credentials(reader: &Reader, bearers: &[String]) -> Vec<String>
 /// What an operator does after publishing: `POST /admin/refresh` makes the
 /// reader read the serving head and apply the identity in it. The route allows
 /// one refresh every five seconds.
-async fn refresh(reader: &Reader) {
+pub(super) async fn refresh(reader: &Reader) {
     wait_until_async(
         "a refresh is not rate limited",
         Duration::from_secs(30),

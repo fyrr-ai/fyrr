@@ -280,6 +280,7 @@ parallel = [{ ... }, { ... }]  # sent at once; answers in order
 `$VAR` expands from the scenario's environment or a previous HTTP response.
 On a single synchronous request, `save` takes string fields from JSON
 before normalization for use in later paths, headers and bodies on the same side of the comparison.
+An array index starts at zero, as in `result.structuredContent.results.0.id`.
 `{ "$vector" = n }` (or
 `[n, dimensions]`) is the vector the Rust tests' `vector(n, 1024)` makes; `{host}`
 in a raw request is the server's address. A step with `embeddings = "hold"` holds

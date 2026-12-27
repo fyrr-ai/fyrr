@@ -181,5 +181,26 @@ pub(crate) use filters::ContainsScan;
 pub(crate) use filters::ContainsScans;
 mod page;
 
+/// The stored record digest already binds the source, root, record and text.
+/// Include the document revision so an edit elsewhere invalidates the place.
+pub(crate) fn match_revision(metadata: &str) -> Result<String> {
+    #[derive(Deserialize)]
+    struct State {
+        revision: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Record {
+        _fyrr: Option<State>,
+        _fyrr_record_revision: String,
+    }
+    let record: Record = serde_json::from_str(metadata).map_err(|_| PublicationRowsInvalid)?;
+    let document = record._fyrr.and_then(|state| state.revision);
+    let digest = fyrr_core::limits::digest_json(
+        &(document, record._fyrr_record_revision),
+        fyrr_core::limits::Json::Compact,
+    );
+    Ok(digest[7..].to_owned())
+}
+
 #[cfg(test)]
 mod cursor_tests;

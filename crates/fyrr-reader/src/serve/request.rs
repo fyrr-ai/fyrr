@@ -9,6 +9,8 @@ pub(crate) enum ToolCall {
     /// `query` route.
     Search(Box<QueryRequest>),
     Fetch(FetchInput),
+    ChatgptSearch(Box<QueryRequest>),
+    ChatgptFetch(FetchInput, Box<fyrr_core::mcp::chatgpt::Place>),
     ListFilters(ListFiltersInput),
     Aggregate(Box<AggregateInput>),
     /// `POST /v1/namespaces/{namespace}/recall`: no MCP tool, so `parse` never
@@ -22,8 +24,8 @@ impl ToolCall {
     /// The call, when its arguments are valid.
     pub(crate) fn validated(self) -> Result<Self, Refused> {
         match &self {
-            Self::Search(args) => args.validate(),
-            Self::Fetch(args) => args.validate(),
+            Self::Search(args) | Self::ChatgptSearch(args) => args.validate(),
+            Self::Fetch(args) | Self::ChatgptFetch(args, _) => args.validate(),
             Self::ListFilters(args) => args.validate(),
             Self::Aggregate(args) => args.validate(),
             Self::Recall(args) => args.validate(),
@@ -34,8 +36,8 @@ impl ToolCall {
     /// The fixed name of the tool or route, for the operator's log.
     pub(crate) const fn name(&self) -> &'static str {
         match self {
-            Self::Search(_) => "search",
-            Self::Fetch(_) => "fetch",
+            Self::Search(_) | Self::ChatgptSearch(_) => "search",
+            Self::Fetch(_) | Self::ChatgptFetch(..) => "fetch",
             Self::ListFilters(_) => "list_filters",
             Self::Aggregate(_) => "aggregate",
             Self::Recall(_) => "recall",
@@ -44,8 +46,8 @@ impl ToolCall {
     }
     pub(crate) fn deadline_ms(&self) -> u32 {
         match self {
-            Self::Search(args) => args.search.deadline_ms,
-            Self::Fetch(args) => args.deadline_ms,
+            Self::Search(args) | Self::ChatgptSearch(args) => args.search.deadline_ms,
+            Self::Fetch(args) | Self::ChatgptFetch(args, _) => args.deadline_ms,
             Self::ListFilters(args) => args.deadline_ms,
             Self::Aggregate(args) => args.deadline_ms,
             Self::Recall(args) => args.deadline_ms,
@@ -189,8 +191,8 @@ impl Job {
         let needs_mask = match &self.request {
             ToolCall::Report => return Ok(()),
             ToolCall::Aggregate(_) | ToolCall::ListFilters(_) => false,
-            ToolCall::Search(args) => !args.is_listing(),
-            ToolCall::Fetch(_) | ToolCall::Recall(_) => true,
+            ToolCall::Search(args) | ToolCall::ChatgptSearch(args) => !args.is_listing(),
+            ToolCall::Fetch(_) | ToolCall::ChatgptFetch(..) | ToolCall::Recall(_) => true,
         };
         let granted = reader.head.clone();
         let bound = bounded(&self.timing, reader.bind_subject(subject, needs_mask)).await;
@@ -221,6 +223,7 @@ pub(super) async fn execute(
     found: Option<(fyrr_core::mcp::SearchOutput, Duration)>,
 ) -> PreparedReader {
     let request = &job.request;
+    reader.current.chatgpt_search = matches!(request, ToolCall::ChatgptSearch(_));
     let timing = &job.timing;
     let authorization_build_us = reader.current.admission_build_us;
     let waited = (found.as_ref()).map_or_else(|| timing.arrived.elapsed(), |found| found.1);
@@ -244,11 +247,21 @@ pub(super) async fn execute(
             #[cfg(test)]
             reader.test_hooks.native_work.wait_once().await;
             match request {
-                ToolCall::Search(args) => reader
+                ToolCall::Search(args) | ToolCall::ChatgptSearch(args) => reader
                     .search_input(args, Some(timing.deadline.into_std()))
                     .await
                     .map(|output| Answer::Search(Box::new(output))),
-                ToolCall::Fetch(args) => {
+                ToolCall::Fetch(args) | ToolCall::ChatgptFetch(args, _) => {
+                    if let ToolCall::ChatgptFetch(_, place) = request {
+                        fyrr_storage::verify_hash(
+                            &reader.namespace.config,
+                            "chatgpt",
+                            &place.payload,
+                            &place.signature,
+                        )
+                        .map_err(|_| InvalidArgument)?;
+                        reader.current.chatgpt_place = Some(place.revision().to_owned());
+                    }
                     let output = reader.fetch(args).await?;
                     *crate::sync::lock(&job.response_claims.outcome) = if output.document_changed {
                         ToolOutcome::Incomplete
@@ -366,6 +379,15 @@ pub(super) async fn execute(
         }
         Reply::Mcp(tx, id_bytes) => {
             let structured = result.and_then(|answer| match answer {
+                Answer::Search(output) if reader.current.chatgpt_search => {
+                    let signer = fyrr_storage::Hasher::new(&reader.namespace.config);
+                    let results = fyrr_core::mcp::chatgpt::SearchResults::of(&output, |payload| {
+                        signer
+                            .principal("chatgpt", payload)
+                            .map(|tag| tag[8..].to_owned())
+                    })?;
+                    value(results)
+                }
                 Answer::Search(output) => value(output),
                 Answer::Aggregate(output, mut bytes) => {
                     bytes.reserve_mcp(&output, id_bytes)?;
