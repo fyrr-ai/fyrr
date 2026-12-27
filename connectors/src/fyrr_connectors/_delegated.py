@@ -192,7 +192,7 @@ class FileProfiles(DelegatedSnapshot[SettingsT, ScopeT]):
                             continue
                         # A shared failure must still stop the pass.
                         change = (
-                            self._document_change(doc)
+                            self._document_change(doc, published=grants[root].revision)
                             if root in self._verified
                             else self._retry_revision(doc)
                         )

@@ -92,8 +92,8 @@ class AttachmentSnapshot(DelegatedSnapshot[SettingsT, ScopeT]):
                     grants[root] = replace(grant, readers=readers)
         return current
 
-    def _document_change(self, doc, *, legacy=False):
-        row = super()._document_change(doc, legacy=legacy)
+    def _document_change(self, doc, **kwargs):
+        row = super()._document_change(doc, **kwargs)
         if not isinstance(doc, MailDocument) or not doc.attach or row.sections[0].text == "\0":
             return row
         limits = self.context.limits

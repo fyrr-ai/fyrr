@@ -24,6 +24,8 @@ def _parts(kind: str, data: bytes, limit: int) -> Iterator[tuple[int | str | Non
     from .google_drive.export import _archive, clean, presentation, spreadsheet
 
     if kind == "docx":
+        import zipfile
+        import zlib
         from xml.etree.ElementTree import ParseError
 
         from defusedxml.ElementTree import fromstring  # type: ignore[import-untyped]
@@ -39,7 +41,16 @@ def _parts(kind: str, data: bytes, limit: int) -> Iterator[tuple[int | str | Non
             if "word/styles.xml" in archive.namelist():
                 try:
                     sheet = fromstring(archive.read("word/styles.xml"), forbid_dtd=True)
-                except (ParseError, LookupError, ValueError):
+                except (
+                    ParseError,
+                    LookupError,
+                    ValueError,
+                    zipfile.BadZipFile,
+                    EOFError,
+                    OSError,
+                    zlib.error,
+                    RuntimeError,
+                ):
                     # Optional styles, including a rejected DTD, cannot hide the main story.
                     pass
                 else:

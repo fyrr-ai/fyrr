@@ -127,14 +127,24 @@ def file_sections(
     *,
     title: str | None = None,
     reserve: int = 0,
+    published: bool = False,
 ) -> list[Section]:
     """Empty text removes a document. Rejected or timed-out files go to quarantine."""
     quarantine = [Section(text="\0")]
     parts = _parse(name, data, limit)
     prefix = f"{title}\n\n".encode(errors="replace").decode() if title else ""
+    if published and parts:
+        # A full read or permission retry can prove a pre-label revision.
+        # New Word layouts may also fit when the old paragraph separators did not.
+        flat = prefix + "\n\n".join(text for _, text in parts)
+        if len(flat.encode()) <= limit and "\0" not in flat:
+            return [Section(text=flat)]
     sections = []
     try:
         for index, (marker, text) in enumerate(parts):
+            if title is None and not isinstance(marker, int) and not text.lstrip("\ufeff").strip():
+                # Keep the optional local filename reservation for the first real section.
+                continue
             for section in _records(marker, text, index, prefix, reserve):
                 limit -= len(section.text.encode())
                 if limit < 0 or "\0" in section.text:

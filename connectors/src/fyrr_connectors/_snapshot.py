@@ -172,7 +172,12 @@ class File(_Entry):
         return hashlib.sha256((digest + self.version).encode()).hexdigest()
 
     def render(
-        self, readers: tuple[str, ...], limits: Limits, *, legacy: bool = False
+        self,
+        readers: tuple[str, ...],
+        limits: Limits,
+        *,
+        legacy: bool = False,
+        published: str | None = None,
     ) -> Upsert | None:
         from .local_files import _CONTROLS, _subtitles
 
@@ -183,11 +188,14 @@ class File(_Entry):
         if data is None:
             text = "\0"
         elif name.endswith(FORMATS):
+            revision = self.revision(data, readers, limits)
             try:
                 sections = (
                     [Section(text=file_text(self.title, data, limit))]
                     if legacy
-                    else file_sections(self.title, data, limit, title=self.title)
+                    else file_sections(
+                        self.title, data, limit, title=self.title, published=revision == published
+                    )
                 )
             except (ValueError, OSError) as error:
                 raise RuntimeError("document_worker_failed") from error
@@ -197,7 +205,7 @@ class File(_Entry):
             if not legacy and text != "\0":
                 return Upsert(
                     root_id=self.root_id,
-                    source_revision=self.revision(data, readers, limits),
+                    source_revision=revision,
                     metadata=self._metadata(),
                     sections=sections,
                     readers=readers,
@@ -363,14 +371,22 @@ class Snapshot(Connector[SettingsT, ScopeT]):
         return doc.matches(known.get(doc.root_id, ""), self._fixed_readers, self.context.limits)
 
     @overload
-    def _document_change(self, doc: Document, *, legacy: bool = False) -> Upsert: ...
+    def _document_change(
+        self, doc: Document, *, legacy: bool = False, published: str | None = None
+    ) -> Upsert: ...
 
     @overload
-    def _document_change(self, doc: File, *, legacy: bool = False) -> Upsert | None: ...
+    def _document_change(
+        self, doc: File, *, legacy: bool = False, published: str | None = None
+    ) -> Upsert | None: ...
 
-    def _document_change(self, doc: Document | File, *, legacy: bool = False) -> Upsert | None:
+    def _document_change(
+        self, doc: Document | File, *, legacy: bool = False, published: str | None = None
+    ) -> Upsert | None:
         if isinstance(doc, File):
-            change = doc.render(self._fixed_readers, self.context.limits, legacy=legacy)
+            change = doc.render(
+                self._fixed_readers, self.context.limits, legacy=legacy, published=published
+            )
             if change is None:
                 if self._listing_blanks is not None:
                     self._listing_blanks.add(doc.root_id)
@@ -432,7 +448,7 @@ class Snapshot(Connector[SettingsT, ScopeT]):
             if doc.size == 0 and doc.root_id not in known and doc.title.lower().endswith(TEXT):
                 seen.remove(doc.root_id)
                 return None
-        change = self._document_change(doc)
+        change = self._document_change(doc, published=known.get(doc.root_id))
         if change is None:
             seen.remove(doc.root_id)
         elif known.get(doc.root_id) != change.source_revision:
@@ -560,7 +576,7 @@ class SyncedSnapshot(Snapshot[SettingsT, ScopeT]):
         assert isinstance(self, FileScan)
         errors: tuple[type[Exception], ...] = (ValueError, *self._item_errors)
         try:
-            return self._document_change(doc)
+            return self._document_change(doc, published=self._known.get(doc.root_id))
         except errors as error:
             # Only a per-file failure can leave the rest of the scan intact.
             if getattr(error, "transient", False) or (

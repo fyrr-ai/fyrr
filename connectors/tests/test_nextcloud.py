@@ -437,6 +437,55 @@ def test_documents(dav, monkeypatch):
     assert next(scan.permissions(None)).documents[0].readers == ("usr:profile:docs:bob",)
 
 
+@pytest.mark.parametrize("suffix", ["pdf", "docx"])
+def test_full_read_of_published_document_near_limit(dav, monkeypatch, suffix):
+    _, calls, listing, download, settings, _ = dav
+    # The published text and filename fit in 64 KiB, but repeated labels do not.
+    data = pdf("x" * 65_510) if suffix == "pdf" else word("", ("Chapter", "x" * 65_501))
+    data += b"\n"
+    entry = response(BASE + "manual." + suffix, 2)
+    listing["entries"] = response(BASE, 1, (1, 0)) + entry.replace(
+        f"<oc:size>{len(BODY)}", f"<oc:size>{len(data)}"
+    )
+    download["body"] = data
+    monkeypatch.setenv("FYRR_TEST_BOB", "reader")
+    settings["profiles"] = [
+        {"user_id": "bob", "username": "bob", "app_password": {"env": "FYRR_TEST_BOB"}}
+    ]
+    source = dict(
+        source_id="docs",
+        provider="nextcloud",
+        permissions="sync",
+        settings=settings,
+        scope={"folder": FOLDER, "include_documents": True},
+        limits={**asdict(testkit.DEFAULT_LIMITS), "document_max_bytes": 65_536},
+        full=True,
+    )
+    old = runtime.open_connector(source)
+    [doc] = old.documents()
+    revision = doc.revision(data, (), old.context.limits)
+
+    def indexed(*cursors):
+        pages = iter([[(doc.root_id, revision)]])
+        return runtime.open_connector(
+            dict(source, related_cursors=cursors), revision_view=(None, lambda: next(pages, []))
+        )
+
+    calls.clear()
+    assert not list(indexed().content(None))
+    assert [tag for _, tag, _ in calls] == ["1", ETAG]
+    retry = "pending:" + revision.partition(":")[2]
+    for cursor in (retry, "verify-all-files"):
+        [grant] = next(indexed(cursor).permissions(None)).documents
+        assert grant.readers == ("usr:profile:docs:bob",)
+        assert grant.permission_revision.startswith(f"fyrr:proof:v1:{revision}:")
+    # Same size and ETag, different bytes. The replacement needs the new layout.
+    download["body"] = data[:-1] + b" "
+    [row] = next(indexed().content(None)).changes.to_pylist()
+    assert row["source_revision"].startswith("invalid:")
+    assert not next(indexed(retry).permissions(None)).documents[0].readers
+
+
 def test_shared_file_at_reader_path(dav, monkeypatch):
     _, calls, listing, download, settings, views = dav
     profiles = []

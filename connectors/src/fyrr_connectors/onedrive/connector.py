@@ -326,7 +326,7 @@ class GraphFiles(
             return None
         retry = False
         try:
-            change = self._document_change(doc)
+            change = self._document_change(doc, published=prior)
         except ValueError as error:
             if not isinstance(doc, File) or not _item_failure(error):
                 raise

@@ -1255,6 +1255,12 @@ def test_document_locations_survive_record_boundaries_and_upgrades(tmp_path) -> 
     [replacement] = writer.sync([tmp_path], include_documents=True)
     assert replacement["op"] == "upsert"
     assert replacement["sections"][-1]["text"] == "Revenue\n\nStill searchable"
+    docx.write_bytes(word("\ufeff", ("Revenue", "a" * 17_000)))
+    [named] = Writer().sync([tmp_path], include=["*.DOCX"], include_documents=True, metadata=True)
+    first, second = named["sections"]
+    assert first["text"].startswith("Příručka\n\nRevenue\n\n")
+    assert len(first["text"].encode()) == 16_384
+    assert second["text"].startswith("Revenue\n\n")
     docx.write_bytes(word("\ufeff  "))
     [empty] = writer.sync([tmp_path], include_documents=True)
     assert empty["op"] == "delete"
@@ -1272,7 +1278,7 @@ def test_document_locations_survive_record_boundaries_and_upgrades(tmp_path) -> 
     )
 
 
-@pytest.mark.parametrize("sheet", ["inherit", "malformed", "dtd"])
+@pytest.mark.parametrize("sheet", ["inherit", "malformed", "dtd", "bad_crc"])
 def test_docx_heading_styles(tmp_path, sheet) -> None:
     from documents import word_xml
 
@@ -1294,6 +1300,13 @@ def test_docx_heading_styles(tmp_path, sheet) -> None:
         "<broken>" if sheet == "malformed" else styles,
         doctype="<!DOCTYPE w:styles>" if sheet == "dtd" else "",
     )
+    if sheet == "bad_crc":
+        from io import BytesIO
+        from zipfile import ZipFile
+
+        with ZipFile(BytesIO(doc)) as archive:
+            crc = archive.getinfo("word/styles.xml").CRC.to_bytes(4, "little")
+        doc = doc.replace(crc, bytes(4))
     (tmp_path / "Template.docx").write_bytes(doc)
     [change] = Writer().sync([tmp_path], include_documents=True)
     sections = change["sections"]

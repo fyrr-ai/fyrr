@@ -799,7 +799,6 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                     # Leave room for the optional name that hand() adds after checking budgets.
                     reserve = len(title.encode()) + 2 if title else 0
                     parsed = file_sections(path.name, data, limit, reserve=reserve)
-                    parsed = [s for s in parsed if s.text.lstrip("\ufeff").strip()]
                     text = parsed[0].text if parsed else ""
                 else:
                     try:

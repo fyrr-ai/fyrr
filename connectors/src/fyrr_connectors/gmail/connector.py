@@ -265,8 +265,8 @@ class Gmail(AttachmentSnapshot[Settings, Scope]):
             delegate._known = self._known
         return delegate
 
-    def _document_change(self, doc, *, legacy=False):
-        row = super()._document_change(doc, legacy=legacy)
+    def _document_change(self, doc, **kwargs):
+        row = super()._document_change(doc, **kwargs)
         # A detached or replaced file can also make a reader's only proof
         # disappear between passes, even if both downloads succeeded.
         if (
