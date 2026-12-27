@@ -921,6 +921,37 @@ scope.team_id = "c5016ea0-d0a7-42db-aa67-463aea143149"
         ] {
             check_app("dropbox", "folder_path='/Docs'", login, error);
         }
+        let zoom = "app = {account_id='account', client_id='client', client_secret={env='KEY'}}";
+        for (login, error) in [
+            ("", choice),
+            (&format!("{zoom}\n{token}"), choice),
+            (
+                &format!("{zoom}\napi_endpoint='https://other.example'"),
+                "settings.api_endpoint: use the default Zoom endpoint with app",
+            ),
+            (&zoom.replace("account_id='account', ", ""), "settings.app"),
+            (
+                &zoom.replace("'account'", "'bad id'"),
+                "settings.app.account_id",
+            ),
+            (
+                &zoom.replace("'client'", "'bad:id'"),
+                "settings.app.client_id",
+            ),
+            (
+                &zoom.replace("{env='KEY'}", "'inline'"),
+                "settings.app.client_secret",
+            ),
+            (zoom, ""),
+            (token, ""),
+        ] {
+            check_app(
+                "zoom",
+                "host_id='host1'\nscope.from_date='2026-03-01'\nscope.to_date='2026-03-10'",
+                login,
+                error,
+            );
+        }
         let graph = r#"type = "onedrive"
 [sources.settings.app]
 tenant_id = "11111111-1111-4111-8111-111111111111"

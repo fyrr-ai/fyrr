@@ -1,0 +1,83 @@
+# Count recording pages and transcript downloads before and after replacing a reader token.
+storage = ["local"]
+
+[fixture]
+documents = 0
+publish = false
+env = { FYRR_ZOOM_TOKEN = "synthetic" }
+
+[fixture.fake]
+script = "test_zoom.py"
+request_log = true
+source = """
+[writer.credentials]
+FYRR_ZOOM_ALICE = "zoom-alice"
+
+[[sources]]
+id = "docs"
+type = "zoom"
+permissions = "sync"
+[sources.intervals]
+permissions = "5m"
+members = "5m"
+[sources.settings]
+api_endpoint = "{endpoint}"
+access_token = { env = "FYRR_ZOOM_TOKEN" }
+[[sources.settings.profiles]]
+user_id = "alice"
+access_token = { env = "FYRR_ZOOM_ALICE" }
+[sources.scope]
+host_id = "host1"
+from_date = "2026-03-01"
+to_date = "2026-03-10"
+"""
+
+[[step]]
+name = "store the old personal token"
+env = { FYRR_ZOOM_ALICE = "expired" }
+run = ["writer", "credential", "--name", "zoom-alice", "--from-env", "FYRR_ZOOM_ALICE"]
+want = 0
+
+[[step]]
+name = "read a transcript"
+run = ["writer", "sync", "docs", "--kind", "content"]
+want = 0
+
+[[step]]
+name = "publish the transcript"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "check access with the expired personal token"
+run = ["writer", "sync", "docs", "--kind", "permissions"]
+want = 0
+
+[[step]]
+name = "publish the check without Alice"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "replace the personal token"
+env = { FYRR_ZOOM_ALICE = "alice" }
+run = ["writer", "credential", "--name", "zoom-alice", "--from-env", "FYRR_ZOOM_ALICE"]
+want = 0
+
+[[step]]
+name = "verify access to the transcript"
+run = ["writer", "sync", "docs", "--kind", "content", "--kind", "permissions"]
+want = 0
+
+[[step]]
+name = "publish access"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "reconcile unchanged recordings"
+run = ["writer", "sync", "docs", "--kind", "reconcile"]
+want = 0

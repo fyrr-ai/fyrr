@@ -11,7 +11,15 @@ from .config import ORIGIN, Secret
 class OAuthToken:
     """Renew a bearer in memory from a reusable grant on a fixed token endpoint."""
 
-    def __init__(self, provider: str, url: str, **fields: str | Secret):
+    def __init__(
+        self,
+        provider: str,
+        url: str,
+        *,
+        basic: tuple[str, Secret] | None = None,
+        **fields: str | Secret,
+    ):
+        self.basic = basic
         self.provider = provider
         self.url = url
         self.fields = fields
@@ -29,7 +37,10 @@ class OAuthToken:
         }
         # Never send API headers, cookies or .netrc credentials to the token endpoint.
         with _http.session() as login:
-            login.auth = lambda request: request
+            if self.basic:
+                login.auth = (self.basic[0], self.basic[1].reveal())
+            else:
+                login.auth = lambda request: request
             with _http.response(login, "POST", self.url, data=form) as response:
                 if response.status_code in (400, 401):
                     raise _http.ApiError(f"{self.provider}_token_refused", status=401)
@@ -87,13 +98,19 @@ class _Client:
 
     def response(self, method, path, retry, *, download=False, **kwargs):
         origin = self.content_origin if download else self.origin
+        if not path.startswith("/"):
+            raise ValueError("invalid_page")
+        return self.trusted_response(method, origin + path, retry, **kwargs)
+
+    def trusted_response(self, method, url, retry, **kwargs):
+        """The caller must validate the URL before sending credentials to it."""
         refresh = False
         while True:
             self.pages += 1
-            if self.pages > _http.MAX_PAGES or not path.startswith("/"):
+            if self.pages > _http.MAX_PAGES:
                 raise ValueError("invalid_page")
             token = self.token(refresh) if self.token else None
-            response = _http.response(self.session, method, origin + path, token, **kwargs)
+            response = _http.response(self.session, method, url, token, **kwargs)
             if response.status_code != 401 or not self.token or retry.refreshed:
                 return response
             response.close()

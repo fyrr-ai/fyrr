@@ -1,5 +1,9 @@
 """Cloud recording scans through the installed Zoom provider and a loopback API."""
 
+import json
+import sys
+from base64 import b64encode
+from contextlib import contextmanager
 from dataclasses import asdict
 from itertools import product
 from typing import Any
@@ -8,7 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from fake_http import JsonHandler, Serving, WorldAdapter
 
-from fyrr_connectors import _http, runtime, testkit
+from fyrr_connectors import _http, _snapshot_http, host, runtime, testkit
 from fyrr_connectors.config import ConfigError
 from fyrr_connectors.zoom.config import Scope
 
@@ -20,9 +24,8 @@ BODY = (
 NEXT = "opaque+/="
 
 
-@pytest.fixture
-def zoom(monkeypatch):
-    monkeypatch.setenv("FYRR_ZOOM_TOKEN", "synthetic")
+@contextmanager
+def _serve():
     file = {
         "id": "file1",
         "meeting_id": "/abc+==",
@@ -62,11 +65,19 @@ def zoom(monkeypatch):
     calls = []
 
     class Handler(JsonHandler):
+        def do_POST(self):
+            if self.path == "/fake/request_log":
+                result = {"total": len(calls), "personal": calls.count("Bearer alice")}
+                calls.clear()
+                return self.send_json(200, {"result": result})
+            self.send_json(404, {})
+
         def do_GET(self):
             auth = self.headers.get("Authorization")
             calls.append(auth)
             if auth not in views:
-                return self.send_json(401, {})
+                status = {"Bearer denied-marker": 403, "Bearer limited-marker": 429}
+                return self.send_json(status.get(auth, 401), {"error": "response-marker"})
             start, end, response = views[auth]
             url = urlsplit(self.path)
             if url.path == "/v2/users/host1/recordings":
@@ -87,6 +98,13 @@ def zoom(monkeypatch):
     with Serving(Handler) as server:
         file["download_url"] = server.endpoint + "/rec/download/opaque.token"
 
+        yield server, first, last, meeting, file, download, views, calls
+
+
+@pytest.fixture
+def zoom(monkeypatch):
+    monkeypatch.setenv("FYRR_ZOOM_TOKEN", "synthetic")
+    with _serve() as (server, first, last, meeting, file, download, views, calls):
         settings = {"api_endpoint": server.endpoint, "access_token": {"env": "FYRR_ZOOM_TOKEN"}}
 
         def run(kind="reconcile"):
@@ -126,6 +144,166 @@ def test_transcript_snapshot(zoom):
     first.update(total_records=0, page_count=0, meetings=[], next_page_token="")
     empty = run().documents[-1]["body"]
     assert empty["complete"] and empty["root_ids"] == []
+
+
+def test_app_renewal(zoom, monkeypatch, caplog, capsys):
+    _, first, last, _, file, *_ = zoom
+    caplog.set_level("DEBUG")
+    secret = "marker-secret+&="
+    basic = "Basic " + b64encode(f"client:{secret}".encode()).decode()
+    monkeypatch.setenv("SECRET", secret)
+    monkeypatch.setenv("ALICE", "marker-alice")
+    monkeypatch.setenv("BOB", "marker-bob")
+    app = dict(account_id="account", client_id="client", client_secret={"env": "SECRET"})
+    profiles = [
+        {"user_id": user, "access_token": {"env": user.upper()}} for user in ("alice", "bob")
+    ]
+    source = dict(
+        provider="zoom",
+        source_id="eng",
+        permissions="sync",
+        settings={"app": app, "profiles": profiles},
+        scope=SCOPE,
+        limits=asdict(testkit.DEFAULT_LIMITS),
+    )
+    listing = "/v2/users/host1/recordings"
+    download = "/rec/download/opaque.token"
+    file["download_url"] = "https://us02web.zoom.us" + download
+    calls, issued = [], []
+    now = 0
+    login = api = 200
+    invalid = None
+    original = _http.session
+
+    def answer(request):
+        nonlocal now
+        auth = request.headers.get("Authorization")
+        if request.url == "https://zoom.us/oauth/token":
+            assert request.method == "POST"
+            assert auth == basic
+            assert "Cookie" not in request.headers
+            assert request.headers["Content-Type"] == "application/x-www-form-urlencoded"
+            assert parse_qs(request.body) == {
+                "grant_type": ["account_credentials"],
+                "account_id": ["account"],
+            }
+            if login != 200:
+                return login, {"error": secret}, {"Location": "https://other.example/leak"}
+            if invalid is not None:
+                return 200, invalid, {}
+            token = f"marker-issued-{len(issued)}"
+            issued.append("Bearer " + token)
+            return 200, {"access_token": token, "expires_in": 100}, {"Set-Cookie": "id=login"}
+        url = urlsplit(request.url)
+        assert request.method == "GET" and url.path in (listing, download)
+        assert url.netloc == ("api.zoom.us" if url.path == listing else "us02web.zoom.us")
+        assert "Cookie" not in request.headers
+        calls.append((url.path, auth))
+        if api != 200 and url.path == failure_path:
+            return api, {"error": auth}, {"Retry-After": "0"}
+        if (
+            auth == "Bearer marker-alice"
+            or len(issued) == 2
+            or (len(issued) == 3 and url.path == download)
+        ):
+            return 401, {"error": auth}, {}
+        if url.path == download:
+            return 200, BODY, {}
+        if len(issued) == 1:
+            now += 95
+        return 200, last if "next_page_token" in parse_qs(url.query) else first, {}
+
+    def session(headers=None):
+        opened = original(headers)
+        opened.mount("https://", WorldAdapter(answer))
+        return opened
+
+    monkeypatch.setattr(_http, "session", session)
+    monkeypatch.setattr(_snapshot_http, "monotonic", lambda: now)
+    monkeypatch.setattr(_http.time, "sleep", lambda wait: None)
+    monkeypatch.setattr("requests.sessions.get_netrc_auth", lambda url: ("user", "password"))
+    [batch] = runtime.open_connector(source).content(None)
+    [row] = batch.changes.to_pylist()
+    one, two, three, four = issued
+    assert calls == [
+        (listing, one),
+        (listing, two),
+        (listing, three),
+        (download, three),
+        (download, four),
+    ]
+    output = [row, batch.cursor]
+    calls.clear()
+    known = {row["root_id"]: row["source_revision"]}
+
+    def permissions():
+        pages = iter([list(known.items())])
+        scan = runtime.open_connector(
+            source, revision_view=(lambda roots: known, lambda: next(pages, []))
+        )
+        return next(scan.permissions(None)).documents
+
+    [grant] = permissions()
+    assert grant.readers == ("usr:profile:eng:bob",)
+    assert calls.count((listing, "Bearer marker-alice")) == 2
+    assert calls.count((download, "Bearer marker-bob")) == 2
+    assert len(issued) == 5
+    with monkeypatch.context() as patch:
+        patch.setenv("ALICE", secret)
+        with pytest.raises(ConfigError, match="dedicated token"):
+            permissions()
+        patch.setitem(profiles[0]["access_token"], "env", "SECRET")
+        with pytest.raises(ConfigError, match="dedicated token"):
+            runtime.open_connector(source)
+
+    for login, status, path, count, cause in [
+        (307, 200, listing, 0, "other"),
+        (400, 200, listing, 0, "credential_refused"),
+        (401, 200, listing, 0, "credential_refused"),
+        (403, 200, listing, 0, "permission_missing"),
+        (429, 200, listing, 0, "rate_limited"),
+        (500, 200, listing, 0, "other"),
+        (503, 200, listing, 0, "other"),
+        (200, 401, listing, 2, "credential_refused"),
+        (200, 401, download, 4, "credential_refused"),
+        (200, 403, listing, 1, "permission_missing"),
+        (200, 429, listing, 6, "rate_limited"),
+        (200, 500, listing, 6, "other"),
+        (200, 503, download, 8, "other"),
+    ]:
+        api, failure_path = status, path
+        calls.clear()
+        with pytest.raises((_http.ApiError, ValueError)) as failure:
+            next(runtime.open_connector(source).content(None))
+        report = host._failure(failure.value)
+        assert len(calls) == count and report["cause"] == cause
+        assert (report["code"] == "zoom_token_refused") == (login in (400, 401))
+        output.extend([str(failure.value), report])
+    login = api = 200
+    valid = {"access_token": "marker-issued", "expires_in": 100}
+    for body in (
+        b"marker-invalid",
+        b" " * (64 << 10) + json.dumps(valid).encode(),
+        [],
+        {"access_token": "marker-issued"},
+        {"expires_in": 100},
+        valid | {"error": secret},
+        valid | {"access_token": "bad token"},
+        *(valid | {"expires_in": n} for n in (False, True, 0, -1, 2**31, "1", 1.5)),
+    ):
+        invalid = body
+        with pytest.raises(ValueError, match=r"^zoom_token_invalid$") as failure:
+            next(runtime.open_connector(source).content(None))
+        output.extend([str(failure.value), host._failure(failure.value)])
+    for settings in (
+        {},
+        {"app": app, "access_token": {"env": "ALICE"}},
+        {"app": app, "api_endpoint": "https://other.test"},
+    ):
+        with pytest.raises(ConfigError):
+            runtime.open_connector(source | {"settings": settings})
+    output.extend([caplog.text, *capsys.readouterr()])
+    assert "marker-" not in str(output) and basic not in str(output)
 
 
 def test_invalid_snapshot(zoom):
@@ -366,3 +544,10 @@ def test_delegated_transcripts(zoom, monkeypatch):
     with pytest.raises(ConfigError, match="duplicate user ID"):
         scan()
     assert not calls
+
+
+if __name__ == "__main__":
+    with _serve() as (server, *_, views, calls):
+        views["Bearer alice"] = views["Bearer synthetic"]
+        print(json.dumps({"endpoint": server.endpoint}), flush=True)
+        sys.stdin.read()

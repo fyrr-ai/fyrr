@@ -611,6 +611,8 @@ zoom_file_invalid
 zoom_meeting_invalid
 zoom_page_invalid
 zoom_size_mismatch
+zoom_token_invalid
+zoom_token_refused
 zoom_vtt_invalid
 zulip_channel_invalid
 zulip_members_invalid

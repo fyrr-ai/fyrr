@@ -331,7 +331,7 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
             source.provider.as_str(),
             "sharepoint" | "onedrive" | "teams" | "outlook" | "outlook-calendar"
         );
-        if graph || matches!(source.provider.as_str(), "box" | "dropbox") {
+        if graph || matches!(source.provider.as_str(), "box" | "dropbox" | "zoom") {
             if source.provider == "teams" && sync && !source.scope.contains_key("channel_id") {
                 issues.push(Issue::error(
                     at("scope.channel_id"),
@@ -362,6 +362,7 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
                 let (default, name) = match source.provider.as_str() {
                     "box" => ("https://api.box.com", "Box"),
                     "dropbox" => ("https://api.dropboxapi.com", "Dropbox"),
+                    "zoom" => ("https://api.zoom.us", "Zoom"),
                     _ => ("https://graph.microsoft.com", "Graph"),
                 };
                 let mut check_endpoint = |field: &str, expected: &str| {

@@ -5,7 +5,8 @@
 > - **Reads** the audio transcripts of the cloud recordings of one Zoom host, within one month.
 > - **Leaves out** video, audio, chat, captions, summaries, AI Companion transcripts and files
 >   uploaded in the web portal.
-> - **Needs** the token of an account-level OAuth app.
+> - **Needs** an account-level OAuth token or a [Server-to-Server OAuth
+>   app](#renew-the-content-token) (needs v0.3.0).
 > - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
 > - **Tested** only against an imitation of the service, so start with test data
 >   ([what this means](README.md#all-connectors)).
@@ -22,6 +23,8 @@ for recordings. Use the connector only if you may keep searchable copies of tran
 2. Create an account-level OAuth app with the scope
    [`cloud_recording:read:list_user_recordings:admin`](https://developers.zoom.us/docs/api/meetings/#tag/cloud-recording/GET/users/{userId}/recordings).
    Put its access token into `FYRR_ZOOM_TOKEN` in the writer's environment.
+   For automatic renewal, [use a Server-to-Server OAuth app](#renew-the-content-token)
+   instead.
 3. Find the host's Zoom user ID, such as the `host_id` of a recording. An e-mail address
    or `me` does not work.
 4. Add the source, then [try it and publish it](README.md#add-a-source).
@@ -47,9 +50,41 @@ to_date = "2026-03-31"
 - **Choose a month that is over.** Zoom needs time to finish the transcripts.
 - With `fixed`, everybody in `readers` finds every transcript, also of recordings that have a
   passcode.
-- The connector does not renew the token: replace it before it expires.
+- Replace a pasted token before it expires. A custom `api_endpoint` requires a pasted token.
 
 The writer needs to reach `api.zoom.us`, `zoom.us` and `*.zoom.us`.
+
+## Renew the content token
+
+**Needs v0.3.0.** The writer can renew the token it uses to read recordings
+and transcripts during a scan. We tested this with a simulated service only.
+We have not tested renewal with a live Zoom account.
+
+1. [Create a Server-to-Server OAuth app](https://developers.zoom.us/docs/internal-apps/create/)
+   in the host's account. Add the
+   [`cloud_recording:read:list_user_recordings:admin` scope](https://developers.zoom.us/docs/internal-apps/oauth-scopes-granular/)
+   and activate the app. Make sure the app owner can download the recordings.
+2. Copy the account ID and client ID from the app. Put the client secret in
+   `FYRR_ZOOM_CLIENT_SECRET` on the writer.
+3. Replace the `[sources.settings]` block above with this one. Leave
+   `api_endpoint` at its default.
+
+```toml
+[sources.settings.app]
+account_id = "your-account-id"
+client_id = "your-client-id"
+client_secret = { env = "FYRR_ZOOM_CLIENT_SECRET" }
+```
+
+With [Zoom Server-to-Server OAuth](https://developers.zoom.us/docs/internal-apps/s2s-oauth/),
+the writer gets a new token from `https://zoom.us/oauth/token` before expiry.
+It keeps the token in memory. If Zoom returns 401 on a recording list or
+transcript download, the writer renews once and retries that request.
+
+Run `fyrr writer status --sources` after a failure. The table and `--json`
+show `zoom_token_refused` when Zoom refuses the login. Check the account ID,
+client ID, client secret, app activation and recording scope. If you pasted a
+token, replace it. A successful sync clears the failure.
 
 ## Documents
 
@@ -84,12 +119,28 @@ and sharing links are not indexed.
 ## Synchronized access
 
 First [set up `sync`](access.md#set-it-up). Each person needs an OAuth token of their own
-that can list the host's recordings and download their transcripts:
+that can list the host's recordings and download their transcripts.
+The writer never uses the content app for a reader or renews personal tokens.
 
 ```toml
 [[sources.settings.profiles]]
 user_id = "alice"
 access_token = { env = "FYRR_ZOOM_ALICE" }
+```
+
+To replace Alice's token without editing the source, [set up encrypted
+credentials](../cli.md#store-a-credential) and add this mapping once.
+
+```toml
+[writer.credentials]
+FYRR_ZOOM_ALICE = "zoom-alice"
+```
+
+Put Alice's new personal token in `FYRR_ZOOM_ALICE` and run this command
+before each expiry. The next permissions sync uses the new token.
+
+```sh
+fyrr writer credential --name zoom-alice --from-env FYRR_ZOOM_ALICE
 ```
 
 [Connect](access.md#connect-accounts-to-people) `usr:profile:zoom-engineering-march:alice`

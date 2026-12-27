@@ -38,6 +38,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - One HTTP reader can serve [Claude and ChatGPT](docs/connect.md#chatgpt) on `/mcp` and `/mcp/chatgpt` with shared permissions and limits (needs v0.3.0).
 - HTTP readers can show a public [setup page](docs/connect.md#the-team-setup-page) with the server address, Claude connector links and instructions for each assistant (needs v0.3.0).
 - The [team server](docs/team-login.md) can import a Keycloak realm for Google Workspace, Microsoft Entra ID or [LDAP and Active Directory](docs/team-login.md#ldap-or-active-directory) sign-in.
+- [Zoom](docs/connectors/zoom.md#renew-the-content-token) can renew its content token during a scan with a Server-to-Server OAuth app (needs v0.3.0).
 - [Dropbox](docs/connectors/dropbox.md#renew-the-content-token) can renew its content token during a scan with an offline refresh token (needs v0.3.0).
 - [Dropbox](docs/connectors/dropbox.md#scope) can index a folder tree or the whole token root with `include_subfolders = true` (needs v0.3.0).
 - [OneDrive](docs/connectors/onedrive.md#read-a-tree-needs-v030) and [SharePoint](docs/connectors/sharepoint.md#add-a-library-folder) can index a folder tree or a whole drive or library with `include_subfolders = true` (needs v0.3.0).

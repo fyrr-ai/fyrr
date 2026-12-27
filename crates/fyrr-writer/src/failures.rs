@@ -131,6 +131,7 @@ pub(crate) fn status(config: &Config, source: &SourceConfig) -> Option<serde_jso
         cause = match source.provider.as_str() {
             "box" => Some("box_token_refused"),
             "dropbox" => Some("dropbox_token_refused"),
+            "zoom" => Some("zoom_token_refused"),
             provider if crate::providers::google_endpoint(provider).is_some() => {
                 Some("google_token_refused")
             }

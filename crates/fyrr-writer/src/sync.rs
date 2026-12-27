@@ -856,6 +856,9 @@ pub(crate) fn provider_hint(
             (false, _) if code == Some("dropbox_token_refused") => Some(
                 "Dropbox refused authentication. Check the app key, secret and refresh token or replace the pasted access token.",
             ),
+            (false, _) if code == Some("zoom_token_refused") => Some(
+                "Zoom refused authentication. Check the account ID, client ID, secret and required app scopes or replace the pasted access token.",
+            ),
             (false, _) if code == Some("google_chat_token_invalid") => Some(
                 "Check settings.access_token and supply the Google Chat access token without whitespace.",
             ),

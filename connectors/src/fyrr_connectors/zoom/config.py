@@ -12,9 +12,16 @@ class Profile(Principal):
     access_token: Secret = secret(description="Reader's Zoom OAuth access token")
 
 
+class App(ConfigModel):
+    account_id: str = setting(description="Zoom account ID", pattern="^[A-Za-z0-9_-]+$")
+    client_id: str = setting(description="Zoom client ID", pattern="^[A-Za-z0-9_-]+$")
+    client_secret: Secret = secret(description="Zoom client secret")
+
+
 class Settings(ConfigModel):
     profiles: list[Profile] = profiles()
-    access_token: Secret = secret(description="Zoom OAuth access token")
+    access_token: Secret | None = secret(description="Zoom OAuth access token", required=False)
+    app: App | None = setting(description="Zoom Server-to-Server OAuth app", default=None)
     api_endpoint: str = setting(
         description="Trusted Zoom API origin without the version path",
         default="https://api.zoom.us",
@@ -22,11 +29,16 @@ class Settings(ConfigModel):
     )
 
     def __post_init__(self):
+        if (self.access_token is None) == (self.app is None):
+            raise ConfigError("settings", "set exactly one of access_token or app")
+        if self.app and self.api_endpoint != type(self).api_endpoint:
+            raise ConfigError("settings.api_endpoint", "use the default Zoom endpoint with app")
         if self.api_endpoint != self.api_endpoint.strip():
             raise ConfigError("settings.api_endpoint", "unexpected whitespace")
         if len({p.user_id for p in self.profiles}) != len(self.profiles):
             raise ConfigError("settings.profiles", "duplicate user ID")
-        tokens = {self.access_token, *(p.access_token for p in self.profiles)}
+        content = self.app.client_secret if self.app else self.access_token
+        tokens = {content, *(p.access_token for p in self.profiles)}
         if len(tokens) != 1 + len(self.profiles):
             raise ConfigError("settings.profiles", "use a dedicated token for each account")
 

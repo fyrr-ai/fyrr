@@ -3,13 +3,15 @@
 import re
 from collections.abc import Iterator
 from datetime import UTC, datetime
+from functools import cached_property, partial
+from http.cookiejar import DefaultCookiePolicy
 
 from .. import _http
 from .._delegated import DelegatedSnapshot
 from .._http import MAX_ENTRIES, MAX_RESPONSE, entries
 from .._item_scan import ItemError, ItemScan
 from .._snapshot import Document
-from .._snapshot_http import client
+from .._snapshot_http import OAuthToken, client
 from .config import Scope, Settings
 
 
@@ -93,29 +95,30 @@ def _transcript(data: bytes) -> str:
     return "\n".join(lines)
 
 
-def _read(client, session, url, retry, *, redirect=False):
-    client.pages += 1
-    if client.pages > _http.MAX_PAGES:
-        raise ValueError("invalid_page")
-    with _http.response(session, "GET", url) as response:
-        if response.status_code == 200:
-            return _http.read_body(response, MAX_RESPONSE, ItemError("response_limit"))
-        if response.status_code in (404, 410):
-            raise ItemError("zoom_file_invalid")
-        if not redirect or response.status_code != 302:
-            return _http.json_response(response, retry, ValueError, MAX_RESPONSE)
-        location = response.headers.get("Location", "")
-    if not re.fullmatch(r"https://(?:[a-zA-Z0-9-]+\.)+zoom\.us/[^#\\\s]+", location):
-        raise ItemError("invalid_download_redirect")
-    # The signed URL gets neither the bearer nor cookies or .netrc credentials.
-    with _http.session() as anonymous:
-        anonymous.auth = lambda request: request
-        return _read(client, anonymous, location, retry)
+def _read(response, retry):
+    if response.status_code == 200:
+        return _http.read_body(response, MAX_RESPONSE, ItemError("response_limit"))
+    if response.status_code in (404, 410):
+        raise ItemError("zoom_file_invalid")
+    return _http.json_response(response, retry, ValueError, MAX_RESPONSE)
 
 
 @_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
 def _fetch(client, url, *, _retry):
-    return _read(client, client.session, url, _retry, redirect=True)
+    with client.trusted_response("GET", url, _retry) as response:
+        if response.status_code != 302:
+            return _read(response, _retry)
+        location = response.headers.get("Location", "")
+    if not re.fullmatch(r"https://(?:[a-zA-Z0-9-]+\.)+zoom\.us/[^#\\\s]+", location):
+        raise ItemError("invalid_download_redirect")
+    # The signed URL gets neither the bearer nor cookies or .netrc credentials.
+    client.pages += 1
+    if client.pages > _http.MAX_PAGES:
+        raise ValueError("invalid_page")
+    with _http.session() as anonymous:
+        anonymous.auth = lambda request: request
+        with _http.response(anonymous, "GET", location) as response:
+            return _read(response, _retry)
 
 
 def _download(client, file: dict) -> str:
@@ -217,9 +220,25 @@ class Zoom(DelegatedSnapshot[Settings, Scope], ItemScan[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
-    def _items(self) -> Iterator[Document]:
+    @cached_property
+    def _client(self):
         settings = self.context.settings
+        if app := settings.app:
+            token = OAuthToken(
+                "zoom",
+                "https://zoom.us/oauth/token",
+                basic=(app.client_id, app.client_secret),
+                grant_type="account_credentials",
+                account_id=app.account_id,
+            )
+            return partial(client, settings.api_endpoint, {}, token=token)
+        assert settings.access_token
         headers = {"Authorization": f"Bearer {settings.access_token.reveal()}"}
-        with client(settings.api_endpoint, headers) as api:
+        return partial(client, settings.api_endpoint, headers)
+
+    def _items(self) -> Iterator[Document]:
+        with self._client() as api:
+            if self.context.settings.app:
+                api.session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=()))
             for meeting in _meetings(api, self):
                 yield from _documents(api, self, meeting)
