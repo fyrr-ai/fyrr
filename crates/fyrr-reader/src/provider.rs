@@ -146,7 +146,8 @@ impl Spent {
 }
 
 /// Why an outbound client could not read a bounded response body.
-pub(crate) enum BodyError {
+#[derive(Debug)]
+pub enum BodyError {
     Transport,
     Timeout,
     TooLarge,
@@ -154,7 +155,7 @@ pub(crate) enum BodyError {
 
 /// Reads at most `maximum` bytes of a provider response; a larger declared or
 /// streamed body fails before more is buffered.
-pub(crate) async fn bounded_body(
+pub async fn bounded_body(
     mut response: reqwest::Response,
     maximum: usize,
 ) -> Result<Vec<u8>, BodyError> {

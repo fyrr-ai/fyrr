@@ -408,23 +408,36 @@ impl PageRows {
             }
             _ => None,
         };
+        let processed = change.op == ChangeOp::Upsert
+            && matches!(
+                verdict,
+                None | Some("pre_index_failed" | "pre_index_skipped")
+            );
         let count = if let Some(reason) = verdict {
             self.quarantined.push(QuarantineEntry {
                 root_digest: digest(change.root_id.as_bytes()),
                 revision_digest: digest(change.source_revision.as_deref().unwrap_or("").as_bytes()),
                 reason: reason.into(),
             });
-            let Some(revision) = retire else {
-                return Ok(());
-            };
+            if !matches!(reason, "pre_index_failed" | "pre_index_skipped") {
+                let Some(revision) = retire else {
+                    return Ok(());
+                };
+                change.source_revision = Some(revision.into());
+            }
             change.op = ChangeOp::Delete;
-            change.source_revision = Some(revision.into());
             0
         } else {
             let rows = DocumentRows::new(page, &change)?;
             self.columns.append(page, &rows, embedded)?
         };
         self.documents.push(EnvelopeDocument {
+            pre_index: page
+                .source
+                .pre_index
+                .as_ref()
+                .filter(|_| processed)
+                .map(|step| step.fingerprint()),
             root_id: change.root_id,
             intent: if change.op == ChangeOp::Delete {
                 DocumentIntent::Delete
@@ -542,6 +555,11 @@ impl<'a> DocumentRows<'a> {
             content_purged: false,
             delete_sequence: None,
             delete_version: None,
+            pre_index: page
+                .source
+                .pre_index
+                .as_ref()
+                .map(|step| step.fingerprint()),
             publication_sequence: page
                 .base_head
                 .as_ref()
@@ -1222,6 +1240,11 @@ mod tests {
                 content_purged: false,
                 delete_sequence: None,
                 delete_version: None,
+                pre_index: page
+                    .source
+                    .pre_index
+                    .as_ref()
+                    .map(|step| step.fingerprint()),
                 publication_sequence: page
                     .base_head
                     .as_ref()

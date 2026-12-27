@@ -1061,9 +1061,9 @@ async fn read_cursors(store: &dyn ObjectStore, root: &Path) -> Result<Vec<(Strin
     locations.sort();
     let mut cursors = crate::io::bounded(locations, |location| async move {
         let bytes = store.get(&location).await?.bytes().await?;
-        let mut state: CursorState =
+        let state: CursorState =
             fyrr_core::parse_contract(&bytes).map_err(|_| WriterError::CursorInvalid)?;
-        state.schema_version = rewritten::<CursorState>(state.schema_version)?;
+        rewritten::<CursorState>(state.schema_version)?;
         Ok((fyrr_storage::relative_path(&location, root), state))
     })
     .await?;
@@ -1484,6 +1484,7 @@ mod tests {
             }),
             last: None,
             last_complete_listing: None,
+            pre_index: None,
             without_text: None,
             completed_generation: 5,
         };

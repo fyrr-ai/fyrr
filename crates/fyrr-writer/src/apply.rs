@@ -108,7 +108,7 @@ pub(crate) async fn reject(
     }
     let (store, root) = namespace_store(config)?;
     let marker = RejectionMarker {
-        schema_version: ENVELOPE_CONTRACT_VERSION,
+        schema_version: envelope.schema_version,
         envelope_id: envelope.envelope_id.clone(),
         source_id: envelope.source_id.clone(),
         kind: envelope.kind,
@@ -161,6 +161,7 @@ pub(crate) async fn initial_deletes(
                 ..DocumentState::default()
             };
             state.delete(Some(envelope.sequence), sequence);
+            state.pre_index.clone_from(&d.pre_index);
             marker_row(
                 config.embedding.vector_dimensions(),
                 config.namespace.settings.dense_element,
@@ -264,6 +265,7 @@ mod tests {
             panic!("a content envelope");
         };
         let document = |intent, records| EnvelopeDocument {
+            pre_index: None,
             intent,
             records,
             ..payload.documents[0].clone()

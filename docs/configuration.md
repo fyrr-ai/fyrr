@@ -377,6 +377,7 @@ branch = "main"
 | `intervals.reconcile` | `1d` | How often to list all documents to find deletions and, from v0.3.0, [expired documents](#how-retention_days-works). |
 | `row_error` | absent | The most rows that the source may have. A long document takes several. A sync that would exceed it fails with `source_row_limit`. |
 | `retention_days` | absent | At least 1. Skip documents last changed more than this many days ago. [Removing unchanged documents](#how-retention_days-works) needs v0.3.0. |
+| `pre_index` | absent | [Mask or skip document text](#mask-text-before-indexing-needs-v030) before indexing with `endpoint`, `version`, `timeout` and optional `api_key` (needs v0.3.0). |
 | `settings` | `{}` | How to connect. The page of the connector lists the keys. |
 | `scope` | `{}` | What to read. The page of the connector lists the keys. |
 
@@ -387,6 +388,41 @@ branch = "main"
   every reader on the list sees every document.
 - **Every bundled connector supports both modes.** A connector of your own may support only
   one, and then it refuses the other.
+
+### Mask text before indexing (needs v0.3.0)
+
+To remove sensitive text before it reaches search or an embedding provider,
+add this table to the source. Use a service you trust with the original text.
+
+```toml
+[sources.pre_index]
+endpoint = "https://mask.example.org/document"
+version = "1"
+timeout = "2s"
+api_key = { env = "FYRR_MASK_KEY" }  # optional bearer token
+```
+
+The writer POSTs JSON such as `{"sections":["First paragraph","Second paragraph"]}`.
+Reply with a 2xx status and either `{"sections":["First paragraph","[removed]"]}`
+(one nonempty string per section in the same order) or `{"skip":true}` for the
+whole document. Extra fields fail the request. The endpoint must use HTTPS
+without credentials, query or fragment. Each JSON body may take up to 1 MiB.
+The timeout is 1 ms to 30 s per document. Requests run one at a time per source.
+Their time adds up within the [worker timeout](security.md#revocation).
+Permissions and members bypass the service. After a worker timeout the
+supervisor still runs any outstanding rights reads.
+
+A skip (`pre_index_skipped`) or failure (`pre_index_failed`, including a redirect,
+timeout or invalid response) removes any earlier version at commit. Other
+documents continue. Check `fyrr writer status --sources` for quarantine counts.
+The writer remembers the decision for that source revision, including failures.
+After fixing the service, change `version` to retry.
+
+Enabling the table or changing its settings starts a full read at the next
+content sync. Budget for downloading the source again, one call per document,
+new embeddings and storage. Change `version` when the service changes its rules.
+Rotating the value of the environment variable alone does not trigger a scan.
+A dry run makes no calls to the step and estimates embedding costs conservatively.
 
 ### How `retention_days` works
 

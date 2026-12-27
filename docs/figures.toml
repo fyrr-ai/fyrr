@@ -99,6 +99,8 @@ spot_hour = 0.60
 [[limit]]
 doc = "docs/configuration.md"
 texts = [
+  "Each JSON body may take up to 1 MiB.",
+  "The timeout is 1 ms to 30 s per document.",
   "| `model` | `BAAI/bge-m3` | 1–512 UTF-8 bytes. |",
   "Text before every document or query, at most 4096 UTF-8 bytes.",
   "1–128 UTF-8 bytes that are sent as `input_type`.",
@@ -111,6 +113,7 @@ texts = [
 [[example]]
 doc = "docs/configuration.md"
 texts = [
+  'timeout = "2s"',
   "| `\"500ms\"`, `\"30s\"`, `\"15m\"`, `\"1h\"`, `\"1d\"` |",
   "| `\"16MiB\"`, `\"4096\"` |",
 ]

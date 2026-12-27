@@ -70,6 +70,7 @@ impl Preparation<'_> {
 /// pending revisions the changes are compared with, the embedding cache, the
 /// row budget of the source, and what its earlier batches staged.
 pub(super) struct ContentStage<'a> {
+    pub(super) step: Option<pre_index::Step<'a>>,
     pub(super) dataset: &'a Option<Arc<lance::Dataset>>,
     pub(super) revisions: &'a PendingRevisions,
     pub(super) cache: &'a mut WriterEmbedding,
@@ -119,6 +120,14 @@ impl Preparation<'_> {
             Some(revision) => revision.as_ref(),
             None => known.get(root).map(|(revision, _)| revision),
         };
+        let processed = match &stage.step {
+            Some(step) => {
+                revisions
+                    .processed(dataset.as_deref(), &roots, &step.fingerprint)
+                    .await?
+            }
+            None => BTreeMap::new(),
+        };
         let mut check_markers = Vec::new();
         let mut prepared_changes = Vec::new();
         changes.retain_mut(|change| {
@@ -157,6 +166,28 @@ impl Preparation<'_> {
                 change.containers.clear();
                 change.attributes.clear();
             }
+            if context.refresh
+                && change.expected_prior_revision.as_deref() == Some(callbacks::REFRESH)
+            {
+                change.expected_prior_revision = effective(&change.root_id).cloned();
+            }
+            if let Some(step) = &stage.step
+                && change.op == fyrr_core::connector::ChangeOp::Upsert
+            {
+                let prior = step
+                    .seen
+                    .get(&change.root_id)
+                    .map_or_else(|| processed.get(&change.root_id), |r| r.as_ref());
+                if prior.is_none() || prior != change.source_revision.as_ref() {
+                    return true;
+                }
+                // A skipped or pending document has no published rows to confirm.
+                if effective(&change.root_id) != prior
+                    || published.get(&change.root_id).map(|(r, _)| r) != prior
+                {
+                    return false;
+                }
+            }
             let unchanged = change.op == fyrr_core::connector::ChangeOp::Upsert
                 && change.source_revision.as_ref().is_some_and(|revision| {
                     published
@@ -169,6 +200,7 @@ impl Preparation<'_> {
                 });
             if unchanged {
                 prepared_changes.push(crate::prepare::ContentChange::Present(EnvelopeDocument {
+                    pre_index: stage.step.as_ref().map(|step| step.fingerprint.clone()),
                     root_id: change.root_id.clone(),
                     intent: DocumentIntent::Replace,
                     source_revision: change.source_revision.clone(),
@@ -245,7 +277,14 @@ impl Preparation<'_> {
                 Some(_) => {}
             }
             // Judged as it is written, with the prior revision it follows.
-            let judged = crate::prepare::Judged::new(config, source, change);
+            let verdict = match &stage.step {
+                Some(step) => step.apply(&mut change).await,
+                None => None,
+            };
+            let mut judged = crate::prepare::Judged::new(config, source, change);
+            if verdict.is_some() {
+                judged.verdict = verdict;
+            }
             prepared_changes.push(crate::prepare::ContentChange::Write(judged, None));
         }
         let check_limit = |changes: &[crate::prepare::ContentChange]| {
@@ -298,13 +337,21 @@ impl Preparation<'_> {
                         *stats.embedding_text_refused.get_or_insert(0) += 1;
                     }
                 }
-                // A quarantined change has no document on this page. In
-                // particular the next batch must not follow its revision.
+                // Follow only staged intents, including a refusal's tombstone.
                 for doc in &page.documents {
                     if revisions::presence_only(doc) {
                         continue;
                     }
                     let root = &doc.root_id;
+                    if let Some(step) = &mut stage.step {
+                        step.seen.insert(
+                            root.clone(),
+                            doc.pre_index
+                                .as_ref()
+                                .and(doc.source_revision.as_ref())
+                                .cloned(),
+                        );
+                    }
                     if budget.limited {
                         let rows = u64::from(doc.records);
                         budget.source_rows = project(budget, budget.source_rows, root, rows)?;

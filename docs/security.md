@@ -92,6 +92,22 @@ A personal or unverified address links nobody. A person who is inactive in the d
 refused over stdio and after signing in. An API key that they hold works until you
 [revoke it](http-users.md#revoke-a-key).
 
+## Masking document text (needs v0.3.0)
+
+A [pre-index service](configuration.md#mask-text-before-indexing-needs-v030)
+receives the original text of every section over HTTPS. Trust it with all
+sections, including restricted ones. It must keep each section in place.
+fyrr keeps the connector's readers and grants, discards supplied vectors and
+splits, embeds and stores only the returned text. This does not cover files,
+metadata such as titles and heading labels, or writes through the HTTP API.
+
+Enabling the step or changing its version costs a full source read and may
+repeat embedding charges. Configure every writer alike. Until publication,
+readers can still see the previous text. A failure or refusal removes that
+document at commit. Reindexing cannot erase earlier publications, mirrors,
+backups or copies sent to a provider. Start with a new namespace if the
+original text must never enter storage.
+
 ## Revocation
 
 A right that ends at the source passes three steps before readers know:
@@ -101,6 +117,12 @@ A right that ends at the source passes three steps before readers know:
 | 1. Read | The next permissions or members read of the source, or the next read of the directory, finds the change | Up to its interval. **There is no upper limit** while the source, the connector or the writer is down |
 | 2. Publish | The next commit publishes it | Up to `writer.commit.coalescing_timer` with `fyrr writer serve`, and the time of the commit |
 | 3. Notice | Each running reader sees it at its next version check | Up to `reader.version_check_interval`, at most 30 s. At the latest two intervals after the publication, 60 s by default |
+
+Pre-index calls add up during a content read and can delay later batches,
+deletes and rights reads in the same worker. Deletes, unchanged revisions
+under the same rules, permissions and members never call the service.
+The worker timeout still ends the entire read, including any outstanding
+request. The supervisor runs unread rights separately after a worker timeout.
 
 A change that you make in fyrr yourself, such as a retired source or a removed key, starts at
 step 2.

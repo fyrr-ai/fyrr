@@ -47,6 +47,7 @@ pub use http::V1_ROUTES;
 /// Entry points of the fuzz targets in `fuzz/`; `cargo fuzz` alone builds them.
 #[cfg(fuzzing)]
 pub use http::fuzz as fuzzing;
+pub use provider::{BodyError, bounded_body};
 #[cfg(feature = "writer-support")]
 pub use serve::{serve_diagnostics, serve_folder};
 

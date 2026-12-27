@@ -1,5 +1,5 @@
 {
-  "schema_version": "6.0",
+  "schema_version": "6.1",
   "envelope_id": "env-jira-eng-permissions-0000000000000007-00000001-c0ffee00c0ffee00c0ffee00c0ffee00",
   "source_id": "jira-eng",
   "kind": "permissions",

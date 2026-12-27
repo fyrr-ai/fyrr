@@ -27,6 +27,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [MCP `list_filters`](docs/mcp-tools.md#source-freshness-needs-v030) with `include_sources` shows when fyrr last read each source you can search and when it published the index (needs v0.3.0).
 - The reader accepts [MCP `2026-07-28`](docs/mcp-tools.md#transport) over HTTP and stdio without a handshake (needs v0.3.0).
 - [Test your own questions](docs/team-server.md#test-your-own-questions) on the team server to check search rankings and verify that a second person cannot find or fetch a restricted page.
+- A source can [mask or skip document text](docs/configuration.md#mask-text-before-indexing-needs-v030) through HTTPS before indexing or embedding it (needs v0.3.0).
 - The writer can index local files on Apple silicon Macs. See [worker limits on macOS](docs/security.md#worker-limits-on-apple-silicon-needs-v030) (needs v0.3.0).
 - The [offline setup](docs/network.md#run-offline) indexes and searches local notes with preloaded images and a model file.
 - [`fyrr search`](docs/cli.md#fyrr-search), in short `fyrr s`, searches from the command line. Without a query it [searches as you type](docs/cli.md#search-as-you-type) and shows the time of each search (needs v0.3.0).

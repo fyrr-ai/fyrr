@@ -639,6 +639,7 @@ mod tests {
             lease: None,
             last: None,
             last_complete_listing: None,
+            pre_index: None,
             without_text: None,
             completed_generation: 0,
         };

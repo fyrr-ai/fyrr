@@ -4,6 +4,7 @@ use crate::python::host::Revisions;
 
 /// The most roots one `lookup_revisions` may ask for.
 const MAX_ROOTS: usize = 256;
+pub(super) const REFRESH: &str = "fyrr:pre-index:refresh";
 
 /// Answers the provider's two callbacks from the namespace's published
 /// content and the pending envelopes. A storage failure, or a request the worker
@@ -15,15 +16,27 @@ pub(super) struct RevisionCallbacks {
     pending: Arc<PendingRevisions>,
     revisions: RevisionStream,
     failure: Option<WriterError>,
+    refresh: bool,
 }
 
 impl RevisionCallbacks {
-    pub(super) fn new(view: RevisionView<'_>) -> Self {
+    pub(super) fn new(view: RevisionView<'_>, refresh: bool) -> Self {
         Self {
             dataset: view.dataset.clone(),
             pending: view.pending,
             revisions: view.revisions,
             failure: None,
+            refresh,
+        }
+    }
+
+    // Keep roots visible for deletion detection, but no revision is current
+    // until the connector has offered its text under the new rules.
+    fn offered(&self, revision: String) -> String {
+        if self.refresh {
+            REFRESH.into()
+        } else {
+            revision
         }
     }
 
@@ -43,7 +56,7 @@ impl Revisions for RevisionCallbacks {
             Ok(revisions) => Some(
                 revisions
                     .into_iter()
-                    .map(|(root, (revision, _))| (root, revision))
+                    .map(|(root, (revision, _))| (root, self.offered(revision)))
                     .collect(),
             ),
             Err(code) => {
@@ -57,7 +70,14 @@ impl Revisions for RevisionCallbacks {
         loop {
             match self.revisions.next().await {
                 Some(Ok(rows)) if rows.is_empty() => {}
-                Some(Ok(rows)) => return Some(rows),
+                Some(Ok(mut rows)) => {
+                    if self.refresh {
+                        for (_, revision) in &mut rows {
+                            REFRESH.clone_into(revision);
+                        }
+                    }
+                    return Some(rows);
+                }
                 Some(Err(code)) => {
                     self.failure = Some(code);
                     return None;

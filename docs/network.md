@@ -20,6 +20,7 @@ to the source. The [connector table](#connector-destinations) lists source hosts
 | S3 credential client | `sts.<region>.amazonaws.com` or `AWS_ENDPOINT_URL_STS` | Web identity token, role ARN and session name | `AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN` |
 | S3 credential client | ECS at `169.254.170.2` or [EKS Pod Identity](https://docs.aws.amazon.com/eks/latest/userguide/pod-identities.html#pod-id-considerations) at `169.254.170.23` or `[fd00:ec2::23]` | Credential path and, for EKS, authorization token | `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, `AWS_CONTAINER_CREDENTIALS_FULL_URI`, `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` |
 | S3 credential client | EC2 metadata at `169.254.169.254` or `AWS_METADATA_ENDPOINT` | Session token request and role lookup | [Credential order](configuration.md#s3-credentials). Set `AWS_EC2_METADATA_DISABLED=true` outside EC2. |
+| Writer | [Pre-index service](configuration.md#mask-text-before-indexing-needs-v030) (needs v0.3.0) | Original document sections and optional bearer token. No redirects. | `sources.pre_index.endpoint`, `api_key` |
 | Writer | Embedding service | **Document chunks and string attributes** used to fill missing vectors, including writes through the API (`from` selects the attribute). Model catalog requests or a short verification input. | [`embedding.endpoint`](configuration.md#embedding), `model`, `roles.document`, `api_key` |
 | Reader | Embedding service | **Each query text** that needs a vector. Both clients send the model, optional prefix, input type, dimensions and bearer key. | `embedding.endpoint`, `reader_live = true`, `roles.query`. Supply vectors to avoid embedding those inputs. |
 | Reader | Reranker | **Query and text of authorized candidates**, even when the response only returns metadata. A request may substitute `rerank.query` or a string `rerank.attribute`. Also model and optional bearer key. | [`namespace.rerank.endpoint`](tuning.md#namespacererank), `candidates`, `text_chars` (whole record by default). Omit the table at creation or use `rerank.enabled = false` on a search to skip the call. |
@@ -72,7 +73,7 @@ variables to a service. Add them to its `environment` and recreate it.
 
 | Client | CA trust on Linux | Proxy |
 | --- | --- | --- |
-| Rust S3 storage, embedding, reranking, OIDC and directory | `SSL_CERT_FILE` or `SSL_CERT_DIR` | `HTTPS_PROXY` for HTTPS, `HTTP_PROXY` for HTTP, `ALL_PROXY` as fallback. `NO_PROXY` bypasses them. |
+| Rust S3 storage, pre-indexing, embedding, reranking, OIDC and directory | `SSL_CERT_FILE` or `SSL_CERT_DIR` | `HTTPS_PROXY` for HTTPS, `HTTP_PROXY` for HTTP, `ALL_PROXY` as fallback. `NO_PROXY` bypasses them. |
 | Python HTTP connectors including Google Drive and the S3 source | `REQUESTS_CA_BUNDLE`, falling back to `CURL_CA_BUNDLE` | Same proxy variables. The [worker inherits them](security.md#worker-isolation), including lowercase spellings. |
 | Web | Requests' default trust bundle. Environment overrides are disabled. | Intentionally ignores proxies and goes directly to the configured site. |
 | IMAP, PostgreSQL, SMB | IMAP uses system TLS trust including `SSL_CERT_FILE`. [PostgreSQL](connectors/postgresql.md) reads `$HOME/.postgresql/root.crt`. SMB uses SMB encryption. | Direct connections only |

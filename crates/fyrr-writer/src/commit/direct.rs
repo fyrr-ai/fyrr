@@ -1019,6 +1019,7 @@ pub(crate) mod tests {
                 chunk_profile: chunk_identity(),
                 table_schema_version: TABLE_SCHEMA_VERSION,
                 documents: vec![EnvelopeDocument {
+                    pre_index: None,
                     root_id: "d".into(),
                     intent: DocumentIntent::Delete,
                     source_revision: Some("rev-0".into()),

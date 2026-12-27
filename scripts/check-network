@@ -90,7 +90,36 @@ class Service(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
-        if self.path == "/token":
+        if self.path == "/mask":
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert self.headers["Authorization"] == "Bearer " + settings["MASK_KEY"]
+            assert list(body) == ["sections"]
+            [text] = body["sections"]
+            calls.append(text)
+            if text == "omit":
+                self.reply({"skip": True})
+            elif text == "redirect":
+                self.send_response(307)
+                self.send_header("Location", "/mask")
+                self.end_headers()
+            elif text == "fail":
+                self.send_response(500)
+                self.end_headers()
+                self.wfile.write(marker.encode())
+            elif text == "malformed":
+                self.reply(b"{")
+            elif text == "oversized":
+                try:
+                    self.reply(b" " * (1024 * 1024) + b'{"sections":["bad"]}')
+                except ConnectionError:
+                    pass  # The writer can close after seeing Content-Length.
+            elif text in ("hang", "stall"):
+                time.sleep(3 if text == "hang" else 30)
+            elif text == "grant":
+                self.reply({"sections": ["bad"], "readers": ["usr:someone"]})
+            else:
+                self.reply({"sections": [replacement]})
+        elif self.path == "/token":
             self.rfile.read(int(self.headers["Content-Length"]))
             self.reply({"access_token": "fixture", "expires_in": 3600})
         elif self.path == "/v1/embeddings":
@@ -112,7 +141,7 @@ class Service(BaseHTTPRequestHandler):
             self.send_error(404)
 
 
-def fyrr(*args, missing=None):
+def fyrr(*args, missing=None, check=True):
     env = {key: value for key, value in settings.items() if key != missing}
     result = subprocess.run(
         [ROOT / "target/debug/fyrr", *args],
@@ -122,7 +151,7 @@ def fyrr(*args, missing=None):
         text=True,
         timeout=90,
     )
-    if not missing and result.returncode:
+    if check and not missing and result.returncode:
         raise SystemExit(result.stderr + result.stdout)
     return result
 
@@ -242,6 +271,123 @@ scope.feed_path = "/feed"
         result = fyrr(*dry_run, missing=missing)
         assert result.returncode and "transport_failure" in result.stdout, result
         print(f"Without {missing}: RSS transport failed as expected")
+
+    # A real connector, TLS service, embedding provider, publication and reader.
+    notes = work / "my notes"
+    notes.mkdir()
+    original = notes / "first.txt"
+    original.write_text("beforemask")
+    files = base.split("[namespace.rerank]")[0].replace('name = "test"', 'name = "notes"') + f"""
+[[sources]]
+id = "notes"
+type = "local-files"
+permissions = "fixed"
+readers = ["usr:me"]
+scope.paths = ["{notes}"]
+"""
+    files = files.replace("reader_live = true", "reader_live = false")
+    config.write_text(files)
+    fyrr("writer", "namespace", "create")
+    sync = ("writer", "sync", "--kind", "content")
+    commit = ("writer", "commit")
+    fyrr(*sync)
+    fyrr(*commit)
+    calls = []
+    marker = "neverstorethisplaintext"
+    replacement = "žluťoučký sanitized"
+    settings["MASK_KEY"] = secrets.token_hex(32)
+    hook = files + f"""
+[sources.pre_index]
+endpoint = "{url}/mask"
+version = "one"
+timeout = "1s"
+api_key = {{env = "MASK_KEY"}}
+"""
+    for invalid in (
+        hook.replace(f"{url}/mask", f"http://{origin}/mask"),
+        hook.replace("/mask", "/mask?token=value"),
+        hook.replace('timeout = "1s"', 'timeout = "31s"'),
+        hook.replace('version = "one"', 'version = ""'),
+        hook.replace('{env = "MASK_KEY"}', '"literal"'),
+    ):
+        config.write_text(invalid)
+        assert fyrr("config", "check", check=False).returncode
+    config.write_text(hook)
+    fyrr("writer", "sync", "--dry-run", "--kind", "content")
+    assert not calls
+    fyrr(*sync)
+    assert calls == ["beforemask"], calls
+    fyrr(*commit)
+    assert "sanitized" in str(json.loads(fyrr("reader", "search", "sanitized").stdout)["hits"])
+    replacement = "příliš changedmask"
+    config.write_text(hook.replace('version = "one"', 'version = "two"'))
+    fyrr(*sync)
+    assert len(calls) == 2
+    fyrr(*commit)
+    assert "changedmask" in str(json.loads(fyrr("reader", "search", "changedmask").stdout)["hits"])
+    original.write_text("omit")
+    (notes / "large.txt").write_text("a" * (1024 * 1024))
+    (notes / "empty.txt").write_text("")
+    for name in ("fail", "redirect", "malformed", "oversized", "hang", "grant", "healthy"):
+        (notes / (name + ".txt")).write_text(marker + " č" * 10000 if name == "healthy" else name)
+    replacement = "redactedtext"
+    output = fyrr(*sync)
+    assert len(calls) == 10 and any(marker in text for text in calls)
+    assert marker not in output.stdout + output.stderr
+    assert json.loads(output.stdout)["stats"]["quarantine_entries"] == {
+        "pre_index_failed": 7, "pre_index_skipped": 1
+    }
+    fyrr(*sync)
+    assert len(calls) == 10  # Pending replacements and refusals.
+    fyrr(*commit)
+    status = fyrr("writer", "status", "--sources")
+    assert json.loads(status.stdout)["quarantine"]["pre_index_failed"] == 7
+    assert marker not in status.stdout + status.stderr
+    hits = json.loads(fyrr("reader", "search", "redactedtext").stdout)["hits"]
+    assert len(hits) == 1 and "redactedtext" in str(hits) and marker not in str(hits), hits
+    assert not json.loads(fyrr("reader", "search", "changedmask").stdout)["hits"]
+    assert not json.loads(fyrr("reader", "search", marker).stdout)["hits"]
+    assert not any(marker in text for text in inputs)
+    assert "redactedtext" in inputs
+    for path in work.rglob("*"):
+        if path.is_file() and notes not in path.parents:
+            assert marker.encode() not in path.read_bytes(), path
+    fyrr(*sync)
+    (notes / "healthy.txt").unlink()
+    fyrr(*sync)
+    assert len(calls) == 10
+    fresh = work / "fresh"
+    fresh.mkdir()
+    (fresh / "skip.txt").write_text("omit")
+    config.write_text(hook.replace('name = "notes"', 'name = "fresh"').replace(str(notes), str(fresh)))
+    fyrr("writer", "namespace", "create")
+    fyrr(*sync)
+    fyrr(*sync)  # Pending decision.
+    fyrr(*commit)
+    fyrr(*sync)  # The first publication has only a tombstone.
+    assert calls[10:] == ["omit"], calls[10:]
+
+    # A worker timeout interrupts a longer request. The supervisor must
+    # still finish both rights reads without another call to the service.
+    rights = work / "rights"
+    rights.mkdir()
+    (rights / "waiting.txt").write_text("stall")
+    config.write_text(
+        hook.replace('id = "notes"', 'id = "rights"')
+        .replace(str(notes), str(rights))
+        .replace('timeout = "1s"', 'timeout = "30s"')
+        .replace('permissions = "fixed"', 'permissions = "sync"')
+        .replace('\nreaders = ["usr:me"]', """
+intervals.permissions = "15m"
+intervals.members = "15m"
+settings.profiles = [{username = "nobody", uid = 65534}]""")
+    )
+    timed = fyrr("writer", "sync", "--timeout", "4s", check=False)
+    assert timed.returncode and "timeout" in timed.stderr, timed
+    assert calls[11:] == ["stall"]
+    retry = json.loads(timed.stdout)
+    assert not retry["failed"] and [k["kind"] for k in retry["kinds"]] == ["permissions", "members"]
+    print("Pre-index HTTPS, skip, quarantine, revisions, stored bytes and rights passed")
 
     check_login()
     subprocess.run(

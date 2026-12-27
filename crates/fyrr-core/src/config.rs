@@ -1118,6 +1118,32 @@ pub struct WriterAdminConfig {
     pub tls_terminated: bool,
 }
 
+/// Transform or refuse the text of one document before indexing.
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PreIndex {
+    /// Complete HTTPS URL, without credentials, query or fragment.
+    pub endpoint: String,
+    /// Change this when the service changes its rules.
+    pub version: String,
+    /// Deadline per document, from 1 ms to 30 s.
+    pub timeout: ConfigDuration,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<SecretRef>,
+}
+
+impl fmt::Debug for PreIndex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PreIndex(<redacted>)")
+    }
+}
+
+impl PreIndex {
+    pub fn fingerprint(&self) -> String {
+        crate::limits::digest_json(self, crate::limits::Json::Compact)
+    }
+}
+
 /// One connector source (`[[sources]]`).
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1146,6 +1172,8 @@ pub struct SourceConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     pub retention_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_index: Option<PreIndex>,
     /// Sync scope; validated by the provider's schema.
     #[serde(default, deserialize_with = "deserialize_opaque_table")]
     pub scope: Map<String, Value>,
@@ -1164,6 +1192,7 @@ impl fmt::Debug for SourceConfig {
             .field("intervals", &self.intervals)
             .field("row_error", &self.row_error)
             .field("retention_days", &self.retention_days)
+            .field("pre_index", &self.pre_index.is_some())
             .field("scope", &"<redacted>")
             .field("settings", &"<redacted>")
             .finish()

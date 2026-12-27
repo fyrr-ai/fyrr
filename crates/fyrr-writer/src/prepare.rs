@@ -376,6 +376,20 @@ pub(crate) fn embedding_calls(
     {
         return 0;
     }
+    if source.pre_index.is_some() {
+        // A dry run neither calls the service nor splits unprocessed text.
+        // Each nonempty section needs a record and subsequent splits consume
+        // at least half the chunk limit. Allow a separate call for every record.
+        return changes
+            .iter()
+            .filter(|c| c.op == ChangeOp::Upsert)
+            .map(|c| {
+                c.sections.len() as u64
+                    + config.writer.document_max_bytes.as_u64()
+                        / (crate::chunk::MAX_BYTES as u64 / 2)
+            })
+            .sum();
+    }
     let batch_size = u64::from(config.embedding.batch_size.max(1));
     let judged = changes
         .into_iter()

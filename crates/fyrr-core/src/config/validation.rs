@@ -905,6 +905,27 @@ fn sources(config: &Config, error: &mut impl FnMut(&str, String)) {
         if !ids.insert(source.id.as_str()) {
             error(&at("id"), "duplicate source ID".into());
         }
+        if let Some(step) = &source.pre_index {
+            if step.endpoint.len() as u64 > URL_MAX_BYTES
+                || http_endpoint(&step.endpoint).is_none_or(|url| url.scheme() != "https")
+            {
+                error(
+                    &at("pre_index.endpoint"),
+                    "requires HTTPS without credentials, query or fragment".into(),
+                );
+            }
+            if step.version.trim().is_empty() || step.version.len() > 256 {
+                error(&at("pre_index.version"), "must contain 1–256 bytes".into());
+            }
+            if !(std::time::Duration::from_millis(1)..=std::time::Duration::from_secs(30))
+                .contains(&step.timeout.as_duration())
+            {
+                error(
+                    &at("pre_index.timeout"),
+                    "must be between 1ms and 30s".into(),
+                );
+            }
+        }
         let intervals = &source.intervals;
         match source.permissions {
             PermissionsMode::Fixed => {

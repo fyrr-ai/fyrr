@@ -245,6 +245,9 @@ fn walk_effective(
 /// so any query or fragment (such as `?access_token=…` or a signed URL) is
 /// redacted fail-closed in diagnostics.
 fn is_operator_url_path(path: &str) -> bool {
+    if path.ends_with(".pre_index.endpoint") {
+        return true;
+    }
     matches!(
         path,
         "storage.uri"

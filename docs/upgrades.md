@@ -342,9 +342,13 @@ should read it:
 
 Before downgrading from v0.3.0, let the new writer publish pending batches.
 An older writer cannot read a batch with the quarantine reason
-`embedding_text_refused`. It reports `envelope=unreadable` and lists the source in
+`embedding_text_refused`, `pre_index_skipped` or `pre_index_failed`. It reports `envelope=unreadable` and lists the source in
 [`blocked_sources`](blocked-sources.md#blocked-sources). Run the new writer to
 publish the batch and unblock the source.
+
+[Masking text](configuration.md#mask-text-before-indexing-needs-v030) writes
+a 2.1 content cursor and 6.1 batches. A writer that supports only 2.0 cursors
+cannot resume that source, even after you remove the setting.
 
 ### Refusal codes
 

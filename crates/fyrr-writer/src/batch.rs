@@ -136,7 +136,13 @@ impl KindStats {
             .quarantine_entries
             .iter()
             .try_fold(0_u64, |sum, (code, &n)| match code.as_str() {
-                "document_invalid" | "document_oversized" | "embedding_text_refused" if n > 0 => {
+                "document_invalid"
+                | "document_oversized"
+                | "embedding_text_refused"
+                | "pre_index_failed"
+                | "pre_index_skipped"
+                    if n > 0 =>
+                {
                     sum.checked_add(n)
                 }
                 _ => None,

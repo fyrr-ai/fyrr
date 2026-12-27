@@ -1641,6 +1641,16 @@
           "format": "uint32",
           "minimum": 1
         },
+        "pre_index": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PreIndex"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "scope": {
           "type": "object",
           "additionalProperties": true,
@@ -1705,6 +1715,40 @@
         }
       },
       "description": "When each of a source's syncs is due."
+    },
+    "PreIndex": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "endpoint": {
+          "type": "string",
+          "description": "Complete HTTPS URL, without credentials, query or fragment."
+        },
+        "version": {
+          "type": "string",
+          "description": "Change this when the service changes its rules."
+        },
+        "timeout": {
+          "$ref": "#/$defs/Duration",
+          "description": "Deadline per document, from 1 ms to 30 s."
+        },
+        "api_key": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "endpoint",
+        "version",
+        "timeout"
+      ],
+      "description": "Transform or refuse the text of one document before indexing."
     }
   },
   "x-fyrr-schema-version": "6.3"

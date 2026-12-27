@@ -510,6 +510,7 @@ mod tests {
         // Patches whose `patch_bound` exceeds `group_max_bytes` still pass when
         // the envelope itself fits, and fail once actual bytes exceed the bound.
         let patch = ContentChange::Present(EnvelopeDocument {
+            pre_index: None,
             root_id: "p1".into(),
             intent: DocumentIntent::Patch,
             source_revision: Some("r1".into()),
