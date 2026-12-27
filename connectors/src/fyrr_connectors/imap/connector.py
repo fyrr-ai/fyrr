@@ -163,13 +163,14 @@ def _fetch(client, uid: bytes) -> tuple[bytes, datetime | None] | None:
 
 def _body(part: MIMEPart) -> _mail.Body:
     if (
-        (part.policy is policy.default and part.defects)
-        or len(part.get_all("Content-Type", [])) > 1
+        len(part.get_all("Content-Type", [])) > 1
         or part.get_filename() is not None
         or len(part.get_all("Content-Disposition", [])) > 1
         or part.get_content_disposition() not in (None, "inline")
     ):
         return ""
+    if part.policy is policy.default and part.defects:
+        raise part.defects[0]
     kind = part.get_content_type()
     if kind.startswith("multipart/"):
         return _mail.multipart(kind, (_body(child) for child in part.iter_parts()))
@@ -214,9 +215,8 @@ def _named(part: MIMEPart, path: str = "") -> Iterator[tuple[str, str, MIMEPart]
             )
             or part.get_content_disposition() not in (None, "inline", "attachment")
             or any(
-                len(values) > 1 or any(getattr(v, "defects", ()) for v in values)
+                len(part.get_all(key, [])) > 1
                 for key in ("Content-Type", "Content-Disposition", "Content-Transfer-Encoding")
-                if (values := part.get_all(key))
             )
         ):
             return
@@ -260,9 +260,13 @@ def _attachments(
         if not name.lower().endswith((".txt", ".md", *FORMATS)):
             continue
         try:
-            encoding = str(part.get("Content-Transfer-Encoding", "7bit")).lower()
+            header = str(part.get("Content-Transfer-Encoding", "7bit"))
+            encoding = header.strip().lower()
             if encoding not in ("7bit", "8bit", "binary", "quoted-printable", "base64"):
                 continue
+            # Python 3.11 compares the untrimmed header when decoding the payload.
+            if header != encoding:
+                part.replace_header("Content-Transfer-Encoding", encoding)
             data = part.get_payload(decode=True)
             if not isinstance(data, bytes):
                 continue

@@ -107,7 +107,10 @@ Two files with the same name have different numbers. A nested part can
 have a number like `2.1`.
 
 - Each scan uses the same read-only fetch for the message and all its parts.
-  Extraction adds local work on each account, including during rights checks.
+  With `permissions = "sync"` and `include_attachments = true`, each access
+  check extracts attachments again for each reader profile. If the folder
+  has many PDF or Office files, you may need to raise
+  [`--timeout`](../cli.md#sync-sources) on `writer sync`.
 - fyrr considers up to eight named file parts in message order, including
   inline files. It skips attached messages and encrypted containers. It
   does not open external links.

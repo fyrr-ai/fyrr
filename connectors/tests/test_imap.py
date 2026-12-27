@@ -1,6 +1,7 @@
 """IMAPS through the installed provider, a TLS server and Arrow."""
 
 import ssl
+from base64 import b64encode
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from email import policy
@@ -220,6 +221,41 @@ def _attached(*files):
     return message
 
 
+_WORD = "=?UTF-8?B?" + b64encode("Přehled smlouvy.docx".encode()).decode() + "?="
+_EXTENDED = "filename*=UTF-8''P%C5%99ehled%20smlouvy.docx"
+
+
+@pytest.mark.parametrize(
+    ("params", "filename", "encoding", "expected"),
+    [
+        (f'; name="{_WORD}"', f'filename="{_WORD}"', "base64", "Přehled smlouvy.docx"),
+        (f'; name="{_WORD}"', _EXTENDED, "base64", "Přehled smlouvy.docx"),
+        ("", f'filename="Prehled.docx"; {_EXTENDED}', "base64", "Prehled.docx"),
+        ("", 'filename="Přehled smlouvy.docx"', "base64", "Přehled smlouvy.docx"),
+        ("", 'filename="file.docx"', "BASE64 ", "file.docx"),
+    ],
+    ids=["quoted", "extended", "fallback", "utf8", "trailing-space"],
+)
+def test_attachment_headers(mailbox, params, filename, encoding, expected):
+    settings, _, responses = mailbox
+    raw = (
+        (
+            "Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n\r\nBody\r\n--x\r\n"
+            f"Content-Type: application/octet-stream{params}\r\n"
+            f"Content-Disposition: attachment; {filename}\r\n"
+            f"Content-Transfer-Encoding: {encoding}\r\n\r\n"
+        ).encode()
+        + b64encode(word("Clause"))
+        + b"\r\n--x--\r\n"
+    )
+    responses[_fetch(7)] = _literal(b"UID 7 FLAGS () ", raw)
+    result = testkit.run_sync(
+        "imap", "content", settings=settings, scope={**SCOPE, "include_attachments": True}
+    )
+    row, _ = result.documents[0]["body"]["changes"]
+    assert row["sections"][-1]["text"] == f"Attachment 2 · {expected}\nClause"
+
+
 def test_attachments(mailbox, commands):
     from pypdf import PdfWriter
 
@@ -228,7 +264,8 @@ def test_attachments(mailbox, commands):
 
     def sync(message, scope, limit=8 << 20):
         commands.clear()
-        responses[_fetch(7)] = _literal(b"UID 7 FLAGS () ", message.as_bytes())
+        raw = message if isinstance(message, bytes) else message.as_bytes()
+        responses[_fetch(7)] = _literal(b"UID 7 FLAGS () ", raw)
         result = testkit.run_sync(
             "imap",
             "content",
@@ -293,6 +330,13 @@ def test_attachments(mailbox, commands):
     broken.add_header("Content-Disposition", "attachment", filename="invalid.txt")
     wrapped.attach(broken)
     assert sync(wrapped, scope) == default
+
+    damaged_body = (
+        b"Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n"
+        b"Content-Type: multipart/alternative; boundary=y\r\n\r\n--y\r\n\r\nBody\r\n--x--\r\n"
+    )
+    for selection in (SCOPE, scope):
+        assert sync(damaged_body, selection)["sections"] == [{"text": "\0"}]
 
     text = "東京 " * 2340 + "secondonly"
     large = sync(_attached(("long.md", text.encode())), scope)
