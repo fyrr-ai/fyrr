@@ -13,6 +13,7 @@ from urllib.parse import quote
 from .._files import FORMATS, file_text
 from .._graph import pages
 from .._http import MAX_RESPONSE
+from .._item_scan import ItemError
 from ..arrow import Location, Section, Upsert
 from ..local_files import _fit
 from ..validate import MAX_METADATA_VALUE_BYTES
@@ -153,7 +154,7 @@ def attach(api, folder: str, item: dict, row: Upsert, limit: int) -> Upsert:
         or current.keys() & {"error", "@removed"}
         or any(current.get(key) != item[key] for key in fields.split(","))
     ):
-        raise ValueError("outlook_message_changed")
+        raise ItemError
     if len(sections) == len(row.sections):
         return row
     return replace(row, sections=sections, source_revision=digest.hexdigest())

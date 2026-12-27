@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 import pytest
 from documents import pdf, word
 from fake_http import JsonHandler, Serving
+from file_scans import scan
 from mail_parts import headers
 
 from fyrr_connectors import testkit
@@ -107,9 +108,15 @@ def outlook(monkeypatch, mail):
                 return self.send_json(200, result)
             for file in files:
                 if url.path == parent + "/attachments/" + quote(file["id"], safe=""):
+                    if mail.get("personal_denial") and token == profiles[0]["user_id"]:
+                        return self.send_json(403, {})
+                    if "file_status" in mail:
+                        return self.send_json(mail["file_status"], {})
                     return self.send_json(200, file)
             if url.path != path + "/messages" or folder.get("isHidden"):
                 return self.send_json(400, {})
+            if "listing_status" in mail:
+                return self.send_json(mail["listing_status"], {})
             if url.query == "$skip=25":
                 row = last
                 if token == profiles[0]["user_id"]:
@@ -141,7 +148,16 @@ def outlook(monkeypatch, mail):
 
     with Serving(Handler) as server:
 
-        def sync(kind, *, account=MAILBOX, metadata=None, enabled=None, limit=8 << 20, **changes):
+        def sync(
+            kind,
+            *,
+            account=MAILBOX,
+            metadata=None,
+            enabled=None,
+            limit=8 << 20,
+            known=None,
+            **changes,
+        ):
             nonlocal last, path, folder
             path = f"/v1.0/users/{account}/mailFolders/AAMk%2B%2FA%3D"
             folder = {"id": FOLDER, "isHidden": False, **(metadata or {})}
@@ -151,14 +167,17 @@ def outlook(monkeypatch, mail):
             scope = {"mailbox_id": account.upper(), "folder_id": FOLDER}
             if enabled is not None:
                 scope["include_attachments"] = enabled
+            settings = {
+                "access_token": {"env": "FYRR_OUTLOOK_TOKEN"},
+                "api_endpoint": server.endpoint,
+                "profiles": profiles if kind in ("permissions", "sync") else [],
+            }
+            if kind == "sync":
+                return scan("outlook", settings, scope, known, readers=())
             return testkit.run_sync(
                 "outlook",
                 kind,
-                settings={
-                    "access_token": {"env": "FYRR_OUTLOOK_TOKEN"},
-                    "api_endpoint": server.endpoint,
-                    "profiles": profiles if kind == "permissions" else [],
-                },
+                settings=settings,
                 permissions="sync" if kind == "permissions" else "fixed",
                 scope=scope,
                 limits=replace(
@@ -309,17 +328,68 @@ def test_attachment_access(outlook, mail):
     for other in ([first], [first, _file("B", b"bad")], [first, second | {"id": "C"}]):
         mail["other"] = other
         assert readers() == both[:1]
-    mail["denied"] = True
     mail["files"] = mail["other"] = [first]
+    mail["personal_denial"] = True
+    grants = outlook("permissions", enabled=True, toRecipients=[]).documents[0]["body"]
+    assert [doc["readers"] for doc in grants["documents"]] == [both, both[1:]]
+    del mail["personal_denial"]
+    mail["denied"] = True
     assert readers() == both[1:]
     with pytest.raises(ValueError, match="outlook_message_invalid"):
         outlook("content", enabled=True, hasAttachments=1)
-    for change in ({"changeKey": "v2"}, {"parentFolderId": "other"}, {"id": "AAkX"}):
-        mail["current"] = change
-        with pytest.raises(ValueError, match="outlook_message_changed"):
-            outlook("content", enabled=True)
     outlook("content", enabled=True, isDraft=True)
     assert len(mail["requests"]) == 3
+    for status in (403, 404):
+        mail["listing_status"] = status
+        with pytest.raises(ValueError, match="http_failure"):
+            readers()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        {"current": {"changeKey": "v2"}},
+        {"current": {"parentFolderId": "other"}},
+        {"current": {"id": "AAkX"}},
+        {"file_status": 403},
+        {"file_status": 404},
+    ],
+)
+def test_attachment_recovery(outlook, mail, failure):
+    mail["files"] = [_file("A", b"before")]
+    known = {}
+
+    def source():
+        return outlook("sync", enabled=True, known=known, toRecipients=[])
+
+    def changes():
+        return [row for batch in source().content(None) for row in batch.changes.to_pylist()]
+
+    first, second = changes()
+    known.update({row["root_id"]: row["source_revision"] for row in (first, second)})
+    both = next(source().permissions(None)).documents[0].readers
+    assert len(both) == 2
+
+    mail.update(failure, denied=True)
+    one, withheld = next(source().permissions(None)).documents
+    assert one.readers == both[1:] and not withheld.readers
+    assert [user.id for user in next(source().members(None)).users] == [both[1][4:]]
+
+    mail["files"] = [_file("A", b"after")]
+    known["gone"] = "previous"
+    invalid, deleted = changes()
+    assert invalid["root_id"] == second["root_id"]
+    assert invalid["source_revision"].startswith("invalid:")
+    assert [s["text"] for s in invalid["sections"]] == ["\0"]
+    assert deleted["op"] == "delete" and deleted["root_id"] == "gone"
+    del known["gone"]
+    for key in failure:
+        del mail[key]
+    [updated] = changes()
+    assert updated["sections"][1]["text"].endswith("after")
+    assert not next(source().permissions(None)).documents[1].readers
+    known[updated["root_id"]] = updated["source_revision"]
+    assert next(source().permissions(None)).documents[1].readers == both[1:]
 
 
 def test_visibility(outlook):

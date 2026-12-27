@@ -112,10 +112,13 @@ different IDs.
 
 - Only visible messages with `hasAttachments = true` get extra Graph reads.
   Per message and account on each pass, fyrr reads up to eight pages of
-  metadata, considers the first eight entries, downloads up to eight files
-  in ID order and checks the message version and folder once more.
-  That adds at most 17 GET requests before retries.
-  [Scan and retry limits](README.md#what-every-connector-does) still apply.
+  metadata, considers the first eight entries (including inline images),
+  downloads up to eight files in ID order and checks the message version
+  and folder once more. That adds at most 17 GET requests before retries.
+- A message with one download adds at least three requests. About 3,300 such
+  messages can exhaust the [10,000-request limit](README.md#what-every-connector-does).
+  Use a smaller folder. If repeated extraction takes too long, raise
+  [`--timeout`](../cli.md#sync-sources) for `writer sync` or `writer serve`.
 - Only non-inline file attachments qualify. fyrr skips attached messages,
   events, contacts and cloud links. It never follows links or marks mail as read.
 - Decoded files together must fit `writer.document_max_bytes` and the
@@ -124,8 +127,12 @@ different IDs.
   A file that does not fit is skipped in full. If the combined document
   exceeds the commit budget, fyrr keeps just the original message.
 - Unsupported, encrypted, empty, damaged or timed-out files add no text.
-  If the parser cannot start, check the `documents` extra. If the message
-  changes during the read, retry the sync.
+  If the parser cannot start, check the `documents` extra.
+- If the message changes during the read or Graph denies access to a file
+  or reports it missing, the scan continues with the other messages.
+  A content sync keeps the last published version and tries again on the
+  next run. A permissions sync withholds access until the reader can prove
+  the indexed version again. A failed folder listing still stops the scan.
 
 Attachments share the message's readers. With `fixed`, everyone in `readers`
 can search them. With `sync`, the primary account and each reader must see

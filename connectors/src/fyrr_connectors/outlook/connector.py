@@ -13,8 +13,9 @@ from .._files import require_documents
 from .._graph import pages
 from .._graph_access import GraphSnapshot
 from .._html import text
+from .._item_scan import ItemError
 from .._snapshot import Document
-from ..arrow import Upsert
+from ..arrow import Section, Upsert
 from ..connector import ContentBatcher
 from .attachments import attach
 from .config import MAIL_ID, Scope, Settings
@@ -150,7 +151,18 @@ class Outlook(GraphSnapshot[Scope]):
         if not isinstance(doc, _Message) or not doc.attach or row.sections[0].text == "\0":
             return row
         limits = self.context.limits
-        candidate = doc.attach(row, limits.document_max_bytes)
+        try:
+            candidate = doc.attach(row, limits.document_max_bytes)
+        except ValueError as error:
+            if not isinstance(error, ItemError) and (
+                getattr(error, "status", None) not in (403, 404)
+                or getattr(error, "transient", False)
+            ):
+                raise
+            # Keep the listed root, but never prove access with an incomplete read.
+            return replace(
+                row, sections=[Section(text="\0")], source_revision="invalid:" + row.source_revision
+            )
         if candidate is not row:
             # Even text that fits can push the whole message over the commit budget.
             batcher = ContentBatcher(limits)
