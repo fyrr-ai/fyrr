@@ -95,6 +95,19 @@ async fn cursor_signature(config: &Path, payload: &str) -> String {
         .to_owned()
 }
 
+fn change_document(config: &Path, action: &str, source: &str, root: &str) -> Value {
+    let args = [
+        "writer",
+        "document",
+        action,
+        "--source",
+        source,
+        "--root-id",
+        root,
+    ];
+    super::hosts::command(config, &args)
+}
+
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 #[allow(clippy::print_stderr)]
@@ -127,6 +140,30 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
         "list_filters debug real-path cost: {}",
         counts["metadata"]["telemetry"]
     );
+    for url in ["test://shared", "test://missing"] {
+        let refused = super::hosts::host_command(&config)
+            .args(["writer", "document", "hide", "--url", url])
+            .output()
+            .unwrap();
+        assert!(!refused.status.success());
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("document_url_not_unique"),
+            "{}",
+            report(&refused)
+        );
+    }
+    let change = |action| change_document(&config, action, "allowed", "r7");
+    assert_eq!(change("hide")["changed"], true);
+    assert_eq!(change("hide")["changed"], false);
+    let filters = body(client.call("list_filters", json!({})));
+    assert_eq!(filters["projects"]["values"][0]["count"], 7);
+    let first = body(client.call(
+        "search",
+        json!({"order":"updated_at","limit":1,"output":"metadata"}),
+    ));
+    assert_eq!(first["hits"][0]["root_id"], "r6");
+    assert_eq!(change("show")["changed"], true);
+    assert_eq!(change("show")["changed"], false);
     let listing = body(client.call(
         "search",
         json!({"order":"updated_at","limit":75,"output":"metadata"}),
@@ -453,9 +490,18 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
     for chunk in fyrr_writer::chunk::chunks(&hidden_text) {
         root.embedding.insert_both(chunk, vector.clone());
     }
+    change_document(&config, "hide", "allowed", changed_root);
     sync_fixture(&config);
     success(&config, &["writer", "commit"]);
+    success(&config, &["writer", "maintain"]);
     let mut fresh = Mcp::open(&config);
+    let withdrawn = body(fresh.call(
+        "fetch",
+        json!({"source_id":"allowed","root_id":changed_root,"window":window}),
+    ));
+    assert_eq!(withdrawn["documents"], json!([]));
+    assert_eq!(withdrawn["document_changed"], false);
+    change_document(&config, "show", "allowed", changed_root);
     error(
         fresh.call("fetch", json!({"cursor":cursor})),
         "stale_cursor",
@@ -1362,8 +1408,54 @@ async fn tools_vectorless_publication_on_storage() {
             "{args}"
         );
     }
+    let change = |action| change_document(&config, action, "_api", "a");
+    assert_eq!(change("hide")["schema_version"], "7.0");
+    let (status, result) = reader
+        .post(
+            &key,
+            "dense-fixture/query",
+            &json!({"query":"alpha","consistency":"strong"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["hits"].as_array().unwrap().len(), 2);
+    assert!(
+        result["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|hit| hit["root_id"] != "a")
+    );
+    let counted = body(client.call("aggregate", json!({"aggregations":[{"op":"count"}]})));
+    assert_eq!(counted["groups"][0]["values"][0], 2);
+    assert_eq!(change("show")["schema_version"], "6.0");
+    // All entries fit in the predicate, including quotes and a multibyte ID.
+    change_policy(&config, |policy| {
+        policy.schema_version = fyrr_core::SchemaVersion::new(7, 0);
+        policy.hidden_documents = (0..fyrr_core::publication::PolicyArtifact::MAX_HIDDEN_DOCUMENTS)
+            .map(|n| fyrr_core::mcp::DocumentKey {
+                source_id: "_api".into(),
+                root_id: format!("článek '{n}'"),
+            })
+            .collect();
+    })
+    .await;
+    let refused = super::hosts::host_command(&config)
+        .args(["writer", "document", "hide", "--source=_api", "--root-id=a"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("hidden_documents_full"));
+    assert_eq!(
+        super::hosts::command(&config, &["reader", "search", "alpha"])["hits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
     // A policy-only withdrawal takes effect on the next strong read.
     change_policy(&config, |policy| {
+        policy.hidden_documents.clear();
+        policy.schema_version = fyrr_core::SchemaVersion::new(6, 0);
         policy.retired_sources.insert(
             "_api".into(),
             fyrr_core::publication::RetiredSource {
@@ -1427,7 +1519,13 @@ async fn tools_vectorless_publication_on_storage() {
             .json(&json!({"query":"alpha","consistency":"strong"}))
             .send()
     };
-    assert_eq!(query().await.unwrap().status(), 200);
+    let hits = async || query().await.unwrap().json::<Value>().await.unwrap()["hits"].clone();
+    assert_eq!(hits().await[0]["root_id"], "a");
+    let change = |action| change_document(&config, action, "_api", "a");
+    assert_eq!(change("hide")["schema_version"], "7.0");
+    assert_eq!(hits().await, json!([]));
+    assert_eq!(change("show")["schema_version"], "5.0");
+    assert_eq!(hits().await[0]["root_id"], "a");
     change_policy(&config, |policy| {
         policy.schema_version = fyrr_core::SchemaVersion::new(6, 0);
         policy.settings.embedding = None;

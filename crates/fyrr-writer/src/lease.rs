@@ -89,9 +89,7 @@ pub(crate) fn version_of(meta: &ObjectMeta) -> UpdateVersion {
 /// The version of a stored document that is written again. One of a newer minor
 /// holds fields that this build does not know and would drop.
 pub(crate) fn rewritten<T: Contract>(found: SchemaVersion) -> Result<SchemaVersion> {
-    let current = T::VECTORLESS_VERSION
-        .filter(|version| version.major == found.major)
-        .unwrap_or(T::VERSION);
+    let current = T::version_for(found);
     if found > current {
         return Err(WriterError::NewerReleaseRequired);
     }

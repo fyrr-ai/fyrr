@@ -166,7 +166,7 @@ impl PreparedReader {
             .get_or_try_init(|| async {
                 let admission = self
                     .flight(None, self.mirror.for_current_request())
-                    .admit(self.policy.clone(), Self::api_predicate())
+                    .admit(self.policy.clone(), Self::api_predicate(), false)
                     .await?;
                 // Chains alone cannot prove the contents of a copied dataset.
                 if content_rows(&self.dataset).await != Some(admission.admitted) {
@@ -176,6 +176,11 @@ impl PreparedReader {
             })
             .await?
             .clone();
+        // The generation-wide mask proves that every content row belongs to
+        // the open API source. A withdrawal needs a mask keyed by policy too.
+        if !self.policy.hidden_documents.is_empty() {
+            return self.build_rows().await;
+        }
         self.bind(admission);
         self.settle_once().await;
         Ok(())
@@ -202,6 +207,10 @@ impl PreparedReader {
         // `grant` drops the previous mask: a cancelled build leaves no row
         // selected, and the next request that takes rows builds the mask again.
         self.grant()?;
+        self.build_rows().await
+    }
+
+    async fn build_rows(&mut self) -> Result<()> {
         let build_started = Instant::now();
         let (admission, built) = match self.admission_plan()? {
             AdmissionPlan::Cached(admission) => (admission, false),
@@ -229,12 +238,7 @@ impl PreparedReader {
 
         // Prepare the scan outside the mutex, then recheck for a worker
         // that finished or started one in the meantime.
-        let predicate = Self::predicate(
-            &self.namespace.config,
-            &self.identity,
-            &self.policy,
-            self.scope.principal(),
-        )?;
+        let predicate = self.row_predicate()?;
         let flight_mirror = self.mirror.for_current_request();
         let mut cache = self.lock_admissions()?;
         if let Some(admission) = cache.lookup(&key) {
@@ -245,28 +249,37 @@ impl PreparedReader {
                 .admission_flights
                 .join_or_start(key, &self.namespace.admission_cache, |guard| {
                     self.flight(Some(guard), flight_mirror)
-                        .admit(self.policy.clone(), predicate)
+                        .admit(self.policy.clone(), predicate, true)
                         .boxed()
                 });
         Ok(AdmissionPlan::Wait(shared))
     }
 
-    /// Without retired sources the permission predicate alone decides admission.
-    /// Keep a complete index result as bitmaps instead of expanding its row IDs.
+    /// Keep a complete index result as bitmaps unless there are withdrawals.
+    /// Check hidden keys in the same scan as retired sources. A SQL exclusion
+    /// here would open the root index of each segment just to build the mask.
     pub(super) async fn admission_rows(
         dataset: &Dataset,
         predicate: &str,
         retired: &BTreeMap<String, RetiredSource>,
+        hidden: &BTreeSet<(&str, &str)>,
     ) -> Result<(RowAddrTreeMap, u64)> {
-        let by_source = !retired.is_empty();
-        let columns: &[&str] = if by_source { &["source_id"] } else { &[] };
+        let columns: &[&str] = if !hidden.is_empty() {
+            &["source_id", "root_id"]
+        } else if !retired.is_empty() {
+            &["source_id"]
+        } else {
+            &[]
+        };
         let mut scan = dataset.scan();
         scan.project(columns).map_err(|_| PublicationInvalid)?;
         scan.filter(predicate)
             .map_err(|_| AuthorizationUnavailable)?
             .with_row_id();
         let mut plan = scan.create_plan().await.map_err(|_| StorageUnavailable)?;
-        if !by_source && let Some(rows) = Self::exact_index_rows(dataset, &mut plan).await? {
+        if columns.is_empty()
+            && let Some(rows) = Self::exact_index_rows(dataset, &mut plan).await?
+        {
             return Ok(rows);
         }
         let mut stream = lance_datafusion::exec::execute_plan(plan, Default::default())
@@ -274,12 +287,21 @@ impl PreparedReader {
         let mut eligible = RowAddrTreeMap::new();
         let mut admitted = 0;
         while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
-            let sources = if by_source {
-                Some(strings(&batch, "source_id")?)
-            } else {
-                None
-            };
-            admitted += row_masks::admit(&mut eligible, ids(&batch)?.values(), sources, retired);
+            let sources = (!columns.is_empty())
+                .then(|| strings(&batch, "source_id"))
+                .transpose()?;
+            let roots = (!hidden.is_empty())
+                .then(|| strings(&batch, "root_id"))
+                .transpose()?;
+            admitted += row_masks::admit(
+                &mut eligible,
+                ids(&batch)?.values(),
+                sources,
+                |row, source| {
+                    retired.contains_key(source)
+                        || roots.is_some_and(|roots| hidden.contains(&(source, roots.value(row))))
+                },
+            );
         }
         Ok((eligible, admitted))
     }
@@ -296,7 +318,7 @@ impl PreparedReader {
         {
             return Ok(());
         }
-        if self.current.public {
+        if self.current.public && self.policy.hidden_documents.is_empty() {
             let started = Instant::now();
             if !matches!(self.settle_roots().await, Ok(true)) {
                 return Ok(());
@@ -497,7 +519,12 @@ impl PreparedReader {
         Ok(AuthorizationCacheKey {
             namespace: self.published().name().to_owned(),
             incarnation: self.manifest.incarnation.clone(),
-            subject: self.scope.http_key().cloned().unwrap_or(self.principal()?),
+            // Authenticated subjects always have a nonempty key.
+            subject: if self.current.public {
+                String::new()
+            } else {
+                self.scope.http_key().cloned().unwrap_or(self.principal()?)
+            },
             identity: self.head.identity.digest.clone(),
             identity_generation: self.head.identity.generation,
             policy: self.head.policy.digest.clone(),
@@ -653,7 +680,12 @@ struct AdmissionFlight {
 }
 
 impl AdmissionFlight {
-    async fn admit(self, policy: Arc<PolicyArtifact>, predicate: String) -> AdmissionResult {
+    async fn admit(
+        self,
+        policy: Arc<PolicyArtifact>,
+        predicate: String,
+        apply_hidden: bool,
+    ) -> AdmissionResult {
         let dataset = self
             .unmirrored
             .with_object_store_wrappers([Arc::new(self.mirror) as Arc<dyn WrappingObjectStore>]);
@@ -665,8 +697,15 @@ impl AdmissionFlight {
         };
         #[cfg(test)]
         self.test_hooks.admission_scan.wait_once().await;
+        let hidden = policy
+            .hidden_documents
+            .iter()
+            .filter(|_| apply_hidden)
+            .map(|key| (key.source_id.as_str(), key.root_id.as_str()))
+            .collect();
         let (mut eligible, admitted) =
-            PreparedReader::admission_rows(&dataset, &predicate, &policy.retired_sources).await?;
+            PreparedReader::admission_rows(&dataset, &predicate, &policy.retired_sources, &hidden)
+                .await?;
         // Converts containers to runs where that is smaller; the rows are unchanged.
         eligible.optimize();
         let unindexed = PreparedReader::unindexed_rows(&eligible, |fragment| {
@@ -1298,17 +1337,37 @@ impl PreparedReader {
         format!("source_id = {}", sql(fyrr_core::connector::API_SOURCE_ID))
     }
 
-    pub(crate) fn admission_predicate(&self) -> Result<String> {
+    fn row_predicate(&self) -> Result<String> {
         if self.current.public {
             self.check_public(&self.head)?;
             return Ok(Self::api_predicate());
         }
-        let predicate = Self::predicate(
+        Self::predicate(
             &self.namespace.config,
             &self.identity,
             &self.policy,
             self.scope.principal(),
-        )?;
+        )
+    }
+
+    pub(crate) fn admission_predicate(&self) -> Result<String> {
+        let mut predicate = self.row_predicate()?;
+        if !self.policy.hidden_documents.is_empty() {
+            let hidden = self
+                .policy
+                .hidden_documents
+                .iter()
+                .map(|key| {
+                    format!(
+                        "(source_id={} AND root_id={})",
+                        sql(&key.source_id),
+                        sql(&key.root_id)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            predicate = format!("({predicate}) AND NOT ({hidden})");
+        }
         if self.policy.retired_sources.is_empty() {
             return Ok(predicate);
         }

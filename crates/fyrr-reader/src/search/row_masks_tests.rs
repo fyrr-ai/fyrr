@@ -194,7 +194,12 @@ fn admission(
 ) -> (RowAddrTreeMap, u64) {
     let (mut eligible, mut admitted) = (RowAddrTreeMap::new(), 0);
     for (ids, sources) in batches {
-        admitted += row_masks::admit(&mut eligible, ids, by_source.then_some(sources), retired);
+        admitted += row_masks::admit(
+            &mut eligible,
+            ids,
+            by_source.then_some(sources),
+            |_, source| retired.contains_key(source),
+        );
     }
     (eligible, admitted)
 }
@@ -580,7 +585,6 @@ fn row_mask_steps_microbench() {
     use std::time::Instant;
     const FRAGMENTS: u64 = 60;
     const ROWS: u64 = 50_000;
-    let none = BTreeMap::<String, ()>::new();
     for every in [1u64, 10, 100] {
         let ids: Vec<u64> = (0..FRAGMENTS)
             .flat_map(|f| {
@@ -603,7 +607,7 @@ fn row_mask_steps_microbench() {
         let by_row = best(&mut || {
             let mut eligible = RowAddrTreeMap::new();
             for batch in &scan {
-                row_masks::admit(&mut eligible, batch, None, &none);
+                row_masks::admit(&mut eligible, batch, None, |_, _| false);
             }
             eligible
         });
@@ -616,7 +620,9 @@ fn row_mask_steps_microbench() {
         let by_source = best(&mut || {
             let mut eligible = RowAddrTreeMap::new();
             for (batch, sources) in scan.iter().zip(&sources) {
-                row_masks::admit(&mut eligible, batch, Some(sources), &retired);
+                row_masks::admit(&mut eligible, batch, Some(sources), |_, source| {
+                    retired.contains_key(source)
+                });
             }
             eligible
         });

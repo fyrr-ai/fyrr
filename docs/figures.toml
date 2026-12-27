@@ -384,8 +384,13 @@ texts = [
 ]
 
 [[limit]]
+doc = "docs/upgrades.md"
+texts = ["At their next version check, within 60 seconds,"]
+
+[[limit]]
 doc = "docs/cli.md"
 texts = [
+  "within 60 seconds",
   "`writer.commit.coalescing_timer` (default 60 s)",
   "over about 3.7 TiB on S3, or 16 GiB on local storage",
 ]
@@ -1115,6 +1120,7 @@ texts = [
   "| Up to `reader.version_check_interval`, at most 30 s. At the latest two intervals after the publication, 60 s by default |",
   "or one with a name over 256 bytes.",
   "at most 60 seconds later",
+  "at most 60 seconds after publication",
 ]
 
 [[derived]]

@@ -142,6 +142,18 @@ async fn identity_explain_agrees_with_fetch_on_storage() {
         assert_eq!(writes.load(Ordering::Relaxed), 0);
     };
     check("a", "not_read_yet").await;
+    super::hosts::command(
+        &commit,
+        &[
+            "writer",
+            "document",
+            "hide",
+            "--source",
+            "incremental",
+            "--root-id",
+            "a",
+        ],
+    );
     let text = std::fs::read_to_string(&worker).unwrap().replace_exactly(
         "[reader]",
         "[writer]\ndocument_max_bytes='64KiB'\n[reader]",
@@ -179,6 +191,15 @@ async fn identity_explain_agrees_with_fetch_on_storage() {
     check("missing", "unknown").await;
     check("test://článek", "unknown").await;
     fyrr_core::clock::advance(std::time::Duration::from_secs(20 * 60)).unwrap();
+    check("a", "unknown").await;
+    assert_eq!(
+        super::hosts::command(&commit, &["writer", "document", "list"]),
+        json!([{"source_id":"incremental","root_id":"a"}])
+    );
+    super::hosts::command(
+        &commit,
+        &["writer", "document", "show", "--url", "test://a"],
+    );
     check("a", "account_not_linked").await;
     directory.links.push(AccountLink {
         source: "incremental".into(),
@@ -187,6 +208,15 @@ async fn identity_explain_agrees_with_fetch_on_storage() {
     });
     pulled(&commit, &directory);
     check("test://a", "visible").await;
+    super::hosts::command(
+        &commit,
+        &["writer", "document", "hide", "--url", "test://a"],
+    );
+    check("test://a", "unknown").await;
+    super::hosts::command(
+        &commit,
+        &["writer", "document", "show", "--url", "test://a"],
+    );
     input(
         &root,
         json!({"epoch":2,"permissions":[[{"id":"a","revision":"p2","readers":[]}]],

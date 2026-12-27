@@ -267,6 +267,10 @@ pub struct PolicyArtifact {
     /// rejects their envelopes. An entry is never removed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub retired_sources: BTreeMap<String, RetiredSource>,
+    /// Denied across all revisions. Only the separate 7.x schema carries this set.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    #[schemars(skip)]
+    pub hidden_documents: BTreeSet<crate::mcp::DocumentKey>,
     /// The namespace is frozen: API writes and connector syncs are refused
     /// while it stays readable. An envelope that was prepared before the
     /// switch is still committed.
@@ -285,10 +289,30 @@ pub struct RetiredSource {
     pub purged_at: Option<DateTime<Utc>>,
 }
 
+impl PolicyArtifact {
+    pub const VECTORLESS_VERSION: SchemaVersion = SchemaVersion::new(6, 0);
+    pub const HIDDEN_VERSION: SchemaVersion = SchemaVersion::new(7, 0);
+    pub const MAX_HIDDEN_DOCUMENTS: usize = 64;
+
+    pub fn publication_version(&self) -> SchemaVersion {
+        if !self.hidden_documents.is_empty() {
+            Self::HIDDEN_VERSION
+        } else if self.settings.embedding.is_none() {
+            Self::VECTORLESS_VERSION
+        } else {
+            Self::VERSION
+        }
+    }
+}
+
 impl Contract for PolicyArtifact {
     const NAME: &'static str = "policy-artifact";
     const VERSION: SchemaVersion = POLICY_CONTRACT_VERSION;
-    const VECTORLESS_VERSION: Option<SchemaVersion> = Some(SchemaVersion::new(6, 0));
+    const VERSIONS: &'static [SchemaVersion] = &[
+        Self::VERSION,
+        Self::VECTORLESS_VERSION,
+        Self::HIDDEN_VERSION,
+    ];
     const CHECK_DOCUMENT: Option<crate::version::DocumentCheck> =
         Some(NamespaceSettings::check_complete);
     const CHECK_DOCUMENT_IN_DESERIALIZE: bool = true;
@@ -314,7 +338,17 @@ impl Contract for PolicyArtifact {
                 return Err("retired_sources: purged before retired".into());
             }
         }
-        self.settings.validate_stored::<Self>(self.schema_version)?;
+        if self.schema_version.major != self.publication_version().major {
+            return Err("policy major does not match embedding and hidden documents".into());
+        }
+        if self.hidden_documents.len() > Self::MAX_HIDDEN_DOCUMENTS {
+            return Err("too many hidden documents".into());
+        }
+        for key in &self.hidden_documents {
+            check_id("hidden_documents.source_id", &key.source_id)?;
+            check_id("hidden_documents.root_id", &key.root_id)?;
+        }
+        self.settings.validate()?;
         for (source, tokens) in &self.fixed_grants {
             check_id("fixed_grants.source", source)?;
             if tokens
@@ -704,10 +738,14 @@ impl Lease {
     }
 }
 
+impl ContentManifest {
+    pub const VECTORLESS_VERSION: SchemaVersion = SchemaVersion::new(7, 0);
+}
+
 impl Contract for ContentManifest {
     const NAME: &'static str = "content-manifest";
     const VERSION: SchemaVersion = MANIFEST_CONTRACT_VERSION;
-    const VECTORLESS_VERSION: Option<SchemaVersion> = Some(SchemaVersion::new(7, 0));
+    const VERSIONS: &'static [SchemaVersion] = &[Self::VERSION, Self::VECTORLESS_VERSION];
     const CHECK_DOCUMENT: Option<crate::version::DocumentCheck> =
         Some(NamespaceSettings::check_complete);
     const CHECK_DOCUMENT_IN_DESERIALIZE: bool = true;

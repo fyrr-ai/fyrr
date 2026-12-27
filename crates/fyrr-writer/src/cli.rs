@@ -18,6 +18,7 @@ use fyrr_core::units::ConfigDuration;
 use fyrr_reader::artifact;
 use fyrr_storage::{StorageError, head_in, namespace_store};
 
+pub use crate::membership::document::DocumentAction;
 pub use crate::membership::explain::Explain;
 use crate::python;
 use crate::sync::{self, SyncOptions};
@@ -137,6 +138,9 @@ pub enum WriterCommand {
         #[command(subcommand)]
         action: NamespaceAction,
     },
+    /// Hide, show or list hidden documents in this namespace.
+    #[command(subcommand)]
+    Document(DocumentAction),
     /// Retire or purge a source.
     Source {
         #[command(subcommand)]
@@ -323,6 +327,7 @@ pub fn run(
             | WriterCommand::Serve { .. }
             | WriterCommand::Keys
             | WriterCommand::Verify
+            | WriterCommand::Document(_)
             | WriterCommand::Explain(_)
     );
     with_config(path, existing, |loaded, runtime| {
@@ -531,6 +536,9 @@ pub fn run(
                     .await?;
                     Ok(serde_json::Value::Array(rows))
                 })
+            }
+            WriterCommand::Document(action) => {
+                runtime_command(runtime, crate::membership::document::run(config, action))
             }
             WriterCommand::Explain(args) => {
                 runtime_command(runtime, crate::membership::explain::run(config, args))

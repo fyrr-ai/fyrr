@@ -509,7 +509,7 @@ async fn a_row_id_admission_scan_selects_the_rows_of_the_source_scan() {
         for (subject, predicate, _) in subjects() {
             for sources in [&BTreeMap::new(), &retired] {
                 let (eligible, count) =
-                    PreparedReader::admission_rows(dataset, &predicate, sources)
+                    PreparedReader::admission_rows(dataset, &predicate, sources, &BTreeSet::new())
                         .await
                         .unwrap();
                 let hidden: Vec<_> = sources.keys().map(String::as_str).collect();

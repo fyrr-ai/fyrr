@@ -92,6 +92,13 @@ A right that ends at the source passes three steps before readers know:
 A change that you make in fyrr yourself, such as a retired source or a removed key, starts at
 step 2.
 
+To [hide one document](cli.md#hide-one-document) from everyone (needs v0.3.0),
+upgrade all readers first. A 0.2.1 reader refuses the whole namespace under
+policy 7.0. The command publishes the rule without waiting for a sync or commit.
+It applies at the next check, at most 60 seconds after publication. Readers
+exclude the document before ranking and treat it as missing in fetch, counts
+and filter lists. The rule leaves the data in storage.
+
 **fyrr never ends a right because it is old.** The rights published last stay in force until
 newer ones replace them. A failed or partial read publishes nothing. So watch the reads:
 `fyrr writer status` shows the age of the last permissions and members read of each source

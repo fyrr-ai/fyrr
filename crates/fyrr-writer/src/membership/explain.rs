@@ -26,43 +26,15 @@ const URL: Answer = (
 #[derive(Debug, Clone, PartialEq, Eq, clap::Parser)]
 pub struct Explain {
     /// Canonical person, as for identity.stdio_user.
-    #[arg(long, value_parser = explain_id)]
+    #[arg(long, value_parser = super::document::identifier)]
     person: String,
-    /// Configured source ID. Use with --root-id.
-    #[arg(long, required_unless_present = "url", requires = "root_id", value_parser = explain_id)]
-    source: Option<String>,
-    /// Exact document ID in the source.
-    #[arg(long, requires = "source", value_parser = explain_id)]
-    root_id: Option<String>,
-    /// Exact source URL of one published document.
-    #[arg(long, conflicts_with_all = ["source", "root_id"], value_parser = explain_url)]
-    url: Option<String>,
-}
-
-fn explain_id(text: &str) -> Result<String, String> {
-    fyrr_core::limits::check_id("identifier", text)?;
-    Ok(text.to_owned())
-}
-
-fn explain_url(text: &str) -> Result<String, String> {
-    let lookup = fyrr_core::mcp::FetchInput {
-        uri: Some(text.to_owned()),
-        source_id: None,
-        root_id: None,
-        documents: None,
-        cursor: None,
-        window: None,
-        deadline_ms: None,
-    };
-    lookup
-        .validate()
-        .map_err(|_| "expected a valid source URL".to_owned())?;
-    Ok(text.trim().to_owned())
+    #[command(flatten)]
+    document: super::document::Selector,
 }
 
 pub(crate) async fn run(config: &Config, args: &Explain) -> Result<serde_json::Value> {
-    let source = args.source.as_deref();
-    let root_id = args.root_id.as_deref();
+    let source = args.document.source.as_deref();
+    let root_id = args.document.root_id.as_deref();
     crate::secrets::check_key(config)?;
     let (store, root) = namespace_store(config)?;
     let store = store.as_ref();
@@ -99,7 +71,7 @@ pub(crate) async fn run(config: &Config, args: &Explain) -> Result<serde_json::V
     }
     let mut config = config.clone();
     config.identity.stdio_user = Some(args.person.clone());
-    let lookup = match (source, root_id, args.url.as_deref()) {
+    let lookup = match (source, root_id, args.document.url.as_deref()) {
         (Some(s), Some(r), None) => format!("source_id={} AND root_id={}", sql(s), sql(r)),
         (None, None, Some(url)) => format!("source_uri={}", sql(url)),
         _ => return Err(WriterError::ConfigurationInvalid),
@@ -182,9 +154,16 @@ async fn published(
             readers.extend(apply::tokens(&batch, row)?);
         }
     }
-    let Some((source, _, state)) = document else {
+    let Some((source, root_id, state)) = document else {
         return Ok(None);
     };
+    if policy
+        .hidden_documents
+        .iter()
+        .any(|key| key.source_id == source && key.root_id == root_id)
+    {
+        return Ok(Some(UNKNOWN));
+    }
     let answer = if policy.retired_sources.contains_key(&source) {
         ("source_retired", "Check why the source was retired.")
     } else if identity.closed().is_some() || !fyrr_storage::directory_published(config, identity) {

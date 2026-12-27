@@ -95,7 +95,7 @@ impl JsonSchema for McpTime {
 }
 
 /// A document's logical identity.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentKey {
     #[schemars(length(min = 1, max = MAX_ID_BYTES))]

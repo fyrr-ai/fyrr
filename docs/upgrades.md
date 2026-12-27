@@ -8,7 +8,8 @@
 >   each one, and only a release `0.x.0` can bring one.
 > - fyrr promises [compatibility](#compatibility) from v0.2.0 on. It does not read data of
 >   v0.1.x: recreate it.
-> - Once a newer writer has written, an older writer can be refused. Readers go on serving.
+> - Once a newer writer has written, an older writer can be refused. Readers keep
+>   serving the [namespace formats](#namespace-formats) they support.
 
 ## Find what you need
 
@@ -284,6 +285,15 @@ need no migration.
 | --- | --- | --- | --- |
 | With vectors, including vectors supplied by clients | 6.0 or 6.1 | 5.0 | Embedding profile |
 | Keyword search only (needs v0.3.0) | [7.0](../schemas/content-manifest-vectorless.schema.json) | [6.0](../schemas/policy-artifact-vectorless.schema.json) | Explicit `null` |
+
+**Before [hiding a document](cli.md#hide-one-document) (needs v0.3.0), upgrade
+every reader.** Both formats use [policy 7.0](../schemas/policy-artifact-hidden.schema.json)
+while any document is hidden. At their next version check, within 60 seconds,
+readers of 0.2.1 refuse policy 7.0 with `authorization_unavailable`. They already
+refuse keyword-only manifests.
+New readers accept all three policies. Showing the last hidden document restores
+the policy version in the table. The content manifest and embedding settings
+stay unchanged. There is no need to reindex.
 
 **If you supply vectors (needs v0.3.0).** In 0.2 you could omit `[embedding]` and
 still create a vector namespace. The new default is keyword search only. Before

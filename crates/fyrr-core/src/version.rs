@@ -108,14 +108,19 @@ pub trait Contract: Serialize + DeserializeOwned {
     /// The version this build writes by default.
     const VERSION: SchemaVersion;
 
-    /// A separate format for namespaces created without a vector column.
-    const VECTORLESS_VERSION: Option<SchemaVersion> = None;
+    /// The latest writable minor of each supported major.
+    const VERSIONS: &'static [SchemaVersion] = &[Self::VERSION];
+
+    fn version_for(found: SchemaVersion) -> SchemaVersion {
+        Self::VERSIONS
+            .iter()
+            .copied()
+            .find(|v| v.major == found.major)
+            .unwrap_or(Self::VERSION)
+    }
 
     fn check_version(found: SchemaVersion) -> Result<(), ContractError> {
-        if Self::VECTORLESS_VERSION.is_some_and(|v| v.major == found.major) {
-            return Ok(());
-        }
-        check_compatible(Self::NAME, Self::VERSION, found)
+        check_compatible(Self::NAME, Self::version_for(found), found)
     }
 
     /// Error-path check on the top-level members of a document that failed the
@@ -473,7 +478,7 @@ mod tests {
         let directory = root.join("../../fixtures/contracts").join(T::NAME);
         let newer = format!(
             "{}.0",
-            T::VECTORLESS_VERSION.unwrap_or(T::VERSION).major + 1
+            T::VERSIONS.iter().max().unwrap_or(&T::VERSION).major + 1
         );
         let unsupported = ContractError::UnsupportedMajor {
             contract: T::NAME,

@@ -130,10 +130,10 @@ async fn create_new(
         fixed_grants: fixed_grants(config)?,
         row_acl_sequence: None,
         retired_sources: Default::default(),
+        hidden_documents: Default::default(),
         read_only: false,
         schema_version: if settings.embedding.is_none() {
-            <PolicyArtifact as fyrr_core::Contract>::VECTORLESS_VERSION
-                .ok_or(WriterError::SettingsInvalid)?
+            PolicyArtifact::VECTORLESS_VERSION
         } else {
             <PolicyArtifact as fyrr_core::Contract>::VERSION
         },
@@ -2161,6 +2161,7 @@ pub(crate) mod tests {
                             fixed_grants: fixed_grants(&config).unwrap(),
                             row_acl_sequence: None,
                             retired_sources: Default::default(),
+                            hidden_documents: Default::default(),
                             read_only: false,
                             schema_version: <PolicyArtifact as fyrr_core::Contract>::VERSION,
                             namespace: config.namespace.name.clone(),
