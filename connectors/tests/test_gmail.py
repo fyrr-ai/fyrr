@@ -899,7 +899,9 @@ def team(monkeypatch):
         failure=None,
         join=join,
         messages={},
+        plain=set(),
         quota=None,
+        quota_limit=2,
         refused=None,
         tail={},
         directory=iter(()),
@@ -960,11 +962,14 @@ def team(monkeypatch):
         identity = path.split("/")[1]
         if account == state.quota:
             reads = sum(u == account and "/messages/" in p for u, p in state.calls)
-            if reads > (6 if scope["include_attachments"] else 2):
+            attached = scope["include_attachments"] and identity not in state.plain
+            if reads > state.quota_limit * (3 if attached else 1):
                 return 403, _quota("userRateLimitExceeded"), {}
         if account == "b@example.com" and identity == state.refused:
             return 404, {}, {}
         text = "Přehled 東京" if identity == "shared" else account
+        if identity in state.plain:
+            return 200, MESSAGE | {"id": identity, "payload": _part("text/plain", text)}, {}
         if "/attachments/" in path:
             status = (
                 next(state.downloads, 200)
@@ -996,7 +1001,11 @@ def team(monkeypatch):
         for batch in source(full=full).content(cursor):
             cursor = batch.cursor
             for row in batch.changes.to_pylist():
-                assert len(row["sections"]) == 1 + scope["include_attachments"]
+                attached = (
+                    scope["include_attachments"]
+                    and row["root_id"].split(":")[-1] not in state.plain
+                )
+                assert len(row["sections"]) == 1 + attached
                 state.known[row["root_id"]] = row["source_revision"]
         return cursor
 
@@ -1110,7 +1119,8 @@ def test_team_attachments(team, monkeypatch, failure):
         assert all(team.grants().values())
         # Deny content, then deny only one of the two permissions passes.
         team.downloads = iter([403, 403, 200] if failure == 403 else [404, 200, 404])
-        [batch] = team.source().content(initial.cursor)
+        assert not list(team.source().content(initial.cursor))
+        [batch] = team.source(full=True).content(initial.cursor)
         [bad] = batch.changes.to_pylist()
         assert bad["root_id"] == "gmail:a:shared" and bad["sections"][0]["text"] == "\0"
         assert [r for r, readers in team.grants().items() if not readers] == ["gmail:a:shared"]
@@ -1190,6 +1200,53 @@ def test_team_persistent_failure(team):
     assert not team.grants()["gmail:b:shared"]
     team.sync(cursor)
     assert all(team.grants().values())
+
+
+def test_team_enable_attachments_during_failure(team):
+    team.plain.add("private")
+    team.scope["include_attachments"] = False
+    cursor = team.sync(None)
+    assert all(team.grants().values())
+    team.scope["include_attachments"] = True
+    team.failure = "b@example.com"
+    assert not any(team.grants().values())
+    cursor = team.sync(cursor)
+    expected = {root for root in team.known if not root.startswith("gmail:b:")}
+    assert {root for root, readers in team.grants().items() if readers} == expected
+    team.failure = None
+    team.sync(cursor)
+    assert all(team.grants().values())
+    team.scope["include_attachments"] = False
+    assert all(
+        bool(readers) == root.endswith(":private") for root, readers in team.grants().items()
+    )
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_team_plain_mail_quota_recovery(team, full):
+    team.scope["include_attachments"] = True
+    team.failure = "b@example.com"
+    team.quota = "c@example.com"
+    team.quota_limit = 100
+    ids = [str(i) for i in range(130)]
+    team.messages[team.quota] = ids
+    team.plain.update(ids)
+
+    def reads():
+        return [(user, path.split("/")[-1]) for user, path in team.calls if "/messages/" in path]
+
+    cursor = team.sync(None, full=full)
+    assert len(team.known) == 102
+    cursor = team.sync(cursor)
+    assert reads() == [(team.quota, i) for i in ids[100:]]
+    team.failure = team.quota = None
+    cursor = team.sync(cursor)
+    assert {user for user, _ in reads()} == {"b@example.com"}
+    assert len(team.known) == 134
+    cursor = team.sync(cursor)
+    assert not reads()
+    team.sync(cursor, full=True)
+    assert [i for user, i in reads() if user == "c@example.com"] == ids
 
 
 @pytest.mark.parametrize("attachments", [False, True])

@@ -17,6 +17,7 @@ from .config import address
 from .connector import Gmail, _document, _ids, _read, _verify
 
 _BODY_ONLY = "body:"
+_FILES = "files:"
 
 
 def _members(api, group: str) -> dict[str, str]:
@@ -69,6 +70,7 @@ class Team:
         self.gmail = gmail
         self.context = gmail.context
         scope = self.context.scope
+        self.prefixes = (_FILES, _BODY_ONLY + _FILES) if scope.include_attachments else _BODY_ONLY
         key = self.context.settings.service_account
         assert key and scope.group and scope.admin
         token = ServiceToken(key, ("admin.directory.group.member.readonly",), scope.admin)
@@ -123,10 +125,11 @@ class Team:
         if doc is None:
             return None
         row = self.gmail._document_change(replace(doc, root_id=f"gmail:{uid}:{identity}"))
-        # A digest alone cannot prove that the published text has no attachments.
-        if len(row.sections) == 1:
-            return replace(row, source_revision=_BODY_ONLY + row.source_revision)
-        return row
+        # A plain message can have been checked for files without yielding any.
+        mark = _BODY_ONLY if len(row.sections) == 1 else ""
+        if scope.include_attachments:
+            mark += _FILES
+        return replace(row, source_revision=mark + row.source_revision)
 
     def roots(self, known: dict[str, str], *, permissions: bool = False) -> set[str]:
         roots: set[str] = set()
@@ -141,9 +144,9 @@ class Team:
                 continue
             for identity in ids:
                 root = f"gmail:{uid}:{identity}"
+                if permissions and not known.get(root, "").startswith(self.prefixes):
+                    continue
                 if prove_files:
-                    if root not in known:
-                        continue
                     try:
                         row = self._row(api, uid, identity)
                     except (ValueError, _http.ApiError) as error:
@@ -169,7 +172,6 @@ class Team:
         return set(owners.values()), {
             root: Grant(known[root], (owners[root.split(":")[1]],))
             for root in known.keys() & present
-            if self.context.scope.include_attachments or known[root].startswith(_BODY_ONLY)
         }
 
     def content(self, known: dict[str, str], cursor: str | None) -> Iterator[ContentBatch]:
@@ -180,12 +182,15 @@ class Team:
             f"gmail-team1:{int(scope.include_attachments)}:{self.context.limits.document_max_bytes}"
         )
         resume = not self.context.full and re.fullmatch(
-            stamp + r":(refresh|scan):([a-zA-Z0-9_-]{1,128}):(~|[a-zA-Z0-9_-]{0,512})", cursor or ""
+            stamp + r":(refresh|scan|full|retry):([a-zA-Z0-9_-]{1,128}):(~|[a-zA-Z0-9_-]{0,512})",
+            cursor or "",
         )
-        refresh = scope.include_attachments or self.context.full or cursor != stamp
-        mode, start, after = (
-            resume.groups() if resume else ("refresh" if refresh else "scan", "", "")
-        )
+        if resume:
+            mode, start, after = resume.groups()
+        else:
+            mode = "full" if self.context.full else "scan" if cursor == stamp else "refresh"
+            start = after = ""
+        refresh = mode != "scan"
         position = ""
         missing = set(known)
         failed: set[str] = set()
@@ -195,17 +200,21 @@ class Team:
             nonlocal position
             # Keep processing healthy mailboxes, but never checkpoint past the
             # first failed refresh, even if a later mailbox runs out of budget.
-            if mode != "refresh" or not failed:
+            if not refresh or not failed:
                 position = f"{stamp}:{mode}:{uid}:{identity}"
 
         def finish():
-            return position if mode == "refresh" and failed else stamp
+            if not refresh or not failed:
+                return stamp
+            # A full walk reached the end. Only the interrupted mailbox still
+            # needs a forced reread, not the healthy mailboxes that followed it.
+            return position.replace(f"{stamp}:full:", f"{stamp}:retry:", 1)
 
         def changes():
             nonlocal position
-            for uid, api, ids in self._walk(start, after, failed if mode == "refresh" else None):
+            for uid, api, ids in self._walk(start, after, failed if refresh else None):
                 prefix = f"gmail:{uid}:"
-                if mode == "refresh":
+                if refresh:
                     # "~" precedes the first message. An empty ID skips this mailbox.
                     advance(uid, after if uid == start else "~")
                 if ids is None:
@@ -214,17 +223,16 @@ class Team:
                     continue
                 missing.difference_update(prefix + i for i in ids)
                 offset = ids.index(after) + 1 if uid == start and after in ids else 0
+                force = (
+                    self.context.full
+                    or (mode == "full" and not failed)
+                    or (mode == "retry" and uid == start)
+                )
                 for index, identity in enumerate(ids):
                     root = prefix + identity
                     if index < offset and root in known:
                         continue
-                    # Replaying a prefix would spend the same quota every run.
-                    # With files off, still replace any copy that may contain them.
-                    if (
-                        (mode == "scan" or failed)
-                        and root in known
-                        and (scope.include_attachments or known[root].startswith(_BODY_ONLY))
-                    ):
+                    if not force and known.get(root, "").startswith(self.prefixes):
                         continue
                     try:
                         row = self._row(api, uid, identity)
