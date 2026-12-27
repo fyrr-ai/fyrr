@@ -132,14 +132,13 @@ def document(identity, project, issue, comments, context, targets=(), dynamic=Fa
         if len(data) > context.limits.document_max_bytes:
             raise ADFError()
         total += len(data)
+        comment_uri = f"{uri}?focusedCommentId={comment.id}"
         for partno, unit in enumerate(units(data)):
             sections.append(
                 Section(
                     text=unit,
                     readers=readers,
-                    location=Location(
-                        kind="comment", label=f"{uri}?focusedCommentId={comment.id}", index=partno
-                    ),
+                    location=Location(kind="comment", label=comment_uri, index=partno),
                 )
             )
     if total > context.limits.document_max_bytes:

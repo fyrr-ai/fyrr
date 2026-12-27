@@ -61,6 +61,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - Search [your own documents and assignments](docs/mcp-tools.md#find-your-own-documents-needs-v030) with `me` using linked accounts (needs v0.3.0).
 - [Filter issues](docs/mcp-tools.md#shared-connector-attributes-needs-v030) by assignee, priority or type and discover the values you can read with `list_filters` (needs v0.3.0).
 - Search hits and fetched records link to the [exact Slack message](docs/connectors/slack.md), including replies, in HTTP and structured or compact MCP (needs v0.3.0).
+- Search hits and fetched records link directly to the [Jira comment](docs/connectors/jira.md#documents) you can read (needs v0.3.0).
 - [Search hits](docs/mcp-tools.md) show `excerpt.head_only` when no query word matches and the record continues beyond the opening passage, so assistants know to call `fetch` (needs v0.3.0).
 - One [Slack source](docs/connectors/slack.md) can read 300 channels. `writer status --sources` shows how many still need their first read.
 - [Local files](docs/connectors/local-files.md#subtitles-needs-v030) sources read `.vtt` and `.srt` subtitles in parts of about half a minute, and a result says the time (needs v0.3.0). The first content sync after the upgrade publishes the subtitle files already in the index once more; UTF-8 files that are not valid subtitles were searchable as plain text and now go to quarantine. With `permissions = "sync"`, run a permissions sync and commit as well.

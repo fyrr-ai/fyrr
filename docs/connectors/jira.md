@@ -111,6 +111,14 @@ A document has a section for each of these:
 
 Text loses its formatting, and media are dropped. A link gives its text and its address.
 
+**Open the matching comment (needs v0.3.0).** Use `record_uri` on a search hit or
+[fetched record](../mcp-tools.md#fetch) to open the comment in Jira. Every part of a
+long comment has the same link, such as `https://example.atlassian.net/browse/PROJ-123?focusedCommentId=456`.
+Only readers of the comment get its link. For issue fields, use `source_uri`, which
+always opens the issue.
+
+Older records keep the issue link until the writer publishes a change to the issue.
+
 ### Find an issue by its key
 
 The key is the attribute `jira.key`. This [search](../mcp-tools.md) returns the issue if

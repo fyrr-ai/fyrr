@@ -1,6 +1,7 @@
 //! Jira through the actual worker/reader and owned RustFS, using the one HTTP fake.
 //! Synced proofs cover published content, section audiences and revocation.
 use super::incremental_source::{publish, roots, source_roots, source_rows};
+use super::mcp::{Mcp, body};
 use super::synthetic::{FIXED, SYNC, Server as Fake, connector_fixture};
 use super::*;
 use arrow_array::{Array, StringArray};
@@ -27,7 +28,7 @@ fn fixture(fake: &Fake, permissions: &str) -> (PathBuf, PathBuf, FixtureRoot) {
         }
     }
     // A comment's text opens with its author's line.
-    for row in [1, 3] {
+    for row in [1, 3, 5] {
         let text = format!("fixture document {row}");
         root.embedding.insert_both(
             &format!("Fixture author:\n{text}"),
@@ -63,6 +64,61 @@ async fn texts(worker: &Path, id: u32) -> Vec<String> {
         .collect()
 }
 
+const ISSUE: &str = "https://synthetic.atlassian.net/browse/P1-101";
+const PUBLIC: &str = "https://synthetic.atlassian.net/browse/P1-101?focusedCommentId=201";
+const RESTRICTED: &str = "https://synthetic.atlassian.net/browse/P1-101?focusedCommentId=987654321";
+
+fn comment_window(reader: &mut Mcp, query: &str, uri: &str) -> Value {
+    let result = body(reader.call(
+        "search",
+        json!({"sources":["jira"],"query":query,"limit":1}),
+    ));
+    let hit = &result["hits"][0];
+    assert_eq!(hit["source_uri"], ISSUE, "{result}");
+    assert_eq!(hit["record_uri"], uri);
+    let window = json!({"source_id":"jira","root_id":hit["root_id"],"window":{
+        "record_id":hit["record_id"],"revision":hit["revision"],"start":0,"context":100}});
+    let fetched = body(reader.call("fetch", window.clone()));
+    let doc = &fetched["documents"][0];
+    assert_eq!(doc["source_uri"], ISSUE);
+    let record = &doc["records"][0];
+    assert_eq!(record["record_uri"], uri);
+    assert!(record["text"].as_str().unwrap().contains(query));
+    window
+}
+
+fn unavailable(reader: &mut Mcp, window: &Value, changed: bool) {
+    let result = body(reader.call("fetch", window.clone()));
+    assert_eq!(result["documents"], json!([]));
+    assert_eq!(result["document_changed"], changed);
+    assert!(!result.to_string().contains("focusedCommentId"));
+    assert!(!result.to_string().contains("987654321"));
+}
+
+fn issue_records(reader: &mut Mcp, restricted: bool) {
+    let result = body(reader.call("fetch", json!({"uri":ISSUE})));
+    let doc = &result["documents"][0];
+    assert_eq!(doc["source_uri"], ISSUE);
+    let records = doc["records"].as_array().unwrap();
+    let public = records
+        .iter()
+        .position(|row| row["record_uri"] == PUBLIC)
+        .unwrap();
+    let (fields, comments) = records.split_at(public);
+    assert_eq!(comments.len(), if restricted { 3 } else { 1 });
+    assert_eq!(fields[0]["text"], "P1-101 fixture document 0");
+    assert!(fields.iter().all(|field| field.get("record_uri").is_none()));
+    assert_eq!(comments[0]["text"], "Fixture author:\nfixture document 3");
+    if restricted {
+        assert_eq!(comments[1]["text"].as_str().unwrap().len(), 16384);
+        assert_eq!(comments[2]["text"], "violetdecision");
+        assert_eq!(comments[1]["record_uri"], RESTRICTED);
+        assert_eq!(comments[2]["record_uri"], RESTRICTED);
+    } else {
+        assert!(!result.to_string().contains("987654321"));
+    }
+}
+
 #[tokio::test]
 #[ignore = "actual worker/reader and local storage; coordinator Cargo slot"]
 async fn jira_fixed_issues_comments_quarantine_and_reconcile_on_storage() {
@@ -84,13 +140,42 @@ async fn jira_fixed_issues_comments_quarantine_and_reconcile_on_storage() {
         "comment",
         json!({"issue":101,"identity":201,"body":"fixture document 3"}),
     );
+    fake.call("comment", json!({"issue":101,"identity":987654321,"body":"hidden","visibility":{"type":"group","identifier":"g1"}}));
     synced(&worker, &["--kind", "content"]);
     publish(&commit);
     assert_eq!(source_roots(&worker, "jira").await.len(), 3);
+    let mut reader = Mcp::open(&worker);
+    let original = comment_window(&mut reader, "fixture document 3", PUBLIC);
+    issue_records(&mut reader, false);
+    fake.call(
+        "edit_comment",
+        json!({"issue":101,"identity":201,"body":"fixture document 5"}),
+    );
+    synced(&worker, &["--kind", "content"]);
+    publish(&commit);
+    reader = Mcp::open(&worker);
+    unavailable(&mut reader, &original, true);
+    let edited = comment_window(&mut reader, "fixture document 5", PUBLIC);
     fake.call("delete_comment", json!({"issue":101,"identity":201}));
     fake.call("advance", json!({"seconds":43201}));
     synced(&worker, &["--kind", "content"]);
     publish(&commit);
+    reader = Mcp::open(&worker);
+    unavailable(&mut reader, &edited, false);
+    fake.call(
+        "comment",
+        json!({"issue":101,"identity":203,"body":"fixture document 5"}),
+    );
+    synced(&worker, &["--kind", "content"]);
+    publish(&commit);
+    reader = Mcp::open(&worker);
+    unavailable(&mut reader, &edited, false);
+    comment_window(
+        &mut reader,
+        "fixture document 5",
+        &format!("{ISSUE}?focusedCommentId=203"),
+    );
+    drop(reader);
     fake.call(
         "edit",
         json!({"identity":101,"description":"oversized synthetic text ".repeat(8)}),
@@ -153,8 +238,8 @@ async fn jira_sync_silent_content_restricted_sections_and_revoke_on_storage() {
         .insert_both("Jo", fixture.embedding.vector("fixture document 2"));
     for path in [&worker, &commit] {
         let config = std::fs::read_to_string(path).unwrap().replace_exactly(
-            "# fyrr-test-group-rows = 2",
-            "# fyrr-test-group-rows = 4",
+            "document_max_bytes='64B'\n# fyrr-test-group-rows = 2",
+            "document_max_bytes='64KiB'\n# fyrr-test-group-rows = 8",
             1,
         );
         std::fs::write(path, config).unwrap();
@@ -166,7 +251,22 @@ async fn jira_sync_silent_content_restricted_sections_and_revoke_on_storage() {
     for (id, author, assignee) in [(101, "U001", "U002"), (102, "U002", "U001")] {
         fake.call("issue",json!({"identity":id,"summary":"fixture document 0","description":null,"status":null,"issuetype":{"id":"1"},"reporter":person(author),"assignee":person(assignee)}));
     }
-    fake.call("comment",json!({"issue":101,"identity":201,"body":"fixture document 1","visibility":{"type":"group","identifier":"g1"}}));
+    fake.call("group", json!({"identity":"g2","members":["U001","U002"]}));
+    fake.call(
+        "comment",
+        json!({"issue":101,"identity":201,"body":"fixture document 3"}),
+    );
+    // The byline and the first part fill exactly one 16 KiB record.
+    let first = "ž ".repeat(5456);
+    fixture.embedding.insert_both(
+        &format!("Fixture author:\n{first}"),
+        fixture.embedding.vector("fixture document 4"),
+    );
+    fixture.embedding.insert_both(
+        "violetdecision",
+        fixture.embedding.vector("fixture document 1"),
+    );
+    fake.call("comment",json!({"issue":101,"identity":987654321,"body":format!("{first}violetdecision"),"visibility":{"type":"group","identifier":"g2"}}));
     let config = fyrr_core::config::load(&worker).unwrap().config;
     let mut directory = super::directory::snapshot(&config, "jira-test-directory");
     for (subject, id) in [("fixture-subject", "U001"), ("other-subject", "U002")] {
@@ -234,6 +334,26 @@ async fn jira_sync_silent_content_restricted_sections_and_revoke_on_storage() {
             );
         }
     }
+    let saved = comment_window(&mut reader, "violetdecision", RESTRICTED);
+    issue_records(&mut reader, true);
+    issue_records(&mut second, true);
+    // Losing the comment group leaves both users in the project group.
+    fake.call("group", json!({"identity":"g2","members":["U002"]}));
+    synced(&worker, &["--kind", "permissions", "--kind", "members"]);
+    publish(&commit);
+    unavailable(&mut reader, &saved, false);
+    let search = body(reader.call(
+        "search",
+        json!({"query":"violetdecision","sources":["jira"]}),
+    ));
+    assert!(!search.to_string().contains("987654321"));
+    comment_window(&mut reader, "fixture document 3", PUBLIC);
+    issue_records(&mut reader, false);
+    assert_eq!(
+        comment_window(&mut second, "violetdecision", RESTRICTED),
+        saved
+    );
+    issue_records(&mut second, true);
     let filters = super::mcp::body(reader.call("list_filters", json!({})));
     assert!(!filters.to_string().contains("tok:"));
     let unavailable = reader.call(
@@ -257,7 +377,7 @@ async fn jira_sync_silent_content_restricted_sections_and_revoke_on_storage() {
         unlinked["structuredContent"],
         unavailable["structuredContent"]
     );
-    for query in ["fixture query", "fixture document 1"] {
+    for query in ["fixture query", "fixture document 3"] {
         let result = reader.call(
             "search",
             json!({"sources":["jira"],"query":query,"limit":10}),
@@ -289,7 +409,7 @@ async fn jira_sync_silent_content_restricted_sections_and_revoke_on_storage() {
         ),
         (
             "search",
-            json!({"sources":["jira"],"query":"fixture document 1","limit":10}),
+            json!({"sources":["jira"],"query":"fixture document 3","limit":10}),
             "hits",
         ),
         (

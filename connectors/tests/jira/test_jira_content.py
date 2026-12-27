@@ -139,6 +139,7 @@ def test_jira_moved_issue_keeps_its_root_and_gets_the_new_key(jira, jira_index):
     jira.issue(
         101, summary="Login fails", priority={"name": "High"}, assignee={"displayName": "Řešitel"}
     )
+    jira.comment(101, 201, "Příliš žluťoučký kůň. " * 800)
     first = jira_index.sync()
     root = "jira:11111111-1111-4111-8111-111111111111:issue:101"
     jira.edit(101)
@@ -153,6 +154,14 @@ def test_jira_moved_issue_keeps_its_root_and_gets_the_new_key(jira, jira_index):
     ]
     assert second[root]["sections"][0]["text"] == "NEW-7 Login fails"
     assert second[root]["source_revision"] != first[root]["source_revision"]
+    for change, key in [(first[root], "P1-101"), (second[root], "NEW-7")]:
+        uri = f"{jira.site}/browse/{key}"
+        assert change["metadata"]["source_uri"] == uri
+        parts = [s["location"] for s in change["sections"] if s["location"]["kind"] == "comment"]
+        assert parts == [
+            {"kind": "comment", "label": f"{uri}?focusedCommentId=201", "index": index}
+            for index in (0, 1)
+        ]
 
 
 def test_jira_links_are_not_published_with_synced_permissions(jira):

@@ -68,18 +68,39 @@ use object_store::ObjectStoreExt;
 use std::sync::Arc;
 
 /// Extract only a provider's known permalink. The complete location still
-/// identifies the record, including the display name and time.
+/// identifies the record, including the part index of a long comment.
 fn record_uri<'a>(
     provider: &str,
     change: &DocumentChange,
     section: &'a fyrr_core::connector::Section,
 ) -> Option<&'a str> {
     let location = section.location.as_ref()?;
+    let source = &change.metadata.as_ref()?.source_uri;
+    if provider == "jira" && location.kind == "comment" {
+        let uri = location.label.as_deref()?;
+        let id = uri
+            .strip_prefix(source)?
+            .strip_prefix("?focusedCommentId=")?;
+        let url = reqwest::Url::parse(source).ok()?;
+        let key = url.path().strip_prefix("/browse/")?;
+        return (url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && !source.contains(char::is_whitespace)
+            && !source.contains('\\')
+            && !key.is_empty()
+            && !key.contains('/')
+            && (1..=18).contains(&id.len())
+            && !id.starts_with('0')
+            && id.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(uri);
+    }
     if location.kind != "message" {
         return None;
     }
     let (uri, _) = location.label.as_deref()?.split_once(" · ")?;
-    let source = &change.metadata.as_ref()?.source_uri;
     if provider == "teams" {
         // Graph may escape the same channel differently on a post and a reply.
         let channel = |url: &str| {
@@ -327,6 +348,35 @@ pub(crate) fn embedding_calls(
 mod tests {
     use super::*;
     use object_store::path::Path;
+
+    #[test]
+    fn jira_comment_links_accept_only_the_issue_and_one_comment_id() {
+        let issue = "https://jira.example.org/browse/OPS-1";
+        let change: DocumentChange = serde_json::from_value(serde_json::json!({
+            "op": "upsert", "root_id": "issue", "source_revision": "new",
+            "metadata": {"source_uri": issue, "source_type": "jira-issue"},
+        }))
+        .unwrap();
+        for (suffix, valid) in [
+            ("?focusedCommentId=42", true),
+            ("0?focusedCommentId=42", false),
+            ("?focusedCommentId=", false),
+            ("?focusedCommentId=0", false),
+            ("?focusedCommentId=1000000000000000000", false),
+            ("?focusedCommentId=42&other=1", false),
+            ("?focusedCommentId=42#fragment", false),
+        ] {
+            let label = format!("{issue}{suffix}");
+            let section = serde_json::from_value(serde_json::json!({
+                "text": "comment", "location": {"kind": "comment", "label": label}
+            }))
+            .unwrap();
+            assert_eq!(
+                record_uri("jira", &change, &section),
+                valid.then_some(label.as_str())
+            );
+        }
+    }
 
     /// A store whose reads of `data/cut.lance` end early or fail part way.
     fn cut_store(inner: Arc<dyn ObjectStore>, fail: bool) -> fyrr_storage::hooked::Hooked {
