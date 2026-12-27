@@ -784,8 +784,9 @@ If the document changed, `fetch` starts at the beginning of the current text.
 It also starts there for older IDs without a passage. Those IDs are the URL-safe
 base64 encodings of `source_id` and `root_id`, without padding, joined by a dot.
 
-With `reader.max_response_bytes`, fyrr cuts the end of `text`, at a character boundary,
-until the whole tool result fits.
+With `reader.max_response_bytes`, both copies of the text must fit in the reply.
+fyrr trims the surrounding text first (needs v0.3.0). If the matching record
+alone is too large, fyrr cuts its end at a character boundary.
 
 An `id` grants nothing. An `id` of a document that the caller may not read, one of no
 document, and one that is malformed or has an invalid signature all return the same `invalid_argument` error with

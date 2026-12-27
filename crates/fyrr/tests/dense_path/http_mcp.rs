@@ -718,6 +718,9 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
     let mut handbook = super::incremental_source::doc("handbook", "r1", &tail);
     handbook["readers"] = json!(["usr:u0"]);
     let mut sections = vec![section.as_str(); 39];
+    let early_needle = "červenobílý jelen";
+    let early = tail.replace(needle, early_needle);
+    sections[10] = &early;
     sections.push(&tail);
     assert_eq!(sections.concat().len(), 200 * 1024);
     handbook["texts"] = json!(sections);
@@ -737,6 +740,8 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
     .await;
     root.embedding
         .insert_both(needle, root.embedding.vector(&tail));
+    root.embedding
+        .insert_both(early_needle, root.embedding.vector(&early));
     let query = "zálohy obnova";
     root.embedding
         .insert_both(query, root.embedding.vector(text));
@@ -983,6 +988,43 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
     assert!(part.len() <= 64 * 1024 && sections.concat().ends_with(part));
     assert_eq!(document["metadata"]["truncated"], true);
     assert_eq!(document["id"], hit["id"]);
+
+    // The wire budget includes both copies of the text. Context must give
+    // way to the matching record, even when it was on the first page.
+    let config = std::fs::read_to_string(&worker).unwrap();
+    let limited = root.join("limited.toml");
+    for max in [16384, 32768, 65536, 100000] {
+        std::fs::write(
+            &limited,
+            config.replace_exactly(
+                "[reader]",
+                &format!("[reader]\nmax_response_bytes={max}"),
+                1,
+            ),
+        )
+        .unwrap();
+        let capped = Reader::start(&limited, &root, &issuer, 1000, 1000).await;
+        for (query, expected) in [(needle, &tail), (early_needle, &early)] {
+            let found = capped
+                .call(&owner, 13, "search", json!({"query": query}))
+                .await;
+            let result = found["structuredContent"]["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|hit| hit["title"] == "handbook")
+                .unwrap();
+            let reply = capped
+                .call(&owner, 14, "fetch", json!({"id": result["id"]}))
+                .await;
+            assert!(reply.to_string().len() <= max);
+            let page = &reply["structuredContent"];
+            assert_eq!(page["metadata"]["truncated"], true);
+            let kept = page["text"].as_str().unwrap();
+            assert!(kept.contains(expected), "match lost at {max} bytes");
+            assert!(sections.concat().contains(kept));
+        }
+    }
 
     let mut input: Value =
         serde_json::from_slice(&std::fs::read(root.join("input.json")).unwrap()).unwrap();

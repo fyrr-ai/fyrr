@@ -133,7 +133,7 @@ impl PreparedReader {
         scan: &mut lance::dataset::scanner::Scanner,
         place: &str,
         limits: FetchPageLimits,
-    ) -> Result<(RecordBatch, bool, u64)> {
+    ) -> Result<(RecordBatch, Option<usize>, u64)> {
         use lance::deps::datafusion::arrow::compute::concat_batches;
         use lance_io::stream::RecordBatchStream;
         use std::collections::VecDeque;
@@ -148,6 +148,7 @@ impl PreparedReader {
         let mut bytes = 0;
         let mut skipped = 0;
         let mut before = None;
+        let mut first_page = false;
         'scan: while let Some(keys) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
             let metadata = strings(&keys, "metadata_json")?;
             for row in 0..keys.num_rows() {
@@ -160,16 +161,10 @@ impl PreparedReader {
                     }
                     if match_revision(meta)? == place {
                         // Never shift a first page that already contains the full hit.
-                        before = Some(
-                            if skipped == 0
-                                && page.len() < limits.records
-                                && bytes + size <= limits.bytes
-                            {
-                                (0, 0)
-                            } else {
-                                (page.len(), bytes)
-                            },
-                        );
+                        first_page = skipped == 0
+                            && page.len() < limits.records
+                            && bytes + size <= limits.bytes;
+                        before = Some((page.len(), bytes));
                     }
                 }
                 page.push_back((key, size));
@@ -178,8 +173,8 @@ impl PreparedReader {
                     // Once the hit has context on both sides, leave the last
                     // row for the normal UTF-8 clipping and lookahead logic.
                     if let Some((count, length)) = before
-                        && count <= limits.records / 2
-                        && length <= limits.bytes / 2
+                        && (first_page
+                            || (count <= limits.records / 2 && length <= limits.bytes / 2))
                     {
                         break 'scan;
                     }
@@ -193,15 +188,14 @@ impl PreparedReader {
                 }
             }
         }
-        let changed = before.is_none();
-        let selected = if changed {
+        let selected = if before.is_none() {
             skipped = 0;
             prefix
         } else {
             page.into_iter().map(|(key, _)| key).collect()
         };
         let keys = concat_batches(&stream.schema(), &selected).map_err(|_| StorageUnavailable)?;
-        Ok((keys, changed, skipped))
+        Ok((keys, before.map(|(count, _)| count), skipped))
     }
 
     /// A page of the document `selector` names, from `position` on, and the
@@ -218,7 +212,7 @@ impl PreparedReader {
         shared: Option<&SharedFetch>,
     ) -> Result<(FetchOutput, Option<CursorPosition>)> {
         let continues = !position.after.0.is_empty();
-        let mut changed = false;
+        let mut matched = None;
         let mut skipped_bytes = 0;
         let (keys, stage, counters) = {
             let mut predicate = self.request_predicate()?;
@@ -281,7 +275,7 @@ impl PreparedReader {
                     && lookup.max_len() != Some(1)
                 {
                     let keys;
-                    (keys, changed, skipped_bytes) =
+                    (keys, matched, skipped_bytes) =
                         Self::match_page(&mut scan, place, limits).await?;
                     keys
                 } else {
@@ -360,7 +354,8 @@ impl PreparedReader {
         if let Some(place) = &self.current.chatgpt_place
             && meta.is_none()
         {
-            changed = match_revision(strings(&batch, "metadata_json")?.value(0))? != *place;
+            matched = (match_revision(strings(&batch, "metadata_json")?.value(0))? == *place)
+                .then_some(0);
         }
         let (mut output, next) = self.format_fetch_page(
             window,
@@ -370,7 +365,26 @@ impl PreparedReader {
             result,
         )?;
         output.metadata.omitted_bytes += skipped_bytes;
-        output.document_changed |= changed;
+        if self.current.chatgpt_place.is_some() {
+            output.document_changed = matched.is_none();
+            // The ChatGPT formatter needs the winning record when the wire
+            // budget is tighter than a page. Carry its span across the worker.
+            if let Some(index) = matched
+                && self.namespace.config.reader.max_response_bytes.is_some()
+            {
+                let record = output
+                    .documents
+                    .first()
+                    .and_then(|d| d.records.get(index))
+                    .ok_or(StorageUnavailable)?;
+                output.window = Some(ServedWindow {
+                    record_id: record.record_id.clone(),
+                    start: 0,
+                    end: u32::try_from(record.text.chars().count())
+                        .map_err(|_| StorageUnavailable)?,
+                });
+            }
+        }
         Ok((output, next))
     }
 

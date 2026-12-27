@@ -6,13 +6,14 @@ use fyrr_core::mcp::FetchOutput;
 use fyrr_core::mcp::chatgpt::{Document, unknown_id};
 use rmcp::model::CallToolResult;
 use serde_json::Value;
+use std::ops::Range;
 
 use super::mcp::tool_error;
 use crate::error::{ReaderError, Result};
 
 /// The result of the tool `tool` for the structured answer `answer`. A
 /// `fetch` that found no document is refused as a malformed id is; one whose
-/// result exceeds `max_bytes` loses the end of its text.
+/// result exceeds `max_bytes` loses context before the matching record.
 pub(super) fn tool_result(
     tool: &str,
     answer: Result<Value>,
@@ -28,15 +29,30 @@ pub(super) fn tool_result(
     };
     let result = match tool {
         "search" => Some(CallToolResult::structured(value)),
-        "fetch" => match serde_json::from_value::<FetchOutput>(value).map(Document::of) {
-            Ok(Some(mut document)) => {
+        "fetch" => match serde_json::from_value::<FetchOutput>(value) {
+            Ok(mut output) => {
+                // A matched span locates the record within the page. It does
+                // not by itself mean that the page omits any document text.
+                let mut hit = 0..0;
+                if let Some(window) = output.window.take()
+                    && let Some(page) = output.documents.first()
+                {
+                    let mut start = 0;
+                    for record in &page.records {
+                        if record.record_id == window.record_id {
+                            hit = start..start + record.text.len();
+                            break;
+                        }
+                        start += record.text.len();
+                    }
+                }
+                let Some(mut document) = Document::of(output) else {
+                    return tool_error(ReaderError::InvalidArgument, unknown_id().member.as_ref());
+                };
                 if let Some(id) = id {
                     document.id = id;
                 }
-                fitted(document, max_bytes)
-            }
-            Ok(None) => {
-                return tool_error(ReaderError::InvalidArgument, unknown_id().member.as_ref());
+                fitted(document, hit, max_bytes)
             }
             Err(_) => None,
         },
@@ -48,7 +64,11 @@ pub(super) fn tool_result(
 /// The result of `document`, its text cut until the result as sent takes at
 /// most `max_bytes`: each pass keeps the share of the text that would fit if
 /// every byte of it cost what the text costs on average, at least one byte less.
-fn fitted(mut document: Document, max_bytes: Option<usize>) -> Option<CallToolResult> {
+fn fitted(
+    mut document: Document,
+    mut hit: Range<usize>,
+    max_bytes: Option<usize>,
+) -> Option<CallToolResult> {
     let sent = |document: &Document| -> Option<(CallToolResult, usize)> {
         let mut result = CallToolResult::structured(serde_json::to_value(document).ok()?);
         result.result_type = None;
@@ -60,11 +80,27 @@ fn fitted(mut document: Document, max_bytes: Option<usize>) -> Option<CallToolRe
         return Some(result);
     };
     let text = std::mem::take(&mut document.text);
+    document.metadata.truncated = true;
     let (_, fixed) = sent(&document)?;
     document.text = text;
     while len > max && !document.text.is_empty() {
         let keep = document.text.len() * max.saturating_sub(fixed) / len.saturating_sub(fixed);
-        document.clip(keep.min(document.text.len() - 1));
+        let mut keep = keep.min(document.text.len() - 1);
+        if !hit.is_empty() && hit.len() < document.text.len() {
+            // Always try the complete record before clipping it. Split spare
+            // bytes between its neighbors and use both shares at either end.
+            keep = keep.max(hit.len());
+            let start = hit
+                .start
+                .saturating_sub((keep - hit.len()) / 2)
+                .min(document.text.len() - keep);
+            let start = document.text.ceil_char_boundary(start);
+            document.text.drain(..start);
+            hit = hit.start - start..hit.end - start;
+        } else {
+            hit = 0..0;
+        }
+        document.clip(keep);
         (result, len) = sent(&document)?;
     }
     Some(result)
