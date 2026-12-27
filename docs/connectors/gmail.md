@@ -115,8 +115,11 @@ successful permissions sync and commit.
 Allow up to 1,000 group entries and 100,000 message IDs across the team.
 Each sync has 10,000 API requests including retries, apart from OAuth.
 Repeat content sync and commit to resume. The cursor saves one user and
-message position and whether a refresh is in progress. Resume an interrupted
-`--full` with a normal sync. Each mailbox list must fit in a run. Permissions,
+message position and whether a refresh is in progress. A normal sync resumes
+an interrupted `--full` or attachment setting change at the first unfinished
+mailbox, after its last successful message. After you turn off attachments,
+sync permissions and commit to hide copies with attachment text until their
+replacements are ready. Each mailbox list must fit in a run. Permissions,
 members and reconcile each need room for two walks of the filtered IDs.
 
 **Calculated for 100 mailboxes** with 10 messages each, one page per list,
@@ -124,6 +127,8 @@ no attachments or retries and 100 ms per request. Content takes two group
 requests plus 100 × (profile, label, list and 10 message reads), or 1,302.
 Permissions and members each take 602. Add 101 token exchanges per sync.
 That is 2,809 requests, about 281 seconds before embedding and commit.
+The default first sync also reconciles (another 602 calls and 101 token
+exchanges), for 3,512 requests, about 351 seconds in total.
 Actual time depends on latency and quotas.
 
 With `include_attachments = true`, each permissions and members pass also
@@ -131,6 +136,12 @@ reads every indexed message still in scope, downloads up to eight separate
 files and rechecks the message after any downloads. Both passes must match
 the indexed revision. Budget up to 20 extra requests per message per sync.
 If the checks exceed 10,000 requests, shorten the window or split the group.
+
+Gmail's [per-user quota](https://developers.google.com/workspace/gmail/api/reference/quota)
+is 6,000 units per minute per project, about 100 full message reads per
+mailbox. With attachments enabled, start with a short window or a label
+of a few messages per person. Each separate download costs 20 units and
+each full read costs 60. Leave room for both passes and other clients.
 
 ## Documents
 

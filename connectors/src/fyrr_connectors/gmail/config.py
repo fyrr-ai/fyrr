@@ -15,6 +15,7 @@ class Settings(GoogleSettings):
 
 
 EXCLUDED = {"DRAFT", "SPAM", "TRASH"}
+EMAIL = r"^[A-Za-z0-9._+'-]+@[A-Za-z0-9.-]+$"
 
 
 def address(value) -> bool:
@@ -36,10 +37,14 @@ class Scope(ConfigModel):
     account: str = setting(
         default="",
         description="Primary email address returned by the Gmail profile",
-        pattern=r"^[A-Za-z0-9._+'-]+@[A-Za-z0-9.-]+$",
+        pattern=EMAIL,
     )
-    group: str | None = setting(default=None, description="Opt-in Workspace group email")
-    admin: str | None = setting(default=None, description="Directory reader for the group")
+    group: str | None = setting(
+        default=None, description="Opt-in Workspace group email", pattern=EMAIL
+    )
+    admin: str | None = setting(
+        default=None, description="Directory reader for the group", pattern=EMAIL
+    )
     since_days: int | None = setting(
         default=None, minimum=1, maximum=365, description="Days of team mail to keep (default 30)"
     )

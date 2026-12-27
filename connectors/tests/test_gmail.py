@@ -892,6 +892,8 @@ def team(monkeypatch):
         calls=[],
         windows=[],
         failure=None,
+        extra=[],
+        refused=None,
         tail={},
         directory=iter(()),
         damaged=False,
@@ -946,8 +948,13 @@ def team(monkeypatch):
             if "pageToken" not in query:
                 return 200, {"messages": [{"id": "shared"}], "nextPageToken": TOKEN}, {}
             assert query["pageToken"] == [TOKEN]
-            return 200, {"messages": [{"id": "private"}]}, {}
+            ids = ["private", *state.extra] if account == "b@example.com" else ["private"]
+            return 200, {"messages": [{"id": i} for i in ids]}, {}
         identity = path.split("/")[1]
+        if account == "b@example.com" and identity == state.refused:
+            if identity == "third":
+                return 403, _quota("userRateLimitExceeded"), {}
+            return 404, {}, {}
         text = "Přehled 東京" if identity == "shared" else account
         if "/attachments/" in path:
             status = (
@@ -1036,9 +1043,13 @@ def test_team_mailboxes(team, monkeypatch):
     assert listed() == retained
     assert grants() == {r: v if r.startswith("gmail:c:") else () for r, v in expected.items()}
     known["gmail:c:shared"] = "previous"
-    changes = [r for b in source().content(None) for r in b.changes.to_pylist()]
+    # An old revision cannot prove that the copy contains only the body.
+    assert not grants()["gmail:c:shared"]
+    changes = [r for b in source().content(cursor) for r in b.changes.to_pylist()]
     assert {r["root_id"] for r in changes if r["op"] == "delete"} == known.keys() - retained
-    assert [r["root_id"] for r in changes if r["op"] == "upsert"] == ["gmail:c:shared"]
+    [updated] = [r for r in changes if r["op"] == "upsert"]
+    assert updated["root_id"] == "gmail:c:shared"
+    known[updated["root_id"]] = updated["source_revision"]
     team.failure = None
     assert grants() == {r: v if r in retained else () for r, v in expected.items()}
     members[0]["status"] = "SUSPENDED"
@@ -1104,12 +1115,59 @@ def test_team_attachments(team, monkeypatch, failure):
     assert refreshed == team.known.keys()
 
 
+@pytest.mark.parametrize("failure", [403, 404, "quota"])
+def test_team_refresh_retry(team, monkeypatch, failure):
+    quota = failure == "quota"
+    if quota:
+        team.extra = ["third", "fourth", "fifth"]
+    team.scope["include_attachments"] = not quota
+
+    def sync(cursor, *, full=False):
+        for batch in team.source(full=full).content(cursor):
+            cursor = batch.cursor
+            for row in batch.changes.to_pylist():
+                assert len(row["sections"]) == 1 + team.scope["include_attachments"]
+                team.known[row["root_id"]] = row["source_revision"]
+        return cursor
+
+    cursor = sync(None)
+    team.scope["include_attachments"] = False
+    with monkeypatch.context() as patch:
+        if failure == 403:
+            team.failure = "b@example.com"
+            # Run out of budget in the next mailbox after the failed profile.
+            patch.setattr(_http, "MAX_PAGES", 16)
+        elif quota:
+            team.refused = "third"
+        else:
+            team.refused = "shared"
+            team.failure = "c@example.com"
+        cursor = sync(cursor, full=quota)
+    team.failure = team.refused = None
+    if not quota:
+        grants = team.grants()
+        assert grants["gmail:a:shared"] and not grants["gmail:b:shared"]
+    team.calls.clear()
+    sync(cursor)
+    assert not any(user == "a@example.com" for user, _ in team.calls)
+    reads = [
+        path.split("/")[-1]
+        for user, path in team.calls
+        if user == "b@example.com" and "/messages/" in path
+    ]
+    assert reads == (team.extra if quota else ["shared", "private"])
+    assert all(team.grants().values())
+
+
 def test_team_configuration():
     from file_scans import scan
 
     key = {"service_account": {"env": "FYRR_KEY"}}
     scope = {"group": "team@example.com", "admin": ACCOUNT, "label_id": LABEL}
     scan("gmail", key, scope, {}, readers=())
+    fields = Scope.json_schema()["properties"]
+    for field in ("group", "admin"):
+        assert fields[field]["pattern"] == fields["account"]["pattern"]
     for bad in (
         {"account": ACCOUNT},
         {"admin": "bad"},

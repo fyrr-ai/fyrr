@@ -16,6 +16,8 @@ from ..connector import ContentBatch, ContentBatcher
 from .config import address
 from .connector import Gmail, _document, _ids, _read, _verify
 
+_BODY_ONLY = "body:"
+
 
 def _members(api, group: str) -> dict[str, str]:
     invalid = ValueError("gmail_group_invalid")
@@ -117,7 +119,11 @@ class Team:
             doc = _document(account, identity, "", "\0", None)
         if doc is None:
             return None
-        return self.gmail._document_change(replace(doc, root_id=f"gmail:{uid}:{identity}"))
+        row = self.gmail._document_change(replace(doc, root_id=f"gmail:{uid}:{identity}"))
+        # A digest alone cannot prove that the published text has no attachments.
+        if len(row.sections) == 1:
+            return replace(row, source_revision=_BODY_ONLY + row.source_revision)
+        return row
 
     def roots(self, known: dict[str, str], *, permissions: bool = False) -> set[str]:
         roots: set[str] = set()
@@ -160,6 +166,7 @@ class Team:
         return set(owners.values()), {
             root: Grant(known[root], (owners[root.split(":")[1]],))
             for root in known.keys() & present
+            if self.context.scope.include_attachments or known[root].startswith(_BODY_ONLY)
         }
 
     def content(self, known: dict[str, str], cursor: str | None) -> Iterator[ContentBatch]:
@@ -170,7 +177,7 @@ class Team:
             f"gmail-team1:{int(scope.include_attachments)}:{self.context.limits.document_max_bytes}"
         )
         resume = not self.context.full and re.fullmatch(
-            stamp + r":(refresh|scan):([a-zA-Z0-9_-]{1,128}):([a-zA-Z0-9_-]{0,512})", cursor or ""
+            stamp + r":(refresh|scan):([a-zA-Z0-9_-]{1,128}):(~|[a-zA-Z0-9_-]{0,512})", cursor or ""
         )
         refresh = scope.include_attachments or self.context.full or cursor != stamp
         mode, start, after = (
@@ -183,12 +190,21 @@ class Team:
 
         def advance(uid, identity):
             nonlocal position
-            position = f"{stamp}:{mode}:{uid}:{identity}"
+            # Keep processing healthy mailboxes, but never checkpoint past the
+            # first failed refresh, even if a later mailbox runs out of budget.
+            if mode != "refresh" or not failed:
+                position = f"{stamp}:{mode}:{uid}:{identity}"
+
+        def finish():
+            return position if mode == "refresh" and failed else stamp
 
         def changes():
             nonlocal position
             for uid, api, ids in self._walk(start, after):
                 prefix = f"gmail:{uid}:"
+                if mode == "refresh":
+                    # "~" precedes the first message. An empty ID skips this mailbox.
+                    advance(uid, after if uid == start else "~")
                 if ids is None:
                     failed.add(uid)
                     advance(uid, "")
@@ -197,7 +213,7 @@ class Team:
                 offset = ids.index(after) + 1 if uid == start and after in ids else 0
                 for identity in ids[offset:]:
                     root = prefix + identity
-                    if mode == "scan" and root in known:
+                    if mode == "scan" and known.get(root, "").startswith(_BODY_ONLY):
                         continue
                     try:
                         row = self._row(api, uid, identity)
@@ -219,7 +235,7 @@ class Team:
             missing.difference_update(r for r in known if r.split(":")[1] in retained)
 
             if not missing:
-                position = stamp
+                position = finish()
 
         sent = cursor
         try:
@@ -229,7 +245,7 @@ class Team:
             if missing:
                 missing -= self.roots(known)
         except ValueError as error:
-            if str(error) != "invalid_page" or not position or position == cursor:
+            if str(error) != "invalid_page" or not position or (position == cursor and not failed):
                 raise
             if batcher:
                 yield ContentBatch(changes=batcher.take()[1], cursor=position)
@@ -237,8 +253,9 @@ class Team:
                 yield ContentBatch(changes=document_changes([]), cursor=position)
             return
         deletes = (Delete(root_id=r) for r in self.gmail._deletable(missing))
+        end = finish()
         for batch in self.gmail._batches(deletes, batcher):
-            sent = stamp
-            yield replace(batch, cursor=stamp)
-        if sent != stamp:
-            yield ContentBatch(changes=document_changes([]), cursor=stamp)
+            sent = end
+            yield replace(batch, cursor=end)
+        if sent != end:
+            yield ContentBatch(changes=document_changes([]), cursor=end)
