@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[3]
 # input, and stops fyrr and removes its directory.
 START = (
     "source examples/guides/start || exit 1; "
-    'printf "%s\\n" "$READER" "$WRITER" "$ADMIN_KEY" "$READ_KEY"; '
+    'printf "%s\\n" "$READER" "$WRITER" "$ADMIN_KEY" "$READ_KEY" "$BOB_KEY"; '
     "read -r _; fyrr_stop"
 )
 
@@ -33,6 +33,7 @@ class Deployment:
     # Keys stay out of the repr: pytest prints it in a failure, and CI logs are public.
     admin_key: str = field(repr=False)
     read_key: str = field(repr=False)
+    bob_key: str = field(repr=False)
 
 
 @pytest.fixture(scope="session")
@@ -47,7 +48,7 @@ def deployment() -> Iterator[Deployment]:
         text=True,
     )
     assert process.stdout is not None
-    values = [process.stdout.readline().strip() for _ in range(4)]
+    values = [process.stdout.readline().strip() for _ in range(5)]
     try:
         if not all(values):
             pytest.fail(f"fyrr did not start (exit {process.poll()}); see its log above")

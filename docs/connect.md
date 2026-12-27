@@ -22,6 +22,9 @@ If you already added `fyrr` in the quickstart, go straight to
 For [company sign-in](#a-reader-over-http), [an installed binary](#a-local-reader),
 [ChatGPT](#chatgpt) or [another MCP client](#another-mcp-client), see below.
 
+For private search in Slack, run the [Slack bot example](../examples/slack-bot/README.md)
+against an HTTP reader with a separate token for each person.
+
 Merge JSON entries into existing files, keeping your other servers. Restart the client
 after editing. If an install link is blocked, copy the JSON instead. Review the
 command or URL before trusting a server.

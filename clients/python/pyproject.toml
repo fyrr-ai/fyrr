@@ -34,9 +34,11 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["../../examples/slack-bot"]
 addopts = "--strict-markers -ra"
 
 [tool.mypy]
+mypy_path = "../../examples/slack-bot"
 files = ["src", "tests", "tools"]
 cache_dir = "../../target/mypy-client"
 python_version = "3.11"
