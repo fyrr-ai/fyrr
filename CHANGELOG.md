@@ -115,6 +115,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- Connectors can sync documents with creation or modification times on Linux without `tzdata` (needs v0.3.0).
 - [ChatGPT connectors](docs/mcp-tools.md#chatgpt-connectors) can read matches beyond the first 64 KiB of a document (needs v0.3.0).
 - [Search as you type](docs/cli.md#search-as-you-type) keeps telemetry off the terminal, including after Esc. Redirect stderr to collect it (needs v0.3.0).
 - A [text the embedding service refuses](docs/architecture.md#when-a-model-refuses-a-text-needs-v030) is tried in smaller pieces. If it still fails, the writer quarantines the document and syncs the rest.

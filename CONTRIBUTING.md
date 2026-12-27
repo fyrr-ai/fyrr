@@ -7,8 +7,7 @@ through [SECURITY.md](SECURITY.md), not public issues.
 ## A first change
 
 Try the [Markdown provider](examples/markdown-provider) without building fyrr.
-On Linux, install [uv](https://docs.astral.sh/uv/getting-started/installation/)
-and your distribution's `tzdata` package (PyArrow needs it for timestamps).
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/).
 Run these commands from the repository root.
 
 ```sh
