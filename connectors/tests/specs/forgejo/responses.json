@@ -1,6 +1,8 @@
 {
+  "source": "https://codeberg.org/swagger.v1.json",
+  "fetched": "2026-12-27",
   "license": "MIT (see LICENSE)",
-  "projection": "Forgejo REST API v1 response fields exercised by the provider and its fixtures.",
+  "projection": "Forgejo REST API v1 response fields exercised by the provider and its fixtures; required and nullable marks were added from server behaviour because the published Swagger schemas omit them.",
   "responses": {
     "GET /api/v1/repos/{owner}/{repo}": "repository",
     "GET /api/v1/repos/{owner}/{repo}/issues": "issue[]",
@@ -24,6 +26,9 @@
           "empty": {"type": "boolean"},
           "has_issues": {"type": "boolean"},
           "has_pull_requests": {"type": "boolean"},
+          "has_code": {"type": "boolean"},
+          "internal_tracker": {"type": "object", "nullable": true, "additionalProperties": true},
+          "external_tracker": {"type": "object", "nullable": true, "additionalProperties": true},
           "private": {"type": "boolean"},
           "archived": {"type": "boolean"}
         }
@@ -72,8 +77,8 @@
           "body": {"type": "string"},
           "created_at": {"type": "string", "format": "date-time"},
           "html_url": {"type": "string", "format": "uri"},
-          "issue_url": {"type": "string", "format": "uri"},
-          "pull_request_url": {"type": "string", "format": "uri"},
+          "issue_url": {"oneOf": [{"type": "string", "enum": [""]}, {"type": "string", "format": "uri"}]},
+          "pull_request_url": {"oneOf": [{"type": "string", "enum": [""]}, {"type": "string", "format": "uri"}]},
           "user": {"$ref": "#/components/schemas/nullable-user"}
         }
       },
@@ -85,8 +90,8 @@
           "body": {"type": "string", "nullable": true},
           "state": {"type": "string"},
           "submitted_at": {"type": "string", "format": "date-time", "nullable": true},
-          "html_url": {"type": "string", "format": "uri"},
-          "pull_request_url": {"type": "string", "format": "uri"},
+          "html_url": {"oneOf": [{"type": "string", "enum": [""]}, {"type": "string", "format": "uri"}]},
+          "pull_request_url": {"oneOf": [{"type": "string", "enum": [""]}, {"type": "string", "format": "uri"}]},
           "comments_count": {"type": "integer", "format": "int64"},
           "user": {"$ref": "#/components/schemas/nullable-user"}
         }
@@ -99,7 +104,7 @@
           "body": {"type": "string"},
           "created_at": {"type": "string", "format": "date-time"},
           "html_url": {"type": "string", "format": "uri"},
-          "pull_request_url": {"type": "string", "format": "uri"},
+          "pull_request_url": {"oneOf": [{"type": "string", "enum": [""]}, {"type": "string", "format": "uri"}]},
           "pull_request_review_id": {"type": "integer", "format": "int64"},
           "path": {"type": "string"},
           "user": {"$ref": "#/components/schemas/nullable-user"}
@@ -127,6 +132,7 @@
           "truncated": {"type": "boolean"},
           "tree": {
             "type": "array",
+            "nullable": true,
             "items": {
               "type": "object",
               "required": ["path", "sha", "type", "mode"],

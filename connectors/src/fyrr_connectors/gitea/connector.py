@@ -7,4 +7,4 @@ from .config import Scope, Settings
 class Gitea(ForgeSnapshot):
     Settings = Settings
     Scope = Scope
-    _spec = ForgeSpec(name="gitea", default_endpoint="https://gitea.com")
+    _spec = ForgeSpec(name="gitea")

@@ -1,4 +1,4 @@
-# Forgejo connector
+# Forgejo connector (needs v0.3.0)
 
 > **In short**
 >
@@ -40,7 +40,9 @@ prose = true
 code = false
 ```
 
-`api_endpoint` is the HTTPS origin of Forgejo without `/api/v1` or a trailing slash.
+`api_endpoint` is the HTTPS origin of Forgejo without `/api/v1` or a trailing slash, and
+must match the address configured in Forgejo's `ROOT_URL` (querying the server via another
+name fails with `forgejo_response_invalid`).
 
 ## Scope options
 
@@ -67,16 +69,29 @@ At least one of `issues`, `pull_requests`, `prose` or `code` must be enabled.
 | `updated_at` | Last update time | Not set |
 
 Each hit links to the issue, pull request, comment or file page in Forgejo. Unchanged files
-reuse stored revisions without downloading blobs again.
+reuse stored revisions without downloading blobs again. Files that are blank or not UTF-8
+are downloaded on every run.
 
 ## Permissions and limits
 
 Forgejo's REST API exposes a single repository-level permission endpoint for administrators
 rather than per-unit reader sets across code, issues and pull requests. Because teams on a
-repository can hold different permissions per unit, this connector refuses
-`permissions = "sync"` with `fixed_readers_required`. Use one source per audience with
-`permissions = "fixed"`.
+repository can hold different permissions per unit, the writer refuses
+`permissions = "sync"` with `"supports only these connection types: fixed"`. Use one source
+per audience with `permissions = "fixed"`.
+
+Forgejo does not report when a repository's code unit is disabled, so a repository without
+code fails with `http_failure` until `prose`, `code` and `comments` (which reads pull request
+reviews) are set to `false`.
+
+Conversations are read in comment order and stop before the first whole comment that would
+put the document over `writer.document_max_bytes`. An unchanged scan still requests reviews
+once per pull request and comments once per item or review that reports non-zero comments,
+plus branch and tree metadata without downloading blobs. A repository with roughly 9,800 pull
+requests or commented items reaches the 10,000-request cap per scan; disable `comments` or
+`pull_requests` for very large histories.
 
 A scan allows up to 100,000 documents or tree entries, 10,000 API requests and the
-16 MiB download limit per response. Unreadable or oversized files go into
+16 MiB download limit per response, while Forgejo's default 10 MiB blob limit (`DEFAULT_MAX_BLOB_SIZE`)
+applies first to individual files. Files above either limit or non-UTF-8 blobs go into
 [quarantine](../architecture.md#terms) without blocking the rest of the repository.

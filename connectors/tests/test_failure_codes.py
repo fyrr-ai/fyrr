@@ -70,10 +70,8 @@ COMPOSED = {
             "parent_mismatch",
             "response_invalid",
             "timestamp_invalid",
-            "tree_cycle",
             "tree_incomplete",
             "tree_invalid",
-            "tree_limit",
         )
     ),
     *(
