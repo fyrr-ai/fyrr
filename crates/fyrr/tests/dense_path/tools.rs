@@ -39,6 +39,7 @@ fn login_failures_in_writer_status_on_storage() {
     let dropbox = synthetic::Server::start("test_dropbox.py");
     let azure = synthetic::Server::start("test_azure_blob.py");
     let devops = synthetic::Server::start("test_azure_devops.py");
+    let miro = synthetic::Server::start("test_miro.py");
     let salesforce = synthetic::Server::start("test_salesforce.py");
     let servicenow = synthetic::Server::start("test_servicenow.py");
     let zoom = synthetic::Server::start("test_zoom.py");
@@ -48,6 +49,7 @@ fn login_failures_in_writer_status_on_storage() {
         &[
             "Přístup\n\ndéjà & 東京\n🦊",
             "Name: 東京 🦊",
+            "Sticky note\n\nTým & 東京 🦊",
             "Výpadek\n\nDéjà & 東京",
             "Úvod #1?.MD\n\nPříručka 🦊",
             "Standup\n\nEva: Příliš\nžlutý\nYuki: 東京",
@@ -64,6 +66,8 @@ fn login_failures_in_writer_status_on_storage() {
          settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_ACCESS'}}\n\
          [[sources]]\nid='devops'\ntype='azure-devops'\n{}\nscope.organization='fyrr'\nscope.project='Ops team'\nscope.work_item_ids=[42]\n\
          settings.api_endpoint='{}'\nsettings.personal_access_token={{env='FYRR_TEST_ACCESS'}}\n\
+         [[sources]]\nid='miro'\ntype='miro'\n{}\nscope.board_id='abc='\n\
+         settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_ACCESS'}}\n\
          [[sources]]\nid='sales'\ntype='salesforce'\n{}\nscope.object_name='Account'\nscope.record_ids=['001000000000000AAA']\nscope.fields=['Name']\n\
          settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_ACCESS'}}\n\
          [[sources]]\nid='support'\ntype='servicenow'\n{}\nscope.knowledge_base_id='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\n\
@@ -81,6 +85,8 @@ fn login_failures_in_writer_status_on_storage() {
         azure.endpoint,
         synthetic::FIXED,
         devops.endpoint,
+        synthetic::FIXED,
+        miro.endpoint,
         synthetic::FIXED,
         salesforce.endpoint,
         synthetic::FIXED,
@@ -142,6 +148,19 @@ fn login_failures_in_writer_status_on_storage() {
             "expired-marker",
             "azure_devops_token_refused",
             "service principal",
+        ),
+        (
+            "miro",
+            "bad token",
+            "miro_token_invalid",
+            "settings.access_token",
+        ),
+        ("miro", "denied-marker", "http_failure", "denied access"),
+        (
+            "miro",
+            "expired-marker",
+            "miro_token_refused",
+            "writer credential",
         ),
         ("sales", "denied-marker", "http_failure", "denied access"),
         (
@@ -219,7 +238,7 @@ fn login_failures_in_writer_status_on_storage() {
             }
         }
     }
-    for id in ["zoom", "azure", "devops", "sales", "support"] {
+    for id in ["zoom", "azure", "devops", "miro", "sales", "support"] {
         synthetic::synced(&synthetic::sync(
             &config,
             id,
@@ -229,6 +248,103 @@ fn login_failures_in_writer_status_on_storage() {
         let status = hosts::command(&config, &["writer", "status", "--sources", "--json"]);
         assert!(status["sources"][id]["last_failure"].is_null());
     }
+}
+
+#[tokio::test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn miro_stored_tokens_and_published_access_on_storage() {
+    use super::incremental_source::{publish, row_readers, source_rows};
+    let miro = synthetic::Server::start("test_miro.py");
+    let (config, root) = setup_sized(Backend::selected(), 0);
+    embed(&root, &["Sticky note\n\nTým & 東京 🦊"]);
+    let base = std::fs::read_to_string(&config).unwrap();
+    let source = format!(
+        r#"
+[writer.credentials]
+FYRR_MIRO_TOKEN = "miro-content"
+FYRR_MIRO_ALICE_TOKEN = "miro-alice"
+[[sources]]
+id = "miro-planning"
+type = "miro"
+{}
+scope.board_id = "abc="
+settings.api_endpoint = "{}"
+settings.access_token = {{ env = "FYRR_MIRO_TOKEN" }}
+[[sources.settings.profiles]]
+user_id = "alice"
+access_token = {{ env = "FYRR_MIRO_ALICE_TOKEN" }}
+[[sources.settings.profiles]]
+user_id = "bob"
+access_token = {{ env = "FYRR_TEST_BOB" }}
+"#,
+        synthetic::SYNC,
+        miro.endpoint
+    );
+    std::fs::write(&config, format!("{base}\n{source}")).unwrap();
+    hosts::command(&config, &["writer", "namespace", "create"]);
+    let store = |name: &str, variable: &str, token: &str| {
+        let output = hosts::host_command(&config)
+            .args([
+                "writer",
+                "credential",
+                "--name",
+                name,
+                "--from-env",
+                variable,
+            ])
+            .env(variable, token)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", report(&output));
+    };
+    let id = "miro-planning";
+    let sync =
+        |kind: &str| synthetic::sync(&config, id, ("FYRR_TEST_BOB", "bob"), &["--kind", kind]);
+    let failure = || {
+        let status = hosts::command(&config, &["writer", "status", "--sources", "--json"]);
+        status["sources"][id]["last_failure"].clone()
+    };
+    let loaded = fyrr_core::config::load(&config).unwrap();
+    let hasher = fyrr_storage::Hasher::new(&loaded.config);
+    let tokens = fyrr_writer::apply::SourceTokens::new(&loaded.config, &hasher, id);
+    let readers = async || {
+        publish(&config);
+        row_readers(&source_rows(&config, id).await, "miro:abc=:123")
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+    };
+    let alice = tokens.token("usr:profile:miro-planning:alice").unwrap();
+    let bob = tokens.token("usr:profile:miro-planning:bob").unwrap();
+    let both = BTreeSet::from([alice, bob.clone()]);
+    store("miro-content", "FYRR_MIRO_TOKEN", "synthetic");
+    store("miro-alice", "FYRR_MIRO_ALICE_TOKEN", "alice");
+    synthetic::synced(&sync("content"));
+    publish(&config);
+    synthetic::synced(&sync("permissions"));
+    assert_eq!(readers().await, both);
+
+    store("miro-alice", "FYRR_MIRO_ALICE_TOKEN", "expires");
+    synthetic::synced(&sync("permissions"));
+    assert!(failure().is_null());
+    let only_bob = BTreeSet::from([bob]);
+    assert_eq!(readers().await, only_bob);
+
+    // Replacing Alice's token cannot grant access on an incomplete primary scan.
+    store("miro-alice", "FYRR_MIRO_ALICE_TOKEN", "alice");
+    // The first page now contains a new note instead of the published one.
+    store("miro-content", "FYRR_MIRO_TOKEN", "expires-primary");
+    for kind in ["content", "permissions", "reconcile"] {
+        let output = sync(kind);
+        assert_eq!(output.status.code(), Some(1), "{}", report(&output));
+        assert_eq!(failure()["cause"], "miro_token_refused");
+        assert_eq!(readers().await, only_bob);
+        assert!(row_readers(&source_rows(&config, id).await, "miro:abc=:456").is_empty());
+    }
+    store("miro-content", "FYRR_MIRO_TOKEN", "synthetic");
+    synthetic::synced(&sync("reconcile"));
+    assert!(failure().is_null());
+    synthetic::synced(&sync("permissions"));
+    assert_eq!(readers().await, both);
 }
 
 #[test]

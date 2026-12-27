@@ -79,7 +79,16 @@ class Miro(DelegatedSnapshot[Settings, Scope]):
         auth = {"Authorization": f"Bearer {token}"}
         with client(settings.api_endpoint, auth, quota=self.context) as api:
             while True:
-                page, headers = api.get_with_headers(f"/v2/boards/{board}/items", params=params)
+                try:
+                    page, headers = api.get_with_headers(f"/v2/boards/{board}/items", params=params)
+                except ValueError as exc:
+                    # Keep the HTTP status for the host's independent recovery hint.
+                    status = getattr(exc, "status", 0)
+                    if status == 401:
+                        exc.args = ("miro_token_refused",)
+                    elif status == 429 or status >= 500:
+                        exc.args = ("http_failure",)
+                    raise
                 error = ValueError("miro_page_invalid")
                 if (
                     not isinstance(page, dict)

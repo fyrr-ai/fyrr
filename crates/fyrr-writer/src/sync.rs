@@ -865,6 +865,12 @@ pub(crate) fn provider_hint(
             (false, _) if code == Some("dropbox_token_refused") => Some(
                 "Dropbox refused authentication. Check the app key, secret and refresh token or replace the pasted access token.",
             ),
+            (false, _) if code == Some("miro_token_refused") => Some(
+                "Miro refused authentication. Replace the content access token with one that has boards:read. For a stored token, run fyrr writer credential again.",
+            ),
+            (false, _) if code == Some("miro_token_invalid") => Some(
+                "Supply only the Miro OAuth access token in settings.access_token, without whitespace or the Bearer prefix.",
+            ),
             (false, _) if code == Some("salesforce_token_refused") => Some(
                 "Salesforce refused authentication. Check My Domain, the consumer key, consumer secret and Run As user or replace the pasted access token.",
             ),

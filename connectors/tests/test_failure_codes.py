@@ -23,6 +23,7 @@ SHARED = ("http_failure", "rate_header_invalid", "rate_limited", "response_inval
 COMPOSED = {
     *host.CHECK_CONFIG_CODES.values(),
     "source_config_invalid",
+    "miro_token_refused",  # Miro relabels the HTTP error in place to keep its status.
     *(
         f"{provider}_token_{reason}"
         for provider in (

@@ -13,7 +13,7 @@ import requests
 from fake_http import JsonHandler, Serving
 from jsonschema import Draft7Validator, FormatChecker
 
-from fyrr_connectors import runtime, testkit
+from fyrr_connectors import host, runtime, testkit
 from fyrr_connectors.config import ConfigError
 
 ITEM = {
@@ -45,7 +45,9 @@ def _board():
             auth = self.headers.get("Authorization")
             calls.append(auth)
             if auth not in views:
-                return self.send_json(401, {})
+                return self.send_json(
+                    403 if auth == "Bearer denied-marker" else 401, {"error": "response-marker"}
+                )
             if (
                 url.path != "/v2/boards/abc=/items"
                 or query != {"limit": ["50"]}
@@ -53,7 +55,7 @@ def _board():
             ):
                 return self.send_json(400, {})
             page = views[auth][int(bool(cursor))]
-            if error := page.pop("error_once", None):
+            if error := page.get("error") or page.pop("error_once", None):
                 return self.send_json(*error)
             self.send_json(200, page)
 
@@ -211,8 +213,31 @@ def test_optional_fields(miro, subtests, monkeypatch):
                     assert len(fixed(settings, "content")["changes"]) == 2
                 else:
                     # An HTTP failure cannot establish a complete listing.
-                    with pytest.raises(ValueError, match="http_failure"):
+                    code = "miro_token_refused" if status == 401 else "http_failure"
+                    with pytest.raises(ValueError, match=code):
                         fixed(settings)
+
+
+def test_failed_second_page(miro, monkeypatch, subtests):
+    settings, views, calls = miro
+    _, last = views["Bearer synthetic"]
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    for status, reason in (
+        (401, "credential_refused"),
+        (403, "permission_missing"),
+        (404, "not_found"),
+        (429, "rate_limited"),
+        (500, "other"),
+        (503, "other"),
+    ):
+        with subtests.test(status=status):
+            calls.clear()
+            last["error"] = status, {"error": "response-marker"}
+            code = "miro_token_refused" if status == 401 else "http_failure"
+            with pytest.raises(ValueError, match=f"^{code}$") as failure:
+                fixed(settings, "content")
+            assert host._failure(failure.value) == {"t": "failed", "code": code, "cause": reason}
+            assert len(calls) == (7 if status in (429, 500, 503) else 2)
 
 
 def test_simulated_answers(monkeypatch, tmp_path):
@@ -464,7 +489,12 @@ def test_profile_bindings(delegated, monkeypatch):
 
 if __name__ == "__main__":
     # Serve the same board to scripts/diff-vs-main.
-    server, _, _ = _board()
+    server, views, _ = _board()
+    first, last = views["Bearer synthetic"]
+    views["Bearer alice"] = views["Bearer bob"] = first, last
+    refused = {"error": (401, {"error": "response-marker"})}
+    views["Bearer expires"] = first, refused
+    views["Bearer expires-primary"] = dict(first, data=[dict(ITEM, id="456")]), refused
     with server:
         print(json.dumps({"endpoint": server.endpoint}), flush=True)
         sys.stdin.read()

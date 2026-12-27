@@ -369,6 +369,7 @@ mediawiki_revision_invalid
 miro_item_invalid
 miro_page_invalid
 miro_token_invalid
+miro_token_refused
 monday_board_invalid
 monday_columns_invalid
 monday_graphql_invalid
