@@ -6,8 +6,10 @@
    prints it in two inks (blue sea, red land), lays the labels over it in HTML
    and returns the state the live layer (live.js) animates over.
 
-   options.avoid  — rectangles [x, y, w, h] in screen px (relative to the
-                    canvas) that labels must stay out of: header, caption, scale.
+   options.avoid  — returns (or resolves to) the rectangles [x, y, w, h] in
+                    screen px, relative to the canvas, that labels must stay
+                    out of: header, caption, scale. Called once the terrain is
+                    drawn, so the page can wait for its fonts meanwhile.
    options.limits — how many names of each kind to place, so small screens
                     are not buried in labels.
    ========================================================================== */
@@ -25,7 +27,7 @@
     roseAt: [0.74, 0.34],   // compass rose centre, as fractions of the chart's width and height
     roseSize: 0.07,         // compass rose radius, as a fraction of the chart's shorter side
     ships: 5,
-    avoid: [],
+    avoid: () => [],
     limits: null,
     names: {
       lands:  ['NOTION LAND', 'JIRA LAND', 'GITHUB LAND', 'SLACK LAND'],
@@ -63,22 +65,35 @@
     for (let i = 0; i < 512; i++) perm[i] = p[i & 255];
     for (let i = 0; i < 256; i++) vals[i] = rnd();
 
-    function value(x, y) {
-      const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi;
-      const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
-      const a = vals[perm[(perm[xi & 255] + yi) & 255]], b = vals[perm[(perm[(xi + 1) & 255] + yi) & 255]];
-      const c = vals[perm[(perm[xi & 255] + yi + 1) & 255]], d = vals[perm[(perm[(xi + 1) & 255] + yi + 1) & 255]];
-      const ab = a + (b - a) * u;
-      return ab + ((c + (d - c) * u) - ab) * v;
+    const lattice = Float64Array.from({ length: 256 }, (_, i) => vals[perm[i]]);
+
+    function octave(out, xs, y, freq, amp, from, to) {
+      const Y = y * freq, yi = Math.floor(Y), yf = Y - yi, v = yf * yf * (3 - 2 * yf);
+      let cell = -1, a = 0, b = 0, c = 0, d = 0;
+      for (let i = from; i < to; i++) {
+        const x = xs[i] * freq, xi = Math.floor(x);
+        if (xi !== cell) {
+          const l = perm[xi & 255] + yi, r = perm[(xi + 1) & 255] + yi;
+          a = lattice[l & 255]; b = lattice[r & 255]; c = lattice[(l + 1) & 255]; d = lattice[(r + 1) & 255];
+          cell = xi;
+        }
+        const xf = x - xi, u = xf * xf * (3 - 2 * xf), ab = a + (b - a) * u;
+        out[i] += amp * (ab + ((c + (d - c) * u) - ab) * v);
+      }
     }
 
-    function fbm(x, y, octaves) {
-      let sum = 0, amp = 0.5, freq = 1, norm = 0;
-      for (let o = 0; o < octaves; o++) { sum += amp * value(x * freq, y * freq); norm += amp; amp *= 0.5; freq *= 2.07; }
-      return sum / norm;
+    /* out[i] = fractal noise at xs[i], y. A row at a time, because neighbouring dots share their lattice cell. */
+    function row(out, xs, y, octaves, from = 0, to = xs.length) {
+      let amp = 0.5, freq = 1, norm = 0;
+      out.fill(0, from, to);
+      for (let o = 0; o < octaves; o++) { octave(out, xs, y, freq, amp, from, to); norm += amp; amp *= 0.5; freq *= 2.07; }
+      for (let i = from; i < to; i++) out[i] /= norm;
     }
 
-    return { rnd, fbm };
+    const at = new Float64Array(1), dot = new Float64Array(1);
+    function fbm(x, y, octaves) { at[0] = x; row(dot, at, y, octaves); return dot[0]; }
+
+    return { rnd, row, fbm };
   }
 
   /* ---- labels with collision avoidance --------------------------------- */
@@ -152,18 +167,23 @@
 
   /* ---- the chart ------------------------------------------------------- */
 
-  /* createChart yields to the browser between stages and every few rows of terrain, so generating
-     the chart never blocks input or painting for long. It resolves to null when options.stale()
-     reports that a newer drawing has started. */
-  const pause = () => new Promise(r => (global.scheduler && scheduler.yield ? scheduler.yield().then(r) : setTimeout(r, 0)));
+  /* createChart works in slices of 30 ms and yields to the browser in between, so generating the chart never
+     blocks input or painting for long. It resolves to null when options.stale() reports that a newer drawing
+     has started. Few slices matter: Safari holds back every timer for 4 ms. */
+  const SLICE = 30;
+  const next = () => new Promise(r => (global.scheduler && scheduler.yield ? scheduler.yield().then(r) : setTimeout(r, 0)));
 
   async function createChart(canvas, options) {
     const opt = Object.assign({}, DEFAULTS, options);
     const names = Object.assign({}, DEFAULTS.names, opt.names);
     if (opt.limits) for (const k in opt.limits) if (names[k]) names[k] = names[k].slice(0, opt.limits[k]);
     const noise = makeNoise(opt.seed);
-    const { rnd, fbm } = noise;
-    const stale = () => !!(opt.stale && opt.stale());
+    const { rnd, row } = noise;
+    let slice = performance.now();
+    async function interrupted() {
+      if (performance.now() - slice > SLICE) { await next(); slice = performance.now(); }
+      return !!(opt.stale && opt.stale());
+    }
 
     // one chart pixel = 2 screen pixels at every width: a coarser grain on big screens made the print look rough
     const host = canvas.parentElement;
@@ -174,37 +194,39 @@
     const N = w * h;
     canvas.width = w; canvas.height = h;
 
-    // keep-out rectangles, in chart pixels
-    const avoid = (opt.avoid || []).map(r => [r[0] / pix, r[1] / pix, r[2] / pix, r[3] / pix]);
-    const inAvoid = (x, y, m) => avoid.some(r => x > r[0] - m && x < r[0] + r[2] + m && y > r[1] - m && y < r[1] + r[3] + m);
-
     const layer = document.createElement('canvas');
     layer.width = w; layer.height = h;
-    const ctx = layer.getContext('2d');
+    const ctx = layer.getContext('2d', { willReadFrequently: true });
+    const dot = ([r, g, b]) => (255 << 24 | b << 16 | g << 8 | r) >>> 0;   // a whole pixel, as ImageData stores it
+    const BLACK = dot([0, 0, 0]), WHITE = dot([255, 255, 255]), SEA_INK = dot(opt.seaInk), LAND_INK = dot(opt.landInk);
 
     /* 1. terrain ------------------------------------------------------------ */
     const elev = new Float32Array(N), sea = new Uint8Array(N);
     const scale = 1 / (Math.max(w, h) * 0.46);
     const rose = { x: Math.round(w * opt.roseAt[0]), y: Math.round(h * opt.roseAt[1]), r: Math.min(w, h) * opt.roseSize };
 
+    const columns = (stretch, shift) => Float64Array.from({ length: w }, (_, x) => x * scale * stretch + shift);
+    const layers = [[1, 3.7, 11.2, 7], [4.3, 40, 9, 6], [11, 7, 71, 4], [24, 3, 5, 2], [2.2, 90, 30, 4], [5.5, 200, 130, 3], [7, 300, 60, 4]]
+      .map(([stretch, shiftX, shiftY, octaves]) => ({ xs: columns(stretch, shiftX), stretch, shiftY, octaves, out: new Float64Array(w) }));
+    const [continents, coastline, rocks, grit, fields, clusters, ring] = layers.map(layer => layer.out);
+    const short = Math.min(w, h), ringFrom = Math.max(0, Math.floor(rose.x - short / 2)), ringTo = Math.min(w, Math.ceil(rose.x + short / 2) + 1);
     for (let y = 0; y < h; y++) {
-      if (y && y % 2 === 0) { await pause(); if (stale()) return null; }
-      for (let x = 0; x < w; x++) {
-      const fx = x * scale, fy = y * scale;
-      let e = fbm(fx + 3.7, fy + 11.2, 7);                          // continents
-      e += 0.14 * (fbm(fx * 4.3 + 40, fy * 4.3 + 9, 6) - 0.5);      // ragged coast
-      e += 0.07 * (fbm(fx * 11 + 7, fy * 11 + 71, 4) - 0.5);        // rocks and skerries
-      e += 0.03 * (fbm(fx * 24 + 3, fy * 24 + 5, 2) - 0.5);         // grit along the shore
-      const arch = fbm(fx * 2.2 + 90, fy * 2.2 + 30, 4);            // island fields
-      if (arch > 0.55) e += (arch - 0.55) * 1.2;
-      const arch2 = fbm(fx * 5.5 + 200, fy * 5.5 + 130, 3);
-      if (arch2 > 0.64) e += (arch2 - 0.64) * 1.6;
-      const dr = Math.hypot(x - rose.x, y - rose.y) / Math.min(w, h); // an archipelago ringed around the rose
-      if (dr > 0.1 && dr < 0.5) {
-        const ring = fbm(fx * 7 + 300, fy * 7 + 60, 4), win = Math.sin((dr - 0.1) / 0.4 * Math.PI);
-        if (ring > 0.5) e += (ring - 0.5) * 2.6 * win;
+      if (y % 8 === 0 && await interrupted()) return null;
+      const ringed = Math.abs(y - rose.y) < short / 2;
+      for (const { xs, stretch, shiftY, octaves, out } of layers) {
+        if (out !== ring) row(out, xs, y * scale * stretch + shiftY, octaves);
+        else if (ringed) row(out, xs, y * scale * stretch + shiftY, octaves, ringFrom, ringTo);
       }
-      elev[y * w + x] = e;
+      for (let x = 0; x < w; x++) {
+        let e = continents[x];
+        e += 0.14 * (coastline[x] - 0.5);                             // ragged coast
+        e += 0.07 * (rocks[x] - 0.5);                                 // rocks and skerries
+        e += 0.03 * (grit[x] - 0.5);                                  // grit along the shore
+        if (fields[x] > 0.55) e += (fields[x] - 0.55) * 1.2;          // island fields
+        if (clusters[x] > 0.64) e += (clusters[x] - 0.64) * 1.6;
+        const dr = Math.hypot(x - rose.x, y - rose.y) / short;        // an archipelago ringed around the rose
+        if (dr > 0.1 && dr < 0.5 && ring[x] > 0.5) e += (ring[x] - 0.5) * 2.6 * Math.sin((dr - 0.1) / 0.4 * Math.PI);
+        elev[y * w + x] = e;
       }
     }
 
@@ -213,7 +235,7 @@
     const SEA = sorted[Math.floor(sorted.length * (1 - opt.landShare))];
     for (let i = 0; i < N; i++) sea[i] = elev[i] < SEA ? 1 : 0;
 
-    await pause(); if (stale()) return null;
+    if (await interrupted()) return null;
     /* 2. distance to the coast (two-pass chamfer) ----------------------------- */
     const dist = new Float32Array(N).fill(1e9);
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
@@ -236,11 +258,12 @@
       if (x > 0 && y + 1 < h) dist[i] = Math.min(dist[i], dist[i + w - 1] + 1.4);
     }
 
-    await pause(); if (stale()) return null;
+    if (await interrupted()) return null;
     /* 3. engraving tones (grey, 0 = ink, 1 = paper) --------------------------- */
-    const img = ctx.createImageData(w, h);
+    const img = ctx.createImageData(w, h), grain = new Float64Array(w), grainAt = Float64Array.from({ length: w }, (_, x) => x * 0.35 + 80);
     for (let y = 0; y < h; y++) {
-      if (y && y % 8 === 0) { await pause(); if (stale()) return null; }
+      if (y % 8 === 0 && await interrupted()) return null;
+      row(grain, grainAt, y * 0.35 + 80, 2);
       for (let x = 0; x < w; x++) {
       const i = y * w + x, d = dist[i];
       let g;
@@ -260,14 +283,17 @@
       if (x % 64 === 0 || y % 64 === 0) g = Math.min(g, 0.5);                            // graticule
       const vx = (x / w - 0.5) * 2, vy = (y / h - 0.5) * 2;
       g -= 0.12 * Math.pow(Math.max(0, vx * vx + vy * vy - 1), 1.6);                     // vignette
-      g -= 0.025 * (fbm(x * 0.35 + 80, y * 0.35 + 80, 2) - 0.5);                          // paper grain
+      g -= 0.025 * (grain[x] - 0.5);                                                      // paper grain
       const v = Math.max(0, Math.min(1, g)) * 255;
       img.data[i * 4] = img.data[i * 4 + 1] = img.data[i * 4 + 2] = v; img.data[i * 4 + 3] = 255;
     }
     }
     ctx.putImageData(img, 0, 0);
 
-    await pause(); if (stale()) return null;
+    // keep-out rectangles, in chart pixels
+    const avoid = (await opt.avoid()).map(r => r.map(v => v / pix));
+    const inAvoid = (x, y, m) => avoid.some(r => x > r[0] - m && x < r[0] + r[2] + m && y > r[1] - m && y < r[1] + r[3] + m);
+    if (await interrupted()) return null;
     /* 4. features drawn on the engraving --------------------------------------- */
     const classic = !!opt.classic;   // the original desktop layout rules, kept exactly
     const labels = makeLabeler(w, h, pix, avoid, zoom, classic);
@@ -368,7 +394,7 @@
       ctx.stroke();
     }
 
-    await pause(); if (stale()) return null;
+    if (await interrupted()) return null;
     // islands and lands: flood-fill the land components, name them by size
     const comp = new Int32Array(N), areas = [], cents = [], stack = [];
     for (let i = 0; i < N; i++) {
@@ -441,14 +467,12 @@
       }
     }
 
-    await pause(); if (stale()) return null;
+    if (await interrupted()) return null;
     /* 5. ordered dither, printed in two inks ------------------------------------ */
-    const print = ctx.getImageData(0, 0, w, h), d = print.data;
+    const print = ctx.getImageData(0, 0, w, h), grey = print.data, dots = new Uint32Array(grey.buffer);
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-      const i = y * w + x, o = i * 4;
-      const lum = d[o] / 255, threshold = (BAYER[(y & 7) * 8 + (x & 7)] + 0.5) / 64;
-      const ink = lum > threshold ? [0, 0, 0] : (sea[i] ? opt.seaInk : opt.landInk);
-      d[o] = ink[0]; d[o + 1] = ink[1]; d[o + 2] = ink[2]; d[o + 3] = 255;
+      const i = y * w + x, threshold = (BAYER[(y & 7) * 8 + (x & 7)] + 0.5) / 64;
+      dots[i] = grey[i * 4] / 255 > threshold ? BLACK : sea[i] ? SEA_INK : LAND_INK;
     }
     ctx.putImageData(print, 0, 0);
 
@@ -480,15 +504,14 @@
       labels.place('N', rose.x, rose.y - R * 1.3, 1, 1, false);
     }
 
-    await pause(); if (stale()) return null;
+    if (await interrupted()) return null;
     /* 7. labels, then snap every anti-aliased edge to one of the three inks ------- */
     labels.flush(opt.labelHost);
-    const out = ctx.getImageData(0, 0, w, h), q = out.data;
-    for (let i = 0; i < N * 4; i += 4) {
-      const r = q[i], g = q[i + 1], b = q[i + 2];
-      if (r === g && g === b) { q[i] = q[i + 1] = q[i + 2] = r > 90 ? 255 : 0; continue; }
-      const ink = Math.max(r, g, b) < 70 ? [0, 0, 0] : b > r * 1.3 ? opt.seaInk : r > b * 1.3 ? opt.landInk : [255, 255, 255];
-      q[i] = ink[0]; q[i + 1] = ink[1]; q[i + 2] = ink[2];
+    const out = ctx.getImageData(0, 0, w, h), q = out.data, snapped = new Uint32Array(q.buffer);
+    for (let i = 0; i < N; i++) {
+      const r = q[i * 4], g = q[i * 4 + 1], b = q[i * 4 + 2];
+      snapped[i] = r === g && g === b ? (r > 90 ? WHITE : BLACK)
+        : Math.max(r, g, b) < 70 ? BLACK : b > r * 1.3 ? SEA_INK : r > b * 1.3 ? LAND_INK : WHITE;
     }
     ctx.putImageData(out, 0, 0);
 

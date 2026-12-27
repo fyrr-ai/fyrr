@@ -155,9 +155,14 @@
   const top = el => el.getBoundingClientRect().top, bottom = el => el.getBoundingClientRect().bottom;
   const say = document.querySelector('.say'), access = document.querySelector('.access'), teams = document.querySelector('.teams');
   const above = screen => (top(screen.querySelector('h2')) - top(screen)) / 2;   // half of the black, the rest stays empty
-  coast(say.querySelector('canvas'), { up: true, seed: 3, ship: say.querySelector('p'), room: () => bottom(say) - bottom(say.querySelector('p')) - 24 });
-  coast(access.querySelector('.top'), { seed: 41, room: () => above(access) });
-  coast(access.querySelector('.bottom'), { up: true, seed: 77, ink: RED, room: () => (bottom(access) - bottom(access.querySelector('.finds'))) / 2 });
-  coast(teams.querySelector('canvas'), { seed: 23, ink: RED, room: () => above(teams) });
-  document.querySelectorAll('.sand canvas').forEach((canvas, i) => coast(canvas, { up: i % 2 === 0, seed: 5 + i * 13, ink: SAND, low: .25, room: () => canvas.parentElement.clientHeight / 2 }));
+  const coasts = [
+    [say.querySelector('canvas'), { up: true, seed: 3, ship: say.querySelector('p'), room: () => bottom(say) - bottom(say.querySelector('p')) - 24 }],
+    [access.querySelector('.top'), { seed: 41, room: () => above(access) }],
+    [access.querySelector('.bottom'), { up: true, seed: 77, ink: RED, room: () => (bottom(access) - bottom(access.querySelector('.finds'))) / 2 }],
+    [teams.querySelector('canvas'), { seed: 23, ink: RED, room: () => above(teams) }],
+    ...[...document.querySelectorAll('.sand canvas')].map((canvas, i) => [canvas, { up: i % 2 === 0, seed: 5 + i * 13, ink: SAND, low: .25, room: () => canvas.parentElement.clientHeight / 2 }]),
+  ];
+  mapDrawn.then(async () => {   // one at a time, so scrolling stays smooth
+    for (const [canvas, options] of coasts) { coast(canvas, options); await new Promise(next => setTimeout(next, 0)); }
+  });
 })();

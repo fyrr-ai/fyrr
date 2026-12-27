@@ -8,8 +8,7 @@
 <meta property="og:description" content="Connect your apps, index them in your own S3 bucket, and everyone finds only what they may read.">
 <style>
 /*BASE*/
-  @font-face { font-family: Familjen; src: url(/fonts/familjen.woff2) format('woff2'); font-weight: 400 700; font-display: swap; }
-  :root { --font: Familjen, GeistSans, "Geist Fallback", sans-serif; }
+  :root { --font: Familjen, "Geist Fallback", sans-serif; }
 
   /* ===== the header, in the type and between the edges of the screens below ===== */
   .header { padding-inline: max(40px, calc(50vw - 640px)); font-size: 18px; font-weight: 500; letter-spacing: -.01em; }
@@ -30,7 +29,7 @@
   .map-labels { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
   .hero { position: relative; z-index: 2; display: flex; flex-direction: column; justify-content: flex-end; height: max(380px, 100vh); height: max(380px, 100svh); padding: clamp(16px, 2.8vw, 40px) max(28px, calc(50vw - 652px)); pointer-events: none; }   /* its text starts at the edge of the screens below */
   .hero-row { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; }
-  .hero-text { padding: 8px 12px 10px; background: var(--paper); pointer-events: auto; animation: rise 1s .9s cubic-bezier(.2, .7, .2, 1) both; }
+  .hero-text { padding: 8px 12px 10px; background: var(--paper); pointer-events: auto; }
   .caption { font-size: 32px; line-height: 1.19; font-weight: 400; letter-spacing: -.04em; text-wrap: balance; }
   .scale { flex: none; display: flex; flex-flow: column; gap: 6px; min-width: 132px; padding: 10px 12px 8px; background: var(--paper); }
   .scale-bar { display: flex; height: 4px; border: 1px solid var(--fg); }
@@ -40,7 +39,6 @@
   .scale-title { font-size: 11px; line-height: 1; text-transform: uppercase; letter-spacing: .08em; }
   @media (max-width: 860px) { .hero { padding-inline: 8px; } }
   @media (max-width: 640px) { .caption { font-size: 24px; } .scale { display: none; } }
-  @media (prefers-reduced-motion: reduce) { .hero-text { animation: none; } }
 
   /* ===== a screen: one topic, as high as the window ===== */
   .screen { position: relative; display: flex; flex-direction: column; justify-content: center; min-height: 100vh; min-height: 100svh; padding: 88px max(40px, calc(50vw - 640px)); overflow: clip; background: #000; color: #fff; font-weight: 500; letter-spacing: -.01em; }

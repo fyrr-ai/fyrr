@@ -1,5 +1,5 @@
 /* page.js — wires the hero chart to the page. */
-(function () {
+(function (global) {
   'use strict';
   /* Shared reveal, footer and motion rules live in site.js. */
 
@@ -33,7 +33,8 @@
       createChart(cfg.canvas, Object.assign({
         stale: function () { return my !== gen; },
         labelHost: cfg.labels,
-        avoid: avoidRects(),
+        /* the caption has its final size once its font is decoded; fonts.ready would wait for every picture in Safari */
+        avoid: function () { return document.fonts.load('24px Familjen').then(avoidRects, avoidRects); },
         limits: limitsFor(width),
         lighthouses: width < 640 ? 4 : 7,
         ships: width < 640 ? 3 : 5
@@ -42,6 +43,7 @@
         if (m.stop) { m.stop(); m.stop = null; }
         m.state = state;
         if (m.visible) m.stop = startLive(m.state);
+        cfg.drawn();
       });
     };
     m.show = function (on) {
@@ -58,27 +60,15 @@
   }
 
   var wrapper = document.getElementById('hero-wrapper');
-  var hero = mountChart({
-    wrapper: wrapper, under: document.getElementById('under'), canvas: document.getElementById('map'),
-    labels: document.getElementById('map-labels'), header: true,
-    keepOut: [document.getElementById('hero-text'), document.getElementById('scale')]
+  /* mapDrawn: the first chart is on screen; coast.js draws what lies below only then */
+  global.mapDrawn = new Promise(function (drawn) {
+    var hero = mountChart({
+      wrapper: wrapper, under: document.getElementById('under'), canvas: document.getElementById('map'),
+      labels: document.getElementById('map-labels'), header: true, drawn: drawn,
+      keepOut: [document.getElementById('hero-text'), document.getElementById('scale')]
+    });
+    hero.show(true);
+    /* the hero chart runs only while on screen */
+    new IntersectionObserver(function (entries) { hero.show(entries[0].isIntersecting); }, { rootMargin: '100px 0px' }).observe(wrapper);
   });
-  /* Draw the chart once, after the fonts its labels are measured in have loaded (or 1.2 s at most),
-     and after the first paint, so the caption shows at once and the chart is generated only one time. */
-  var heroReady = false;
-  hero.visible = true;
-  function startHero() {
-    if (heroReady) return;
-    heroReady = true;
-    setTimeout(function () { hero.show(hero.visible); }, 0);
-  }
-  if (document.fonts && document.fonts.status !== 'loaded') {
-    document.fonts.ready.then(startHero);
-    setTimeout(startHero, 1200);
-  } else requestAnimationFrame(startHero);
-
-  /* ---------- the hero chart runs only while on screen ---------- */
-  new IntersectionObserver(function (entries) {
-    if (heroReady) hero.show(entries[0].isIntersecting); else hero.visible = entries[0].isIntersecting;
-  }, { rootMargin: '100px 0px' }).observe(wrapper);
-})();
+})(window);

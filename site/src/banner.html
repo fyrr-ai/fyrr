@@ -34,7 +34,7 @@
   var state = await createChart(canvas, {
     seed: 1570, roseAt: [0.5, 0.5], roseSize: 0.2, labelHost: document.getElementById('map-labels'), ships: 5, lighthouses: 5,
     limits: { lands: 4, isles: 6, capes: 1, bays: 2, ports: 2, seas: 2 },
-    avoid: [[0, 0, logo.offsetWidth + 24, logo.offsetHeight + 24], [w / 2 - r, h / 2 - r, 2 * r, 2 * r]]   /* no name on the logo or the rose */
+    avoid: () => [[0, 0, logo.offsetWidth + 24, logo.offsetHeight + 24], [w / 2 - r, h / 2 - r, 2 * r, 2 * r]]   /* no name on the logo or the rose */
   });
   startLive(state);
   document.documentElement.dataset.ready = 'true';   /* scripts/render-pictures.mjs waits for this */

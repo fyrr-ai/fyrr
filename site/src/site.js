@@ -35,12 +35,15 @@
       if (state && visible && !document.hidden) stop = startLive(state);
     }
     async function draw() {
-      var current = ++generation, bounds = canvas.getBoundingClientRect(), content = copy.getBoundingClientRect();
-      var header = document.querySelector('.header').getBoundingClientRect().bottom - bounds.top;
+      var current = ++generation;
       state = await createChart(canvas, {
         seed: seed, labelHost: labels, ships: innerWidth < 700 ? 2 : 4,
         lighthouses: 4, limits: { lands: 2, isles: 3, capes: 1, bays: 1, ports: 1, seas: 1 },
-        avoid: [[0, 0, bounds.width, Math.max(0, header + 8)], [content.left - bounds.left - 20, content.top - bounds.top - 20, content.width + 40, content.height + 40]],
+        avoid: function () {
+          var bounds = canvas.getBoundingClientRect(), content = copy.getBoundingClientRect();
+          var header = document.querySelector('.header').getBoundingClientRect().bottom - bounds.top;
+          return [[0, 0, bounds.width, Math.max(0, header + 8)], [content.left - bounds.left - 20, content.top - bounds.top - 20, content.width + 40, content.height + 40]];
+        },
         stale: function () { return current !== generation; }
       });
       if (current === generation) animate();

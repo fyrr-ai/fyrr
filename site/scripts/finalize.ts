@@ -5,11 +5,13 @@ import { navigation, origin } from '../lib/navigation';
 await rm('dist', { recursive: true, force: true });
 await cp('out', 'dist', { recursive: true });
 const read = (name: string) => readFile(`src/${name}`, 'utf8');
-// Every static page gets the same head, style, fonts, header, footer and shared scripts.
-const style = await read('base.css') + await readFile('.content/geist-sans.css', 'utf8');
-async function page(template: string, root: string, current: Parameters<typeof renderHeader>[1], ending: 'end' | 'footer', scripts: string[]) {
+// Every static page gets the same head, style, header, footer and shared scripts, and its font inside the page: neither text nor chart waits for a request.
+const style = await read('base.css');
+const geist = await readFile('.content/geist-sans.css', 'utf8');
+const familjen = `@font-face { font-family: Familjen; src: url(data:font/woff2;base64,${await readFile('src/fonts/familjen.woff2', 'base64')}) format('woff2'); font-weight: 400 700; font-display: block; }\n`;
+async function page(template: string, root: string, current: Parameters<typeof renderHeader>[1], ending: 'end' | 'footer', scripts: string[], font = geist) {
   let html = await read(template);
-  const parts: [string, string][] = [['<!--HEAD-->', head], ['/*BASE*/', style], ['<!--HEADER-->', renderHeader(root, current)],
+  const parts: [string, string][] = [['<!--HEAD-->', head], ['/*BASE*/', style + font], ['<!--HEADER-->', renderHeader(root, current)],
     [ending === 'end' ? '<!--END-->' : '<!--FOOTER-->', ending === 'end' ? renderEnd(root) : footer],
     ['<!--SCRIPTS-->', [...siteScripts, ...await Promise.all(scripts.map(read))].map(code => `<script>\n${code}</script>\n`).join('')]];
   for (const [marker, value] of parts) {
@@ -19,20 +21,20 @@ async function page(template: string, root: string, current: Parameters<typeof r
   return html;
 }
 const runs = await readFile('data/homepage-runs.json', 'utf8');
-await writeFile('dist/index.html', (await page('page.html', '', undefined, 'end', ['chart.js', 'live.js', 'page.js', 'table.js', 'coast.js']))
+await writeFile('dist/index.html', (await page('page.html', '', undefined, 'end', ['chart.js', 'live.js', 'page.js', 'table.js', 'coast.js'], familjen))
   .replace('/*RUNS*/', () => JSON.stringify(JSON.parse(runs))));
 await writeFile('dist/homepage-runs.json', runs);
 await writeFile('dist/404.html', await page('404.html', '/', undefined, 'footer', []));
 await writeFile('dist/use-cases.html', await page('use-cases.html', '/', 'use-cases', 'end', ['chart.js', 'live.js', 'fog.js', 'ships.js']));
 // The README banner is not part of the site: scripts/render-pictures.mjs photographs .banner/index.html.
 await mkdir('.banner', { recursive: true });
-await writeFile('.banner/index.html', (await read('banner.html')).replace('<!--HEAD-->', () => head).replace('/*BASE*/', () => style)
+await writeFile('.banner/index.html', (await read('banner.html')).replace('<!--HEAD-->', () => head).replace('/*BASE*/', () => style + geist)
   .replace('<!--LOGO-->', () => logo).replace('<!--SCRIPTS-->', () => (['chart.js', 'live.js'].map(name => `<script src="${name}"></script>`).join('\n'))));
 await cp('src/chart.js', '.banner/chart.js');
 await cp('src/live.js', '.banner/live.js');
 await cp('src/og.png', 'dist/og.png');
 await cp('src/art', 'dist/art', { recursive: true });
-await cp('src/fonts', 'dist/fonts', { recursive: true });
+await cp('src/fonts/OFL-Familjen.txt', 'dist/OFL-Familjen.txt');
 await cp('src/_headers', 'dist/_headers');
 // What crawlers and agents read first: robots.txt, the sitemap and llms.txt, from the same navigation as the docs.
 const docsPages = navigation.flatMap(([group, items]) => items.map(([file, title, description]) =>
