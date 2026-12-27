@@ -33,10 +33,6 @@ port() {
   docker container inspect --format '{{(index (index .NetworkSettings.Ports "9000/tcp") 0).HostPort}}' "$NAME"
 }
 
-s3() {
-  curl -fsS -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user "$ACCESS_KEY:$SECRET_KEY" "$@"
-}
-
 fixture_key() {
   local mounted
   mounted="$(docker container inspect --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}' "$NAME")"
@@ -74,10 +70,13 @@ start() {
       -e RUSTFS_OBS_LOG_DIRECTORY= -e RUSTFS_OBS_LOGGER_LEVEL=warn \
       -v "$DATA:/data" "$RUSTFS_IMAGE" >/dev/null
   fi
-  local endpoint="http://127.0.0.1:$(port)"
+  local endpoint
+  endpoint="http://127.0.0.1:$(port)"
   for _ in $(seq 1 60); do
     if curl -fsS -o /dev/null "$endpoint/minio/health/ready" 2>/dev/null; then
-      s3 -X PUT "$endpoint/$BUCKET"
+      # Ubuntu 22.04's curl omits x-amz-content-sha256. Sign with the pinned image's curl.
+      docker exec "$NAME" curl -fsS -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" \
+        --user "$ACCESS_KEY:$SECRET_KEY" -X PUT "http://127.0.0.1:9000/$BUCKET"
       log "RustFS fixture $NAME ready at $endpoint (bucket $BUCKET, memory $MEMORY)"
       return 0
     fi
