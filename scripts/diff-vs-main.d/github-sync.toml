@@ -28,6 +28,7 @@ branch = "main"
 name = "read the installation by ID and explicit branch"
 fake = [
   { op = "topic", args = { repo_id = 1, body = "fixture document 0" } },
+  { op = "comment", args = { repo_id = 1, id = 42, body = "A cited comment." } },
   { op = "collaborator", args = { repo_id = 1, user_id = 7 } },
 ]
 run = ["writer", "sync", "github", "--kind", "permissions", "--kind", "members", "--kind", "content", "--kind", "reconcile"]
@@ -37,3 +38,9 @@ snapshot = false
 name = "read unchanged content"
 run = ["writer", "sync", "github", "--kind", "content"]
 snapshot = false
+
+[[step]]
+name = "publish the issue and its comment"
+host = "commit"
+run = ["writer", "commit"]
+want = 0

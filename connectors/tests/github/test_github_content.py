@@ -21,11 +21,18 @@ def test_issues_prs_prose_and_metadata(github, index):
     issue = github.topic(
         body="Issue body.", assignees=[{"login": "a"}, {"login": "b"}], type={"name": "Bug"}
     )
-    github.comment(body="Issue comment.")
+    github.comment(id=47, body="Issue comment.")
     github.topic(kind="pr", number=2, body="PR body.")
-    github.comment(kind="pr", number=2, body="PR discussion.")
-    review = github.comment(kind="pr", number=2, body="Submitted review.", state="APPROVED")
-    github.comment(kind="pr", number=2, body="Inline comment.", review_id=review["id"])
+    github.comment(kind="pr", number=2, id=28, body="PR discussion.")
+    review = github.comment(kind="pr", number=2, id=91, body="Submitted review.", state="APPROVED")
+    github.comment(
+        kind="pr",
+        number=2,
+        id=35,
+        body="Inline comment.",
+        review_id=review["id"],
+        path="src/čaj 2.py",
+    )
     draft = github.comment(kind="pr", number=2, body="Private draft.", state="PENDING")
     github.comment(kind="pr", number=2, body="Private inline draft.", review_id=draft["id"])
     github.branch(
@@ -33,6 +40,21 @@ def test_issues_prs_prose_and_metadata(github, index):
     )
     changes = index.sync()
     assert len(changes) == 3
+    for root, path, anchors in [
+        ("github:repo:1:issue:101:1", "issues/1", ["issuecomment-47"]),
+        (
+            "github:repo:1:pr:1002:2",
+            "pull/2",
+            ["issuecomment-28", "pullrequestreview-91", "discussion_r35: src/čaj 2.py:3"],
+        ),
+    ]:
+        doc = changes[root]
+        uri = f"https://github.com/synthetic/repo-1/{path}"
+        assert doc["metadata"]["source_uri"] == uri
+        assert doc["sections"][0]["location"]["kind"] == "heading"
+        assert [s["location"]["label"] for s in doc["sections"][1:]] == [
+            f"{uri}#{anchor}" for anchor in anchors
+        ]
     attrs = {c["metadata"]["source_type"]: c["attributes"] for c in changes.values()}
     assert attrs["github-issue"] == ["type=Bug", "assignee=a", "assignee=b"]
     assert attrs["github-pr"] == ["type=pull request"]

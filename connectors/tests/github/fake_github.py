@@ -150,7 +150,9 @@ class FakeGitHub:
                 entry["submitted_at"] = self.stamp()
             entry.update(state=state)
         if review_id is not None:
-            entry.update(pull_request_review_id=review_id, path="sample.py", line=3)
+            entry["pull_request_review_id"] = review_id
+            entry.setdefault("path", "sample.py")
+            entry.setdefault("line", 3)
         target.append(entry)
         return entry
 

@@ -149,6 +149,13 @@ For history alone, turn off `issues`, `pull_requests`, `prose` and `code`.
 **[Search filters](../mcp-tools.md#shared-connector-attributes-needs-v030) (needs v0.3.0).** Filter by any assigned login (`assignee`) and by `type` (the issue type,
 `issue` if unset, or `pull request`). GitHub has no standard priority on these records.
 
+- **Open the matching comment (needs v0.3.0).** Use `record_uri` on a search hit or
+  [fetched record](../mcp-tools.md#fetch) to open the exact issue or pull request
+  comment, submitted review or inline comment. For example, `#discussion_r42`
+  opens inline comment 42 even if another comment has the same text.
+  `source_uri` opens the issue or pull request. It is the only link for the title
+  and opening text. Older records keep that link alone until the writer publishes
+  a change to the conversation.
 - **A comment starts with its author** and their tie to the repository, such as
   `ada (member):`. So a search for a person finds what they wrote, and an agent can tell an
   outsider (`none`) from somebody who belongs to the project. The tie comes from GitHub. It

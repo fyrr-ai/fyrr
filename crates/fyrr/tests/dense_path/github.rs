@@ -1,5 +1,6 @@
 //! GitHub through the real worker and owned RustFS, using the one synthetic HTTP fake.
 use super::incremental_source::{publish, source_roots};
+use super::mcp::{Mcp, body};
 use super::synthetic::{FIXED, SYNC, connector_fixture};
 use super::*;
 
@@ -108,6 +109,49 @@ async fn github_fixed_replay_quarantine_scope_and_reconcile_on_storage() {
     );
 }
 
+fn conversation_limits(worker: &Path, commit: &Path) {
+    for path in [worker, commit] {
+        let config = std::fs::read_to_string(path).unwrap().replace_exactly(
+            "document_max_bytes='64B'\n# fyrr-test-group-rows = 1",
+            "document_max_bytes='1KiB'\n# fyrr-test-group-rows = 8",
+            1,
+        );
+        std::fs::write(path, config).unwrap();
+    }
+}
+
+fn comment_window(reader: &mut Mcp, query: &str, parent: &str, anchor: &str) -> Value {
+    let result = body(reader.call(
+        "search",
+        json!({"sources":["github"],"query":query,"limit":1}),
+    ));
+    let hit = &result["hits"][0];
+    assert_eq!(hit["source_uri"], parent, "{result}");
+    assert_eq!(hit["record_uri"], format!("{parent}#{anchor}"));
+    let window = json!({"source_id":"github","root_id":hit["root_id"],"window":{
+        "record_id":hit["record_id"],"revision":hit["revision"],"start":0,"context":100}});
+    let fetched = body(reader.call("fetch", window.clone()));
+    let doc = &fetched["documents"][0];
+    assert_eq!(doc["source_uri"], parent);
+    let record = &doc["records"][0];
+    assert_eq!(record["record_uri"], hit["record_uri"]);
+    assert!(record["text"].as_str().unwrap().contains(query));
+    let full = body(reader.call("fetch", json!({"uri":parent})));
+    let doc = &full["documents"][0];
+    assert_eq!(doc["source_uri"], parent);
+    let records = doc["records"].as_array().unwrap();
+    assert!(records[0].get("record_uri").is_none());
+    assert!(records.contains(record));
+    window
+}
+
+fn unavailable(reader: &mut Mcp, window: &Value, changed: bool) {
+    let result = body(reader.call("fetch", window.clone()));
+    assert_eq!(result["documents"], json!([]));
+    assert_eq!(result["document_changed"], changed);
+    assert!(!result.to_string().contains("issuecomment-"));
+}
+
 /// A word only in a pull request's title finds the pull request by full-text
 /// search alone: the query has no vector, so the dense lane is degraded.
 #[tokio::test]
@@ -126,7 +170,7 @@ async fn github_title_only_word_is_found_by_lexical_search_on_storage() {
     );
     synced(&worker, &fake, &["--kind", "content"]);
     publish(&commit);
-    let result = super::mcp::Mcp::open(&worker).call(
+    let result = Mcp::open(&worker).call(
         "search",
         json!({"sources":["github"],"query":"quokka","limit":10,"output":"metadata"}),
     );
@@ -140,6 +184,35 @@ async fn github_title_only_word_is_found_by_lexical_search_on_storage() {
         .map(|hit| hit["root_id"].as_str().unwrap())
         .collect();
     assert_eq!(roots, ["github:repo:1:pr:1005:5"]);
+    assert!(body["hits"][0].get("record_uri").is_none());
+
+    conversation_limits(&worker, &commit);
+    for (marker, id, mut entry) in [
+        ("conversationnote", 27, json!({})),
+        ("submittednote", 93, json!({"state":"APPROVED"})),
+        (
+            "inlinenote",
+            12,
+            json!({"review_id":93,"path":"src/čaj 2.rs"}),
+        ),
+    ] {
+        entry["kind"] = json!("pr");
+        entry["number"] = json!(5);
+        entry["id"] = json!(id);
+        entry["body"] = json!(marker);
+        fake.server.call("comment", entry);
+        root.embedding.insert_both(
+            &format!("synthetic-commenter (member):\n{marker}"),
+            root.embedding.vector("fixture document 1"),
+        );
+    }
+    synced(&worker, &fake, &["--kind", "content"]);
+    publish(&commit);
+    let mut reader = Mcp::open(&worker);
+    let pr = "https://github.com/synthetic/repo-1/pull/5";
+    comment_window(&mut reader, "conversationnote", pr, "issuecomment-27");
+    comment_window(&mut reader, "submittednote", pr, "pullrequestreview-93");
+    comment_window(&mut reader, "inlinenote", pr, "discussion_r12");
 }
 
 #[tokio::test]
@@ -147,7 +220,16 @@ async fn github_title_only_word_is_found_by_lexical_search_on_storage() {
 async fn github_sync_silent_content_and_revoke_on_storage() {
     let fake = Fake::start();
     let (worker, commit, root) = fixture(&fake, SYNC);
+    conversation_limits(&worker, &commit);
     fake.topic(&root, 1, "fixture document 0");
+    let comment = |id: u32, marker: &str| {
+        fake.server.call("comment", json!({"id":id,"body":marker}));
+        root.embedding.insert_both(
+            &format!("synthetic-commenter (member):\n{marker}"),
+            root.embedding.vector("fixture document 1"),
+        );
+    };
+    comment(61, "issuenote");
     fake.server
         .call("collaborator", json!({"repo_id":1,"user_id":7}));
     super::directory::link_account(&worker, "github", "github.com:7").await;
@@ -164,7 +246,7 @@ async fn github_sync_silent_content_and_revoke_on_storage() {
         ],
     );
     publish(&commit);
-    let mut reader = super::mcp::Mcp::open(&worker);
+    let mut reader = Mcp::open(&worker);
     for request in [
         json!({"sources":["github"],"query":"fixture query","limit":10}),
         json!({"sources":["github"],"query":"fixture document 0","limit":10}),
@@ -182,6 +264,39 @@ async fn github_sync_silent_content_and_revoke_on_storage() {
                 .is_empty()
         );
     }
+    let issue = "https://github.com/synthetic/repo-1/issues/1";
+    let original = comment_window(&mut reader, "issuenote", issue, "issuecomment-61");
+    // Read each content publication immediately, then keep the session for revocation.
+    let published = || {
+        synced(&worker, &fake, &["--kind", "content"]);
+        publish(&commit);
+        Mcp::open(&worker)
+    };
+    let clear = || {
+        fake.server.call(
+            "clear_comments",
+            json!({"repo_id":1,"kind":"issue","number":1}),
+        )
+    };
+    clear();
+    comment(61, "editednote");
+    reader = published();
+    unavailable(&mut reader, &original, true);
+    let edited = comment_window(&mut reader, "editednote", issue, "issuecomment-61");
+    comment(32, "editednote");
+    reader = published();
+    let full = body(reader.call("fetch", json!({"uri":issue})));
+    let records = &full["documents"][0]["records"];
+    assert_eq!(records[1]["text"], records[2]["text"]);
+    assert_eq!(records[1]["record_uri"], format!("{issue}#issuecomment-61"));
+    assert_eq!(records[2]["record_uri"], format!("{issue}#issuecomment-32"));
+    // The identical second comment takes the removed comment's position.
+    clear();
+    comment(32, "editednote");
+    reader = published();
+    unavailable(&mut reader, &edited, false);
+    let saved = comment_window(&mut reader, "editednote", issue, "issuecomment-32");
+
     let path = root.join("compact.toml");
     std::fs::write(
         &path,
@@ -192,7 +307,7 @@ async fn github_sync_silent_content_and_revoke_on_storage() {
         ),
     )
     .unwrap();
-    let mut compact = super::mcp::Mcp::open(&path);
+    let mut compact = Mcp::open(&path);
     let mine = json!({"me":"author","sources":["github"],"order":"updated_at"});
     let result = compact.call("search", mine.clone());
     assert!(
@@ -202,16 +317,6 @@ async fn github_sync_silent_content_and_revoke_on_storage() {
             .contains("github:repo:1:issue:101:1"),
         "{result}"
     );
-    let fetched = reader.call(
-        "fetch",
-        json!({"source_id":"github","root_id":"github:repo:1:issue:101:1"}),
-    );
-    assert!(
-        !fetched["structuredContent"]["documents"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
     fake.server.call("clear_readers", json!({"repo_id":1}));
     synced(
         &worker,
@@ -219,6 +324,10 @@ async fn github_sync_silent_content_and_revoke_on_storage() {
         &["--kind", "permissions", "--kind", "members"],
     );
     publish(&commit);
+    unavailable(&mut reader, &saved, false);
+    let denied = body(reader.call("search", json!({"sources":["github"],"query":"editednote"})));
+    assert_eq!(denied["hits"], json!([]));
+    assert!(!denied.to_string().contains("issuecomment-"));
     let revoked = compact.call("search", mine);
     assert_eq!(revoked["isError"], true, "{revoked}");
     assert!(
@@ -267,7 +376,7 @@ async fn github_sync_silent_content_and_revoke_on_storage() {
         let config = std::fs::read_to_string(path).unwrap();
         std::fs::write(path, config.replace_exactly("id=1\nbranch='main'",
             "name='synthetic/named'\n[[sources.scope.repositories]]\npattern='synthetic/repo-*'\nexclude=['synthetic/repo-2']\nprose=false", 1)
-            .replace_exactly("# fyrr-test-group-rows = 1", "", 1)).unwrap();
+            .replace_exactly("# fyrr-test-group-rows = 8", "", 1)).unwrap();
     }
     fake.server
         .call("repo", json!({"repo_id":2,"visibility":"public"}));
@@ -293,7 +402,7 @@ async fn github_sync_silent_content_and_revoke_on_storage() {
     );
     publish(&commit);
     let fetch = || {
-        super::mcp::Mcp::open(&worker).call(
+        Mcp::open(&worker).call(
             "fetch",
             json!({"source_id":"github","root_id":"github:repo:1:issue:101:1"}),
         )["structuredContent"]["documents"]

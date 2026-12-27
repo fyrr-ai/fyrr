@@ -67,6 +67,45 @@ use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
 use std::sync::Arc;
 
+fn github_record_uri<'a>(source: &str, source_type: &str, label: &'a str) -> Option<&'a str> {
+    // Match the connector's owner/name and positive GitHub IDs before any URL normalization.
+    let name = |s: &str| {
+        !matches!(s, "" | "." | "..")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    };
+    let number = |s: &str| {
+        !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<i64>().is_ok()
+    };
+    let (path, ordinal) = source
+        .strip_prefix("https://github.com/")?
+        .rsplit_once('/')?;
+    let (repo, kind) = path.rsplit_once('/')?;
+    let (owner, project) = repo.split_once('/')?;
+    if repo.len() > 256 || !name(owner) || !name(project) || !number(ordinal) {
+        return None;
+    }
+    let pull = match (source_type, kind) {
+        ("github-issue", "issues") => false,
+        ("github-pr", "pull") => true,
+        _ => return None,
+    };
+    // Only inline comments append a display path and optional line to the link.
+    let uri = label.split_once(": ").map_or(label, |(uri, _)| uri);
+    let fragment = uri.strip_prefix(source)?.strip_prefix('#')?;
+    if let Some(id) = fragment.strip_prefix("discussion_r") {
+        return (pull && number(id)).then_some(uri);
+    }
+    if uri != label {
+        return None;
+    }
+    if let Some(id) = fragment.strip_prefix("issuecomment-") {
+        return number(id).then_some(uri);
+    }
+    let id = fragment.strip_prefix("pullrequestreview-")?;
+    (pull && number(id)).then_some(uri)
+}
+
 /// Extract only a provider's known permalink. The complete location still
 /// identifies the record, including the part index of a long comment.
 fn record_uri<'a>(
@@ -75,7 +114,8 @@ fn record_uri<'a>(
     section: &'a fyrr_core::connector::Section,
 ) -> Option<&'a str> {
     let location = section.location.as_ref()?;
-    let source = &change.metadata.as_ref()?.source_uri;
+    let metadata = change.metadata.as_ref()?;
+    let source = &metadata.source_uri;
     if provider == "jira" && location.kind == "comment" {
         let uri = location.label.as_deref()?;
         let id = uri
@@ -100,7 +140,11 @@ fn record_uri<'a>(
     if location.kind != "message" {
         return None;
     }
-    let (uri, _) = location.label.as_deref()?.split_once(" · ")?;
+    let label = location.label.as_deref()?;
+    if provider == "github" {
+        return github_record_uri(source, &metadata.source_type, label);
+    }
+    let (uri, _) = label.split_once(" · ")?;
     if provider == "teams" {
         // Graph may escape the same channel differently on a post and a reply.
         let channel = |url: &str| {
@@ -348,6 +392,66 @@ pub(crate) fn embedding_calls(
 mod tests {
     use super::*;
     use object_store::path::Path;
+
+    #[test]
+    fn github_comment_links_require_the_matching_conversation_and_entry() {
+        let issue = "https://github.com/org/repo/issues/1";
+        let pr = "https://github.com/org/repo/pull/2";
+        let link = |parent: &str, label: &str| {
+            let source_type = if parent == issue {
+                "github-issue"
+            } else {
+                "github-pr"
+            };
+            let change: DocumentChange = serde_json::from_value(serde_json::json!({
+                "op": "upsert", "root_id": "topic", "source_revision": "new",
+                "metadata": {"source_uri": parent, "source_type": source_type},
+            }))
+            .unwrap();
+            let section = serde_json::from_value(serde_json::json!({
+                "text": "comment", "location": {"kind": "message", "label": label}
+            }))
+            .unwrap();
+            record_uri("github", &change, &section).map(str::to_owned)
+        };
+        let comment = format!("{issue}#issuecomment-42");
+        assert_eq!(link(issue, &comment).as_ref(), Some(&comment));
+        assert_eq!(link(pr, &comment), None);
+        let inline = format!("{pr}#discussion_r44");
+        assert_eq!(link(pr, &format!("{inline}: src/čaj 2.rs:7")), Some(inline));
+        for suffix in [
+            "#discussion_r44",
+            "#pullrequestreview-43",
+            "#issuecomment-42: suffix",
+            "#issuecomment-",
+            "#issuecomment-0",
+            "#issuecomment-+1",
+            "#issuecomment-01",
+            "#issuecomment-9223372036854775808",
+            "#issuecomment-42?x",
+            "#issuecomment-42/path",
+            "#issuecomment-42 ",
+            "#issuecomment-42#x",
+            "0#issuecomment-42",
+        ] {
+            assert_eq!(link(issue, &format!("{issue}{suffix}")), None, "{suffix}");
+        }
+        for parent in [
+            "https://example.org/org/repo/pull/2",
+            "https://github.com/org/repo/more/pull/2",
+            "https://github.com/org/repo/pull/2?x",
+            "https://github.com/org/a b/pull/2",
+            "https://github.com/org/../pull/2",
+            "https://github.com/org/repo/issues/2",
+            "https://github.com/org/repo/pull/0",
+        ] {
+            assert_eq!(
+                link(parent, &format!("{parent}#issuecomment-42")),
+                None,
+                "{parent}"
+            );
+        }
+    }
 
     #[test]
     fn jira_comment_links_accept_only_the_issue_and_one_comment_id() {
