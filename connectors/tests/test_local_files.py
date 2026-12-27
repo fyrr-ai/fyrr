@@ -1250,6 +1250,15 @@ def test_document_locations_survive_record_boundaries_and_upgrades(tmp_path) -> 
     )
     assert not writer.sync([tmp_path], include_documents=True)
 
+    writer.commit()
+    docx.write_bytes(word("\ufeff", ("Revenue", "Still searchable")))
+    [replacement] = writer.sync([tmp_path], include_documents=True)
+    assert replacement["op"] == "upsert"
+    assert replacement["sections"][-1]["text"] == "Revenue\n\nStill searchable"
+    docx.write_bytes(word("\ufeff  "))
+    [empty] = writer.sync([tmp_path], include_documents=True)
+    assert empty["op"] == "delete"
+
     # A name prepended later must not push the page label into a different record.
     text = "a" * 16_380
     path.write_bytes(pdf(text))
@@ -1261,6 +1270,43 @@ def test_document_locations_survive_record_boundaries_and_upgrades(tmp_path) -> 
     assert first["text"] + second["text"].removeprefix("[Page 1]\n") == (
         "Field guide\n\n[Page 1]\n" + text
     )
+
+
+@pytest.mark.parametrize("sheet", ["inherit", "malformed", "dtd"])
+def test_docx_heading_styles(tmp_path, sheet) -> None:
+    from documents import word_xml
+
+    def paragraph(style):
+        return f'<w:p><w:pPr><w:pStyle w:val="{style}"/></w:pPr><w:r><w:t>{style}</w:t></w:r></w:p>'
+
+    styles = (
+        '<w:style w:styleId="Heading1"><w:basedOn w:val="Normal"/></w:style>'
+        '<w:style w:styleId="Appendix"><w:basedOn w:val="Chapter"/></w:style>'
+        '<w:style w:styleId="Chapter"><w:basedOn w:val="Heading1"/></w:style>'
+        '<w:style w:styleId="Body"><w:basedOn w:val="Chapter"/>'
+        '<w:pPr><w:outlineLvl w:val="9"/></w:pPr></w:style>'
+        '<w:style w:styleId="Cycle"><w:basedOn w:val="Other"/></w:style>'
+        '<w:style w:styleId="Other"><w:basedOn w:val="Cycle"/></w:style>'
+    )
+    body = "".join(map(paragraph, ("Heading1", "Appendix", "Body", "Cycle")))
+    doc = word_xml(
+        body,
+        "<broken>" if sheet == "malformed" else styles,
+        doctype="<!DOCTYPE w:styles>" if sheet == "dtd" else "",
+    )
+    (tmp_path / "Template.docx").write_bytes(doc)
+    [change] = Writer().sync([tmp_path], include_documents=True)
+    sections = change["sections"]
+    assert sections[0].get("location") == {"kind": "heading", "index": 0, "label": "Heading1"}
+    if sheet == "inherit":
+        assert len(sections) == 2
+        assert sections[1] == {
+            "location": {"kind": "heading", "index": 1, "label": "Appendix"},
+            "text": "Appendix\n\nBody\n\nCycle",
+        }
+    else:
+        assert len(sections) == 1
+        assert sections[0]["text"] == "Heading1\n\nAppendix\n\nBody\n\nCycle"
 
 
 def test_binary_extraction_is_opt_in_and_bounded(tmp_path, monkeypatch) -> None:
@@ -1330,7 +1376,7 @@ def test_kernel_read_requires_the_published_file_and_configured_uid(monkeypatch,
     import pwd
     import tempfile
 
-    from documents import word
+    from documents import pdf, word
 
     from fyrr_connectors import _local_probe, testkit
     from fyrr_connectors.config import ConfigError
@@ -1468,3 +1514,26 @@ def test_kernel_read_requires_the_published_file_and_configured_uid(monkeypatch,
             assert grants()[root][0] == ("usr:" + user,)
             doc.write_bytes(b"broken")
             assert grants()[root][0] == ()
+
+        # The old SDK published flat text just below the limit. Labels alone
+        # put the new layout over it. Only the exact old bytes may prove access.
+        settings["metadata"] = False
+        changes = []
+        for filename, data in (
+            ("manual.pdf", pdf("x" * 65_524)),
+            ("manual.docx", word("", ("Chapter", "x" * 65_515))),
+        ):
+            doc = base / filename
+            doc.write_bytes(data)
+            doc.chmod(0o644)
+            revision, raw, _ = _local_probe.read(doc, LIMITS.document_max_bytes, True, False, True)
+            assert raw is not None
+            changes.append({"root_id": filename, "source_revision": revision})
+        expected = {"manual.pdf": ("usr:" + user,), "manual.docx": ("usr:" + user,)}
+        fresh = {c["root_id"]: c["sections"] for c in run("content")["changes"]}
+        for filename in expected:
+            assert fresh[filename] == [{"text": "\0"}]
+        assert {k: v[0] for k, v in grants().items()} == expected
+        doc.write_bytes(word("", ("Edited", "x" * 65_516)))
+        expected["manual.docx"] = ()
+        assert {k: v[0] for k, v in grants().items()} == expected

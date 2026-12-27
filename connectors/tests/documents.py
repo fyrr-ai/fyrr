@@ -22,6 +22,15 @@ def word(text: str, *headings: tuple[str, str]) -> bytes:
         props = styles[index]
         body += paragraph(title, f"<w:pPr>{props}</w:pPr>")
         body += paragraph(content)
+    sheet = (
+        '<w:style w:styleId="Nadpis2"><w:pPr><w:outlineLvl w:val="1"/></w:pPr></w:style>'
+        if len(headings) > 1
+        else ""
+    )
+    return word_xml(body, sheet)
+
+
+def word_xml(body: str, styles: str, *, doctype: str = "") -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as doc:
         doc.writestr(
@@ -29,12 +38,11 @@ def word(text: str, *headings: tuple[str, str]) -> bytes:
             '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
             f"<w:body>{body}</w:body></w:document>",
         )
-        if len(headings) > 1:
+        if styles or doctype:
             doc.writestr(
                 "word/styles.xml",
-                '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
-                '<w:style w:styleId="Nadpis2"><w:pPr><w:outlineLvl w:val="1"/></w:pPr>'
-                "</w:style></w:styles>",
+                f'{doctype}<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                f"{styles}</w:styles>",
             )
         doc.writestr("word/comments.xml", "unrelated comment")
     return buf.getvalue()
@@ -63,7 +71,7 @@ def pdf(*pages: str, scan: bool = False, encrypted: bool = False) -> bytes:
             if text
             else b"BI /W 1 /H 1 /BPC 8 /CS /G ID \xff EI\n"
         )
-        page[NameObject("/Contents")] = stream
+        page[NameObject("/Contents")] = stream.flate_encode()
     if encrypted:
         pdf.encrypt("test")
     data = io.BytesIO()

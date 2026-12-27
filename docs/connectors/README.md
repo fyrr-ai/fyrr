@@ -398,8 +398,10 @@ or [fetch the document](../mcp-tools.md#fetch) to see it.
 a new revision. The other file connectors already read files from a 0.2 index
 again once to start tracking their versions. That download also picks up the new
 layout. With synchronized access, sync permissions after the content commit.
-Files already tracked by version need no extra download. The first commit with
-labels writes new record IDs and updates the access policy for the same readers.
+Files already tracked by version need no extra download. Even `--full` leaves
+unchanged local and version-tracked files without labels until the next edit.
+The first commit with labels writes new record IDs and updates the access
+policy for the same readers.
 Each new record can cost an embedding if the namespace uses vectors.
 
 What to expect:

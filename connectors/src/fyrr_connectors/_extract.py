@@ -24,22 +24,50 @@ def _parts(kind: str, data: bytes, limit: int) -> Iterator[tuple[int | str | Non
     from .google_drive.export import _archive, clean, presentation, spreadsheet
 
     if kind == "docx":
+        from xml.etree.ElementTree import ParseError
+
         from defusedxml.ElementTree import fromstring  # type: ignore[import-untyped]
 
         def outline(node) -> str | None:
             level = node.find(f"{_WORD}pPr/{_WORD}outlineLvl")
             return level.get(_WORD + "val") if level is not None else None
 
-        styles = {}
+        levels: dict[str, str | None] = {}
+        parents: dict[str, str] = {}
         with _archive(data) as archive:
             root = fromstring(archive.read("word/document.xml"), forbid_dtd=True)
             if "word/styles.xml" in archive.namelist():
-                sheet = fromstring(archive.read("word/styles.xml"), forbid_dtd=True)
-                for style in sheet.findall(_WORD + "style"):
-                    if level := outline(style):
-                        styles[style.get(_WORD + "styleId")] = level
+                try:
+                    sheet = fromstring(archive.read("word/styles.xml"), forbid_dtd=True)
+                except (ParseError, LookupError, ValueError):
+                    # Optional styles, including a rejected DTD, cannot hide the main story.
+                    pass
+                else:
+                    for style in sheet.findall(_WORD + "style"):
+                        name = style.get(_WORD + "styleId")
+                        if not name:
+                            continue
+                        parent = style.find(_WORD + "basedOn")
+                        if level := outline(style):
+                            levels[name] = level
+                        elif parent is not None:
+                            parents[name] = parent.get(_WORD + "val", "")
         if root.tag != _WORD + "document" or root.find(_WORD + "body") is None:
             raise ValueError
+
+        def heading_style(name: str) -> bool:
+            # Follow each link once, including in cyclic templates. Level 9 is body text.
+            seen: dict[str, None] = {}
+            while name and name not in seen and name not in levels:
+                seen[name] = None
+                name = parents.get(name, "")
+            level = levels.get(name)
+            for child in reversed(seen):
+                if level is None and re.fullmatch(r"Heading ?[1-9]", child, re.I):
+                    level = "0"
+                levels[child] = level
+            return bool(re.fullmatch("[0-8]", level or ""))
+
         # Read the main story only, including table cells. Do not visit
         # comments, deleted runs, field instructions, headers or external links.
         replacements = {_WORD + "tab": "\t", _WORD + "br": "\n", _WORD + "cr": "\n"}
@@ -50,12 +78,8 @@ def _parts(kind: str, data: bytes, limit: int) -> Iterator[tuple[int | str | Non
             )
             style = para.find(f"{_WORD}pPr/{_WORD}pStyle")
             name = style.get(_WORD + "val", "") if style is not None else ""
-            level = outline(para) or styles.get(name)
-            heading = (
-                re.fullmatch("[0-8]", level)
-                if level is not None
-                else re.fullmatch(r"Heading ?[1-9]", name, re.I)
-            )
+            level = outline(para)
+            heading = re.fullmatch("[0-8]", level) if level is not None else heading_style(name)
             yield clean(text) if heading else None, text
         return
 

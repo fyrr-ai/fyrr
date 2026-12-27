@@ -20,7 +20,7 @@ from pathlib import Path
 from urllib.parse import unquote_to_bytes, urlsplit
 
 from . import _local_probe
-from ._files import FORMATS, FileScope, file_sections, require_documents
+from ._files import FORMATS, FileScope, file_sections, file_text, require_documents
 from ._local_probe import SUBTITLES, named_revision
 from ._snapshot import MAX_ENTRIES, Grant, SyncedSnapshot
 from .arrow import Delete, Location, Metadata, Section, Upsert, rows_to_json
@@ -673,6 +673,7 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
         batcher: ContentBatcher,
         *,
         skip_denied: bool,
+        prove_published: bool = False,
         anchor: tuple[Path, int] | None = None,
     ) -> Iterator[ContentBatch]:
         if self.context.permissions not in ("fixed", "sync"):
@@ -790,10 +791,15 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                 text: str | None
                 if data is None:
                     text = None
+                elif extract and prove_published:
+                    # Check the original text budget. An unchanged published revision
+                    # may predate the repeated page and heading labels.
+                    text = file_text(path.name, data, limit)
                 elif extract:
                     # Leave room for the optional name that hand() adds after checking budgets.
                     reserve = len(title.encode()) + 2 if title else 0
                     parsed = file_sections(path.name, data, limit, reserve=reserve)
+                    parsed = [s for s in parsed if s.text.lstrip("\ufeff").strip()]
                     text = parsed[0].text if parsed else ""
                 else:
                     try:
@@ -889,7 +895,9 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
         current = {}
         try:
             batcher = ContentBatcher(self.context.limits, max_rows=256)
-            for batch in scan._content(None, batcher, skip_denied=True):
+            for batch in scan._content(
+                None, batcher, skip_denied=True, prove_published=bool(self.context.next_revisions)
+            ):
                 for row in rows_to_json(batch.changes):
                     root, revision = row["root_id"], row["source_revision"]
                     if self.context.next_revisions:

@@ -156,8 +156,9 @@ revisions visible.
 **Page numbers and headings (needs v0.3.0).** PDF records show the page number.
 DOCX records start at Word headings. Content sync still reads the bytes to
 check for changes. The upgrade alone does not republish unchanged files or
-embed them again to add labels. The next edit, sync and commit give the file
-the new layout. Each new record can cost an embedding. With `metadata = true`,
+embed them again to add labels, even with `--full`. The next edit, sync and
+commit give the file the new layout. Each new record can cost an embedding.
+With `metadata = true`,
 files that gain a [searchable name](#documents) also get the new layout.
 
 To take these files out of the index again, exclude them. If you only turn the setting
