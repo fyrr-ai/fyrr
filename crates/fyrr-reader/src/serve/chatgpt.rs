@@ -86,7 +86,7 @@ fn fitted(
         return Some(tool_error(ReaderError::Busy, None));
     }
     document.text = text;
-    while len > max && !document.text.is_empty() {
+    while len > max {
         let keep = document.text.len() * max.saturating_sub(fixed) / len.saturating_sub(fixed);
         let mut keep = keep.min(document.text.len() - 1);
         if !hit.is_empty() && hit.len() < document.text.len() {
@@ -103,8 +103,14 @@ fn fitted(
         } else {
             hit = 0..0;
         }
-        document.clip(keep);
+        // The estimate can round down to zero. Measure one complete
+        // character in both wire copies before refusing the fetch.
+        let first = document.text.ceil_char_boundary(1);
+        document.clip(keep.max(first));
         (result, len) = sent(&document)?;
+        if len > max && document.text.len() == first {
+            return Some(tool_error(ReaderError::Busy, None));
+        }
     }
     Some(result)
 }

@@ -705,6 +705,8 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
     let mut cited = super::incremental_source::doc("cited", "r1", text);
     cited["readers"] = json!(["usr:u0"]);
     cited["title"] = json!("Příručka záloh");
+    // Put the one-character reply above the minimum configurable budget.
+    cited["labels"] = json!(["a".repeat(900), "b".repeat(900)]);
     cited["uri"] = json!("https://docs.example.test/zálohy?část=1");
     // 200 KiB, with the match beyond both the byte and record limits of a page.
     let section = "Příliš ".repeat(512);
@@ -910,6 +912,14 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
     assert_eq!(document["metadata"]["root_id"], "cited");
     assert_eq!(document["metadata"]["truncated"], false);
 
+    // Size both wire copies with exactly the first character and the shorter
+    // `true` flag. The saved ID must work down to this exact budget.
+    let mut single = fetched;
+    single["structuredContent"]["text"] = json!("Z");
+    single["structuredContent"]["metadata"]["truncated"] = json!(true);
+    single["content"][0]["text"] = json!(single["structuredContent"].to_string());
+    let exact = single.to_string().len();
+
     let refused = reader.call(&other, 4, "fetch", json!({"id": id})).await;
     assert_eq!(refused["isError"], true, "{refused}");
     assert_eq!(refused["structuredContent"]["code"], "invalid_argument");
@@ -995,7 +1005,7 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
     // way to the matching record, even when it was on the first page.
     let config = std::fs::read_to_string(&worker).unwrap();
     let limited = root.join("limited.toml");
-    for max in [16384, 32768, 65536, 100000, 4096] {
+    for max in [16384, 32768, 65536, 100000, 4096, exact, exact - 1] {
         std::fs::write(
             &limited,
             config.replace_exactly(
@@ -1006,6 +1016,18 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
         )
         .unwrap();
         let capped = Reader::start(&limited, &root, &issuer, 1000, 1000).await;
+        if max == exact || max == exact - 1 {
+            let reply = capped.call(&owner, 16, "fetch", json!({"id": id})).await;
+            assert!(reply.to_string().len() <= max);
+            if max == exact {
+                assert_eq!(reply["structuredContent"]["text"], "Z");
+                assert_eq!(reply, single);
+            } else {
+                assert_eq!(reply["isError"], true);
+                assert_eq!(reply["structuredContent"]["code"], "busy");
+            }
+            continue;
+        }
         if max == 4096 {
             // The saved signed ID, path and URI no longer fit even without text.
             let reply = capped.call(&owner, 15, "fetch", args.clone()).await;
