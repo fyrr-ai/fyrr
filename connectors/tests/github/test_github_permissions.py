@@ -86,11 +86,13 @@ def test_fixed_can_read_and_never_runs_authorization_feeds(github, index, visibi
 def test_sync_content_makes_no_permission_statement(github, index):
     index.mode = "sync"
     github.topic()
-    github.branch(1, {"notes.md": "Notes."})
+    index.scope["repositories"][0]["history_depth"] = 1
+    github.collaborator(1, 7)
+    head = github.branch(1, {"notes.md": "Notes."})
     changes = index.sync()
     # The feed does not name the ID of a pull request that content has not read yet.
     github.topic(kind="pr", number=2)
-    assert len(changes) == 2
+    assert len(changes) == 3
     assert all(
         change["readers"] == []
         and change["containers"] == []
@@ -102,11 +104,19 @@ def test_sync_content_makes_no_permission_statement(github, index):
     )
     permissions = list(index.run("permissions"))
     documents = [document for batch in permissions for document in batch.documents]
+    assert permissions[0].container_grants[0].readers == ("usr:github.com:7",)
     assert {document.root_id for document in documents} == set(changes)
     assert all(
         document.readers == () and document.containers == ("github:repo:1",)
         for document in documents
     )
+
+    github.acls[1].clear()
+    assert grants(index)["github:repo:1"].readers == ()
+    github.branch(1, {})
+    github.collaborator(1, 8)
+    bindings = {d.root_id: d.containers for b in index.run("permissions") for d in b.documents}
+    assert bindings[f"github:repo:1:commit:{head}"] == ()
 
 
 def test_login_rename_and_reassignment_never_transfer_user_grant(github, index):

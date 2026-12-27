@@ -3,7 +3,7 @@
 > **In short**
 >
 > - **Reads** issues and pull requests with their comments, and the Markdown and text files
->   of one branch. It reads source code if you ask for it.
+>   of one branch. You can also include source code and, with v0.3.0, recent commits.
 > - **Leaves out** diffs, reviews that are not submitted, discussions, releases,
 >   attachments, submodules, symlinks and LFS files.
 > - **Needs** a GitHub App that may only read. It works with GitHub.com.
@@ -64,13 +64,13 @@ prose = true
 code = false
 ```
 
-- **`branch`** is the one branch whose files are read. In 0.2 you must name it.
+- **`branch`** selects the branch for files and commits. In 0.2 you must name it.
 - **`prose`** reads `.md`, `.markdown`, `.rst`, `.txt` and `.text` files, and files named
   such as `README`, `LICENSE` or `CHANGELOG`.
 - **`code`** also reads source files, such as `.py`, `.rs`, `.ts`, `.go`, `.java`, `.sql`
   and `.yaml`.
 - **Without a line of its own**, each of `issues`, `pull_requests` and `prose` is on, and
-  `code` is off. A repository needs at least one of the four.
+  `code` is off. Enable at least one of these or [commit history](#commit-history-needs-v030).
 
 ### Choose repositories (needs v0.3.0)
 
@@ -98,6 +98,29 @@ exclude = ["acme/sandbox", "acme/archive-*"]
   The project name and links on existing documents change with their next edit.
 - A repository that leaves the installation or stops matching disappears on the next
   complete listing. A failed or partial listing removes nothing.
+
+### Commit history (needs v0.3.0)
+
+To find out why a file disappeared, add `history_depth = 20` to its
+`[[sources.scope.repositories]]` table. Search for the removed path or words
+from the commit message. Open the result to see the exact commit on GitHub.
+For history alone, turn off `issues`, `pull_requests`, `prose` and `code`.
+
+- Choose 1 to 100 commits. Zero (the default) makes no history requests.
+  Each pass starts at the same branch head as the files and takes commits in
+  [GitHub's list order](https://docs.github.com/en/rest/commits/commits#list-commits).
+  A merge counts once. Commits from merged branches count too.
+- Each `github-commit` document contains the full SHA, the message and paths
+  from the first page of [changes GitHub reports](https://docs.github.com/en/rest/commits/commits#get-a-commit),
+  up to 100 files. A rename includes both paths. More files add
+  `[Changed paths truncated]`. Paths include all file types, even with `code`
+  off. Patches stay out of the index.
+- The ID is `github:repo:<repository ID>:commit:<SHA>`. A repository rename
+  keeps the ID. Commits have the same readers as other repository documents.
+- After a force-push or a smaller depth, the next complete content sync
+  removes commits outside the window. A missing branch needs confirmation
+  from the branch list. An interrupted history read removes no commits.
+  With `sync`, the next complete permissions read also unbinds old commits.
 
 ## Documents
 
@@ -168,6 +191,11 @@ hour with issues to read. The [GitHub installation limit](https://docs.github.co
 starts at 5,000 per hour and grows to 12,500, or 15,000 on GitHub Enterprise Cloud.
 Content, listings and members share that budget.
 
+With history enabled, allow one commit list request per repository for each
+content, permissions and reconciliation pass, plus two requests per new commit
+during content sync. History alone also needs the branch head checks.
+A repeat sync skips the details of unchanged commits.
+
 fyrr checks GitHub's remaining requests and reset time. With `sync`, content can stop
 early to leave about a tenth of the budget for rights. At 200 repositories a single
 permissions read needs about 2,600 requests before issues and pull requests. Even
@@ -227,6 +255,7 @@ A sync [names the error](README.md#when-a-connector-fails) after `provider_failu
 | `github_installation_mismatch`, `github_repository_account_mismatch` | The numbers in `settings` do not belong together, or a repository belongs to another account. Check them |
 | `github_inventory_duplicate` | Check for overlapping repository selections. If GitHub repeated a repository during paging, retry the read |
 | `github_repository_limit` | More than 200 repositories selected. Content, permissions, members and reconciliation all stop. Revocations wait until you narrow the scope or split the source |
+| `github_listing_incomplete` | A repository page or a parent commit is missing. Retry the sync |
 | `github_cursor_limit` | Saved progress would exceed the [cursor size limit](../limits.md). Narrow the scope before retrying |
 | `github_repository_not_installed` | The App cannot see a repository from the scope. Select it in the installation |
 | `github_sync_private_only` | A repository is public or internal. Move it to a source with `fixed` |

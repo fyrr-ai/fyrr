@@ -41,6 +41,7 @@ class SelectedRepository:
     code: bool
     by_pattern: bool
     default_branch: bool
+    history_depth: int
 
 
 class RepositoryScope(ConfigModel):
@@ -61,6 +62,12 @@ class RepositoryScope(ConfigModel):
     code: bool = setting(
         description="Opt in to source code text for this repository", default=False
     )
+    history_depth: int = setting(
+        description="Recent branch commits to index, zero disables history",
+        minimum=0,
+        maximum=100,
+        default=0,
+    )
 
     def __post_init__(self):
         if sum(x is not None for x in (self.id, self.name, self.pattern)) != 1:
@@ -75,7 +82,7 @@ class RepositoryScope(ConfigModel):
                     raise ConfigError("scope.repositories.pattern", "expected * or owner/name glob")
         if self.branch is not None and not valid_branch(self.branch):
             raise ConfigError("scope.repositories.branch", "must be a bounded nonempty branch")
-        if not any((self.issues, self.pull_requests, self.prose, self.code)):
+        if not any((self.issues, self.pull_requests, self.prose, self.code, self.history_depth)):
             raise ConfigError("scope.repositories", "must enable at least one content kind")
 
     def matches(self, name: str) -> bool:

@@ -331,3 +331,55 @@ def test_old_conversations_return_with_the_repository_or_feed(github, index, pre
     github.repos[1]["full_name"] = name
     index.sync()
     assert set(index.published) == {"github:repo:1:issue:101:1", "github:repo:1:pr:1002:2"}
+
+
+def test_history_needs_complete_pinned_pages_and_confirmed_branch_absence(github, index):
+    index.mode = "sync"
+    index.scope["repositories"][0].update(
+        history_depth=3, prose=False, issues=False, pull_requests=False
+    )
+    before = index.sync()
+    assert len(before) == 1
+    base = github.branch(1, {})
+    middle = github.branch(1, {}, parents=[base])
+    head = github.branch(1, {}, parents=[middle])
+    path = "/repos/synthetic/repo-1/commits"
+    for kind in ("content", "reconcile", "permissions"):
+        github.after(
+            lambda m, p, q: p == path,
+            lambda: github.fail(path, 429, headers={"Retry-After": "9999"}),
+        )
+        with pytest.raises(ValueError, match="rate_wait_budget"):
+            for batch in index.run(kind):
+                if kind != "content":
+                    pytest.fail("partial history was published")
+                assert not index.apply(batch)
+        github.next_url = lambda url: url.replace(head, base)
+        with pytest.raises(ValueError, match="paging_invalid"):
+            list(index.run(kind))
+        github.next_url = lambda url: None
+        with pytest.raises(ValueError, match="listing_incomplete"):
+            list(index.run(kind))
+        github.next_url = None
+    assert index.listing() == {f"github:repo:1:commit:{sha}" for sha in (head, middle, base)}
+    github.details[head]["sha"] = base
+    with pytest.raises(ValueError, match="sha_invalid"):
+        index.sync()
+    assert set(index.published) == set(before)
+    github.details[head]["sha"] = head
+    github.fail(path + "/" + middle, 404)
+    with pytest.raises(ApiError):
+        index.sync()
+    assert set(before) <= index.published.keys()
+    index.sync()
+    github.fail("/repos/synthetic/repo-1/branches/main", 404)
+    with pytest.raises(ApiError):
+        index.listing()
+    del github.heads[1, "main"]
+    github.fail("/repos/synthetic/repo-1/branches", 403)
+    with pytest.raises(ApiError):
+        index.sync()
+    assert len(index.published) == 3
+    assert not index.listing()
+    assert all(not d.containers for b in index.run("permissions") for d in b.documents)
+    assert len(index.sync()) == 3 and not index.published

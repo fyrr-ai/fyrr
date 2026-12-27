@@ -1007,3 +1007,65 @@ def test_a_comment_gone_while_another_issue_is_read_is_not_handed_over(github, i
     texts = [s["text"] for s in index.published[ISSUE.format(101, 1)]["sections"]]
     assert any("Stays." in text for text in texts)
     assert not any("Soon gone." in text for text in texts)
+
+
+def test_branch_history_shares_the_file_head_and_bounds_changes(github, index):
+    rule = index.scope["repositories"][0]
+    rule.update(branch="release/řada", history_depth=3)
+    left = github.branch(1, {}, message="")
+    right = github.branch(1, {}, message="Side branch")
+    github.page_size = 100
+    head = github.branch(
+        1,
+        {"readme.md": "Pinned."},
+        rule["branch"],
+        parents=[left, right],
+        message="Sloučení 東京\n\nWhy it vanished.",
+        changes=[
+            {"status": "removed", "filename": "old dir/čaj.rs", "patch": "omit this"},
+            {"status": "renamed", "previous_filename": "old.txt", "filename": "new.txt"},
+            *[{"status": "added", "filename": f"{n}.bin"} for n in range(99)],
+        ],
+    )
+    github.after(
+        lambda m, path, p: "/git/trees/" in path, lambda: github.branch(1, {}, rule["branch"])
+    )
+    changes = index.sync()
+    prefix = "github:repo:1:commit:"
+    assert len(changes) == 4 and prefix + right in changes and prefix + left in changes
+    doc = changes[prefix + head]
+    assert doc["readers"] == list(index.readers)
+    assert doc["metadata"]["source_type"] == "github-commit"
+    assert doc["metadata"]["source_uri"] == f"https://github.com/synthetic/repo-1/commit/{head}"
+    body = doc["sections"][0]["text"]
+    for part in (
+        head,
+        "Sloučení 東京\n\nWhy it vanished.",
+        "old dir/čaj.rs",
+        "old.txt",
+        "new.txt",
+        "97.bin",
+        "truncated",
+    ):
+        assert part in body
+    assert "98.bin" not in body and "omit this" not in body
+    github.heads[1, rule["branch"]] = head
+    github.requests.clear()
+    assert index.sync() == {}
+    assert not any(path.startswith(REPO + "/commits/") for _, path, _ in github.requests)
+    rule["history_depth"] = 1
+    assert index.listing() == set(changes) - {prefix + left, prefix + right}
+    assert {k: v["op"] for k, v in index.sync().items()} == {
+        prefix + left: "delete",
+        prefix + right: "delete",
+    }
+    github.repos[1]["full_name"] = "synthetic/renamed"
+    renamed = index.sync()[prefix + head]
+    assert (
+        renamed["metadata"]["source_uri"] == f"https://github.com/synthetic/renamed/commit/{head}"
+    )
+    other = github.branch(1, {}, rule["branch"])
+    assert index.sync()[prefix + head]["op"] == "delete"
+    assert set(index.published) == {prefix + other}
+    rule["history_depth"] = 0
+    assert index.sync()[prefix + other]["op"] == "delete"

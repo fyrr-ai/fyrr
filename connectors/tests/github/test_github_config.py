@@ -11,6 +11,11 @@ def test_scope_defaults():
     assert (
         Scope.parse({"repositories": [{"id": n} for n in range(1, 201)]}).repositories[-1].id == 200
     )
+    scope = Scope.parse({"repositories": [{"id": 1, "history_depth": 100}]})
+    assert scope.repositories[0].history_depth == 100
+    assert repo.history_depth == 0
+    with pytest.raises(ConfigError, match="at most 100"):
+        Scope.parse({"repositories": [{"id": 1, "history_depth": 101}]})
     assert (repo.issues, repo.pull_requests, repo.prose, repo.code) == (True, True, True, False)
 
 

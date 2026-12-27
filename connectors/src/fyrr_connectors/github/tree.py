@@ -1,4 +1,4 @@
-"""Eligible immutable branch files; truncated trees never imply completion."""
+"""Immutable branch files and history. Partial listings never imply completion."""
 
 from __future__ import annotations
 
@@ -10,12 +10,13 @@ from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import quote
 
-from .._http import MAX_ENTRIES
+from .._http import MAX_ENTRIES, entries, next_link
 from ..consistency import consistent_read
-from .client import ApiError, Client
+from .client import ApiError, Client, by_id
 from .config import SelectedRepository, valid_branch
 from .feeds import Repository
 
+MAX_CHANGED_FILES = 100
 PROSE = {".md", ".markdown", ".rst", ".txt", ".text"}
 BASENAMES = {
     "readme",
@@ -93,7 +94,7 @@ class Tree:
             try:
                 body = self.client.get(repo.path + "/branches/" + quote(scope.branch, safe=""))
             except ApiError as error:
-                if error.status not in (301, 404) or not scope.by_pattern:
+                if error.status not in (301, 404) or not (scope.by_pattern or scope.history_depth):
                     raise
                 # Confirm a missing pin across all pages. A missing default
                 # is safe to skip only if the repository has no branches.
@@ -110,6 +111,69 @@ class Tree:
             return sha(body["commit"].get("sha"))
 
         return consistent_read(read, error="github_branch_unstable")
+
+    def history(self, repo: Repository, head: str | None, depth: int) -> dict[str, str]:
+        """Reachable commits in GitHub order. A short list must account for every parent."""
+        commits: dict[str, str] = {}
+        if head is None or not depth:
+            return commits
+        needed = {head}
+        seen: set[str] = set()
+        for page in self.client.pages(
+            repo.path + "/commits", {"sha": head, "per_page": depth}, repository=repo.id
+        ):
+            if not page:
+                raise ValueError("github_listing_incomplete")
+            for item in page:
+                key = sha(item.get("sha"))
+                if key not in needed:
+                    raise ValueError("github_object_identity_changed")
+                needed.remove(key)
+                seen.add(key)
+                parents = entries(item.get("parents"), ValueError("github_response_invalid"))
+                for parent in parents:
+                    ancestor = sha(parent.get("sha"))
+                    if ancestor == key:
+                        raise ValueError("github_response_invalid")
+                    if ancestor not in seen:
+                        needed.add(ancestor)
+                commits[f"github:repo:{repo.id}:commit:{key}"] = key
+                if len(commits) == depth:
+                    return commits
+        if needed:
+            raise ValueError("github_listing_incomplete")
+        return commits
+
+    def commit(self, repo: Repository, key: str) -> tuple[str, list[str], bool]:
+        """Only the first page of changes, without patches."""
+        path = repo.path + "/commits/" + key
+        body, headers = self.client.request("GET", path, params={"per_page": MAX_CHANGED_FILES})
+        if not isinstance(body, dict) or sha(body.get("sha")) != key:
+            raise ValueError("github_sha_invalid")
+        facts = body.get("commit")
+        if not isinstance(facts, dict) or not isinstance(message := facts.get("message"), str):
+            raise ValueError("github_response_invalid")
+        files = entries(body.get("files"), ValueError("github_response_invalid"))
+        more = next_link(
+            headers,
+            self.client.origin,
+            path,
+            ValueError("github_paging_invalid"),
+            by_id(path, repo.id),
+        )
+        paths = []
+        for change in files[:MAX_CHANGED_FILES]:
+            fields = (
+                ("previous_filename", "filename")
+                if change.get("status") == "renamed"
+                else ("filename",)
+            )
+            for field in fields:
+                name = change.get(field)
+                if not isinstance(name, str) or not name or "\0" in name:
+                    raise ValueError("github_path_invalid")
+                paths.append(name)
+        return message, paths, more is not None or len(files) > MAX_CHANGED_FILES
 
     def files(self, repo: Repository, scope: SelectedRepository, commit: str | None):
         if commit is None:

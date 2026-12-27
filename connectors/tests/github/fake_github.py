@@ -35,7 +35,7 @@ class FakeGitHub:
         self.origin = "https://api.github.com"
         self.page_size = 2
         # Rewrites the `next` link of a page, as a test asks.
-        self.next_url: Callable[[str], str] | None = None
+        self.next_url: Callable[[str], str | None] | None = None
         self.repos: dict[int, dict] = {}
         self.topics: dict[tuple[int, str, int], dict] = {}
         self.comments: dict[tuple[int, str, int], list[dict]] = {}
@@ -43,6 +43,7 @@ class FakeGitHub:
         self.inline: dict[tuple[int, str, int], list[dict]] = {}
         self.heads: dict[tuple[int, str], str] = {}
         self.commits: dict[str, dict[str, str]] = {}
+        self.details: dict[str, dict] = {}
         self.blobs: dict[str, bytes] = {}
         self.acls: dict[int, list[dict]] = {}
         #: The issue ID of a pull request, by repository and number: an issue
@@ -153,7 +154,16 @@ class FakeGitHub:
         target.append(entry)
         return entry
 
-    def branch(self, repo_id: int, files: dict[str, str | bytes], branch="main"):
+    def branch(
+        self,
+        repo_id: int,
+        files: dict[str, str | bytes],
+        branch="main",
+        *,
+        message="",
+        changes=(),
+        parents=(),
+    ):
         self._tick += 1
         paths = {}
         for path, content in files.items():
@@ -164,6 +174,12 @@ class FakeGitHub:
         commit = hashlib.sha1(
             json.dumps([repo_id, self._tick, paths], sort_keys=True).encode()
         ).hexdigest()
+        self.details[commit] = {
+            "sha": commit,
+            "commit": {"message": message},
+            "parents": [{"sha": parent} for parent in parents],
+            "files": list(changes),
+        }
         self.commits[commit] = paths
         self.heads[repo_id, branch] = commit
         return commit
@@ -263,7 +279,8 @@ class FakeGitHub:
             next_url = self.origin + path + "?" + urlencode({**params, "page": page + 1})
             if self.next_url is not None:
                 next_url = self.next_url(next_url)
-            headers["Link"] = f'<{next_url}>; rel="next"'
+            if next_url:
+                headers["Link"] = f'<{next_url}>; rel="next"'
         return result, headers
 
     def handle(self, method, path, params, headers):
@@ -441,7 +458,20 @@ class FakeGitHub:
             )
         if tail[0] == "commits" and len(tail) == 2:
             commit = self.heads.get((repo_id, tail[1]), tail[1])
-            return (200, {"sha": commit}, {}) if commit in self.commits else (404, {}, {})
+            if commit not in self.details:
+                return 404, {}, {}
+            detail = self.details[commit]
+            files, paging = self._page(detail["files"], path, params)
+            return 200, {**detail, "files": files}, paging
+        if route == "commits" and "path" not in params:
+            queue = [params["sha"]]
+            commits = []
+            for key in queue:
+                detail = self.details[key]
+                commits.append({"sha": key, "parents": detail["parents"]})
+                queue.extend(p["sha"] for p in detail["parents"] if p["sha"] not in queue)
+            entries, paging = self._page(commits, path, params)
+            return 200, entries, paging
         if route == "commits":
             # The file's history, newest first, one page of `per_page` (GitHub's default 30).
             history = [

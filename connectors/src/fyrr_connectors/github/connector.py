@@ -70,7 +70,7 @@ _RENDERED = re.compile(r"[0-9a-f]{64}")
 
 
 def _stamped(known: str, stamp: str) -> bool:
-    """Whether `known` is a file's revision rendered at `stamp`."""
+    """Whether `known` is a revision rendered at `stamp`."""
     return (
         known[64:65] == ":"
         and known[65:] == stamp
@@ -184,6 +184,7 @@ class GitHub(Connector[Settings, Scope]):
                     rule.code,
                     rule.pattern is not None,
                     rule.branch is None,
+                    rule.history_depth,
                 )
                 self.repos[repo_id] = repo
         self.known: dict[str, str] = {}
@@ -262,7 +263,10 @@ class GitHub(Connector[Settings, Scope]):
         # Reconcile can remove conversations without advancing content. A rename
         # can also select a different rule for the same numeric repository.
         indexed: dict[int, int] = {}
+        indexed_commits: dict[int, set[str]] = {}
         for root in self.known:
+            if match := re.fullmatch(r"github:repo:([1-9][0-9]*):commit:[0-9a-f]+", root):
+                indexed_commits.setdefault(int(match[1]), set()).add(root)
             if ref := ConversationRef.decode(root):
                 indexed[ref.repo_id] = indexed.get(ref.repo_id, 0) | (
                     1 if ref.kind == FeedKind.ISSUE else 2
@@ -548,6 +552,43 @@ class GitHub(Connector[Settings, Scope]):
             state.observed.add(item.id)
             took[item.id] = clock() - asked[item.id]
 
+        def history(item: SelectedRepository) -> Iterator[ContentBatch]:
+            repo = self.repos[item.id]
+            head = state.repos[item.id].commit
+            if item.history_depth:
+                yield from pause()
+                if not (item.prose or item.code):
+                    head = self.tree.head(repo, item)
+            commits = self.tree.history(repo, head, item.history_depth)
+            for root, key in commits.items():
+                # Immutable content. Only a change of locator or rendering needs a refresh.
+                stamp = hashlib.sha256(
+                    json.dumps(
+                        [render.FORMAT, repo.name, item.branch, key, limits.document_max_bytes]
+                    ).encode()
+                ).hexdigest()
+                known = self._lookup(root)
+                if known and _stamped(known, stamp):
+                    continue
+                yield from pause()
+                facts = self.tree.commit(repo, key)
+                try:
+                    rendered = render.commit(
+                        repo, item.branch, key, *facts, limits.document_max_bytes
+                    )
+                    change = self._upsert(root, rendered)
+                    change = replace(change, source_revision=change.source_revision + ":" + stamp)
+                except render.InvalidDocument:
+                    change = self._bad(root, repo, "github-commit", key)
+                repo.verify(self.client)
+                yield from hand(change)
+            # No negative evidence until the pinned window and its details succeeded.
+            gone = indexed_commits.get(item.id, set()) - commits.keys()
+            if gone:
+                repo.verify(self.client)
+                for root in sorted(gone):
+                    yield from hand(Delete(root_id=root, source_revision=head or "empty"))
+
         def again(item: SelectedRepository) -> Iterator[tuple[int, Repository, ConversationRef]]:
             """What the rotation reads of a repository in this run, and since when each is due.
             Asking for the next one says that this one is read."""
@@ -615,6 +656,13 @@ class GitHub(Connector[Settings, Scope]):
                     took[repo.id] += clock() - before
             # Now a conversation that GitHub denied is gone.
             state.denied = sorted(unanswered)
+            histories = [item for item in order if item.history_depth or item.id in indexed_commits]
+            if histories and pending:
+                yield flush()
+            for item in histories:
+                state.turn = item.id if len(histories) > 1 else None
+                yield from history(item)
+            state.turn = None
         except Exception:
             if pending or state.encode() != kept:
                 yield flush()
@@ -638,14 +686,16 @@ class GitHub(Connector[Settings, Scope]):
                 else:
                     issue = ConversationRef(repo.id, FeedKind.ISSUE, object_id(entry), ordinal)
                     roots.add(issue.root)
-            if item.prose or item.code:
+            if item.prose or item.code or item.history_depth:
                 commit = self.tree.head(repo, item)
-                roots.update(file.root for file in self.tree.files(repo, item, commit))
-            file_prefix = f"github:repo:{repo_id}:file:"
+                if item.prose or item.code:
+                    roots.update(file.root for file in self.tree.files(repo, item, commit))
+                roots.update(self.tree.history(repo, commit, item.history_depth))
+            prefixes = (f"github:repo:{repo_id}:file:", f"github:repo:{repo_id}:commit:")
             for root in self.known:
                 if root in roots:
                     continue
-                if root.startswith(file_prefix):
+                if root.startswith(prefixes):
                     self._gone.add(root)
                     continue
                 # A missing conversation still needs confirmation from GitHub.

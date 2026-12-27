@@ -223,6 +223,8 @@ class Cursor:
 
     @classmethod
     def decode(cls, text: str | None, scope: Scope) -> Cursor:
+        # History always reads its whole window. Changing its depth must not
+        # restart the conversation feeds or discard a file walk in progress.
         fingerprint = hashlib.sha256(
             json.dumps(
                 [
