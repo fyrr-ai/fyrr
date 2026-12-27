@@ -128,6 +128,7 @@ impl Preparation<'_> {
             }
             None => BTreeMap::new(),
         };
+        let multiple = changes.len() > 1;
         let mut check_markers = Vec::new();
         let mut prepared_changes = Vec::new();
         changes.retain_mut(|change| {
@@ -267,7 +268,18 @@ impl Preparation<'_> {
                 .filter(|&n| source.row_error.is_none_or(|max| n <= max))
                 .ok_or(WriterError::SourceRowLimit)
         };
+        let mut complete = true;
         for mut change in changes {
+            // Roots are distinct within this batch. Save completed decisions
+            // and all deletes, even those following deferred upserts.
+            if let Some(step) = &stage.step
+                && change.op == fyrr_core::connector::ChangeOp::Upsert
+                && (stats.batches > 1 || !prepared_changes.is_empty())
+                && step.should_flush()
+            {
+                complete = false;
+                continue;
+            }
             let follows = effective(&change.root_id).cloned();
             match &change.expected_prior_revision {
                 None => change.expected_prior_revision = follows,
@@ -278,7 +290,7 @@ impl Preparation<'_> {
             }
             // Judged as it is written, with the prior revision it follows.
             let verdict = match &stage.step {
-                Some(step) => step.apply(&mut change).await,
+                Some(step) => step.apply(&mut change, multiple).await,
                 None => None,
             };
             let mut judged = crate::prepare::Judged::new(config, source, change);
@@ -286,6 +298,9 @@ impl Preparation<'_> {
                 judged.verdict = verdict;
             }
             prepared_changes.push(crate::prepare::ContentChange::Write(judged, None));
+        }
+        if !complete && prepared_changes.is_empty() {
+            return Err(WriterError::PreIndexTimeout);
         }
         let check_limit = |changes: &[crate::prepare::ContentChange]| {
             let mut projected = budget.source_rows;
@@ -327,6 +342,7 @@ impl Preparation<'_> {
             base.clone(),
             cache,
             permission_stream,
+            complete,
             |page| {
                 for entry in &page.quarantined {
                     *stats
@@ -384,6 +400,11 @@ impl Preparation<'_> {
             },
         )
         .await?;
+        if !complete {
+            // The staged prefix follows normal publication rules. The next
+            // read starts at the same cursor and reuses these decisions.
+            return Err(WriterError::PreIndexTimeout);
+        }
         // The last page has confirmed this batch's cursor under the lease.
         if stats.cursor_advanced && config.writer.serve.metrics_listen.is_some() {
             crate::worker::Progress::Saved.send(self.kind);

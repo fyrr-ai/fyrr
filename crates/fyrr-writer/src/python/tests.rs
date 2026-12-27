@@ -561,6 +561,7 @@ fn prepared_callback_origin_keeps_host_codes_closed() {
     }
     for (text, expected) in [
         ("sync_lease_lost", WriterError::BatchRejected),
+        ("pre_index_timeout", WriterError::BatchRejected),
         ("storage_unavailable", WriterError::StorageUnavailable),
         ("private-exception", WriterError::BatchRejected),
         ("host_callback_failed", WriterError::BatchRejected),
@@ -570,6 +571,10 @@ fn prepared_callback_origin_keeps_host_codes_closed() {
     assert_eq!(
         WriterError::parse("sync_lease_lost"),
         Some(WriterError::SyncLeaseLost)
+    );
+    assert_eq!(
+        WriterError::parse("pre_index_timeout"),
+        Some(WriterError::PreIndexTimeout)
     );
     assert!(WriterError::parse("private-exception").is_none());
 }

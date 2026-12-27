@@ -408,18 +408,20 @@ impl PageRows {
             }
             _ => None,
         };
-        let processed = change.op == ChangeOp::Upsert
-            && matches!(
-                verdict,
-                None | Some("pre_index_failed" | "pre_index_skipped")
-            );
+        // The policy covers the entire upsert. Even invalid input or a
+        // downstream refusal must retire text published under older rules.
+        let pre_index = page
+            .source
+            .pre_index
+            .as_ref()
+            .filter(|_| change.op == ChangeOp::Upsert);
         let count = if let Some(reason) = verdict {
             self.quarantined.push(QuarantineEntry {
                 root_digest: digest(change.root_id.as_bytes()),
                 revision_digest: digest(change.source_revision.as_deref().unwrap_or("").as_bytes()),
                 reason: reason.into(),
             });
-            if !matches!(reason, "pre_index_failed" | "pre_index_skipped") {
+            if pre_index.is_none() {
                 let Some(revision) = retire else {
                     return Ok(());
                 };
@@ -432,12 +434,7 @@ impl PageRows {
             self.columns.append(page, &rows, embedded)?
         };
         self.documents.push(EnvelopeDocument {
-            pre_index: page
-                .source
-                .pre_index
-                .as_ref()
-                .filter(|_| processed)
-                .map(|step| step.fingerprint()),
+            pre_index: pre_index.map(|step| step.fingerprint()),
             root_id: change.root_id,
             intent: if change.op == ChangeOp::Delete {
                 DocumentIntent::Delete

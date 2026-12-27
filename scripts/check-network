@@ -96,7 +96,14 @@ class Service(BaseHTTPRequestHandler):
             assert list(body) == ["sections"]
             [text] = body["sections"]
             calls.append(text)
-            if text == "omit":
+            if text == "oldplain oversize":
+                self.reply({"sections": ["x" * 65537]})
+            elif text == "oldplain refused":
+                self.reply({"sections": ["Ž"]})
+            elif text.startswith("slow"):
+                time.sleep(0.6)
+                self.reply({"sections": ["survivor"]} if text == "slow0" else {"skip": True})
+            elif text == "omit":
                 self.reply({"skip": True})
             elif text == "redirect":
                 self.send_response(307)
@@ -124,6 +131,10 @@ class Service(BaseHTTPRequestHandler):
             self.reply({"access_token": "fixture", "expires_in": 3600})
         elif self.path == "/v1/embeddings":
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if "Ž" in body["input"]:
+                self.send_response(413)
+                self.end_headers()
+                return
             inputs.extend(body["input"])
             self.reply(
                 {
@@ -387,6 +398,59 @@ settings.profiles = [{username = "nobody", uid = 65534}]""")
     assert calls[11:] == ["stall"]
     retry = json.loads(timed.stdout)
     assert not retry["failed"] and [k["kind"] for k in retry["kinds"]] == ["permissions", "members"]
+    # Even downstream quarantine must retire text indexed before activation.
+    blocked = work / "blocked"
+    blocked.mkdir()
+    for name in ("oversize", "refused", "invalid"):
+        (blocked / (name + ".txt")).write_text("oldplain " + name)
+    previous = files.replace('name = "notes"', 'name = "blocked"').replace(str(notes), str(blocked))
+    config.write_text(previous)
+    fyrr("writer", "namespace", "create")
+    fyrr(*sync)
+    fyrr(*commit)
+    assert len(json.loads(fyrr("reader", "search", "oldplain").stdout)["hits"]) == 3
+    (blocked / "invalid.txt").write_bytes(b"\xff")
+    config.write_text(hook.replace(files, previous) + '\n[writer]\ndocument_max_bytes = "64KiB"\n')
+    calls.clear()
+    result = json.loads(fyrr(*sync).stdout)
+    assert result["stats"]["quarantine_entries"] == {
+        "document_invalid": 1, "embedding_text_refused": 1, "document_oversized": 1
+    }, result
+    fyrr(*commit)
+    assert not json.loads(fyrr("reader", "search", "oldplain").stdout)["hits"]
+    fyrr(*sync, "--full")
+    fyrr(*commit)
+    assert not json.loads(fyrr("reader", "search", "oldplain").stdout)["hits"], calls
+    assert sorted(calls) == ["oldplain oversize", "oldplain refused"], calls
+
+    # A slow batch must publish a prefix without acknowledging the whole batch.
+    slow = work / "slow"
+    slow.mkdir()
+    gone = slow / "gone.txt"
+    gone.write_text("obsolete")
+    previous = files.replace('name = "notes"', 'name = "slow"').replace(str(notes), str(slow))
+    config.write_text(previous)
+    fyrr("writer", "namespace", "create")
+    fyrr(*sync)
+    fyrr(*commit)
+    gone.unlink()
+    names = [f"slow{i}" for i in range(12)]
+    for name in names:
+        (slow / (name + ".txt")).write_text(name)
+    config.write_text(hook.replace(files, previous))
+    calls.clear()
+    partial = fyrr(*sync, "--timeout", "5s", check=False)
+    assert partial.returncode and 0 < len(calls) < len(names), partial
+    fyrr(*commit)
+    assert json.loads(partial.stdout)["error"] == "pre_index_timeout", partial
+    assert not json.loads(fyrr("reader", "search", "obsolete").stdout)["hits"]
+    assert json.loads(fyrr("reader", "search", "survivor").stdout)["hits"]
+    counts = json.loads(fyrr("writer", "status", "--sources").stdout)["quarantine"]
+    assert counts["pre_index_skipped"] == len(calls) - 1, (counts, calls)
+    fyrr(*sync)
+    fyrr(*commit)
+    assert sorted(calls) == sorted(names), calls
+
     print("Pre-index HTTPS, skip, quarantine, revisions, stored bytes and rights passed")
 
     check_login()

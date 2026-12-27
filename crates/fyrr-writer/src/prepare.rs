@@ -332,13 +332,14 @@ pub(crate) async fn content(
     base_head: Option<BaseHead>,
     cache: &mut WriterEmbedding,
     permission_stream: bool,
+    complete_batch: bool,
     mut check_page: impl FnMut(&ContentPayload) -> Result<()>,
 ) -> Result<u64> {
     let pages = pages(config, source, changes)?;
     let count = pages.len();
     let mut quarantined = 0;
     for (index, page) in pages.into_iter().enumerate() {
-        let last = index + 1 == count;
+        let last = complete_batch && index + 1 == count;
         let mut part = batch.clone();
         part.cursor.start = state.cursor.clone();
         if !last {

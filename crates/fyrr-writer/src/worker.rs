@@ -767,6 +767,7 @@ impl Running {
                 format!("fyrr-worker-{}-0", std::process::id()),
             )
             .env("FYRR_WORKER_MEMORY", memory.to_string())
+            .env("FYRR_WORKER_TIMEOUT_MS", timeout.as_millis().to_string())
             .spawn()?;
         // Drop `cmd` immediately so only the worker holds the peer socket end.
         drop(cmd);

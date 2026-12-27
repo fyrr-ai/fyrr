@@ -182,8 +182,9 @@ const INHERITED_ENV: [&str; 21] = [
 
 /// The worker's own variables, which no host gets, whatever its source
 /// references.
-const WORKER_ONLY_ENV: [&str; 3] = [
+const WORKER_ONLY_ENV: [&str; 4] = [
     "FYRR_WORKER_RESULT",
+    "FYRR_WORKER_TIMEOUT_MS",
     "FYRR_WORKER_MEMORY",
     "FYRR_WRITER_EMBEDDING_CAP",
 ];

@@ -233,7 +233,7 @@ fn revision(
     let prior = if live { old.revision.as_ref() } else { None };
     // A policy change can replace the same source revision. Never override
     // a newer order, an unrelated revision, or a stale expected predecessor.
-    let refresh = document.pre_index.is_some()
+    let refresh = (document.pre_index.is_some() || (replace && old.deleted))
         && document.pre_index != old.pre_index
         && (live || old.pre_index.is_some())
         && document.source_revision == old.revision

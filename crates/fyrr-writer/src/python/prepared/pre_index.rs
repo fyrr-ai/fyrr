@@ -3,6 +3,8 @@ use super::*;
 use fyrr_core::config::{PreIndex, ProcessEnvironment, Secret};
 use fyrr_core::connector::ChangeOp;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
+use tokio::time::Instant;
 
 const MAX_BYTES: usize = 1024 * 1024;
 
@@ -20,6 +22,7 @@ enum Reply {
 
 pub(super) struct Step<'a> {
     config: &'a PreIndex,
+    window: Option<(Instant, Instant)>,
     client: reqwest::Client,
     key: Option<Secret>,
     pub(super) fingerprint: String,
@@ -27,7 +30,7 @@ pub(super) struct Step<'a> {
 }
 
 impl<'a> Step<'a> {
-    pub(super) fn new(config: &'a PreIndex) -> Result<Self> {
+    pub(super) fn new(config: &'a PreIndex, started: Instant) -> Result<Self> {
         let client = reqwest::Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
@@ -41,13 +44,29 @@ impl<'a> Step<'a> {
             .map(|key| key.resolve(&ProcessEnvironment))
             .transpose()
             .map_err(|_| WriterError::CredentialUnavailable)?;
+        // Leave a fifth of the worker budget for embeddings and staging.
+        // Stop starting requests early enough to let the last one finish,
+        // but allow at least three fifths even with a long HTTP timeout.
+        let window = std::env::var("FYRR_WORKER_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map(Duration::from_millis)
+            .map(|budget| {
+                let end = started + (budget - budget / 5);
+                (end - config.timeout.as_duration().min(budget / 5), end)
+            });
         Ok(Self {
             config,
+            window,
             client,
             key,
             seen: BTreeMap::new(),
             fingerprint: config.fingerprint(),
         })
+    }
+
+    pub(super) fn should_flush(&self) -> bool {
+        self.window.is_some_and(|(stop, _)| Instant::now() >= stop)
     }
 
     async fn request(&self, change: &DocumentChange) -> Option<Reply> {
@@ -70,7 +89,11 @@ impl<'a> Step<'a> {
     }
 
     // Await inline: one request at a time under this source's content lease.
-    pub(super) async fn apply(&self, change: &mut DocumentChange) -> Option<&'static str> {
+    pub(super) async fn apply(
+        &self,
+        change: &mut DocumentChange,
+        multiple: bool,
+    ) -> Option<&'static str> {
         if change.op == ChangeOp::Delete {
             return None;
         }
@@ -82,7 +105,15 @@ impl<'a> Step<'a> {
         {
             "document_invalid"
         } else {
-            match self.request(change).await {
+            let request = self.request(change);
+            // Bound even a single hung request when siblings need staging.
+            let reply = match self.window {
+                Some((_, end)) if multiple => {
+                    tokio::time::timeout_at(end, request).await.ok().flatten()
+                }
+                _ => request.await,
+            };
+            match reply {
                 Some(Reply::Replace { sections })
                     if sections.len() == change.sections.len()
                         && sections

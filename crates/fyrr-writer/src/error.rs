@@ -108,6 +108,7 @@ writer_errors! {
     SyncLeaseLost => ("sync_lease_lost", false),
     RejectionGenerationOverflow => ("rejection_generation_overflow", false),
     ContentBackpressure => ("content_backpressure", false),
+    PreIndexTimeout => ("pre_index_timeout", false),
     ProviderFailure => ("provider_failure", true),
     MembershipSnapshotIncomplete => ("membership_snapshot_incomplete", false),
     BatchInvalid => ("batch_invalid", true),

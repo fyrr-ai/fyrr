@@ -181,6 +181,7 @@ pub(crate) fn prepared_sync(
     runtime: &std::sync::Arc<tokio::runtime::Runtime>,
 ) -> std::process::ExitCode {
     use fyrr_core::connector::SyncKind;
+    let started = tokio::time::Instant::now();
     let result = runtime.block_on(async {
         let (index, source) = loaded
             .config
@@ -219,6 +220,7 @@ pub(crate) fn prepared_sync(
                 due: due || (requested.is_empty() && kind == SyncKind::Reconcile),
                 permission_stream,
                 revision_orders,
+                started,
             };
             let outcome =
                 prepared_kind(loaded, source_id, run, &mut cache, &mut spare, credentials)

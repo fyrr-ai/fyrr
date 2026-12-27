@@ -43,6 +43,7 @@ struct Preparation<'a> {
 /// provider may state a revision order.
 #[derive(Clone, Copy)]
 pub(super) struct KindRun {
+    pub(super) started: tokio::time::Instant,
     pub(super) kind: SyncKind,
     pub(super) full: bool,
     pub(super) due: bool,
@@ -289,6 +290,7 @@ impl Preparation<'_> {
             .read(
                 &mut state,
                 ReadContext {
+                    started: run.started,
                     refresh,
                     full,
                     base: &base,
@@ -369,6 +371,7 @@ fn not_due(
 /// recovery gate.
 #[derive(Clone, Copy)]
 struct ReadContext<'a> {
+    started: tokio::time::Instant,
     refresh: bool,
     full: bool,
     base: &'a Option<BaseHead>,
@@ -547,7 +550,7 @@ impl Preparation<'_> {
                     .source
                     .pre_index
                     .as_ref()
-                    .map(pre_index::Step::new)
+                    .map(|config| pre_index::Step::new(config, context.started))
                     .transpose()?,
                 dataset,
                 revisions: &revisions,

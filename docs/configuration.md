@@ -393,6 +393,8 @@ branch = "main"
 
 To remove sensitive text before it reaches search or an embedding provider,
 add this table to the source. Use a service you trust with the original text.
+The service receives only section text. Titles, heading labels and other
+metadata stay outside the request and remain unmasked.
 
 ```toml
 [sources.pre_index]
@@ -412,11 +414,21 @@ Their time adds up within the [worker timeout](security.md#revocation).
 Permissions and members bypass the service. After a worker timeout the
 supervisor still runs any outstanding rights reads.
 
+When a batch runs short of worker time, the writer saves completed decisions
+and deletes without advancing the source cursor. On `pre_index_timeout`,
+commit the saved work and run the sync again. The writer reuses those
+decisions. Increase `--timeout` if too little time remains to save a page.
+
 A skip (`pre_index_skipped`) or failure (`pre_index_failed`, including a redirect,
 timeout or invalid response) removes any earlier version at commit. Other
-documents continue. Check `fyrr writer status --sources` for quarantine counts.
+documents continue. With this setting, the same removal applies to invalid
+input, oversized output and text refused by the embedding service.
+Check `fyrr writer status --sources` for quarantine counts.
 The writer remembers the decision for that source revision, including failures.
-After fixing the service, change `version` to retry.
+After fixing the service, change `version` to retry. A full scan alone reuses
+the same decisions. Removing the table allows unmasked text into the index
+again. A full content sync can then restore skipped documents. Existing
+masked rows stay masked until their source revision changes.
 
 Enabling the table or changing its settings starts a full read at the next
 content sync. Budget for downloading the source again, one call per document,

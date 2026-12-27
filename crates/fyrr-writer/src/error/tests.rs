@@ -22,6 +22,7 @@ fn writer_error_wire_strings_and_admission_are_unchanged() {
         ("sync_lease_lost", false),
         ("rejection_generation_overflow", false),
         ("content_backpressure", false),
+        ("pre_index_timeout", false),
         ("provider_failure", true),
         ("membership_snapshot_incomplete", false),
         ("batch_invalid", true),
