@@ -1974,7 +1974,7 @@ texts = [
 
 [[limit]]
 doc = "docs/connectors/gmail.md"
-texts = ["header value over 32 KiB", "individual mailbox over 1 KiB"]
+texts = ["header value over 32 KiB", "individual mailbox over 1 KiB", "16 MiB response limit"]
 
 [[limit]]
 doc = "docs/connectors/imap.md"

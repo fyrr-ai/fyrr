@@ -2,23 +2,20 @@
 
 import hashlib
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
-from typing import Self
 from urllib.parse import quote, urlsplit
 
 from .. import _mail
 from .._files import require_documents
 from .._graph import pages
-from .._graph_access import GraphSnapshot
+from .._graph_access import GraphSnapshot, TokenSettings
 from .._html import text
-from .._item_scan import ItemError
-from .._profiles import Principal
-from .._snapshot import Document, Grant
-from ..arrow import Section, Upsert
-from ..connector import ContentBatcher
+from .._mail_attachments import AttachmentSnapshot, MailDocument
+from .._snapshot import Document
+from ..arrow import Upsert
 from .attachments import attach
 from .config import MAIL_ID, Scope, Settings
 
@@ -41,9 +38,8 @@ _PARAMS = {
 
 
 @dataclass(frozen=True)
-class _Message(Document):
+class _Message(MailDocument):
     change_key: str
-    attach: Callable[[Upsert, int], Upsert] | None = None
 
     def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
         row = super().upsert(readers, limit)
@@ -144,72 +140,9 @@ def _message(item: dict, mailbox: str) -> _Message:
     )
 
 
-class Outlook(GraphSnapshot[Scope]):
+class Outlook(AttachmentSnapshot[TokenSettings, Scope], GraphSnapshot[Scope]):
     Settings = Settings
     Scope = Scope
-
-    _as_reader: str | None = None
-    _misses: dict[str, set[str | None]] | None = None
-    _first_grants: dict[str, Grant] | None = None
-
-    def _delegate(self, profile: Principal) -> Self:
-        delegate = super()._delegate(profile)
-        delegate._as_reader = self._reader(profile)
-        delegate._misses = self._misses
-        return delegate
-
-    def _confirmed_access(self) -> tuple[set[str], dict[str, Grant]]:
-        if self.context.scope.include_attachments:
-            self._misses = {}
-        try:
-            return super()._confirmed_access()
-        finally:
-            self._misses = self._first_grants = None
-
-    def _checked_access(self) -> dict[str, Grant]:
-        current = super()._checked_access()
-        if self._misses is None:
-            return current
-        if self._first_grants is None:
-            self._first_grants = current
-            return current
-        # A failed attachment may be a reader's only message. Exclude that proof
-        # from both passes before comparing readers, leaving listing failures alone.
-        for root, missed in self._misses.items():
-            for grants in (self._first_grants, current):
-                if None in missed:  # The primary could not prove the message.
-                    grants.pop(root, None)
-                elif grant := grants.get(root):
-                    readers = tuple(r for r in grant.readers if r not in missed)
-                    grants[root] = replace(grant, readers=readers)
-        return current
-
-    def _document_change(self, doc, *, legacy=False):
-        row = super()._document_change(doc, legacy=legacy)
-        if not isinstance(doc, _Message) or not doc.attach or row.sections[0].text == "\0":
-            return row
-        limits = self.context.limits
-        try:
-            candidate = doc.attach(row, limits.document_max_bytes)
-        except ValueError as error:
-            if not isinstance(error, ItemError) and (
-                getattr(error, "status", None) not in (403, 404)
-                or getattr(error, "transient", False)
-            ):
-                raise
-            # Keep the listed root, but never prove access with an incomplete read.
-            if self._misses is not None:
-                self._misses.setdefault(row.root_id, set()).add(self._as_reader)
-            return replace(
-                row, sections=[Section(text="\0")], source_revision="invalid:" + row.source_revision
-            )
-        if candidate is not row:
-            # Even text that fits can push the whole message over the commit budget.
-            batcher = ContentBatcher(limits)
-            encoded = batcher.encode(candidate)
-            if batcher.oversized(encoded) or not self._fits_preparation(encoded):
-                return row
-        return candidate
 
     def documents(self) -> Iterator[Document]:
         scope = self.context.scope

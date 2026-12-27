@@ -2,7 +2,7 @@
 
 import json
 from base64 import urlsafe_b64encode
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from itertools import product, repeat
 from time import monotonic
 from urllib.parse import parse_qs, urlsplit
@@ -92,9 +92,12 @@ def _label():
                 if "pageToken" in query:
                     expected["pageToken"] = [TOKEN]
                     path = TOKEN
-            elif path.startswith("messages/"):
+            elif path.startswith("messages/") and "/attachments/" not in path:
                 expected = {"format": ["full"]}
             view = views.get(self.headers.get("Authorization"), {})
+            view.setdefault("calls", []).append(path)
+            if response := next(view.get("sequence", {}).get(path, iter(())), None):
+                return self.send_json(*response)
             if path == "messages/gone":
                 return self.send_json(404, {})
             if path not in view or query != expected:
@@ -112,9 +115,14 @@ def gmail(monkeypatch):
         settings = {"access_token": {"env": "FYRR_GMAIL_TOKEN"}, "api_endpoint": server.endpoint}
         scope = {"account": ACCOUNT.upper(), "label_id": LABEL}
 
-        def sync(kind):
+        def sync(kind, **limits):
             return testkit.run_sync(
-                "gmail", kind, settings=settings, scope=scope, readers=["grp:ops"]
+                "gmail",
+                kind,
+                settings=settings,
+                scope=scope,
+                readers=["grp:ops"],
+                limits=replace(testkit.DEFAULT_LIMITS, **limits),
             )
 
         yield sync, responses, settings, scope, views
@@ -154,6 +162,198 @@ def test_message_body(gmail):
         responses["messages/ca11"]["payload"] = payload
         first, _ = sync("content").documents[0]["body"]["changes"]
         assert first["sections"] == [{"text": "Update" + ("\n\n" + expected if expected else "")}]
+
+
+def _file(data, name="Přehled 1.txt", **extra):
+    body = {"size": len(data), "data": urlsafe_b64encode(data).decode()}
+    return {"mimeType": "application/octet-stream", "filename": name, "body": body, **extra}
+
+
+def test_attachments(gmail):
+    from documents import word
+
+    sync, mail, _, scope, _ = gmail
+    parts = [_part("text/plain", "Body"), _file(word("first"), "Příloha.docx", partId="1")]
+    mail["messages/ca11"]["payload"] = _multipart("mixed", *parts)
+    parts = mail["messages/ca11"]["payload"]["parts"]
+    path = "messages/ca11/attachments/second"
+    mail[path] = _file(word("second"))["body"]
+    parts.append(
+        _file(
+            b"",
+            "Příloha.docx",
+            partId="2",
+            body={"attachmentId": "second", "size": mail[path]["size"]},
+        )
+    )
+
+    def read(**limits):
+        mail["calls"] = []
+        return sync("content", **limits).documents[0]["body"]["changes"][0]
+
+    plain = read()
+    calls = mail["calls"]
+    scope["include_attachments"] = False
+    assert read() == plain and mail["calls"] == calls and path not in calls
+    scope["include_attachments"] = True
+    row = read()
+    assert row["metadata"] == plain["metadata"] and row["readers"] == ["grp:ops"]
+    assert row["source_revision"] != plain["source_revision"]
+    assert [s["text"] for s in row["sections"]] == [
+        "(No subject)\n\nBody",
+        "Attachment 2 · Příloha.docx\nfirst",
+        "Attachment 3 · Příloha.docx\nsecond",
+    ]
+    assert mail["calls"].count(path) == 1
+    assert mail["calls"].count("messages/ca11") == 2
+
+    text = "東京 " * 3000 + "end"
+    parts[1:] = [_file(text.encode(), partId="1")]
+    long = read()
+    _, *sections = long["sections"]
+    assert len(sections) == 2
+    for i, section in enumerate(sections):
+        assert section["location"] == {"kind": "attachment", "label": "2", "index": i}
+        assert len(section["text"].encode()) <= 16384
+    assert "".join(s["text"].split("\n", 1)[1] for s in sections) == text
+    assert read(max_bytes=2048) == read(change_max_bytes=4096, record_bytes=256) == plain
+    for change in ({"partId": "new"}, {"body": _file(text.encode("utf-8-sig"))["body"]}):
+        parts[1:] = [_file(text.encode(), partId="1") | change]
+        assert read()["source_revision"] != long["source_revision"]
+
+    for field in (
+        'filename="=?UTF-8?Q?P=C5=99ehled.txt?="',
+        "filename*=UTF-8''P%C5%99ehled.txt",
+        'filename="Přehled.txt"; filename="other.txt"',
+    ):
+        parts[1:] = [
+            _file(
+                b"ok",
+                "",
+                headers=[{"name": "Content-Disposition", "value": "attachment; " + field}],
+            )
+        ]
+        assert read()["sections"][1]["text"] == "Attachment 2 · Přehled.txt\nok"
+    parts[1:] = [_file(b" " * 99), _file(b"ok")]
+    assert read(document_max_bytes=100) == plain
+    parts[:] = [
+        _file(b"", body=None),
+        _file(b"", headers=[{"name": "Content-Disposition"}]),
+        _file(b"bad", "damaged.pdf"),
+        _file(b"", body={"size": 1, "data": "!"}),
+        _file(b"hidden", mimeType="application/pkcs7-mime"),
+        _file(b"", "link.url"),
+        _file(b"\xff"),
+        _file(b" "),
+        _multipart("encrypted", _file(b"hidden")),
+        parts[0],
+    ]
+    assert read() == plain
+
+
+@pytest.mark.parametrize("failure", [403, 404, "changed", "different bytes"])
+def test_attachment_proof(gmail, monkeypatch, failure):
+    from file_scans import scan
+
+    _, mail, settings, scope, views = gmail
+    scope["include_attachments"] = True
+    settings["profiles"] = []
+    for user in ("alice", "bob"):
+        monkeypatch.setenv(user.upper(), user)
+        settings["profiles"].append({"user_id": user, "access_token": {"env": user.upper()}})
+    path = "messages/ca11/attachments/file"
+    mail[path] = _file(b"before")["body"]
+    parts = [_part("text/plain", "body"), _file(b"", body={"attachmentId": "file", "size": 6})]
+    mail["messages/ca11"]["payload"] = _multipart("mixed", *parts)
+    mail[TOKEN] = {"messages": [{"id": "ca12"}]}
+    known = {}
+
+    def source():
+        return scan("gmail", settings, scope, known, readers=())
+
+    [initial] = source().content(None)
+    first, second = initial.changes.to_pylist()
+    known.update({r["root_id"]: r["source_revision"] for r in (first, second)})
+    views["Bearer alice"] = alice = {**mail, "messages": {"messages": [{"id": "ca11"}]}}
+    views["Bearer bob"] = mail.copy()
+    both = next(source().permissions(None)).documents[0].readers
+    assert len(both) == 2
+    failed = path
+    if failure == "changed":
+        failed = "messages/ca11"
+        bad = (200, {**mail[failed], "historyId": "new"})
+    elif isinstance(failure, int):
+        bad = (failure, {})
+    else:
+        bad = (200, _file(b"edited")["body"])
+    # The affected message is Alice's only grant. Bob loses the mailbox.
+    views["Bearer bob"] = {}
+    ok = (200, mail[failed])
+    denied, valid = ([ok, bad], [ok, ok]) if failure == "changed" else ([bad], [ok])
+    for view in (mail, alice):
+        view["sequence"] = {failed: iter(denied + valid + valid + denied)}
+        assert all(not g.readers for g in next(source().permissions(None)).documents)
+        assert not next(source().members(None)).users
+        del view["sequence"]
+    views["Bearer bob"] = mail.copy()
+    alice["sequence"] = {failed: iter(denied + valid)}
+    shared, other = next(source().permissions(None)).documents
+    assert shared.readers == other.readers == both[1:]
+    if failure != "different bytes":
+        mail["sequence"] = {failed: iter(denied)}
+        known["gone"] = "previous"
+        invalid, deleted = [
+            r for batch in source().content(initial.cursor) for r in batch.changes.to_pylist()
+        ]
+        assert invalid["source_revision"].startswith("invalid:")
+        assert invalid["sections"][0]["text"] == "\0"
+        assert deleted["op"] == "delete" and deleted["root_id"] == "gone"
+        del known["gone"]
+    mail[path] = _file(b"edited")["body"]
+    assert not next(source().permissions(None)).documents[0].readers
+    [replacement] = next(source().content(initial.cursor)).changes.to_pylist()
+    assert replacement["sections"][1]["text"].endswith("edited")
+    known[first["root_id"]] = replacement["source_revision"]
+    mail["messages/ca11"]["payload"]["parts"].pop()
+    [detached] = next(source().content(initial.cursor)).changes.to_pylist()
+    assert detached["sections"] == first["sections"][:1]
+
+
+def test_attachment_budget(gmail, monkeypatch):
+    from file_scans import scan
+
+    _, mail, settings, scope, views = gmail
+    scope["include_attachments"] = True
+    monkeypatch.setenv("ALICE", "alice")
+    settings["profiles"] = [{"user_id": "alice", "access_token": {"env": "ALICE"}}]
+    views["Bearer alice"] = mail
+    mail[TOKEN] = {"messages": [{"id": "ca12"}]}
+    for identity in ("ca11", "ca12"):
+        mail[f"messages/{identity}"]["payload"] = _multipart(
+            "mixed", *[_file(b"", body={"attachmentId": str(i), "size": 1}) for i in range(9)]
+        )
+        for i in range(8):
+            mail[f"messages/{identity}/attachments/{i}"] = _file(b"x")["body"]
+    monkeypatch.setattr(_http, "MAX_PAGES", 14)
+    known = {}
+    for readers in ((), ("grp:testkit",)):
+        known.clear()
+
+        def source(readers=readers):
+            return scan("gmail", settings, scope, known, readers=readers)
+
+        cursor = None
+        for _ in range(2):
+            mail["calls"] = []
+            for batch in source().content(cursor):
+                for row in batch.changes.to_pylist():
+                    assert len(row["sections"]) == 9
+                    known[row["root_id"]] = row["source_revision"]
+                cursor = batch.cursor
+            assert len(mail["calls"]) <= 14
+        assert len(known) == (2 if readers else 1)
+        if not readers:
+            assert next(source().permissions(None)).documents[0].readers
 
 
 def test_label_messages(gmail):

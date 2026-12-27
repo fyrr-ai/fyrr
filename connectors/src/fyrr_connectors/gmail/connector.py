@@ -1,6 +1,5 @@
 """Gmail messages with one verified label."""
 
-import base64
 import hashlib
 import json
 import re
@@ -9,18 +8,21 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from email.message import Message
+from functools import partial
 from typing import Self
 from urllib.parse import quote
 
 from .. import _http, _mail
-from .._delegated import DelegatedSnapshot
+from .._files import require_documents
 from .._http import entries
+from .._mail_attachments import AttachmentSnapshot, MailDocument
 from .._profiles import Principal
 from .._snapshot import MAX_KNOWN, Document
 from .._snapshot_http import client
 from ..arrow import Upsert, document_changes
 from ..connector import ContentBatch, ContentBatcher, _scan_batches
 from ..validate import MAX_ID_BYTES, check_text
+from .attachments import MAX_FILES, attach, decoded
 from .config import EXCLUDED, Scope, Settings
 
 _USER = "/gmail/v1/users/me"
@@ -45,9 +47,17 @@ def _headers(part: dict) -> Message:
     return headers
 
 
-def _body(part: dict, headers: Message) -> _mail.Body:
+def _body(part: dict, attachments: bool, headers: Message | None = None) -> _mail.Body:
     """Choose one inline representation. Never descend into attached messages."""
     body = part.get("body", {})
+    if attachments and (
+        part.get("filename") or (isinstance(body, dict) and "attachmentId" in body)
+    ):
+        return ""
+    if headers is None:
+        headers = _headers(part)
+    if attachments and headers.get_content_disposition() == "attachment":
+        return ""
     if not isinstance(body, dict) or not isinstance(part.get("filename", ""), str):
         raise ValueError("gmail_body_invalid")
     if (
@@ -64,9 +74,11 @@ def _body(part: dict, headers: Message) -> _mail.Body:
     if not isinstance(kind, str):
         raise ValueError("gmail_part_invalid")
     kind = kind.lower()
+    if attachments and kind == "multipart/encrypted":
+        return ""
     if kind.startswith("multipart/"):
         children = entries(part.get("parts"), ValueError("gmail_part_invalid"))
-        return _mail.multipart(kind, (_body(child, _headers(child)) for child in children))
+        return _mail.multipart(kind, (_body(child, attachments) for child in children))
     if kind not in ("text/plain", "text/html"):
         return ""
     if type(body.get("size")) is not int:
@@ -77,25 +89,14 @@ def _body(part: dict, headers: Message) -> _mail.Body:
 
 
 def _decode(body: dict) -> str:
-    data = body.get("data")
-    if not isinstance(data, str) or not data:
-        raise ValueError("gmail_body_invalid")
-    if not data.endswith("="):
-        data += "=" * (-len(data) % 4)
     try:
-        raw = base64.b64decode(data, b"-_", validate=True)
-    except ValueError:
-        raise ValueError("gmail_body_invalid") from None
-    if len(raw) != body["size"] or base64.urlsafe_b64encode(raw).decode() != data:
-        raise ValueError("gmail_body_invalid")
-    try:
-        return raw.decode()
+        return decoded(body).decode()
     except UnicodeDecodeError:
         # Keep the root in the scan, but quarantine this message.
         return "\0"
 
 
-def _message(item: dict, account: str) -> Document:
+def _message(item: dict, account: str, attachments: bool) -> MailDocument:
     match item:
         case {"id": identity, "payload": dict(payload), "internalDate": str(stamp)}:
             pass
@@ -110,7 +111,7 @@ def _message(item: dict, account: str) -> Document:
     headers = _headers(payload)
     subject = headers.get("Subject", "").strip()
     try:
-        content = _mail.content(_body(payload, headers), headers)
+        content = _mail.content(_body(payload, attachments, headers), headers)
     except RecursionError:
         # Keep the root in the scan and quarantine only this deeply nested message.
         content = "\0"
@@ -119,8 +120,8 @@ def _message(item: dict, account: str) -> Document:
 
 def _document(
     account: str, identity: str, subject: str, content: str, updated: datetime | None
-) -> Document:
-    return Document(
+) -> MailDocument:
+    return MailDocument(
         root_id=f"gmail:{account}:{identity}",
         source_type="gmail-message",
         source_uri=f"https://mail.google.com/mail/?authuser={quote(account)}#all/{identity}",
@@ -176,7 +177,9 @@ def _ids(api, label: str, account: str) -> Iterator[str]:
         params["pageToken"] = token
 
 
-def _read(api, identity: str, account: str, label: str) -> Document | None:
+def _read(
+    api, identity: str, account: str, label: str, attachments: bool = False
+) -> Document | None:
     try:
         item = api.get(f"{_USER}/messages/{identity}", params={"format": "full"})
     except RecursionError:
@@ -187,7 +190,12 @@ def _read(api, identity: str, account: str, label: str) -> Document | None:
     labels = entries(item.get("labelIds"), ValueError("gmail_labels_invalid"), str)
     if label not in labels or any(not re.fullmatch(r"[a-zA-Z0-9_-]+", v) for v in labels):
         raise ValueError("gmail_label_mismatch")
-    return None if EXCLUDED.intersection(labels) else _message(item, account)
+    if EXCLUDED.intersection(labels):
+        return None
+    doc = _message(item, account, attachments)
+    if attachments:
+        return replace(doc, attach=partial(attach, api, f"{_USER}/messages/{identity}", item))
+    return doc
 
 
 def _verified_prefix(ids: list[str], account: str, known: dict[str, str], saved: str) -> set[str]:
@@ -213,7 +221,7 @@ def _verified_prefix(ids: list[str], account: str, known: dict[str, str], saved:
     return set()
 
 
-class Gmail(DelegatedSnapshot[Settings, Scope]):
+class Gmail(AttachmentSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
@@ -221,6 +229,8 @@ class Gmail(DelegatedSnapshot[Settings, Scope]):
     def _mailbox(self):
         account = self.context.scope.account.lower()
         label = self.context.scope.label_id
+        if self.context.scope.include_attachments:
+            require_documents()
         settings = self.context.settings
         auth = {"Authorization": f"Bearer {settings.access_token.reveal()}"}
         with client(settings.api_endpoint, auth, quota=self.context) as api:
@@ -239,6 +249,18 @@ class Gmail(DelegatedSnapshot[Settings, Scope]):
             delegate._known = self._known
         return delegate
 
+    def _document_change(self, doc, *, legacy=False):
+        row = super()._document_change(doc, legacy=legacy)
+        # A detached or replaced file can also make a reader's only proof
+        # disappear between passes, even if both downloads succeeded.
+        if (
+            self._misses is not None
+            and self.context.next_revisions
+            and self._known.get(row.root_id) != row.source_revision
+        ):
+            self._misses.setdefault(row.root_id, set()).add(self._as_reader)
+        return row
+
     def documents(self) -> Iterator[Document]:
         # Only indexed messages can receive grants. Still walk every page and
         # verify the actual text independently for the primary and each reader.
@@ -247,7 +269,9 @@ class Gmail(DelegatedSnapshot[Settings, Scope]):
             for identity in _ids(api, label, account):
                 if indexed is not None and f"gmail:{account}:{identity}" not in indexed:
                     continue
-                if doc := _read(api, identity, account, label):
+                if doc := _read(
+                    api, identity, account, label, self.context.scope.include_attachments
+                ):
                     yield doc
 
     def _roots(self, known: dict[str, str]) -> set[str]:
@@ -268,7 +292,11 @@ class Gmail(DelegatedSnapshot[Settings, Scope]):
             }
             if api.pages + len(ids) > _http.MAX_PAGES:
                 return set(ids)
-            return {root for root, i in ids.items() if _read(api, i, account, label)}
+            return {
+                root
+                for root, i in ids.items()
+                if _read(api, i, account, label, self.context.scope.include_attachments)
+            }
 
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
         known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
@@ -283,8 +311,10 @@ class Gmail(DelegatedSnapshot[Settings, Scope]):
             sorted(self._fixed_readers),
             self.context.limits.document_max_bytes,
         )
-        stamp = "gmail1:" + hashlib.sha256(json.dumps(binding).encode()).hexdigest()
-        refresh = bool(known) and (self.context.full or cursor != stamp)
+        attachments = scope.include_attachments
+        prefix = "gmail-files1:" if attachments else "gmail1:"
+        stamp = prefix + hashlib.sha256(json.dumps(binding).encode()).hexdigest()
+        refresh = attachments or (bool(known) and (self.context.full or cursor != stamp))
         seen: set[str] = set()
         batcher = ContentBatcher(self.context.limits)
         digest = hashlib.sha256()
@@ -304,13 +334,18 @@ class Gmail(DelegatedSnapshot[Settings, Scope]):
                 resume = not self.context.full and cursor and cursor.startswith(stamp + ":")
                 verified: set[str] = set()
                 available = _http.MAX_ENTRIES
-                if self.context.permissions == "sync" or resume:
+                if self.context.permissions == "sync" or resume or attachments:
                     listed = list(ids)
+                    if attachments:
+                        # Even if downloads exhaust this walk, the complete
+                        # filtered list can still confirm missing messages.
+                        seen.update(f"gmail:{account}:{i}" for i in listed)
                     if self.context.permissions == "sync":
-                        # Each access walk needs the complete listing plus one
-                        # independent body read for every indexed message in it.
+                        # Leave every account room for the full listing, each
+                        # message, all its downloads and the parent recheck.
                         indexed = sum(f"gmail:{account}:{i}" in known for i in listed)
-                        available = _http.MAX_PAGES - api.pages - indexed
+                        cost = MAX_FILES + 2 if attachments else 1
+                        available = (_http.MAX_PAGES - api.pages) // cost - indexed
                     if resume and cursor:
                         verified = _verified_prefix(
                             listed, account, known, cursor[len(stamp) + 1 :]
@@ -322,21 +357,22 @@ class Gmail(DelegatedSnapshot[Settings, Scope]):
                         continue
                     change = None
                     if root not in verified and (refresh or root not in known):
-                        doc = _read(api, identity, account, label)
+                        doc = _read(api, identity, account, label, attachments)
                         if doc is None:
+                            seen.discard(root)
                             continue
                         change = self._listed_change(doc, known, seen)
                     seen.add(root)
                     if root not in known:
                         available -= 1
-                    elif refresh:
+                    # Attachment walks revisit even indexed messages, so include
+                    # new, publishable rows in the resumable prefix as well.
+                    revision = known.get(root)
+                    if change and change.sections[0].text != "\0" and (attachments or revision):
+                        revision = change.source_revision
+                    if refresh and revision:
                         first = first or identity
                         published += 1
-                        revision = (
-                            change.source_revision
-                            if change and change.sections[0].text != "\0"
-                            else known[root]
-                        )
                         digest.update(f"{identity}:{revision}\n".encode())
                     if change or (refresh and root not in verified):
                         yield change
@@ -356,7 +392,8 @@ class Gmail(DelegatedSnapshot[Settings, Scope]):
                 raise
             if sent != checkpoint():
                 yield ContentBatch(changes=document_changes([]), cursor=checkpoint())
-            return
+            if not attachments:
+                return
         for batch in self._batches(self._deletes(known, seen), batcher):
             sent = checkpoint()
             yield replace(batch, cursor=sent)

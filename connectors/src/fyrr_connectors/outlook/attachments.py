@@ -1,7 +1,6 @@
 """Read bounded file attachments under the listed message's Graph identity."""
 
 import base64
-import codecs
 import hashlib
 import json
 import re
@@ -10,12 +9,12 @@ from dataclasses import replace
 from itertools import islice
 from urllib.parse import quote
 
-from .._files import FORMATS, file_text
+from .._files import FORMATS
 from .._graph import pages
 from .._http import MAX_RESPONSE
 from .._item_scan import ItemError
-from ..arrow import Location, Section, Upsert
-from ..local_files import _fit
+from .._mail_attachments import extract
+from ..arrow import Upsert
 from ..validate import MAX_METADATA_VALUE_BYTES
 from .config import MAIL_ID
 
@@ -91,23 +90,6 @@ def _download(api, path: str, file: dict, budget: int) -> bytes | None:
         return None
 
 
-def _sections(identity: str, name: str, text: str) -> Iterator[Section]:
-    # The reader returns record text. Repeat the location across 16 KiB records.
-    header = f"Attachment {identity} · {_fit(name)}\n"
-    room = 16_384 - len(header.encode())
-    remaining = memoryview(text.encode())
-    index = 0
-    while remaining:
-        body, used = codecs.utf_8_decode(remaining[:room])
-        if used < len(remaining) and (word := re.search(r"\s(\S+)\Z", body)):
-            used -= len(word[1].encode())
-            body = body[: word.start(1)]
-        location = Location(kind="attachment", label=identity, index=index)
-        yield Section(text=header + body, location=location)
-        remaining = remaining[used:]
-        index += 1
-
-
 def attach(api, folder: str, item: dict, row: Upsert, limit: int) -> Upsert:
     parent = folder + "/messages/" + quote(item["id"], safe="")
     path = parent + "/attachments"
@@ -123,23 +105,10 @@ def attach(api, folder: str, item: dict, row: Upsert, limit: int) -> Upsert:
             continue
         budget -= len(data)
         name = file["name"]
-        if name.lower().endswith(FORMATS):
-            try:
-                text = file_text(name, data, remaining)
-            except (ValueError, OSError) as error:
-                raise RuntimeError("document_worker_failed") from error
-        else:
-            try:
-                text = data.decode("utf-8-sig")
-            except UnicodeDecodeError:
-                continue
-        if not text.strip() or "\0" in text or len(text.encode()) > remaining:
+        parts = extract(file["id"], name, data, remaining)
+        if not parts:
             continue
-        parts = list(_sections(file["id"], name, text))
-        size = sum(len(part.text.encode()) for part in parts)
-        if size > remaining:
-            continue
-        remaining -= size
+        remaining -= sum(len(part.text.encode()) for part in parts)
         sections.extend(parts)
         digest.update(json.dumps([file.get(key) for key in _FIELDS]).encode())
         digest.update(hashlib.sha256(data).digest())

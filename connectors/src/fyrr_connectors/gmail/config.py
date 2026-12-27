@@ -41,6 +41,9 @@ class Scope(ConfigModel):
         description="Case-sensitive Gmail label ID such as INBOX or Label_123",
         pattern=r"^[A-Za-z0-9_-]+$",
     )
+    include_attachments: bool = setting(
+        default=False, description="Extract text from named attachments with the documents extra"
+    )
 
     def __post_init__(self):
         if self.account != self.account.strip() or self.label_id != self.label_id.strip():
