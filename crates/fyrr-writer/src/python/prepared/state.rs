@@ -551,6 +551,10 @@ impl Preparation<'_> {
             state.cursor = marker
                 .start_cursor
                 .filter(|_| self.kind != SyncKind::Reconcile);
+            // A rejected batch can predate the policy and start beyond its confirmed pages.
+            if self.kind == SyncKind::Content {
+                state.pre_index_in_progress = None;
+            }
             state.rejection_generation = generation
                 .checked_add(1)
                 .ok_or(WriterError::RejectionGenerationOverflow)?;

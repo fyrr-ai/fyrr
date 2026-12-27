@@ -220,11 +220,8 @@ impl Preparation<'_> {
             kind == SyncKind::Content && fingerprint.is_some() && state.pre_index != fingerprint;
         // A retry still needs the refresh revision view, but replaying the
         // beginning of an incremental log could replace newer revisions.
-        let full = if refresh {
-            transition || state.cursor.is_none() || file_access(source)
-        } else {
-            full
-        };
+        let full =
+            full || (refresh && (transition || state.cursor.is_none() || file_access(source)));
         // A killed worker may have announced a binding without confirming it.
         // Our new lease fences it, so restore its last confirmed position.
         if source.provider == "linear"

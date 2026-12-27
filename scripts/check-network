@@ -103,6 +103,9 @@ class Service(BaseHTTPRequestHandler):
             elif text.startswith("rollbacktext") and passthrough:
                 time.sleep(0.6)
                 self.reply({"sections": [text]})
+            elif text == "RAWSECRET99123":
+                time.sleep(0.8)
+                self.reply({"sections": ["protected"]})
             elif text == "late":
                 time.sleep(3.5)
                 try:
@@ -617,6 +620,45 @@ settings.profiles = [{username = "nobody", uid = 65534}]""")
     assert json.loads(captured.read_text()) == str(len(changes))
     cursor = json.loads((work / "index/namespaces/progress/cursors/notes-content.json").read_text())
     assert cursor["schema_version"] == "2.0" and not any(k.startswith("pre_index") for k in cursor)
+
+    # A rejected pre-policy batch can point beyond an interrupted refresh.
+    # Both that rewind and an explicit --full must start the pass from scratch.
+    for rewind in (True, False):
+        name = "rewind" if rewind else "restart"
+        masked = unordered.replace('name = "notes"', f'name = "{name}"')
+        config.write_text(masked.split("[sources.pre_index]")[0])
+        batches = [[dict(old, id=f"d{i}", texts=["RAWSECRET99123"])] for i in range(10)]
+        fixture.write_text(json.dumps({"content_log": batches}))
+        fyrr("writer", "namespace", "create")
+        fyrr(*sync)
+        fyrr(*commit)
+        assert len(json.loads(fyrr("reader", "search", "RAWSECRET99123").stdout)["hits"]) == 10
+        if rewind:
+            batches.extend([[old], [dict(new, texts=["updated"])]])
+            fixture.write_text(json.dumps({"content_log": batches}))
+            fyrr(*sync)
+        fixture.write_text(json.dumps({"content_log": batches, "capture_cursors": True}))
+        config.write_text(masked.replace('timeout = "1s"', 'timeout = "2s"'))
+        partial = fyrr(*sync, "--timeout", "8s", check=False)
+        assert partial.returncode and json.loads(partial.stdout)["error"] == "pre_index_timeout", partial
+        root = work / "index/namespaces" / name
+        state = json.loads((root / "cursors/notes-content.json").read_text())
+        assert state["pre_index_in_progress"] and 0 < int(state["cursor"]) < 10, state
+        fyrr(*commit)
+        if rewind:
+            rejected = [json.loads(p.read_text()) for p in (root / "rejections").glob("*.json")]
+            assert any(
+                r["reason"] == "revision_conflict" and r["start_cursor"] == "11" for r in rejected
+            ), rejected
+            fyrr(*sync)
+        else:
+            fyrr(*sync, "--full")
+        fyrr(*commit)
+        hits = json.loads(fyrr("reader", "search", "RAWSECRET99123").stdout)["hits"]
+        assert not hits, (state["cursor"], len(hits))
+        protected = json.loads(fyrr("reader", "search", "protected").stdout)["hits"]
+        assert {f"d{i}" for i in range(10)} <= {hit["root_id"] for hit in protected}
+        assert json.loads(captured.read_text()) is None, captured.read_text()
 
     del settings["PYTHONPATH"]
 
