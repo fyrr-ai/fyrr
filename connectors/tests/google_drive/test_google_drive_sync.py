@@ -622,10 +622,27 @@ def test_widening_a_drive_to_text_uploads(
 
 
 @pytest.mark.parametrize(
+    "text",
+    [
+        '"Jméno";"Město"\r\n"Novák; Jan";"Liberec"\r\n',
+        '"a"\t"b"',
+        '"a"|"b"',
+        '"a" ,"b"',
+    ],
+)
+def test_csv_keeps_quoted_text_across_delimiters(drive: FakeDrive, index: Index, text: str):
+    drive.put("table", text.encode(), owner=ALICE, mime="text/csv")
+    change = index.sync(extensions=["csv"])["table"]
+    assert change["sections"] == [{"text": f"table\n\n{text}"}]
+    assert not index.sync(extensions=["csv"])
+    assert drive.paths().count("/drive/v3/files/table") == 2
+
+
+@pytest.mark.parametrize(
     ("ext", "mime", "empty", "malformed"),
     [
-        ("csv", "text/csv", b',"", \r\n', b'valid,row\n"unfinished'),
-        ("csv", "application/csv", b"", b"a,b\n1,\xff"),
+        ("csv", "text/csv", b';""; \r\n', b"valid,row\n\xff"),
+        ("csv", "application/csv", b',"", \r\n', b"a,b\n1,\xff"),
         ("txt", "text/plain", b"\xef\xbb\xbf \t\r\n", b"\xf0\x9f\xa6"),
     ],
 )

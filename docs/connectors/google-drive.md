@@ -101,15 +101,17 @@ Neither type needs the `documents` extra.
 fyrr uses the MIME type reported by Drive. `csv` reads `text/csv` and
 `application/csv`. `txt` reads `text/plain`. Both use UTF-8 with an optional
 byte order mark. Each file keeps its original text, including CSV quotes
-and line breaks. A CSV with only blank cells counts as empty.
+and line breaks. When checking for empty files, fyrr treats commas, semicolons,
+tabs and pipes as separators. A CSV with only blank cells counts as empty.
 
 **Already indexed a drive?** Upgrading alone leaves the scope unchanged.
 After widening it, a normal sync picks up new and changed files. To include
 older files too, run `fyrr writer sync drive --full && fyrr writer commit` once.
 This lists the source again and, with `sync`, reads permissions again.
 It skips downloads and embedding for unchanged documents already indexed.
-Each new upload takes a download and a version check. With embeddings enabled,
-the new text also costs tokens.
+Each new upload normally takes one download and one version check. Multiple
+edits can trigger extra requests. With embeddings enabled, the new text also
+costs tokens.
 
 ## Documents
 
@@ -226,8 +228,7 @@ that exceed the connector's memory budget.
 - CSV and plain text uploads must fit the [response size limit](README.md#what-every-connector-does).
   Both the download and the indexed text including the file name must fit
   [`writer.document_max_bytes`](../reader-writer.md#document-size).
-  Invalid UTF-8, binary control characters, an unclosed CSV quote or a CSV
-  field over 131,072 characters also send the file to quarantine.
+  Invalid UTF-8 and binary control characters also send the file to quarantine.
 - A workbook may have 20 million cells.
 - A refused credential, an account rate limit or an outage stops the run. With
   `fixed`, Google can refuse the credential for a suspended owner (`invalid_grant`).

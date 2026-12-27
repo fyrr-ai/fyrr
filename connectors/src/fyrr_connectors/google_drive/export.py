@@ -13,7 +13,6 @@ without text has no sections, whatever its name.
 
 from __future__ import annotations
 
-import csv
 import io
 import re
 import unicodedata
@@ -88,15 +87,9 @@ def text_upload(data: bytes, ext: str) -> str:
     if re.search(r"[\x00-\x08\x0b\x0e-\x1f\x7f]", text):
         raise Unexportable("binary upload")
     if ext == "csv":
-        # Check the whole file even if the first row already contains text.
-        populated = False
-        try:
-            for row in csv.reader(io.StringIO(text, newline=""), strict=True):
-                if not populated:
-                    populated = any(cell.strip() for cell in row)
-        except csv.Error:
-            raise Unexportable("unreadable CSV") from None
-        if not populated:
+        # Ignore quoted blanks but keep quoted delimiters and escaped quotes as data.
+        remaining = re.sub(r'(?<!")"\s*"(?!")', "", text)
+        if not re.search(r"[^\s,;|]", remaining):
             return ""
     return text
 
