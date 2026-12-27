@@ -5,13 +5,14 @@
 > - **Reads** either the published articles of one knowledge base, or the incidents you list
 >   and their comments.
 > - **Leaves out** work notes, attachments and the extra fields of article templates.
-> - **Needs** the OAuth access token of an integration user.
+> - **Needs** an integration user with a pasted access token or an
+>   [OAuth app](#renew-the-content-token) (needs v0.3.0).
 > - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
 
 ## Setup
 
-1. Create an integration user and get an OAuth access token for it. Put the token into
-   `FYRR_SERVICENOW_ACCESS_TOKEN` in the writer's environment.
+1. Create an integration user. [Set up an app](#renew-the-content-token) or put the user's
+   OAuth access token in `FYRR_SERVICENOW_ACCESS_TOKEN` on the writer.
 2. Give the user read access to the rows and fields that you want to index:
 
    | What you index | Table | Fields |
@@ -48,7 +49,39 @@ incidents:
 incident_ids = ["0123456789abcdef0123456789abcdef"]
 ```
 
-The connector does not renew the token: replace it before it expires.
+[Replace a pasted token](#replace-a-pasted-token) before it expires.
+
+## Renew the content token
+
+**Needs v0.3.0.** An OAuth app lets the writer finish long scans without storing
+a new token. We tested this flow against a simulated ServiceNow instance.
+
+1. Enable inbound [Client Credentials](https://www.servicenow.com/docs/r/platform-security/authentication/client-credentials.html)
+   by setting `glide.oauth.inbound.client.credential.grant_type.enabled` to `true`.
+   In **System OAuth → Application Registry**, create an OAuth API endpoint for
+   external clients. Add **OAuth Application User** to the form and select the
+   integration user.
+2. Use the [default instance address](https://www.servicenow.com/docs/r/platform-user-interface/t_LoggingIn.html)
+   for `api_endpoint`, such as `https://example.service-now.com`. Use HTTPS, one
+   instance name and no port or path. Custom domains require a pasted token.
+3. Put the client secret in `FYRR_SERVICENOW_SECRET` on the writer. Replace the
+   `access_token` line in the example with the app's client ID and secret reference.
+
+```toml
+[sources.settings.app]
+client_id = "your-client-id"
+client_secret = { env = "FYRR_SERVICENOW_SECRET" }
+```
+
+The writer renews the token in memory before expiry and retries a refused read
+once with a new token on HTTP 401. A second 401 stops the scan and leaves
+published documents and grants in place. Check `fyrr writer status --sources`.
+
+- `servicenow_token_refused` means to check the instance, client ID, secret and
+  OAuth Application User, or replace the pasted token.
+- `servicenow_token_invalid` means to check that `/oauth_token.do` returns a
+  bearer token and a positive integer `expires_in` in seconds.
+- HTTP 403 means to check the integration user's read permissions.
 
 ## Documents
 
@@ -88,7 +121,10 @@ access to the current version is confirmed.
 
 ## Synchronized access
 
-First [set up `sync`](access.md#set-it-up). Each person needs a personal OAuth token:
+First [set up `sync`](access.md#set-it-up). The app renews only the content token.
+Give each reader a separate personal OAuth token from the same instance.
+A refused personal token excludes that reader. Never reuse the app secret
+or the integration user's token in a profile.
 
 ```toml
 [[sources.settings.profiles]]
@@ -120,3 +156,23 @@ this part:
 - **The integration user cannot also be one of the profiles.** The run would fail.
 - **Each article costs one more request** for a person, so a knowledge base may have about
   9,900 articles.
+
+## Replace a pasted token
+
+Keep the environment references in the source. With the [namespace and encryption
+key](../cli.md#store-a-credential) ready, map each pasted token to a stored name.
+Omit the content entry when using `app` and the personal entry with `fixed`.
+
+```toml
+[writer.credentials]
+FYRR_SERVICENOW_ACCESS_TOKEN = "support-content"
+FYRR_SERVICENOW_ALICE_TOKEN = "support-alice"
+```
+
+Put each new token in its variable and run the matching command before expiry.
+Repeat with the same name to replace it for the next sync.
+
+```sh
+fyrr writer credential --name support-content --from-env FYRR_SERVICENOW_ACCESS_TOKEN
+fyrr writer credential --name support-alice --from-env FYRR_SERVICENOW_ALICE_TOKEN
+```

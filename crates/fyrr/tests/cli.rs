@@ -942,10 +942,10 @@ scope.team_id = "c5016ea0-d0a7-42db-aa67-463aea143149"
             }
         }
         let check_app = |provider: &str, scope: &str, login: &str, error: &str| {
-            let user = if provider == "salesforce" {
-                "005000000000001AAA"
-            } else {
-                "alice"
+            let user = match provider {
+                "salesforce" => "005000000000001AAA",
+                "servicenow" => "11111111111111111111111111111111",
+                _ => "alice",
             };
             let field = if provider == "azure-devops" {
                 "personal_access_token"
@@ -1086,50 +1086,63 @@ scope.team_id = "c5016ea0-d0a7-42db-aa67-463aea143149"
                 error,
             );
         }
-        let salesforce = "app = {client_id='client', client_secret={env='KEY'}}";
-        let domain = "https://example.my.salesforce.com";
-        let wrong = "settings.api_endpoint: use a Salesforce My Domain endpoint with app";
-        for (origin, login, error) in [
-            (domain, "", choice),
-            (domain, &format!("{salesforce}\n{token}"), choice),
-            (custom, salesforce, wrong),
-            (&format!("{domain}.other.test"), salesforce, wrong),
-            (&format!("{domain}:443"), salesforce, wrong),
-            ("https://login.salesforce.com", salesforce, wrong),
+        let app = "app = {client_id='client', client_secret={env='KEY'}}";
+        for (provider, scope, domain, alternate, wrong_host, wrong) in [
             (
-                domain,
-                &salesforce.replace("'client'", "'bad id'"),
-                "settings.app.client_id",
-            ),
-            (
-                domain,
-                &salesforce.replace("{env='KEY'}", "'inline'"),
-                "settings.app.client_secret",
-            ),
-            (
-                domain,
-                &salesforce.replace(", client_secret={env='KEY'}", ""),
-                "settings.app",
-            ),
-            (
-                domain,
-                &salesforce.replace("KEY", "ALICE"),
-                "settings.profiles: use a dedicated token",
-            ),
-            (domain, salesforce, ""),
-            (
-                "https://example--dev.sandbox.my.salesforce.com",
-                salesforce,
-                "",
-            ),
-            (custom, token, ""),
-        ] {
-            check_app(
                 "salesforce",
                 "object_name='Account'\nscope.record_ids=['001000000000000AAA']\nscope.fields=['Name']",
-                &format!("api_endpoint='{origin}'\n{login}"),
-                error,
-            );
+                "https://example.my.salesforce.com",
+                "https://example--dev.sandbox.my.salesforce.com",
+                "https://login.salesforce.com",
+                "settings.api_endpoint: use a Salesforce My Domain endpoint with app",
+            ),
+            (
+                "servicenow",
+                "knowledge_base_id='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",
+                "https://example.service-now.com",
+                "https://example-dev.service-now.com",
+                "https://extra.example.service-now.com",
+                "settings.api_endpoint: use a ServiceNow instance endpoint with app",
+            ),
+        ] {
+            for (origin, login, error) in [
+                (domain, "", choice),
+                (domain, &format!("{app}\n{token}"), choice),
+                (custom, app, wrong),
+                (&format!("{domain}.other.test"), app, wrong),
+                (&format!("{domain}:443"), app, wrong),
+                (wrong_host, app, wrong),
+                (
+                    domain,
+                    &app.replace("'client'", "'bad id'"),
+                    "settings.app.client_id",
+                ),
+                (
+                    domain,
+                    &app.replace("{env='KEY'}", "'inline'"),
+                    "settings.app.client_secret",
+                ),
+                (
+                    domain,
+                    &app.replace(", client_secret={env='KEY'}", ""),
+                    "settings.app",
+                ),
+                (
+                    domain,
+                    &app.replace("KEY", "ALICE"),
+                    "settings.profiles: use a dedicated token",
+                ),
+                (domain, app, ""),
+                (alternate, app, ""),
+                (custom, token, ""),
+            ] {
+                check_app(
+                    provider,
+                    scope,
+                    &format!("api_endpoint='{origin}'\n{login}"),
+                    error,
+                );
+            }
         }
         let pat = "personal_access_token={env='PAT'}";
         let choice = "settings: set exactly one of personal_access_token or app";

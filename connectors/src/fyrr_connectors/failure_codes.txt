@@ -493,6 +493,8 @@ servicenow_knowledge_invalid
 servicenow_pagination_invalid
 servicenow_sys_journal_field_invalid
 servicenow_sys_user_invalid
+servicenow_token_invalid
+servicenow_token_refused
 servicenow_visibility_invalid
 sharepoint_canvas_invalid
 sharepoint_file_invalid

@@ -4,6 +4,8 @@ import re
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, date, datetime
+from functools import cached_property
+from http.cookiejar import DefaultCookiePolicy
 from typing import Self
 
 from .._delegated import DelegatedSnapshot
@@ -11,7 +13,7 @@ from .._html import text
 from .._http import MAX_ENTRIES, entries
 from .._profiles import Principal
 from .._snapshot import Document
-from .._snapshot_http import client
+from .._snapshot_http import OAuthToken, client
 from .config import SYS_ID, Scope, Settings
 
 _LIMIT = 100
@@ -195,13 +197,26 @@ class ServiceNow(DelegatedSnapshot[Settings, Scope]):
                 raise ValueError("servicenow_incident_invalid")
             raise ValueError("servicenow_article_invalid")
 
+    @cached_property
+    def _token(self):
+        settings = self.context.settings
+        if app := settings.app:
+            return OAuthToken(
+                "servicenow",
+                f"{settings.api_endpoint}/oauth_token.do",
+                grant_type="client_credentials",
+                client_id=app.client_id,
+                client_secret=app.client_secret,
+            )
+        return None
+
     def _selection(self) -> Iterator[Document]:
         scope, settings = self.context.scope, self.context.settings
-        headers = {
-            "Authorization": f"Bearer {settings.access_token.reveal()}",
-            "Accept": "application/json",
-        }
-        with client(settings.api_endpoint, headers) as api:
+        headers = {"Accept": "application/json"}
+        if settings.access_token:
+            headers["Authorization"] = f"Bearer {settings.access_token.reveal()}"
+        with client(settings.api_endpoint, headers, token=self._token) as api:
+            api.session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=()))
             if self.context.permissions == "sync" and (self._reader_id or settings.profiles):
                 # Distinct tokens can belong to the same integration account.
                 query = "sys_id=javascript:gs.getUserID()^active=true"

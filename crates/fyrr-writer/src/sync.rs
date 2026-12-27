@@ -868,6 +868,12 @@ pub(crate) fn provider_hint(
             (false, _) if code == Some("salesforce_token_refused") => Some(
                 "Salesforce refused authentication. Check My Domain, the consumer key, consumer secret and Run As user or replace the pasted access token.",
             ),
+            (false, _) if code == Some("servicenow_token_refused") => Some(
+                "ServiceNow refused authentication. Check the instance, client ID, client secret and OAuth Application User or replace the pasted access token.",
+            ),
+            (false, _) if code == Some("servicenow_token_invalid") => Some(
+                "Check that /oauth_token.do on the ServiceNow instance returns a bearer token and a positive integer expires_in in seconds.",
+            ),
             (false, _) if code == Some("zoom_token_refused") => Some(
                 "Zoom refused authentication. Check the account ID, client ID, secret and required app scopes or replace the pasted access token.",
             ),

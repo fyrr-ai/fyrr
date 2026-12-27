@@ -45,6 +45,10 @@ static SALESFORCE_ORIGIN: LazyLock<regex::Regex> = LazyLock::new(|| {
     )
 });
 
+static SERVICENOW_ORIGIN: LazyLock<regex::Regex> = LazyLock::new(|| {
+    compiled(r"^https://[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.service-now\.com$")
+});
+
 /// Distribution names shown in listings.
 static DISPLAYABLE: LazyLock<regex::Regex> =
     LazyLock::new(|| compiled(r"^[A-Za-z0-9][A-Za-z0-9._+!-]{0,99}$"));
@@ -348,7 +352,13 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
         if graph
             || matches!(
                 source.provider.as_str(),
-                "azure-blob" | "azure-devops" | "box" | "dropbox" | "salesforce" | "zoom"
+                "azure-blob"
+                    | "azure-devops"
+                    | "box"
+                    | "dropbox"
+                    | "salesforce"
+                    | "servicenow"
+                    | "zoom"
             )
         {
             if source.provider == "teams" && sync && !source.scope.contains_key("channel_id") {
@@ -401,7 +411,7 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
                     "cannot be used with app",
                 ));
             }
-            if source.provider == "salesforce"
+            if matches!(source.provider.as_str(), "salesforce" | "servicenow")
                 && let Some(secret) = source
                     .settings
                     .get("app")
@@ -413,12 +423,13 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
                     "use a dedicated token for each account",
                 ));
             }
-            if app && matches!(source.provider.as_str(), "azure-blob" | "salesforce") {
-                let (pattern, name) = if source.provider == "salesforce" {
-                    (&SALESFORCE_ORIGIN, "a Salesforce My Domain")
-                } else {
-                    (&AZURE_BLOB_ORIGIN, "an Azure Blob account")
-                };
+            let origin = match source.provider.as_str() {
+                "azure-blob" => Some((&AZURE_BLOB_ORIGIN, "an Azure Blob account")),
+                "salesforce" => Some((&SALESFORCE_ORIGIN, "a Salesforce My Domain")),
+                "servicenow" => Some((&SERVICENOW_ORIGIN, "a ServiceNow instance")),
+                _ => None,
+            };
+            if app && let Some((pattern, name)) = origin {
                 let endpoint = source.settings.get("api_endpoint").and_then(Value::as_str);
                 if endpoint.is_some_and(|url| !pattern.is_match(url)) {
                     issues.push(Issue::error(

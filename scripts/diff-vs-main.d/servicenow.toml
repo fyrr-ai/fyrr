@@ -1,0 +1,71 @@
+# Count table and Knowledge API requests while replacing a personal token.
+storage = ["local"]
+
+[fixture]
+documents = 0
+publish = false
+
+[fixture.fake]
+script = "test_servicenow.py"
+request_log = true
+source = """
+[writer.credentials]
+FYRR_SERVICENOW_ACCESS_TOKEN = "support-content"
+FYRR_SERVICENOW_ALICE_TOKEN = "support-alice"
+
+[[sources]]
+id = "support-knowledge"
+type = "servicenow"
+permissions = "sync"
+[sources.intervals]
+permissions = "5m"
+members = "5m"
+[sources.settings]
+api_endpoint = "{endpoint}"
+access_token = { env = "FYRR_SERVICENOW_ACCESS_TOKEN" }
+[[sources.settings.profiles]]
+user_id = "11111111111111111111111111111111"
+access_token = { env = "FYRR_SERVICENOW_ALICE_TOKEN" }
+[sources.scope]
+knowledge_base_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+"""
+
+[[step]]
+name = "store the content token"
+env = { FYRR_SERVICENOW_ACCESS_TOKEN = "synthetic" }
+run = ["writer", "credential", "--name", "support-content", "--from-env", "FYRR_SERVICENOW_ACCESS_TOKEN"]
+want = 0
+
+[[step]]
+name = "store the old personal token"
+env = { FYRR_SERVICENOW_ALICE_TOKEN = "expired" }
+run = ["writer", "credential", "--name", "support-alice", "--from-env", "FYRR_SERVICENOW_ALICE_TOKEN"]
+want = 0
+
+[[step]]
+name = "read the article and check the expired personal token"
+run = ["writer", "sync", "support-knowledge", "--kind", "content", "--kind", "permissions"]
+want = 0
+
+[[step]]
+name = "publish without Alice"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "replace the personal token"
+env = { FYRR_SERVICENOW_ALICE_TOKEN = "alice" }
+run = ["writer", "credential", "--name", "support-alice", "--from-env", "FYRR_SERVICENOW_ALICE_TOKEN"]
+want = 0
+
+[[step]]
+name = "verify access and reconcile the article"
+run = ["writer", "sync", "support-knowledge", "--kind", "permissions", "--kind", "reconcile"]
+want = 0
+
+[[step]]
+name = "publish access"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
