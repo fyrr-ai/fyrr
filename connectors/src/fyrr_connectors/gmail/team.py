@@ -137,9 +137,9 @@ class Team:
                 incomplete=incomplete,
             )
         except ValueError as error:
-            if not str(error).startswith("gmail_"):
+            if not str(error).startswith("gmail_") and str(error) != "response_limit":
                 raise
-            # One malformed message must not hide the rest of the mailbox.
+            # Quarantine only the malformed or oversized message.
             doc = _document(account, identity, "", "\0", None)
         if doc is None:
             return None
@@ -261,6 +261,9 @@ class Team:
                         if str(error) == "invalid_page":
                             raise
                         failed.add(uid)
+                        # A listed message can disappear before its detail read.
+                        if getattr(error, "status", 0) == 404:
+                            continue
                         break
                     # A new arrival before the saved message must not rewind the cursor.
                     last = saved if index < offset else identity

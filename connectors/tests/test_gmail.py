@@ -903,6 +903,7 @@ def team(monkeypatch):
         quota=None,
         quota_limit=2,
         refused=None,
+        oversized=None,
         tail={},
         directory=iter(()),
         damaged=False,
@@ -968,6 +969,8 @@ def team(monkeypatch):
                 return 403, _quota("userRateLimitExceeded"), {}
         if account == "b@example.com" and identity == state.refused:
             return 404, {}, {}
+        if account == "b@example.com" and identity == state.oversized:
+            return 200, b"x" * ((16 << 20) + 1), {}
         text = "Přehled 東京" if identity == "shared" else account
         if identity in state.plain:
             return 200, MESSAGE | {"id": identity, "payload": _part("text/plain", text)}, {}
@@ -1113,6 +1116,36 @@ def test_team_malformed_message(team):
     assert len(rows) == 6 and rows[1]["root_id"] == "gmail:a:private"
 
 
+@pytest.mark.parametrize("failure", [404, "response_limit"])
+def test_team_message_failure(team, failure):
+    team.members[:] = team.members[1:2]
+    team.messages["b@example.com"] = ["first", "lost", "last"]
+    team.plain.add("first")
+    team.scope["include_attachments"] = True
+    cursor = team.sync(None)
+    # Dropping attachments requires a new copy of lost and last, but not first.
+    team.scope["include_attachments"] = False
+    team.messages["b@example.com"].append("new")
+    if failure == 404:
+        team.refused = "lost"
+    else:
+        team.oversized = "lost"
+    [batch] = team.source().content(cursor)
+    rows = {r["root_id"]: r for r in batch.changes.to_pylist()}
+    assert {"gmail:b:last", "gmail:b:new"} <= rows.keys()
+    assert len(rows["gmail:b:last"]["sections"]) == 1
+    if failure == 404:
+        assert "gmail:b:lost" not in rows
+    else:
+        assert rows["gmail:b:lost"]["sections"][0]["text"] == "\0"
+    team.known.update((root, row["source_revision"]) for root, row in rows.items())
+    assert {root for root, readers in team.grants().items() if not readers} == {"gmail:b:lost"}
+    team.refused = team.oversized = None
+    team.sync(batch.cursor)
+    assert [p.split("/")[-1] for _, p in team.calls if "/messages/" in p] == ["lost"]
+    assert all(team.grants().values())
+
+
 @pytest.mark.parametrize("failure", [403, 404, "refresh", "full"])
 def test_team_attachments(team, monkeypatch, failure):
     if failure == "full":
@@ -1193,7 +1226,10 @@ def test_team_refresh_retry(team, monkeypatch, failure):
         for user, path in team.calls
         if user == "b@example.com" and "/messages/" in path
     ]
-    assert reads == (["third", "fourth", "fifth"] if quota else ["shared", "private"])
+    if quota:
+        assert reads == ["third", "fourth", "fifth"]
+    else:
+        assert reads == (["shared"] if failure == 404 else ["shared", "private"])
     assert all(team.grants().values())
 
 
