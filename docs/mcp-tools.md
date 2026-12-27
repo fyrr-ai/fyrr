@@ -775,7 +775,7 @@ document, best first:
 | Field | Meaning |
 | --- | --- |
 | `id`, `title`, `url` | As in `search` |
-| `text` | The document in order, up to 64 KiB. If it does not fit on one page, you get the record containing the match (needs v0.3.0). |
+| `text` | The document in order, up to 64 KiB. If the match falls beyond the first page, you get up to 32 records around it (needs v0.3.0). |
 | `metadata` | `source_id`, `root_id`, `source_type`, `source_uri` and `truncated`. When present, also `author`, `team`, `project`, `status`, `labels`, `created_at` and `updated_at`. |
 | `metadata.truncated` | `true` when you have only part of the document |
 | `metadata.document_changed` | Present and `true` if the passage is no longer current (needs v0.3.0). Search again to find a new match. |

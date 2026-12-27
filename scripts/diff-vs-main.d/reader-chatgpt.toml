@@ -78,9 +78,9 @@ match = '^fetch \| answer\.result\.structuredContent\.id: "(aW5jcmVtZW50YWw\.YQ)
 why = "Fetch echoes the ID from search."
 
 [[expect]]
-match = '^fetch \| answer\.result\.structuredContent\.text: "p{32}" -> "\\ud83d\\ude00 kon\\u00edk"$'
-why = "Fetch returns the record with the match beyond the first page."
+match = '^fetch \| answer\.result\.structuredContent\.text: "p{32}" -> "p{31}\\ud83d\\ude00 kon\\u00edk"$'
+why = "Fetch returns the last 32 records, including the match."
 
 [[expect]]
-match = '^fetch \| answer\.result\.content: (.*aW5jcmVtZW50YWw\.YQ)(.*)p{32}(.*) -> \1\.\{hex\}\.\{hex\}\2\\ud83d\\ude00 kon\\u00edk\3$'
+match = '^fetch \| answer\.result\.content: (.*aW5jcmVtZW50YWw\.YQ)(.*)p{32}(.*) -> \1\.\{hex\}\.\{hex\}\2p{31}\\ud83d\\ude00 kon\\u00edk\3$'
 why = "The text copy carries the same ID and matching record."

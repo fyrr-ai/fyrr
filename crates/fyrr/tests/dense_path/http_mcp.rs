@@ -722,8 +722,19 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
     assert_eq!(sections.concat().len(), 200 * 1024);
     handbook["texts"] = json!(sections);
     handbook["section_readers"] = json!(vec![false; sections.len()]);
-    let (worker, commit, root, mut snapshot) =
-        fixture_with_documents(&issuer.url, Backend::selected(), vec![cited, handbook]).await;
+    let mut lines: Vec<_> = (1..=80).map(|i| format!("Řádek {i}. ")).collect();
+    lines[6] = "Zahájení schůze. ".into();
+    lines[59] = "Hlasování o rozpočtu. ".into();
+    let mut minutes = super::incremental_source::doc("minutes", "r1", &lines[0]);
+    minutes["readers"] = json!(["usr:u0"]);
+    minutes["texts"] = json!(lines);
+    minutes["section_readers"] = json!(vec![false; lines.len()]);
+    let (worker, commit, root, mut snapshot) = fixture_with_documents(
+        &issuer.url,
+        Backend::selected(),
+        vec![cited, minutes, handbook],
+    )
+    .await;
     root.embedding
         .insert_both(needle, root.embedding.vector(&tail));
     let query = "zálohy obnova";
@@ -927,6 +938,33 @@ async fn identity_http_chatgpt_search_and_fetch_cite_and_fail_closed_on_storage(
         .await;
     assert_eq!(theirs["isError"], false, "{theirs}");
     assert!(!theirs.to_string().contains(&id), "{theirs}");
+
+    // Keep the first page for an early hit and both neighbors of a later hit.
+    for index in [6, 59] {
+        let found = reader
+            .call(&owner, 11, "search", json!({"query": lines[index]}))
+            .await;
+        let hit = found["structuredContent"]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|hit| hit["title"] == "minutes")
+            .unwrap();
+        let fetched = reader
+            .call(&owner, 12, "fetch", json!({"id": hit["id"]}))
+            .await;
+        let page = &fetched["structuredContent"];
+        let part = page["text"].as_str().unwrap();
+        assert_eq!(page["metadata"]["truncated"], true);
+        assert!(
+            part.contains(&lines[index - 1..=index + 1].concat()),
+            "{part}"
+        );
+        assert!(lines.windows(32).any(|window| window.concat() == part));
+        if index == 6 {
+            assert_eq!(part, lines[..32].concat());
+        }
+    }
 
     let found = reader
         .call(&owner, 7, "search", json!({"query": needle}))

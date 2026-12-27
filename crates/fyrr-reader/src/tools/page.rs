@@ -127,44 +127,81 @@ impl PreparedReader {
         Ok(scan)
     }
 
-    /// Keep the ordinary first page for a short or changed document. For
-    /// a longer one, locate the winning record among the authorized keys
-    /// before taking any text. One record is at most 16 KiB.
+    /// Scan only authorized keys. Keep the first page for a stale place and
+    /// a rolling page for a late hit, then take the selected text just once.
     async fn match_page(
         scan: &mut lance::dataset::scanner::Scanner,
         place: &str,
         limits: FetchPageLimits,
-    ) -> Result<(RecordBatch, bool, bool)> {
+    ) -> Result<(RecordBatch, bool, u64)> {
         use lance::deps::datafusion::arrow::compute::concat_batches;
         use lance_io::stream::RecordBatchStream;
+        use std::collections::VecDeque;
+
         scan.batch_size(limits.records + 1).batch_readahead(1);
         let mut stream = scan
             .try_into_stream()
             .await
             .map_err(|_| Self::scan_failed(scan))?;
         let mut prefix = Vec::new();
-        let mut matched = None;
-        let mut bytes = 0usize;
-        while let Some(keys) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
+        let mut page = VecDeque::new();
+        let mut bytes = 0;
+        let mut skipped = 0;
+        let mut before = None;
+        'scan: while let Some(keys) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
             let metadata = strings(&keys, "metadata_json")?;
             for row in 0..keys.num_rows() {
                 let meta = metadata.value(row);
-                if prefix.len() <= limits.records && bytes <= limits.bytes {
-                    bytes = bytes.saturating_add(text_size(meta).ok_or(PublicationRowsInvalid)?);
-                    prefix.push(keys.slice(row, 1));
+                let size = text_size(meta).ok_or(PublicationRowsInvalid)?;
+                let key = keys.slice(row, 1);
+                if before.is_none() {
+                    if prefix.len() <= limits.records {
+                        prefix.push(key.clone());
+                    }
+                    if match_revision(meta)? == place {
+                        // Never shift a first page that already contains the full hit.
+                        before = Some(
+                            if skipped == 0
+                                && page.len() < limits.records
+                                && bytes + size <= limits.bytes
+                            {
+                                (0, 0)
+                            } else {
+                                (page.len(), bytes)
+                            },
+                        );
+                    }
                 }
-                if match_revision(meta)? == place {
-                    matched = Some(keys.slice(row, 1));
-                }
-                if (prefix.len() > limits.records || bytes > limits.bytes)
-                    && let Some(hit) = matched
-                {
-                    return Ok((hit, false, true));
+                page.push_back((key, size));
+                bytes += size;
+                while page.len() > limits.records || bytes > limits.bytes {
+                    // Once the hit has context on both sides, leave the last
+                    // row for the normal UTF-8 clipping and lookahead logic.
+                    if let Some((count, length)) = before
+                        && count <= limits.records / 2
+                        && length <= limits.bytes / 2
+                    {
+                        break 'scan;
+                    }
+                    let (_, removed) = page.pop_front().ok_or(PublicationRowsInvalid)?;
+                    if let Some((count, length)) = &mut before {
+                        *count -= 1;
+                        *length -= removed;
+                    }
+                    bytes -= removed;
+                    skipped += removed as u64;
                 }
             }
         }
-        let first = concat_batches(&stream.schema(), &prefix).map_err(|_| StorageUnavailable)?;
-        Ok((first, matched.is_none(), false))
+        let changed = before.is_none();
+        let selected = if changed {
+            skipped = 0;
+            prefix
+        } else {
+            page.into_iter().map(|(key, _)| key).collect()
+        };
+        let keys = concat_batches(&stream.schema(), &selected).map_err(|_| StorageUnavailable)?;
+        Ok((keys, changed, skipped))
     }
 
     /// A page of the document `selector` names, from `position` on, and the
@@ -182,7 +219,7 @@ impl PreparedReader {
     ) -> Result<(FetchOutput, Option<CursorPosition>)> {
         let continues = !position.after.0.is_empty();
         let mut changed = false;
-        let mut partial = false;
+        let mut skipped_bytes = 0;
         let (keys, stage, counters) = {
             let mut predicate = self.request_predicate()?;
             match selector {
@@ -244,7 +281,8 @@ impl PreparedReader {
                     && lookup.max_len() != Some(1)
                 {
                     let keys;
-                    (keys, changed, partial) = Self::match_page(&mut scan, place, limits).await?;
+                    (keys, changed, skipped_bytes) =
+                        Self::match_page(&mut scan, place, limits).await?;
                     keys
                 } else {
                     scan.limit(Some((limits.records + 1) as i64), None)
@@ -331,18 +369,7 @@ impl PreparedReader {
             (keys, batch, row_ids),
             result,
         )?;
-        if partial {
-            let hit = output
-                .documents
-                .first()
-                .and_then(|d| d.records.first())
-                .ok_or(StorageUnavailable)?;
-            output.window = Some(ServedWindow {
-                record_id: hit.record_id.clone(),
-                start: 0,
-                end: u32::try_from(hit.text.chars().count()).map_err(|_| StorageUnavailable)?,
-            });
-        }
+        output.metadata.omitted_bytes += skipped_bytes;
         output.document_changed |= changed;
         Ok((output, next))
     }
