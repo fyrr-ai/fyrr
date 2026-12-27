@@ -118,6 +118,8 @@ def _fetch(client, url, *, _retry):
     with _http.session() as anonymous:
         anonymous.auth = lambda request: request
         with _http.response(anonymous, "GET", location) as response:
+            if response.status_code == 401:
+                raise ValueError("http_failure")
             return _read(response, _retry)
 
 

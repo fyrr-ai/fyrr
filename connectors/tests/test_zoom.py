@@ -397,10 +397,11 @@ def test_download_boundary(zoom, monkeypatch):
     download[:] = [302, b"", {"Location": signed, "Set-Cookie": "session=test"}]
     original = _http.session
     requests = []
+    status = 200
 
     def answer(request):
         requests.append(request)
-        return 200, BODY, {}
+        return status, BODY, {}
 
     def session(headers=None):
         opened = original(headers)
@@ -412,6 +413,15 @@ def test_download_boundary(zoom, monkeypatch):
     [request] = requests
     assert request.url == signed
     assert "Authorization" not in request.headers and "Cookie" not in request.headers
+
+    status = 401
+    with pytest.raises(ValueError, match=r"^http_failure$") as anonymous:
+        run("content")
+    assert host._failure(anonymous.value)["cause"] == "other"
+    download[:] = [401, b"", {}]
+    with pytest.raises(ValueError, match=r"^http_failure$") as authenticated:
+        run("content")
+    assert host._failure(authenticated.value)["cause"] == "credential_refused"
 
 
 def test_explicit_scope():

@@ -84,7 +84,7 @@ transcript download, the writer renews once and retries that request.
 Run `fyrr writer status --sources` after a failure. The table and `--json`
 show `zoom_token_refused` when Zoom refuses the login. Check the account ID,
 client ID, client secret, app activation and recording scope. If you pasted a
-token, replace it. A successful sync clears the failure.
+token, replace it. A successful run of the same kind clears it.
 
 ## Documents
 
