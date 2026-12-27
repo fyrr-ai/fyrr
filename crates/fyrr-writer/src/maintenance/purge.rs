@@ -35,6 +35,31 @@ pub(super) async fn purge_denied(
     let _ = PURGE_DENIED_CALLS.try_with(|calls| {
         calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     });
+    if config.namespace.settings.write_api.is_some()
+        && config.writer.delete_version_retention.is_some()
+    {
+        let source = apply::state_source(fyrr_core::connector::API_SOURCE_ID);
+        let expired = expired_deletes(dataset, &source, most).await?;
+        if !expired.is_empty() {
+            // Only marker rows. No live document or permission changes.
+            let mut work = lineage(lease, head);
+            let filter = apply::rows_filter(&source, &expired);
+            commit::apply_staged(config, dataset, lease, &mut work, vec![filter], Vec::new())
+                .await?;
+            publish(
+                config,
+                lease,
+                dataset,
+                head.clone(),
+                work,
+                false,
+                false,
+                None,
+            )
+            .await?;
+            return Ok(true);
+        }
+    }
     for source in &config.sources {
         if source.permissions == fyrr_core::config::PermissionsMode::Fixed
             && !source.readers.is_empty()
@@ -68,6 +93,30 @@ pub(super) async fn purge_denied(
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Expiry takes effect at write time even before this physical cleanup.
+async fn expired_deletes(dataset: &Dataset, source: &str, most: usize) -> Result<Vec<String>> {
+    let now = fyrr_core::clock::now().timestamp_millis();
+    let mut scan = dataset.scan();
+    scan.project(&["root_id", "metadata_json"])
+        .map_err(|_| WriterError::ChangedRowsInvalid)?
+        .filter(&format!("source_id = {}", fyrr_storage::sql(source)))?;
+    let mut stream = scan.try_into_stream().await?;
+    let mut roots = Vec::new();
+    while let Some(rows) = stream.try_next().await? {
+        let ids = apply::strings(&rows, "root_id")?;
+        for row in 0..rows.num_rows() {
+            let state = apply::state(&rows, row)?;
+            if state.deleted && state.delete_version.is_some_and(|v| v.expires_ms <= now) {
+                roots.push(ids.value(row).to_owned());
+                if roots.len() == most {
+                    return Ok(roots);
+                }
+            }
+        }
+    }
+    Ok(roots)
 }
 
 /// Whether maintenance keeps a document of `source` that nobody may read, as one that

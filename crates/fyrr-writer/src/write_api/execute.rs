@@ -476,12 +476,20 @@ pub(super) async fn execute(
     let changes = std::mem::take(&mut request.changes);
     let attributes = std::mem::take(&mut request.attributes);
     let config = &request.config;
-    // Patches, filters and deletes with a condition alone, with no document
-    // published, change nothing: there is nothing to publish.
+    // A versioned delete can precede the first upsert. Other conditions
+    // on deletes, patches and filters alone have nothing to change.
     // Both filters share one change.
     let filtered = u64::from(request.delete_where || request.patch_where);
     let skippable = request.patches + request.guarded_deletes + filtered;
-    if changes.is_empty() || (skippable == changes.len() as u64 && head.content.is_none()) {
+    let records_delete = |change: &ContentChange| match change {
+        ContentChange::Write(_, Some(test)) => crate::apply::records_delete(config, test),
+        _ => false,
+    };
+    if changes.is_empty()
+        || (head.content.is_none()
+            && skippable == changes.len() as u64
+            && !changes.iter().any(records_delete))
+    {
         durable(config).await?;
         return Ok(request.counts());
     }

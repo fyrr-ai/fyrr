@@ -645,7 +645,8 @@ async fn identity_write_api_killed_while_it_publishes_converges_when_repeated_on
         configure(&config, &address, "open = true");
         // Maintenance would publish too.
         let text = std::fs::read_to_string(&config).unwrap();
-        let mut service = text + "[writer.serve]\nmaintenance=false\n";
+        let mut service = text.replace("[writer]", "[writer]\ndelete_version_retention='7d'")
+            + "[writer.serve]\nmaintenance=false\n";
         if name == "keyed-after" {
             // Deleting the namespace waits for two lease periods.
             service.push_str("# fyrr-test-lease-ttl = 3s\n");
@@ -654,12 +655,12 @@ async fn identity_write_api_killed_while_it_publishes_converges_when_repeated_on
         embed(&root, &["blue shirt", "red hat", "green coat"]);
         let namespace = "dense-fixture";
         let attributes = match name {
-            "policy-head-not-sent" => json!({}),
-            _ => json!({"price": "float"}),
+            "policy-head-not-sent" => json!({"version": "int"}),
+            _ => json!({"price": "float", "version": "int"}),
         };
         let writer = Writer::start(&config, &root, address).await;
         let first = json!({"settings": {"attributes": attributes}, "upserts": [
-            {"id": "kept", "text": "blue shirt"}, {"id": "gone", "text": "red hat"}]});
+            {"id": "kept", "text": "blue shirt"}, {"id": "gone", "text": "red hat", "version": 1}]});
         assert_eq!(
             writer.post(WRITE_KEY, namespace, &first).await,
             (200, json!({"upserted": 2, "deleted": 0}))
@@ -693,15 +694,15 @@ async fn identity_write_api_killed_while_it_publishes_converges_when_repeated_on
         let keyed = name.starts_with("keyed-");
         let mut request = json!({"deletes": ["gone"], "upserts": [
             {"id": "kept", "text": "green coat", "price": 1.5}, {"id": "new", "text": "green coat"}]});
+        request["conditions"] = json!({"gone": {"field": "version", "op": "lt", "value": 5}});
         if keyed {
-            request.as_object_mut().unwrap().remove("deletes");
             request["idempotency_key"] = write_key(&writer).await;
             request["delete_where"] = json!({"field": "price", "op": "eq", "value": null});
         }
         let unanswered = tokio::spawn(
             writer
                 .documents(namespace)
-                .bearer_auth(secret(if keyed { ADMIN_KEY } else { WRITE_KEY }))
+                .bearer_auth(secret(ADMIN_KEY))
                 .json(&request)
                 .send(),
         );
@@ -726,10 +727,19 @@ async fn identity_write_api_killed_while_it_publishes_converges_when_repeated_on
             remaining.to_std().unwrap_or_default() + Duration::from_millis(50),
         )
         .unwrap();
+        let check_delete = async |writer: &Writer| {
+            let late = json!({"upserts": [{"id": "gone", "text": "red hat", "version": 3}],
+                "conditions": {"gone": {"field": "version", "op": "lt", "value": {"row": "version"}}}});
+            assert_eq!(
+                writer.post(ADMIN_KEY, namespace, &late).await,
+                (200, json!({"upserted": 0, "deleted": 0, "skipped": 1})),
+                "{name}"
+            );
+        };
         if keyed {
             let receipt = (
                 200,
-                json!({"upserted": 2, "deleted": 0, "delete_where_matched": 2}),
+                json!({"upserted": 2, "deleted": 1, "skipped": 0, "delete_where_matched": 2}),
             );
             if !published {
                 // Two processes and two callers in the same process race the retry.
@@ -747,6 +757,7 @@ async fn identity_write_api_killed_while_it_publishes_converges_when_repeated_on
             }
             assert_eq!(served().await, whole);
             let writer = Writer::start(&config, &root, address).await;
+            check_delete(&writer).await;
             let later = json!({"upserts": [{"id": "later", "text": "red hat"},
                 {"id": "kept", "text": "blue shirt"}]});
             assert_eq!(writer.post(WRITE_KEY, namespace, &later).await.0, 200);
@@ -756,7 +767,7 @@ async fn identity_write_api_killed_while_it_publishes_converges_when_repeated_on
             let before = publication().await;
             assert_eq!(writer.post(ADMIN_KEY, namespace, &request).await, receipt);
             let mut changed = request.clone();
-            changed["deletes"] = json!(["later"]);
+            changed["deletes"] = json!(["gone", "later"]);
             assert_eq!(
                 writer.post(ADMIN_KEY, namespace, &changed).await,
                 (409, json!({"error":"idempotency_key_conflict"}))
@@ -856,11 +867,18 @@ async fn identity_write_api_killed_while_it_publishes_converges_when_repeated_on
             continue;
         }
         let writer = Writer::start(&config, &root, address).await;
+        if published {
+            // Check before retrying so a retry cannot repair a missing record.
+            check_delete(&writer).await;
+        }
         assert_eq!(
-            writer.post(WRITE_KEY, namespace, &request).await,
-            (200, json!({"upserted": 2, "deleted": 1})),
+            writer.post(ADMIN_KEY, namespace, &request).await,
+            (200, json!({"upserted": 2, "deleted": 1, "skipped": 0})),
             "{name}"
         );
+        if !published {
+            check_delete(&writer).await;
+        }
         drop(writer);
         assert_eq!(served().await, whole, "{name}");
         assert_eq!(

@@ -541,6 +541,7 @@ impl<'a> DocumentRows<'a> {
             deleted: false,
             content_purged: false,
             delete_sequence: None,
+            delete_version: None,
             publication_sequence: page
                 .base_head
                 .as_ref()
@@ -1220,6 +1221,7 @@ mod tests {
                 deleted: false,
                 content_purged: false,
                 delete_sequence: None,
+                delete_version: None,
                 publication_sequence: page
                     .base_head
                     .as_ref()

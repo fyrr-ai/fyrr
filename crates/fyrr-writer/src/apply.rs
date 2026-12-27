@@ -47,13 +47,15 @@ pub(crate) struct Applied {
 }
 
 pub(crate) use content_apply::{
-    DeferredFiles, PreparedRows, StepState, content, content_state, verify_deferred,
+    DeferredFiles, PreparedRows, StepState, content, content_state, records_delete, verify_deferred,
 };
 pub(crate) use permissions::{permissions, unnamed, write_permissions};
 #[cfg(test)]
 use reconcile::listing_scan;
 pub(crate) use reconcile::{part_of, reconcile};
-pub(crate) use row_state::{DocumentState, PermissionState, keys_filter, rows_filter};
+pub(crate) use row_state::{
+    DeleteVersion, DocumentState, PermissionState, keys_filter, rows_filter,
+};
 pub(crate) use row_state::{
     OWN_READERS, effective_readers, has_readers, marker_row, own_readers, with_patch, with_state,
 };

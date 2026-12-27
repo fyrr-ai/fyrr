@@ -1022,6 +1022,9 @@ pub struct WriterConfig {
     /// Deleted or revoked content leaves old versions and the mirror within it.
     #[serde(default = "default_purge_window")]
     pub purge_window: ConfigDuration,
+    /// How long an API delete conditioned on a strictly older version guards against late writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_version_retention: Option<ConfigDuration>,
     /// Default per-document size limit; larger documents are quarantined.
     #[serde(default = "default_document_max_bytes")]
     pub document_max_bytes: ByteSize,

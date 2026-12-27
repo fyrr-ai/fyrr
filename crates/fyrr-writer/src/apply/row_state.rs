@@ -11,12 +11,23 @@ pub struct DocumentState {
     /// A same-kind log position proves a later observed recreation; listings have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delete_sequence: Option<u64>,
+    /// A version supplied by the write API, independent of the commit order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) delete_version: Option<Box<DeleteVersion>>,
     pub publication_sequence: u64,
     /// On a staged row: the change's permission statement. None: the change
     /// makes none (a provider with a permission stream), so it narrows
     /// nothing and its rows take the applied state.
     pub permission: Option<PermissionState>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DeleteVersion {
+    pub field: String,
+    pub value: i128,
+    pub expires_ms: i64,
+}
+
 impl DocumentState {
     /// The state of the document once the publication `sequence` deletes it. Its
     /// rights end with it: the empty statement is not `None`, which content that

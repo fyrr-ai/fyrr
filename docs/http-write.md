@@ -25,6 +25,7 @@
 | Send many documents, or large ones | [Request limits](#request-limits) |
 | Add an attribute or switch an index | [Changing the schema](#changing-the-schema) |
 | Write only if the stored document is older | [Conditions](#conditions) |
+| Keep a late write from undoing a delete | [Versioned deletes](#versioned-deletes-needs-v030) |
 | Know whether you may send a write again | [Retrying a write](#retrying-a-write) |
 | Look up an error | [Writer errors](#writer-errors) |
 
@@ -413,7 +414,7 @@ declared attribute, or `null` when it holds none. A delete has no row to refer t
 | --- | --- | --- | --- |
 | Meets the condition | Applied | Applied | Applied |
 | Does not meet it | Skipped | Skipped | Skipped |
-| Does not exist | Applied: creates it | Skipped | Skipped |
+| Does not exist, without a [versioned delete](#versioned-deletes-needs-v030) | Applied: creates it | Skipped | Skipped except for a versioned delete |
 
 - **A skipped change is not an error.** The other changes of the request apply. Compare
   `skipped` in [the answer](#the-answer-to-a-write).
@@ -431,6 +432,42 @@ declared attribute, or `null` when it holds none. A delete has no row to refer t
   - a `datetime` whose year in UTC is outside 0000–9999
 - **Empty.** `{}` counts as left out. Any value that is not an object, also `null`, is
   `400 body_invalid`.
+
+### Versioned deletes (needs v0.3.0)
+
+If your events can arrive out of order, keep the version of a delete for as long
+as a late event can arrive. Set `delete_version_retention = "7d"` under `[writer]`
+on every writer, including the one that runs maintenance. It is off by default.
+
+Use one declared `int`, `uint` or `datetime` attribute as the version. Dates compare
+at UTC microsecond precision. Send a single `lt` condition on that attribute.
+For example, to delete `a1` at version 5 if its stored version is older, send
+
+```json
+{"deletes":["a1"], "conditions":{"a1":{"field":"version","op":"lt","value":5}}}
+```
+
+This works even if the delete arrives first. Repeating it returns the same
+`deleted` count without extending the seven days. A higher delete advances the
+version. To compare an upsert with the delete, send
+
+```json
+{"upserts":[{"id":"a1","text":"Blue shirt","version":3,"readers":["usr:ann"]}],
+ "conditions":{"a1":{"field":"version","op":"lt","value":{"row":"version"}}}}
+```
+
+- Versions 3 and 5 count as `skipped`. Version 6 creates the document and clears
+  the delete. A patch of a deleted document always counts as `skipped`, even at 6.
+- While the delete is kept, other conditions cannot recreate the document.
+  Unconditional changes still apply and clear the record. Use the same condition
+  on every event in the stream.
+- **After seven days even version 3 can create the document again.** The writer
+  checks expiry on each write. Maintenance removes expired records. Set the
+  duration to `"0d"` to stop recording new deletes while cleaning up old ones.
+
+The writer stores the attribute, value and expiry in the delete marker in the
+same publication. Search, fetch, listings and aggregates omit it. Restore and
+namespace copy keep its original expiry.
 
 ## Retrying a write
 

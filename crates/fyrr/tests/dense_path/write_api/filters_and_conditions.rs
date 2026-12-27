@@ -370,7 +370,18 @@ async fn identity_write_api_refuses_a_filter_that_matches_too_many_documents_on_
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_applies_a_change_only_when_its_condition_holds_on_storage() {
-    let (config, root, writer) = started("").await;
+    use super::namespaces::{copied, elsewhere};
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        text.replace("[writer]", "[writer]\ndelete_version_retention='7d'")
+            + "[writer.serve]\nmaintenance=false\n",
+    )
+    .unwrap();
+    let writer = Writer::start(&config, &root, address).await;
     embed(&root, &["blue shirt", "red hat", "green coat"]);
     let post = async |body: Value| writer.post(ADMIN_KEY, "dense-fixture", &body).await;
     let newer = json!({"field": "modified", "op": "lt", "value": {"row": "modified"}});
@@ -499,6 +510,83 @@ async fn identity_write_api_applies_a_change_only_when_its_condition_holds_on_st
         "a deleted document is no document"
     );
 
+    // Compare dates as instants, including for a repeat with another UTC offset.
+    let by_date = |date: &str| {
+        json!({"deletes": ["a1"],
+        "conditions": {"a1": {"field": "modified", "op": "lt", "value": date}}})
+    };
+    for date in ["2026-03-01T00:00:00Z", "2026-03-01T01:00:00+01:00"] {
+        assert_eq!(post(by_date(date)).await.1["deleted"], 1);
+    }
+    assert_eq!(
+        post(upsert(3, "2026-02-28T23:59:59Z")).await.1["skipped"],
+        1
+    );
+
+    // A strict version delete orders a replay even while no content is left.
+    let delete_at = |version| {
+        json!({"deletes":["a3"],
+        "conditions":{"a3":{"field":"version","op":"lt","value":version}}})
+    };
+    let replay = |version| {
+        json!({"upserts":[{"id":"a3","text":"green coat","version":version}],
+        "conditions":{"a3":{"field":"version","op":"lt","value":{"row":"version"}}}})
+    };
+    let deleted = (200, json!({"upserted":0,"deleted":1,"skipped":0}));
+    let applied = (200, json!({"upserted":1,"deleted":0,"skipped":0}));
+    assert_eq!(post(delete_at(5)).await, deleted);
+    let publication = super::hosts::publication(&config).await.1.publication_id;
+    assert_eq!(post(delete_at(5)).await, deleted);
+    for version in [3, 6] {
+        assert_eq!(
+            post(json!({"patches":[{"id":"a3","version":version}],
+            "conditions":{"a3":{"field":"version","op":"lt","value":{"row":"version"}}}}))
+            .await,
+            (
+                200,
+                json!({"upserted":0,"deleted":0,"patched":0,"skipped":1})
+            )
+        );
+    }
+    for version in [3, 5] {
+        assert_eq!(
+            post(replay(version)).await,
+            (200, json!({"upserted":0,"deleted":0,"skipped":1}))
+        );
+    }
+    assert_eq!(post(replay(6)).await, applied);
+    run_when_free(&config, &["writer", "restore", &publication]).await;
+    assert_eq!(post(replay(3)).await.1["skipped"], 1);
+    let copy = elsewhere(&config, "versioned", None);
+    copied(&config, &copy);
+    let markers = async |path: &Path| {
+        let config = fyrr_core::config::load(path).unwrap().config;
+        let head = fyrr_storage::optional_head(&config).await.unwrap().unwrap();
+        let dataset = fyrr_storage::pinned_with(&config, &head, None)
+            .await
+            .unwrap();
+        dataset
+            .count_rows(Some("root_id = 'a3' AND source_id != '_api'".into()))
+            .await
+            .unwrap()
+    };
+    assert_eq!(markers(&copy).await, 1);
+    assert_eq!(post(delete_at(4)).await.1["skipped"], 1);
+    let mut mixed = delete_at(7);
+    mixed["delete_where"] = json!({"field":"version","op":"eq","value":-1});
+    assert_eq!(
+        post(mixed).await,
+        (
+            200,
+            json!({"upserted":0,"deleted":1,"skipped":0,"delete_where_matched":0})
+        )
+    );
+    assert_eq!(post(replay(6)).await.1["skipped"], 1);
+    fyrr_core::clock::advance(Duration::from_secs(8 * 86400)).unwrap();
+    assert_eq!(post(replay(3)).await, applied);
+    success(&copy, &["writer", "maintain"]);
+    assert_eq!(markers(&copy).await, 0);
+
     // A condition is checked as a filter is, and names a change of its request.
     for (body, code) in [
         (
@@ -548,8 +636,7 @@ async fn identity_write_api_applies_a_change_only_when_its_condition_holds_on_st
         (403, json!({"error": "forbidden"}))
     );
 
-    // Conditional deletes alone on a namespace that holds nothing are answered
-    // at once, skipped.
+    // An equality check still skips a delete on an empty namespace.
     let empty = tokio::time::timeout(
         Duration::from_secs(60),
         writer.post(
@@ -567,6 +654,15 @@ async fn identity_write_api_applies_a_change_only_when_its_condition_holds_on_st
     assert_eq!(
         empty,
         (200, json!({"upserted": 0, "deleted": 0, "skipped": 1}))
+    );
+    // A delete may be the first event delivered by an out-of-order stream.
+    assert_eq!(
+        writer.post(ADMIN_KEY, "shop-empty", &delete_at(5)).await,
+        deleted
+    );
+    assert_eq!(
+        writer.post(ADMIN_KEY, "shop-empty", &replay(3)).await.1["skipped"],
+        1
     );
 }
 

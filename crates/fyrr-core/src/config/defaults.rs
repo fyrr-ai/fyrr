@@ -286,6 +286,7 @@ impl Default for WriterConfig {
             worker_memory_max_bytes: default_worker_memory_max_bytes(),
             threads: None,
             purge_window: default_purge_window(),
+            delete_version_retention: None,
             document_max_bytes: default_document_max_bytes(),
             commit: CommitConfig::default(),
             maintenance: MaintenanceConfig::default(),

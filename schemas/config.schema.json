@@ -1401,6 +1401,17 @@
           "description": "Deleted or revoked content leaves old versions and the mirror within it.",
           "default": "1d"
         },
+        "delete_version_retention": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How long an API delete conditioned on a strictly older version guards against late writes."
+        },
         "document_max_bytes": {
           "$ref": "#/$defs/ByteSize",
           "description": "Default per-document size limit; larger documents are quarantined.",

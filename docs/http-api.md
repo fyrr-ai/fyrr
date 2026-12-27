@@ -20,6 +20,7 @@
 | Know which key a route needs | [Routes](#routes) |
 | Search, filter and sort | [Search over HTTP](http-search.md) |
 | Add, change or delete documents | [Write documents over HTTP](http-write.md) |
+| Skip older upserts after a delete | [Versioned deletes](http-write.md#versioned-deletes-needs-v030). Only an upsert can recreate the document. Patches stay skipped. |
 | Know why a key gets `401` for a namespace | [Namespaces that do not exist](#namespaces-that-do-not-exist) |
 | Load a namespace before its first search | [Prewarm](#prewarm) |
 | See, list, freeze or delete namespaces | [Report](#namespace-report), [list](#listing-namespaces), [freeze](#freezing-a-namespace), [delete](#deleting-a-namespace) |

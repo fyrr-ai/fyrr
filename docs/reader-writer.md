@@ -238,6 +238,7 @@ no caller or group name.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
+| `delete_version_retention` | absent | How long to keep a [versioned delete](http-write.md#versioned-deletes-needs-v030) from the write API, for example `7d` (needs v0.3.0). |
 | `purge_window` | `1d` | How long old versions stay in use and in storage. Must exceed 1 hour. See [the purge window](#the-purge-window). |
 | `document_max_bytes` | `8MiB` | Larger documents are [quarantined](architecture.md#terms). See [document size](#document-size). |
 | `threads` | absent | At least 1: the CPU threads of each writer process. Absent, it uses every CPU. See [CPU threads](#cpu-threads). |

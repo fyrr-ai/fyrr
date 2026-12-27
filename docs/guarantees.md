@@ -65,6 +65,7 @@ fyrr publishes a request whole or refuses it whole.
 | A `delete_where` or `patch_where` that matches more than 10,000 documents is refused with `409 rejected`. The request changes nothing. | [test](../crates/fyrr/tests/dense_path/write_api/filters_and_conditions.rs "identity_write_api_refuses_a_filter_that_matches_too_many_documents_on_storage") |
 | Each filter reports how many documents it matched, also zero. The counts stay right after a lost reply, even if somebody changed the documents since. | [test 1](../crates/fyrr/tests/dense_path/write_api/filters_and_conditions.rs "identity_write_api_deletes_and_patches_the_documents_that_match_a_filter_on_storage"), [2](../crates/fyrr/tests/dense_path/write_api/lost_answers.rs "identity_write_api_counts_what_its_own_publication_applied_on_storage") |
 | A change with a condition applies only if the stored document meets the condition at that moment. Otherwise it is skipped, the rest of the request applies, and the answer is `200`. | [test 1](../crates/fyrr/tests/dense_path/write_api/filters_and_conditions.rs "identity_write_api_applies_a_change_only_when_its_condition_holds_on_storage"), [2](../crates/fyrr/tests/dense_path/write_api/lost_answers.rs "identity_write_api_counts_what_its_own_publication_applied_on_storage") |
+| A [versioned delete](http-write.md#versioned-deletes-needs-v030) and its version are published together. Until expiry, the same version or an older one cannot recreate the document through that condition. | [test 1](../crates/fyrr/tests/dense_path/write_api/filters_and_conditions.rs "identity_write_api_applies_a_change_only_when_its_condition_holds_on_storage"), [2](../crates/fyrr/tests/dense_path/write_api/lost_answers.rs "identity_write_api_killed_while_it_publishes_converges_when_repeated_on_storage") |
 | When many requests compete with the same condition, and the first change makes it false, exactly one applies. The others get `200` with `skipped`. | [test](../crates/fyrr/tests/dense_path/write_api/filters_and_conditions.rs "identity_write_api_lets_one_of_many_unpublished_requests_win_its_condition_on_storage") |
 | A request that was accepted but not published when the namespace is frozen is refused with `409 namespace_read_only`. Nothing of it stays, not even a data file. | [test](../crates/fyrr/tests/dense_path/write_api/namespace_lifecycle.rs "identity_write_api_freezes_a_namespace_and_refuses_what_it_had_not_published_on_storage") |
 | A request is refused with `409 namespace_changed` when the namespace was deleted and created again before the publication. Nothing of it reaches the new namespace. | [test](../crates/fyrr/tests/dense_path/write_api/namespace_lifecycle.rs "identity_write_api_writes_nothing_into_a_namespace_created_again_meanwhile_on_storage") |
@@ -75,8 +76,9 @@ publishes them, and the last one wins for an ID. Use a
 
 **Conditions:**
 
-- **A missing document** meets the condition of an upsert, which creates it. A patch or a
-  delete of it is skipped.
+- **A missing document** meets the condition of an upsert unless a versioned delete
+  still guards it. A patch is skipped. Only a versioned delete can record a new
+  version for a missing document.
 - **A condition is no lock.** Every request whose condition holds when it is applied
   succeeds. Only one succeeds if the change makes the condition false for the others. For
   example, the condition is that `owner` is `null`, and the change sets it.

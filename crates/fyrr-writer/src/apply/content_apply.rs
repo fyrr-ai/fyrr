@@ -330,10 +330,13 @@ pub(crate) async fn content(
         Err(reason) => return refuse(reason.as_str()).await,
     };
     // Evaluate filters once against the state left by earlier envelopes.
-    let documents = match with_filter_writes(config, dataset, envelope, payload, written).await? {
-        Ok(documents) => documents,
-        Err(reason) => return refuse(reason.as_str()).await,
-    };
+    // Judge expiry and record retries at one instant for the whole request.
+    let now = fyrr_core::clock::now().timestamp_millis();
+    let documents =
+        match with_filter_writes(config, dataset, envelope, payload, written, now).await? {
+            Ok(documents) => documents,
+            Err(reason) => return refuse(reason.as_str()).await,
+        };
     // The staged rows of each root, in their order: a replacement takes its
     // own rows without looking at the others'.
     let mut staged_rows: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
@@ -356,7 +359,20 @@ pub(crate) async fn content(
             (&*previous, readers)
         }
     };
-    let met = conditions_met(config, dataset, &envelope.source_id, &documents, previous).await?;
+    // A request with filters has already tested each condition before merging changes.
+    let met = if payload.filter_writes.is_none() {
+        conditions_met(
+            config,
+            dataset,
+            &envelope.source_id,
+            &documents,
+            previous,
+            now,
+        )
+        .await?
+    } else {
+        BTreeMap::new()
+    };
     let fixed_readers = config
         .sources
         .iter()
@@ -420,7 +436,7 @@ pub(crate) async fn content(
         {
             continue;
         }
-        if document.condition.is_some() {
+        if document.condition.is_some() && payload.filter_writes.is_none() {
             match met[&at] {
                 None => return refuse("document_invalid").await,
                 Some(false) => continue,
@@ -450,6 +466,9 @@ pub(crate) async fn content(
         if document.intent == DocumentIntent::Delete {
             acl_changed = true;
             next.delete(Some(envelope.sequence), sequence);
+            if api {
+                next.delete_version = recorded_delete(config, document, old, now);
+            }
             next.revision = document.source_revision.clone().or(next.revision);
             let key = (envelope.source_id.clone(), document.root_id.clone());
             replaced.remove(&key);
@@ -509,6 +528,7 @@ pub(crate) async fn content(
         next.deleted = false;
         next.content_purged = false;
         next.delete_sequence = None;
+        next.delete_version = None;
         if old.is_some_and(|s| s.content_purged)
             && fixed_readers.as_ref().is_none_or(|r| r.is_empty())
             && next
@@ -588,17 +608,75 @@ pub(crate) async fn content(
     Ok((changed, output, acl_changed))
 }
 
+/// The bound value of a strict version comparison. Keep integer precision,
+/// including unsigned values, and compare dates at the table's resolution.
+fn version_bound<'a>(
+    config: &Config,
+    condition: &'a fyrr_core::mcp::Filter,
+) -> Option<(&'a str, i128)> {
+    use fyrr_core::attributes::{AttributeValue, check_value};
+    use fyrr_core::mcp::{Filter, Op};
+    let Filter::Compare(test) = condition else {
+        return None;
+    };
+    if test.op != Op::Lt {
+        return None;
+    }
+    let kind = config.namespace.settings.attributes.get(&test.field)?;
+    let value = match check_value(*kind, &test.value).ok()? {
+        AttributeValue::Int(n) | AttributeValue::Datetime(n) => i128::from(n),
+        AttributeValue::Uint(n) => i128::from(n),
+        _ => return None,
+    };
+    Some((&test.field, value))
+}
+
+pub(crate) fn records_delete(config: &Config, condition: &fyrr_core::mcp::Filter) -> bool {
+    config
+        .writer
+        .delete_version_retention
+        .is_some_and(|ttl| ttl.as_millis() > 0)
+        && version_bound(config, condition).is_some()
+}
+
+fn recorded_delete(
+    config: &Config,
+    document: &EnvelopeDocument,
+    old: Option<&DocumentState>,
+    now: i64,
+) -> Option<Box<DeleteVersion>> {
+    let (field, value) = version_bound(config, document.condition.as_ref()?)?;
+    if let Some(record) = old.and_then(|state| state.delete_version.as_ref())
+        && record.expires_ms > now
+        && record.field == field
+        && record.value == value
+    {
+        // Retrying a delete does not restart its retention period.
+        return Some(record.clone());
+    }
+    let retention = config.writer.delete_version_retention?.as_millis();
+    if retention == 0 {
+        return None;
+    }
+    Some(Box::new(DeleteVersion {
+        field: field.to_owned(),
+        value,
+        expires_ms: now.saturating_add_unsigned(retention),
+    }))
+}
+
 /// Whether each stored document meets the condition of its change, by the
 /// position of the change in `documents`, tested against the documents as the
-/// envelopes before this one left them (`previous`): a document that is not
-/// there meets it for a replacement only. `None` when the condition does not
-/// hold for the namespace's schema. One scan tests a page of conditions.
+/// envelopes before this one left them (`previous`), including retained deletes.
+/// `None` when the condition does not hold for the namespace's schema.
+/// One scan tests a page of conditions.
 async fn conditions_met(
     config: &Config,
     dataset: &Dataset,
     source: &str,
     documents: &[EnvelopeDocument],
     previous: &BTreeMap<String, DocumentState>,
+    now: i64,
 ) -> Result<BTreeMap<usize, Option<bool>>> {
     let mut met = BTreeMap::new();
     let mut tests = Vec::new();
@@ -606,11 +684,27 @@ async fn conditions_met(
         let Some(condition) = &document.condition else {
             continue;
         };
-        let live = previous
-            .get(&document.root_id)
-            .is_some_and(|old| !old.deleted && !old.content_purged);
-        if !live {
-            met.insert(at, Some(document.intent == DocumentIntent::Replace));
+        let old = previous.get(&document.root_id);
+        if old.is_none_or(|old| old.deleted || old.content_purged) {
+            let delete = document.intent == DocumentIntent::Delete;
+            let record = old
+                .and_then(|state| state.delete_version.as_deref())
+                .filter(|record| record.expires_ms > now);
+            let applies = match record {
+                Some(record) => version_bound(config, condition).is_some_and(|(field, value)| {
+                    field == record.field
+                        && match document.intent {
+                            DocumentIntent::Replace => value > record.value,
+                            DocumentIntent::Delete => value >= record.value,
+                            DocumentIntent::Patch => false,
+                        }
+                }),
+                None => {
+                    document.intent == DocumentIntent::Replace
+                        || (delete && records_delete(config, condition))
+                }
+            };
+            met.insert(at, Some(applies));
             continue;
         }
         let Ok(test) = fyrr_reader::filter_sql(condition, &config.namespace.settings.attributes)
@@ -693,6 +787,7 @@ async fn with_filter_writes<'a>(
     envelope: &PreparedEnvelope,
     payload: &'a ContentPayload,
     written: &mut Written,
+    now: i64,
 ) -> Result<Result<std::borrow::Cow<'a, [EnvelopeDocument]>>> {
     let Some(writes) = &payload.filter_writes else {
         return Ok(Ok(std::borrow::Cow::Borrowed(&payload.documents)));
@@ -714,11 +809,12 @@ async fn with_filter_writes<'a>(
         &envelope.source_id,
         &payload.documents,
         &previous,
+        now,
     )
     .await?;
     let mut documents = Vec::with_capacity(payload.documents.len());
-    for (at, mut document) in payload.documents.iter().cloned().enumerate() {
-        if document.condition.take().is_some() {
+    for (at, document) in payload.documents.iter().cloned().enumerate() {
+        if document.condition.is_some() {
             match met[&at] {
                 None => return Ok(Err(WriterError::DocumentInvalid)),
                 Some(false) => {
@@ -758,6 +854,7 @@ async fn with_filter_writes<'a>(
                 None => documents.push(document(root, DocumentIntent::Delete, None)),
                 Some(&at) if documents[at].intent == DocumentIntent::Patch => {
                     documents[at].intent = DocumentIntent::Delete;
+                    documents[at].condition = None;
                     documents[at].patch = None;
                 }
                 Some(_) => {}
@@ -1275,7 +1372,7 @@ mod tests {
             .iter()
             .map(|root| (root.clone(), DocumentState::default()))
             .collect();
-        let shared = conditions_met(&config, &dataset, "s", &documents, &previous)
+        let shared = conditions_met(&config, &dataset, "s", &documents, &previous, 0)
             .await
             .unwrap();
         // Named again: `r001` is not 2, `r002` is.
@@ -1291,7 +1388,7 @@ mod tests {
                 .unwrap(),
         );
         documents.push(unknown);
-        let met = conditions_met(&config, &dataset, "s", &documents, &previous)
+        let met = conditions_met(&config, &dataset, "s", &documents, &previous, 0)
             .await
             .unwrap();
         for (at, root) in roots.iter().enumerate() {
@@ -1371,7 +1468,7 @@ mod tests {
             (change("gte", "0000-01-01T00:00:00Z"), Some(true)),
             (change("gt", "9999-12-31T23:59:59Z"), Some(false)),
         ] {
-            let met = conditions_met(&config, &dataset, "s", &[condition], &previous)
+            let met = conditions_met(&config, &dataset, "s", &[condition], &previous, 0)
                 .await
                 .unwrap();
             assert_eq!(met[&0], answer);
