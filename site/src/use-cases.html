@@ -8,61 +8,77 @@
 <meta property="og:description" content="One search over all your company's apps, for people and AI agents.">
 <style>
 /*BASE*/
-  /* ===== what fyrr does: a picture, a name, one sentence ===== */
-  .cases { padding-block: 108px 180px; }
-  .cases h1 span { text-wrap: balance; }
-  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(310px, 100%), 1fr)); gap: 20px; margin-top: 44px; }
+  /* ===== use cases and links to the rest of the page ===== */
+  html { scroll-padding-top: calc(var(--header) + env(safe-area-inset-top, 0px) + 32px); }
+  .screen { min-height: 0; }
+  .screen > h2 { text-wrap: balance; }
+  .screen > h2 span { margin-top: 6px; font-size: .64em; letter-spacing: -.02em; color: #b9b9bd; }
+  .cases { padding-block: calc(var(--header) + 36px) 140px; }
+  .intro { display: grid; grid-template-columns: 56% 44%; align-items: end; }
+  .intro h1 { font-size: min(4.4vw, 62px); text-wrap: balance; font-weight: 600; line-height: 1.08; letter-spacing: -.04em; }
+  .intro h1 small { display: block; margin-bottom: 14px; font-size: 15px; line-height: 20px; letter-spacing: .1em; text-transform: uppercase; color: var(--yellow); }
+  .intro h1 span { display: block; color: #a9a9b0; }
+  .intro img { grid-area: 1 / 2 / 3; align-self: center; width: 100%; height: auto; }
+  .intro nav { align-self: start; display: flex; flex-wrap: wrap; gap: 0 28px; margin-top: 14px; }
+  .intro a { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; font-size: 18px; }
+  .intro a::after, .cards h2::after, .when a::after { content: ''; flex: none; width: 22px; height: 18px; background: center / contain no-repeat url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 11 9'%3E%3Cpath fill='%23ffea5d' d='M0 4h9V3H8V2H7V1H6V0h2v1h1v1h1v1h1v3h-1v1H9v1H8v1H6V8h1V7h1V6h1V5H0z'/%3E%3C/svg%3E"); }
+  .intro a::after { width: 14px; height: 12px; transform: rotate(90deg); }
+  .intro a:is(:hover, :focus-visible), .cards a:is(:hover, :focus-visible) h2 { color: var(--yellow); }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(310px, 100%), 1fr)); gap: 16px; margin-top: 32px; }
   .cards li { container-type: inline-size; }
-  .cards a { display: block; height: 100%; padding: 26px 28px 24px; background: #19191c; }
-  .cards a:hover { background: #26262b; }
-  .cards h2 { display: flex; align-items: center; justify-content: space-between; margin-top: 18px; font-size: 25px; line-height: 32px; font-weight: 600; letter-spacing: -.025em; }
-  .cards h2::after { content: ''; flex: none; width: 10px; height: 10px; margin-right: 4px; border: solid var(--yellow); border-width: 3px 3px 0 0; transform: rotate(45deg); }
-  .cards p { margin-top: 4px; font-size: 18px; line-height: 25px; color: #b9b9bd; text-wrap: pretty; }
-  .scene { display: flex; align-items: center; gap: 5px; height: 48px; font-size: 18px; line-height: 24px; font-weight: 600; letter-spacing: -.02em; white-space: nowrap; }
-  .scene > img:not(.face) { width: 28px; height: 28px; }
+  .cards a { display: block; height: 100%; padding: 22px 26px 26px; background: #141416; border: 1px solid #2c2c30; }
+  .cards a:is(:hover, :focus-visible) { background: #1d1d21; border-color: #595960; }
+  .cards h2 { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 16px; font-size: clamp(18px, 6.2cqi, 25px); line-height: 1.2; font-weight: 600; letter-spacing: -.025em; }
+  .cards p { margin-top: 8px; font-size: 18px; line-height: 1.4; color: #b9b9bd; text-wrap: pretty; }
+  .scene { display: flex; align-items: center; gap: 8px; height: 48px; font-size: 17px; line-height: 24px; font-weight: 600; letter-spacing: -.02em; white-space: nowrap; }
+  .scene > img:not(.face) { width: 24px; height: 24px; }
   .scene .face + .face + .face { display: none; }
-  .scene > span { padding: 8px 16px 9px; background: var(--yellow); color: #000; }
-  .scene > .field { flex: 1; display: flex; justify-content: space-between; background: #fff; }
-  .field small { font-size: 16px; font-weight: 500; color: #5c5c61; }
+  .scene > span { position: relative; margin-left: 6px; padding: 6px 12px 7px; background: var(--yellow); color: #000; }
+  .scene > span::before { content: ''; position: absolute; top: 16px; left: -6px; width: 6px; height: 6px; background: var(--yellow); }
+  .scene code { padding-left: 6px; font: 15px/1.4 ui-monospace, monospace; }
+  .scene code b { color: var(--yellow); }
   .to { position: relative; flex: none; height: 2px; margin-right: 8px; background: #8c8c91; }
   .to::after { content: ''; position: absolute; right: -8px; top: -6px; border: solid transparent; border-width: 7px 0 7px 10px; border-left-color: #8c8c91; }
-  .scene .to { width: 14px; }
-  @container (min-width: 320px) { .scene { gap: 10px; } .scene .to { width: 18px; } }
-  @container (min-width: 406px) { .scene { gap: 14px; } .scene > img:not(.face) { width: 30px; height: 30px; } .scene .to { width: 26px; } .scene .face + .face + .face { display: block; } }
+  .scene .to { width: 12px; }
+  @container (min-width: 350px) { .scene { gap: 12px; } .scene .to { width: 20px; } }
+  @container (min-width: 400px) { .scene > img:not(.face) { width: 26px; height: 26px; } .scene .face + .face + .face { display: block; } }
 
   /* ===== a row is one example: the question, what fyrr finds, what the AI makes of it ===== */
   .examples { padding-block: 88px 72px; background: #1c34c8; }
   .examples > h2 span { color: #c3ccff; }
-  .asked { display: grid; gap: 12px; margin-top: 36px; }
+  .asked { --portrait-gap: 20px; --inset: 10px; display: grid; gap: 12px; margin-top: 36px; }
   .asked li { display: grid; grid-template-columns: minmax(0, 45fr) 26px minmax(0, 32fr) 26px minmax(0, 41fr); gap: 10px; }
   .asked .heads { margin-bottom: -4px; font-size: 18px; line-height: 24px; }
-  .heads :nth-child(2) { grid-column: 3; } .heads :nth-child(3) { grid-column: 5; }
-  .asked .to { align-self: center; background: #fff; }
-  .asked .to::after { border-left-color: #fff; }
-  .q { display: flex; min-height: 96px; background: #000; }   /* the faces have yellow in them, so they stand on black */
-  .q .face { margin: auto 20px; }
-  .q p { display: flex; flex-direction: column; justify-content: center; flex: 1; padding: 10px 22px 12px; background: var(--yellow); color: #000; font-size: 23px; line-height: 27px; font-weight: 600; letter-spacing: -.025em; text-wrap: balance; }
-  .q small { font-size: 17px; line-height: 23px; font-weight: 500; letter-spacing: -.01em; }
-  .docs { display: flex; flex-direction: column; justify-content: center; gap: 8px; padding: 10px 22px; background: #000; font-size: 18px; line-height: 24px; }
+  .heads :first-child { padding-left: calc(48px + 2 * var(--portrait-gap)); }
+  .heads :nth-child(2) { grid-column: 3; padding-left: var(--inset); }
+  .heads :nth-child(3) { grid-column: 5; padding-left: var(--inset); }
+  .asked li:not(.heads) { background: #080f41; }
+  .asked .to { align-self: center; background: #93a4ff; }
+  .asked .to::after { border-left-color: #93a4ff; }
+  .q { display: flex; min-height: 96px; }
+  .q .face { margin: auto var(--portrait-gap); }
+  .q p { display: flex; flex-direction: column; justify-content: center; flex: 1; padding: 12px 0 14px; color: var(--yellow); font-size: 23px; line-height: 27px; font-weight: 600; letter-spacing: -.025em; text-wrap: balance; }
+  .q small { color: #c3ccff; font-size: 17px; line-height: 23px; font-weight: 500; letter-spacing: -.01em; }
+  .docs { display: flex; flex-direction: column; justify-content: center; gap: 8px; padding: 10px var(--inset); font-size: 18px; line-height: 24px; }
   .docs span { display: flex; align-items: center; gap: 14px; }
   .docs img { width: 22px; height: 22px; }
-  .a { display: flex; flex-direction: column; justify-content: center; padding: 10px 24px; background: #fff; color: #000; font-size: 19px; line-height: 25px; font-weight: 600; letter-spacing: -.015em; text-wrap: pretty; }
+  .a { display: flex; flex-direction: column; justify-content: center; padding: 12px 24px 12px var(--inset); font-size: 19px; line-height: 25px; font-weight: 600; letter-spacing: -.015em; text-wrap: pretty; }
   .screen > .more { margin-top: 28px; font-size: 19px; line-height: 1.45; color: #b9b9bd; text-wrap: pretty; }
   .examples > .more { color: #fff; }
   .more a { color: #fff; text-decoration: underline; text-underline-offset: 4px; }
 
   /* ===== teams and industries: who searches what ===== */
-  .teams { padding-block: 200px; }
-  .boxes { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(250px, 100%), 1fr)); gap: 16px; margin-top: 44px; }
-  .boxes li { padding: 20px 22px 22px; background: #19191c; }
+  .teams { padding-block: 148px; }
+  .boxes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 64px; margin-top: 36px; }
+  .teams li { display: grid; grid-template: "name apps" "text text" / 1fr auto; align-items: center; padding: 18px 0 20px; border-top: 1px solid #38383c; }
   .boxes h3 { font-size: 22px; line-height: 28px; font-weight: 600; letter-spacing: -.025em; }
   .boxes p { margin-top: 2px; font-size: 17px; line-height: 23px; color: #b9b9bd; text-wrap: pretty; }
-  .teams p { margin-top: 4px; font-size: 18px; line-height: 24px; color: var(--yellow); }
-  .from { display: flex; gap: 12px; margin-bottom: 14px; }
+  .teams .boxes p { grid-area: text; margin-top: 4px; font-size: 18px; line-height: 24px; color: var(--yellow); }
+  .from { grid-area: apps; display: flex; gap: 12px; }
   .from img { width: 24px; height: 24px; }
-  .fields { padding-block: 200px 110px; }
-  .fields .boxes { grid-template-columns: repeat(auto-fill, minmax(min(310px, 100%), 1fr)); }
-  .fields li { display: flex; align-items: center; gap: 20px; }
+  .fields { padding-block: 148px 100px; }
+  .fields .boxes { grid-template-columns: repeat(auto-fit, minmax(min(310px, 100%), 1fr)); gap: 16px; }
+  .fields li { display: flex; align-items: center; gap: 20px; padding: 20px 22px 22px; background: #141416; }
 
   /* ===== when it is the right tool ===== */
   .when { padding-block: 92px 84px; background: #cd261c; }
@@ -70,29 +86,49 @@
   .when a { position: relative; display: grid; grid-template-columns: minmax(0, 9fr) minmax(0, 11fr); gap: 2px 32px; align-items: baseline; margin-inline: -20px; padding: 17px 56px 17px 20px; background: linear-gradient(#a51a12 0 0) 50% 0 / calc(100% - 40px) 2px no-repeat; font-size: 19px; line-height: 27px; text-wrap: pretty; outline-offset: -2px; }
   .when a:hover { background-color: #a51a12; }
   .when b { font-size: 25px; line-height: 32px; font-weight: 600; letter-spacing: -.025em; }
-  .when a::after { content: ''; position: absolute; right: 26px; top: calc(50% - 5px); width: 10px; height: 10px; border: solid var(--yellow); border-width: 3px 3px 0 0; transform: rotate(45deg); }
+  .when a::after { position: absolute; right: 20px; top: calc(50% - 9px); }
 
   @media (max-width: 1240px), (max-height: 800px) {
-    .cases { padding-block: 84px 150px; } .cards { gap: 16px; margin-top: 28px; } .cards a { padding: 18px 22px 18px; } .cards h2 { margin-top: 10px; font-size: 22px; line-height: 28px; } .cards p { font-size: 16px; line-height: 22px; }
+    .cases { padding-block: calc(var(--header) + 26px) 118px; } .cards { gap: 14px; margin-top: 24px; } .cards a { padding: 18px 22px 18px; } .cards h2 { margin-top: 10px; font-size: clamp(18px, 6.2cqi, 22px); } .cards p { font-size: 16px; line-height: 22px; }
     .examples { padding-block: 72px 56px; } .asked { gap: 10px; margin-top: 24px; } .q { min-height: 80px; } .q p { font-size: 20px; line-height: 24px; } .q small { font-size: 15px; line-height: 20px; } .docs { gap: 4px; font-size: 17px; } .a { font-size: 17px; line-height: 23px; } .screen > .more { margin-top: 20px; font-size: 17px; }
-    .teams { padding-block: 180px; } .boxes { gap: 12px; margin-top: 32px; } .boxes li { padding: 16px 18px 18px; } .from { margin-bottom: 10px; } .boxes h3 { font-size: 20px; line-height: 26px; } .boxes p { font-size: 16px; line-height: 21px; } .teams p { font-size: 17px; line-height: 23px; } .fields { padding-block: 180px 80px; }
+    .intro nav { gap: 0 20px; } .intro a { font-size: 16px; }
+    .boxes { column-gap: 40px; margin-top: 32px; } .teams li { padding-block: 14px; } .fields li { padding: 16px 18px 18px; } .boxes h3 { font-size: 20px; line-height: 26px; } .boxes p { font-size: 16px; line-height: 21px; } .teams .boxes p { font-size: 17px; line-height: 23px; }
     .when { padding-block: 72px 60px; } .when ul { margin-top: 24px; } .when a { padding-block: 13px; font-size: 17px; line-height: 24px; } .when b { font-size: 22px; line-height: 29px; }
   }
-  @media (max-width: 1240px) { .q .face { margin-inline: 14px; } .q p { padding-inline: 16px; font-size: 19px; line-height: 23px; } .docs { padding-inline: 16px; font-size: 16px; } .docs span { gap: 10px; } .docs img { width: 20px; height: 20px; } .a { padding-inline: 16px; } }
+  @media (max-width: 1240px) { .asked { --portrait-gap: 14px; --inset: 4px; } .q p { font-size: 19px; line-height: 23px; } .docs { font-size: 16px; } .docs span { gap: 10px; } .docs img { width: 20px; height: 20px; } .a { padding-right: 16px; } }
   @media (max-width: 980px) {   /* each example from top to bottom, with a name on every part */
     .asked { grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr)); gap: 16px; } .asked li { display: flex; flex-direction: column; gap: 0; } .asked .heads, .asked .to { display: none; }
-    .q { min-height: 76px; } .docs { padding: 12px 16px 14px; } .a { flex: 1; justify-content: start; padding-block: 12px 14px; }
-    .docs::before, .a::before { margin-bottom: 2px; font-size: 14px; line-height: 18px; font-weight: 500; letter-spacing: -.01em; } .docs::before { content: 'fyrr finds'; color: #b9b9bd; } .a::before { content: 'The AI answers'; color: #5c5c61; }
+    .q { min-height: 76px; padding-right: 16px; }
+    .docs, .a { margin-inline: 16px; padding: 10px 0 14px; border-top: 1px solid #323e79; }
+    .docs::before, .a::before { margin-bottom: 2px; font-size: 14px; line-height: 18px; font-weight: 500; color: #c3ccff; letter-spacing: -.01em; } .docs::before { content: 'fyrr finds'; } .a::before { content: 'The AI answers'; }
   }
   @media (max-width: 860px) {
-    .cases { padding-block: 84px 130px; } .cards { gap: 10px; margin-top: 22px; } .cards a { padding: 14px 18px 16px; } .cards h2 { margin-top: 8px; font-size: 20px; line-height: 26px; }
+    .cases { padding-block: calc(var(--header) + 24px) 100px; }
+    .intro nav { grid-column: 1 / -1; margin-top: 8px; }
+    .intro img { grid-row: 1; } .intro h1 { align-self: center; }
+    .intro h1 small { font-size: 13px; margin-bottom: 8px; }
+    .cards { gap: 12px; margin-top: 16px; } .cards a { padding: 14px 18px 16px; } .cards h2 { margin-top: 8px; }
     .examples { padding-block: 60px 44px; } .asked { margin-top: 20px; }
-    .teams { padding-block: 160px 170px; } .boxes { gap: 8px; margin-top: 22px; } .boxes h3 { font-size: 18px; line-height: 24px; }
-    .fields { padding-block: 170px 80px; } .fields li { gap: 16px; padding-block: 14px 16px; }
+    .screen > h2 { font-size: clamp(26px, 6.8vw, 36px); }
+    .screen > h2 span { font-size: 20px; line-height: 1.25; }
+    .teams { padding-block: 104px; } .boxes { column-gap: 24px; margin-top: 22px; } .boxes h3 { font-size: 19px; line-height: 24px; }
+    .from { gap: 10px; } .from img { width: 20px; height: 20px; }
+    .fields { padding-block: 104px 64px; } .fields .boxes { gap: 8px; } .fields li { gap: 16px; padding-block: 14px 16px; }
     .when { padding-block: 56px 48px; } .when ul { margin-top: 18px; } .when a { grid-template-columns: minmax(0, 1fr); padding: 14px 52px 14px 20px; font-size: 16px; line-height: 22px; } .when b { font-size: 19px; line-height: 25px; }
   }
-  @media (max-width: 520px) {   /* a team: its name and its apps in one line */
-    .teams li { display: grid; grid-template: 'name apps' 'text text' / 1fr auto; padding-block: 13px 15px; } .teams p { grid-area: text; } .from { grid-area: apps; align-items: center; gap: 10px; margin: 0; } .from img { width: 20px; height: 20px; }
+  @media (max-width: 680px) {
+    .intro { display: block; }
+    .intro h1 { font-size: min(8.3vw, 42px); }
+    .intro img { width: min(100%, 400px); margin: 14px auto 0; }
+    .intro nav { justify-content: space-between; gap: 0 8px; }
+    .intro a { font-size: clamp(14px, 4vw, 17px); gap: 4px; }
+    .cards { margin-top: 8px; }
+    .teams .boxes { grid-template-columns: minmax(0, 1fr); }
+  }
+  @media (max-width: 389px) {
+    .intro a::after { display: none; }
+    .intro a { color: var(--yellow); }
+    .scene { gap: 6px; } .scene code { padding-left: 0; font-size: 14px; }
   }
 </style>
 </head>
@@ -101,19 +137,28 @@
 <main>
 <section class="screen cases">
   <canvas class="bottom" data-seed="12" aria-hidden="true"></canvas>
-  <h1>Use cases <span>One search over all your apps, for people and AI agents.</span></h1>
+  <div class="intro">
+    <h1><small>Use cases</small> One search. All your apps. <span>For people and AI agents.</span></h1>
+    <img class="face" src="/art/harbour.png" width="288" height="112" alt="">
+    <nav aria-label="On this page">
+      <a href="#examples">Examples</a>
+      <a href="#teams">Teams</a>
+      <a href="#when">Why fyrr</a>
+      <a href="#industries">Industries</a>
+    </nav>
+  </div>
   <ul class="cards">
-    <li><a href="/docs/connectors"><div class="scene" aria-hidden="true"><img class="face" src="/art/icons/search.png" width="48" height="48" alt=""><i class="to"></i><img src="/art/logos/slack.svg" alt=""><img src="/art/logos/jira.svg" alt=""><img src="/art/logos/google-drive.svg" alt=""><img src="/art/logos/notion.svg" alt="">+53</div><h2>Search the whole company</h2><p>Ask once in your AI app, not one by one in Slack, Jira, Google Drive and the wiki.</p></a></li>
+    <li><a href="/docs/connectors"><div class="scene" aria-hidden="true"><img class="face" src="/art/icons/search.png" width="48" height="48" alt=""><i class="to"></i><img src="/art/logos/slack.svg" alt=""><img src="/art/logos/jira.svg" alt=""><img src="/art/logos/google-drive.svg" alt=""><img src="/art/logos/notion.svg" alt="">+53</div><h2>Search the whole company</h2><p>Ask your AI app one question across Slack, Jira, Google Drive and your wiki.</p></a></li>
     <li><a href="/docs/connect"><div class="scene" aria-hidden="true"><img class="face" src="/art/agent.png" width="48" height="48" alt=""><i class="to"></i><img src="/art/logos/github.svg" alt=""><img src="/art/logos/jira.svg" alt=""><img src="/art/logos/slack.svg" alt=""><img src="/art/logos/confluence.svg" alt=""></div><h2>Give coding agents context</h2><p>Claude Code, Codex and Cursor read the ticket, the decision and the last fix before they change your code.</p></a></li>
     <li><a href="/docs/software-factory"><div class="scene" aria-hidden="true"><img src="/art/logos/jira.svg" alt=""><i class="to"></i><img class="face" src="/art/agent.png" width="48" height="48" alt=""><img class="face" src="/art/agent.png" width="48" height="48" alt=""><img class="face" src="/art/agent.png" width="48" height="48" alt=""><i class="to"></i><img src="/art/logos/github.svg" alt=""></div><h2>Run a software factory</h2><p>Your agents turn tickets into pull requests on their own. What they would ask a colleague, they ask fyrr.</p></a></li>
     <li><a href="/docs/team-chat"><div class="scene" aria-hidden="true"><img class="face" src="/art/sam.png" width="48" height="48" alt=""><span>When is payday?</span></div><h2>Chat with your documents</h2><p>Put a chat app such as Open WebUI on top. With company login, everyone finds only what they may open.</p></a></li>
-    <li><a href="/docs/http-api"><div class="scene" aria-hidden="true"><span class="field">invoices from May <small>12 found</small></span></div><h2>Add search to your own app</h2><p>Send your documents to the HTTP API and search them by words and by meaning. No database to run.</p></a></li>
+    <li><a href="/docs/http-api"><div class="scene" aria-hidden="true"><img class="face" src="/art/icons/software.png" width="48" height="48" alt=""><code>{"query":<b>"invoices"</b>}</code></div><h2>Add search to your app</h2><p>Send your documents to the HTTP API and search them by words and by meaning. No database to run.</p></a></li>
     <li><a href="/docs/network"><div class="scene" aria-hidden="true"><img src="/art/logos/google-drive.svg" alt=""><img src="/art/logos/confluence.svg" alt=""><img src="/art/logos/slack.svg" alt=""><i class="to"></i><img class="face" src="/art/icons/house.png" width="48" height="48" alt=""></div><h2>Keep documents in-house</h2><p>fyrr runs on your own servers. With local AI models, no document ever leaves them.</p></a></li>
   </ul>
 </section>
 
 <section class="screen examples">
-  <h2>Ask a question. <span>fyrr finds the documents, your AI writes the answer.</span></h2>
+  <h2 id="examples">Example questions <span>fyrr finds the documents. Your AI writes the answer.</span></h2>
   <ul class="asked">
     <li class="heads"><span>Question</span><span>fyrr finds</span><span>The AI answers</span></li>
     <li><div class="q"><img class="face" src="/art/leo.png" width="48" height="48" alt=""><p><small>Sales</small>What did we promise Northwind?</p></div><i class="to"></i><div class="docs"><span><img src="/art/logos/gmail.svg" alt="Gmail">Re: Contract renewal</span><span><img src="/art/logos/salesforce.svg" alt="Salesforce">Northwind, 300 seats</span></div><i class="to"></i><p class="a">An export to Excel by 1 March. They sign as soon as it works.</p></li>
@@ -123,12 +168,12 @@
     <li><div class="q"><img class="face" src="/art/grace.png" width="48" height="48" alt=""><p><small>Finance</small>Can we still cancel the office lease?</p></div><i class="to"></i><div class="docs"><span><img src="/art/logos/google-drive.svg" alt="Google Drive">Office lease.pdf</span><span><img src="/art/logos/gmail.svg" alt="Gmail">Re: Office lease</span></div><i class="to"></i><p class="a">Yes, until 31 December. After that it runs for two more years.</p></li>
     <li><div class="q"><img class="face" src="/art/sam.png" width="48" height="48" alt=""><p><small>New colleague</small>How do I take a day off?</p></div><i class="to"></i><div class="docs"><span><img src="/art/logos/notion.svg" alt="Notion">Days off</span><span><img src="/art/logos/slack.svg" alt="Slack">Friday off?</span></div><i class="to"></i><p class="a">Tell your team two weeks ahead and put it in the calendar.</p></li>
   </ul>
-  <p class="more">Results link to the originals. Ask from <a href="/docs/connect#claude-code">Claude&nbsp;Code</a>, <a href="/docs/connect#codex">Codex</a>, <a href="/docs/connect#cursor">Cursor</a>, <a href="/docs/connect#vs-code">VS&nbsp;Code</a>, <a href="/docs/connect#claude-desktop">Claude&nbsp;Desktop</a>, <a href="/docs/team-chat">Open&nbsp;WebUI</a>, <a href="/docs/cli">a&nbsp;terminal</a> or <a href="/docs/http-api">your&nbsp;own&nbsp;app</a>.</p>
+  <p class="more">In your app, results link to the originals. Ask from <a href="/docs/connect#claude-code">Claude&nbsp;Code</a>, <a href="/docs/connect#codex">Codex</a>, <a href="/docs/connect#cursor">Cursor</a>, <a href="/docs/connect#vs-code">VS&nbsp;Code</a>, <a href="/docs/connect#claude-desktop">Claude&nbsp;Desktop</a>, <a href="/docs/team-chat">Open&nbsp;WebUI</a>, <a href="/docs/cli">a&nbsp;terminal</a> or <a href="/docs/http-api">your&nbsp;own&nbsp;app</a>.</p>
 </section>
 
 <section class="screen teams">
   <canvas class="top" data-seed="29" aria-hidden="true"></canvas><canvas class="bottom" data-seed="77" data-ink="red" aria-hidden="true"></canvas>
-  <h2>What each team asks. <span>Everyone finds only what they may open.</span></h2>
+  <h2 id="teams">What each team asks. <span>Everyone finds only what they may open.</span></h2>
   <ul class="boxes">
     <li><div class="from"><img src="/art/logos/github.svg" alt="GitHub"><img src="/art/logos/jira.svg" alt="Jira"><img src="/art/logos/confluence.svg" alt="Confluence"><img src="/art/logos/slack.svg" alt="Slack"></div><h3>Engineering</h3><p>Why do we run two payment services?</p></li>
     <li><div class="from"><img src="/art/logos/zendesk.svg" alt="Zendesk"><img src="/art/logos/intercom.svg" alt="Intercom"><img src="/art/logos/jira.svg" alt="Jira"></div><h3>Support</h3><p>What do we tell customers about refunds?</p></li>
@@ -147,7 +192,7 @@
 </section>
 
 <section class="screen when">
-  <h2>Use fyrr when&hellip;</h2>
+  <h2 id="when">Use fyrr when&hellip;</h2>
   <ul>
     <li><a href="/docs/connect"><b>Your AI should know your company</b><span>fyrr keeps an index of your apps. Your AI can search it before it answers.</span></a></li>
     <li><a href="/docs/connectors/access"><b>Not everyone may read everything</b><span>fyrr can copy the permissions of your apps. You set what each agent may read.</span></a></li>
@@ -162,7 +207,7 @@
 
 <section class="screen fields">
   <canvas class="top" data-seed="23" data-ink="red" aria-hidden="true"></canvas>
-  <h2>What each industry searches. <span>Documents can stay on your own servers.</span></h2>
+  <h2 id="industries">What each industry searches. <span>Documents can stay on your own servers.</span></h2>
   <ul class="boxes">
     <li><img class="face" src="/art/icons/software.png" width="48" height="48" alt=""><div><h3>Software</h3><p>Tickets, pull requests, docs and customer questions.</p></div></li>
     <li><img class="face" src="/art/icons/bank.png" width="48" height="48" alt=""><div><h3>Banking</h3><p>Policies, contracts and audit reports.</p></div></li>
