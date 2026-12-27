@@ -564,7 +564,13 @@ class GitHub(Connector[Settings, Scope]):
                 # Immutable content. Only a change of locator or rendering needs a refresh.
                 stamp = hashlib.sha256(
                     json.dumps(
-                        [render.FORMAT, repo.name, item.branch, key, limits.document_max_bytes]
+                        [
+                            render.COMMIT_FORMAT,
+                            repo.name,
+                            item.branch,
+                            key,
+                            limits.document_max_bytes,
+                        ]
                     ).encode()
                 ).hexdigest()
                 known = self._lookup(root)

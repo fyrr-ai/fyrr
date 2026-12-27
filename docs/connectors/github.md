@@ -110,7 +110,12 @@ For history alone, turn off `issues`, `pull_requests`, `prose` and `code`.
   Each pass starts at the same branch head as the files and takes commits in
   [GitHub's list order](https://docs.github.com/en/rest/commits/commits#list-commits).
   A merge counts once. Commits from merged branches count too.
-- Each `github-commit` document contains the full SHA, the message and paths
+- For keyword search, use the first 12 characters of the SHA. The default
+  [analyzer](../tuning.md#the-analyzer-of-the-text) drops the full 40-character
+  SHA. To search for it, set `max_token_length` to at least 41 in
+  `[namespace.analyzer]` when creating the namespace. You can
+  also [fetch](../mcp-tools.md#fetch) the commit by its exact permalink as `uri`.
+- Each `github-commit` document contains the full and short SHA, the message and paths
   from the first page of [changes GitHub reports](https://docs.github.com/en/rest/commits/commits#get-a-commit),
   up to 100 files. A rename includes both paths. More files add
   `[Changed paths truncated]`. Paths include all file types, even with `code`
@@ -128,18 +133,18 @@ For history alone, turn off `issues`, `pull_requests`, `prose` and `code`.
 
 ## Documents
 
-| | Issue or pull request | File |
-| --- | --- | --- |
-| ID | `github:repo:<repository>:issue:<id>:<number>`, with `pr` for a pull request | `github:repo:<repository>:file:` and hashes of the branch and the path |
-| Text | Title, description, comments, reviews and comments on lines, from the oldest | The file. Markdown is split at its headings |
-| `source_type` | `github-issue` or `github-pr` | `github-file` |
-| `title` | The title | The path |
-| `project` | `<owner>/<repository>` | `<owner>/<repository>` |
-| `author` | Who opened it | Who made the last commit to the file |
-| `status` | `open`, `closed` or `merged` | Not set |
-| `labels` | Its labels | Not set |
-| `created_at` | When it was opened | Not set |
-| `updated_at` | When it or a comment last changed | When the last commit was made |
+| | Issue or pull request | File | Commit (needs v0.3.0) |
+| --- | --- | --- | --- |
+| ID | `github:repo:<repository>:issue:<id>:<number>`, with `pr` for a pull request | `github:repo:<repository>:file:` and hashes of the branch and the path | `github:repo:<repository>:commit:<SHA>` |
+| Text | Title, description, comments, reviews and comments on lines, from the oldest | The file. Markdown is split at its headings | Full SHA, 12-character SHA, message and changed paths |
+| `source_type` | `github-issue` or `github-pr` | `github-file` | `github-commit` |
+| `title` | The title | The path | First message line or full SHA |
+| `project` | `<owner>/<repository>` | `<owner>/<repository>` | `<owner>/<repository>` |
+| `author` | Who opened it | Who made the last commit to the file | Not set |
+| `status` | `open`, `closed` or `merged` | Not set | Not set |
+| `labels` | Its labels | Not set | Not set |
+| `created_at` | When it was opened | Not set | Not set |
+| `updated_at` | When it or a comment last changed | When the last commit was made | Not set |
 
 **[Search filters](../mcp-tools.md#shared-connector-attributes-needs-v030) (needs v0.3.0).** Filter by any assigned login (`assignee`) and by `type` (the issue type,
 `issue` if unset, or `pull request`). GitHub has no standard priority on these records.

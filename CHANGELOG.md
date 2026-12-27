@@ -45,7 +45,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - The [web connector](docs/connectors/web.md#follow-a-sitemap) can find new pages from a sitemap and respects `robots.txt` for both sitemaps and explicit paths.
 - [GitLab issues and merge requests](docs/connectors/gitlab.md#issues-and-merge-requests) can include searchable comments and replies with links back to GitLab when you set `comments = true`.
 - [Confluence Cloud](docs/connectors/confluence.md#footer-comments-needs-v030) can index footer comments and replies with their page.
-- Search [GitHub commit history](docs/connectors/github.md#commit-history-needs-v030) by SHA, message or changed path, including removed and renamed files (needs v0.3.0).
+- Search [GitHub commit history](docs/connectors/github.md#commit-history-needs-v030) by 12-character SHA, message or changed path, including removed and renamed files (needs v0.3.0). For a full 40-character SHA, use `max_token_length >= 41` or fetch by commit permalink.
 - The [GitHub connector](docs/connectors/github.md#choose-repositories-needs-v030) can follow names, patterns or a whole installation with exclusions and use each repository’s default branch.
 - Search [GitHub](docs/connectors/github.md#documents) and [GitLab](docs/connectors/gitlab.md#documents) files by path. The first content sync after upgrade downloads and publishes each repository file once more. With GitLab `permissions = "sync"`, sync content before permissions to restore access.
 - [GitLab repository files](docs/connectors/gitlab.md#repository-files-needs-v030) can be searched by heading, with source code available on request.

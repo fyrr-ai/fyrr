@@ -24,6 +24,8 @@ from .tree import FileRef
 FORMAT = "1"
 #: How a file becomes sections; a new value republishes every file once.
 FILE_FORMAT = "3"
+#: Include the short SHA as a separate term for the default analyzer.
+COMMIT_FORMAT = "2"
 #: The files split at their Markdown headings; any other file is one section.
 MARKDOWN = {".md", ".markdown"}
 
@@ -337,7 +339,7 @@ def commit(
     truncated: bool,
     limit: int,
 ) -> Rendered:
-    body = "\n".join([key, message, *paths])
+    body = "\n".join([key, key[:12], message, *paths])
     if truncated:
         body += "\n[Changed paths truncated]"
     metadata = Metadata(

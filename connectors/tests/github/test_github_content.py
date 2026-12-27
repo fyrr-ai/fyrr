@@ -1038,6 +1038,7 @@ def test_branch_history_shares_the_file_head_and_bounds_changes(github, index):
     assert doc["metadata"]["source_type"] == "github-commit"
     assert doc["metadata"]["source_uri"] == f"https://github.com/synthetic/repo-1/commit/{head}"
     body = doc["sections"][0]["text"]
+    assert head[:12] in body.split()
     for part in (
         head,
         "Sloučení 東京\n\nWhy it vanished.",
