@@ -378,6 +378,7 @@ mod tests {
             }),
             content: None,
             attributes: None,
+            snippet: None,
             lexical_score: None,
             distance: None,
         }

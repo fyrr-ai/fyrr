@@ -168,6 +168,8 @@ class ReturnFields(TypedDict):
     """Report the lexical score and the vector distance of each hit."""
     highlights: NotRequired[bool]
     """Report the ranges of the query terms in each excerpt, as the index analyzer matches them."""
+    snippet: NotRequired[bool]
+    """Show one lexical match in the returned body or selected attributes, including similar spellings."""
 
 
 class Fusion(TypedDict):
@@ -718,6 +720,7 @@ class SearchHit(TypedDict):
     """Orders hits only."""
     excerpt: Excerpt | None
     content: str | None
+    snippet: NotRequired[Snippet]
     attributes: NotRequired[dict[str, Any]]
     """Typed attributes and vector asked for in `fields`."""
     lexical_score: NotRequired[float]
@@ -893,6 +896,17 @@ class ErrorBody(TypedDict):
     """A code that [`docs/http-api.md`](../docs/http-api.md) lists."""
     member: NotRequired[str | None]
     """With `invalid_argument`, when it can be named: the member of the body that failed, as a path in the route's request schema such as `caps[1].max`. Never a value of the body."""
+
+
+class Snippet(TypedDict):
+    """A lexical match in its original spelling. Absent for vector-only hits."""
+    field: str
+    """`searchable_text` for the body, otherwise the name of a returned attribute."""
+    index: NotRequired[int | None]
+    """Zero-based element position for an array."""
+    text: str
+    ranges: list[list[int]]
+    """Whole matching tokens as [start, end) in Unicode codepoints of this snippet. Never use as fetch offsets."""
 
 
 class SearchDiagnostics(TypedDict):

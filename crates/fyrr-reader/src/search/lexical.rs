@@ -1,5 +1,6 @@
 use super::query::LexicalLane;
 use super::*;
+use crate::excerpt::FieldTerms;
 use fyrr_core::attributes::analyzer::{Analyzer, Tokenizer};
 use fyrr_core::attributes::{AttributeType, attribute_index_name};
 use fyrr_core::limits::mcp::{MAX_FUZZY_TERM_CHARS, MAX_FUZZY_TERMS};
@@ -255,6 +256,13 @@ impl FuzzyRights<'_> {
     }
 }
 
+/// Keep the exact match texts in field order only when the caller wants a
+/// snippet. Repeating expansion could spend a different grant-check budget.
+pub(super) struct FuzzyQuery<'a> {
+    pub(super) rights: Option<&'a FuzzyRights<'a>>,
+    pub(super) expanded: Option<&'a mut Vec<String>>,
+}
+
 /// What the text lane of a query matches and scores: whether a document needs
 /// every term, the full-text attributes it scores with their weights, and the
 /// edits it allows. No attribute named: `searchable_text`.
@@ -305,7 +313,7 @@ impl TextMatch {
     async fn query(
         &self,
         dataset: &Dataset,
-        rights: Option<&FuzzyRights<'_>>,
+        mut fuzzy: Option<FuzzyQuery<'_>>,
         text: &str,
     ) -> Result<FtsQuery> {
         let mut attributes = Vec::new();
@@ -319,7 +327,7 @@ impl TextMatch {
                 for word in near_words_in(
                     dataset,
                     &segments,
-                    rights,
+                    fuzzy.as_ref().and_then(|q| q.rights),
                     attribute,
                     *fuzziness,
                     &*tokenizers[n],
@@ -329,6 +337,9 @@ impl TextMatch {
                 {
                     text.push(' ');
                     text.push_str(&word);
+                }
+                if let Some(expanded) = fuzzy.as_mut().and_then(|q| q.expanded.as_mut()) {
+                    expanded.push(text.clone());
                 }
             }
             attributes.push(FtsQuery::Match(
@@ -656,18 +667,49 @@ impl PreparedReader {
     /// the namespace's. An n-gram has no near one: one edit of a word changes most of
     /// its n-grams.
     fn fuzzy_analyzers(&self, text: &TextMatch) -> Result<Vec<Analyzer>> {
-        let namespace = &self.manifest.settings.namespace;
         text.scored()
             .into_iter()
             .map(|(attribute, _)| {
-                let index = namespace.attribute_indexes.get(attribute);
-                let analyzer = index.and_then(|index| index.analyzer.as_ref());
-                let analyzer = analyzer.unwrap_or(&namespace.analyzer);
+                let analyzer = self.full_text_analyzer(attribute);
                 (analyzer.tokenizer != Tokenizer::Ngram)
                     .then(|| analyzer.clone())
                     .ok_or(InvalidArgument)
             })
             .collect()
+    }
+
+    pub(super) fn snippet_terms(
+        &self,
+        args: &QueryRequest,
+        queries: &[&str],
+        text: &TextMatch,
+        expanded: &[Vec<String>],
+    ) -> Result<Vec<Vec<FieldTerms>>> {
+        let options = args.members.fields.as_ref();
+        if !options.is_some_and(|fields| fields.snippet) {
+            return Ok(Vec::new());
+        }
+        let fields = text.scored();
+        let tokenizers = &self.generation.publication.tokenizers;
+        let mut batch = Vec::new();
+        for (i, &query) in queries.iter().enumerate() {
+            let mut terms = Vec::new();
+            for (n, &(name, _)) in fields.iter().enumerate() {
+                let tokenizer = tokenizers
+                    .get(self.full_text_analyzer(name))
+                    .map_err(|_| ConfigurationInvalid)?;
+                let words = expanded
+                    .get(i)
+                    .and_then(|row| row.get(n))
+                    .map_or(query, String::as_str);
+                terms.push(
+                    FieldTerms::new(name, tokenizer.as_ref(), words, text.all_terms)
+                        .map_err(|_| ConfigurationInvalid)?,
+                );
+            }
+            batch.push(terms);
+        }
+        Ok(batch)
     }
 
     pub(super) fn fts_requires_sql_prefilter(
@@ -783,7 +825,10 @@ impl PreparedReader {
             predicate,
             query,
             text,
-            rights,
+            Some(FuzzyQuery {
+                rights,
+                expanded: None,
+            }),
             target,
         )
         .await?
@@ -1047,14 +1092,14 @@ impl PreparedReader {
         predicate: Option<&str>,
         query: &str,
         text: &TextMatch,
-        rights: Option<&FuzzyRights<'_>>,
+        fuzzy: Option<FuzzyQuery<'_>>,
         target: LexicalTarget<'_>,
     ) -> Result<LexicalLane> {
         let eligible_count = eligible.max_len().unwrap_or(0);
         if eligible_count == 0 {
             return Ok(LexicalLane::Keys((Vec::new(), 0, 0, false)));
         }
-        let text_query = text.query(dataset, rights, query).await?;
+        let text_query = text.query(dataset, fuzzy, query).await?;
         let limit = match target {
             LexicalTarget::Candidates(count)
             | LexicalTarget::WarmCandidates(count, _)

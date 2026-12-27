@@ -1,4 +1,5 @@
 use super::*;
+use crate::excerpt::FieldTerms;
 use arrow_array::{ArrayRef, BooleanArray, FixedSizeListArray, Float64Array};
 use arrow_array::{
     BinaryArray, FixedSizeBinaryArray, Int64Array, ListArray, TimestampMicrosecondArray,
@@ -267,6 +268,7 @@ impl PreparedReader {
         mut telemetry: Telemetry,
         recency_text: Option<(u32, OutputMode)>,
         fields: Option<&ReturnFields>,
+        snippets: &[Vec<FieldTerms>],
     ) -> Result<SearchOutput> {
         let start = Instant::now();
         let before = self.mirror.counters();
@@ -287,7 +289,7 @@ impl PreparedReader {
                 .await?;
             self.stage(&mut telemetry, "hydration", start, before);
             let (start, before) = (Instant::now(), self.mirror.counters());
-            let mut rendered = self.render_hits(selected, &mut rows, fields)?;
+            let mut rendered = self.render_hits(selected, &mut rows, fields, snippets)?;
             if !rendered.excerpt_jobs.is_empty() {
                 let text = rows.text.as_ref().ok_or(StorageUnavailable)?;
                 let pin = Arc::new(self.generation.publication.mirror_pin.request()?);
@@ -628,6 +630,7 @@ impl PreparedReader {
         selected: Vec<SelectedHit<'_>>,
         rows: &mut HydrationRows,
         fields: Option<&ReturnFields>,
+        snippets: &[Vec<FieldTerms>],
     ) -> Result<RenderedHits> {
         let HydrationRows {
             metadata,
@@ -741,6 +744,18 @@ impl PreparedReader {
             omitted_bytes = omitted_bytes
                 .checked_add(length.saturating_sub(returned))
                 .ok_or(PublicationRowsInvalid)?;
+            let snippet = if candidate.lexical.is_some()
+                && let Some(fields) = snippets.get(hit.query_index.unwrap_or_default() as usize)
+            {
+                matching_field(
+                    fields,
+                    text.filter(|_| hit.output != OutputMode::Metadata),
+                    attributes.as_ref(),
+                    hit.excerpt_chars,
+                )?
+            } else {
+                None
+            };
             hits.push(SearchHit {
                 query_index: hit.query_index,
                 source_id: candidate.source,
@@ -760,6 +775,7 @@ impl PreparedReader {
                 updated_at: metadata.updated_at.map(McpTime),
                 score: candidate.score,
                 excerpt,
+                snippet,
                 content,
                 attributes,
                 lexical_score: candidate.lexical.filter(|_| scores),
@@ -773,6 +789,48 @@ impl PreparedReader {
             highlights,
         })
     }
+}
+
+/// Inspect only values already selected for this hit. A batch can share the
+/// row even when another query is the only one returning its body.
+fn matching_field(
+    fields: &[FieldTerms],
+    body: Option<&str>,
+    attributes: Option<&HitAttributes>,
+    cap: u32,
+) -> Result<Option<Snippet>> {
+    let attributes = attributes.map(|a| match a {
+        HitAttributes::Fields(fields) | HitAttributes::WithVector { fields, .. } => fields,
+    });
+    for terms in fields {
+        let snippet = |text, index| {
+            terms
+                .snippet(text, index, cap)
+                .map_err(|_| ConfigurationInvalid)
+        };
+        let value = attributes.and_then(|a| a.get(&terms.field));
+        let scalar = if terms.field == "searchable_text" {
+            body
+        } else {
+            value.and_then(Value::as_str)
+        };
+        if let Some(text) = scalar
+            && let Some(found) = snippet(text, None)?
+        {
+            return Ok(Some(found));
+        }
+        if let Some(values) = value.and_then(Value::as_array) {
+            for (i, value) in values.iter().enumerate() {
+                let index = u32::try_from(i).map_err(|_| PublicationRowsInvalid)?;
+                if let Some(text) = value.as_str()
+                    && let Some(found) = snippet(text, Some(index))?
+                {
+                    return Ok(Some(found));
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Keep the returned vector packed until serialization.

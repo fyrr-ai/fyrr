@@ -1069,7 +1069,14 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
         .collect();
     *reader.test_hooks.takes.lock().unwrap() = Some(Vec::new());
     let hydrated = reader
-        .hydrate_selected(tied_selected, Vec::new(), Telemetry::default(), None, None)
+        .hydrate_selected(
+            tied_selected,
+            Vec::new(),
+            Telemetry::default(),
+            None,
+            None,
+            &[],
+        )
         .await
         .unwrap();
     assert_eq!(

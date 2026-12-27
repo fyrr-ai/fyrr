@@ -4,7 +4,7 @@
 use fyrr_core::attributes::analyzer::{Analyzer, Tokenizer};
 use fyrr_core::config::NamespaceConfig;
 use fyrr_core::limits::mcp::MAX_HIGHLIGHTS;
-use fyrr_core::mcp::Excerpt;
+use fyrr_core::mcp::{Excerpt, Snippet};
 use lance_index::scalar::InvertedIndexParams;
 use lance_index::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer;
 use std::sync::Arc;
@@ -97,6 +97,108 @@ fn query_terms(tokenizer: &mut dyn LanceTokenizer, query: &str) -> Result<Vec<St
     terms.sort_unstable();
     terms.dedup();
     Ok(terms)
+}
+
+fn codepoints(text: &str) -> u32 {
+    let Ok(count) = u32::try_from(text.chars().count()) else {
+        unreachable!("admitted excerpt codepoint bound");
+    };
+    count
+}
+
+/// One scored field of one query, including the spellings sent to Lance.
+/// Unlike sentence selection, this also handles overlapping n-grams.
+pub(crate) struct FieldTerms {
+    pub(crate) field: String,
+    tokenizer: Box<dyn LanceTokenizer>,
+    terms: Vec<String>,
+    all: bool,
+}
+
+impl FieldTerms {
+    pub(crate) fn new(
+        field: &str,
+        tokenizer: &dyn LanceTokenizer,
+        query: &str,
+        all: bool,
+    ) -> Result<Self, String> {
+        let mut tokenizer = tokenizer.box_clone();
+        let terms = query_terms(tokenizer.as_mut(), query)?;
+        Ok(Self {
+            field: field.into(),
+            tokenizer,
+            terms,
+            all,
+        })
+    }
+
+    pub(crate) fn snippet(
+        &self,
+        text: &str,
+        index: Option<u32>,
+        cap: u32,
+    ) -> Result<Option<Snippet>, String> {
+        if self.terms.is_empty() || text.is_empty() {
+            return Ok(None);
+        }
+        let mut tokenizer = self.tokenizer.box_clone();
+        let mut stream = tokenizer.token_stream_for_doc(text);
+        let mut missing = if self.all { self.terms.len() } else { 0 };
+        let mut seen = vec![false; missing];
+        let mut window = None;
+        let mut ranges = Vec::new();
+        let cap = cap as usize;
+        while let Some(token) = stream.try_next()? {
+            let (from, to) = (token.offset_from, token.offset_to);
+            if missing == 0 && window.is_some_and(|(_, end)| from >= end) {
+                break;
+            }
+            let Ok(term) = self.terms.binary_search(&token.text) else {
+                continue;
+            };
+            // "all" must hold in this value, even outside the snippet.
+            if missing > 0 && !seen[term] {
+                seen[term] = true;
+                missing -= 1;
+            }
+            if window.is_none() {
+                let width = text[from..to].chars().count();
+                if width > cap {
+                    continue;
+                }
+                let before = (cap / 3).min(cap - width);
+                let start = text[..from]
+                    .char_indices()
+                    .rev()
+                    .take(before)
+                    .last()
+                    .map_or(from, |(at, _)| at);
+                let end = text[start..]
+                    .char_indices()
+                    .nth(cap)
+                    .map_or(text.len(), |(at, _)| start + at);
+                window = Some((start, end));
+            }
+            // Tokenize the original value, never a clipped prefix or suffix.
+            if let Some((start, end)) = window
+                && from >= start
+                && to <= end
+                && ranges.len() < MAX_HIGHLIGHTS
+            {
+                let local = codepoints(&text[start..from]);
+                ranges.push([local, local + codepoints(&text[from..to])]);
+            }
+            if missing == 0 && ranges.len() == MAX_HIGHLIGHTS {
+                break;
+            }
+        }
+        Ok(window.filter(|_| missing == 0).map(|(start, end)| Snippet {
+            field: self.field.clone(),
+            index,
+            text: text[start..end].to_owned(),
+            ranges,
+        }))
+    }
 }
 
 /// Plain-analyzer fast path for `Simple` and `Whitespace` without stemming,
@@ -297,12 +399,6 @@ impl Terms {
             excerpt.highlights = Some(Vec::new());
             return Ok(());
         }
-        let codepoints = |text: &str| {
-            let Ok(count) = u32::try_from(text.chars().count()) else {
-                unreachable!("admitted excerpt codepoint bound");
-            };
-            count
-        };
         let mut chars = record.chars();
         let mut skip = |count: u32| {
             if count > 0 {

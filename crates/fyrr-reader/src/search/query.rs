@@ -491,7 +491,15 @@ impl PreparedReader {
                 rerank: false,
             }));
         }
-        let lexical = self.lexical_batch(args, queries, lexical_predicates, text.as_ref(), target);
+        let mut expanded = Vec::new();
+        let lexical = self.lexical_batch(
+            args,
+            queries,
+            lexical_predicates,
+            text.as_ref(),
+            target,
+            &mut expanded,
+        );
         let (lexical, dense) = if let Some(mut vectors) = vectors {
             // A request that waits for the provider gives its slot up once its
             // lexical lane has finished, and takes one back before it reads: one
@@ -547,8 +555,19 @@ impl PreparedReader {
             self.compose_queries(args, &retrieval, dense_k, lexical, dense, &mut telemetry)
                 .await?
         };
-        self.finish_search_batch(args, queries, ranked_queries, embedding_failed, telemetry)
-            .await
+        let snippets = match &text {
+            Some(text) => self.snippet_terms(args, queries, text, &expanded)?,
+            None => Vec::new(),
+        };
+        self.finish_search_batch(
+            args,
+            queries,
+            ranked_queries,
+            embedding_failed,
+            telemetry,
+            &snippets,
+        )
+        .await
     }
 
     /// What a request answers when the caller may read nothing it selects.
@@ -1094,6 +1113,7 @@ impl PreparedReader {
             ranked.into_iter().map(RankedQuery::Keys).collect(),
             embedding_failed,
             telemetry,
+            &self.snippet_terms(args, &queries, &text, &[])?,
         )
         .await
     }
@@ -1141,6 +1161,7 @@ impl PreparedReader {
         lexical_predicates: Option<(&str, &str)>,
         text: Option<&TextMatch>,
         target: LexicalTarget<'_>,
+        expanded: &mut Vec<Vec<String>>,
     ) -> Vec<Result<LexicalLane>> {
         let Some(text) = text else {
             return vec![Ok(LexicalLane::Keys((Vec::new(), 0, 0, false))); queries.len()];
@@ -1157,8 +1178,12 @@ impl PreparedReader {
             predicate: lexical_predicates.map(|(_, grant)| grant),
             checks: std::sync::atomic::AtomicUsize::new(FUZZY_CHECKS),
         });
+        let fields = args.members.fields.as_ref();
+        if fuzzy && fields.is_some_and(|fields| fields.snippet) {
+            expanded.resize_with(queries.len(), Vec::new);
+        }
         let mut results = Vec::with_capacity(queries.len());
-        for query in queries {
+        for (i, query) in queries.iter().enumerate() {
             let result = if let LexicalTarget::Hybrid(source, limit, warm_indexes) = target
                 && args.search.vector.is_some()
                 && !fuzzy
@@ -1211,7 +1236,10 @@ impl PreparedReader {
                     lexical_predicate,
                     query,
                     text,
-                    rights.as_ref(),
+                    Some(lexical::FuzzyQuery {
+                        rights: rights.as_ref(),
+                        expanded: expanded.get_mut(i),
+                    }),
                     target,
                 )
                 .await
@@ -1617,6 +1645,7 @@ impl PreparedReader {
         ranked_queries: Vec<RankedQuery>,
         embedding_failed: bool,
         mut telemetry: Telemetry,
+        snippets: &[Vec<crate::excerpt::FieldTerms>],
     ) -> Result<SearchOutput> {
         let defer_root =
             ranked_queries.len() == 1 && matches!(ranked_queries[0], RankedQuery::Deferred(..));
@@ -1686,6 +1715,7 @@ impl PreparedReader {
                 .filter(|_| args.search.order == Some(SearchOrder::UpdatedAt))
                 .map(|count| (count, output)),
             args.members.fields.as_ref(),
+            snippets,
         )
         .await
     }

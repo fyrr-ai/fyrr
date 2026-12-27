@@ -279,6 +279,7 @@ fn openapi() -> Value {
     // The reader counts every bounded string of a request in bytes
     // (`bounded_text`), as `tools/list` states it.
     schemas.values_mut().for_each(length_in_bytes);
+    let snippet = answers.subschema_for::<fyrr_core::mcp::Snippet>();
     let diagnostics = answers.subschema_for::<SearchDiagnostics>();
     // A report covers both stored formats. Only a keyword-only namespace
     // returns null, and the field is required in both.
@@ -294,6 +295,7 @@ fn openapi() -> Value {
         .and_then(Value::as_object_mut)
         .expect("SearchHit has properties");
     for (name, schema) in [
+        ("snippet", json!(snippet)),
         (
             "attributes",
             json!({"type": "object", "description": "Typed attributes and vector asked for in `fields`."}),

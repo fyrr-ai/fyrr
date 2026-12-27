@@ -353,7 +353,21 @@ async fn identity_write_api_highlights_the_tokens_an_excerpt_matches_on_storage(
 
     // The stemmed `Alphas` and the upper-case `ALPHA` match `alpha`, and the
     // offsets count the emoji before them as one codepoint.
-    let marked = excerpt(ask("alpha", json!({"highlights": true})).await);
+    let original = ask("alpha", json!({"highlights": true})).await;
+    assert!(original.1["hits"][0].get("snippet").is_none());
+    let marked = excerpt(original);
+    let answer = ask("alpha", json!({"highlights": true, "snippet": true})).await;
+    assert_eq!(
+        answer.1["hits"][0]["snippet"],
+        json!({"field": "searchable_text", "text": record, "ranges": [[2, 8], [32, 37]]}),
+        "{answer:?}"
+    );
+    assert_eq!(excerpt(answer), marked);
+    let dense = post(json!({"query": "alpha", "vector": vector(0, 1024),
+                            "retrieval": "vector", "fields": {"snippet": true}}))
+    .await;
+    assert_eq!(roots(&dense), ["a"]);
+    assert!(dense.1["hits"][0].get("snippet").is_none());
     assert_eq!(marked["highlights"], json!([[2, 8], [32, 37]]));
     let chars: Vec<char> = record.chars().collect();
     let words: Vec<String> = marked["highlights"]
@@ -1768,6 +1782,33 @@ async fn identity_write_api_ranks_a_text_query_by_several_full_text_attributes_o
         roots
     };
 
+    let snippets = async |query: &str, attributes: Value, fields: Value| {
+        let body = json!({"query": query, "retrieval": "lexical", "query_match": "all",
+                          "output": "metadata", "query_attributes": attributes,
+                          "fields": fields, "consistency": "strong"});
+        let answer = ask(&reader, body).await;
+        assert_eq!(answer.0, 200, "{answer:?}");
+        answer.1["hits"].as_array().unwrap().clone()
+    };
+    let both = json!([by("subject", 1.0), by("body", 1.0)]);
+    let fields = json!({"snippet": true, "include": ["body"]});
+    let hits = snippets("alpha", both, fields).await;
+    assert_eq!(hits.len(), 3);
+    let hit = |id| hits.iter().find(|h| h["root_id"] == id).unwrap();
+    assert!(hit("a").get("snippet").is_none());
+    assert_eq!(
+        hit("c")["snippet"],
+        json!({"field": "body", "text": "alpha alpha", "ranges": [[0, 5], [6, 11]]})
+    );
+    // Earlier elements of b hold only one of the two required words.
+    let fields = json!({"snippet": true, "include": ["tags"]});
+    let hits = snippets("alpha x", json!([by("tags", 1.0)]), fields).await;
+    let b = hits.iter().find(|h| h["root_id"] == "b").unwrap();
+    assert_eq!(
+        b["snippet"],
+        json!({"field": "tags", "index": 2, "text": "alpha x y", "ranges": [[0, 5], [6, 7]]})
+    );
+
     // One attribute ranks by its own text: `a` alone has "alpha" in its
     // subject, `b` and `c` in their body (`d` is not readable).
     assert_eq!(
@@ -1944,6 +1985,7 @@ async fn identity_write_api_finds_the_near_spellings_of_a_text_query_on_storage(
         .collect::<Vec<_>>()
         .join(" ");
     let rows = [
+        ("restore", "Long prefix 📦 Restore Restore", "usr:x"),
         ("word", "retrieval", "usr:x"),
         ("insert", "retrievals", "usr:x"),
         ("delete", "retrival", "usr:x"),
@@ -2057,6 +2099,29 @@ async fn identity_write_api_finds_the_near_spellings_of_a_text_query_on_storage(
     // The analyzer of an attribute reduces the query as it did the value: folded and
     // stemmed, so "retrievals" is the exact word.
     let by = |attribute: &str| json!({"query_attributes": [{"attribute": attribute}]});
+    let (hits, _) = search(
+        "restroe",
+        json!(2),
+        json!({"retrieval": "lexical", "excerpt_chars": 15,
+               "fields": {"snippet": true, "highlights": true}}),
+    )
+    .await;
+    assert_eq!(
+        hits[0]["snippet"],
+        json!({"field": "searchable_text", "text": "ix 📦 Restore Re", "ranges": [[5, 12]]})
+    );
+    assert_eq!(hits[0]["excerpt"]["highlights"], json!([]));
+    let (hits, _) = search(
+        "CASLEV",
+        json!(1),
+        json!({"retrieval": "lexical", "query_attributes": [{"attribute": "title"}],
+               "fields": {"snippet": true, "include": ["title"]}}),
+    )
+    .await;
+    assert_eq!(
+        hits[0]["snippet"],
+        json!({"field": "title", "text": "a retrival of Čáslav žluťoučký", "ranges": [[14, 20]]})
+    );
     assert_eq!(found("CASLEV", json!(1), by("title")).await, ["both"]);
     assert_eq!(
         found("Retrievals", json!(0), by("title")).await,

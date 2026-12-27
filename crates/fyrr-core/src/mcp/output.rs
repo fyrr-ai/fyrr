@@ -65,6 +65,10 @@ pub struct SearchHit {
     /// Orders hits only.
     pub score: f64,
     pub excerpt: Option<Excerpt>,
+    /// A match in a returned field, with `fields.snippet` over HTTP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub snippet: Option<Snippet>,
     pub content: Option<String>,
     /// Typed attributes and vector asked for in `fields`, over HTTP only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,6 +82,21 @@ pub struct SearchHit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     pub distance: Option<f64>,
+}
+
+/// A lexical match in its original spelling. Absent for vector-only hits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Snippet {
+    /// `searchable_text` for the body, otherwise the name of a returned attribute.
+    pub field: String,
+    /// Zero-based element position for an array.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<u32>,
+    #[schemars(length(max = crate::limits::mcp::EXCERPT_CODEPOINTS))]
+    pub text: String,
+    /// Whole matching tokens as [start, end) in Unicode codepoints of this snippet. Never use as fetch offsets.
+    #[schemars(length(min = 1, max = crate::limits::mcp::MAX_HIGHLIGHTS))]
+    pub ranges: Vec<[u32; 2]>,
 }
 
 /// A literal passage of the record; offsets are Unicode codepoints in the record text.

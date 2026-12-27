@@ -74,7 +74,7 @@ test("query and fetch the matching revision, count, measure recall and freeze th
   assert.equal(counts.upserted, 2);
   assert.equal(counts.deleted, 0);
   assert.equal(await reader.prewarm(namespace), undefined);
-  const found = await client.query(namespace, { query: "backup", fields: { highlights: true }, consistency: "strong" });
+  const found = await client.query(namespace, { query: "backup", fields: { highlights: true, snippet: true }, consistency: "strong" });
   assert.deepEqual(found.hits.map((hit) => hit.root_id).sort(), ["a", "b"]);
   for (const row of upserts) {
     const page = await client.fetch(namespace, { source_id: "_api", root_id: row.id, consistency: "strong" });
@@ -82,6 +82,9 @@ test("query and fetch the matching revision, count, measure recall and freeze th
   }
 
   const hit = found.hits[0]!;
+  const snippet = hit.snippet!;
+  const [start, end] = snippet.ranges[0]!;
+  assert.equal(Array.from(snippet.text).slice(start, end).join(""), "backup");
   const range = hit.excerpt?.highlights?.[0];
   assert.deepEqual(range, [2, 8]);
   const { source_id, root_id, record_id, revision } = hit;

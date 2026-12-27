@@ -1262,6 +1262,10 @@
             "type": "boolean",
             "description": "Report the ranges of the query terms in each excerpt, as the index analyzer matches them.",
             "default": false
+          },
+          "snippet": {
+            "type": "boolean",
+            "description": "Show one lexical match in the returned body or selected attributes, including similar spellings."
           }
         },
         "description": "What a hit returns besides the document fields: the `fields` member of a\nJSON `query` request. `include` names the attributes to return, `exclude`\nthe ones to leave out of all of them (an empty list leaves out none). The\nvector of a row is returned only when `include` names `vector`."
@@ -3188,6 +3192,9 @@
               "null"
             ]
           },
+          "snippet": {
+            "$ref": "#/components/schemas/Snippet"
+          },
           "attributes": {
             "type": "object",
             "description": "Typed attributes and vector asked for in `fields`."
@@ -3841,6 +3848,50 @@
           "error"
         ],
         "description": "The body of an error answer of the reader and of the writer's namespace routes."
+      },
+      "Snippet": {
+        "type": "object",
+        "properties": {
+          "field": {
+            "type": "string",
+            "description": "`searchable_text` for the body, otherwise the name of a returned attribute."
+          },
+          "index": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0,
+            "description": "Zero-based element position for an array."
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 1200
+          },
+          "ranges": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "minItems": 2,
+              "maxItems": 2
+            },
+            "description": "Whole matching tokens as [start, end) in Unicode codepoints of this snippet. Never use as fetch offsets.",
+            "minItems": 1,
+            "maxItems": 100
+          }
+        },
+        "required": [
+          "field",
+          "text",
+          "ranges"
+        ],
+        "description": "A lexical match in its original spelling. Absent for vector-only hits."
       },
       "SearchDiagnostics": {
         "type": "object",

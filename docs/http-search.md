@@ -162,6 +162,7 @@ A request is one of four kinds. This table shows which fields each kind accepts:
 | `exclude` | Returns every typed attribute except these. `[]` returns all of them. |
 | `scores` | `true` adds the [raw scores](#raw-scores) `lexical_score` and `distance`. |
 | `highlights` | `true` marks the [matching words](#highlights) of each excerpt. |
+| `snippet` | `true` shows [which field and spelling matched](#matching-field) (needs v0.3.0). |
 
 - Send `include` or `exclude`, not both.
 - `include` refuses a name that the namespace does not declare. `exclude` ignores it.
@@ -221,6 +222,40 @@ even when the excerpt cuts the matching word short.
 - fyrr chooses the excerpt with the same rule.
 - An excerpt marks at most 100 ranges. One without a match has `[]`.
 - Only `output: "excerpt"`, the default, has highlights.
+
+### Matching field
+
+To show the spelling a reader will see in the document, ask for a
+`snippet` (needs v0.3.0). For example, search a title with a typo.
+
+```json
+{"query":"restroe","query_fuzziness":2,"query_attributes":[{"attribute":"title"}],
+ "fields":{"include":["title"],"snippet":true}}
+```
+
+A hit whose title is “📦 Restore backups” gets this member.
+
+```json
+{"snippet":{"field":"title","text":"📦 Restore backups","ranges":[[2,9]]}}
+```
+
+- Each `[start, end)` in `snippet.ranges` counts Unicode codepoints from the
+  start of **snippet.text**, even for `field: "searchable_text"`. Slice with
+  `text[start:end]` in Python or `Array.from(text).slice(start, end).join("")`
+  in TypeScript. Both give `Restore`.
+- **Only body offsets** in `excerpt.start`, `excerpt.end` and
+  `excerpt.highlights` can go directly into a `fetch` window with the hit's
+  `record_id` and `revision`. The excerpt still marks only exact query terms.
+- A hit has at most one snippet, from the first matching field in
+  `query_attributes` order (default `searchable_text`). For an array,
+  `index` is the zero-based position of the matching element.
+  The attribute must be among those returned by `fields.include` or
+  `fields.exclude`. The body is eligible only when `output` and `text_hits`
+  request an excerpt or content for that hit.
+- The snippet uses the field's analyzer and the spellings used for ranking.
+  It holds up to `excerpt_chars` codepoints (default 1200) and marks up to
+  100 whole tokens. A hit found only by vector, or with no complete match
+  in an eligible field, has no `snippet`.
 
 ## Consistency
 
@@ -489,9 +524,9 @@ characters are two edits.
 - It is refused with `query_match: "all"` and for an attribute whose index has the `ngram`
   tokenizer. That includes the value `0`.
 
-**What stays exact:** `contains`, `phrase`, `filter`, the excerpt and the highlights. When
+**What stays exact:** `contains`, `phrase`, `filter`, the excerpt and `excerpt.highlights`. When
 only a similar word matched, the excerpt is the start of the text and nothing is marked.
-The reranker gets the query as you sent it.
+A [snippet](#matching-field) can show the similar word. The reranker gets the query as you sent it.
 
 #### Which similar words are found
 

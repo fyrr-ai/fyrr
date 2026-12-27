@@ -203,6 +203,8 @@ export interface ReturnFields {
   scores?: boolean;
   /** Report the ranges of the query terms in each excerpt, as the index analyzer matches them. */
   highlights?: boolean;
+  /** Show one lexical match in the returned body or selected attributes, including similar spellings. */
+  snippet?: boolean;
 }
 
 /**
@@ -917,6 +919,7 @@ export interface SearchHit {
   score: number;
   excerpt: Excerpt | null;
   content: string | null;
+  snippet?: Snippet;
   /** Typed attributes and vector asked for in `fields`. */
   attributes?: Record<string, unknown>;
   /** Raw lexical score, with `fields.scores`; absent when the lexical lane did not find the hit. */
@@ -1105,6 +1108,17 @@ export interface ErrorBody {
   error: string;
   /** With `invalid_argument`, when it can be named: the member of the body that failed, as a path in the route's request schema such as `caps[1].max`. Never a value of the body. */
   member?: string | null;
+}
+
+/** A lexical match in its original spelling. Absent for vector-only hits. */
+export interface Snippet {
+  /** `searchable_text` for the body, otherwise the name of a returned attribute. */
+  field: string;
+  /** Zero-based element position for an array. */
+  index?: number | null;
+  text: string;
+  /** Whole matching tokens as [start, end) in Unicode codepoints of this snippet. Never use as fetch offsets. */
+  ranges: number[][];
 }
 
 /**

@@ -75,7 +75,12 @@ def test_namespace_routes(deployment: Deployment) -> None:
         assert (counts["upserted"], counts["deleted"]) == (2, 0)
         reader.prewarm(namespace)
         found = client.query(
-            namespace, {"query": "backup", "fields": {"highlights": True}, "consistency": "strong"}
+            namespace,
+            {
+                "query": "backup",
+                "fields": {"highlights": True, "snippet": True},
+                "consistency": "strong",
+            },
         )
         assert sorted(hit["root_id"] for hit in found["hits"]) == ["a", "b"]
         for row in upserts:
@@ -85,6 +90,9 @@ def test_namespace_routes(deployment: Deployment) -> None:
             assert page["documents"][0]["records"][0]["text"] == row["text"]
 
         hit = found["hits"][0]
+        snippet = hit["snippet"]
+        start, end = snippet["ranges"][0]
+        assert snippet["text"][start:end] == "backup"
         excerpt = hit["excerpt"]
         assert excerpt and excerpt["highlights"] == [[2, 8]]
         start, end = excerpt["highlights"][0]

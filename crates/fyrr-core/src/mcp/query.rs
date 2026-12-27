@@ -418,6 +418,9 @@ pub struct ReturnFields {
     /// Report the ranges of the query terms in each excerpt, as the index analyzer matches them.
     #[serde(default)]
     pub highlights: bool,
+    /// Show one lexical match in the returned body or selected attributes, including similar spellings.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub snippet: bool,
 }
 
 impl ReturnFields {
