@@ -214,6 +214,12 @@ impl Preparation<'_> {
             kind == SyncKind::Content && fingerprint.is_some() && state.pre_index != fingerprint;
         if refresh {
             state.schema_version = fyrr_core::connector::CURSOR_CONTRACT_VERSION;
+            // Even the first page can outlive an interrupted refresh. Invalidate
+            // the old completion before publishing anything under another policy
+            // so rolling back also offers those revisions to the old policy.
+            if state.pre_index.take().is_some() {
+                lease.write(state.clone()).await?;
+            }
         }
         let full = full || refresh;
         // A killed worker may have announced a binding without confirming it.

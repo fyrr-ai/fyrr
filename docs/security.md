@@ -101,13 +101,18 @@ fyrr keeps the connector's readers and grants, discards supplied vectors and
 splits, embeds and stores only the returned text. This does not cover files,
 metadata such as titles and heading labels, or writes through the HTTP API.
 
+**[Upgrade all writers together](upgrades.md#go-back-to-an-older-release)
+before enabling masking.** An older committer can silently leave the original
+text searchable when a new writer submits a masked copy of the same revision.
+Configure every writer alike.
+
 Enabling the step or changing its version costs a full source read and may
-repeat embedding charges. Configure every writer alike. Until publication,
-readers can still see the previous text. A failure or refusal removes that
-document at commit, even if the connector supplies invalid text or the
-embedding service rejects the replacement. Reindexing cannot erase earlier publications, mirrors,
-backups or copies sent to a provider. Start with a new namespace if the
-original text must never enter storage.
+repeat embedding charges. Until publication, readers can still see the
+previous text. A failure or refusal removes that document at commit, even if
+the connector supplies invalid text or the embedding service rejects the
+replacement. Reindexing cannot erase earlier publications, mirrors, backups
+or copies sent to a provider. Start with a new namespace if the original
+text must never enter storage.
 
 ## Revocation
 
@@ -122,10 +127,11 @@ A right that ends at the source passes three steps before readers know:
 Pre-index calls add up during a content read and can delay later batches,
 deletes and rights reads in the same worker. Deletes, unchanged revisions
 under the same rules, permissions and members never call the service.
-For a batch of several documents the writer limits even an outstanding
-request to leave time to save the processed part. Deferred documents keep
-their previous visibility until processed and committed. The worker timeout
-still ends the entire read, including any outstanding request. The supervisor runs unread rights separately after a worker timeout.
+The writer limits every request to leave time to save completed decisions.
+[Deferred documents](configuration.md#mask-text-before-indexing-needs-v030)
+keep their previous visibility until processed and committed. The worker
+timeout still ends the entire read, including any outstanding request.
+The supervisor runs unread rights separately after a worker timeout.
 
 A change that you make in fyrr yourself, such as a retired source or a removed key, starts at
 step 2.

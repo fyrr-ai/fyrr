@@ -417,10 +417,16 @@ supervisor still runs any outstanding rights reads.
 When a batch runs short of worker time, the writer saves completed decisions
 and deletes without advancing the source cursor. On `pre_index_timeout`,
 commit the saved work and run the sync again. The writer reuses those
-decisions. Increase `--timeout` if too little time remains to save a page.
+decisions. A late batch or a request cut short by earlier work is deferred
+for retry. Its previous version stays searchable. Increase `--timeout` if
+the source takes too long to respond or there is too little time to save a page.
 
-A skip (`pre_index_skipped`) or failure (`pre_index_failed`, including a redirect,
-timeout or invalid response) removes any earlier version at commit. Other
+A service timeout counts as a failure if the request had its configured
+timeout. The same applies if that timeout exceeds the entire time available
+for the step and the request used almost all of it.
+
+A skip (`pre_index_skipped`) or failure (`pre_index_failed`, including a redirect
+or invalid response) removes any earlier version at commit. Other
 documents continue. With this setting, the same removal applies to invalid
 input, oversized output and text refused by the embedding service.
 Check `fyrr writer status --sources` for quarantine counts.

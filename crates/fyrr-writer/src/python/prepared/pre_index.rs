@@ -20,9 +20,16 @@ enum Reply {
     Skip { skip: bool },
 }
 
+pub(super) enum Decision {
+    Index,
+    Quarantine(&'static str),
+    Defer,
+}
+
 pub(super) struct Step<'a> {
     config: &'a PreIndex,
-    window: Option<(Instant, Instant)>,
+    started: Instant,
+    window: Option<Duration>,
     client: reqwest::Client,
     key: Option<Secret>,
     pub(super) fingerprint: String,
@@ -45,28 +52,20 @@ impl<'a> Step<'a> {
             .transpose()
             .map_err(|_| WriterError::CredentialUnavailable)?;
         // Leave a fifth of the worker budget for embeddings and staging.
-        // Stop starting requests early enough to let the last one finish,
-        // but allow at least three fifths even with a long HTTP timeout.
         let window = std::env::var("FYRR_WORKER_TIMEOUT_MS")
             .ok()
             .and_then(|v| v.parse().ok())
             .map(Duration::from_millis)
-            .map(|budget| {
-                let end = started + (budget - budget / 5);
-                (end - config.timeout.as_duration().min(budget / 5), end)
-            });
+            .map(|budget| budget - budget / 5);
         Ok(Self {
             config,
+            started,
             window,
             client,
             key,
             seen: BTreeMap::new(),
             fingerprint: config.fingerprint(),
         })
-    }
-
-    pub(super) fn should_flush(&self) -> bool {
-        self.window.is_some_and(|(stop, _)| Instant::now() >= stop)
     }
 
     async fn request(&self, change: &DocumentChange) -> Option<Reply> {
@@ -89,14 +88,26 @@ impl<'a> Step<'a> {
     }
 
     // Await inline: one request at a time under this source's content lease.
-    pub(super) async fn apply(
-        &self,
-        change: &mut DocumentChange,
-        multiple: bool,
-    ) -> Option<&'static str> {
+    pub(super) async fn apply(&self, change: &mut DocumentChange, can_flush: bool) -> Decision {
         if change.op == ChangeOp::Delete {
-            return None;
+            return Decision::Index;
         }
+        let timeout = self.config.timeout.as_duration();
+        let limit = if let Some(window) = self.window {
+            let elapsed = self.started.elapsed();
+            let remaining = window.saturating_sub(elapsed);
+            // Once there is work to save, avoid starting another request
+            // near the end. Never start even the first one after the cutoff.
+            if remaining.is_zero() || (can_flush && remaining < timeout.min(window / 4)) {
+                return Decision::Defer;
+            }
+            // A shortened attempt is inconclusive unless even a fresh worker
+            // cannot offer the requested timeout and it got nearly all the window.
+            let conclusive = remaining >= timeout || (timeout > window && elapsed < window / 4);
+            Some((self.started + window, conclusive))
+        } else {
+            None
+        };
         let reason = if change.validate().is_err()
             || change
                 .sections
@@ -106,12 +117,13 @@ impl<'a> Step<'a> {
             "document_invalid"
         } else {
             let request = self.request(change);
-            // Bound even a single hung request when siblings need staging.
-            let reply = match self.window {
-                Some((_, end)) if multiple => {
-                    tokio::time::timeout_at(end, request).await.ok().flatten()
-                }
-                _ => request.await,
+            let reply = match limit {
+                Some((end, conclusive)) => match tokio::time::timeout_at(end, request).await {
+                    Ok(reply) => reply,
+                    Err(_) if !conclusive => return Decision::Defer,
+                    Err(_) => None,
+                },
+                None => request.await,
             };
             match reply {
                 Some(Reply::Replace { sections })
@@ -124,7 +136,7 @@ impl<'a> Step<'a> {
                         section.text = text;
                         section.vector = None;
                     }
-                    return None;
+                    return Decision::Index;
                 }
                 Some(Reply::Skip { skip: true }) => "pre_index_skipped",
                 _ => "pre_index_failed",
@@ -132,6 +144,6 @@ impl<'a> Step<'a> {
         };
         // Even the page size estimate splits text. Discard it before judging.
         change.sections.clear();
-        Some(reason)
+        Decision::Quarantine(reason)
     }
 }
