@@ -42,6 +42,7 @@ pub(crate) struct ApiKeyGrantCheck {
     roles: &'static [fyrr_core::config::ApiKeyRole],
     also: &'static [fyrr_core::config::ApiKeyRole],
     namespace: String,
+    pub sources: Option<Arc<[String]>>,
 }
 impl ApiKeyGrantCheck {
     pub(crate) fn new(
@@ -50,14 +51,17 @@ impl ApiKeyGrantCheck {
         roles: &'static [fyrr_core::config::ApiKeyRole],
         also: &'static [fyrr_core::config::ApiKeyRole],
         namespace: String,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        let keys = api_keys.held_in_memory().ok_or(AuthorizationUnavailable)?;
+        let sources = keys.sources(&hash).map(Arc::from);
+        Ok(Self {
+            sources,
             api_keys,
             hash,
             roles,
             also,
             namespace,
-        }
+        })
     }
     /// Verifies against the held `api-keys.json` copy (0 storage reads) that
     /// the key is still present, the held copy is still young, and the grant
@@ -69,7 +73,9 @@ impl ApiKeyGrantCheck {
         let Some(grant) = keys.grant(&self.hash) else {
             return Err(AuthorizationUnavailable);
         };
-        let allowed = grant.allows(self.roles, Some(&self.namespace))
+        // A keys-only publication can narrow sources while a request runs.
+        let allowed = keys.sources(&self.hash) == self.sources.as_deref()
+            && grant.allows(self.roles, Some(&self.namespace))
             && (self.also.is_empty() || grant.allows(self.also, Some(&self.namespace)));
         if allowed {
             Ok(())
@@ -369,7 +375,17 @@ impl PublishedKeys {
             .await
             .map_err(|_| StorageUnavailable)??;
         };
-        check_api_key(&keys, &hash, roles, namespace).cloned()
+        let grant = check_api_key(&keys, &hash, roles, namespace)?;
+        // Writes address _api. Freeze and delete act on a whole namespace.
+        if let Some(sources) = keys.sources(&hash)
+            && (roles.contains(&ApiKeyRole::Admin)
+                || !sources
+                    .iter()
+                    .any(|id| id == fyrr_core::connector::API_SOURCE_ID))
+        {
+            return Err(Forbidden);
+        }
+        Ok(grant.clone())
     }
 }
 #[derive(Clone)]
@@ -713,6 +729,7 @@ mod time_tests {
         let hash = format!("key:{}", "1".repeat(64));
         let other = format!("key:{}", "2".repeat(64));
         let artifact = ApiKeysArtifact {
+            limited_keys: Vec::new(),
             schema_version: fyrr_core::identity::API_KEYS_CONTRACT_VERSION,
             keys: vec![ApiKeyGrant {
                 subject: hash.clone(),

@@ -81,6 +81,8 @@ example of the format and leaves out keys that a running deployment may need, su
   the file names other rights than `writer serve` loaded, the service stops with
   [`configuration_changed`](cli.md#serve) instead of publishing the old ones.
 - **A new or changed API key** also needs [`fyrr writer keys`](identity.md#publish-the-keys).
+  This includes changes to [`expires_at` and `sources`](identity.md#identityapi_keys)
+  (needs v0.3.0). Expiry itself needs no action.
 - **Some settings are fixed when the namespace is created:** the embedding model and most of
   `[namespace]`. The namespace then keeps them, whatever a file says
   ([what is fixed](tuning.md#what-is-fixed)). `writer status` names the ones that differ.

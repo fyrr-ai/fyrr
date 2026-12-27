@@ -217,6 +217,7 @@ async fn read_strong_coalesces_and_preserves_young_held_copy_on_error() {
     // A failed refresh has no snapshot to contradict the strong read that
     // starts while it is in flight and sees the published keys.
     let keys = fyrr_core::identity::ApiKeysArtifact {
+        limited_keys: Vec::new(),
         schema_version: fyrr_core::identity::API_KEYS_CONTRACT_VERSION,
         keys: Vec::new(),
     };

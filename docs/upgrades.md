@@ -277,6 +277,12 @@ The *serving head* is the object that names the served publication. The *content
 describes the files of that publication. [Terms](architecture.md#terms) explains the
 others.
 
+**API key limits (needs v0.3.0).** Upgrade readers and writers before adding
+[`expires_at` or `sources`](identity.md#identityapi_keys). Only a deployment with
+such keys uses `api-keys.json` 1.1. It puts them in `limited_keys`. A 0.2.1 process
+using its old configuration refuses those keys and still accepts ordinary keys.
+Removing the last limit and publishing again restores 1.0. No namespace changes.
+
 ### Namespace formats
 
 Readers from v0.3.0 can open two formats. Existing namespaces keep their format and

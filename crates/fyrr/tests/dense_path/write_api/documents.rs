@@ -270,6 +270,51 @@ async fn identity_write_api_upserts_searches_fetches_deletes_and_refuses_on_stor
         (200, json!({"upserted": 1, "deleted": 0}))
     );
     assert!(hits(&config, "blue shirt").contains(&"a1".to_owned()));
+    // The same published key expires on both listeners, without a new publication.
+    let end = fyrr_core::clock::now() + chrono::Duration::minutes(5);
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
+        "roles=['read','admin']",
+        &format!("roles=['read','admin','write']\nexpires_at='{end:?}'"),
+        1,
+    );
+    // Only the publisher knows the new limits. Both services keep their files.
+    let publisher = root.join("key limits.toml");
+    std::fs::write(&publisher, text).unwrap();
+    publish_keys(&publisher);
+    let keys: fyrr_core::identity::ApiKeysArtifact = fyrr_storage::read_contract(
+        store.as_ref(),
+        &fyrr_storage::deployment_root(&path).join(fyrr_storage::API_KEYS_FILE),
+    )
+    .await
+    .unwrap();
+    let hash = fyrr_storage::api_key_deployment_hash(&loaded.config, &secret(RECALL_KEY)).unwrap();
+    {
+        let clock = fyrr_core::clock::VirtualClock::start(end - chrono::Duration::nanoseconds(1));
+        assert!(keys.grant(&hash).is_some());
+        clock.set(end);
+        assert!(keys.grant(&hash).is_none());
+    }
+    let mut http = super::super::http_reader::Reader::start_http(&config, &root).await;
+    let read = async || {
+        http.post(
+            secret(RECALL_KEY),
+            "dense-fixture/aggregate",
+            &json!({"aggregations":[{"op":"count"}]}),
+        )
+        .await
+    };
+    assert_eq!(read().await.0, 200);
+    assert_eq!(writer.post(RECALL_KEY, namespace, &duplicate).await.0, 400);
+    fyrr_core::clock::advance(Duration::from_secs(301)).unwrap();
+    let refused = (401, json!({"error":"unauthorized"}));
+    assert_eq!(read().await, refused);
+    assert_eq!(
+        writer.post(RECALL_KEY, namespace, &duplicate).await,
+        refused
+    );
+    assert_eq!(writer.frozen(RECALL_KEY, namespace, true).await, refused);
+    assert_eq!(writer.post(WRITE_KEY, namespace, &duplicate).await.0, 400);
+    http.stop().await;
     let events = std::fs::read_to_string(root.join("service.stderr")).unwrap();
     assert!(!events.contains("blue shirt"), "no text in the log");
 }

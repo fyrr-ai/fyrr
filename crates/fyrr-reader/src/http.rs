@@ -904,13 +904,19 @@ async fn admit_call(state: &HttpState, call: Call, needs: &Needs<'_>) -> Result<
         count_principal(state, deadline, mcp, principal, groups).await?;
     }
     if let Some(key) = subject.api_key.as_mut() {
-        key.grant = Some(crate::auth::ApiKeyGrantCheck::new(
+        let check = crate::auth::ApiKeyGrantCheck::new(
             admission.api_keys(),
             key.hash.clone(),
             needs.roles,
             needs.also,
             config.namespace.name.clone(),
-        ));
+        )
+        .map_err(refuse)?;
+        // A namespace report includes totals for every source.
+        if !needs.principal && needs.namespace.is_some() && check.sources.is_some() {
+            return Err(refuse(Forbidden));
+        }
+        key.grant = Some(check);
     }
     if call.invalid {
         return Err(invalid_request());

@@ -503,6 +503,15 @@ impl PreparedReader {
 
     /// The cache key of the certified grant on the pinned publication.
     fn cache_key(&self) -> Result<AuthorizationCacheKey> {
+        // The deployment grant can change without a new namespace policy.
+        // Neither the digest nor a source ID can contain a comma.
+        let mut policy = self.head.policy.digest.clone();
+        if let Some(sources) = &self.scope.sources {
+            for id in sources.iter() {
+                policy.push(',');
+                policy.push_str(id);
+            }
+        }
         Ok(AuthorizationCacheKey {
             namespace: self.published().name().to_owned(),
             incarnation: self.manifest.incarnation.clone(),
@@ -514,7 +523,7 @@ impl PreparedReader {
             },
             identity: self.head.identity.digest.clone(),
             identity_generation: self.head.identity.generation,
-            policy: self.head.policy.digest.clone(),
+            policy,
             policy_generation: self.head.policy.generation,
             content: self.manifest.lance_version,
         })
@@ -1350,6 +1359,14 @@ impl PreparedReader {
     /// older pin or an oversized withdrawal must resolve the logical keys.
     fn row_predicate(&self) -> Result<String> {
         let mut predicate = self.grant_predicate()?;
+        if let Some(sources) = &self.scope.sources {
+            let ids = sources
+                .iter()
+                .map(|id| sql(id))
+                .collect::<Vec<_>>()
+                .join(",");
+            predicate = format!("({predicate}) AND source_id IN ({ids})");
+        }
         if !self.policy.hidden_documents.is_empty()
             && self.policy.hidden_at(self.manifest.lance_version).is_none()
         {

@@ -1134,6 +1134,24 @@
             "null"
           ],
           "description": "Limits the key to namespaces whose name starts with this prefix."
+        },
+        "expires_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time",
+          "description": "Refuse the key from this RFC 3339 instant onwards."
+        },
+        "sources": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "Source IDs the key may read, still subject to its reader tokens."
         }
       },
       "required": [

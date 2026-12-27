@@ -244,7 +244,10 @@ async fn roles_are_isolated_without_oidc() {
         &["incremental", "--kind", "content", "--kind", "permissions"],
     );
     let one = Key::new("nm-one-q7x", "FYRR_TEST_API_KEY_ONE", 11, "usr:u1");
-    let two = Key::new("nm-two-q7x", "FYRR_TEST_API_KEY_TWO", 12, "usr:u2");
+    let two = Key {
+        extra: "readers=['usr:u2','grp:allow']".into(),
+        ..Key::new("nm-two-q7x", "FYRR_TEST_API_KEY_TWO", 12, "")
+    };
     let keys = [&one, &two];
     let published = deployment.publish(&keys, &keys, "");
     assert!(published.status.success(), "{}", report(&published));
@@ -455,6 +458,75 @@ async fn roles_are_isolated_without_oidc() {
         .call(&rotated.secret, 10, "fetch", json!({"cursor":cursor}))
         .await;
     assert_eq!(old["structuredContent"]["code"], "stale_cursor", "{old}");
+
+    // Change only the deployment grant. A warm mask and an old cursor
+    // must not carry the previous access across a change of sources.
+    let limited = Key {
+        extra: "sources=['handbook','github']".into(),
+        ..rotated
+    };
+    let fixed = json!({"source_id":"allowed", "root_id":"0.txt"});
+    let visible = reader.call(&two.secret, 11, "fetch", fixed.clone()).await;
+    assert_eq!(
+        super::mcp::body(visible)["documents"][0]["root_id"],
+        "0.txt"
+    );
+    let narrowed = Key {
+        extra: format!("{}\nsources=['incremental']", two.extra),
+        ..two
+    };
+    let output = deployment.keys(&[&limited, &narrowed]);
+    assert!(output.status.success(), "{}", report(&output));
+    reader.refresh().await;
+    let token = &limited.secret;
+    assert!(roots(&reader.call(token, 11, "search", search()).await).is_empty());
+    let call = async |name, args| super::mcp::body(reader.call(token, 12, name, args).await);
+    let document = &page["structuredContent"]["documents"][0];
+    let record = &document["records"][0];
+    let window = json!({"source_id":"incremental","root_id":document["root_id"],
+        "window":{"record_id":record["record_id"],"revision":record["revision"],"start":0,"end":7}});
+    for args in [
+        fetch(deployment.doc(1)),
+        json!({"cursor":own}),
+        json!({"uri":document["source_uri"]}),
+        window,
+    ] {
+        assert_eq!(call("fetch", args).await["documents"], json!([]));
+    }
+    assert_eq!(
+        call("list_filters", json!({})).await["source_types"]["values"],
+        json!([])
+    );
+    let count = json!({"aggregations":[{"op":"count"}]});
+    assert_eq!(call("aggregate", count).await["groups"][0]["values"][0], 0);
+    let token = &narrowed.secret;
+    let hits = reader
+        .call(
+            token,
+            13,
+            "search",
+            json!({"query":"fixture query","sources":["incremental","allowed"]}),
+        )
+        .await;
+    assert_eq!(roots(&hits), [deployment.doc(2)]);
+    let call = async |name, args| super::mcp::body(reader.call(token, 14, name, args).await);
+    assert_eq!(call("fetch", fixed).await["documents"], json!([]));
+    assert_eq!(
+        call("list_filters", json!({})).await["source_types"]["values"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let (status, total) = reader
+        .post(
+            token,
+            &format!("{ns}/aggregate"),
+            &json!({"aggregations":[{"op":"count"}]}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(total["groups"][0]["values"][0], 1);
     reader.stop().await;
 }
 

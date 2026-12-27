@@ -172,7 +172,8 @@ So the intervals alone do not give you a guaranteed time.
 ## API keys
 
 - **What a key may do** is only what you declare for it: its [roles](identity.md#roles), its
-  `readers` and its `namespace_prefix`. A directory adds nothing. A route whose role the key
+  `readers` and its `namespace_prefix`. Optional [source limits and expiry](identity.md#identityapi_keys)
+  (needs v0.3.0) apply to the published key. A directory adds nothing. A route whose role the key
   lacks answers `403 forbidden`.
 - **Storage never holds the secret**, only a keyed hash of it and of the key's name. Somebody
   who reads the bucket learns how many keys exist, and nothing that lets them use one.

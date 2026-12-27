@@ -65,6 +65,19 @@ pub struct ApiKeyConfig {
     /// Limits the key to namespaces whose name starts with this prefix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace_prefix: Option<String>,
+    /// Refuse the key from this RFC 3339 instant onwards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Source IDs the key may read, still subject to its reader tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<String>>,
+}
+
+pub(crate) fn valid_key_sources(sources: &[String]) -> bool {
+    !sources.is_empty()
+        && sources
+            .iter()
+            .all(|id| is_source_id(id) || id == crate::connector::API_SOURCE_ID)
 }
 
 /// Whether a key limited to `prefix` (none: unlimited) may act in the namespace `name`.
@@ -125,6 +138,16 @@ pub(super) fn validate(config: &Config, error: &mut impl FnMut(&str, String)) {
             );
         } else if !names.insert(key.name.as_str()) {
             error(&at("name"), "duplicate name".into());
+        }
+        if key
+            .sources
+            .as_ref()
+            .is_some_and(|ids| !valid_key_sources(ids))
+        {
+            error(
+                &at("sources"),
+                "must list one or more source IDs or _api".into(),
+            );
         }
         if key.roles.is_empty() {
             error(&at("roles"), "must name at least one role".into());

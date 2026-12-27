@@ -144,6 +144,13 @@ readers = ["grp:engineering"]
 | `readers` | `[]` | The [reader tokens](#reader-tokens) that the key acts with. A key with the role `read` needs at least one, other keys need none. |
 | `roles` | `["read"]` | What the key may do: `read`, `write`, `list`, `admin`. At least one. See [roles](#roles). |
 | `namespace_prefix` | absent | Limits the key to namespaces whose name starts with this: at most 63 characters from `[a-z0-9-]`. Elsewhere it gets `403 forbidden`. |
+| `expires_at` | absent | Refuse the key at and after this RFC 3339 timestamp, for example `"2027-06-01T00:00:00Z"` (needs v0.3.0). |
+| `sources` | absent | Restrict reads to these source IDs, for example `["handbook", "github"]` (needs v0.3.0). Supply at least one. Use `"_api"` for documents written over HTTP. |
+
+The source list applies in each namespace. A document must still pass the key's
+`readers` check. Other sources give no hits, records, filters or counts, even when
+a query requests them explicitly. A source-limited key cannot read a namespace
+report, freeze or delete a namespace. Writing documents also requires `"_api"` in the list.
 
 Create a secret with `echo "fyrr_key_$(openssl rand -hex 32)"`.
 
@@ -165,7 +172,7 @@ Two commands publish two different things. A new key can read after both:
 
 | Command | What it publishes | Where |
 | --- | --- | --- |
-| `fyrr writer keys` | Which keys exist, with their roles and prefixes, for the whole deployment | `api-keys.json` under the storage root |
+| `fyrr writer keys` | Which keys exist, with their roles, prefixes, expiry times and source limits, for the whole deployment | `api-keys.json` under the storage root |
 | `fyrr writer commit` | What each key may read in this namespace | The identity of the namespace |
 
 - **`writer keys` replaces the whole set.** Run it from a configuration that declares every

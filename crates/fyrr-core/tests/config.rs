@@ -1218,6 +1218,17 @@ fn api_keys_carry_roles_and_a_namespace_prefix() {
         [fyrr_core::config::ApiKeyRole::Read]
     );
     assert_eq!(plain.config.identity.api_keys[0].namespace_prefix, None);
+    let limits = |settings: &str| key(&format!("readers=['usr:7']\n{settings}"));
+    assert!(
+        errors_with(&limits(
+            "expires_at='2000-01-01T10:00:00+02:00'\nsources=['_api','handbook']"
+        ))
+        .is_empty()
+    );
+    assert!(parse(&format!("{MINIMAL}{}", limits("expires_at='2027-01-01'"))).is_err());
+    for bad in ["[]", "['']", "['a','A']", "['články']"] {
+        assert_error(&limits(&format!("sources={bad}")), "api_keys[0].sources");
+    }
     // Only a key that reads needs readers.
     assert!(errors_with(&key("roles=['write','admin','list']")).is_empty());
     assert_error(&key("roles=['read','write']"), "api_keys[0].readers");

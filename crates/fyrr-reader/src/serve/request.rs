@@ -575,6 +575,7 @@ mod completion_grant_tests {
         let keys_root = Path::from("");
         let publish_keys = |roles: &[ApiKeyRole]| {
             let bytes = write_contract(&ApiKeysArtifact {
+                limited_keys: Vec::new(),
                 schema_version: API_KEYS_CONTRACT_VERSION,
                 keys: vec![ApiKeyGrant {
                     subject: hash.clone(),
@@ -602,13 +603,16 @@ mod completion_grant_tests {
             identity: None,
             api_key: Some(crate::auth::ApiKeyAuth {
                 hash: hash.clone(),
-                grant: Some(crate::auth::ApiKeyGrantCheck::new(
-                    api_keys.clone(),
-                    hash.clone(),
-                    &[ApiKeyRole::Admin, ApiKeyRole::List],
-                    &[],
-                    reader.published().name().to_owned(),
-                )),
+                grant: Some(
+                    crate::auth::ApiKeyGrantCheck::new(
+                        api_keys.clone(),
+                        hash.clone(),
+                        &[ApiKeyRole::Admin, ApiKeyRole::List],
+                        &[],
+                        reader.published().name().to_owned(),
+                    )
+                    .unwrap(),
+                ),
             }),
             read_storage: false,
         };

@@ -21,10 +21,12 @@ enum Subject {
 #[derive(Debug, Clone)]
 pub(super) struct RequestScope {
     subject: Subject,
+    pub(super) sources: Option<std::sync::Arc<[String]>>,
 }
 impl RequestScope {
     pub(super) fn new(http: bool) -> Self {
         Self {
+            sources: None,
             subject: if http {
                 Subject::Unbound
             } else {
@@ -69,6 +71,11 @@ impl RequestScope {
         }
     }
     pub(super) fn begin(&mut self, subject: &crate::auth::AuthenticatedSubject) {
+        self.sources = subject
+            .api_key
+            .as_ref()
+            .and_then(|key| key.grant.as_ref())
+            .and_then(|grant| grant.sources.clone());
         self.subject = Subject::Binding {
             key: subject.key.clone(),
             expected: subject.identity.clone(),

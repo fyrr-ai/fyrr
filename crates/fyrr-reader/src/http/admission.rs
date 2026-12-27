@@ -598,6 +598,7 @@ mod tests {
         test.subject.api_key = Some(crate::auth::ApiKeyAuth::new(hash.clone()));
         let publish = |keys: Vec<ApiKeyGrant>| {
             let bytes = write_contract(&ApiKeysArtifact {
+                limited_keys: Vec::new(),
                 schema_version: fyrr_core::identity::API_KEYS_CONTRACT_VERSION,
                 keys,
             });
@@ -711,6 +712,7 @@ mod tests {
         let hash = format!("key:{}", "7".repeat(64));
         let publish = |keys: Vec<ApiKeyGrant>| {
             let bytes = write_contract(&ApiKeysArtifact {
+                limited_keys: Vec::new(),
                 schema_version: fyrr_core::identity::API_KEYS_CONTRACT_VERSION,
                 keys,
             });
@@ -739,7 +741,8 @@ mod tests {
             &[ApiKeyRole::Admin],
             &[ApiKeyRole::Read],
             "acme".into(),
-        );
+        )
+        .unwrap();
         test.subject.api_key = Some(crate::auth::ApiKeyAuth {
             hash: hash.clone(),
             grant: Some(check.clone()),
@@ -813,6 +816,7 @@ mod tests {
             api_keys.clone(),
         ));
         let bytes = write_contract(&ApiKeysArtifact {
+            limited_keys: Vec::new(),
             schema_version: fyrr_core::identity::API_KEYS_CONTRACT_VERSION,
             keys: vec![ApiKeyGrant {
                 subject: hash.clone(),
@@ -938,6 +942,7 @@ mod tests {
         );
         let publish = |keys: Vec<ApiKeyGrant>| {
             let bytes = write_contract(&ApiKeysArtifact {
+                limited_keys: Vec::new(),
                 schema_version: fyrr_core::identity::API_KEYS_CONTRACT_VERSION,
                 keys,
             });

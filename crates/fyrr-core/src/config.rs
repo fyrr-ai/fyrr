@@ -34,6 +34,7 @@ pub(crate) use validation::{
     namespace_settings as check_namespace, rerank_settings as check_rerank,
 };
 
+pub(crate) use api_key::valid_key_sources;
 pub use api_key::{API_KEY_PREFIX, ApiKeyConfig, is_namespace_prefix};
 pub use api_key::{ApiKeyRole, is_api_key_secret, prefix_allows};
 pub use storage::{StorageBackend, StorageOptions};

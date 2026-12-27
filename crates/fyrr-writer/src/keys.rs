@@ -4,7 +4,9 @@ use crate::lease::{cas_put, rewritten, version_of};
 use crate::membership::usable_api_keys;
 use crate::{Result, WriterError};
 use fyrr_core::config::Config;
-use fyrr_core::identity::{API_KEYS_CONTRACT_VERSION, ApiKeyGrant, ApiKeysArtifact};
+use fyrr_core::identity::{
+    API_KEYS_BASE_VERSION, API_KEYS_CONTRACT_VERSION, ApiKeyGrant, ApiKeysArtifact, LimitedApiKey,
+};
 use fyrr_core::{ContractError, parse_contract, write_contract};
 use fyrr_storage::{API_KEYS_FILE, deployment_root, namespace_store};
 use object_store::{ObjectStoreExt, PutMode};
@@ -22,19 +24,29 @@ pub(crate) async fn publish(config: &Config) -> Result<serde_json::Value> {
     if usable.len() != config.identity.api_keys.len() {
         return Err(WriterError::ConfigurationInvalid);
     }
-    let keys: Vec<_> = usable
-        .into_iter()
-        .map(|(key, _, subject)| ApiKeyGrant {
+    let count = usable.len();
+    let mut artifact = ApiKeysArtifact {
+        schema_version: API_KEYS_BASE_VERSION,
+        keys: Vec::new(),
+        limited_keys: Vec::new(),
+    };
+    for (key, _, subject) in usable {
+        let grant = ApiKeyGrant {
             subject,
             roles: key.roles.clone(),
             namespace_prefix: key.namespace_prefix.clone(),
-        })
-        .collect();
-    let count = keys.len();
-    let artifact = ApiKeysArtifact {
-        schema_version: API_KEYS_CONTRACT_VERSION,
-        keys,
-    };
+        };
+        if key.expires_at.is_some() || key.sources.is_some() {
+            artifact.schema_version = API_KEYS_CONTRACT_VERSION;
+            artifact.limited_keys.push(LimitedApiKey {
+                grant,
+                expires_at: key.expires_at,
+                sources: key.sources.clone(),
+            });
+        } else {
+            artifact.keys.push(grant);
+        }
+    }
     let (store, root) = namespace_store(config)?;
     let path = deployment_root(&root).join(API_KEYS_FILE);
     let mode = match store.get(&path).await {

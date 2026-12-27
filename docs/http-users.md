@@ -51,6 +51,15 @@ use.
    public_url = "https://fyrr.example.com/mcp"
    ```
 
+   **For a temporary client** (needs v0.3.0), add `expires_at = "2027-06-01T00:00:00Z"`
+   to the key before `[reader.http]`. Use a quoted timestamp with a time zone. At that
+   instant both reader and writer return `401 unauthorized` without another publication.
+   An end time in the past is valid and the key is refused immediately.
+
+   To let the client read just two sources, add `sources = ["handbook", "github"]`
+   to the key (needs v0.3.0). This only narrows what its [roles and readers](identity.md#identityapi_keys)
+   allow. Publish changes to either limit with `fyrr writer keys`.
+
    Set `FYRR_API_KEY_BUGFIX` wherever you run `fyrr writer serve`, `fyrr writer commit`,
    `fyrr writer keys` or `fyrr writer sync --directory`. A changed directory also
    republishes what keys may read.
@@ -118,14 +127,14 @@ A key can do more than read: see [roles](identity.md#roles).
 
 | Answer | What it means | What to do |
 | --- | --- | --- |
-| `401 unauthorized` | The key is unknown, malformed or removed, or this namespace does not know it | Set the key's variable, run `fyrr writer commit` and `fyrr writer keys`, and compare the secret. Over the JSON API, also check the [name of the namespace](http-api.md#namespaces-that-do-not-exist) |
+| `401 unauthorized` | The key is unknown, malformed, expired or removed, or this namespace does not know it | Check `expires_at`, set the key's variable, run `fyrr writer commit` and `fyrr writer keys`, and compare the secret. Over the JSON API, also check the [name of the namespace](http-api.md#namespaces-that-do-not-exist) |
 | The same, for every key | The reader has another `identity.hashing_key` than the writer | Use the same value on both |
-| `403 forbidden` | The key lacks the role, or its prefix excludes the namespace | Change the [key](identity.md#roles) and publish it again |
+| `403 forbidden` | The key lacks the role or its prefix or source list excludes this operation | Change the [key](identity.md#roles) and publish it again |
 | `503 storage_unavailable` | The reader cannot read storage, the namespace, or the published keys (`fyrr writer keys` never ran) | Check storage access and the namespace, run `fyrr writer keys`, and check that the reader may read `api-keys.json` |
 | `503 authorization_unavailable`, for every caller | The reader cannot verify the published identity | Check that the published policy and identity are intact |
 | The same, for one key | The key holds more reader tokens than `max_tokens_per_user` allows | Give it fewer `readers`, or raise the [limit](identity.md#identity) on the reader |
 | `429 rate_limited` | The key sent more requests in a minute than `user_requests_per_minute` allows, 120 by default | Raise it in [`[reader.http]`](reader-writer.md#request-limits), or give each agent role its own key |
-| A search finds nothing | The `readers` of the key may read no document that matches | Compare them with the `readers` of the [source](connectors/access.md) |
+| A search finds nothing | The `readers` of the key may read no document that matches | Check the key’s `sources` and compare its `readers` with those of the [source](connectors/access.md) |
 
 **A commit does not fail on a missing variable.** It leaves the key out and publishes the
 rest, so that key gets `401`. It warns on stderr and lists the key in `api_keys_left_out`.

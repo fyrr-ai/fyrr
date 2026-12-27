@@ -816,6 +816,7 @@ mod tests {
             Err(StorageUnavailable)
         );
         let published = ApiKeysArtifact {
+            limited_keys: Vec::new(),
             schema_version: fyrr_core::identity::API_KEYS_CONTRACT_VERSION,
             keys: vec![ApiKeyGrant {
                 subject: fyrr_storage::api_key_deployment_hash(&config, &secret).unwrap(),
@@ -873,6 +874,7 @@ mod tests {
         let secret = format!("fyrr_key_{}", "1".repeat(64));
         let subject = fyrr_storage::api_key_deployment_hash(&config, &secret).unwrap();
         let artifact = ApiKeysArtifact {
+            limited_keys: Vec::new(),
             schema_version: fyrr_core::identity::API_KEYS_CONTRACT_VERSION,
             keys: vec![fyrr_core::identity::ApiKeyGrant {
                 subject,

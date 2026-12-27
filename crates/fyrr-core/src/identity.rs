@@ -18,7 +18,9 @@ use crate::version::{Contract, SchemaVersion};
 pub const IDENTITY_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(3, 2);
 
 /// The API-keys artifact contract version written by this build.
-pub const API_KEYS_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(1, 0);
+pub const API_KEYS_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(1, 1);
+/// Keep the original format when no key needs a limit.
+pub const API_KEYS_BASE_VERSION: SchemaVersion = SchemaVersion::new(1, 0);
 
 /// One identity artifact generation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -712,6 +714,18 @@ impl Contract for IdentityArtifact {
 pub struct ApiKeysArtifact {
     pub schema_version: SchemaVersion,
     pub keys: Vec<ApiKeyGrant>,
+    /// Separate from `keys` so older readers refuse these keys altogether.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limited_keys: Vec<LimitedApiKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LimitedApiKey {
+    pub grant: ApiKeyGrant,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<String>>,
 }
 
 /// One published API key.
@@ -727,8 +741,27 @@ pub struct ApiKeyGrant {
 }
 
 impl ApiKeysArtifact {
+    fn limited(&self, subject: &str) -> Option<&LimitedApiKey> {
+        self.limited_keys
+            .iter()
+            .find(|key| key.grant.subject == subject)
+    }
+
+    /// Check wall time on each use, including a recheck of a cached grant.
     pub fn grant(&self, subject: &str) -> Option<&ApiKeyGrant> {
-        self.keys.iter().find(|key| key.subject == subject)
+        self.keys
+            .iter()
+            .find(|key| key.subject == subject)
+            .or_else(|| {
+                let key = self.limited(subject)?;
+                key.expires_at
+                    .is_none_or(|end| crate::clock::now() < end)
+                    .then_some(&key.grant)
+            })
+    }
+
+    pub fn sources(&self, subject: &str) -> Option<&[String]> {
+        self.limited(subject)?.sources.as_deref()
     }
 }
 
@@ -753,7 +786,21 @@ impl Contract for ApiKeysArtifact {
 
     fn validate(&self) -> Result<(), String> {
         let mut subjects = BTreeSet::new();
-        for key in &self.keys {
+        for key in &self.limited_keys {
+            if key.expires_at.is_none() && key.sources.is_none()
+                || key
+                    .sources
+                    .as_ref()
+                    .is_some_and(|ids| !crate::config::valid_key_sources(ids))
+            {
+                return Err("limited_keys[] needs a valid expiry or source list".into());
+            }
+        }
+        for key in self
+            .keys
+            .iter()
+            .chain(self.limited_keys.iter().map(|k| &k.grant))
+        {
             if !is_hashed(&key.subject, KEY_PREFIX) || !subjects.insert(&key.subject) {
                 return Err("keys[].subject must be a distinct hashed key".into());
             }

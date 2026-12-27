@@ -655,6 +655,7 @@ mod api_key_tests {
         let keys_root = Path::from("");
         let publish_keys = |roles: &[ApiKeyRole]| {
             let bytes = write_contract(&ApiKeysArtifact {
+                limited_keys: Vec::new(),
                 schema_version: API_KEYS_CONTRACT_VERSION,
                 keys: vec![ApiKeyGrant {
                     subject: hash.clone(),
@@ -679,13 +680,16 @@ mod api_key_tests {
         let namespace = reader.published().name().to_owned();
         let grant = |expires: i64| crate::auth::RequestGrant {
             expires,
-            api_key: Some(crate::auth::ApiKeyGrantCheck::new(
-                api_keys.clone(),
-                hash.clone(),
-                &[ApiKeyRole::Read],
-                &[],
-                namespace.clone(),
-            )),
+            api_key: Some(
+                crate::auth::ApiKeyGrantCheck::new(
+                    api_keys.clone(),
+                    hash.clone(),
+                    &[ApiKeyRole::Read],
+                    &[],
+                    namespace.clone(),
+                )
+                .unwrap(),
+            ),
         };
         reader.current.grant = Some(grant(i64::MAX));
 
