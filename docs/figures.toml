@@ -1057,6 +1057,7 @@ texts = [
   "waits up to 30 s for its sidecars",
   "half a `step_max_duration` or 30 seconds, whichever is shorter",
   "clients default to 30 seconds",
+  "Set the directory provider's HTTP timeout above 30 seconds.",
   "take precedence for 10 seconds",
   "is 60 seconds by default",
   "Every file over 1 MiB of a published version gets one",

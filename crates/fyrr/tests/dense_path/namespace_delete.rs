@@ -736,10 +736,8 @@ async fn http_delete_needs_an_admin_key_and_the_repeated_name_on_local_storage()
         refused(client.delete(&url).bearer_auth(&reader).json(&body)).await,
         (403, json!({"error": "forbidden"}))
     );
-    // A key that is not published takes none of the listener's capacity, which
-    // SCIM and the operator's routes share: while more requests with one than
-    // the listener has capacity wait for a read of the keys, a SCIM write and
-    // an operator request are served, and each of them is unauthorized.
+    // Requests with an unpublished key take no capacity while waiting for
+    // the keys. A SCIM write and an operator request still get through.
     let unknown = format!("fyrr_key_{:064}", 3);
     // Each request goes over a connection of its own, and `written` counts it
     // once all of it is written to the socket; its answer is read after that.
@@ -824,6 +822,48 @@ async fn http_delete_needs_an_admin_key_and_the_repeated_name_on_local_storage()
     // The held read answered the first request, and the 15 others, all
     // written while it was held, shared the one read after it.
     assert_eq!(held.load(SeqCst), 2, "reads of the keys");
+    // The ninth SCIM change is refused once eight wait for the lease.
+    // Reads and administration of another namespace must still get through.
+    let lease = super::write_service::held_lease(&commit).await;
+    let mut changes = tokio::task::JoinSet::new();
+    for _ in 0..9 {
+        changes.spawn(status(
+            client
+                .delete(format!("http://{address}/scim/v2/Users/missing"))
+                .bearer_auth(SCIM_TOKEN),
+        ));
+    }
+    assert_eq!(changes.join_next().await.unwrap().unwrap(), 503);
+    for (path, token) in [
+        ("admin/status", OP_TOKEN),
+        ("scim/v2/Users", SCIM_TOKEN),
+        ("scim/v2/ServiceProviderConfig", SCIM_TOKEN),
+    ] {
+        assert_eq!(
+            status(
+                client
+                    .get(format!("http://{address}/{path}"))
+                    .bearer_auth(token)
+            )
+            .await,
+            200,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        status(
+            client
+                .delete(format!("http://{address}/v1/namespaces/another"))
+                .bearer_auth(&admin)
+                .json(&json!({"namespace": "another"}))
+        )
+        .await,
+        404
+    );
+    lease.release().await.unwrap();
+    while let Some(answer) = changes.join_next().await {
+        assert_eq!(answer.unwrap(), 404);
+    }
     // A key published keys no longer hold is refused at the next request.
     let without_admin = commit.with_file_name("without-admin.toml");
     std::fs::write(

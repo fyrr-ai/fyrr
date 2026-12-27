@@ -685,9 +685,10 @@ and
 [TypeScript](https://github.com/fyrr-ai/fyrr/blob/main/clients/typescript/README.md#connections-and-timeouts)
 clients default to 30 seconds.
 
-A [SCIM](identity.md#other-directory-providers) change does not wait. While something else
-holds the lease, it answers `503` with `Retry-After: 1` and publishes nothing. The directory
-provider sends it again.
+Set the directory provider's HTTP timeout above 30 seconds. With v0.3.0, a
+[SCIM](identity.md#scim) change can spend that long waiting for the namespace
+lease. If the lease stays busy, the writer publishes nothing and answers `503`
+with `Retry-After: 1`.
 
 #### Shorten the wait
 

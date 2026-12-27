@@ -23,6 +23,7 @@ struct AdminState {
     operator: hmac::Tag,
     scim: Option<hmac::Tag>,
     capacity: Arc<Semaphore>,
+    scim_changes: Arc<Semaphore>,
     /// Present when the namespace is written through the API.
     write: Option<crate::write_api::WriteApi>,
     /// The published keys: the write API's when there is one.
@@ -33,7 +34,8 @@ impl std::fmt::Debug for AdminState {
         f.write_str("AdminState(<redacted>)")
     }
 }
-/// Concurrent non-write administration and SCIM requests the listener holds at once.
+/// Separate limits for SCIM changes and the rest of the administration listener
+/// so waiting for a lease cannot block reads or administration.
 const ADMIN_CAPACITY: u32 = 8;
 fn token_key() -> hmac::Key {
     hmac::Key::new(hmac::HMAC_SHA256, b"fyrr-writer-admin-token-comparison-v1")
@@ -353,7 +355,12 @@ async fn scim_guard(
         // a caller without a token cannot fill the log.
         return error(ScimError::new(401, "unauthorized"));
     }
-    let Ok(permit) = state.capacity.clone().try_acquire_owned() else {
+    let capacity = if request.method() == axum::http::Method::GET {
+        &state.capacity
+    } else {
+        &state.scim_changes
+    };
+    let Ok(permit) = capacity.clone().try_acquire_owned() else {
         return failed(None, ScimError::new(503, "temporarilyUnavailable"));
     };
     if bounds_exceeded(&request) {
@@ -591,6 +598,7 @@ pub(crate) async fn start(
         operator,
         scim,
         capacity: Arc::new(Semaphore::new(ADMIN_CAPACITY as usize)),
+        scim_changes: Arc::new(Semaphore::new(ADMIN_CAPACITY as usize)),
         keys: write
             .as_ref()
             .map_or_else(PublishedKeys::default, WriteApi::keys),
@@ -625,13 +633,14 @@ async fn serve_admin(
             tokio::time::Instant::now()
         }
     );
-    // Detached mutations (`delete_namespace`, `patch_namespace`, `scim::mutate`)
-    // hold `state.capacity` permits after their client disconnects; wait for them
-    // to finish and release their namespace leases, within the same deadline.
-    let _ = tokio::time::timeout_at(
-        stopped_at + drain_timeout,
-        state.capacity.acquire_many(ADMIN_CAPACITY),
-    )
+    // Detached namespace and SCIM mutations keep their permits after a
+    // disconnect. Give both the remaining time to release their leases.
+    let _ = tokio::time::timeout_at(stopped_at + drain_timeout, async {
+        tokio::try_join!(
+            state.capacity.acquire_many(ADMIN_CAPACITY),
+            state.scim_changes.acquire_many(ADMIN_CAPACITY)
+        )
+    })
     .await;
     if let Some(api) = &state.write {
         api.finish().await;
@@ -808,7 +817,7 @@ mod tests {
         }
     }
 
-    /// Shutdown waits for detached mutations holding `state.capacity` permits,
+    /// Shutdown waits for both kinds of detached mutations,
     /// and still completes once `drain_timeout` elapses if one is stuck.
     #[tokio::test]
     async fn admin_shutdown_drains_detached_capacity_permits_until_timeout() {
@@ -819,6 +828,7 @@ mod tests {
                 operator: token_tag("a-token-of-sixteen-or-more").unwrap(),
                 scim: None,
                 capacity: Arc::new(Semaphore::new(ADMIN_CAPACITY as usize)),
+                scim_changes: Arc::new(Semaphore::new(ADMIN_CAPACITY as usize)),
                 write: None,
                 keys: PublishedKeys::default(),
             })
@@ -828,6 +838,7 @@ mod tests {
         // Also verify admin responses carry `Connection: close`.
         let state = make_state();
         let permit = state.capacity.clone().try_acquire_owned().unwrap();
+        let scim = state.scim_changes.clone().try_acquire_owned().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = tokio_util::sync::CancellationToken::new();
@@ -858,6 +869,9 @@ mod tests {
             "shutdown returned before detached mutation released its permit"
         );
         drop(permit);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!task.is_finished(), "shutdown left a SCIM change running");
+        drop(scim);
         tokio::time::timeout(std::time::Duration::from_secs(10), task)
             .await
             .expect("shutdown did not finish after detached permit was released")
@@ -892,6 +906,7 @@ mod tests {
             operator: token_tag(op).unwrap(),
             scim: Some(token_tag(scim).unwrap()),
             capacity: Arc::new(Semaphore::new(ADMIN_CAPACITY as usize)),
+            scim_changes: Arc::new(Semaphore::new(ADMIN_CAPACITY as usize)),
             write: None,
             keys: PublishedKeys::default(),
         });
@@ -1245,6 +1260,7 @@ mod tests {
             operator: token_tag(op).unwrap(),
             scim: Some(token_tag(scim).unwrap()),
             capacity: Arc::new(Semaphore::new(ADMIN_CAPACITY as usize)),
+            scim_changes: Arc::new(Semaphore::new(ADMIN_CAPACITY as usize)),
             write: None,
             keys: PublishedKeys::default(),
         });
@@ -1271,7 +1287,7 @@ mod tests {
             (503, None)
         );
 
-        // Exhausted capacity: `/admin/*` answers `503 busy` and `/scim/v2/*` a
+        // Exhausted admin capacity: `/admin/*` answers `503 busy` and SCIM reads a
         // SCIM 503 error, both with `Retry-After: 1`.
         let _full = state
             .capacity
