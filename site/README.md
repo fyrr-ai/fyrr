@@ -79,25 +79,25 @@ exported. Remove these exceptions once `bun.lock` holds no `domutils` older than
 
 Every other advisory remains fatal.
 
-The browser check visits every docs page on desktop and phone, checks for
-horizontal overflow and browser errors, and exercises search, result
-navigation, redirected URLs, the desktop table of contents and exact code
-copying. Install Chromium once with
+The browser check visits every docs page and the use-cases page on desktop
+and phone, checks for horizontal overflow and browser errors, and exercises
+search, result navigation, redirected URLs, the desktop table of contents and
+exact code copying. Install Chromium once with
 `bunx playwright install chromium`; `CHROME_PATH` can select another binary.
 
 ## Source layout
 
 | Path | Content |
 | --- | --- |
-| `src/base.css` | Styles of every page: tokens, font, header, sections, panels, buttons, call to action and footer. Pages add only their own layout |
-| `src/screens.css` | Large type on flat colours: the screens of the homepage |
+| `src/base.css` | Styles of every page: tokens, font, header, headings, buttons, call to action and footer. Pages add only their own layout |
+| `src/screens.css` | Styles the homepage and the use-cases page share: large type on flat colours |
 | `src/head.html`, `src/header.html`, `src/cta.html`, `src/footer.html` | Shared charset/viewport/favicon, header, call to action and footer markup |
-| `src/site.js` | Shared reveal, footer sea and lighthouse, and the chart behind a page's opening copy |
+| `src/site.js` | Shared reveal, footer sea and lighthouse |
 | `lib/site.ts` | Assembles the shared pieces for the static pages (`scripts/finalize.ts`) and the docs layout |
 | `src/page.html` | Homepage |
 | `src/use-cases.html` | Use-cases page |
 | `data/homepage-runs.json` | The measured runs behind the homepage's table, published as `/homepage-runs.json` |
-| `src/*.js` | Procedural map, fog, ships and homepage interactions |
+| `src/*.js` | Procedural map, coasts, fog and homepage interactions |
 | `src/404.html` | Custom 404 page |
 | `app/docs/`, `components/mdx.tsx` | Fumadocs navigation and page components |
 | `app/api/search/route.ts` | Build-time static search index export |

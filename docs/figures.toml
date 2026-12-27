@@ -68,6 +68,12 @@ results = "site/data/homepage-runs.json"
 text = "get the right context from a million documents in&nbsp;</span><b>~{}&nbsp;ms.</b>"
 values = ["million_repeat_p50"]
 
+[[figure]]
+doc = "site/src/use-cases.html"
+results = "site/data/homepage-runs.json"
+text = "fyrr searches a million documents in ~{}&nbsp;ms"
+values = ["million_repeat_p50"]
+
 # Amazon S3 Standard list prices in dollars per request: GET and HEAD $0.0004
 # per 1,000; PUT, COPY, POST and LIST $0.005 per 1,000.
 [price]

@@ -26,7 +26,7 @@ await writeFile('dist/index.html', (await page('page.html', '', undefined, 'end'
   .replace('/*RUNS*/', () => JSON.stringify(JSON.parse(runs))));
 await writeFile('dist/homepage-runs.json', runs);
 await writeFile('dist/404.html', await page('404.html', '/', undefined, 'footer', []));
-await writeFile('dist/use-cases.html', await page('use-cases.html', '/', 'use-cases', 'end', ['chart.js', 'live.js', 'fog.js', 'ships.js']));
+await writeFile('dist/use-cases.html', await page('use-cases.html', '/', 'use-cases', 'end', ['chart.js', 'coast.js'], screens));
 // The README banner is not part of the site: scripts/render-pictures.mjs photographs .banner/index.html.
 await mkdir('.banner', { recursive: true });
 await writeFile('.banner/index.html', (await read('banner.html')).replace('<!--HEAD-->', () => head).replace('/*BASE*/', () => style + geist)
@@ -52,7 +52,7 @@ await writeFile('dist/llms.txt', [
   '',
   '## Overview',
   '',
-  `- [Use cases](${origin}/use-cases): from one laptop to the whole company, software factories and agent builders`,
+  `- [Use cases](${origin}/use-cases): company-wide search, context for coding agents, software factories, chat over documents, search in your own app and in-house setups, with example questions by team`,
   '- [Source code](https://github.com/fyrr-ai/fyrr): the repository, changelog and issues',
   ...navigation.flatMap(([group]) => ['', `## ${group}`, '', ...docsPages.filter(doc => doc.group === group).map(doc => `- [${doc.title}](${doc.url}): ${doc.description}`)]),
   '',

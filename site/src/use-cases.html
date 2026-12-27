@@ -3,121 +3,183 @@
 <head>
 <!--HEAD-->
 <title>Use cases · fyrr</title>
-<meta name="description" content="What fyrr, the serverless context layer for software factories and AI agents, is used for: your own notes, a team&rsquo;s shared knowledge, a whole company behind its login, a software factory of unattended coding agents, or the agents you build.">
+<meta name="description" content="What you can do with fyrr: search the whole company, give coding agents context, run a software factory, chat with your documents and add search to your own app.">
 <meta property="og:title" content="Use cases · fyrr">
-<meta property="og:description" content="Start on one laptop, grow to the whole company: the serverless context layer for software factories and AI agents. No database. Just a bucket.">
+<meta property="og:description" content="One search over all your company's apps, for people and AI agents.">
 <style>
 /*BASE*/
-  .top { position: relative; overflow: hidden; padding: 128px var(--gutter) 72px; }
-  .top__map { position: absolute; inset: 0; opacity: .58; pointer-events: none; mask-image: linear-gradient(#000 58%, transparent 100%); }
-  .top__map canvas { width: 100%; height: 100%; display: block; image-rendering: pixelated; }
-  .top .wrap { position: relative; }
-  .top__copy { width: fit-content; background: #000; box-shadow: 0 0 40px 30px #000; }   /* the chart stays behind the copy */
+  /* ===== what fyrr does: a picture, a name, one sentence ===== */
+  .cases { padding-block: 108px 180px; }
+  .cases h1 span { text-wrap: balance; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(310px, 100%), 1fr)); gap: 20px; margin-top: 44px; }
+  .cards li { container-type: inline-size; }
+  .cards a { display: block; height: 100%; padding: 26px 28px 24px; background: #19191c; }
+  .cards a:hover { background: #26262b; }
+  .cards h2 { display: flex; align-items: center; justify-content: space-between; margin-top: 18px; font-size: 25px; line-height: 32px; font-weight: 600; letter-spacing: -.025em; }
+  .cards h2::after { content: ''; flex: none; width: 10px; height: 10px; margin-right: 4px; border: solid var(--yellow); border-width: 3px 3px 0 0; transform: rotate(45deg); }
+  .cards p { margin-top: 4px; font-size: 18px; line-height: 25px; color: #b9b9bd; text-wrap: pretty; }
+  .scene { display: flex; align-items: center; gap: 5px; height: 48px; font-size: 18px; line-height: 24px; font-weight: 600; letter-spacing: -.02em; white-space: nowrap; }
+  .scene > img:not(.face) { width: 28px; height: 28px; }
+  .scene .face + .face + .face { display: none; }
+  .scene > span { padding: 8px 16px 9px; background: var(--yellow); color: #000; }
+  .scene > .field { flex: 1; display: flex; justify-content: space-between; background: #fff; }
+  .field small { font-size: 16px; font-weight: 500; color: #5c5c61; }
+  .to { position: relative; flex: none; height: 2px; margin-right: 8px; background: #8c8c91; }
+  .to::after { content: ''; position: absolute; right: -8px; top: -6px; border: solid transparent; border-width: 7px 0 7px 10px; border-left-color: #8c8c91; }
+  .scene .to { width: 14px; }
+  @container (min-width: 320px) { .scene { gap: 10px; } .scene .to { width: 18px; } }
+  @container (min-width: 406px) { .scene { gap: 14px; } .scene > img:not(.face) { width: 30px; height: 30px; } .scene .to { width: 26px; } .scene .face + .face + .face { display: block; } }
 
-  .steps { max-width: calc(1120px + 2 * var(--gutter)); margin: 0 auto; padding: 0 var(--gutter) 96px; }
-  .step { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 8fr); }
-  .step__fog { z-index: -1; left: -40px; top: -56px; width: calc(100% + 80px); height: calc(100% + 112px); opacity: .5; }
-  .step__scene { position: relative; min-height: 300px; }
-  .step__sea { position: absolute; inset: 0; width: 100%; height: 100%; image-rendering: pixelated; image-rendering: crisp-edges; }
-  .step__body { display: flex; flex-direction: column; padding: 40px 0 40px 48px; }
-  .step__body .title { font-size: clamp(32px, 3.6vw, 48px); }
-  .step__body .sub { margin-top: 12px; }
-  .step__body .title, .step__body .sub, .step__body .note { position: relative; z-index: 1; width: fit-content; padding-right: 16px; background: #000; }   /* the fog stays behind the cards */
-  .step__stage { position: relative; isolation: isolate; margin-top: 32px; }
-  .step__uses { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
-  .step__uses .panel { display: flex; flex-direction: column; }
-  .step__uses .panel__body { flex: 1; display: flex; flex-direction: column; }
-  .step__uses .panel__body > span { font-size: 15px; line-height: 22px; color: var(--fg-muted); text-wrap: pretty; }
-  .step__uses .sources { margin-top: auto; padding-top: 24px; gap: 6px; }
-  .step__uses .sources li { padding: 6px 10px; font-size: 12px; }
+  /* ===== a row is one example: the question, what fyrr finds, what the AI makes of it ===== */
+  .examples { padding-block: 88px 72px; background: #1c34c8; }
+  .examples > h2 span { color: #c3ccff; }
+  .asked { display: grid; gap: 12px; margin-top: 36px; }
+  .asked li { display: grid; grid-template-columns: minmax(0, 45fr) 26px minmax(0, 32fr) 26px minmax(0, 41fr); gap: 10px; }
+  .asked .heads { margin-bottom: -4px; font-size: 18px; line-height: 24px; }
+  .heads :nth-child(2) { grid-column: 3; } .heads :nth-child(3) { grid-column: 5; }
+  .asked .to { align-self: center; background: #fff; }
+  .asked .to::after { border-left-color: #fff; }
+  .q { display: flex; min-height: 96px; background: #000; }   /* the faces have yellow in them, so they stand on black */
+  .q .face { margin: auto 20px; }
+  .q p { display: flex; flex-direction: column; justify-content: center; flex: 1; padding: 10px 22px 12px; background: var(--yellow); color: #000; font-size: 23px; line-height: 27px; font-weight: 600; letter-spacing: -.025em; text-wrap: balance; }
+  .q small { font-size: 17px; line-height: 23px; font-weight: 500; letter-spacing: -.01em; }
+  .docs { display: flex; flex-direction: column; justify-content: center; gap: 8px; padding: 10px 22px; background: #000; font-size: 18px; line-height: 24px; }
+  .docs span { display: flex; align-items: center; gap: 14px; }
+  .docs img { width: 22px; height: 22px; }
+  .a { display: flex; flex-direction: column; justify-content: center; padding: 10px 24px; background: #fff; color: #000; font-size: 19px; line-height: 25px; font-weight: 600; letter-spacing: -.015em; text-wrap: pretty; }
+  .screen > .more { margin-top: 28px; font-size: 19px; line-height: 1.45; color: #b9b9bd; text-wrap: pretty; }
+  .examples > .more { color: #fff; }
+  .more a { color: #fff; text-decoration: underline; text-underline-offset: 4px; }
 
+  /* ===== teams and industries: who searches what ===== */
+  .teams { padding-block: 200px; }
+  .boxes { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(250px, 100%), 1fr)); gap: 16px; margin-top: 44px; }
+  .boxes li { padding: 20px 22px 22px; background: #19191c; }
+  .boxes h3 { font-size: 22px; line-height: 28px; font-weight: 600; letter-spacing: -.025em; }
+  .boxes p { margin-top: 2px; font-size: 17px; line-height: 23px; color: #b9b9bd; text-wrap: pretty; }
+  .teams p { margin-top: 4px; font-size: 18px; line-height: 24px; color: var(--yellow); }
+  .from { display: flex; gap: 12px; margin-bottom: 14px; }
+  .from img { width: 24px; height: 24px; }
+  .fields { padding-block: 200px 110px; }
+  .fields .boxes { grid-template-columns: repeat(auto-fill, minmax(min(310px, 100%), 1fr)); }
+  .fields li { display: flex; align-items: center; gap: 20px; }
 
-  @media (max-width: 1000px) {
-    .step__fog { left: -16px; top: -40px; width: calc(100% + 32px); height: calc(100% + 80px); }
-    .step { grid-template-columns: minmax(0, 1fr); }
-    .step__scene { min-height: 180px; }
-    .step__body { padding: 8px 0 40px; }
+  /* ===== when it is the right tool ===== */
+  .when { padding-block: 92px 84px; background: #cd261c; }
+  .when ul { margin-top: 32px; }
+  .when a { position: relative; display: grid; grid-template-columns: minmax(0, 9fr) minmax(0, 11fr); gap: 2px 32px; align-items: baseline; margin-inline: -20px; padding: 17px 56px 17px 20px; background: linear-gradient(#a51a12 0 0) 50% 0 / calc(100% - 40px) 2px no-repeat; font-size: 19px; line-height: 27px; text-wrap: pretty; outline-offset: -2px; }
+  .when a:hover { background-color: #a51a12; }
+  .when b { font-size: 25px; line-height: 32px; font-weight: 600; letter-spacing: -.025em; }
+  .when a::after { content: ''; position: absolute; right: 26px; top: calc(50% - 5px); width: 10px; height: 10px; border: solid var(--yellow); border-width: 3px 3px 0 0; transform: rotate(45deg); }
+
+  @media (max-width: 1240px), (max-height: 800px) {
+    .cases { padding-block: 84px 150px; } .cards { gap: 16px; margin-top: 28px; } .cards a { padding: 18px 22px 18px; } .cards h2 { margin-top: 10px; font-size: 22px; line-height: 28px; } .cards p { font-size: 16px; line-height: 22px; }
+    .examples { padding-block: 72px 56px; } .asked { gap: 10px; margin-top: 24px; } .q { min-height: 80px; } .q p { font-size: 20px; line-height: 24px; } .q small { font-size: 15px; line-height: 20px; } .docs { gap: 4px; font-size: 17px; } .a { font-size: 17px; line-height: 23px; } .screen > .more { margin-top: 20px; font-size: 17px; }
+    .teams { padding-block: 180px; } .boxes { gap: 12px; margin-top: 32px; } .boxes li { padding: 16px 18px 18px; } .from { margin-bottom: 10px; } .boxes h3 { font-size: 20px; line-height: 26px; } .boxes p { font-size: 16px; line-height: 21px; } .teams p { font-size: 17px; line-height: 23px; } .fields { padding-block: 180px 80px; }
+    .when { padding-block: 72px 60px; } .when ul { margin-top: 24px; } .when a { padding-block: 13px; font-size: 17px; line-height: 24px; } .when b { font-size: 22px; line-height: 29px; }
   }
-  @media (max-width: 640px) {
-    .top { padding: 96px var(--gutter) 48px; }
-      .step__uses { grid-template-columns: minmax(0, 1fr); }
-    .steps { padding-bottom: 64px; }
+  @media (max-width: 1240px) { .q .face { margin-inline: 14px; } .q p { padding-inline: 16px; font-size: 19px; line-height: 23px; } .docs { padding-inline: 16px; font-size: 16px; } .docs span { gap: 10px; } .docs img { width: 20px; height: 20px; } .a { padding-inline: 16px; } }
+  @media (max-width: 980px) {   /* each example from top to bottom, with a name on every part */
+    .asked { grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr)); gap: 16px; } .asked li { display: flex; flex-direction: column; gap: 0; } .asked .heads, .asked .to { display: none; }
+    .q { min-height: 76px; } .docs { padding: 12px 16px 14px; } .a { flex: 1; justify-content: start; padding-block: 12px 14px; }
+    .docs::before, .a::before { margin-bottom: 2px; font-size: 14px; line-height: 18px; font-weight: 500; letter-spacing: -.01em; } .docs::before { content: 'fyrr finds'; color: #b9b9bd; } .a::before { content: 'The AI answers'; color: #5c5c61; }
+  }
+  @media (max-width: 860px) {
+    .cases { padding-block: 84px 130px; } .cards { gap: 10px; margin-top: 22px; } .cards a { padding: 14px 18px 16px; } .cards h2 { margin-top: 8px; font-size: 20px; line-height: 26px; }
+    .examples { padding-block: 60px 44px; } .asked { margin-top: 20px; }
+    .teams { padding-block: 160px 170px; } .boxes { gap: 8px; margin-top: 22px; } .boxes h3 { font-size: 18px; line-height: 24px; }
+    .fields { padding-block: 170px 80px; } .fields li { gap: 16px; padding-block: 14px 16px; }
+    .when { padding-block: 56px 48px; } .when ul { margin-top: 18px; } .when a { grid-template-columns: minmax(0, 1fr); padding: 14px 52px 14px 20px; font-size: 16px; line-height: 22px; } .when b { font-size: 19px; line-height: 25px; }
+  }
+  @media (max-width: 520px) {   /* a team: its name and its apps in one line */
+    .teams li { display: grid; grid-template: 'name apps' 'text text' / 1fr auto; padding-block: 13px 15px; } .teams p { grid-area: text; } .from { grid-area: apps; align-items: center; gap: 10px; margin: 0; } .from img { width: 20px; height: 20px; }
   }
 </style>
 </head>
 <body>
 <!--HEADER-->
 <main>
-<section class="top">
-  <div class="top__map" aria-hidden="true"><canvas id="top-map"></canvas><div id="map-labels"></div></div>
-  <div class="wrap"><div class="top__copy">
-    <p class="eyebrow">Use cases</p>
-    <h1 class="title">Start on one laptop.<br>Grow to the whole company.</h1>
-    <p class="sub">The serverless context layer for software factories and AI agents, over your company&rsquo;s knowledge. Everyone sees only what they may.</p>
-  </div></div>
+<section class="screen cases">
+  <canvas class="bottom" data-seed="12" aria-hidden="true"></canvas>
+  <h1>Use cases <span>One search over all your apps, for people and AI agents.</span></h1>
+  <ul class="cards">
+    <li><a href="/docs/connectors"><div class="scene" aria-hidden="true"><img class="face" src="/art/icons/search.png" width="48" height="48" alt=""><i class="to"></i><img src="/art/logos/slack.svg" alt=""><img src="/art/logos/jira.svg" alt=""><img src="/art/logos/google-drive.svg" alt=""><img src="/art/logos/notion.svg" alt="">+53</div><h2>Search the whole company</h2><p>Ask once in your AI app, not one by one in Slack, Jira, Google Drive and the wiki.</p></a></li>
+    <li><a href="/docs/connect"><div class="scene" aria-hidden="true"><img class="face" src="/art/agent.png" width="48" height="48" alt=""><i class="to"></i><img src="/art/logos/github.svg" alt=""><img src="/art/logos/jira.svg" alt=""><img src="/art/logos/slack.svg" alt=""><img src="/art/logos/confluence.svg" alt=""></div><h2>Give coding agents context</h2><p>Claude Code, Codex and Cursor read the ticket, the decision and the last fix before they change your code.</p></a></li>
+    <li><a href="/docs/software-factory"><div class="scene" aria-hidden="true"><img src="/art/logos/jira.svg" alt=""><i class="to"></i><img class="face" src="/art/agent.png" width="48" height="48" alt=""><img class="face" src="/art/agent.png" width="48" height="48" alt=""><img class="face" src="/art/agent.png" width="48" height="48" alt=""><i class="to"></i><img src="/art/logos/github.svg" alt=""></div><h2>Run a software factory</h2><p>Your agents turn tickets into pull requests on their own. What they would ask a colleague, they ask fyrr.</p></a></li>
+    <li><a href="/docs/team-chat"><div class="scene" aria-hidden="true"><img class="face" src="/art/sam.png" width="48" height="48" alt=""><span>When is payday?</span></div><h2>Chat with your documents</h2><p>Put a chat app such as Open WebUI on top. With company login, everyone finds only what they may open.</p></a></li>
+    <li><a href="/docs/http-api"><div class="scene" aria-hidden="true"><span class="field">invoices from May <small>12 found</small></span></div><h2>Add search to your own app</h2><p>Send your documents to the HTTP API and search them by words and by meaning. No database to run.</p></a></li>
+    <li><a href="/docs/network"><div class="scene" aria-hidden="true"><img src="/art/logos/google-drive.svg" alt=""><img src="/art/logos/confluence.svg" alt=""><img src="/art/logos/slack.svg" alt=""><i class="to"></i><img class="face" src="/art/icons/house.png" width="48" height="48" alt=""></div><h2>Keep documents in-house</h2><p>fyrr runs on your own servers. With local AI models, no document ever leaves them.</p></a></li>
+  </ul>
 </section>
-<div class="steps">
-  <section class="step" id="you">
-    <div class="step__scene"><canvas class="step__sea" data-scene="you" aria-hidden="true"></canvas></div>
-    <div class="step__body">
-      <h2 class="title">Just you</h2>
-      <p class="sub">A folder on your laptop.</p>
-      <div class="step__stage"><canvas class="stage__fog step__fog" data-seed="7" data-pace="2.2" aria-hidden="true"></canvas><ul class="step__uses"><li class="panel"><p class="panel__bar"><span>Agent memory</span></p><div class="panel__body"><span>Your agent searches your notes, tickets and chats, so it remembers what you already decided.</span><ul class="sources"><li>Local files</li><li>Slack</li><li>Jira</li><li>Notion</li></ul></div></li><li class="panel"><p class="panel__bar"><span>Coding context</span></p><div class="panel__body"><span>Before the first line, your coding agent reads the ticket, the pull requests and the threads behind them.</span><ul class="sources"><li>GitHub</li><li>Jira</li><li>Slack</li></ul></div></li><li class="panel"><p class="panel__bar"><span>Local docs</span></p><div class="panel__body"><span>Search folders of Markdown, text and code by meaning and by exact words, on your own disk.</span><ul class="sources"><li>Local files</li></ul></div></li></ul></div>
-      <p class="note"><a href="docs/local-cache">Search a folder with Docker Compose</a></p>
-    </div>
-  </section>
-  <section class="step" id="team">
-    <div class="step__scene"><canvas class="step__sea" data-scene="team" aria-hidden="true"></canvas></div>
-    <div class="step__body">
-      <h2 class="title">Your team</h2>
-      <p class="sub">One S3 bucket. No server.</p>
-      <div class="step__stage"><canvas class="stage__fog step__fog" data-seed="4" data-pace="2.2" aria-hidden="true"></canvas><ul class="step__uses"><li class="panel"><p class="panel__bar"><span>Shared knowledge</span></p><div class="panel__body"><span>Index the team&rsquo;s docs, chats, tickets and code once. Every teammate&rsquo;s agent searches the same index.</span><ul class="sources"><li>Google Drive</li><li>Notion</li><li>Slack</li><li>GitHub</li></ul></div></li><li class="panel"><p class="panel__bar"><span>Code search</span></p><div class="panel__body"><span>Search code, pull requests and issues across your repositories, by meaning and by exact names.</span><ul class="sources"><li>GitHub</li><li>Local files</li></ul></div></li><li class="panel"><p class="panel__bar"><span>Support</span></p><div class="panel__body"><span>Answer customers from product docs, past tickets and the threads where the fix was explained.</span><ul class="sources"><li>Jira</li><li>Slack</li><li>Notion</li><li>Google Drive</li></ul></div></li></ul></div>
-    </div>
-  </section>
-  <section class="step" id="company">
-    <div class="step__scene"><canvas class="step__sea" data-scene="company" aria-hidden="true"></canvas></div>
-    <div class="step__body">
-      <h2 class="title">The company</h2>
-      <p class="sub">One reader behind your login.</p>
-      <div class="step__stage"><canvas class="stage__fog step__fog" data-seed="3" data-pace="2.2" aria-hidden="true"></canvas><ul class="step__uses"><li class="panel"><p class="panel__bar"><span>Company search</span></p><div class="panel__body"><span>One search across every source, from the AI apps people already use, behind your company login.</span><ul class="sources"><li>Any MCP client</li><li>OIDC login</li></ul></div></li><li class="panel"><p class="panel__bar"><span>Permissions kept</span></p><div class="panel__body"><span>fyrr checks each person&rsquo;s access inside the search, so nobody sees a document they could not open.</span><ul class="sources"><li>Keycloak</li><li>SCIM</li></ul></div></li><li class="panel"><p class="panel__bar"><span>Your cloud</span></p><div class="panel__body"><span>The index and its permissions live in your own S3 bucket. No database or search cluster to run.</span><ul class="sources"><li>S3 bucket</li><li>Local disk</li></ul></div></li></ul></div>
-    </div>
-  </section>
-  <section class="step" id="factory">
-    <div class="step__scene"><canvas class="step__sea" data-scene="factory" aria-hidden="true"></canvas></div>
-    <div class="step__body">
-      <h2 class="title">Software factory</h2>
-      <p class="sub">Coding agents that turn tickets into pull requests on their own.</p>
-      <div class="step__stage"><canvas class="stage__fog step__fog" data-seed="5" data-pace="2.2" aria-hidden="true"></canvas><ul class="step__uses"><li class="panel"><p class="panel__bar"><span>Knows the task</span></p><div class="panel__body"><span>Before it writes code, the agent looks up what was asked, what the team agreed and what was already tried.</span><ul class="sources"><li>Jira</li><li>GitHub</li><li>Slack</li><li>Notion</li></ul></div></li><li class="panel"><p class="panel__bar"><span>Sees only its part</span></p><div class="panel__body"><span>Each kind of agent reads only what its work needs. A malicious issue cannot trick it into finding anything else.</span><ul class="sources"><li>Permissions</li><li>One identity per role</li></ul></div></li><li class="panel"><p class="panel__bar"><span>Can be checked</span></p><div class="panel__body"><span>Every result says which version of your knowledge it came from, so you can check later what the agent knew.</span><ul class="sources"><li>Index version</li></ul></div></li></ul></div>
-      <p class="note"><a href="docs/software-factory">Set up a software factory</a></p>
-    </div>
-  </section>
-  <section class="step" id="builders">
-    <div class="step__scene"><canvas class="step__sea" data-scene="builders" aria-hidden="true"></canvas></div>
-    <div class="step__body">
-      <h2 class="title">Builders</h2>
-      <p class="sub">Your own agents, models and sources.</p>
-      <div class="step__stage"><canvas class="stage__fog step__fog" data-seed="9" data-pace="2.2" aria-hidden="true"></canvas><ul class="step__uses"><li class="panel"><p class="panel__bar"><span>Agent tools</span></p><div class="panel__body"><span>Give the agents you build search, fetch and filters over MCP, for one user or many.</span><ul class="sources"><li>MCP stdio</li><li>MCP HTTP</li></ul></div></li><li class="panel"><p class="panel__bar"><span>Train &amp; evaluate</span></p><div class="panel__body"><span>Train and test search agents on one fixed snapshot of the index, so every run sees the same documents.</span><ul class="sources"><li>Snapshots</li><li>Rollback</li></ul></div></li><li class="panel"><p class="panel__bar"><span>Any source</span></p><div class="panel__body"><span>Write a connector for any internal system. Documents and permissions sync like built-in ones.</span><ul class="sources"><li>Python SDK</li></ul></div></li></ul></div>
-    </div>
-  </section>
-</div>
+
+<section class="screen examples">
+  <h2>Ask a question. <span>fyrr finds the documents, your AI writes the answer.</span></h2>
+  <ul class="asked">
+    <li class="heads"><span>Question</span><span>fyrr finds</span><span>The AI answers</span></li>
+    <li><div class="q"><img class="face" src="/art/leo.png" width="48" height="48" alt=""><p><small>Sales</small>What did we promise Northwind?</p></div><i class="to"></i><div class="docs"><span><img src="/art/logos/gmail.svg" alt="Gmail">Re: Contract renewal</span><span><img src="/art/logos/salesforce.svg" alt="Salesforce">Northwind, 300 seats</span></div><i class="to"></i><p class="a">An export to Excel by 1 March. They sign as soon as it works.</p></li>
+    <li><div class="q"><img class="face" src="/art/ada.png" width="48" height="48" alt=""><p><small>On call</small>Checkout is down. What fixed it last time?</p></div><i class="to"></i><div class="docs"><span><img src="/art/logos/slack.svg" alt="Slack">Checkout is down again</span><span><img src="/art/logos/confluence.svg" alt="Confluence">When checkout is down</span></div><i class="to"></i><p class="a">A restart does not help. Raise the database limit to 400 connections.</p></li>
+    <li><div class="q"><img class="face" src="/art/agent.png" width="48" height="48" alt=""><p><small>Coding agent</small>Did we ever try to cache prices?</p></div><i class="to"></i><div class="docs"><span><img src="/art/logos/github.svg" alt="GitHub">Stop caching prices</span><span><img src="/art/logos/slack.svg" alt="Slack">Customers see old prices</span></div><i class="to"></i><p class="a">Yes. Customers saw old prices, so I will not cache them.</p></li>
+    <li><div class="q"><img class="face" src="/art/eve.png" width="48" height="48" alt=""><p><small>Support</small>Has anyone else seen error 4012?</p></div><i class="to"></i><div class="docs"><span><img src="/art/logos/zendesk.svg" alt="Zendesk">Error 4012 at login</span><span><img src="/art/logos/jira.svg" alt="Jira">Login fails after update</span></div><i class="to"></i><p class="a">Yes, it is a known bug. Version 4.2.1 fixes it.</p></li>
+    <li><div class="q"><img class="face" src="/art/grace.png" width="48" height="48" alt=""><p><small>Finance</small>Can we still cancel the office lease?</p></div><i class="to"></i><div class="docs"><span><img src="/art/logos/google-drive.svg" alt="Google Drive">Office lease.pdf</span><span><img src="/art/logos/gmail.svg" alt="Gmail">Re: Office lease</span></div><i class="to"></i><p class="a">Yes, until 31 December. After that it runs for two more years.</p></li>
+    <li><div class="q"><img class="face" src="/art/sam.png" width="48" height="48" alt=""><p><small>New colleague</small>How do I take a day off?</p></div><i class="to"></i><div class="docs"><span><img src="/art/logos/notion.svg" alt="Notion">Days off</span><span><img src="/art/logos/slack.svg" alt="Slack">Friday off?</span></div><i class="to"></i><p class="a">Tell your team two weeks ahead and put it in the calendar.</p></li>
+  </ul>
+  <p class="more">Results link to the originals. Ask from <a href="/docs/connect#claude-code">Claude&nbsp;Code</a>, <a href="/docs/connect#codex">Codex</a>, <a href="/docs/connect#cursor">Cursor</a>, <a href="/docs/connect#vs-code">VS&nbsp;Code</a>, <a href="/docs/connect#claude-desktop">Claude&nbsp;Desktop</a>, <a href="/docs/team-chat">Open&nbsp;WebUI</a>, <a href="/docs/cli">a&nbsp;terminal</a> or <a href="/docs/http-api">your&nbsp;own&nbsp;app</a>.</p>
+</section>
+
+<section class="screen teams">
+  <canvas class="top" data-seed="29" aria-hidden="true"></canvas><canvas class="bottom" data-seed="77" data-ink="red" aria-hidden="true"></canvas>
+  <h2>What each team asks. <span>Everyone finds only what they may open.</span></h2>
+  <ul class="boxes">
+    <li><div class="from"><img src="/art/logos/github.svg" alt="GitHub"><img src="/art/logos/jira.svg" alt="Jira"><img src="/art/logos/confluence.svg" alt="Confluence"><img src="/art/logos/slack.svg" alt="Slack"></div><h3>Engineering</h3><p>Why do we run two payment services?</p></li>
+    <li><div class="from"><img src="/art/logos/zendesk.svg" alt="Zendesk"><img src="/art/logos/intercom.svg" alt="Intercom"><img src="/art/logos/jira.svg" alt="Jira"></div><h3>Support</h3><p>What do we tell customers about refunds?</p></li>
+    <li><div class="from"><img src="/art/logos/salesforce.svg" alt="Salesforce"><img src="/art/logos/gmail.svg" alt="Gmail"><img src="/art/logos/google-drive.svg" alt="Google Drive"></div><h3>Sales</h3><p>Have we sold to a hospital before?</p></li>
+    <li><div class="from"><img src="/art/logos/linear.svg" alt="Linear"><img src="/art/logos/notion.svg" alt="Notion"><img src="/art/logos/slack.svg" alt="Slack"></div><h3>Product</h3><p>Who asked for a dark theme?</p></li>
+    <li><div class="from"><img src="/art/logos/asana.svg" alt="Asana"><img src="/art/logos/google-drive.svg" alt="Google Drive"><img src="/art/logos/notion.svg" alt="Notion"></div><h3>Marketing</h3><p>Which logo goes on a black background?</p></li>
+    <li><div class="from"><img src="/art/logos/notion.svg" alt="Notion"><img src="/art/logos/google-drive.svg" alt="Google Drive"><img src="/art/logos/google-calendar.svg" alt="Google Calendar"></div><h3>HR</h3><p>How long is parental leave?</p></li>
+    <li><div class="from"><img src="/art/logos/onedrive.svg" alt="OneDrive"><img src="/art/logos/gmail.svg" alt="Gmail"><img src="/art/logos/airtable.svg" alt="Airtable"></div><h3>Finance</h3><p>Who approved the new laptops?</p></li>
+    <li><div class="from"><img src="/art/logos/google-drive.svg" alt="Google Drive"><img src="/art/logos/dropbox.svg" alt="Dropbox"><img src="/art/logos/gmail.svg" alt="Gmail"></div><h3>Legal</h3><p>Have we signed an NDA with Northwind?</p></li>
+    <li><div class="from"><img src="/art/logos/microsoft-teams.svg" alt="Microsoft Teams"><img src="/art/logos/jira.svg" alt="Jira"><img src="/art/logos/confluence.svg" alt="Confluence"></div><h3>IT</h3><p>How did we fix the VPN last time?</p></li>
+    <li><div class="from"><img src="/art/logos/confluence.svg" alt="Confluence"><img src="/art/logos/google-drive.svg" alt="Google Drive"><img src="/art/logos/gitlab.svg" alt="GitLab"></div><h3>Security</h3><p>When did we last test the backups?</p></li>
+    <li><div class="from"><img src="/art/logos/trello.svg" alt="Trello"><img src="/art/logos/google-drive.svg" alt="Google Drive"><img src="/art/logos/microsoft-teams.svg" alt="Microsoft Teams"></div><h3>Operations</h3><p>What do we do when a delivery is late?</p></li>
+    <li><div class="from"><img src="/art/logos/notion.svg" alt="Notion"><img src="/art/logos/google-calendar.svg" alt="Google Calendar"><img src="/art/logos/slack.svg" alt="Slack"></div><h3>Management</h3><p>What did we decide about Berlin?</p></li>
+  </ul>
+  <p class="more">fyrr can sync the permissions of your apps. See <a href="/docs/connectors/access">how that works</a> and <a href="/docs/connectors">all connectors</a>.</p>
+</section>
+
+<section class="screen when">
+  <h2>Use fyrr when&hellip;</h2>
+  <ul>
+    <li><a href="/docs/connect"><b>Your AI should know your company</b><span>fyrr keeps an index of your apps. Your AI can search it before it answers.</span></a></li>
+    <li><a href="/docs/connectors/access"><b>Not everyone may read everything</b><span>fyrr can copy the permissions of your apps. You set what each agent may read.</span></a></li>
+    <li><a href="/docs/network"><b>Your documents have to stay with you</b><span>fyrr runs on your laptop, on your servers or in your own cloud.</span></a></li>
+    <li><a href="/docs/architecture"><b>You do not want another database</b><span>The index is files in a folder or an S3 bucket. Stop any server, nothing is lost.</span></a></li>
+    <li><a href="/docs/guides/hybrid-search"><b>You search by words and by meaning</b><span>Error 4012 and &ldquo;customers cannot log in&rdquo; lead to the same ticket.</span></a></li>
+    <li><a href="/#numbers"><b>Your agents ask all day long</b><span>fyrr searches a million documents in ~13&nbsp;ms, and each agent can run its own fyrr.</span></a></li>
+    <li><a href="/docs/alternatives"><b>You do not want to pay per person</b><span>fyrr is open source. You pay for servers, storage and AI models.</span></a></li>
+    <li><a href="/docs/connectors/authoring"><b>You also have apps of your own</b><span>Write a connector for them in Python, like the ones that come with fyrr.</span></a></li>
+  </ul>
+</section>
+
+<section class="screen fields">
+  <canvas class="top" data-seed="23" data-ink="red" aria-hidden="true"></canvas>
+  <h2>What each industry searches. <span>Documents can stay on your own servers.</span></h2>
+  <ul class="boxes">
+    <li><img class="face" src="/art/icons/software.png" width="48" height="48" alt=""><div><h3>Software</h3><p>Tickets, pull requests, docs and customer questions.</p></div></li>
+    <li><img class="face" src="/art/icons/bank.png" width="48" height="48" alt=""><div><h3>Banking</h3><p>Policies, contracts and audit reports.</p></div></li>
+    <li><img class="face" src="/art/icons/umbrella.png" width="48" height="48" alt=""><div><h3>Insurance</h3><p>Claims, terms and expert opinions.</p></div></li>
+    <li><img class="face" src="/art/icons/health.png" width="48" height="48" alt=""><div><h3>Healthcare</h3><p>Guidelines, procedures and research papers.</p></div></li>
+    <li><img class="face" src="/art/icons/law.png" width="48" height="48" alt=""><div><h3>Law firms</h3><p>Contracts, case files and client emails.</p></div></li>
+    <li><img class="face" src="/art/icons/townhall.png" width="48" height="48" alt=""><div><h3>Public sector</h3><p>Regulations, minutes and letters from citizens.</p></div></li>
+    <li><img class="face" src="/art/icons/factory.png" width="48" height="48" alt=""><div><h3>Manufacturing</h3><p>Manuals, quality reports and supplier emails.</p></div></li>
+    <li><img class="face" src="/art/icons/bolt.png" width="48" height="48" alt=""><div><h3>Energy</h3><p>Permits, inspections and outage reports.</p></div></li>
+    <li><img class="face" src="/art/icons/cap.png" width="48" height="48" alt=""><div><h3>Universities</h3><p>Papers, course materials and study rules.</p></div></li>
+  </ul>
+  <p class="more">fyrr sends no telemetry and can run without internet. Cloud AI models get your text, local ones keep it with you. <a href="/docs/network">See where data goes</a></p>
+</section>
+<div class="sand" aria-hidden="true"><canvas></canvas><canvas></canvas></div>
+
 <!--END-->
 </main>
 <!--SCRIPTS-->
-<script>
-(function () {
-  'use strict';
-  /* each step gets its own water: one ship, three sailing together, a busy harbour, two convoys in line, a dock */
-  watchFog(document.querySelectorAll('.stage__fog'));
-  chartBehind(document.getElementById('top-map'), document.getElementById('map-labels'), document.querySelector('.top__copy'), 2718);
-  Array.prototype.forEach.call(document.querySelectorAll('.step__sea'), function (c) {
-    var kind = c.dataset.scene;
-    whileVisible(c, kind === 'you' ? sailShips(c, 1, { stay: true, band: 0.4, wake: 6 })
-      : kind === 'team' ? sailShips(c, 1, { seed: 311, formation: [[0, 0], [18, -9], [18, 9]], stay: true, band: 0.3, wake: 6 })
-      : kind === 'factory' ? sailShips(c, 2, { seed: 53, formation: [[0, 0], [18, 0], [36, 0]], stay: true, band: 0.6, wake: 6 })
-      : kind === 'company' ? sailShips(c, function (width) { return width < 400 ? 5 : 8; }, { seed: 97, speed: 1.3, drift: 5, margin: 16, wake: 6 })
-      : buildShips(c, 5));
-  });
-})();
-</script>
 </body>
 </html>
