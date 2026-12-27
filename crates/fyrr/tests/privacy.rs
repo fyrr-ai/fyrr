@@ -1080,6 +1080,11 @@ mod providers {
             "child-exit",
             "child-timeout",
             "child-memory",
+            // The Linux fixture probes an abstract socket via /proc. On
+            // Darwin make the worker fail while the host and child are live.
+            #[cfg(target_os = "macos")]
+            "child-kill-worker",
+            #[cfg(not(target_os = "macos"))]
             "child-parent-error",
         ] {
             let mut sentinels = Sentinels::new();

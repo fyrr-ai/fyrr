@@ -740,12 +740,25 @@ pub(crate) struct Running {
     timeout: Duration,
 }
 
+fn result_pair() -> io::Result<(UnixStream, UnixStream)> {
+    let (stream, child_end) = UnixStream::pair()?;
+    // Darwin's small local socket buffers can cost a full POLL interval
+    // per fragment. Give a maximum report room to cross in 16 fills.
+    #[cfg(target_os = "macos")]
+    {
+        use rustix::net::sockopt::{set_socket_recv_buffer_size, set_socket_send_buffer_size};
+        set_socket_recv_buffer_size(&stream, 64 * 1024)?;
+        set_socket_send_buffer_size(&child_end, 64 * 1024)?;
+    }
+    stream.set_nonblocking(true)?;
+    Ok((stream, child_end))
+}
+
 impl Running {
     pub(crate) fn spawn_with_memory(job: &Job, timeout: Duration, memory: u64) -> io::Result<Self> {
         #[cfg(target_os = "linux")]
         set_child_subreaper(Some(Pid::INIT))?;
-        let (stream, child_end) = UnixStream::pair()?;
-        stream.set_nonblocking(true)?;
+        let (stream, child_end) = result_pair()?;
         let mut cmd = command(job)?;
         let child = cmd
             .stdin(Stdio::from(OwnedFd::from(child_end)))
@@ -1112,8 +1125,7 @@ mod tests {
         assert!(python.exists(), "run scripts/doctor");
 
         // 1. Valid report sent over the private anonymous pair (no abstract socket).
-        let (stream, child_end) = UnixStream::pair().unwrap();
-        stream.set_nonblocking(true).unwrap();
+        let (stream, child_end) = result_pair().unwrap();
         let mut cmd = Command::new(&python);
         let child = cmd
             .args(["-P", "-c", "import os; os.write(0, b'real-worker-result')"])
@@ -1157,14 +1169,14 @@ mod tests {
             "fyrr-worker-oversize-test-{}.pid",
             std::process::id()
         ));
-        let (stream, child_end) = UnixStream::pair().unwrap();
-        stream.set_nonblocking(true).unwrap();
+        let (stream, child_end) = result_pair().unwrap();
         let script = r#"
-import os, subprocess, sys, time
+import socket, subprocess, sys, time
 child = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
 with open(sys.argv[1], "w") as f:
     f.write(str(child.pid))
-os.write(0, b"x" * ((1 << 20) + 1))
+channel = socket.socket(fileno=0)
+channel.sendall(b"x" * ((1 << 20) + 1))
 time.sleep(60)
 "#;
         let mut cmd = Command::new(&python);
