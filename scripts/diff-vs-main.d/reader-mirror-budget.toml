@@ -6,7 +6,10 @@
 [fixture]
 documents = 8
 namespace_settings = "fts_positions = true\n"
-mirror_max_bytes = 40000
+# Keep a partial mirror, smaller than either 27,531-byte initial data file.
+# Otherwise the lexical and dense lanes can share in-flight page reads
+# depending on when the embedding arrives.
+mirror_max_bytes = 24000
 env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000078" }
 append = """
 [[identity.api_keys]]
@@ -21,7 +24,7 @@ metrics_listen = "127.0.0.1:{port2}"
 
 [[expect]]
 match = '^query \| answer\.metadata\.telemetry\.(stage_)?s3_'
-why = "the reader's prewarm races the first query: main against main reads 29 to 31 objects for it"
+why = "the reader's prewarm races the first query for the same files"
 
 [[expect]]
 match = '^stop the reader \| messages\[\d+\]: ("authorization_cache subjects=1 estimated_private_bytes=1001 accounted_bytes=2764 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=681 accounted_bytes=2068 capacity_subjects=1024 capacity_bytes=134217728"|"authorization_cache subjects=1 estimated_private_bytes=689 accounted_bytes=2068 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=993 accounted_bytes=2764 capacity_subjects=1024 capacity_bytes=134217728")$'

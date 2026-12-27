@@ -1441,6 +1441,8 @@ fixture = "{self.root / "input.json"}"
             # Requests that depend on timing: concurrent writes, or maintenance
             # turns that end by the clock on slower storage.
             result.pop("requests", None)
+        elif step.get("lookup_aliases"):
+            result["lookup_aliases"] = self.lookup_aliases()
         for name_ in step.get("record", []):
             path = self.root / name_
             result.setdefault("files", {})[name_] = (
@@ -1810,6 +1812,36 @@ fixture = "{self.root / "input.json"}"
             counts[f"{entry['method']} {entry['error_code']} {target}"] += 1
         return dict(sorted(counts.items()))
 
+    def lookup_aliases(self):
+        """New lookup paths served by another copy in a previously warm mirror."""
+        root = f"namespaces/{self.namespace}"
+        manifest = json.loads(self.read(f"{root}/head.json"))["content"]["manifest"]
+        current = json.loads(self.read(f"{root}/{manifest}"))
+        previous = current["previous_publication_id"]
+        old = json.loads(self.read(f"{root}/{Path(manifest).parent}/{previous}.json"))
+
+        def lookups(publication):
+            # MirrorStore::manifest_files shares whole index files up to one page.
+            for file in publication["files"]:
+                path = Path(file["path"])
+                if (
+                    path.parts[0] == "_indices"
+                    and path.name in ("bitmap_page_lookup.lance", "page_lookup.lance")
+                    and file["size_bytes"] <= 4096
+                ):
+                    yield path, (path.name, file["size_bytes"], file["digest"])
+
+        # Only a path retained in this generation can supply a warm copy.
+        files = set(lookups(current))
+        warm = files.intersection(lookups(old))
+        seen = {key for _, key in warm}
+        aliases = collections.Counter()
+        for path, key in files - warm:
+            if key in seen:
+                aliases[f"GET ok dataset.lance/_indices/{{uuid}}/{path.name}"] += 1
+            seen.add(key)
+        return aliases
+
     def read(self, name):
         return self.store.read(f"{self.prefix}/{name}")
 
@@ -2168,13 +2200,21 @@ def differences(base, head):
             keyed[result["step"] if n == 1 else f"{result['step']} ({n})"] = result
         return keyed
 
+    def by_kind(counts):
+        kinds = collections.Counter()
+        for key, count in counts.items():
+            method, _, target = key.split(" ", 2)
+            kinds[f"{method} {target.split('/')[0]}"] += count
+        return kinds
+
     base, head = by_name(base), by_name(head)
     for name in list(base) + [n for n in head if n not in base]:
         if name not in head or name not in base:
             found.append(f"{name} | step: {'only on base' if name in base else 'only on head'}")
             continue
-        left = {k: v for k, v in base[name].items() if k not in ("seconds", "requests")}
-        right = {k: v for k, v in head[name].items() if k not in ("seconds", "requests")}
+        skip = ("seconds", "requests", "lookup_aliases")
+        left = {k: v for k, v in base[name].items() if k not in skip}
+        right = {k: v for k, v in head[name].items() if k not in skip}
         left, right = (
             dict(line.split(": ", 1) for line in flatten(left)),
             dict(line.split(": ", 1) for line in flatten(right)),
@@ -2182,19 +2222,18 @@ def differences(base, head):
         for key in sorted(set(left) | set(right)):
             if left.get(key) != right.get(key):
                 found.append(f"{name} | {key}: {left.get(key, '-')} -> {right.get(key, '-')}")
-        requests = (base[name].get("requests", {}), head[name].get("requests", {}))
-        for key in sorted(set(requests[0]) | set(requests[1])):
-            a, b = requests[0].get(key, 0), requests[1].get(key, 0)
-            if a != b:
-                found.append(f"{name} | request {key}: {a} -> {b}")
-        kinds = [collections.Counter(), collections.Counter()]
-        for side, counted in zip(kinds, requests, strict=True):
-            for key, count in counted.items():
-                method, _, target = key.split(" ", 2)
-                side[f"{method} {target.split('/')[0]}"] += count
-        for key in sorted(set(kinds[0]) | set(kinds[1])):
-            if kinds[0][key] != kinds[1][key]:
-                found.append(f"{name} | requests by kind {key}: {kinds[0][key]} -> {kinds[1][key]}")
+        requests = [r.get("requests", {}) for r in (base[name], head[name])]
+        aliases = [r.get("lookup_aliases", {}) for r in (base[name], head[name])]
+        for label, physical, shared in (
+            ("request", requests, aliases),
+            ("requests by kind", [by_kind(r) for r in requests], [by_kind(r) for r in aliases]),
+        ):
+            for key in sorted(set().union(*physical, *shared)):
+                a, b = (side.get(key, 0) for side in physical)
+                x, y = (side.get(key, 0) for side in shared)
+                if a + x != b + y:
+                    detail = f"{a} + {x} aliases -> {b} + {y} aliases" if x or y else f"{a} -> {b}"
+                    found.append(f"{name} | {label} {key}: {detail}")
     return found
 
 
@@ -2232,6 +2271,7 @@ STEP = {
             *("snapshot_parts", "requests", "ignore_messages", "ignore_requests", "timeout"),
             *("env", "embeddings", "wait_held", "sleep", "background", "port", "stop"),
             "connector",
+            "lookup_aliases",
             "collect",
             "want",
         ]

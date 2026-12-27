@@ -162,6 +162,7 @@ want = { base = 1, head = 0 } # the exit code the step must end with (or `want =
 requests = true               # false: requests depend on time; "local": only on local storage.
                               # `stop` and `writer maintain` steps default to false: background
                               # work and maintenance turns run by the clock
+lookup_aliases = true         # compare lookup GETs after a fully warm publication (below)
 ignore_messages = ["^writer_busy "]      # lines whose number depends on timing
 ignore_requests = ['auxiliary\.idx$']   # request lines that background work makes at any moment
 gate = { storage = [...] }    # at the provider's gate-ready: change storage, then gate-go
@@ -170,6 +171,12 @@ events = [
     do = "run", steps = [ { host = "commit", run = ["writer", "commit"] } ] },
 ]
 ```
+
+Use `lookup_aliases` for the first read of a new segment after `warm_ready`.
+The mirror shares small index files with identical bytes. The comparison adds
+one to the GET count for each new lookup path of at most 4 KiB that shares
+its size and digest with a warm or another new lookup of the same kind.
+`--json` keeps the physical requests and the alias counts separately.
 
 With `fake`, the head's script of `connectors/tests` runs on both sides, a fresh
 world for each; `{endpoint}` in `source` is its address. A step's
