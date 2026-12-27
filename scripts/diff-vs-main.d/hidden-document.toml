@@ -4,7 +4,15 @@ storage = ["local"]
 [fixture]
 documents = 2
 reader_live = false
-publish = true
+publish = false
+
+# The default setup snapshots the first publication and warms the third mirror.
+[[step]]
+name = "publish"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+snapshot = false
 
 [[step]]
 name = "hide"
@@ -49,6 +57,29 @@ run = ["reader", "search", "fixture document", "--limit", "10"]
 want = 0
 snapshot = false
 
+# Only the third fragment contains this term. Use a fresh mirror.
+[[step]]
+name = "sync selective"
+files = { "sources/2.txt" = "selectiveterm" }
+run = ["writer", "sync", "allowed", "--full"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "commit selective"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "cold selective"
+host = "snapshot"
+bin = "reader"
+run = ["reader", "search", "selectiveterm"]
+want = 0
+snapshot = false
+
 [[step]]
 name = "show"
 run = ["writer", "document", "show", "--source", "allowed", "--root-id", "0.txt"]
@@ -75,7 +106,7 @@ match = '^(hide|show) \| (request GET ok head\.json: 0 -> 2|request PUT ok head\
 why = "Each new command takes the lease and publishes one policy without touching the dataset."
 
 [[expect]]
-match = '^(sync a new revision|commit|cold miss|search while hidden|repeat while hidden|search after show) \| request GET ok policy/(1-\{hex\}\.json: [13] -> 0|[23]-\{hex\}\.json: 0 -> [13])$'
+match = '^(sync a new revision|commit|sync selective|commit selective|cold selective|cold miss|search while hidden|repeat while hidden|search after show) \| request GET ok policy/(1-\{hex\}\.json: [13] -> 0|[23]-\{hex\}\.json: 0 -> [13])$'
 why = "The same number of reads follows the head to the current policy generation."
 
 [[expect]]
@@ -83,29 +114,41 @@ match = '^(search|repeat) while hidden \| report\[0\]: .*"root_id": "0.txt".*"ro
 why = "The new revision of 0.txt is absent from the lexical candidates."
 
 [[expect]]
-match = '^(?:search|repeat) while hidden \| messages\[[01]\]: "authorization_cache subjects=1 estimated_private_bytes=\d+ accounted_bytes=\d+ (capacity_subjects=\d+ capacity_bytes=\d+)" -> "authorization_cache subjects=1 estimated_private_bytes=\d+ accounted_bytes=\d+ \1"$'
-why = "The cached mask covers one fewer fragment."
+match = '^cold selective \| report\[0\]: (\{"hits": \[\{.*"root_id": "2.txt".*?"lexical_candidates_fetched": 1,).* -> \1'
+why = "The same hit and score come from the third fragment. Its key is read before ranking, changing only I/O telemetry."
 
 [[expect]]
-match = '^search while hidden \| request GET ok dataset\.lance/_indices/\{uuid\}/(bitmap_page_lookup\.lance: (9|10) -> (9|10)|page_lookup\.lance: ([7-9]|10) -> ([7-9]|10))$'
+match = '^(cold miss|cold selective|(search|repeat) while hidden) \| (messages: - -> \[\]|messages\[[01]\]: "authorization_cache subjects=1 estimated_private_bytes=\d+ accounted_bytes=\d+ capacity_subjects=\d+ capacity_bytes=\d+" -> -)$'
+why = "A mask restricted to the matches cannot enter the subject cache."
+
+[[expect]]
+match = '^cold miss \| request GET ok dataset\.lance/(_deletions/0-9-\{hex\}\.arrow: 1 -> 0|_indices/\{uuid\}/(auxiliary|index)\.idx: 2 -> 0)$'
+why = "A term absent from all segments needs no row mask, deletion file or vector routing."
+
+[[expect]]
+match = '^cold miss \| request GET ok dataset\.lance/_indices/\{uuid\}/(bitmap_page_lookup\.lance: (9|10) -> [7-9]|page_lookup\.lance: ([7-9]|10) -> ([7-9]|10)|metadata\.lance: [34] -> [34])$'
+why = "Cold lookup counts vary. The miss does not need the grant's source bitmap."
+
+[[expect]]
+match = '^cold miss \| requests by kind GET dataset\.lance: 3[2-6] -> (2[5-9]|30)$'
+why = "The miss skips the deletion file and four vector reads. Neither side reads a data file."
+
+[[expect]]
+match = '^search while hidden \| request GET ok dataset\.lance/_indices/\{uuid\}/(bitmap_page_lookup\.lance: (9|10) -> (9|10)|page_lookup\.lance: ([7-9]|10) -> ([7-9]|10)|metadata\.lance: [34] -> [34])$'
 why = "Repeated main runs read the two cold lookup files 9 to 10 and 7 to 10 times."
 
 [[expect]]
 match = '^search while hidden \| requests by kind GET dataset\.lance: 3[4-8] -> 3[4-8]$'
-why = "Both main runs made 18 other dataset reads. The repeat and the search after show must match exactly."
+why = "Only the index lookup counts vary. Data file GETs must match on every search."
 
 [[expect]]
-match = '^cold miss \| (messages: - -> \[\]|request GET ok dataset\.lance/(_deletions/0-9-\{hex\}\.arrow: 1 -> 0|_indices/\{uuid\}/(auxiliary|index)\.idx: 2 -> 0))$'
-why = "A term absent from all segments needs no row mask, deletion file or vector routing."
+match = '^cold selective \| request GET ok dataset\.lance/_indices/\{uuid\}/(bitmap_page_lookup\.lance: 1[2-5] -> 1[2-5]|page_lookup\.lance: ([89]|1[0-2]) -> ([89]|1[0-2])|metadata\.lance: [56] -> [56])$'
+why = "The third segment adds another set of cold index lookups on both sides."
 
 [[expect]]
-match = '^(cold miss \| messages\[[01]\]|(search|repeat) while hidden \| messages\[1\]): "authorization_cache subjects=1 estimated_private_bytes=\d+ accounted_bytes=\d+ capacity_subjects=\d+ capacity_bytes=\d+" -> -$'
-why = "The miss caches no admission. The lexical hits cache a mask without vector partition maps."
+match = '^cold selective \| requests by kind GET dataset\.lance: (4[3-9]|5[01]) -> (4[3-9]|5[01])$'
+why = "Allow the lookup range above. The only data GET must still be the matching fragment."
 
 [[expect]]
-match = '^cold miss \| request GET ok dataset\.lance/_indices/\{uuid\}/(bitmap_page_lookup\.lance: (9|10) -> [89]|page_lookup\.lance: ([7-9]|10) -> ([7-9]|10))$'
-why = "Cold lookup counts vary. The miss does not need the grant's source bitmap."
-
-[[expect]]
-match = '^cold miss \| requests by kind GET dataset\.lance: 3[2-6] -> (2[6-9]|30)$'
-why = "The miss saves five fixed reads and one bitmap lookup. Neither side reads a data file."
+match = '^search after show \| (request GET ok dataset\.lance/_indices/\{uuid\}/(bitmap_)?page_lookup\.lance: [1-5] -> [1-5]|requests by kind GET dataset\.lance: 1[2-6] -> 1[2-6])$'
+why = "The original mirror has the first two segments. Only the new segment has cold lookups."

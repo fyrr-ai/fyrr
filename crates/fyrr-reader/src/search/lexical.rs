@@ -157,28 +157,13 @@ async fn open_fts_segments(
 }
 
 impl PreparedReader {
-    /// A proof of absence only. Any uncertainty, unindexed fragment, other
-    /// ranking input or alternative spelling needs the full document mask.
-    pub(super) async fn lexical_miss(&self, args: &QueryRequest) -> bool {
-        let search = &args.search;
-        let Some(query) = search.query.as_deref() else {
-            return false;
-        };
-        if !matches!(self.rows, RowSelection::Pending)
-            || search.vector.is_some()
-            || search.vectors.is_some()
-            || search.vector_attribute.is_some()
-            || search.me.is_some()
-            || search.filter_tree().is_some()
-            || args.members.retrieval == Some(Retrieval::Vector)
-            || args.members.query_attributes.is_some()
-            || args.members.query_fuzziness.is_some()
-            || Self::fts_requires_sql_prefilter(
-                &self.dataset,
-                &self.generation.publication.indexes,
-                &TextMatch::default(),
-            )
-        {
+    /// If no segment holds a scoring term, skip even the grant scan.
+    pub(super) async fn lexical_miss(&self, query: &str) -> bool {
+        if Self::fts_requires_sql_prefilter(
+            &self.dataset,
+            &self.generation.publication.indexes,
+            &TextMatch::default(),
+        ) {
             return false;
         }
         let Ok(tokenizer) = self

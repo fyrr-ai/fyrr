@@ -473,6 +473,15 @@ impl PreparedReader {
 
     /// Scans the admitted rows matching the SQL from [`selection_filter`].
     pub(crate) async fn scan_filter(&self, filter: &str) -> Result<Arc<RowAddrMask>> {
+        // A lexical request may have already restricted its grant to matching
+        // documents. The scalar index alone does not know that restriction.
+        if self.rows.is_page() {
+            let _turn = self.scan_turn().await?;
+            let mut rows =
+                Self::filter_rows(&self.dataset, filter, &RowAddrMask::all_rows()).await?;
+            rows.mask(self.rows.eligible());
+            return Ok(Arc::new(RowAddrMask::from_allowed(rows)));
+        }
         let predicate = format!("({}) AND ({filter})", self.admission_predicate()?);
         #[cfg(test)]
         self.test_hooks.filter_scan.wait_once().await;
@@ -591,7 +600,7 @@ impl PreparedReader {
         selected: &RowAddrMask,
         budget: &crate::generation::MemoryPool,
     ) -> Result<RowAddrMask> {
-        Self::scan_contains(dataset, &condition, selected, budget, false).await
+        Self::scan_contains(dataset, &condition, selected, budget, false, None).await
     }
 
     /// Only the lexical lane can return hits. If none of its matches pass
@@ -607,12 +616,57 @@ impl PreparedReader {
         let filter = self.contains_query(attribute, any, false).await?;
         let budget = &self.namespace.budget;
         if matches.max_len() != Some(0) {
-            let rows = Self::scan_contains(&self.dataset, &filter, matches, budget, false).await?;
+            let rows =
+                Self::scan_contains(&self.dataset, &filter, matches, budget, false, None).await?;
             if rows.max_len() != Some(0) {
                 return Ok(rows);
             }
         }
-        Self::scan_contains(&self.dataset, &filter, self.selected_rows(), budget, true).await
+        Self::scan_contains(
+            &self.dataset,
+            &filter,
+            self.selected_rows(),
+            budget,
+            true,
+            None,
+        )
+        .await
+    }
+
+    /// Scan all matches under the grant, without a top-k cutoff. Lance
+    /// projects document keys only for the matching rows. The final ranked
+    /// search uses the resulting withdrawal-free mask as its prefilter.
+    pub(crate) async fn document_matches(
+        &self,
+        text: &str,
+        all: bool,
+        grant: &RowAddrMask,
+        hidden: &BTreeSet<(&str, &str)>,
+    ) -> Result<RowAddrMask> {
+        let query = MatchQuery::new(text.into())
+            .with_column(Some("searchable_text".into()))
+            .with_operator(if all { Operator::And } else { Operator::Or });
+        let condition = self
+            .contains_scan(
+                FtsQuery::Match(query),
+                (
+                    fyrr_core::layout::NamespaceLayout::FTS_INDEX,
+                    "searchable_text",
+                ),
+                &self.manifest.settings.namespace.analyzer,
+                text,
+                false,
+            )
+            .await?;
+        Self::scan_contains(
+            &self.dataset,
+            &condition,
+            grant,
+            &self.namespace.budget,
+            false,
+            Some(hidden),
+        )
+        .await
     }
 
     async fn scan_contains(
@@ -621,6 +675,7 @@ impl PreparedReader {
         selected: &RowAddrMask,
         budget: &crate::generation::MemoryPool,
         first_only: bool,
+        hidden: Option<&BTreeSet<(&str, &str)>>,
     ) -> Result<RowAddrMask> {
         let rows = selected.max_len().unwrap_or_else(|| {
             dataset
@@ -641,7 +696,12 @@ impl PreparedReader {
         loop {
             let _claim = budget.try_claim(condition.claim(bound)).ok_or(Busy)?;
             let mut scan = dataset.scan();
-            scan.project::<&str>(&[]).map_err(|_| IncompatibleIndex)?;
+            let columns: &[&str] = if hidden.is_some() {
+                &["source_id", "root_id"]
+            } else {
+                &[]
+            };
+            scan.project(columns).map_err(|_| IncompatibleIndex)?;
             scan.prefilter(true)
                 .with_row_id_prefilter(selected.clone())
                 .with_row_id();
@@ -656,9 +716,22 @@ impl PreparedReader {
                 .map_err(|_| StorageUnavailable)?;
             let (mut allowed, mut matches) = (RowAddrTreeMap::new(), 0u64);
             while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
-                let batch = ids(&batch)?.values();
-                crate::search::row_masks::admit_checked(&mut allowed, batch, selected)?;
-                matches += batch.len() as u64;
+                let ids = ids(&batch)?.values();
+                if let Some(hidden) = hidden {
+                    let sources = strings(&batch, "source_id")?;
+                    let roots = strings(&batch, "root_id")?;
+                    for (row, &id) in ids.iter().enumerate() {
+                        if !selected.selected(id) {
+                            return Err(AuthorizationUnavailable);
+                        }
+                        if !hidden.contains(&(sources.value(row), roots.value(row))) {
+                            allowed.insert(id);
+                        }
+                    }
+                } else {
+                    crate::search::row_masks::admit_checked(&mut allowed, ids, selected)?;
+                }
+                matches += ids.len() as u64;
             }
             scanned += matches;
             if first_only || matches < bound {

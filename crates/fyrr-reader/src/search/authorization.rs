@@ -41,6 +41,10 @@ impl RowSelection {
         }
     }
 
+    pub(crate) fn is_page(&self) -> bool {
+        matches!(self, Self::Page(_))
+    }
+
     pub(super) fn complete(&self) -> Option<&Arc<Admission>> {
         match self {
             Self::Complete { admission, .. } => Some(admission),
@@ -215,7 +219,7 @@ impl PreparedReader {
         self.build_rows().await
     }
 
-    pub(super) async fn build_rows(&mut self) -> Result<()> {
+    async fn build_rows(&mut self) -> Result<()> {
         let build_started = Instant::now();
         let (admission, built) = match self.admission_plan()? {
             AdmissionPlan::Cached(admission) => (admission, false),
@@ -258,6 +262,80 @@ impl PreparedReader {
                         .boxed()
                 });
         Ok(AdmissionPlan::Wait(shared))
+    }
+
+    /// A query can use a partial mask only for the lifetime of this request.
+    /// No row outside the complete set of text matches can win a lexical slot.
+    pub(super) async fn admit_matches(&mut self, args: &QueryRequest) -> Result<()> {
+        let search = &args.search;
+        let lexical = |retrieval| match retrieval {
+            Some(Retrieval::Lexical) => true,
+            Some(Retrieval::Vector) => false,
+            None => !self.published().embedding().reader_live,
+        };
+        let subs = args.members.sub_queries.as_deref().unwrap_or_default();
+        if search.vector.is_some()
+            || search.vectors.is_some()
+            || search.vector_attribute.is_some()
+            || args.members.query_attributes.is_some()
+            || args.members.query_fuzziness.is_some()
+            || (subs.is_empty() && !lexical(args.members.retrieval))
+            || subs.iter().any(|sub| {
+                sub.has_dense() || sub.vector_attribute.is_some() || !lexical(sub.retrieval)
+            })
+        {
+            return self
+                .build_rows()
+                .await
+                .map_err(|_| AuthorizationUnavailable);
+        }
+        if let Some(query) = search.query.as_deref()
+            && self.lexical_miss(query).await
+        {
+            self.rows = RowSelection::Page(Arc::new(RowAddrMask::allow_nothing()));
+            return Ok(());
+        }
+        let queries = search
+            .query
+            .iter()
+            .chain(search.queries.iter().flatten())
+            .chain(subs.iter().filter_map(|sub| sub.query.as_ref()));
+        // Use the ordinary index-only grant. Never publish or cache it as an
+        // admission: it still includes withdrawals.
+        let mut predicate = self.row_predicate()?;
+        if let Some(filter) = search.filter_tree() {
+            let filter = crate::filter::published_filter(filter.tree(), &self.manifest)?;
+            predicate = format!("({predicate}) AND ({filter})");
+        }
+        let (grant, _) = Self::admission_rows(
+            &self.dataset,
+            &predicate,
+            &self.policy.retired_sources,
+            &BTreeSet::new(),
+        )
+        .await?;
+        let grant = RowAddrMask::from_allowed(grant);
+        let mut allowed = RowAddrTreeMap::new();
+        let hidden = self
+            .policy
+            .hidden_documents
+            .iter()
+            .map(|key| (key.source_id.as_str(), key.root_id.as_str()))
+            .collect();
+        for query in queries {
+            let matches = self
+                .document_matches(
+                    query,
+                    args.members.query_match == Some(TermMatch::All),
+                    &grant,
+                    &hidden,
+                )
+                .await?;
+            allowed |= matches.allow_list().ok_or(AuthorizationUnavailable)?;
+        }
+        self.rows = RowSelection::Page(Arc::new(RowAddrMask::from_allowed(allowed)));
+        self.settle_once().await;
+        Ok(())
     }
 
     /// Keep a complete index result as bitmaps unless there are withdrawals.
@@ -406,10 +484,10 @@ impl PreparedReader {
         Ok(())
     }
 
-    /// A withdrawn document makes the mask read document keys. A lexical miss
-    /// can be proved from the index alone, before building that mask.
+    /// Wait for the request before choosing between a complete withdrawal
+    /// mask and one restricted to the rows matching its scoring terms.
     pub(super) fn defer_document_keys(&self) -> bool {
-        !self.policy.hidden_documents.is_empty() && !self.published().embedding().reader_live
+        !self.policy.hidden_documents.is_empty()
     }
 
     /// What stdio builds before it serves: its one subject is known then, so

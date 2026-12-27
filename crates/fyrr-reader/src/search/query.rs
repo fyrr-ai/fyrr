@@ -157,12 +157,8 @@ impl PreparedReader {
         self.returned_columns(args.members.fields.as_ref())?;
         rerank::scored_column(self, args.members.rerank.as_ref())?;
         ranking::check(&self.manifest.settings.namespace.attributes, args)?;
-        // A pending grant selects no rows. Keep it pending only if no scoring
-        // term exists anywhere, so the normal validation and output checks run.
-        if defer && self.rows.complete().is_none() && !self.lexical_miss(args).await {
-            self.build_rows()
-                .await
-                .map_err(|_| AuthorizationUnavailable)?;
+        if defer && self.rows.complete().is_none() {
+            self.admit_matches(args).await?;
         }
         let deadline = deadline.unwrap_or_else(|| {
             total
