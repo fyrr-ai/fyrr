@@ -2011,7 +2011,21 @@ texts = [
 
 [[limit]]
 doc = "docs/connectors/outlook.md"
-texts = ["name or address over 1 KiB", "16 MiB response limit"]
+texts = ["name or address over 1 KiB", "16 MiB response limit", "positions exceed 16 KiB"]
+
+[[example]]
+doc = "docs/connectors/outlook.md"
+texts = ["At 100 ms per request"]
+
+[[derived]]
+doc = "docs/connectors/outlook.md"
+text = "| Content, permissions and members | {} | {} s |"
+values = ["1202 + 2 * 402 + 3", "(1202 + 2 * 402 + 3) * 0.1"]
+
+[[derived]]
+doc = "docs/connectors/outlook.md"
+text = "| Default first sync including reconcile | {} | {} s |"
+values = ["1202 + 3 * 402 + 4", "(1202 + 3 * 402 + 4) * 0.1"]
 
 [[limit]]
 doc = "docs/connectors/jsonl.md"

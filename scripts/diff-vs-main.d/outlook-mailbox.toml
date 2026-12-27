@@ -1,0 +1,40 @@
+# A single mailbox still needs just the folder and the messages on each walk.
+storage = ["local"]
+
+[fixture]
+documents = 0
+publish = false
+env = { FYRR_TEST_OUTLOOK = "synthetic" }
+
+[fixture.fake]
+script = "test_outlook.py"
+request_log = true
+source = """
+[[sources]]
+id = "mail"
+type = "outlook"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+access_token = { env = "FYRR_TEST_OUTLOOK" }
+api_endpoint = "{endpoint}"
+[sources.scope]
+mailbox_id = "12345678-1234-1234-1234-123456789abc"
+folder_id = "AAMk+/A="
+"""
+
+[[step]]
+name = "read one folder"
+run = ["writer", "sync", "mail", "--kind", "content"]
+want = 0
+
+[[step]]
+name = "publish the message"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "rescan the same folder"
+run = ["writer", "sync", "mail", "--kind", "content", "--kind", "reconcile"]
+want = 0

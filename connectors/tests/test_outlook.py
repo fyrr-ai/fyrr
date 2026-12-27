@@ -2,6 +2,7 @@
 
 import base64
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from urllib.parse import parse_qs, quote, urlsplit
 
@@ -487,3 +488,304 @@ def test_explicit_scope():
     ]:
         with pytest.raises(ConfigError):
             Scope.parse({"mailbox_id": mailbox, "folder_id": folder})
+
+
+def _user(letter):
+    return f"{letter * 8}-1234-4234-8234-123456789abc"
+
+
+@pytest.fixture
+def team(monkeypatch):
+    from types import SimpleNamespace
+
+    from fake_http import WorldAdapter
+
+    from fyrr_connectors import _http
+
+    scope = {"group_id": MAILBOX, "folder_id": "inbox", "since_days": 7}
+    app = {"tenant_id": MAILBOX, "client_id": MAILBOX, "client_secret": {"env": "APP_KEY"}}
+    state = SimpleNamespace(
+        scope=scope,
+        known={},
+        cursor=None,
+        calls=[],
+        members=[],
+        pages=iter(()),
+        denied={},
+        quota={},
+        messages={},
+        damaged={},
+        changes={},
+        download=None,
+        limit=4096,
+    )
+
+    def join(letter):
+        state.members.append(
+            graph_object(
+                "user",
+                id=_user(letter),
+                accountEnabled=True,
+                userType="Member",
+                userPrincipalName=f"{letter}@example.org",
+            )
+        )
+        state.messages[letter] = ["shared", "private"]
+
+    for letter in "abc":
+        join(letter)
+
+    def answer(request):
+        url = urlsplit(request.url)
+        if request.method == "POST":
+            assert url.netloc == "login.microsoftonline.com"
+            return 200, {"access_token": "app", "expires_in": 3600}, {}
+        assert (
+            url.netloc == "graph.microsoft.com" and request.headers["Authorization"] == "Bearer app"
+        )
+        if url.path == f"/v1.0/groups/{MAILBOX}/members":
+            if "$skip" not in url.query:
+                assert "accountEnabled" in parse_qs(url.query)["$select"][0]
+            page = next(state.pages, {"value": state.members})
+            return (403, {}, {}) if page is None else (200, page, {})
+        letter = url.path.split("/")[3][0]
+        path = url.path.removeprefix(f"/v1.0/users/{_user(letter)}/mailFolders/inbox")
+        state.calls.append((letter, path))
+        if (
+            path.startswith("/messages/")
+            and letter in state.quota
+            and (
+                sum(u == letter and p.startswith("/messages/") for u, p in state.calls)
+                > state.quota[letter]
+            )
+        ):
+            return 429, {}, {}
+        if letter in state.denied:
+            return state.denied[letter], {"error": {"code": "MailboxNotEnabledForRESTAPI"}}, {}
+        if not path:
+            return 200, {"id": FOLDER if letter == "a" else letter, "isHidden": False}, {}
+        items = [
+            MESSAGE
+            | {
+                "id": i,
+                "parentFolderId": FOLDER if letter == "a" else letter,
+                "hasAttachments": i == "shared",
+                "changeKey": state.changes.get((letter, i), "v1"),
+            }
+            for i in state.messages[letter]
+        ]
+        if path == "/messages":
+            query = parse_qs(url.query)
+            cutoff = datetime.fromisoformat(
+                query["$filter"][0].removeprefix("receivedDateTime ge ")
+            )
+            expected = datetime.now(UTC) - timedelta(days=scope.get("since_days", 30))
+            assert abs((cutoff - expected).total_seconds()) < 10
+            assert "body" not in query["$select"][0]
+            return 200, {"value": items}, {}
+        identity = path.split("/")[2]
+        item = next(m for m in items if m["id"] == identity)
+        file = _file("file", b"sample" * 100)
+        if path.endswith("/attachments"):
+            return 200, {"value": [file]}, {}
+        if path.endswith("/file"):
+            if isinstance(state.download, int):
+                return state.download, {}, {}
+            return 200, state.download or file, {}
+        return 200, item | state.damaged.get((letter, identity), {}), {}
+
+    original = _http.session
+
+    def session(headers=None):
+        opened = original(headers)
+        opened.mount("https://", WorldAdapter(answer))
+        return opened
+
+    monkeypatch.setenv("APP_KEY", "synthetic")
+    monkeypatch.setattr(_http, "session", session)
+
+    def source(full=False):
+        result = scan("outlook", {"app": app}, scope, state.known, readers=(), full=full)
+        result.context = replace(
+            result.context, limits=replace(result.context.limits, document_max_bytes=state.limit)
+        )
+        return result
+
+    def sync(full=False):
+        state.calls.clear()
+        rows = {}
+        for batch in source(full).content(state.cursor):
+            state.cursor = batch.cursor
+            assert len(batch.cursor.encode()) <= 16384
+            for row in batch.changes.to_pylist():
+                root = row["root_id"]
+                rows[root] = row["sections"]
+                state.known[root] = row["source_revision"]
+        return rows
+
+    state.join, state.source, state.sync = join, source, sync
+    state.grants = lambda: {
+        g.root_id: g.readers for b in source().permissions(None) for g in b.documents
+    }
+    state.listed = lambda: {r for b in source().listing(None) for r in b.root_ids}
+    return state
+
+
+def test_team_mailboxes(team):
+    team.members.extend(graph_object(kind) for kind in ("device", "servicePrincipal", "group"))
+    team.members.extend(
+        [team.members[0] | {"userType": "Guest"}, graph_object("user", id=_user("d"))]
+    )
+    for invalid in (
+        {"since_days": 0},
+        {"since_days": 366},
+        {"since_days": True},
+        {"group_id": "not-a-guid"},
+        {"mailbox_id": MAILBOX},
+    ):
+        with pytest.raises(ConfigError):
+            Scope.parse(team.scope | invalid)
+    with pytest.raises(ConfigError):
+        scan("outlook", {"access_token": {"env": "TOKEN"}}, team.scope, {}, readers=())
+    first = {
+        "value": team.members[:1],
+        "@odata.nextLink": f"https://graph.microsoft.com/v1.0/groups/{MAILBOX}/members?$skip=1",
+    }
+    team.pages = iter([first, {"value": team.members[1:]}])
+    rows = team.sync()
+    assert len(rows) == 6 and team.listed() == rows.keys()
+    assert team.grants() == {r: (f"usr:graph:graph.microsoft.com:{r.split(':')[1]}",) for r in rows}
+    assert not team.sync() and not any("/messages/" in p for _, p in team.calls)
+    del team.scope["since_days"]
+    team.changes["a", "private"] = "v2"
+    changed = f"outlook:{_user('a')}:private"
+    assert not team.grants()[changed]
+    assert list(team.sync()) == [changed]
+    assert team.grants()[changed]
+    team.members.pop(0)
+    team.members[0]["accountEnabled"] = False
+    kept = {r for r in rows if _user("c") in r}
+    assert {r for r, g in team.grants().items() if g} == team.listed() == kept
+    for partial in (
+        {"value": []},
+        {"value": [], "partial": True},
+        {"value": [], "@odata.nextLink": None},
+        {"value": [], "@odata.count": 1},
+    ):
+        for run in (team.grants, team.listed):
+            team.pages = iter([partial, {"value": team.members}])
+            with pytest.raises(ValueError):
+                run()
+    team.pages = iter([first, None])
+    with pytest.raises(ValueError, match="http_failure"):
+        team.listed()
+    del team.members[1]["accountEnabled"]
+    assert not any(team.grants().values()) and team.listed() == kept
+    team.members.clear()
+    assert not any(team.grants().values()) and not team.listed()
+
+
+def test_team_attachments(team):
+    team.damaged["a", "private"] = {"subject": 123}
+    root = f"outlook:{_user('a')}:shared"
+    assert [r for r, s in team.sync().items() if s[0]["text"] == "\0"] == [
+        f"outlook:{_user('a')}:private"
+    ]
+    team.damaged.clear()
+    team.scope["include_attachments"] = True
+    for limit in (4096, 512, 4096):
+        team.limit = limit
+        assert not any(team.grants().values())
+        assert len(team.sync()[root]) == (1 if limit == 512 else 2)
+        assert all(team.grants().values())
+    for status in (403, 404):
+        team.download = status
+        assert not team.grants()[root]
+    team.download = _file("file", b"sample" * 100) | {"contentBytes": "eA=="}
+    assert len(team.sync(full=True)[root]) == 1
+    assert "files:" not in team.known[root] and not team.grants()[root]
+    team.download = {"contentBytes": "?"}
+    team.sync(full=True)
+    assert "files:" not in team.known[root] and not team.grants()[root]
+    team.download = b"x" * ((16 << 20) + 1)
+    assert len(team.sync()[root]) == 1 and team.grants()[root]
+    assert not team.sync()
+    team.download = None
+    team.sync(full=True)
+    team.scope["include_attachments"] = False
+    assert not team.grants()[root]
+    assert len(team.sync()[root]) == 1 and all(team.grants().values())
+
+
+@pytest.mark.parametrize("status", [400, 403, 404, 429])
+def test_team_resume(team, monkeypatch, status):
+    from fyrr_connectors import _http
+
+    team.join("d")
+    team.messages["c"] = [f"m{i}" for i in range(12)]
+    team.sync()
+    team.denied = {"a": 404, "b": status}
+    with monkeypatch.context() as patch:
+        patch.setattr(_http, "MAX_PAGES", 10)
+        team.sync(full=True)
+        assert ("c", "/messages/m3") in team.calls
+        del team.denied["a"]
+        team.join("0")
+        for letter in "ac":
+            team.messages[letter].insert(0, "new")
+        reads = []
+        for _ in range(8):
+            team.sync()
+            reads.extend((u, p) for u, p in team.calls if "/messages/" in p)
+        assert ("c", "/messages/m3") not in reads
+        assert {
+            ("a", "/messages/new"),
+            ("a", "/messages/shared"),
+            ("c", "/messages/new"),
+            ("c", "/messages/m11"),
+            ("d", "/messages/private"),
+            ("0", "/messages/shared"),
+        } <= set(reads)
+    assert team.listed() == team.known.keys()
+    assert {r for r, g in team.grants().items() if not g} == {
+        r for r in team.known if _user("b") in r
+    }
+    team.denied.clear()
+    team.sync()
+    assert [u for u, p in team.calls if "/messages/" in p] == ["b", "b"]
+    team.scope["include_attachments"] = True
+    team.denied["b"] = status
+    team.quota["c"] = 3
+    with monkeypatch.context() as patch:
+        patch.setattr(_http, "MAX_PAGES", 16)
+        for _ in range(10):
+            team.sync()
+    assert all(("files:" in rev) == (_user("b") not in r) for r, rev in team.known.items())
+    team.denied.clear()
+    team.sync()
+    assert {u for u, p in team.calls if "/messages/" in p} == {"b"}
+
+
+if __name__ == "__main__":
+    import json
+    import sys
+
+    requests: list[str] = []
+
+    class Mailbox(JsonHandler):
+        def do_POST(self):
+            assert self.path == "/fake/request_log"
+            self.send_json(200, {"result": requests})
+            requests.clear()
+
+        def do_GET(self):
+            path = urlsplit(self.path).path
+            requests.append(path)
+            if path.endswith("/messages"):
+                self.send_json(200, {"value": [MESSAGE]})
+            else:
+                self.send_json(200, {"id": FOLDER, "isHidden": False})
+
+    with Serving(Mailbox) as server:
+        print(json.dumps({"endpoint": server.endpoint}), flush=True)
+        sys.stdin.read()

@@ -14,8 +14,9 @@ from .._graph import pages
 from .._graph_access import GraphSnapshot, TokenSettings
 from .._html import text
 from .._mail_attachments import AttachmentSnapshot, MailDocument
-from .._snapshot import Document
+from .._snapshot import MAX_KNOWN, Document
 from ..arrow import Upsert
+from ..config import ConfigError
 from .attachments import attach
 from .config import MAIL_ID, Scope, Settings
 
@@ -165,8 +166,43 @@ class Outlook(AttachmentSnapshot[TokenSettings, Scope], GraphSnapshot[Scope]):
     Settings = Settings
     Scope = Scope
 
+    def __init__(self, context):
+        team = bool(context.scope.group_id)
+        if team and (not context.settings.app or context.permissions != "sync"):
+            raise ConfigError("scope.group_id", "team mail requires app and sync")
+        super().__init__(context, team_mail=team)
+
+    def _team(self, api):
+        from .team import Team
+
+        self._known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
+        return Team(self, api, self._known)
+
+    def _confirmed_access(self):
+        if not self.context.scope.group_id:
+            return super()._confirmed_access()
+        with self._client(Prefer=_PREFER) as api:
+            return self._team(api).access()
+
+    def listing(self, cursor):
+        if not self.context.scope.group_id:
+            yield from super().listing(cursor)
+            return
+        with self._client(Prefer=_PREFER) as api:
+            team = self._team(api)
+            roots = team.roots() | team.roots()
+        yield from self.listing_batches(cursor, sorted(roots), lambda: True)
+
+    def content(self, cursor):
+        if not self.context.scope.group_id:
+            yield from super().content(cursor)
+            return
+        with self._client(Prefer=_PREFER) as api:
+            yield from self._team(api).content(cursor)
+
     def documents(self) -> Iterator[Document]:
         scope = self.context.scope
+        assert scope.mailbox_id
         mailbox = scope.mailbox_id.lower()
         path = f"/v1.0/users/{mailbox}/mailFolders/{quote(scope.folder_id, safe='')}"
         params = _PARAMS

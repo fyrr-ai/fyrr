@@ -170,7 +170,7 @@ supports `fixed`.
 | [IMAP](imap.md) | `imap` | Messages in one mailbox | Profiles | Daily |
 | [Mattermost](mattermost.md) (needs v0.3.0) | `mattermost` | Threads and conversations in one public channel | Fixed readers only | Simulated |
 | [Microsoft Teams](teams.md) | `teams` | One channel or all standard channels of a team (needs v0.3.0) | Profiles for one channel | Simulated |
-| [Outlook](outlook.md) | `outlook` | Messages in one mail folder | Profiles | Simulated |
+| [Outlook](outlook.md) | `outlook` | One folder in one mailbox or an Entra group (team mail needs v0.3.0) | Profiles or mailbox owners | Simulated |
 | [Outlook Calendar](outlook-calendar.md) | `outlook-calendar` | Events in one calendar and date range | Profiles | Simulated |
 | [Slack](slack.md) | `slack` | Conversations and threads in public and private channels | Imported | Simulated |
 | [Zoom](zoom.md) | `zoom` | Transcripts of cloud recordings of one host | Profiles | Simulated |
@@ -210,9 +210,11 @@ To run SharePoint, OneDrive, Teams, Outlook or Outlook Calendar unattended, use 
 The writer gets a Graph token and renews it before it expires, even during a scan.
 App-only renewal has not been tested against a real Microsoft tenant.
 
-1. Choose `permissions = "fixed"`. Every listed reader can see everything the
+1. For [Outlook team mail](outlook.md#team-mailboxes-needs-v030), choose
+   `permissions = "sync"`. For other app sources, choose
+   `permissions = "fixed"`. Every listed reader can see everything the
    source indexes. The app does not check each person's Microsoft rights.
-   For `sync`, keep using [delegated tokens](access.md#microsoft-accounts).
+   For other sources with `sync`, keep using [delegated tokens](access.md#microsoft-accounts).
 2. Register the app in the tenant that owns the data. Grant only the application
    permission on the connector's page and obtain the required consent.
 3. Put the client secret **value** in the writer's `FYRR_GRAPH_SECRET` environment

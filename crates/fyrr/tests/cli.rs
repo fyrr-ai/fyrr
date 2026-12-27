@@ -853,6 +853,51 @@ scope.team_id = "c5016ea0-d0a7-42db-aa67-463aea143149"
                 "{mode} {login} {scope}: {stderr}"
             );
         }
+        let id = "11111111-1111-4111-8111-111111111111";
+        let app = format!("app={{tenant_id='{id}',client_id='{id}',client_secret={{env='KEY'}}}}");
+        let mailbox = format!("mailbox_id='{id}'");
+        let team = format!("group_id='{id}'");
+        let profiles = format!("profiles=[{{user_id='{id}',access_token={{env='READER'}}}}]");
+        for (mode, login, scope, valid) in [
+            (sync, app.as_str(), team.as_str(), true),
+            (sync, &app, &format!("{team}\nsince_days=365"), true),
+            (sync, &app, &format!("{team}\nsince_days=366"), false),
+            (sync, &app, "group_id='invalid'", false),
+            (sync, &app, &format!("{team}\n{mailbox}"), false),
+            (fixed, &app, "", false),
+            (fixed, &app, &team, false),
+            (sync, token, &team, false),
+            (sync, &format!("{app}\n{profiles}"), &team, false),
+            (
+                sync,
+                &format!("{app}\napi_endpoint='https://other.example'"),
+                &team,
+                false,
+            ),
+            (sync, &app, &mailbox, false),
+            (fixed, &app, &mailbox, true),
+            (fixed, &app, &format!("{mailbox}\nsince_days=7"), false),
+        ] {
+            let path = sandbox.input("fyrr.toml", &config_with(&format!(
+                "\n[[sources]]\nid='mail'\ntype='outlook'\n{mode}\n[sources.scope]\nfolder_id='inbox'\n{scope}\n[sources.settings]\n{login}\n"
+            )));
+            let output = fyrr(
+                &[
+                    "--config",
+                    &config_arg(&path),
+                    "config",
+                    "check",
+                    "--no-env",
+                ],
+                false,
+            );
+            assert_eq!(
+                output.status.code(),
+                Some(if valid { 0 } else { EXIT_CONFIG }),
+                "{mode} {login} {scope}: {}",
+                text(&output).1
+            );
+        }
         let choice = "settings: set exactly one of access_token or service_account";
         let endpoint = "settings.api_endpoint: use the default API with service_account";
         let subject = "settings.subject: required with service_account";

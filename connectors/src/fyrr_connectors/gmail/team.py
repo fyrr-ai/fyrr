@@ -9,43 +9,15 @@ from urllib.parse import quote
 from .. import _http
 from .._files import require_documents
 from .._google import ServiceToken
+from .._mail import full_cursor, unfinished
 from .._snapshot import Grant
 from .._snapshot_http import client
 from ..arrow import Delete, Upsert, document_changes
 from ..connector import ContentBatch, ContentBatcher
-from ..validate import MAX_CURSOR_BYTES
 from .config import address
 from .connector import Gmail, _document, _ids, _read, _verify
 
 _BODY_ONLY = "body:"
-
-
-def _full_cursor(stamp: str, pending: dict[str, str]) -> str:
-    # IDs are ASCII and contain neither delimiter. On overflow, replay just
-    # the remaining range rather than losing a mailbox or truncating an ID.
-    prefix = stamp + ":pending:"
-    entries = [f"{uid}:{pending[uid]}" for uid in sorted(pending)]
-    size = len(prefix) + sum(map(len, entries)) + len(entries) - 1
-    boundary = ""
-    while size + len(boundary) > MAX_CURSOR_BYTES:
-        entry = entries.pop()
-        size -= len(entry) + 1
-        boundary = ",*" + entry.partition(":")[0]
-    return prefix + ",".join(entries) + boundary
-
-
-def _unfinished(cursor: str, stamp: str, accounts: dict[str, str]) -> dict[str, str]:
-    prefix = stamp + ":pending:"
-    pending: dict[str, str] = {}
-    if cursor.startswith(prefix):
-        for entry in cursor[len(prefix) :].split(","):
-            if entry.startswith("*"):
-                pending.update((uid, "") for uid in accounts if uid >= entry[1:])
-                break
-            uid, sep, after = entry.partition(":")
-            if uid in accounts and sep and re.fullmatch(r"[a-zA-Z0-9_-]{0,512}", after):
-                pending[uid] = after
-    return pending
 
 
 def _members(api, group: str) -> dict[str, str]:
@@ -231,7 +203,7 @@ class Team:
         pending = (
             dict.fromkeys(self.accounts, "")
             if self.context.full
-            else _unfinished(cursor or "", stamp, self.accounts)
+            else unfinished(cursor or "", stamp, self.accounts)
         )
         resume = not self.context.full and re.fullmatch(
             stamp + r":(refresh|scan):([a-zA-Z0-9_-]{1,128}):(~|[a-zA-Z0-9_-]{0,512})",
@@ -258,7 +230,7 @@ class Team:
                 position = f"{stamp}:{mode}:{uid}:{identity}"
 
         def checkpoint():
-            return _full_cursor(stamp, pending) if pending else position
+            return full_cursor(stamp, pending) if pending else position
 
         def finish():
             return checkpoint() if pending or (refresh and failed) else stamp

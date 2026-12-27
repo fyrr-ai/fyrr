@@ -445,7 +445,10 @@ outlook_calendar_visibility_invalid
 outlook_draft_invalid
 outlook_folder_invalid
 outlook_folder_mismatch
+outlook_group_changed
+outlook_group_invalid
 outlook_message_invalid
+outlook_team_limit
 outlook_timestamp_invalid
 outlook_visibility_invalid
 paperless_deletion_unverified

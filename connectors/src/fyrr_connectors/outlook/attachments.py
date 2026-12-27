@@ -4,7 +4,7 @@ import base64
 import hashlib
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from itertools import islice
 from urllib.parse import quote
@@ -23,7 +23,7 @@ _FIELDS = ("id", "name", "size", "isInline", "contentType", "lastModifiedDateTim
 _ENCRYPTED = {"application/pkcs7-mime", "application/x-pkcs7-mime", "application/pgp-encrypted"}
 
 
-def _listed(api, path: str) -> Iterator[dict]:
+def _listed(api, path: str, incomplete: Callable[[], None] | None) -> Iterator[dict]:
     # Even empty pages count against the request budget.
     count = 0
 
@@ -47,34 +47,49 @@ def _listed(api, path: str) -> Iterator[dict]:
     for file in islice(listing, _MAX_FILES):
         identity, name = file.get("id"), file.get("name")
         mime = file.get("contentType") or ""
+        if incomplete and (not file.get("@odata.type") or file.keys() & {"error", "@removed"}):
+            incomplete()
+            continue
         if (
             file.get("@odata.type") != "#microsoft.graph.fileAttachment"
-            or file.get("isInline") is not False
+            or file.get("isInline") is True
+            or (isinstance(name, str) and not name.lower().endswith((".txt", ".md", *FORMATS)))
+            or (isinstance(mime, str) and mime.partition(";")[0].strip().lower() in _ENCRYPTED)
+            or file.get("size") == 0
+        ):
+            continue
+        if (
+            file.get("isInline") is not False
             or file.keys() & {"error", "@removed"}
             or not isinstance(identity, str)
             or len(identity) > MAX_METADATA_VALUE_BYTES
             or not re.fullmatch(MAIL_ID, identity)
             or identity in seen
             or not isinstance(name, str)
-            or not name.lower().endswith((".txt", ".md", *FORMATS))
             or not isinstance(mime, str)
-            or mime.partition(";")[0].strip().lower() in _ENCRYPTED
             or not isinstance(file.get("lastModifiedDateTime"), str | None)
             or type(file.get("size")) is not int
             or file["size"] <= 0
         ):
+            if incomplete:
+                incomplete()
             continue
         seen.add(identity)
         yield file
 
 
-def _download(api, path: str, file: dict, budget: int) -> bytes | None:
+def _download(
+    api, path: str, file: dict, budget: int, incomplete: Callable[[], None] | None
+) -> bytes | None:
     if file["size"] > budget:
         return None
     try:
         detail = api.get(path + "/" + quote(file["id"], safe=""), params=None)
     except ValueError as error:
         if str(error) == "response_limit":
+            return None
+        if incomplete and str(error) == "response_invalid":
+            incomplete()
             return None
         raise
     fields = ("@odata.type", *_FIELDS)
@@ -85,28 +100,44 @@ def _download(api, path: str, file: dict, budget: int) -> bytes | None:
         or not isinstance(encoded := detail.get("contentBytes"), str)
         or len(encoded) % 4
     ):
+        if incomplete:
+            incomplete()
         return None
     # Graph's size is a listing hint. Check the actual length before decoding.
     padding = int(encoded.endswith("=")) + int(encoded.endswith("=="))
-    if len(encoded) // 4 * 3 - padding > budget:
+    size = len(encoded) // 4 * 3 - padding
+    if incomplete and size != file["size"]:
+        incomplete()
+        return None
+    if size > budget:
         return None
     try:
         return base64.b64decode(encoded, validate=True)
     except ValueError:
+        if incomplete:
+            incomplete()
         return None
 
 
-def attach(api, folder: str, item: dict, row: Upsert, limit: int) -> Upsert:
+def attach(
+    api,
+    folder: str,
+    item: dict,
+    row: Upsert,
+    limit: int,
+    *,
+    incomplete: Callable[[], None] | None = None,
+) -> Upsert:
     parent = folder + "/messages/" + quote(item["id"], safe="")
     path = parent + "/attachments"
     budget = min(limit, MAX_RESPONSE)
     remaining = limit - len(row.sections[0].text.encode())
     sections = list(row.sections)
     digest = hashlib.sha256(row.source_revision.encode())
-    for file in sorted(_listed(api, path), key=lambda f: f["id"]):
+    for file in sorted(_listed(api, path, incomplete), key=lambda f: f["id"]):
         if remaining <= 0 or budget <= 0:
             break
-        data = _download(api, path, file, budget)
+        data = _download(api, path, file, budget, incomplete)
         if not data:
             continue
         budget -= len(data)

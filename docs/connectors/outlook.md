@@ -2,13 +2,15 @@
 
 > **In short**
 >
-> - **Reads** the messages of one mail folder.
+> - **Reads** one folder in one mailbox or in the mailboxes of an
+>   [Entra group](#team-mailboxes-needs-v030) (needs v0.3.0).
 > - **Indexes** the subject and body. You can also search for senders, recipients
 >   and sent dates, and opt into attachment text (needs v0.3.0).
 > - **Leaves out** drafts, hidden messages, messages marked private, personal or
 >   confidential, subfolders and, by default, attachments.
 > - **Needs** a Microsoft Graph token or [automatic renewal](#automatic-renewal-needs-v030).
-> - **Rights with `sync`** come from
+> - **Rights with `sync`** go to the owners of the team mailboxes. For one
+>   shared mailbox, use
 >   [reader profiles with Microsoft accounts](access.md#microsoft-accounts).
 > - **Tested** only against an imitation of the service, so start with test data
 >   ([what this means](README.md#all-connectors)).
@@ -29,7 +31,7 @@
    folder](https://learn.microsoft.com/en-us/graph/api/mailfolder-get?view=graph-rest-1.0)
    and copy its `id` into `folder_id`. For the inbox, call
    `GET /v1.0/users/{mailbox_id}/mailFolders/inbox?$select=id`. A name such as `inbox`
-   does not work in the configuration.
+   works only for team mail.
 4. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
@@ -55,7 +57,7 @@ folder_id = "AAMkAA=="
 
 ### Automatic renewal (needs v0.3.0)
 
-[App registration](README.md#microsoft-365-app-registration-needs-v030) requires
+For one mailbox, [app registration](README.md#microsoft-365-app-registration-needs-v030) requires
 `permissions = "fixed"`. The app does not check each reader's Microsoft rights.
 App-only renewal has not been tested against a real Microsoft tenant.
 
@@ -63,6 +65,77 @@ Use the application permission
 [`Mail.Read`](https://learn.microsoft.com/en-us/graph/permissions-reference#mailread)
 with admin consent and restrict access to the intended mailbox in Exchange.
 `Mail.ReadBasic.All` omits message bodies.
+
+## Team mailboxes (needs v0.3.0)
+
+Each person can search only their own copy, even when two mailboxes hold
+the same message. Team mail has **not been checked against a live Microsoft
+365 tenant**.
+
+1. Create an Entra group for people who opt in. Add each person directly.
+   Copy the group's object ID. fyrr skips nested groups, guests, devices,
+   service principals and users whose account is disabled or lacks an enabled status.
+2. [Register an app](README.md#microsoft-365-app-registration-needs-v030).
+   Get admin consent for the application permissions `Mail.Read`,
+   [`GroupMember.Read.All`](https://learn.microsoft.com/en-us/graph/api/group-list-members?view=graph-rest-1.0)
+   and [`User.Read.All`](https://learn.microsoft.com/en-us/graph/api/user-get?view=graph-rest-1.0).
+   Restrict the app to the intended mailboxes in Exchange.
+3. [Set up synchronized rights](access.md#set-it-up). Use a new source,
+   the default Graph endpoint and the app secret. Leave out `mailbox_id`,
+   `access_token`, `profiles` and fixed readers.
+
+```toml
+[[sources]]
+id = "team"
+type = "outlook"
+permissions = "sync"
+[sources.intervals]
+permissions = "15m"
+members = "15m"
+[sources.settings.app]
+tenant_id = "11111111-1111-4111-8111-111111111111"
+client_id = "22222222-2222-4222-8222-222222222222"
+client_secret = { env = "FYRR_GRAPH_SECRET" }
+[sources.scope]
+group_id = "33333333-3333-4333-8333-333333333333"
+folder_id = "inbox"
+since_days = 30
+```
+
+[Connect](access.md#connect-accounts-to-people) `usr:graph:graph.microsoft.com:<Entra user UUID>`
+to each owner. The group gets no rights. Use [`inbox`](https://learn.microsoft.com/en-us/graph/api/resources/mailfolder?view=graph-rest-1.0)
+to resolve each owner's folder separately. A literal folder ID belongs to one mailbox.
+
+`since_days` sets a rolling window of 1–365 days from receipt (default 30),
+starting with the first import. A permissions sync and commit withdraw access
+when a person leaves or is disabled, or a message leaves the window or folder.
+Reconcile and commit remove the copies. Two complete group lists must agree.
+A failed group read preserves the published data and rights. A failed mailbox
+listing preserves that mailbox's copies but withholds its grants.
+
+Allow up to 1,000 group entries and 100,000 message IDs across the team.
+Each sync kind has 10,000 Graph requests including retries. Repeat content
+sync and commit to resume, including after an interrupted `--full`. If the
+unfinished positions exceed 16 KiB, fyrr repeats the remaining range.
+Each mailbox listing must fit in a run. Permissions, members and reconcile
+need room for two walks. With attachments on, permissions and members
+also reread each indexed message and verify its files on both walks.
+After changing `include_attachments` or `writer.document_max_bytes`, sync
+content and permissions and commit together.
+
+**Calculated first import for 100 mailboxes** with 10 messages each, one page per list,
+no attachments or retries. Content takes two group reads plus 100 × (folder,
+list and 10 message reads), or 1,202 Graph requests. Permissions, members
+and reconcile take 402 each. Add one token exchange per kind.
+
+| Sync kinds | Requests including tokens | At 100 ms per request |
+| --- | ---: | ---: |
+| Content, permissions and members | 2,009 | 201 s |
+| Default first sync including reconcile | 2,412 | 241 s |
+
+The times exclude embedding and commit. [Graph throttling](https://learn.microsoft.com/en-us/graph/throttling)
+can add waits and retries. Shorten the window or split the group if the
+checks exceed the request budget.
 
 ## Documents
 
@@ -160,7 +233,7 @@ removes attachment text the same way.
 
 ## Synchronized access
 
-First [set up `sync`](access.md#set-it-up). Each person needs a delegated token of their
+For one shared mailbox, [set up `sync`](access.md#set-it-up). Each person needs a delegated token of their
 own with a permission from [Setup](#setup), and access to the same folder of the same
 mailbox. [Microsoft accounts](access.md#microsoft-accounts) shows how to find their ID and
 connect them:

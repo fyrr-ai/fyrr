@@ -357,7 +357,26 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
                     "set exactly one of access_token or app",
                 ));
             }
-            if graph && app && sync {
+            let team = source.provider == "outlook" && source.scope.contains_key("group_id");
+            if source.provider == "outlook" {
+                if team == source.scope.contains_key("mailbox_id") {
+                    issues.push(Issue::error(
+                        at("scope"),
+                        "set exactly one of mailbox_id or group_id",
+                    ));
+                }
+                if team {
+                    if !app {
+                        issues.push(Issue::error(at("settings.app"), "required with group_id"));
+                    }
+                    if !sync {
+                        issues.push(Issue::error(at("permissions"), "team mail requires sync"));
+                    }
+                } else if source.scope.contains_key("since_days") {
+                    issues.push(Issue::error(at("scope.since_days"), "requires group_id"));
+                }
+            }
+            if graph && app && sync && !team {
                 issues.push(Issue::error(
                     at("settings.app"),
                     "works only with permissions = \"fixed\"",

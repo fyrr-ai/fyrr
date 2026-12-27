@@ -36,12 +36,12 @@ class Settings(ConfigModel):
         return {"Authorization": f"Bearer {self.access_token.reveal()}"}
 
 
-_GUID = r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"
+GUID = r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"
 
 
 class App(ConfigModel):
-    tenant_id: str = setting(description="Microsoft Entra tenant ID", pattern=_GUID)
-    client_id: str = setting(description="Application (client) ID", pattern=_GUID)
+    tenant_id: str = setting(description="Microsoft Entra tenant ID", pattern=GUID)
+    client_id: str = setting(description="Application (client) ID", pattern=GUID)
     client_secret: Secret = secret(description="Microsoft Entra client secret")
 
 
