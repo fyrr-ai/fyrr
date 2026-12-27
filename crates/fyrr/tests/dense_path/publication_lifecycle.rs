@@ -734,21 +734,40 @@ async fn serve_health_tracks_each_read_and_a_first_read_in_progress() {
         command.args(["writer", "serve", "--jobs", "1"]);
         hosts::CommitProcess::from_command(command, Default::default())
     };
-    let stop = |mut process: hosts::CommitProcess| {
-        Command::new("kill")
-            .args(["-TERM", &process.child().id().to_string()])
+    let signal = |process: &mut hosts::CommitProcess, name: &str| {
+        let sent = Command::new("kill")
+            .args([name, &process.child().id().to_string()])
             .status()
             .unwrap();
+        assert!(sent.success());
+    };
+    let stop = |mut process: hosts::CommitProcess| {
+        signal(&mut process, "-TERM");
         let result = process.finish_bounded();
         assert!(result.status.success(), "{}", report(&result));
     };
     let advance = |secs| fyrr_core::clock::advance(Duration::from_secs(secs)).unwrap();
-    let probe = async |expected: u16| {
+    let health = async || {
         let response = reqwest::get(format!("http://{metrics}/healthz"))
             .await
             .unwrap();
-        assert_eq!(response.status(), expected);
+        let status = response.status();
         assert!(response.bytes().await.unwrap().is_empty());
+        status
+    };
+    let probe = async |expected: u16| assert_eq!(health().await, expected);
+    // A provider gate can open before the supervisor polls the worker's progress.
+    let healthy = async || {
+        wait_until_async(
+            "the supervisor observed read progress",
+            Duration::from_secs(30),
+            Duration::from_millis(100),
+            async || {
+                let status = health().await;
+                (status == 200).then_some(()).ok_or(status)
+            },
+        )
+        .await;
     };
     configure(
         "private-source",
@@ -870,7 +889,7 @@ async fn serve_health_tracks_each_read_and_a_first_read_in_progress() {
     advance(24);
     wait("gate-ready");
     advance(44);
-    probe(200).await;
+    healthy().await;
     advance(27);
     probe(503).await;
     stop(service);
@@ -928,7 +947,7 @@ async fn serve_health_tracks_each_read_and_a_first_read_in_progress() {
         advance(30);
         wait("entered");
         advance(19);
-        probe(200).await;
+        healthy().await;
         advance(16);
         probe(503).await;
         stop(service);
@@ -965,27 +984,16 @@ async fn serve_health_tracks_each_read_and_a_first_read_in_progress() {
         json!({"epoch":2,"gate":"content","gate_revisions":["a"],
                         "content_log":[[],[],[{}]],"pause_content_at":1}),
     );
-    let service = start();
-    let healthy = async || {
-        wait_until_async(
-            "the first read made progress",
-            Duration::from_secs(30),
-            Duration::from_millis(100),
-            async || {
-                let status = reqwest::get(format!("http://{metrics}/healthz"))
-                    .await
-                    .unwrap()
-                    .status();
-                (status == 200).then_some(()).ok_or(status)
-            },
-        )
-        .await;
-    };
+    let mut service = start();
     wait("gate-ready");
     advance(31);
     probe(503).await;
+    // Pause only the supervisor. By the next provider request both Batch
+    // and Saved are queued, so Batch alone cannot release the clock advance.
+    signal(&mut service, "-STOP");
     std::fs::write(root.join("gate-go"), "").unwrap();
     wait("paused");
+    signal(&mut service, "-CONT");
     healthy().await;
     advance(20);
     probe(200).await;
