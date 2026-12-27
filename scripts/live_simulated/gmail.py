@@ -45,7 +45,12 @@ def fixture(work, marker):
             ],
         },
     }
-    listing = {"labelIds": LABEL, "includeSpamTrash": "false", "q": "-in:drafts"}
+    listing = {
+        "labelIds": LABEL,
+        "includeSpamTrash": "false",
+        "q": "-in:drafts",
+        "maxResults": "500",
+    }
     profile = {"emailAddress": ACCOUNT, "messagesTotal": 1, "threadsTotal": 1, "historyId": "90210"}
     label = {
         "id": LABEL,

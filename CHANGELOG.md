@@ -107,6 +107,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [IMAP](docs/connectors/imap.md#documents) quarantines messages with more than 16 MIME levels, counting the message itself as level 1.
 - [IMAP](docs/connectors/imap.md#documents) quarantines messages with more than 4,096 MIME parts, including the message itself.
 - [IMAP](docs/connectors/imap.md#documents) quarantines messages with oversized MIME headers or subjects and continues scanning the mailbox.
+- [Gmail](docs/connectors/gmail.md#large-labels-needs-v030) can import more than 9,899 messages across content syncs and skips unchanged message bodies (needs v0.3.0).
 - [IMAP](docs/connectors/imap.md#documents) and [Gmail](docs/connectors/gmail.md#documents) now index the HTML text when the plain text is blank. Together with [Outlook](docs/connectors/outlook.md#documents), they index sender and recipient names and addresses (except `Bcc`) and the sent date. Results use the time of receipt. After upgrading to v0.3.0, the next content sync republishes affected messages once and embeds them again in vector namespaces.
 - Web and OneNote quarantine unreadable pages, sync the rest and retry those pages on the next run (needs v0.3.0).
 - SharePoint indexes published pages without a title or modification time and quarantines pages with missing site or publication data, links or incomplete text web parts (needs v0.3.0).

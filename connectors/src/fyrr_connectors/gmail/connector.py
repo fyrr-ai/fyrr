@@ -1,17 +1,27 @@
 """Gmail messages with one verified label."""
 
 import base64
+import hashlib
+import json
 import re
 from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from email.message import Message
+from itertools import chain, islice
+from typing import Self
 from urllib.parse import quote
 
-from .. import _mail
+from .. import _http, _mail
 from .._delegated import DelegatedSnapshot
 from .._http import entries
-from .._snapshot import Document
+from .._profiles import Principal
+from .._snapshot import MAX_KNOWN, Document
 from .._snapshot_http import client
+from ..arrow import Upsert, document_changes
+from ..connector import ContentBatch, ContentBatcher, _scan_batches
+from ..validate import MAX_ID_BYTES, check_text
 from .config import EXCLUDED, Scope, Settings
 
 _USER = "/gmail/v1/users/me"
@@ -125,8 +135,13 @@ def _valid(value) -> bool:
     return isinstance(value, dict) and not value.keys() & {"error", "errors", "partial"}
 
 
-def _ids(api, label: str) -> Iterator[str]:
-    params = {"labelIds": label, "includeSpamTrash": "false", "q": "-in:drafts"}
+def _ids(api, label: str, account: str) -> Iterator[str]:
+    params = {
+        "labelIds": label,
+        "includeSpamTrash": "false",
+        "q": "-in:drafts",
+        "maxResults": "500",
+    }
     seen: set[str] = set()
     ids: set[str] = set()
     while True:
@@ -148,7 +163,8 @@ def _ids(api, label: str) -> Iterator[str]:
             identity = item.get("id")
             if not isinstance(identity, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", identity):
                 raise ValueError("gmail_id_invalid")
-            if identity in ids:
+            check_text("root_id", f"gmail:{account}:{identity}", MAX_ID_BYTES)
+            if identity in ids or len(ids) >= _http.MAX_ENTRIES:
                 raise ValueError("gmail_page_invalid")
             ids.add(identity)
             yield identity
@@ -161,11 +177,26 @@ def _ids(api, label: str) -> Iterator[str]:
         params["pageToken"] = token
 
 
+def _read(api, identity: str, account: str, label: str) -> Document | None:
+    try:
+        item = api.get(f"{_USER}/messages/{identity}", params={"format": "full"})
+    except RecursionError:
+        # The JSON decoder can reach its limit before we have MIME headers.
+        return _document(account, identity, "", "\0", None)
+    if not _valid(item) or item.get("id") != identity:
+        raise ValueError("gmail_message_mismatch")
+    labels = entries(item.get("labelIds"), ValueError("gmail_labels_invalid"), str)
+    if label not in labels or any(not re.fullmatch(r"[a-zA-Z0-9_-]+", v) for v in labels):
+        raise ValueError("gmail_label_mismatch")
+    return None if EXCLUDED.intersection(labels) else _message(item, account)
+
+
 class Gmail(DelegatedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
-    def documents(self) -> Iterator[Document]:
+    @contextmanager
+    def _mailbox(self):
         account = self.context.scope.account.lower()
         label = self.context.scope.label_id
         settings = self.context.settings
@@ -178,19 +209,120 @@ class Gmail(DelegatedSnapshot[Settings, Scope]):
             info = api.get(f"{_USER}/labels/{label}", params={})
             if not _valid(info) or info.get("id") != label:
                 raise ValueError("gmail_label_mismatch")
-            for identity in _ids(api, label):
-                try:
-                    item = api.get(f"{_USER}/messages/{identity}", params={"format": "full"})
-                except RecursionError:
-                    # The JSON decoder can reach its limit before we have MIME headers.
-                    yield _document(account, identity, "", "\0", None)
+            yield api, account, label
+
+    def _delegate(self, profile: Principal) -> Self:
+        delegate = super()._delegate(profile)
+        if hasattr(self, "_known"):
+            delegate._known = self._known
+        return delegate
+
+    def documents(self) -> Iterator[Document]:
+        # Only indexed messages can receive grants. Still walk every page and
+        # verify the actual text independently for the primary and each reader.
+        indexed = getattr(self, "_known", None) if self.context.next_revisions else None
+        with self._mailbox() as (api, account, label):
+            for identity in _ids(api, label, account):
+                if indexed is not None and f"gmail:{account}:{identity}" not in indexed:
                     continue
-                if not _valid(item) or item.get("id") != identity:
-                    raise ValueError("gmail_message_mismatch")
-                labels = entries(item.get("labelIds"), ValueError("gmail_labels_invalid"), str)
-                if label not in labels or any(
-                    not re.fullmatch(r"[a-zA-Z0-9_-]+", v) for v in labels
-                ):
-                    raise ValueError("gmail_label_mismatch")
-                if not EXCLUDED.intersection(labels):
-                    yield _message(item, account)
+                if doc := _read(api, identity, account, label):
+                    yield doc
+
+    def _roots(self, known: dict[str, str]) -> set[str]:
+        return self._listed_roots(None)
+
+    def _confirm_roots(self, known: dict[str, str], missing: set[str]) -> set[str]:
+        return self._listed_roots(missing)
+
+    def _listed_roots(self, missing: set[str] | None) -> set[str]:
+        # A second walk only needs bodies for deletion candidates. If a
+        # complete filtered ID list leaves too little budget for the bodies,
+        # conservatively retain every listed candidate.
+        with self._mailbox() as (api, account, label):
+            ids = {
+                f"gmail:{account}:{identity}": identity
+                for identity in _ids(api, label, account)
+                if missing is None or f"gmail:{account}:{identity}" in missing
+            }
+            if api.pages + len(ids) > _http.MAX_PAGES:
+                return set(ids)
+            return {root for root, i in ids.items() if _read(api, i, account, label)}
+
+    def content(self, cursor: str | None) -> Iterator[ContentBatch]:
+        known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
+        scope = self.context.scope
+        # Bump when rendering changes. Outside drafts only Gmail labels can
+        # change. A fresh filtered list proves membership, never reader access.
+        binding = (
+            scope.account.lower(),
+            scope.label_id,
+            self.context.settings.api_endpoint,
+            self.context.permissions,
+            sorted(self._fixed_readers),
+            self.context.limits.document_max_bytes,
+        )
+        stamp = "gmail1:" + hashlib.sha256(json.dumps(binding).encode()).hexdigest()
+        refresh = bool(known) and (self.context.full or cursor != stamp)
+        seen: set[str] = set()
+        batcher = ContentBatcher(self.context.limits)
+        digest = hashlib.sha256()
+        complete = False
+
+        def checkpoint() -> str:
+            return (
+                f"{stamp}:{len(seen)}:{digest.hexdigest()}" if refresh and not complete else stamp
+            )
+
+        def changes() -> Iterator[Upsert | None]:
+            nonlocal complete, digest
+            with self._mailbox() as (api, account, label):
+                ids = _ids(api, label, account)
+                # A reset, renderer upgrade or change of audience needs fresh
+                # bodies even for indexed IDs. Resume only a matching prefix
+                # of the live listing and the writer's durable revisions.
+                if refresh and not self.context.full and cursor and cursor.startswith(stamp + ":"):
+                    count = cursor.split(":")[2]
+                    if re.fullmatch(r"[0-9]{1,6}", count):
+                        prefix = list(islice(ids, int(count)))
+                        for identity in prefix:
+                            root = f"gmail:{account}:{identity}"
+                            seen.add(root)
+                            digest.update(f"{identity}:{known.get(root, '')}\n".encode())
+                        if checkpoint() != cursor:
+                            ids = chain(prefix, ids)
+                            digest = hashlib.sha256()
+                            seen.clear()
+                for identity in ids:
+                    root = f"gmail:{account}:{identity}"
+                    if not refresh and root in known:
+                        seen.add(root)
+                        continue
+                    if doc := _read(api, identity, account, label):
+                        change = self._listed_change(doc, known, seen)
+                        seen.add(root)
+                        if refresh:
+                            revision = change.source_revision if change else known[root]
+                            digest.update(f"{identity}:{revision}\n".encode())
+                        yield change
+            # A root missed by this walk might return on confirmation. Do
+            # not mark its old audience or rendering as already refreshed.
+            complete = not known.keys() - seen
+
+        sent = cursor
+        batches = self._batches(changes(), batcher)
+        try:
+            for batch in _scan_batches(batches, batcher, cursor):
+                sent = checkpoint()
+                yield replace(batch, cursor=sent)
+        except ValueError as error:
+            progressed = checkpoint() != cursor if refresh else bool(seen - known.keys())
+            if str(error) != "invalid_page" or not seen or not progressed:
+                raise
+            if sent != checkpoint():
+                yield ContentBatch(changes=document_changes([]), cursor=checkpoint())
+            return
+        for batch in self._batches(self._deletes(known, seen), batcher):
+            sent = checkpoint()
+            yield replace(batch, cursor=sent)
+        if refresh and sent != checkpoint():
+            yield ContentBatch(changes=document_changes([]), cursor=checkpoint())

@@ -15,8 +15,8 @@
 
 ## Setup
 
-1. Make a label for the messages that fyrr may read. Keep it small, at most about 1,000
-   messages.
+1. Make a label for the messages that fyrr may read. For large labels use `fixed`
+   and see [the first import](#large-labels-needs-v030).
 2. Turn on the Gmail API, and get an OAuth access token for the account with the
    [`gmail.readonly`
    scope](https://developers.google.com/workspace/gmail/api/auth/scopes). Put it into
@@ -78,6 +78,38 @@ included) or with a run of 64 commas, periods or semicolons.
 labels](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/list),
 so the connector checks each one. A message that is not valid UTF-8 goes into quarantine.
 
+## Large labels (needs v0.3.0)
+
+You can import more than 9,899 messages with `fixed`. Repeat the normal content
+sync and commit until the sync reports no more changes. Do the same after a
+timeout. If a token expired, replace it first. Use `--full` only to start a fresh
+read, then leave it off to resume.
+
+Each run checks the mailbox and label and starts listing IDs from the first
+page. It asks for up to 500 IDs at a time. Gmail can return fewer. A page
+token never has to survive a restart. Outside drafts, [only labels can
+change](https://developers.google.com/workspace/gmail/api/guides/sync), so
+fyrr can skip the bodies of messages it already has. It reads them again on
+upgrade, after a change of fixed readers or if the saved progress is invalid.
+A changed order or revision can restart that check.
+
+Each walk has 10,000 requests, including retries, and at most 100,000 IDs.
+The list itself must fit. If a message disappears during download or a page
+expires, repeat the sync. Batches already saved still count. A partial walk
+cannot delete a message. Two complete walks must miss it. If the bodies do
+not fit during reconciliation, fyrr keeps every ID on the filtered list.
+
+In a simulated mailbox with 9,900 messages and 100 IDs per page, the first
+import took two content syncs. These are HTTP response body bytes and elapsed
+times in the Python connector test, without network delays, commit or quota
+waits.
+
+| Content sync | Requests | Bytes | Seconds |
+| --- | ---: | ---: | ---: |
+| First import | 10,000 + 102 | 1,994,378 | 8.27 |
+| Same label | 101 | 161,194 | 0.046 |
+| One new message | 103 | 161,426 | 0.057 |
+
 ## Limits
 
 Gmail allows each user [6,000 quota units a
@@ -85,12 +117,20 @@ minute](https://developers.google.com/workspace/gmail/api/guides/quotas), and on
 costs 60. So the connector reads about 100 messages a minute.
 
 - **With `fixed`**, it waits for the quota. Reading 1,000 messages once takes about 11
-  minutes, and some runs read them twice. A run is stopped after `--timeout`, by default
-  10 minutes, and starts again from the first message. Raise `--timeout` for a label of
-  more than about 200 messages.
+  minutes, and some runs read them twice. A run stops after `--timeout`, by
+  default 10 minutes. Before v0.3.0 it downloads the messages again from
+  the start.
 - **With `sync`**, it cannot wait, because that would hold up the rights of the other
   readers. All tokens for one mailbox from one Google Cloud project share the quota. Keep
-  the label to about 10 messages for one reader, or 5 for three.
+  the label to about 10 messages for one reader, or 5 for three. Rights checks
+  still require two complete walks per account. Each account must independently
+  open the right mailbox and read the indexed revision. A pending import of
+  other messages does not block a revocation.
+
+[Live verification](https://github.com/fyrr-ai/fyrr/issues/477) still needs a
+disposable mailbox. Check actual quotas, short pages, token expiry, interruption
+and recovery, label changes and deletion. Check search and fetch as two readers
+before and after revoking one credential.
 
 ## Synchronized access
 
