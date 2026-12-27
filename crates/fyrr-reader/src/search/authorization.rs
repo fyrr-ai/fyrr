@@ -8,6 +8,7 @@ use futures::{FutureExt, StreamExt};
 pub(crate) enum RowSelection {
     Pending,
     Page(Arc<RowAddrMask>),
+    Filtered(Arc<Admission>),
     Complete {
         admission: Arc<Admission>,
         // Cached maps may describe different roots or exceed this reader's budget.
@@ -25,7 +26,7 @@ impl RowSelection {
                 admission: admission.clone(),
                 maps_enabled: *maps_enabled,
             },
-            Self::Pending | Self::Page(_) => Self::Pending,
+            Self::Pending | Self::Page(_) | Self::Filtered(_) => Self::Pending,
         }
     }
 
@@ -37,18 +38,25 @@ impl RowSelection {
                 &EMPTY
             }
             Self::Page(rows) => rows,
-            Self::Complete { admission, .. } => &admission.eligible,
+            Self::Complete { admission, .. } | Self::Filtered(admission) => &admission.eligible,
         }
     }
 
-    pub(crate) fn is_page(&self) -> bool {
-        matches!(self, Self::Page(_))
+    pub(crate) fn request_only(&self) -> bool {
+        matches!(self, Self::Page(_) | Self::Filtered(_))
+    }
+
+    pub(super) fn dense_admission(&self) -> Option<&Arc<Admission>> {
+        match self {
+            Self::Filtered(admission) => Some(admission),
+            _ => self.complete(),
+        }
     }
 
     pub(super) fn complete(&self) -> Option<&Arc<Admission>> {
         match self {
             Self::Complete { admission, .. } => Some(admission),
-            Self::Pending | Self::Page(_) => None,
+            Self::Pending | Self::Page(_) | Self::Filtered(_) => None,
         }
     }
 
@@ -274,7 +282,14 @@ impl PreparedReader {
             None => !self.published().embedding().reader_live,
         };
         let subs = args.members.sub_queries.as_deref().unwrap_or_default();
-        if search.vector.is_some()
+        let mut predicate = self.row_predicate()?;
+        let filter = search.filter_tree();
+        if let Some(tree) = &filter {
+            let sql = crate::filter::published_filter(tree.tree(), &self.manifest)?;
+            predicate = format!("({predicate}) AND ({sql})");
+        }
+        if search.exact == Some(true)
+            || search.vector.is_some()
             || search.vectors.is_some()
             || search.vector_attribute.is_some()
             || args.members.query_attributes.is_some()
@@ -284,10 +299,21 @@ impl PreparedReader {
                 sub.has_dense() || sub.vector_attribute.is_some() || !lexical(sub.retrieval)
             })
         {
-            return self
-                .build_rows()
-                .await
-                .map_err(|_| AuthorizationUnavailable);
+            if filter.is_some() {
+                // A filtered dense request needs tail counts, but cannot share
+                // its narrower admission or partition maps with another query.
+                let admission = self
+                    .flight(None, self.mirror.for_current_request())
+                    .admit(self.policy.clone(), predicate, true)
+                    .await?;
+                self.rows = RowSelection::Filtered(admission);
+                self.settle_once().await;
+            } else {
+                self.build_rows()
+                    .await
+                    .map_err(|_| AuthorizationUnavailable)?;
+            }
+            return Ok(());
         }
         if let Some(query) = search.query.as_deref()
             && self.lexical_miss(query).await
@@ -302,11 +328,6 @@ impl PreparedReader {
             .chain(subs.iter().filter_map(|sub| sub.query.as_ref()));
         // Use the ordinary index-only grant. Never publish or cache it as an
         // admission: it still includes withdrawals.
-        let mut predicate = self.row_predicate()?;
-        if let Some(filter) = search.filter_tree() {
-            let filter = crate::filter::published_filter(filter.tree(), &self.manifest)?;
-            predicate = format!("({predicate}) AND ({filter})");
-        }
         let (grant, _) = Self::admission_rows(
             &self.dataset,
             &predicate,
@@ -315,6 +336,29 @@ impl PreparedReader {
         )
         .await?;
         let grant = RowAddrMask::from_allowed(grant);
+        let manifest = self.manifest.clone();
+        let layout = manifest.document_layout();
+        if let Some(source) = self.page_source(args, &layout)
+            && let Some(query) = search.query.as_deref()
+            && search.me.is_none()
+            && search.phrase.is_none()
+            && args.members.contains.is_none()
+        {
+            let retrieval = self.effective_retrieval(args);
+            let weighted = self.manifest.settings.embedding.is_some()
+                && args.members.retrieval != Some(Retrieval::Lexical);
+            if !weighted || retrieval.fusion == fyrr_core::config::HybridFusion::L2 {
+                return self
+                    .admit_lexical_page(
+                        args,
+                        query,
+                        source,
+                        grant,
+                        weighted.then_some(1.0 - retrieval.dense_weight),
+                    )
+                    .await;
+            }
+        }
         let mut allowed = RowAddrTreeMap::new();
         let hidden = self
             .policy
@@ -336,6 +380,79 @@ impl PreparedReader {
         self.rows = RowSelection::Page(Arc::new(RowAddrMask::from_allowed(allowed)));
         self.settle_once().await;
         Ok(())
+    }
+
+    /// A single-source page has a unique key for each row. Probe the normal
+    /// score window and its boundary ties, then exclude any withdrawn winners
+    /// and repeat. Only checked rows can enter ranking and its counters.
+    async fn admit_lexical_page(
+        &mut self,
+        args: &QueryRequest,
+        query: &str,
+        source: &str,
+        mut grant: RowAddrMask,
+        weight: Option<f64>,
+    ) -> Result<()> {
+        let text = self.text_match(args, &[query])?;
+        let limit = args.effective_limit() as usize;
+        let hidden: BTreeSet<_> = self
+            .policy
+            .hidden_documents
+            .iter()
+            .filter(|key| key.source_id == source)
+            .map(|key| key.root_id.as_str())
+            .collect();
+        if hidden.is_empty() {
+            self.rows = RowSelection::Page(Arc::new(grant));
+            self.settle_once().await;
+            return Ok(());
+        }
+        loop {
+            let (rows, fetched, ..) = Self::lexical_lane(
+                &self.dataset,
+                (&grant, false),
+                None,
+                query,
+                &text,
+                None,
+                LexicalTarget::Page {
+                    source,
+                    limit,
+                    probe: false,
+                    warm_indexes: None,
+                    weight,
+                    defer_keys: false,
+                },
+            )
+            .await?
+            .keys()?;
+            // The hybrid fallback normalizes over the entire lane. A hidden
+            // row below the page can change every score. Use the root index
+            // instead of warming vector files this lexical request cannot use.
+            if weight.is_some() && fetched > limit as u64 {
+                let roots = hidden.iter().map(|s| sql(s)).collect::<Vec<_>>().join(",");
+                let (blocked, _) = Self::admission_rows(
+                    &self.dataset,
+                    &format!("root_id IN ({roots})"),
+                    &BTreeMap::new(),
+                    &BTreeSet::new(),
+                )
+                .await?;
+                self.rows = RowSelection::Page(Arc::new(grant.also_block(blocked)));
+                return Ok(());
+            }
+            let blocked: RowAddrTreeMap = rows
+                .iter()
+                .filter(|row| hidden.contains(row.root.as_str()))
+                .map(|row| row.row_id)
+                .collect();
+            if blocked.iter().next().is_none() {
+                self.admit_page(rows.iter().map(|row| row.row_id));
+                self.settle_once().await;
+                return Ok(());
+            }
+            grant = grant.also_block(blocked);
+        }
     }
 
     /// Keep a complete index result as bitmaps unless there are withdrawals.

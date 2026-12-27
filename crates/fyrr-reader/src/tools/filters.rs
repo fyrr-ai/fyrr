@@ -473,9 +473,9 @@ impl PreparedReader {
 
     /// Scans the admitted rows matching the SQL from [`selection_filter`].
     pub(crate) async fn scan_filter(&self, filter: &str) -> Result<Arc<RowAddrMask>> {
-        // A lexical request may have already restricted its grant to matching
+        // A request may have already restricted its grant to matching
         // documents. The scalar index alone does not know that restriction.
-        if self.rows.is_page() {
+        if self.rows.request_only() {
             let _turn = self.scan_turn().await?;
             let mut rows =
                 Self::filter_rows(&self.dataset, filter, &RowAddrMask::all_rows()).await?;

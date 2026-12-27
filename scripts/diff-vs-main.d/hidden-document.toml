@@ -2,9 +2,18 @@
 storage = ["local"]
 
 [fixture]
-documents = 2
+documents = 0
+unsynced = true
 reader_live = false
 publish = false
+
+# Sync only allowed after setup, so the reader can use its single-source page.
+[[step]]
+name = "first documents"
+files = { "sources/0.txt" = "fixture document 0", "sources/1.txt" = "fixture document 1 common" }
+run = ["writer", "sync", "allowed", "--full"]
+want = 0
+snapshot = false
 
 # The default setup snapshots the first publication and warms the third mirror.
 [[step]]
@@ -60,7 +69,7 @@ snapshot = false
 # Only the third fragment contains this term. Use a fresh mirror.
 [[step]]
 name = "sync selective"
-files = { "sources/2.txt" = "selectiveterm" }
+files = { "sources/2.txt" = "selectiveterm common common common" }
 run = ["writer", "sync", "allowed", "--full"]
 want = 0
 snapshot = false
@@ -77,6 +86,15 @@ name = "cold selective"
 host = "snapshot"
 bin = "reader"
 run = ["reader", "search", "selectiveterm"]
+want = 0
+snapshot = false
+
+# Two unequal scores in different fragments. Only the winner needs its key.
+[[step]]
+name = "cold broad"
+host = "unconfigured"
+bin = "reader"
+run = ["reader", "search", "common", "--limit", "1"]
 want = 0
 snapshot = false
 
@@ -106,7 +124,7 @@ match = '^(hide|show) \| (request GET ok head\.json: 0 -> 2|request PUT ok head\
 why = "Each new command takes the lease and publishes one policy without touching the dataset."
 
 [[expect]]
-match = '^(sync a new revision|commit|sync selective|commit selective|cold selective|cold miss|search while hidden|repeat while hidden|search after show) \| request GET ok policy/(1-\{hex\}\.json: [13] -> 0|[23]-\{hex\}\.json: 0 -> [13])$'
+match = '^(sync a new revision|commit|sync selective|commit selective|cold selective|cold broad|cold miss|search while hidden|repeat while hidden|search after show) \| request GET ok policy/(1-\{hex\}\.json: [13] -> 0|[23]-\{hex\}\.json: 0 -> [13])$'
 why = "The same number of reads follows the head to the current policy generation."
 
 [[expect]]
@@ -118,7 +136,7 @@ match = '^cold selective \| report\[0\]: (\{"hits": \[\{.*"root_id": "2.txt".*?"
 why = "The same hit and score come from the third fragment. Its key is read before ranking, changing only I/O telemetry."
 
 [[expect]]
-match = '^(cold miss|cold selective|(search|repeat) while hidden) \| (messages: - -> \[\]|messages\[[01]\]: "authorization_cache subjects=1 estimated_private_bytes=\d+ accounted_bytes=\d+ capacity_subjects=\d+ capacity_bytes=\d+" -> -)$'
+match = '^(cold miss|cold selective|cold broad|(search|repeat) while hidden) \| (messages: - -> \[\]|messages\[[01]\]: "authorization_cache subjects=1 estimated_private_bytes=\d+ accounted_bytes=\d+ capacity_subjects=\d+ capacity_bytes=\d+" -> -)$'
 why = "A mask restricted to the matches cannot enter the subject cache."
 
 [[expect]]
@@ -152,3 +170,15 @@ why = "Allow the lookup range above. The only data GET must still be the matchin
 [[expect]]
 match = '^search after show \| (request GET ok dataset\.lance/_indices/\{uuid\}/(bitmap_)?page_lookup\.lance: [1-5] -> [1-5]|requests by kind GET dataset\.lance: 1[2-6] -> 1[2-6])$'
 why = "The original mirror has the first two segments. Only the new segment has cold lookups."
+
+[[expect]]
+match = '^cold broad \| report\[0\]: (\{"hits": \[\{.*"root_id": "2.txt".*?"lexical_candidates_fetched": 2,).* -> \1'
+why = "The same two scores determine the normalized winner. Only the I/O telemetry changes."
+
+[[expect]]
+match = '^cold broad \| request GET ok dataset\.lance/_indices/\{uuid\}/((auxiliary|index)\.idx: 3 -> 0|page_data\.lance: 0 -> 2|bitmap_page_lookup\.lance: 1[2-5] -> 1[2-5]|page_lookup\.lance: ([89]|1[0-2]) -> 1[1-5]|metadata\.lance: [56] -> [56])$'
+why = "Read the root index to remove hidden scores below the page. Skip the six vector files."
+
+[[expect]]
+match = '^cold broad \| requests by kind GET dataset\.lance: (4[3-9]|5[01]) -> (4[2-9]|50)$'
+why = "Cold index lookups vary as for the selective hit. The winning fragment must be the only data GET."
