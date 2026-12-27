@@ -1,14 +1,13 @@
 # Release: on a `v*` tag, runs ci.yml (`scripts/ci`, full tier) and, only if
-# it passes, builds the artifacts of every platform with scripts/release (both
-# binaries, CLI wheel, contracts and images, plus the SDK and clients on x86_64), joins
+# it passes, builds each CLI wheel with scripts/release (also binaries,
+# contracts and images on Linux, plus the SDK and clients on x86_64), joins
 # them with scripts/release-combine (manifest.txt and SHA256SUMS over all of
 # them), uploads them to a draft, pushes both images to GHCR as multi-arch
 # manifests, then publishes the release. Registry uploads follow in separate jobs.
 # The tag must match the workspace version in Cargo.toml.
 #
-# Fat LTO is linked once per binary and platform, in the build jobs and
-# nowhere else: CI builds debug artifacts only, and the images package the
-# build job's binaries (scripts/images --binaries).
+# Linux links fat LTO once per binary and platform. The images package the
+# build job's binaries. The Apple silicon wheel uses the native Mac runner.
 #
 # Runners. A fat-LTO link peaks above 12 GB, which GitHub's free runners do
 # not survive, so the build jobs default to Blacksmith runners:
@@ -218,10 +217,33 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  macos:
+    name: build macos-arm64
+    if: ${{ !cancelled() && !github.event.repository.private && (needs.ci.result == 'success' || needs.ci.result == 'skipped') }}
+    needs: ci
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Build and test the Apple silicon wheel
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
+          scripts/release --macos-wheel dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: platform-macos-arm64
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+
   combine:
     name: join the platforms
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
-    needs: build
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.macos.result == 'success' }}
+    needs: [build, macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -240,7 +262,8 @@ jobs:
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
           scripts/release-combine --version "$version" --out dist \
             "platforms/platform-linux-x86_64/fyrr-$version" \
-            "platforms/platform-linux-aarch64/fyrr-$version"
+            "platforms/platform-linux-aarch64/fyrr-$version" \
+            "platforms/platform-macos-arm64/fyrr-$version"
 
       - name: Upload the release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -298,7 +321,7 @@ jobs:
           registry="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
           printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
           trap 'docker logout ghcr.io; rm -f "$diagnostic"' EXIT
-          # One image per platform under an architecture tag, then one
+          # One image per Linux platform under an architecture tag, then one
           # multi-arch manifest under the version.
           platforms="$(awk '$1 == "platform" {print $2}' "$dir/manifest.txt")"
           [[ -n "$platforms" ]]
@@ -306,6 +329,7 @@ jobs:
             pushed=()
             for platform in $platforms; do
               case "$platform" in
+                macos-arm64) continue ;;
                 linux-x86_64) arch=amd64 ;;
                 linux-aarch64) arch=arm64 ;;
                 *) echo "no image architecture for $platform" >&2; exit 1 ;;
@@ -411,6 +435,7 @@ jobs:
           cli=()
           if [[ "$PACKAGE" == connectors ]]; then
             cli=("fyrr-${TAG#v}-py3-none-manylinux_2_34_"{x86_64,aarch64}.whl)
+            cli+=("fyrr-${TAG#v}-py3-none-macosx_12_0_arm64.whl")
           fi
           cd packages
           for file in "${files[@]}" "${cli[@]}"; do

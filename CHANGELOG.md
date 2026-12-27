@@ -68,7 +68,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - Release downloads include MCP Registry and Docker MCP Catalog entries for [searching one local folder](docs/cli.md#fyrr-mcp) with Docker (needs v0.3.0).
 - [Uptime checkers](docs/operations.md#check-source-reads-with-an-uptime-checker) can use `GET /healthz` on the writer metrics listener to detect stalled source reads (needs v0.3.0).
 - The [reader metrics](docs/operations.md#how-often-do-searches-find-nothing) count tool calls by outcome, including searches that return no hits.
-- [`uvx fyrr mcp FOLDER`](docs/deployment.md#run-a-folder-with-uvx) runs without Docker on Linux x86-64 and aarch64, including WSL2 (needs v0.3.0).
+- [`uvx fyrr mcp FOLDER`](docs/deployment.md#run-a-folder-with-uvx) runs without Docker on Apple silicon with macOS 12.0 or newer and on Linux x86-64 and aarch64, including WSL2 (needs v0.3.0).
 - [`fyrr mcp FOLDER`](docs/cli.md#fyrr-mcp) serves a private folder over stdio with offline keyword search and follows changes (needs v0.3.0).
 - Writers can sync and publish text for keyword search without an embedding service. Omit `[embedding]` when you create the namespace (needs v0.3.0).
 - [Compare keyword and hybrid search](docs/local-cache.md#when-to-add-a-model) on Czech notes with a repeatable local benchmark (needs v0.3.0).

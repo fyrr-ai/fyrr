@@ -176,6 +176,8 @@ The agents cannot write to fyrr. What they learn returns through the sources:
 - **fyrr is not a code index.** The [GitHub connector](connectors/github.md) reads issues,
   pull requests and documents, and source code only if you turn it on for a repository.
   Keep the agent's own code search for the repository it works in.
-- **fyrr is [before 1.0](upgrades.md#compatibility)** and runs on Linux only. Many cloud
+- **fyrr is [before 1.0](upgrades.md#compatibility)**. The server runs on Linux.
+  The [folder CLI](deployment.md#run-a-folder-with-uvx) also runs on Apple
+  silicon Macs (needs v0.3.0). Many cloud
   connectors are [tested only against an imitation](connectors/README.md#all-connectors)
   of the service.

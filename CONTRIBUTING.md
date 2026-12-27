@@ -31,8 +31,8 @@ For changes to fyrr itself, start with the build host below.
 Builds are supported on **Linux x86-64 and aarch64**: the pinned tools
 (`scripts/pins.env`) are Linux binaries for those two architectures and the
 scripts use Bash and GNU utilities. `scripts/ci` runs on x86-64; aarch64 is
-built and its images are checked by the release job. Linux is the only
-supported build host.
+built and its images are checked by the release job. The [Apple silicon
+wheel](#releasing) builds separately on macOS.
 
 Install git, curl, openssl, Python 3.11 or newer, Docker with the compose
 plugin, rustup, uv, mise, binutils (`readelf`), jq and a C compiler (GCC 12+
@@ -621,10 +621,9 @@ not create.
 fails when they differ). Pushing a `v*` tag that matches the
 workspace version in `Cargo.toml` starts `.github/workflows/release.yml`: it
 runs CI (`scripts/ci`, full tier) and, only if CI passes, runs
-`scripts/release` once per platform (linux-x86_64 and linux-aarch64). Each
-of those jobs links its fat-LTO binaries once; its images package those same
-files (`image_binaries release` in the platform's manifest) and nothing else
-in the pipeline compiles a release binary. `scripts/release-combine` joins
+`scripts/release` on linux-x86_64, linux-aarch64 and macos-arm64. Each Linux
+job links its fat-LTO binaries once and packages those same files in images
+(`image_binaries release` in the platform's manifest). `scripts/release-combine` joins
 the platforms: `manifest.txt` lists them, each platform's own manifest is
 kept as `manifest-<platform>.txt`, and `SHA256SUMS` covers every file. The
 workflow uploads that directory to a draft GitHub release, pushes each image
@@ -648,8 +647,15 @@ The submission file `server.yaml` pins the source commit.
 drops `longLived`. Before submitting, confirm Docker's submission process
 and check that the generated catalog sets `registry.fyrr.longLived` to `true`.
 
-Each platform packages its full binary in a `fyrr` wheel for glibc 2.34 or
-newer, including when you pass `--no-packages`. The wheel takes its version
+On Apple silicon, `scripts/release --macos-wheel DIR` builds only the full
+CLI wheel in a fresh output directory. It sets `MACOSX_DEPLOYMENT_TARGET=12.0`
+to match the arm64 wheel of the PyArrow version in the lockfile. It checks the Mach-O
+minimum OS, system libraries and ad hoc signature before packaging
+`macosx_12_0_arm64`. It runs a folder search and edit with uvx and the local
+SDK wheel. The Mac build skips LTO to fit the hosted runner.
+
+Each Linux platform packages its full binary in a `fyrr` wheel for glibc 2.34
+or newer, including when you pass `--no-packages`. Each wheel takes its version
 from the workspace and pins `fyrr-connectors` to the version in
 `connectors/pyproject.toml`. To test before publication, use the combined
 release directory for `DIR` and the wheel for your platform for `WHEEL`.
@@ -661,7 +667,7 @@ wheel without that metadata. Then use the same Python and uv cache for
 The x86_64 job also builds the Python client and SDK (source archives and
 wheels) and the TypeScript client (npm tarball). For a local build, use
 the Node.js version in `clients/typescript/.node-version`. Pass
-`--no-packages` to `scripts/release` on every other platform.
+`--no-packages` to `scripts/release` on Linux aarch64.
 Before tagging, check the [package versions](docs/upgrades.md#client-and-sdk-versions).
 Bump the version of each changed package and update its lockfiles. For
 the SDK, also update `connectors/src/fyrr_connectors/versions.py`.
@@ -670,12 +676,12 @@ Configure trusted publishing for `fyrr-ai/fyrr`, workflow `release.yml`,
 on PyPI for `fyrr`, `fyrr-client` and `fyrr-connectors` and on npm for `fyrr-client`.
 After GitHub publishes the release, each package job downloads the release
 files, verifies their SHA-256 checksums and uses OIDC to publish them.
-The connectors job publishes `fyrr-connectors` before the two `fyrr` wheels.
+The connectors job publishes `fyrr-connectors` before the three `fyrr` wheels.
 If an upload fails, rerun the failed job. It skips files with identical
 contents. If the registry already has different bytes for that version,
 cut a new release with a new package version.
 
-The build jobs need more memory than GitHub's free runners have: a fat-LTO
+The Linux build jobs need more memory than GitHub's free runners have: a fat-LTO
 link peaks above 12 GB. They run on Blacksmith runners by default
 (`blacksmith-16vcpu-ubuntu-2204` and `blacksmith-16vcpu-ubuntu-2204-arm`),
 which requires the Blacksmith GitHub App on the repository. To use other
@@ -686,7 +692,7 @@ workflow by hand (`workflow_dispatch`) builds and joins the artifacts
 without publishing anything. Without suitable runners, assemble the release
 on a maintainer machine as described below.
 
-The build jobs use GCC 12 and G++ 12 on Ubuntu 22.04. `scripts/release`
+The Linux jobs use GCC 12 and G++ 12 on Ubuntu 22.04. `scripts/release`
 rejects either binary if it references a glibc symbol newer than 2.34.
 On a newer host, use `scripts/release --binaries DIR` with `fyrr` and
 `fyrr-reader` built from the same commit on a compatible system.

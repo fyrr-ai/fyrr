@@ -271,7 +271,7 @@ private.
 ## Downloadable binaries
 
 Each release has the two programs `fyrr` and `fyrr-reader` for x86-64 (`linux-x86_64`) and
-64-bit ARM (`linux-aarch64`). Linux is the only supported platform.
+64-bit ARM (`linux-aarch64`). On Apple silicon, use the [CLI wheel](#run-a-folder-with-uvx).
 
 Both programs target **glibc 2.34 or newer** starting with v0.3.0. On Ubuntu 22.04,
 Debian 12 or Rocky Linux 9, use v0.3.0 or later. The v0.2.0 downloads need glibc
@@ -280,14 +280,24 @@ Debian 12 or Rocky Linux 9, use v0.3.0 or later. The v0.2.0 downloads need glibc
 ### Run a folder with uvx
 
 **Needs v0.3.0.** To search a private folder from an
-[MCP client](cli.md#fyrr-mcp), run `uvx fyrr mcp FOLDER` on Linux x86-64 or
-aarch64 with glibc 2.34 or newer. In WSL2 run the command inside Linux.
-Use a path the Linux process can read.
+[MCP client](cli.md#fyrr-mcp), run `uvx fyrr mcp FOLDER` with a readable folder
+on either of these systems.
+
+- Apple silicon (`arm64`) with macOS 12.0 or newer. Use native arm64 Python and
+  the physical folder path, such as `/private/tmp/notes` for `/tmp/notes`.
+- Linux x86-64 or aarch64 with glibc 2.34 or newer. In WSL2 run the command
+  inside Linux.
 
 The first run needs network access unless the packages are cached. uvx installs
 the full binary, the matching `fyrr-connectors` and PyArrow in its own Python
 3.11+ environment. The server then indexes and searches locally. If uvx cannot
-find a compatible wheel, check your architecture, glibc and Python versions.
+find a compatible wheel, check your architecture, OS and Python versions.
+
+On macOS the linker signs the executable ad hoc. It has no Developer ID
+signature or Apple notarization. Direct installs with uv or pip normally leave
+`com.apple.quarantine` unset. Browsers usually set this attribute on downloads,
+so Gatekeeper may block a manually downloaded executable. On a managed Mac,
+check your organization's software policy.
 
 ### Install fyrr
 

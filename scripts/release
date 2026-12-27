@@ -10,6 +10,7 @@
 # images package those files. Both must run with glibc 2.34.
 #
 #   scripts/release [--version V] [--out DIR] [--binaries DIR] [--no-images] [--no-packages]
+#   scripts/release --macos-wheel DIR   Apple silicon, wheel only, fresh output
 #
 # --version V        artifact version (default: `git describe --tags --always`;
 #                    a dirty tree is refused)
@@ -33,6 +34,51 @@
 # directories of several platforms into one release.
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 cd "$ROOT"
+
+if [[ "${1:-}" == --macos-wheel ]]; then
+  [[ $# == 2 && -n "$2" ]] || die "use --macos-wheel DIR"
+  [[ "$(uname -sm)" == "Darwin arm64" ]] || die "the Mac wheel needs Apple silicon"
+  export MACOSX_DEPLOYMENT_TARGET=12.0
+  version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+  destination="$2/fyrr-$version"
+  [[ ! -e "$destination" ]] || die "use a fresh output directory"
+  mkdir -p "$2"
+  stage="$(mktemp -d "$destination.tmp.XXXXXXXX")"
+  trap 'rm -rf "$stage"' EXIT
+
+  # The hosted Mac has 7 GiB. Keep release stripping but avoid the fat LTO
+  # link and the Linux mbx wrapper. rust-toolchain.toml pins native Cargo.
+  export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+  export CARGO_PROFILE_RELEASE_OPT_LEVEL=s
+  command cargo build --locked --release -p fyrr --target aarch64-apple-darwin
+  binary=target/aarch64-apple-darwin/release/fyrr
+  lipo "$binary" -verify_arch arm64
+  [[ "$("$binary" --version)" == "fyrr $version (full build)" ]] || die "wrong Mac binary"
+  codesign --verify --strict "$binary"
+  codesign -dvv "$binary" 2>&1 | grep -Fx 'Signature=adhoc' || die "expected ad hoc signature"
+  otool -L "$binary" | awk 'NR > 1 {
+    print
+    if ($1 !~ /^\/(usr\/lib|System\/Library\/Frameworks)\// || tolower($0) ~ /python/) bad=1
+  } END { exit bad || NR < 2 }' || die "unexpected Mac runtime dependencies"
+  minos="$(otool -l "$binary" | awk '$1 == "cmd" {build = $2 == "LC_BUILD_VERSION"}
+    build && $1 == "minos" {print $2}')"
+  [[ "$minos" == "$MACOSX_DEPLOYMENT_TARGET" ]] || die "unexpected Mac deployment target $minos"
+  python="$(cat connectors/.python-version)"
+  mkdir "$stage/release"
+  uv run --no-project --python "$python" python packaging/pypi/build_wheel.py \
+    "$binary" "$stage/release" "macosx_${minos/./_}_arm64"
+  wheel="$(basename "$stage"/release/fyrr-*.whl)"
+  (( $(wc -c <"$stage/release/$wheel") <= 100 * 1024 * 1024 )) || die "wheel exceeds 100 MiB"
+  uvx --python "$python" twine@7.0.0 check --strict "$stage/release/$wheel"
+  uv build --wheel --out-dir "$stage/sdk" connectors
+  uv run --no-project --python "$python" python packaging/pypi/smoke.py \
+    "$stage/release/$wheel" "$stage"/sdk/fyrr_connectors-*.whl
+  printf 'fyrr %s\ncommit %s\nplatform macos-arm64\nminos %s\ncli_wheel %s\n' \
+    "$version" "$(git rev-parse HEAD)" "$minos" "$wheel" >"$stage/release/manifest.txt"
+  (cd "$stage/release" && shasum -a 256 "$wheel" manifest.txt >SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+  mv "$stage/release" "$destination"
+  exit 0
+fi
 
 VERSION=""
 OUT="$ROOT/target/release-artifacts"
@@ -69,7 +115,7 @@ else
 fi
 BUILD_OS="$(if [[ -r /etc/os-release ]]; then (source /etc/os-release; printf '%s %s' "${ID:-unknown}" "${VERSION_ID:-unknown}"); else echo unavailable; fi)"
 BUILD_GLIBC="$(getconf GNU_LIBC_VERSION 2>/dev/null || echo unavailable)"
-[[ "$(uname -s)" == Linux ]] || die "release artifacts are built on Linux only"
+[[ "$(uname -s)" == Linux ]] || die "use Linux for a full bundle or --macos-wheel DIR on Apple silicon"
 case "$(uname -m)" in
   x86_64 | aarch64) PLATFORM="linux-$(uname -m)" ;;
   *) die "release artifacts are built on x86-64 and aarch64 only" ;;
@@ -179,7 +225,8 @@ env -i "$DIR/fyrr-$VERSION-$PLATFORM" --version | grep -q 'full build' || die "t
 "$DIR/fyrr-reader-$VERSION-$PLATFORM" --version | grep -q 'reader-only build' || die "the reader binary does not report the reader-only build"
 
 # The CLI wheel follows the workspace version, even for a local git-describe bundle.
-connectors/.venv/bin/python packaging/pypi/build_wheel.py "$BINARIES/fyrr" "$DIR" "$GLIBC_MAX"
+connectors/.venv/bin/python packaging/pypi/build_wheel.py "$BINARIES/fyrr" "$DIR" \
+  "manylinux_${GLIBC_MAX/./_}_${PLATFORM#linux-}"
 
 # --- platform-independent packages ------------------------------------------
 if ((PACKAGES)); then

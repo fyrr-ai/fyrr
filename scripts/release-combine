@@ -6,8 +6,7 @@
 #
 # Each PLATFORM_DIR is a fyrr-V directory written by scripts/release and is
 # verified against its own SHA256SUMS first. The result, DIR/fyrr-V/, holds
-# - every platform's binaries, CLI wheel and image archives (their names carry the
-#   platform);
+# - every platform's CLI wheel, plus binaries and image archives on Linux;
 # - each platform's manifest as manifest-<platform>.txt, unchanged;
 # - the clients, SDK and Spec Kit extension supplied by one platform;
 # - LICENSE, NOTICE and the contracts archive of the first
@@ -63,8 +62,12 @@ for input in "${INPUTS[@]}"; do
   commit="$this_commit"
   wheels=("$input"/fyrr-*.whl)
   wheel="${wheels[0]##*/}"
-  [[ ${#wheels[@]} == 1 && -f "$input/$wheel" &&
-     "$wheel" == fyrr-*-py3-none-manylinux_2_34_"${platform#linux-}".whl ]] ||
+  case "$platform" in
+    macos-arm64) tag=macosx_12_0_arm64 ;;
+    linux-x86_64|linux-aarch64) tag="manylinux_2_34_${platform#linux-}" ;;
+    *) die "unknown platform $platform" ;;
+  esac
+  [[ ${#wheels[@]} == 1 && -f "$input/$wheel" && "$wheel" == fyrr-*-py3-none-"$tag".whl ]] ||
     die "$input must supply one CLI wheel for $platform"
   grep -Fqx "cli_wheel $wheel" "$input/manifest.txt" || die "$wheel is missing from the manifest"
   awk -v file="$wheel" '$2 == file {found = 1} END {exit !found}' "$input/SHA256SUMS" ||

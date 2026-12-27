@@ -66,8 +66,9 @@ are explained in [How fyrr works](architecture.md#terms).
 
 ## `fyrr mcp`
 
-**Needs v0.3.0.** On Linux or in WSL2, run `uvx fyrr mcp FOLDER` without
-Docker. Use an absolute folder path in your MCP client configuration.
+**Needs v0.3.0.** Run `uvx fyrr mcp FOLDER` without Docker on Apple silicon
+with macOS 12.0 or newer, on Linux or in WSL2. Use an absolute folder path
+in your MCP client configuration.
 
 ```json
 { "command": "uvx", "args": ["fyrr", "mcp", "/home/me/notes"] }

@@ -1,7 +1,6 @@
 """Package the full executable checked by scripts/release, without rebuilding it."""
 
 import hashlib
-import os
 import sys
 import tomllib
 from base64 import urlsafe_b64encode
@@ -12,10 +11,10 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 
 
-def build(binary: Path, output: Path, glibc: str) -> None:
+def build(binary: Path, output: Path, platform: str) -> None:
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     sdk = tomllib.loads((ROOT / "connectors/pyproject.toml").read_text())["project"]
-    tag = f"py3-none-manylinux_{glibc.replace('.', '_')}_{os.uname().machine}"
+    tag = f"py3-none-{platform}"
     info = f"fyrr-{version}.dist-info"
     metadata = f"""Metadata-Version: 2.4
 Name: fyrr

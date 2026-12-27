@@ -25,7 +25,8 @@ PUBLICATION = textwrap.dedent(
     re.split(r"\n  \S", STEP.split("        run: |\n", 1)[1], maxsplit=1)[0]
 )
 PLATFORMS = {"linux-x86_64": "amd64", "linux-aarch64": "arm64"}
-MANIFEST = "".join(f"platform {platform} manifest-{platform}.txt\n" for platform in PLATFORMS)
+WHEELS = [*PLATFORMS, "macos-arm64"]
+MANIFEST = "".join(f"platform {platform} manifest-{platform}.txt\n" for platform in WHEELS)
 BOUNDARIES = r"""
 set -euo pipefail
 record() { printf '%s\n' "$*" >> events; }
@@ -154,6 +155,8 @@ REPO = Path(__file__).parents[2]
 
 
 def cli_wheel(platform):
+    if platform == "macos-arm64":
+        return "fyrr-1.2.3-py3-none-macosx_12_0_arm64.whl"
     return f"fyrr-1.2.3-py3-none-manylinux_2_34_{platform.removeprefix('linux-')}.whl"
 
 
@@ -508,7 +511,8 @@ def platform_bundle(directory, platform, payload, *, packages=None, wheel=True):
         manifest += f"cli_wheel {cli_wheel(platform)}\n"
         (directory / cli_wheel(platform)).write_text(payload)
     (directory / "manifest.txt").write_text(manifest)
-    (directory / f"fyrr-1.2.3-{platform}").write_text(payload)
+    if platform in PLATFORMS:
+        (directory / f"fyrr-1.2.3-{platform}").write_text(payload)
     (directory / "LICENSE").write_text("license")
     if packages is None:
         packages = PACKAGES if platform == "linux-x86_64" else set()
@@ -533,7 +537,7 @@ def test_failed_combine_swap_keeps_the_previous_bundle(release_root, tmp_path):
     out = tmp_path / "out"
     bundle = out / "fyrr-1.2.3"
     inputs = {
-        build: [platform_bundle(tmp_path / build / p, p, f"{p} {build}") for p in PLATFORMS]
+        build: [platform_bundle(tmp_path / build / p, p, f"{p} {build}") for p in WHEELS]
         for build in ("first", "second")
     }
     first = combine(root, tools, out, inputs["first"])
@@ -545,11 +549,15 @@ def test_failed_combine_swap_keeps_the_previous_bundle(release_root, tmp_path):
         assert before[name] == b"linux-x86_64 first"
         assert name.encode() in before["SHA256SUMS"] and name.encode() in before["manifest.txt"]
     check_extension_checksum(before)
-    for platform in PLATFORMS:
+    for platform in WHEELS:
         wheel = cli_wheel(platform)
         assert before[wheel] == f"{platform} first".encode()
         assert wheel.encode() in before["SHA256SUMS"]
-    primary, secondary = inputs["second"]
+    primary, secondary, mac = inputs["second"]
+    wheel = mac / cli_wheel("macos-arm64")
+    wheel.write_text("changed")
+    assert combine(root, tools, out, [primary, mac]).returncode != 0
+    wheel.write_text("macos-arm64 second")
     incomplete = platform_bundle(tmp_path / "no-wheel", "linux-aarch64", "arm", wheel=False)
     missing = combine(root, tools, out, [primary, incomplete])
     assert missing.returncode != 0 and "aarch64" in missing.stderr
@@ -663,7 +671,7 @@ def test_cli_smoke_resolves_pyarrow_with_an_empty_cache(release_root, tmp_path):
 
 
 def test_registry_retry_uses_the_verified_release_files(tmp_path):
-    wheels = [cli_wheel(platform) for platform in PLATFORMS]
+    wheels = [cli_wheel(platform) for platform in WHEELS]
     packages = platform_bundle(
         tmp_path / "packages", "linux-x86_64", "release bytes", packages=PACKAGES.union(wheels)
     )
@@ -704,7 +712,7 @@ uv() { echo "uv $*"; [[ "$STATUS" != 500 ]]; }
     assert result.stdout.splitlines() == [sdk, publish_cmd + " ".join(wheels)]
     failed = run("connectors", 500)
     assert failed.returncode != 0 and failed.stdout.splitlines() == [sdk]
-    (packages / wheels[1]).write_text("changed after release")
+    (packages / wheels[-1]).write_text("changed after release")
     corrupt = run("connectors")
     assert corrupt.returncode != 0 and "Checksum mismatch" in corrupt.stderr
     assert "uv publish" not in corrupt.stdout
