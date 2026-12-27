@@ -24,6 +24,7 @@ on:
   # The merge queue tests each pull request merged onto the newest main before it
   # lands; `select` picks the rows from the queue's whole diff to its base.
   merge_group:
+    types: [checks_requested]
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -51,6 +52,34 @@ env:
   MBX_SHARE_OUT_DIR: "0"
 
 jobs:
+  # A queue rebuild changes the ref (and concurrency group) for the same PR.
+  # Keep the write token out of jobs that check out the PR.
+  cancel-superseded:
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Cancel older queue runs for this PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^(gh-readonly-queue/main/pr-[0-9]+-)[0-9a-f]{40}$ ]] || exit 0
+          prefix="${BASH_REMATCH[1]}"
+          actions="repos/$GITHUB_REPOSITORY/actions"
+          for status in queued in_progress; do
+            ids="$(gh api --paginate "$actions/workflows/ci.yml/runs?event=merge_group&status=$status&per_page=100" |
+              jq -r --arg prefix "$prefix" --argjson current "$GITHUB_RUN_ID" '
+                .workflow_runs[]
+                | select(.id < $current and (.head_branch // "" | startswith($prefix)))
+                | .id')" || continue
+            for id in $ids; do
+              gh api -X POST "$actions/runs/$id/cancel" || true
+            done
+          done
+
   # What a pull request's changes run, in seconds: `quick`, whether the `ci` job
   # runs (as main's `push` filter decides: not for docs, the site, Markdown and
   # issue templates alone, except the quickstart and the guides), and `rows`,

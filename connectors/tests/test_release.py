@@ -66,6 +66,7 @@ def permissions(workflow):
 def test_the_release_grants_ci_every_permission_its_jobs_request():
     """GitHub refuses to start a workflow that calls a job asking for more."""
     granted = permissions(WORKFLOW.read_text().split("\n  ci:\n", 1)[1])[0]
+    granted |= {permission.replace(": write", ": read") for permission in granted}
     assert set().union(*permissions(WORKFLOW.with_name("ci.yml").read_text())) <= granted
 
 
