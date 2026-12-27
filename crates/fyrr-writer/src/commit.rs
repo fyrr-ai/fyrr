@@ -1161,6 +1161,7 @@ mod chain_tests {
                 row_acl_sequence: None,
                 retired_sources: Default::default(),
                 hidden_documents: Default::default(),
+                hidden_rows: None,
                 read_only: false,
                 schema_version: <PolicyArtifact as fyrr_core::Contract>::VERSION,
                 namespace: config.namespace.name.clone(),

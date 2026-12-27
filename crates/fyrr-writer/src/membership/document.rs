@@ -3,7 +3,7 @@ use crate::{Result, WriterError, apply, commit, io, lease::LeaseGuard};
 use futures::TryStreamExt;
 use fyrr_core::config::Config;
 use fyrr_core::mcp::DocumentKey;
-use fyrr_core::publication::{PolicyArtifact, ServingHead};
+use fyrr_core::publication::{HiddenRows, PolicyArtifact, ServingHead};
 use fyrr_storage::{namespace_store, pinned, sql};
 use serde_json::{Value, json};
 
@@ -95,6 +95,39 @@ impl Selector {
     }
 }
 
+/// Use the same Lance row IDs that reader admission consumes. A partial mask
+/// would expose rows, so omit the whole optimization when it exceeds the cap.
+pub(crate) async fn hidden_rows(
+    dataset: &lance::Dataset,
+    policy: &PolicyArtifact,
+) -> Result<Option<HiddenRows>> {
+    use arrow_array::{Array, UInt64Array};
+    let predicate = fyrr_storage::hidden_predicate(policy);
+    let mut scan = dataset.scan();
+    scan.project::<&str>(&[])?
+        .with_row_id()
+        .filter(&predicate)?
+        .limit(Some((PolicyArtifact::MAX_HIDDEN_ROWS + 1) as i64), None)?;
+    let mut stream = scan.try_into_stream().await?;
+    let mut ids = Vec::new();
+    while let Some(batch) = stream.try_next().await? {
+        let column = batch
+            .column_by_name("_rowid")
+            .and_then(|a| a.as_any().downcast_ref::<UInt64Array>())
+            .filter(|a| a.null_count() == 0)
+            .ok_or(WriterError::PublicationInvalid)?;
+        ids.extend_from_slice(column.values());
+        if ids.len() > PolicyArtifact::MAX_HIDDEN_ROWS {
+            return Ok(None);
+        }
+    }
+    ids.sort_unstable();
+    Ok(Some(HiddenRows {
+        dataset_version: dataset.version().version,
+        hidden_row_addrs: ids,
+    }))
+}
+
 pub(crate) async fn run(config: &Config, action: &DocumentAction) -> Result<Value> {
     let (store, root) = namespace_store(config)?;
     let (selector, hide) = match action {
@@ -123,6 +156,11 @@ pub(crate) async fn run(config: &Config, action: &DocumentAction) -> Result<Valu
         let schema_version = policy.publication_version();
         if changed {
             policy.schema_version = schema_version;
+            policy.hidden_rows = if head.content.is_some() && !policy.hidden_documents.is_empty() {
+                hidden_rows(&pinned(config, &head).await?, &policy).await?
+            } else {
+                None
+            };
             commit::publish_policy(config, &lease, head, policy).await?;
         }
         Ok(json!({"changed":changed,"schema_version":schema_version}))

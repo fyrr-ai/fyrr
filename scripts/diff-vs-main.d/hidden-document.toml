@@ -7,7 +7,7 @@ unsynced = true
 reader_live = false
 publish = false
 
-# Sync only allowed after setup, so the reader can use its single-source page.
+# Write three fragments of one source, with one deleted revision.
 [[step]]
 name = "first documents"
 files = { "sources/0.txt" = "fixture document 0", "sources/1.txt" = "fixture document 1 common" }
@@ -98,6 +98,15 @@ run = ["reader", "search", "common", "--limit", "1"]
 want = 0
 snapshot = false
 
+# The shorter 0.txt wins on main. Its replacement costs just one data GET.
+[[step]]
+name = "cold hidden winner"
+host = "fixed"
+bin = "reader"
+run = ["reader", "search", "fixture document", "--limit", "1"]
+want = 0
+snapshot = false
+
 [[step]]
 name = "show"
 run = ["writer", "document", "show", "--source", "allowed", "--root-id", "0.txt"]
@@ -106,6 +115,7 @@ snapshot = false
 
 [[step]]
 name = "search after show"
+host = "commit"
 bin = "reader"
 run = ["reader", "search", "fixture document", "--limit", "10"]
 want = 0
@@ -120,65 +130,53 @@ match = '^(hide \| report\[0\]: - -> \{"changed": true, "schema_version": "7.0"\
 why = "Only the policy between hide and show has hidden documents."
 
 [[expect]]
-match = '^(hide|show) \| (request GET ok head\.json: 0 -> 2|request PUT ok head\.json: 0 -> 3|request (GET|PUT) ok policy/[123]-\{hex\}\.json: 0 -> 1|requests by kind (GET head\.json: 0 -> 2|PUT head\.json: 0 -> 3|(GET|PUT) policy: 0 -> 1))$'
-why = "Each new command takes the lease and publishes one policy without touching the dataset."
+match = '^(hide|show) \| (request GET ok head\.json: 0 -> 2|request PUT ok head\.json: 0 -> 3|request (GET|PUT) ok policy/[1245]-\{hex\}\.json: 0 -> 1|requests by kind (GET head\.json: 0 -> 2|PUT head\.json: 0 -> 3|(GET|PUT) policy: 0 -> 1))$'
+why = "Each new command takes the lease and publishes one policy without changing the dataset."
 
 [[expect]]
-match = '^(sync a new revision|commit|sync selective|commit selective|cold selective|cold broad|cold miss|search while hidden|repeat while hidden|search after show) \| request GET ok policy/(1-\{hex\}\.json: [13] -> 0|[23]-\{hex\}\.json: 0 -> [13])$'
-why = "The same number of reads follows the head to the current policy generation."
+match = '^(sync a new revision|commit|sync selective|commit selective|cold selective|cold broad|cold hidden winner|cold miss|search while hidden|repeat while hidden|search after show) \| request GET ok policy/(1-\{hex\}\.json: [13] -> 0|[2345]-\{hex\}\.json: 0 -> [13])$'
+why = "Follow the head to the policy generation for this version."
 
 [[expect]]
 match = '^(search|repeat) while hidden \| report\[0\]: .*"root_id": "0.txt".*"root_id": "1.txt".* -> (?!.*"root_id": "0.txt").*"root_id": "1.txt".*"lexical_candidates_fetched": 1,'
 why = "The new revision of 0.txt is absent from the lexical candidates."
 
 [[expect]]
-match = '^cold selective \| report\[0\]: (\{"hits": \[\{.*"root_id": "2.txt".*?"lexical_candidates_fetched": 1,).* -> \1'
-why = "The same hit and score come from the third fragment. Its key is read before ranking, changing only I/O telemetry."
+match = '^hide \| (request GET ok dataset\.lance/(_indices/\{uuid\}/(bitmap_page_lookup\.lance: 0 -> 2|page_(lookup|data)\.lance: 0 -> 1)|_versions/9\.manifest: 0 -> 2)|request HEAD (not_found dataset\.lance/_versions/\{hex\}\.manifest: 0 -> 1|ok dataset\.lance/_versions/9\.manifest: 0 -> 2)|requests by kind (GET dataset\.lance: 0 -> 6|HEAD dataset\.lance: 0 -> 3))$'
+why = "The writer resolves the withdrawn key on the pinned version."
 
 [[expect]]
-match = '^(cold miss|cold selective|cold broad|(search|repeat) while hidden) \| (messages: - -> \[\]|messages\[[01]\]: "authorization_cache subjects=1 estimated_private_bytes=\d+ accounted_bytes=\d+ capacity_subjects=\d+ capacity_bytes=\d+" -> -)$'
-why = "A mask restricted to the matches cannot enter the subject cache."
+match = '^commit( selective)? \| (request GET ok policy/[23]-\{hex\}\.json: 0 -> 4|request PUT ok policy/[34]-\{hex\}\.json: 0 -> 1|requests by kind (GET policy: 3 -> 4|PUT policy: 0 -> 1))$'
+why = "Each new version publishes its own row addresses under the same lease."
 
 [[expect]]
-match = '^cold miss \| request GET ok dataset\.lance/(_deletions/0-9-\{hex\}\.arrow: 1 -> 0|_indices/\{uuid\}/(auxiliary|index)\.idx: 2 -> 0)$'
-why = "A term absent from all segments needs no row mask, deletion file or vector routing."
+match = '^commit( selective)? \| (request GET ok dataset\.lance/(_deletions/0-9-\{hex\}\.arrow: 0 -> 1|_indices/\{uuid\}/(bitmap_page_lookup\.lance: (8 -> 10|10 -> 12)|page_data\.lance: [01] -> 2|page_lookup\.lance: (8 -> 9|9 -> 10)))|requests by kind GET dataset\.lance: (59 -> 63|58 -> 64))$'
+why = "The writer reads the key indexes and accounts for deleted revisions."
 
 [[expect]]
-match = '^cold miss \| request GET ok dataset\.lance/_indices/\{uuid\}/(bitmap_page_lookup\.lance: (9|10) -> [7-9]|page_lookup\.lance: ([7-9]|10) -> ([7-9]|10)|metadata\.lance: [34] -> [34])$'
-why = "Cold lookup counts vary. The miss does not need the grant's source bitmap."
+match = '^(cold (selective|hidden winner|broad|miss)|(search|repeat) while hidden) \| messages\[[01]\]: "authorization_cache subjects=1 estimated_private_bytes=\d+ accounted_bytes=\d+( capacity_subjects=1024 capacity_bytes=134217728") -> "authorization_cache subjects=1 estimated_private_bytes=\d+ accounted_bytes=\d+\4$'
+why = "The cached grant and partition counts omit one physical row."
 
 [[expect]]
-match = '^cold miss \| requests by kind GET dataset\.lance: 3[2-6] -> (2[5-9]|30)$'
-why = "The miss skips the deletion file and four vector reads. Neither side reads a data file."
+match = '^cold hidden winner \| report\[0\]: .*"root_id": "0.txt".* -> (?!.*"root_id": "0.txt").*"root_id": "1.txt".*"lexical_candidates_fetched": 1,'
+why = "The only visible match replaces the higher-scoring withdrawn row."
 
 [[expect]]
-match = '^search while hidden \| request GET ok dataset\.lance/_indices/\{uuid\}/(bitmap_page_lookup\.lance: (9|10) -> (9|10)|page_lookup\.lance: ([7-9]|10) -> ([7-9]|10)|metadata\.lance: [34] -> [34])$'
-why = "Repeated main runs read the two cold lookup files 9 to 10 and 7 to 10 times."
+match = '^search while hidden \| request GET ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1$'
+why = "The withdrawn row is in a separate fragment. No lookup of its key is needed."
 
 [[expect]]
-match = '^search while hidden \| requests by kind GET dataset\.lance: 3[4-8] -> 3[4-8]$'
-why = "Only the index lookup counts vary. Data file GETs must match on every search."
+match = '^(cold miss|search while hidden) \| request GET ok dataset\.lance/_indices/\{uuid\}/(bitmap_page_lookup\.lance: (9|10) -> (9|10)|page_lookup\.lance: ([7-9]|10) -> ([7-9]|10)|metadata\.lance: [34] -> [34])$'
+why = "Repeated cold main runs vary within these index lookup counts."
 
 [[expect]]
-match = '^cold selective \| request GET ok dataset\.lance/_indices/\{uuid\}/(bitmap_page_lookup\.lance: 1[2-5] -> 1[2-5]|page_lookup\.lance: ([89]|1[0-2]) -> ([89]|1[0-2])|metadata\.lance: [56] -> [56])$'
-why = "The third segment adds another set of cold index lookups on both sides."
+match = '^(cold miss \| requests by kind GET dataset\.lance: 3[2-6] -> 3[2-6]|search while hidden \| requests by kind GET dataset\.lance: 3[4-8] -> 3[3-7])$'
+why = "Allow the index variation and one fewer data file on the matching search."
 
 [[expect]]
-match = '^cold selective \| requests by kind GET dataset\.lance: (4[3-9]|5[01]) -> (4[3-9]|5[01])$'
-why = "Allow the lookup range above. The only data GET must still be the matching fragment."
+match = '^cold (selective|broad|hidden winner) \| (request GET ok dataset\.lance/_indices/\{uuid\}/(bitmap_page_lookup\.lance: 1[2-5] -> 1[2-5]|page_lookup\.lance: ([89]|1[0-2]) -> ([89]|1[0-2])|metadata\.lance: [56] -> [56])|requests by kind GET dataset\.lance: (4[3-9]|5[01]) -> (4[3-9]|5[01]))$'
+why = "The third segment adds another set of cold index lookups. Data GETs must match."
 
 [[expect]]
-match = '^search after show \| (request GET ok dataset\.lance/_indices/\{uuid\}/(bitmap_)?page_lookup\.lance: [1-5] -> [1-5]|requests by kind GET dataset\.lance: 1[2-6] -> 1[2-6])$'
-why = "The original mirror has the first two segments. Only the new segment has cold lookups."
-
-[[expect]]
-match = '^cold broad \| report\[0\]: (\{"hits": \[\{.*"root_id": "2.txt".*?"lexical_candidates_fetched": 2,).* -> \1'
-why = "The same two scores determine the normalized winner. Only the I/O telemetry changes."
-
-[[expect]]
-match = '^cold broad \| request GET ok dataset\.lance/_indices/\{uuid\}/((auxiliary|index)\.idx: 3 -> 0|page_data\.lance: 0 -> 2|bitmap_page_lookup\.lance: 1[2-5] -> 1[2-5]|page_lookup\.lance: ([89]|1[0-2]) -> 1[1-5]|metadata\.lance: [56] -> [56])$'
-why = "Read the root index to remove hidden scores below the page. Skip the six vector files."
-
-[[expect]]
-match = '^cold broad \| requests by kind GET dataset\.lance: (4[3-9]|5[01]) -> (4[2-9]|50)$'
-why = "Cold index lookups vary as for the selective hit. The winning fragment must be the only data GET."
+match = '^search after show \| (request GET ok dataset\.lance/_indices/\{uuid\}/(bitmap_)?page_lookup\.lance: [1-5] -> [1-5]|requests by kind GET dataset\.lance: 1[4-8] -> 1[4-8])$'
+why = "The miss warmed the first two segments. Only the new segment has cold lookups."

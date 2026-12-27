@@ -893,6 +893,10 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
                 .await?;
         }
         claim.check_live().await?;
+        if !new_policy.hidden_documents.is_empty() {
+            new_policy.hidden_rows =
+                crate::membership::document::hidden_rows(&cloned, &new_policy).await?;
+        }
         let mut created = new_head(
             &destination,
             store.as_ref(),

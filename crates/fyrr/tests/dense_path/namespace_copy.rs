@@ -770,6 +770,18 @@ async fn a_fixed_source_left_out_of_the_copy_keeps_its_published_readers_on_loca
         &[("readers = [\"grp:deny\"]", "readers = [\"grp:kept\"]")],
     );
     success(&config, &["writer", "commit"]);
+    success(
+        &config,
+        &[
+            "writer",
+            "document",
+            "hide",
+            "--source",
+            "allowed",
+            "--root-id",
+            "1.txt",
+        ],
+    );
     for (reader, documents) in [("grp:deny", 0), ("grp:kept", 1)] {
         let to = elsewhere(&config, &format!("left-out-{documents}"), None);
         let text = std::fs::read_to_string(&to).unwrap();
@@ -786,6 +798,8 @@ async fn a_fixed_source_left_out_of_the_copy_keeps_its_published_readers_on_loca
         for (from, to) in [(&config, &to), (&to, &again)] {
             let done = copied(from, to);
             assert_eq!(done["recovery"], Value::Null, "{done}");
+            assert_eq!(super::hosts::hidden_rows(to).await.len(), 1);
+            assert_eq!(fetch(to, "allowed", "1.txt"), json!([]));
             // Also after a commit.
             for _ in 0..2 {
                 let denied = fetch(to, "denied", "0.txt");

@@ -25,13 +25,13 @@ pub(crate) fn memory_bound(rows: &RowAddrMask) -> usize {
 }
 
 /// Adds the rows of one batch of the admission scan to `eligible`, less those
-/// of retired sources and hidden documents. Only withdrawals need the
-/// `source_id` column. Returns the number of rows added.
-pub(crate) fn admit(
+/// of a retired source. `sources` is the batch's `source_id` column, read only
+/// when a source is retired. Returns the rows added.
+pub(crate) fn admit<V>(
     eligible: &mut RowAddrTreeMap,
     ids: &[u64],
     sources: Option<&StringArray>,
-    withdrawn: impl Fn(usize, &str) -> bool,
+    retired: &BTreeMap<String, V>,
 ) -> u64 {
     let mut admitted = 0u64;
     let Some(sources) = sources else {
@@ -42,7 +42,8 @@ pub(crate) fn admit(
     };
     for (row, id) in ids.iter().enumerate() {
         let source = sources.value(row);
-        if !withdrawn(row, source) {
+        // A retired source is denied for good.
+        if !retired.contains_key(source) {
             admitted += u64::from(eligible.insert(*id));
         }
     }

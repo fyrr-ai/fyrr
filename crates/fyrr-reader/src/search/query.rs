@@ -126,6 +126,7 @@ impl PreparedReader {
     pub(super) fn required_mask(&self) -> Option<&RowAddrMask> {
         match &self.current.filter {
             Some(FilterSelection::Masked { eligible, .. }) => Some(eligible),
+            _ if !self.hidden_rows().is_empty() => Some(self.selected_rows()),
             _ => None,
         }
     }
@@ -150,16 +151,11 @@ impl PreparedReader {
         deadline: Option<Instant>,
     ) -> Result<SearchOutput> {
         args.validate().map_err(|_| InvalidArgument)?;
-        let defer = !args.is_listing() && self.defer_document_keys();
-        let (total, before, telemetry, _pin) =
-            self.request_prologue(!args.is_listing() && !defer).await?;
+        let (total, before, telemetry, _pin) = self.request_prologue(!args.is_listing()).await?;
         // An unknown included attribute is refused even when nothing matches.
         self.returned_columns(args.members.fields.as_ref())?;
         rerank::scored_column(self, args.members.rerank.as_ref())?;
         ranking::check(&self.manifest.settings.namespace.attributes, args)?;
-        if defer && self.rows.complete().is_none() {
-            self.admit_matches(args).await?;
-        }
         let deadline = deadline.unwrap_or_else(|| {
             total
                 + std::time::Duration::from_millis(u64::from(
@@ -258,19 +254,6 @@ impl PreparedReader {
         Ok(request)
     }
 
-    pub(super) fn page_source<'a>(
-        &self,
-        args: &QueryRequest,
-        layout: &'a fyrr_core::publication::DocumentLayout,
-    ) -> Option<&'a str> {
-        layout.single_source.as_deref().filter(|_| {
-            layout.one_record_per_document
-                && args.members.boosts.is_none()
-                && args.members.caps.is_none()
-                && rerank::configured(self, args.members.rerank.as_ref()).is_none()
-        })
-    }
-
     async fn search_admitted(
         &mut self,
         args: &QueryRequest,
@@ -349,20 +332,11 @@ impl PreparedReader {
         let filter_counters = self.mirror.counters();
         let attribute = search.vector_attribute.as_deref();
         let present = self.present_vector(attribute, args.has_text())?;
-        let filter = search.filter_tree();
-        if self.rows.request_only() && search.me.is_none() && present.is_none() {
-            // admit_matches already intersected the grant with this filter.
-            // Only a linked account or a vector field can add a condition here.
-            if let Some(tree) = &filter {
-                self.current.filter = Some(FilterSelection::Sql {
-                    predicate: crate::filter::published_filter(tree.tree(), &self.manifest)?,
-                    eligible: self.rows.eligible().clone(),
-                });
-            }
-        } else {
-            self.apply_filters(filter.as_ref().map(ComposedFilter::tree), present)
-                .await?;
-        }
+        self.apply_filters(
+            search.filter_tree().as_ref().map(ComposedFilter::tree),
+            present,
+        )
+        .await?;
         // Keep filter validation ahead of any text error.
         let text = ranks_text(args)
             .then(|| self.text_match(args, queries))
@@ -438,7 +412,12 @@ impl PreparedReader {
         // A single source and unique roots suffice to order ties. A plain
         // lane can read the remaining identity columns with the winning rows.
         let layout = self.manifest.document_layout();
-        let page_source = self.page_source(args, &layout);
+        let page_source = layout.single_source.as_deref().filter(|_| {
+            layout.one_record_per_document
+                && args.members.boosts.is_none()
+                && args.members.caps.is_none()
+                && rerank::configured(self, args.members.rerank.as_ref()).is_none()
+        });
         let uniform_output = args.search.text_hits.is_none_or(|n| n as usize >= k);
         let dense_page = page_source
             .filter(|_| dense_requested && k < DENSE_CANDIDATES && selected > k as u64)

@@ -194,6 +194,59 @@ pub(super) async fn publication(config: &Path) -> (ServingHead, ContentManifest)
     (head, manifest)
 }
 
+/// A withdrawal must follow the actual physical rows, including a version
+/// that no longer has the document. Reading by key would hide a stale mask.
+pub(super) async fn hidden_rows(config: &Path) -> Vec<u64> {
+    let (head, manifest) = publication(config).await;
+    let loaded = fyrr_core::config::load(config).unwrap().config;
+    let (store, root) = fyrr_storage::namespace_store(&loaded).unwrap();
+    let policy: fyrr_core::publication::PolicyArtifact = fyrr_storage::read_contract(
+        store.as_ref(),
+        &fyrr_storage::object_path(&root, &head.policy.object),
+    )
+    .await
+    .unwrap();
+    let ids = policy
+        .hidden_at(manifest.lance_version)
+        .expect("current withdrawal mask");
+    let dataset = fyrr_storage::pinned(&loaded, &head).await.unwrap();
+    let batch = dataset
+        .scan()
+        .project(&["source_id", "root_id"])
+        .unwrap()
+        .with_row_id()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let strings = |name| {
+        batch
+            .column_by_name(name)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<arrow_array::StringArray>()
+            .unwrap()
+    };
+    let (sources, roots) = (strings("source_id"), strings("root_id"));
+    let rows = batch
+        .column_by_name("_rowid")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<arrow_array::UInt64Array>()
+        .unwrap();
+    let mut expected = (0..batch.num_rows())
+        .filter(|&i| {
+            policy
+                .hidden_documents
+                .iter()
+                .any(|key| key.source_id == sources.value(i) && key.root_id == roots.value(i))
+        })
+        .map(|i| rows.value(i))
+        .collect::<Vec<_>>();
+    expected.sort_unstable();
+    assert_eq!(ids, expected);
+    expected
+}
+
 /// The column and the type of each index of `dataset` by its name, as Lance
 /// describes them.
 pub(super) async fn described_indexes(

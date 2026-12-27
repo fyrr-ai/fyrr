@@ -8,7 +8,6 @@ use futures::{FutureExt, StreamExt};
 pub(crate) enum RowSelection {
     Pending,
     Page(Arc<RowAddrMask>),
-    Filtered(Arc<Admission>),
     Complete {
         admission: Arc<Admission>,
         // Cached maps may describe different roots or exceed this reader's budget.
@@ -26,7 +25,7 @@ impl RowSelection {
                 admission: admission.clone(),
                 maps_enabled: *maps_enabled,
             },
-            Self::Pending | Self::Page(_) | Self::Filtered(_) => Self::Pending,
+            Self::Pending | Self::Page(_) => Self::Pending,
         }
     }
 
@@ -38,25 +37,14 @@ impl RowSelection {
                 &EMPTY
             }
             Self::Page(rows) => rows,
-            Self::Complete { admission, .. } | Self::Filtered(admission) => &admission.eligible,
-        }
-    }
-
-    pub(crate) fn request_only(&self) -> bool {
-        matches!(self, Self::Page(_) | Self::Filtered(_))
-    }
-
-    pub(super) fn dense_admission(&self) -> Option<&Arc<Admission>> {
-        match self {
-            Self::Filtered(admission) => Some(admission),
-            _ => self.complete(),
+            Self::Complete { admission, .. } => &admission.eligible,
         }
     }
 
     pub(super) fn complete(&self) -> Option<&Arc<Admission>> {
         match self {
             Self::Complete { admission, .. } => Some(admission),
-            Self::Pending | Self::Page(_) | Self::Filtered(_) => None,
+            Self::Pending | Self::Page(_) => None,
         }
     }
 
@@ -272,214 +260,22 @@ impl PreparedReader {
         Ok(AdmissionPlan::Wait(shared))
     }
 
-    /// A query can use a partial mask only for the lifetime of this request.
-    /// No row outside the complete set of text matches can win a lexical slot.
-    pub(super) async fn admit_matches(&mut self, args: &QueryRequest) -> Result<()> {
-        let search = &args.search;
-        let lexical = |retrieval| match retrieval {
-            Some(Retrieval::Lexical) => true,
-            Some(Retrieval::Vector) => false,
-            None => !self.published().embedding().reader_live,
-        };
-        let subs = args.members.sub_queries.as_deref().unwrap_or_default();
-        let mut predicate = self.row_predicate()?;
-        let filter = search.filter_tree();
-        if let Some(tree) = &filter {
-            let sql = crate::filter::published_filter(tree.tree(), &self.manifest)?;
-            predicate = format!("({predicate}) AND ({sql})");
-        }
-        if search.exact == Some(true)
-            || search.vector.is_some()
-            || search.vectors.is_some()
-            || search.vector_attribute.is_some()
-            || args.members.query_attributes.is_some()
-            || args.members.query_fuzziness.is_some()
-            || (subs.is_empty() && !lexical(args.members.retrieval))
-            || subs.iter().any(|sub| {
-                sub.has_dense() || sub.vector_attribute.is_some() || !lexical(sub.retrieval)
-            })
-        {
-            if filter.is_some() {
-                // A filtered dense request needs tail counts, but cannot share
-                // its narrower admission or partition maps with another query.
-                let admission = self
-                    .flight(None, self.mirror.for_current_request())
-                    .admit(self.policy.clone(), predicate, true)
-                    .await?;
-                self.rows = RowSelection::Filtered(admission);
-                self.settle_once().await;
-            } else {
-                self.build_rows()
-                    .await
-                    .map_err(|_| AuthorizationUnavailable)?;
-            }
-            return Ok(());
-        }
-        if let Some(query) = search.query.as_deref()
-            && self.lexical_miss(query).await
-        {
-            self.rows = RowSelection::Page(Arc::new(RowAddrMask::allow_nothing()));
-            return Ok(());
-        }
-        let queries = search
-            .query
-            .iter()
-            .chain(search.queries.iter().flatten())
-            .chain(subs.iter().filter_map(|sub| sub.query.as_ref()));
-        // Use the ordinary index-only grant. Never publish or cache it as an
-        // admission: it still includes withdrawals.
-        let (grant, _) = Self::admission_rows(
-            &self.dataset,
-            &predicate,
-            &self.policy.retired_sources,
-            &BTreeSet::new(),
-        )
-        .await?;
-        let grant = RowAddrMask::from_allowed(grant);
-        let manifest = self.manifest.clone();
-        let layout = manifest.document_layout();
-        if let Some(source) = self.page_source(args, &layout)
-            && let Some(query) = search.query.as_deref()
-            && search.me.is_none()
-            && search.phrase.is_none()
-            && args.members.contains.is_none()
-        {
-            let retrieval = self.effective_retrieval(args);
-            let weighted = self.manifest.settings.embedding.is_some()
-                && args.members.retrieval != Some(Retrieval::Lexical);
-            if !weighted || retrieval.fusion == fyrr_core::config::HybridFusion::L2 {
-                return self
-                    .admit_lexical_page(
-                        args,
-                        query,
-                        source,
-                        grant,
-                        weighted.then_some(1.0 - retrieval.dense_weight),
-                    )
-                    .await;
-            }
-        }
-        let mut allowed = RowAddrTreeMap::new();
-        let hidden = self
-            .policy
-            .hidden_documents
-            .iter()
-            .map(|key| (key.source_id.as_str(), key.root_id.as_str()))
-            .collect();
-        for query in queries {
-            let matches = self
-                .document_matches(
-                    query,
-                    args.members.query_match == Some(TermMatch::All),
-                    &grant,
-                    &hidden,
-                )
-                .await?;
-            allowed |= matches.allow_list().ok_or(AuthorizationUnavailable)?;
-        }
-        self.rows = RowSelection::Page(Arc::new(RowAddrMask::from_allowed(allowed)));
-        self.settle_once().await;
-        Ok(())
-    }
-
-    /// A single-source page has a unique key for each row. Probe the normal
-    /// score window and its boundary ties, then exclude any withdrawn winners
-    /// and repeat. Only checked rows can enter ranking and its counters.
-    async fn admit_lexical_page(
-        &mut self,
-        args: &QueryRequest,
-        query: &str,
-        source: &str,
-        mut grant: RowAddrMask,
-        weight: Option<f64>,
-    ) -> Result<()> {
-        let text = self.text_match(args, &[query])?;
-        let limit = args.effective_limit() as usize;
-        let hidden: BTreeSet<_> = self
-            .policy
-            .hidden_documents
-            .iter()
-            .filter(|key| key.source_id == source)
-            .map(|key| key.root_id.as_str())
-            .collect();
-        if hidden.is_empty() {
-            self.rows = RowSelection::Page(Arc::new(grant));
-            self.settle_once().await;
-            return Ok(());
-        }
-        loop {
-            let (rows, fetched, ..) = Self::lexical_lane(
-                &self.dataset,
-                (&grant, false),
-                None,
-                query,
-                &text,
-                None,
-                LexicalTarget::Page {
-                    source,
-                    limit,
-                    probe: false,
-                    warm_indexes: None,
-                    weight,
-                    defer_keys: false,
-                },
-            )
-            .await?
-            .keys()?;
-            // The hybrid fallback normalizes over the entire lane. A hidden
-            // row below the page can change every score. Use the root index
-            // instead of warming vector files this lexical request cannot use.
-            if weight.is_some() && fetched > limit as u64 {
-                let roots = hidden.iter().map(|s| sql(s)).collect::<Vec<_>>().join(",");
-                let (blocked, _) = Self::admission_rows(
-                    &self.dataset,
-                    &format!("root_id IN ({roots})"),
-                    &BTreeMap::new(),
-                    &BTreeSet::new(),
-                )
-                .await?;
-                self.rows = RowSelection::Page(Arc::new(grant.also_block(blocked)));
-                return Ok(());
-            }
-            let blocked: RowAddrTreeMap = rows
-                .iter()
-                .filter(|row| hidden.contains(row.root.as_str()))
-                .map(|row| row.row_id)
-                .collect();
-            if blocked.iter().next().is_none() {
-                self.admit_page(rows.iter().map(|row| row.row_id));
-                self.settle_once().await;
-                return Ok(());
-            }
-            grant = grant.also_block(blocked);
-        }
-    }
-
-    /// Keep a complete index result as bitmaps unless there are withdrawals.
-    /// Check hidden keys in the same scan as retired sources. A SQL exclusion
-    /// here would open the root index of each segment just to build the mask.
+    /// Without retired sources the permission predicate alone decides admission.
+    /// Keep a complete index result as bitmaps instead of expanding its row IDs.
     pub(super) async fn admission_rows(
         dataset: &Dataset,
         predicate: &str,
         retired: &BTreeMap<String, RetiredSource>,
-        hidden: &BTreeSet<(&str, &str)>,
     ) -> Result<(RowAddrTreeMap, u64)> {
-        let columns: &[&str] = if !hidden.is_empty() {
-            &["source_id", "root_id"]
-        } else if !retired.is_empty() {
-            &["source_id"]
-        } else {
-            &[]
-        };
+        let by_source = !retired.is_empty();
+        let columns: &[&str] = if by_source { &["source_id"] } else { &[] };
         let mut scan = dataset.scan();
         scan.project(columns).map_err(|_| PublicationInvalid)?;
         scan.filter(predicate)
             .map_err(|_| AuthorizationUnavailable)?
             .with_row_id();
         let mut plan = scan.create_plan().await.map_err(|_| StorageUnavailable)?;
-        if columns.is_empty()
-            && let Some(rows) = Self::exact_index_rows(dataset, &mut plan).await?
-        {
+        if !by_source && let Some(rows) = Self::exact_index_rows(dataset, &mut plan).await? {
             return Ok(rows);
         }
         let mut stream = lance_datafusion::exec::execute_plan(plan, Default::default())
@@ -487,21 +283,12 @@ impl PreparedReader {
         let mut eligible = RowAddrTreeMap::new();
         let mut admitted = 0;
         while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
-            let sources = (!columns.is_empty())
-                .then(|| strings(&batch, "source_id"))
-                .transpose()?;
-            let roots = (!hidden.is_empty())
-                .then(|| strings(&batch, "root_id"))
-                .transpose()?;
-            admitted += row_masks::admit(
-                &mut eligible,
-                ids(&batch)?.values(),
-                sources,
-                |row, source| {
-                    retired.contains_key(source)
-                        || roots.is_some_and(|roots| hidden.contains(&(source, roots.value(row))))
-                },
-            );
+            let sources = if by_source {
+                Some(strings(&batch, "source_id")?)
+            } else {
+                None
+            };
+            admitted += row_masks::admit(&mut eligible, ids(&batch)?.values(), sources, retired);
         }
         Ok((eligible, admitted))
     }
@@ -601,18 +388,9 @@ impl PreparedReader {
         Ok(())
     }
 
-    /// Wait for the request before choosing between a complete withdrawal
-    /// mask and one restricted to the rows matching its scoring terms.
-    pub(super) fn defer_document_keys(&self) -> bool {
-        !self.policy.hidden_documents.is_empty()
-    }
-
     /// What stdio builds before it serves: its one subject is known then, so
     /// its walk is outside every request.
     pub(crate) async fn prepare_admission(&mut self) -> Result<()> {
-        if self.defer_document_keys() {
-            return self.grant();
-        }
         self.rebuild_admission().await?;
         self.route().await
     }
@@ -906,15 +684,16 @@ impl AdmissionFlight {
         };
         #[cfg(test)]
         self.test_hooks.admission_scan.wait_once().await;
+        let (mut eligible, mut admitted) =
+            PreparedReader::admission_rows(&dataset, &predicate, &policy.retired_sources).await?;
         let hidden = policy
-            .hidden_documents
-            .iter()
-            .filter(|_| apply_hidden)
-            .map(|key| (key.source_id.as_str(), key.root_id.as_str()))
-            .collect();
-        let (mut eligible, admitted) =
-            PreparedReader::admission_rows(&dataset, &predicate, &policy.retired_sources, &hidden)
-                .await?;
+            .hidden_at(dataset.version().version)
+            .unwrap_or_default();
+        let withdraw = apply_hidden && !hidden.is_empty();
+        if withdraw {
+            let blocked: RowAddrTreeMap = hidden.iter().copied().collect();
+            eligible = eligible - blocked;
+        }
         // Converts containers to runs where that is smaller; the rows are unchanged.
         eligible.optimize();
         let unindexed = PreparedReader::unindexed_rows(&eligible, |fragment| {
@@ -928,6 +707,9 @@ impl AdmissionFlight {
                 })
         })?;
         let eligible = Arc::new(RowAddrMask::from_allowed(eligible));
+        if withdraw {
+            admitted = eligible.max_len().ok_or(AuthorizationUnavailable)?;
+        }
         let admission = Arc::new(Admission {
             all_physical_rows_admitted: dense::all_physical_rows_admitted(
                 dataset.manifest(),
@@ -1394,7 +1176,7 @@ impl PreparedReader {
             return Err(AuthorizationUnavailable);
         }
         self.scope.resolve(principal.key.clone());
-        if rows && !self.defer_document_keys() {
+        if rows {
             self.rebuild_admission().await
         } else {
             self.grant()
@@ -1546,7 +1328,7 @@ impl PreparedReader {
         format!("source_id = {}", sql(fyrr_core::connector::API_SOURCE_ID))
     }
 
-    fn row_predicate(&self) -> Result<String> {
+    fn grant_predicate(&self) -> Result<String> {
         if self.current.public {
             self.check_public(&self.head)?;
             return Ok(Self::api_predicate());
@@ -1559,24 +1341,27 @@ impl PreparedReader {
         )
     }
 
-    pub(crate) fn admission_predicate(&self) -> Result<String> {
-        let mut predicate = self.row_predicate()?;
-        if !self.policy.hidden_documents.is_empty() {
-            let hidden = self
-                .policy
-                .hidden_documents
-                .iter()
-                .map(|key| {
-                    format!(
-                        "(source_id={} AND root_id={})",
-                        sql(&key.source_id),
-                        sql(&key.root_id)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(" OR ");
+    pub(crate) fn hidden_rows(&self) -> &[u64] {
+        self.policy
+            .hidden_at(self.manifest.lance_version)
+            .unwrap_or_default()
+    }
+
+    /// The native row addresses are only valid on their exact version. An
+    /// older pin or an oversized withdrawal must resolve the logical keys.
+    fn row_predicate(&self) -> Result<String> {
+        let mut predicate = self.grant_predicate()?;
+        if !self.policy.hidden_documents.is_empty()
+            && self.policy.hidden_at(self.manifest.lance_version).is_none()
+        {
+            let hidden = hidden_predicate(&self.policy);
             predicate = format!("({predicate}) AND NOT ({hidden})");
         }
+        Ok(predicate)
+    }
+
+    pub(crate) fn admission_predicate(&self) -> Result<String> {
+        let predicate = self.row_predicate()?;
         if self.policy.retired_sources.is_empty() {
             return Ok(predicate);
         }

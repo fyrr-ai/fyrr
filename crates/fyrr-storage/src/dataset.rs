@@ -101,6 +101,23 @@ pub fn sql(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+/// Match every section of a withdrawn document, both when publishing row
+/// addresses and when resolving the same keys on another version.
+pub fn hidden_predicate(policy: &fyrr_core::publication::PolicyArtifact) -> String {
+    policy
+        .hidden_documents
+        .iter()
+        .map(|key| {
+            format!(
+                "(source_id={} AND root_id={})",
+                sql(&key.source_id),
+                sql(&key.root_id)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
 /// Opens the dataset at `uri` pinned to exactly `version`.
 pub async fn open_version(
     uri: &str,

@@ -99,6 +99,11 @@ It applies at the next check, at most 60 seconds after publication. Readers
 exclude the document before ranking and treat it as missing in fetch, counts
 and filter lists. The rule leaves the data in storage.
 
+While a rule is active, the writer publishes the matching row IDs with each
+new dataset version. Readers use them only for that version. If the IDs are
+missing, belong to another version or exceed the limit of 65,536 rows across
+all rules, readers check the document keys instead. This can take extra reads.
+
 **fyrr never ends a right because it is old.** The rights published last stay in force until
 newer ones replace them. A failed or partial read publishes nothing. So watch the reads:
 `fyrr writer status` shows the age of the last permissions and members read of each source

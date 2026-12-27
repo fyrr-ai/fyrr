@@ -445,6 +445,11 @@ fn hidden_policy_schema() -> GeneratedFile {
         "type":"array", "minItems":1, "maxItems":PolicyArtifact::MAX_HIDDEN_DOCUMENTS,
         "uniqueItems":true, "items":schema::<fyrr_core::mcp::DocumentKey>()
     });
+    let mut rows = schema::<fyrr_core::publication::HiddenRows>();
+    rows["properties"]["dataset_version"]["minimum"] = json!(1);
+    rows["properties"]["hidden_row_addrs"]["maxItems"] = json!(PolicyArtifact::MAX_HIDDEN_ROWS);
+    rows["properties"]["hidden_row_addrs"]["uniqueItems"] = json!(true);
+    value["properties"]["hidden_rows"] = rows;
     let settings = &mut value["$defs"]["NamespaceSettings"];
     let profile = settings["properties"]["embedding"].take();
     settings["properties"]["embedding"] = json!({"anyOf":[profile, {"type":"null"}]});
@@ -557,6 +562,7 @@ fn published_files(arrow: &Value) -> Vec<GeneratedFile> {
                 row_acl_sequence: None,
                 retired_sources: Default::default(),
                 hidden_documents: Default::default(),
+                hidden_rows: None,
                 read_only: false,
             }))
             .unwrap_or_else(|_| unreachable!("JSON serialization is UTF-8")),

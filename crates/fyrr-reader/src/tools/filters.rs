@@ -290,27 +290,23 @@ impl PreparedReader {
         predicate: &str,
         admitted: &RowAddrMask,
     ) -> Result<RowAddrTreeMap> {
-        let started = Instant::now();
         let scan = Self::filter_scan(dataset, predicate)?;
         let mut plan = scan
             .create_plan()
             .await
             .map_err(|_| Self::scan_failed(&scan))?;
-        if let Some((allowed, count)) = Self::exact_index_rows(dataset, &mut plan).await? {
+        if let Some((allowed, _)) = Self::exact_index_rows(dataset, &mut plan).await? {
             if !admitted.selects_all(&allowed) {
                 return Err(AuthorizationUnavailable);
             }
-            Self::mask_measured("filter", started, count);
             return Ok(allowed);
         }
-        let (mut allowed, mut scanned) = (RowAddrTreeMap::new(), 0u64);
+        let mut allowed = RowAddrTreeMap::new();
         let mut stream = execute_plan(plan, Default::default()).map_err(|_| StorageUnavailable)?;
         while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
             let batch = ids(&batch)?.values();
-            scanned += batch.len() as u64;
             crate::search::row_masks::admit_checked(&mut allowed, batch, admitted)?;
         }
-        Self::mask_measured("filter", started, scanned);
         Ok(allowed)
     }
     /// Records the time of a request's row mask of `kind` and its `rows`, which
@@ -473,24 +469,31 @@ impl PreparedReader {
 
     /// Scans the admitted rows matching the SQL from [`selection_filter`].
     pub(crate) async fn scan_filter(&self, filter: &str) -> Result<Arc<RowAddrMask>> {
-        // A request may have already restricted its grant to matching
-        // documents. The scalar index alone does not know that restriction.
-        if self.rows.request_only() {
-            let _turn = self.scan_turn().await?;
-            let mut rows =
-                Self::filter_rows(&self.dataset, filter, &RowAddrMask::all_rows()).await?;
-            rows.mask(self.rows.eligible());
-            return Ok(Arc::new(RowAddrMask::from_allowed(rows)));
-        }
         let predicate = format!("({}) AND ({filter})", self.admission_predicate()?);
         #[cfg(test)]
         self.test_hooks.filter_scan.wait_once().await;
         let admitted = self.rows.eligible();
         self.broad_filter(admitted, "filter", filter, || async {
             let _turn = self.scan_turn().await?;
-            Self::filter_rows(&self.dataset, &predicate, admitted)
-                .await
-                .map(RowAddrMask::from_allowed)
+            let started = Instant::now();
+            // The scalar indexes know the grant, but not the version's
+            // withdrawals. Apply those before checking or counting the rows.
+            let hidden = self.hidden_rows();
+            let rows = if hidden.is_empty() {
+                Self::filter_rows(&self.dataset, &predicate, admitted).await?
+            } else {
+                let rows =
+                    Self::filter_rows(&self.dataset, &predicate, &RowAddrMask::all_rows()).await?;
+                let blocked: RowAddrTreeMap = hidden.iter().copied().collect();
+                let visible = rows - blocked;
+                if !admitted.selects_all(&visible) {
+                    return Err(AuthorizationUnavailable);
+                }
+                visible
+            };
+            let mask = RowAddrMask::from_allowed(rows);
+            Self::mask_measured("filter", started, mask.max_len().unwrap_or(0));
+            Ok(mask)
         })
         .await
     }
@@ -600,7 +603,7 @@ impl PreparedReader {
         selected: &RowAddrMask,
         budget: &crate::generation::MemoryPool,
     ) -> Result<RowAddrMask> {
-        Self::scan_contains(dataset, &condition, selected, budget, false, None).await
+        Self::scan_contains(dataset, &condition, selected, budget, false).await
     }
 
     /// Only the lexical lane can return hits. If none of its matches pass
@@ -616,57 +619,12 @@ impl PreparedReader {
         let filter = self.contains_query(attribute, any, false).await?;
         let budget = &self.namespace.budget;
         if matches.max_len() != Some(0) {
-            let rows =
-                Self::scan_contains(&self.dataset, &filter, matches, budget, false, None).await?;
+            let rows = Self::scan_contains(&self.dataset, &filter, matches, budget, false).await?;
             if rows.max_len() != Some(0) {
                 return Ok(rows);
             }
         }
-        Self::scan_contains(
-            &self.dataset,
-            &filter,
-            self.selected_rows(),
-            budget,
-            true,
-            None,
-        )
-        .await
-    }
-
-    /// Scan all matches under the grant, without a top-k cutoff. Lance
-    /// projects document keys only for the matching rows. The final ranked
-    /// search uses the resulting withdrawal-free mask as its prefilter.
-    pub(crate) async fn document_matches(
-        &self,
-        text: &str,
-        all: bool,
-        grant: &RowAddrMask,
-        hidden: &BTreeSet<(&str, &str)>,
-    ) -> Result<RowAddrMask> {
-        let query = MatchQuery::new(text.into())
-            .with_column(Some("searchable_text".into()))
-            .with_operator(if all { Operator::And } else { Operator::Or });
-        let condition = self
-            .contains_scan(
-                FtsQuery::Match(query),
-                (
-                    fyrr_core::layout::NamespaceLayout::FTS_INDEX,
-                    "searchable_text",
-                ),
-                &self.manifest.settings.namespace.analyzer,
-                text,
-                false,
-            )
-            .await?;
-        Self::scan_contains(
-            &self.dataset,
-            &condition,
-            grant,
-            &self.namespace.budget,
-            false,
-            Some(hidden),
-        )
-        .await
+        Self::scan_contains(&self.dataset, &filter, self.selected_rows(), budget, true).await
     }
 
     async fn scan_contains(
@@ -675,7 +633,6 @@ impl PreparedReader {
         selected: &RowAddrMask,
         budget: &crate::generation::MemoryPool,
         first_only: bool,
-        hidden: Option<&BTreeSet<(&str, &str)>>,
     ) -> Result<RowAddrMask> {
         let rows = selected.max_len().unwrap_or_else(|| {
             dataset
@@ -696,12 +653,7 @@ impl PreparedReader {
         loop {
             let _claim = budget.try_claim(condition.claim(bound)).ok_or(Busy)?;
             let mut scan = dataset.scan();
-            let columns: &[&str] = if hidden.is_some() {
-                &["source_id", "root_id"]
-            } else {
-                &[]
-            };
-            scan.project(columns).map_err(|_| IncompatibleIndex)?;
+            scan.project::<&str>(&[]).map_err(|_| IncompatibleIndex)?;
             scan.prefilter(true)
                 .with_row_id_prefilter(selected.clone())
                 .with_row_id();
@@ -716,22 +668,9 @@ impl PreparedReader {
                 .map_err(|_| StorageUnavailable)?;
             let (mut allowed, mut matches) = (RowAddrTreeMap::new(), 0u64);
             while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
-                let ids = ids(&batch)?.values();
-                if let Some(hidden) = hidden {
-                    let sources = strings(&batch, "source_id")?;
-                    let roots = strings(&batch, "root_id")?;
-                    for (row, &id) in ids.iter().enumerate() {
-                        if !selected.selected(id) {
-                            return Err(AuthorizationUnavailable);
-                        }
-                        if !hidden.contains(&(sources.value(row), roots.value(row))) {
-                            allowed.insert(id);
-                        }
-                    }
-                } else {
-                    crate::search::row_masks::admit_checked(&mut allowed, ids, selected)?;
-                }
-                matches += ids.len() as u64;
+                let batch = ids(&batch)?.values();
+                crate::search::row_masks::admit_checked(&mut allowed, batch, selected)?;
+                matches += batch.len() as u64;
             }
             scanned += matches;
             if first_only || matches < bound {
@@ -890,6 +829,23 @@ impl PreparedReader {
         }
         Ok(scan)
     }
+    /// Listing and counts bypass the admission mask. Preserve scalar index
+    /// selection and discard withdrawals before ordering, limits and grouping.
+    fn visible_batch(&self, batch: RecordBatch) -> Result<RecordBatch> {
+        let hidden = self.hidden_rows();
+        if hidden.is_empty() {
+            return Ok(batch);
+        }
+        let keep = arrow_array::BooleanArray::from_iter(
+            ids(&batch)?
+                .values()
+                .iter()
+                .map(|id| Some(hidden.binary_search(id).is_err())),
+        );
+        lance::deps::datafusion::arrow::compute::filter_record_batch(&batch, &keep)
+            .map_err(|_| PublicationRowsInvalid)
+    }
+
     /// The permission predicate, and the request's filter beside it.
     fn filtered_predicate(&self, filter: Option<&Filter>) -> Result<String> {
         let predicate = self.admission_predicate()?;
@@ -945,7 +901,7 @@ impl PreparedReader {
             .map_err(|_| Self::scan_failed(&scan))?;
         let mut page = FirstDocuments::new(&order, page_end);
         while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
-            page.push(&batch)?;
+            page.push(&self.visible_batch(batch)?)?;
         }
         // The offset counts documents, not rows: a connector document has
         // several records.
@@ -1010,8 +966,15 @@ impl PreparedReader {
             scan.project(&projection.into_iter().collect::<Vec<_>>())
                 .map_err(|_| IncompatibleIndex)?;
             scan.filter(&predicate).map_err(|_| IncompatibleIndex)?;
+            if !self.hidden_rows().is_empty() {
+                scan.with_row_id();
+            }
             scan.limit(
-                Some((self.namespace.config.reader.filter_count_max_rows + 1) as i64),
+                Some(
+                    (self.namespace.config.reader.filter_count_max_rows
+                        + self.hidden_rows().len()
+                        + 1) as i64,
+                ),
                 None,
             )
             .map_err(|_| IncompatibleIndex)?;
@@ -1023,6 +986,7 @@ impl PreparedReader {
             let mut rows = Vec::new();
             let mut cost = 0;
             while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
+                let batch = self.visible_batch(batch)?;
                 cost += batch.num_rows();
                 if cost > self.namespace.config.reader.filter_count_max_rows {
                     return Err(ScanLimitExceeded);

@@ -837,3 +837,94 @@ async fn a_silent_storage_read_is_asked_for_again_on_real_s3() {
     reader.stop().await;
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn cold_search_reads_only_the_winning_fragment_with_withdrawals() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let text = crate::common::without_embedding(&std::fs::read_to_string(&config).unwrap())
+        .replace_exactly("[namespace]\n", "[namespace]\nfts_positions = true\n", 1);
+    std::fs::write(&config, &text).unwrap();
+    success(&config, &["writer", "namespace", "create"]);
+    let hide = |key| {
+        success(
+            &config,
+            &[
+                "writer",
+                "document",
+                "hide",
+                "--source",
+                "allowed",
+                "--root-id",
+                key,
+            ],
+        )
+    };
+    let publish = || {
+        super::hosts::worker_sync(&config, &["allowed", "--full"]);
+        success(&config, &["writer", "commit"]);
+    };
+    let cold = |label: &str, query: Value, winner: &str| {
+        let seen = Seen::default();
+        let fresh = text.replace_exactly(
+            &root.join("mirror").display().to_string(),
+            &root.join(label).display().to_string(),
+            1,
+        );
+        let (reader, stop, _observer) =
+            behind(root.join(format!("{label}.toml")), &fresh, seen.hook());
+        let mut client = super::mcp::Mcp::open(&reader);
+        let result = super::mcp::body(client.call("search", query));
+        assert_eq!(result["hits"][0]["root_id"], winner, "{result}");
+        let reads = seen
+            .all(0)
+            .into_iter()
+            .filter(|op| op.starts_with("GET dataset.lance/data/"))
+            .collect::<Vec<_>>();
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(reads.len(), 1, "{label}: {reads:?}");
+    };
+    hide("later.txt");
+    for (name, body) in [
+        ("one.txt", "common blue cat only"),
+        ("two.txt", "common common blue cat"),
+        ("three.txt", "common common common blue cat"),
+        ("later.txt", "common common common common blue cat"),
+    ] {
+        std::fs::write(root.join("sources").join(name), body).unwrap();
+        publish();
+    }
+    cold(
+        "batch",
+        json!({"queries":["common","absent"],"limit":1}),
+        "three.txt",
+    );
+    cold(
+        "phrase",
+        json!({"query":"common","phrase":{"text":"blue cat"},"limit":1}),
+        "three.txt",
+    );
+    let plain = json!({"query":"common","limit":1});
+    cold("first", plain.clone(), "three.txt");
+    hide("three.txt");
+    cold("second", plain, "two.txt");
+    let initial = super::hosts::hidden_rows(&config).await;
+    assert_eq!(initial.len(), 2);
+    // Merge the index segments first. Only the next run can join the fragments.
+    success(&config, &["writer", "maintain"]);
+    success(&config, &["writer", "maintain"]);
+    let compacted = super::hosts::hidden_rows(&config).await;
+    assert_ne!(initial, compacted);
+    cold("compacted", json!({"query":"common","limit":1}), "two.txt");
+    let later = root.join("sources/later.txt");
+    std::fs::remove_file(&later).unwrap();
+    publish();
+    assert_eq!(super::hosts::hidden_rows(&config).await.len(), 1);
+    std::fs::write(later, "only").unwrap();
+    publish();
+    assert_eq!(super::hosts::hidden_rows(&config).await.len(), 2);
+    super::hosts::worker_sync(&config, &["denied", "--full"]);
+    success(&config, &["writer", "commit"]);
+    cold("sources-both", json!({"query":"only","limit":1}), "one.txt");
+    std::fs::remove_dir_all(root).unwrap();
+}

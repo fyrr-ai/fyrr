@@ -493,7 +493,9 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
     change_document(&config, "hide", "allowed", changed_root);
     sync_fixture(&config);
     success(&config, &["writer", "commit"]);
+    assert!(!super::hosts::hidden_rows(&config).await.is_empty());
     success(&config, &["writer", "maintain"]);
+    assert!(!super::hosts::hidden_rows(&config).await.is_empty());
     let mut fresh = Mcp::open(&config);
     let withdrawn = body(fresh.call(
         "fetch",
@@ -1293,6 +1295,8 @@ async fn change_policy(
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn tools_vectorless_publication_on_storage() {
     let (config, root, writer) = phrase_rows(true, false).await;
+    let original = super::hosts::publication(&config).await.1.publication_id;
+    change_document(&config, "hide", "_api", "e");
     let supplied = json!({"upserts":[{"id":"a","text":"alpha","vector":vector(0,1024)}]});
     // A client supplying every vector can still create a separate vector namespace.
     assert_eq!(
@@ -1310,7 +1314,12 @@ async fn tools_vectorless_publication_on_storage() {
             .0,
         200
     );
+    assert!(super::hosts::hidden_rows(&config).await.is_empty());
     drop(writer);
+    super::hosts::command(&config, &["writer", "restore", &original]);
+    assert_eq!(super::hosts::hidden_rows(&config).await.len(), 1);
+    let restored = super::hosts::command(&config, &["reader", "search", "alpha"]);
+    assert_eq!(restored["hits"].as_array().unwrap().len(), 3);
     let maintained = super::hosts::host_command(&config)
         .args(["writer", "maintain"])
         .env("FYRR_TEST_READ_KEY", secret(READ_KEY))
@@ -1321,6 +1330,7 @@ async fn tools_vectorless_publication_on_storage() {
         super::hosts::command(&config, &["writer", "verify"])["verified"],
         true
     );
+    assert_eq!(super::hosts::hidden_rows(&config).await.len(), 1);
     let loaded = fyrr_core::config::load(&config).unwrap().config;
     let dataset = lance::Dataset::open(&fyrr_storage::dataset_uri(&loaded))
         .await
@@ -1428,14 +1438,22 @@ async fn tools_vectorless_publication_on_storage() {
     );
     let counted = body(client.call("aggregate", json!({"aggregations":[{"op":"count"}]})));
     assert_eq!(counted["groups"][0]["values"][0], 2);
-    assert_eq!(change("show")["schema_version"], "6.0");
-    // All entries fit in the predicate, including quotes and a multibyte ID.
+    assert_eq!(change("show")["schema_version"], "7.0");
+    assert_eq!(
+        change_document(&config, "show", "_api", "e")["schema_version"],
+        "6.0"
+    );
+    // A pin without matching addresses still checks all keys, including quotes.
     change_policy(&config, |policy| {
         policy.schema_version = fyrr_core::SchemaVersion::new(7, 0);
         policy.hidden_documents = (0..fyrr_core::publication::PolicyArtifact::MAX_HIDDEN_DOCUMENTS)
             .map(|n| fyrr_core::mcp::DocumentKey {
                 source_id: "_api".into(),
-                root_id: format!("článek '{n}'"),
+                root_id: if n == 0 {
+                    "e".into()
+                } else {
+                    format!("článek '{n}'")
+                },
             })
             .collect();
     })
@@ -1445,16 +1463,23 @@ async fn tools_vectorless_publication_on_storage() {
         .output()
         .unwrap();
     assert!(String::from_utf8_lossy(&refused.stderr).contains("hidden_documents_full"));
-    assert_eq!(
-        super::hosts::command(&config, &["reader", "search", "alpha"])["hits"]
-            .as_array()
-            .unwrap()
-            .len(),
-        3
-    );
+    let without_e = || {
+        let result = super::hosts::command(&config, &["reader", "search", "alpha"]);
+        assert_eq!(result["hits"], cli["hits"]);
+    };
+    without_e();
+    change_policy(&config, |policy| {
+        policy.hidden_rows = Some(fyrr_core::publication::HiddenRows {
+            dataset_version: manifest.lance_version + 1,
+            hidden_row_addrs: Vec::new(),
+        });
+    })
+    .await;
+    without_e();
     // A policy-only withdrawal takes effect on the next strong read.
     change_policy(&config, |policy| {
         policy.hidden_documents.clear();
+        policy.hidden_rows = None;
         policy.schema_version = fyrr_core::SchemaVersion::new(6, 0);
         policy.retired_sources.insert(
             "_api".into(),

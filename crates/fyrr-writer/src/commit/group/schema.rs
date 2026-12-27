@@ -100,7 +100,10 @@ pub(crate) async fn change_schema(
             dataset,
             head,
             work.lineage,
-            PublishOptions::default(),
+            PublishOptions {
+                has_hidden: Some(!policy.hidden_documents.is_empty()),
+                ..Default::default()
+            },
         )
         .await?;
         Ok(())

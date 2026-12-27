@@ -157,31 +157,6 @@ async fn open_fts_segments(
 }
 
 impl PreparedReader {
-    /// If no segment holds a scoring term, skip even the grant scan.
-    pub(super) async fn lexical_miss(&self, query: &str) -> bool {
-        if Self::fts_requires_sql_prefilter(
-            &self.dataset,
-            &self.generation.publication.indexes,
-            &TextMatch::default(),
-        ) {
-            return false;
-        }
-        let Ok(tokenizer) = self
-            .generation
-            .publication
-            .tokenizers
-            .get(&self.manifest.settings.namespace.analyzer)
-        else {
-            return false;
-        };
-        let Ok(terms) = crate::excerpt::query_terms(tokenizer.box_clone().as_mut(), query) else {
-            return false;
-        };
-        self.match_frequencies(TextMatch::TEXT, &terms)
-            .await
-            .is_some_and(|counts| counts.iter().all(|&count| count == 0))
-    }
-
     /// One batched lookup per local segment. A missing statistic only
     /// rules out reordering, never the query itself.
     pub(crate) async fn match_frequencies(

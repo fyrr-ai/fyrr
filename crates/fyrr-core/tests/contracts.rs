@@ -161,6 +161,8 @@ fn vectorless_publications_require_explicit_null_and_their_own_major() {
     policy["hidden_documents"] = json!([{"source_id":"s","root_id":"článek '1'"}]);
     assert!(parse::<PolicyArtifact>(&policy).is_err());
     policy["schema_version"] = json!("7.0");
+    assert!(parse::<PolicyArtifact>(&policy).is_ok());
+    policy["hidden_rows"] = json!({"dataset_version": 3, "hidden_row_addrs": [0, 4294967296u64]});
     for embedding in [policy["settings"]["embedding"].clone(), Value::Null] {
         policy["settings"]["embedding"] = embedding;
         common::assert_valid(
@@ -170,6 +172,12 @@ fn vectorless_publications_require_explicit_null_and_their_own_major() {
         );
         assert!(parse::<PolicyArtifact>(&policy).is_ok());
     }
+    let parsed = parse::<PolicyArtifact>(&policy).unwrap();
+    assert_eq!(parsed.hidden_at(3), Some([0, 4294967296].as_slice()));
+    assert_eq!(parsed.hidden_at(2), None);
+    policy["hidden_rows"]["hidden_row_addrs"] = json!([1, 1]);
+    assert!(parse::<PolicyArtifact>(&policy).is_err());
+    policy.as_object_mut().unwrap().remove("hidden_rows");
     policy["hidden_documents"] = json!([]);
     assert!(parse::<PolicyArtifact>(&policy).is_err());
     policy["hidden_documents"] = json!([{"source_id":"s","root_id":""}]);

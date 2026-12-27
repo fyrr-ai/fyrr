@@ -75,6 +75,32 @@
         "title": "DocumentKey",
         "$schema": "https://json-schema.org/draft/2020-12/schema"
       }
+    },
+    "hidden_rows": {
+      "type": "object",
+      "properties": {
+        "dataset_version": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 1
+        },
+        "hidden_row_addrs": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "maxItems": 65536,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "dataset_version",
+        "hidden_row_addrs"
+      ],
+      "title": "HiddenRows",
+      "$schema": "https://json-schema.org/draft/2020-12/schema"
     }
   },
   "required": [

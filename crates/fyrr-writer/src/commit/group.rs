@@ -340,6 +340,7 @@ pub(crate) async fn commit_as(
         head,
         lineage,
         PublishOptions {
+            has_hidden: Some(!current_policy.hidden_documents.is_empty()),
             applied: &applied,
             documents: counted.documents.as_ref(),
             empty_metadata: empty_metadata.as_ref(),

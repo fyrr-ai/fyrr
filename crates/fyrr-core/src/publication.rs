@@ -271,6 +271,10 @@ pub struct PolicyArtifact {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     #[schemars(skip)]
     pub hidden_documents: BTreeSet<crate::mcp::DocumentKey>,
+    /// Complete withdrawal mask for one native version. Other pins resolve keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub hidden_rows: Option<HiddenRows>,
     /// The namespace is frozen: API writes and connector syncs are refused
     /// while it stays readable. An envelope that was prepared before the
     /// switch is still committed.
@@ -289,7 +293,22 @@ pub struct RetiredSource {
     pub purged_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HiddenRows {
+    pub dataset_version: u64,
+    pub hidden_row_addrs: Vec<u64>,
+}
+
 impl PolicyArtifact {
+    pub const MAX_HIDDEN_ROWS: usize = 65_536;
+
+    pub fn hidden_at(&self, version: u64) -> Option<&[u64]> {
+        self.hidden_rows
+            .as_ref()
+            .filter(|rows| rows.dataset_version == version)
+            .map(|rows| rows.hidden_row_addrs.as_slice())
+    }
+
     pub const VECTORLESS_VERSION: SchemaVersion = SchemaVersion::new(6, 0);
     pub const HIDDEN_VERSION: SchemaVersion = SchemaVersion::new(7, 0);
     pub const MAX_HIDDEN_DOCUMENTS: usize = 64;
@@ -343,6 +362,17 @@ impl Contract for PolicyArtifact {
         }
         if self.hidden_documents.len() > Self::MAX_HIDDEN_DOCUMENTS {
             return Err("too many hidden documents".into());
+        }
+        if let Some(rows) = &self.hidden_rows
+            && (self.hidden_documents.is_empty()
+                || rows.dataset_version == 0
+                || rows.hidden_row_addrs.len() > Self::MAX_HIDDEN_ROWS
+                || !rows
+                    .hidden_row_addrs
+                    .windows(2)
+                    .all(|pair| pair[0] < pair[1]))
+        {
+            return Err("invalid hidden row mask".into());
         }
         for key in &self.hidden_documents {
             check_id("hidden_documents.source_id", &key.source_id)?;

@@ -13,6 +13,8 @@ pub(crate) struct PublishOptions<'a> {
     pub(crate) documents: Option<&'a DocumentLayout>,
     pub(crate) empty_metadata: Option<&'a EmptyMetadata>,
     pub(crate) acl_changed: bool,
+    /// Whether this lease already saw document withdrawals in the policy.
+    pub(crate) has_hidden: Option<bool>,
     pub(crate) maintenance_completed: bool,
     /// The options of the indexes that stand as they were built: the manifest
     /// before's by default. An index that is not in it was built by this work,
@@ -111,6 +113,7 @@ pub(crate) async fn write_manifest(
         documents,
         empty_metadata,
         acl_changed,
+        has_hidden,
         maintenance_completed,
         carry,
         checked,
@@ -316,14 +319,36 @@ pub(crate) async fn write_manifest(
             Json::Compact
         )[7..39]
     );
-    if acl_changed {
+    // Resolve against the dataset about to become visible, including after
+    // compaction or restore. The same head CAS publishes both pointers.
+    let changed = head
+        .content
+        .as_ref()
+        .is_none_or(|p| p.lance_version != dataset.version().version);
+    // A copy resolves the cloned rows before creating its initial policy.
+    let refresh = changed
+        && copied_from.is_none()
+        && match has_hidden {
+            Some(known) => known,
+            None if acl_changed => true,
+            None => !crate::io::policy_in(config, store.as_ref(), &root, head)
+                .await?
+                .hidden_documents
+                .is_empty(),
+        };
+    if acl_changed || refresh {
         let mut policy = rewritable_policy(config, store.as_ref(), &root, head).await?;
+        if refresh && !policy.hidden_documents.is_empty() {
+            policy.hidden_rows = crate::membership::document::hidden_rows(dataset, &policy).await?;
+        }
         policy.generation = head
             .policy
             .generation
             .checked_add(1)
             .ok_or(WriterError::PolicyGenerationOverflow)?;
-        policy.row_acl_sequence = Some(sequence);
+        if acl_changed {
+            policy.row_acl_sequence = Some(sequence);
+        }
         head.policy = crate::prepare::put_generation(
             store.as_ref(),
             &root,

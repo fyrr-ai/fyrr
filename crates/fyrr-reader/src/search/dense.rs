@@ -1259,10 +1259,7 @@ impl PreparedReader {
         if eligible == 0 {
             return Ok((DenseLane::Keys(Vec::new()), false));
         }
-        let admission = self
-            .rows
-            .dense_admission()
-            .ok_or(AuthorizationUnavailable)?;
+        let admission = self.rows.complete().ok_or(AuthorizationUnavailable)?;
         let mut probes = self.partition_plan(
             admission.maps.as_deref(),
             eligible,
@@ -1445,7 +1442,7 @@ impl PreparedReader {
         let mut admitted = candidates;
         let mut tail = self
             .rows
-            .dense_admission()
+            .complete()
             .ok_or(AuthorizationUnavailable)?
             .unindexed
             .row_addrs()
@@ -1835,12 +1832,10 @@ impl PreparedReader {
             }
             lane.filter = SearchFilter::SelectedRows;
         }
-        // A filtered withdrawal check already read the selected rows' keys.
-        // Take their vectors directly, even on the first request, instead
-        // of opening the root index again for the exclusion predicate.
+        // A sparse take can fetch extra pages before the mirror is warm.
         if !use_index
             && column == "vector"
-            && (self.generation_state == GenerationState::WarmReady || self.rows.request_only())
+            && self.generation_state == GenerationState::WarmReady
             && self.current.filter.is_some()
             && eligible <= bound
             && let Some(query) = query.as_any().downcast_ref::<Float32Array>()
