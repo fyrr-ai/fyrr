@@ -297,11 +297,33 @@ def decode_json(data: bytes, error: Exception):
         raise error from None
 
 
+def _reject_constant(value: str) -> None:
+    raise ValueError
+
+
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError
+    return data
+
+
+def strict_json(raw: bytes, invalid: ValueError):
+    try:
+        return json.loads(
+            raw.decode(), object_pairs_hook=_unique_keys, parse_constant=_reject_constant
+        )
+    except (ValueError, RecursionError):
+        raise invalid from None
+
+
 def bearer_token(raw: bytes, invalid: ValueError) -> tuple[str, int]:
-    data = decode_json(raw, invalid)
+    data = strict_json(raw, invalid)
     if (
         not isinstance(data, dict)
         or "error" in data
+        or not isinstance(kind := data.get("token_type", "Bearer"), str)
+        or kind.lower() != "bearer"
         or not isinstance(token := data.get("access_token"), str)
         or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token)
         or type(seconds := data.get("expires_in")) is not int

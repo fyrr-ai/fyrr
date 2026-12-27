@@ -1,6 +1,5 @@
 """Discord guild text messages and replies with channel history permissions."""
 
-import json
 import re
 from collections.abc import Iterator
 from datetime import datetime
@@ -16,17 +15,6 @@ from .config import SNOWFLAKE, Scope, Settings
 _LIMIT = 100
 _EPHEMERAL = 1 << 6
 _MESSAGE_CONTENT = (1 << 18) | (1 << 19)  # Approved or limited application flag.
-
-
-def _reject_constant(value: str) -> None:
-    raise ValueError
-
-
-def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    data = dict(pairs)
-    if len(data) != len(pairs):
-        raise ValueError
-    return data
 
 
 def _snowflake(value: object) -> int:
@@ -246,13 +234,10 @@ class Discord(SyncedSnapshot[Settings, Scope]):
             ):
                 if response.status_code != 404:
                     raise error
-                data = json.loads(
-                    _http.read_body(response, 64 << 10, error).decode("utf-8"),
-                    parse_constant=_reject_constant,
-                    object_pairs_hook=_unique_keys,
-                )
-        except (OSError, RecursionError, ValueError):
+                raw = _http.read_body(response, 64 << 10, error)
+        except (OSError, ValueError):
             raise error from None
+        data = _http.strict_json(raw, error)
         code = data.get("code") if isinstance(data, dict) else None
         if type(code) is not int or code != 10008:
             raise error

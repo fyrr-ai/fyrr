@@ -13,7 +13,6 @@ from .._snapshot import MAX_KNOWN, Document, Snapshot
 from .._snapshot_http import client
 from ..arrow import Upsert
 from ..connector import ListingBatch
-from ..discord.connector import _reject_constant, _unique_keys
 from ..validate import MAX_CONNECTOR_MAP_BYTES, MAX_URI_BYTES
 from .config import Scope, Settings
 
@@ -28,12 +27,7 @@ def _get(api, path, *, params=None, deletion=False, _retry):
         if response.status_code != 200 and not (deletion and response.status_code == 404):
             return _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE, quota=True)
         raw = _http.read_body(response, _http.MAX_RESPONSE, ValueError("response_limit"))
-        try:
-            data = json.loads(
-                raw.decode(), object_pairs_hook=_unique_keys, parse_constant=_reject_constant
-            )
-        except (ValueError, RecursionError):
-            raise ValueError("response_invalid") from None
+        data = _http.strict_json(raw, ValueError("response_invalid"))
         # Authenticated Paperless replies carry X-Api-Version, including a
         # localized DRF Not Found. A proxy's 404 cannot prove absence.
         if deletion and (

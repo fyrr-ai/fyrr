@@ -238,7 +238,7 @@ def test_app_profiles(entra, monkeypatch):
             runtime.open_connector(source)
 
 
-def test_app_failures(entra):
+def test_app_failures(entra, subtests):
     source, _, calls, replies, logins = entra
     for login, api, count, cause in [
         (307, 200, 0, "other"),
@@ -266,6 +266,10 @@ def test_app_failures(entra):
         assert (report["code"] == "azure_devops_token_refused") == (login in (400, 401))
         assert "marker-" not in str((failure.value, report))
     valid = {"access_token": "marker-issued", "expires_in": 100}
+    logins.append((200, valid | {"token_type": "bEaReR"}))
+    replies.append((200, ITEMS))
+    [batch] = runtime.open_connector(source).content(None)
+    assert batch.changes.num_rows == 1 and calls[-1][1] == "Bearer marker-issued"
     calls.clear()
     for body in (
         b"marker-invalid",
@@ -275,12 +279,17 @@ def test_app_failures(entra):
         {"expires_in": 100},
         valid | {"error": "marker-error"},
         valid | {"access_token": "bad token"},
+        *(valid | {"token_type": kind} for kind in ("Basic", "", None, 1, ["Bearer"])),
+        b'{"access_token":"","access_token":"synthetic","expires_in":100,"token_type":"Bearer"}',
+        b'{"access_token":"synthetic","expires_in":100,"extra":{"a":1,"a":2}}',
         *(valid | {"expires_in": n} for n in (False, True, 0, -1, 2**31, "1", 1.5)),
     ):
-        logins.append((200, body))
-        with pytest.raises(ValueError, match=r"^azure_devops_token_invalid$") as failure:
-            list(runtime.open_connector(source).content(None))
-        assert "marker-" not in str((failure.value, host._failure(failure.value)))
+        with subtests.test():
+            logins.append((200, body))
+            replies[:] = [(200, ITEMS)]
+            with pytest.raises(ValueError, match=r"^azure_devops_token_invalid$") as failure:
+                list(runtime.open_connector(source).content(None))
+            assert "marker-" not in str((failure.value, host._failure(failure.value)))
     assert not calls
     app = source["settings"]["app"]
     for settings in ({}, {"app": app, "personal_access_token": {"env": "ALICE"}}):
