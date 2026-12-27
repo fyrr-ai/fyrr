@@ -37,6 +37,10 @@ testkit = [
 requires-dist = [
     { name = "botocore", marker = "extra == 's3'", specifier = ">=1.35,<2" },
     { name = "defusedxml", marker = "extra == 'documents'", specifier = ">=0.7,<1" },
+    { name = "google-auth", marker = "extra == 'gcs'", specifier = ">=2.40,<3" },
+    { name = "google-auth", marker = "extra == 'gmail'", specifier = ">=2.40,<3" },
+    { name = "google-auth", marker = "extra == 'google-calendar'", specifier = ">=2.40,<3" },
+    { name = "google-auth", marker = "extra == 'google-chat'", specifier = ">=2.40,<3" },
     { name = "google-auth", marker = "extra == 'google-drive'", specifier = ">=2.40,<3" },
     { name = "idna", marker = "extra == 'jsonl'", specifier = ">=3.10,<4" },
     { name = "jsonschema", marker = "extra == 'testkit'", specifier = ">=4.23,<5" },

@@ -4,7 +4,7 @@
 >
 > - **Reads** the text messages and replies in one named space that keeps its history.
 > - **Leaves out** direct messages, group chats, private messages, cards, attachments and reactions.
-> - **Needs** the OAuth access token of a user who is in the space.
+> - **Needs** a user in the space, through delegation (needs v0.3.0) or a user token.
 > - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
 > - **Tested** only against an imitation of the service, so start with test data
 >   ([what this means](README.md#all-connectors)).
@@ -16,7 +16,7 @@
    and
    [`chat.messages.readonly`](https://developers.google.com/workspace/chat/api/reference/rest/v1/spaces.messages/list).
    The user must be in the space. Put the token into `FYRR_GOOGLE_CHAT_TOKEN` in the
-   writer's environment. The connector does not renew it: replace it before it expires.
+   writer's environment.
 2. Copy the ID that follows `spaces/` in the space's resource name. It must be a [named
    space](https://developers.google.com/workspace/chat/api/reference/rest/v1/spaces) with
    history turned on.
@@ -35,6 +35,23 @@ access_token = { env = "FYRR_GOOGLE_CHAT_TOKEN" }
 [sources.scope]
 space_id = "AAAAAAAAAAA"
 ```
+
+Pasted tokens expire. To [replace the token](../cli.md#replace-a-google-access-token),
+map `FYRR_GOOGLE_CHAT_TOKEN = "team-chat"` under `[writer.credentials]` and run
+`fyrr writer credential --name team-chat --from-env FYRR_GOOGLE_CHAT_TOKEN`.
+
+## Automatic renewal for content (needs v0.3.0)
+
+Have a Workspace administrator grant
+[domain-wide delegation](https://developers.google.com/workspace/chat/authenticate-authorize-chat-user)
+for `https://www.googleapis.com/auth/chat.spaces.readonly` and
+`https://www.googleapis.com/auth/chat.messages.readonly`. Set `subject` to the
+address of a Workspace user in the space.
+
+Put the [JSON key](https://developers.google.com/workspace/guides/create-credentials)
+in `FYRR_GOOGLE_CHAT_KEY`. Under `[sources.settings]`, replace `access_token` with
+`service_account = { env = "FYRR_GOOGLE_CHAT_KEY" }`. Add `subject = "member@example.org"`.
+Keep the default API endpoint. The writer renews the token during the scan.
 
 ## Documents
 
@@ -61,6 +78,8 @@ It holds the space's name and the message.
   Chat has a [quota for each minute](README.md#what-every-connector-does).
 
 ## Synchronized access
+
+Even with a service account, [replace each personal token](../cli.md#replace-a-google-access-token) before it expires.
 
 First [set up `sync`](access.md#set-it-up). Each person needs a user OAuth token of their
 own, with the same two scopes:

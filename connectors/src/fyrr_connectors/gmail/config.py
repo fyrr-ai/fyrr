@@ -1,32 +1,15 @@
 """One Gmail label in one explicitly selected mailbox."""
 
-from .._profiles import Principal, profiles
-from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
+from .._google import GoogleSettings
+from ..config import ORIGIN, ConfigError, ConfigModel, setting
 
 
-class Profile(Principal):
-    access_token: Secret = secret(description="Reader's Gmail OAuth token for this mailbox")
-
-
-class Settings(ConfigModel):
-    profiles: list[Profile] = profiles()
-    access_token: Secret = secret(description="Gmail OAuth access token with gmail.readonly")
+class Settings(GoogleSettings):
     api_endpoint: str = setting(
         description="Trusted Gmail API origin without the version path",
         default="https://gmail.googleapis.com",
         pattern=ORIGIN,
     )
-
-    def __post_init__(self):
-        if self.api_endpoint != self.api_endpoint.strip():
-            raise ConfigError("settings.api_endpoint", "unexpected whitespace")
-        if any(p.user_id != p.user_id.strip() for p in self.profiles):
-            raise ConfigError("settings.profiles", "unexpected whitespace")
-        if len({p.user_id for p in self.profiles}) != len(self.profiles):
-            raise ConfigError("settings.profiles", "duplicate user ID")
-        tokens = {self.access_token, *(p.access_token for p in self.profiles)}
-        if len(tokens) != 1 + len(self.profiles):
-            raise ConfigError("settings.profiles", "use a dedicated token for each account")
 
 
 EXCLUDED = {"DRAFT", "SPAM", "TRASH"}

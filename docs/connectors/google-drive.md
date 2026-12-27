@@ -38,6 +38,10 @@ fyrr reads Google Docs, Sheets and Slides by default. You can add uploaded
 [CSV and plain text files](#csv-and-plain-text-needs-v030), PDF and Office files.
 It skips shortcuts, images, speaker notes and other file types.
 
+The writer [renews access tokens](https://developers.google.com/identity/protocols/oauth2/service-account)
+with the same key during a scan. With `sync`, it acts as Workspace users and
+the administrator. You do not store personal access tokens.
+
 ## Read a whole Google Workspace
 
 To follow each person's Drive permissions, use `permissions = "sync"`.

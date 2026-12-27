@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from email.message import Message
-from functools import partial
+from functools import cached_property, partial
 from typing import Self
 from urllib.parse import quote
 
@@ -18,7 +18,6 @@ from .._http import entries
 from .._mail_attachments import AttachmentSnapshot, MailDocument
 from .._profiles import Principal
 from .._snapshot import MAX_KNOWN, Document
-from .._snapshot_http import client
 from ..arrow import Upsert, document_changes
 from ..connector import ContentBatch, ContentBatcher, _scan_batches
 from ..validate import MAX_ID_BYTES, check_text
@@ -241,15 +240,19 @@ class Gmail(AttachmentSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
+    @cached_property
+    def _client(self):
+        return self.context.settings.sessions(
+            "gmail.readonly", subject=self.context.scope.account.lower(), quota=self.context
+        )
+
     @contextmanager
     def _mailbox(self):
         account = self.context.scope.account.lower()
         label = self.context.scope.label_id
         if self.context.scope.include_attachments:
             require_documents()
-        settings = self.context.settings
-        auth = {"Authorization": f"Bearer {settings.access_token.reveal()}"}
-        with client(settings.api_endpoint, auth, quota=self.context) as api:
+        with self._client() as api:
             profile = api.get(f"{_USER}/profile", params={})
             address = profile.get("emailAddress") if _valid(profile) else None
             if not isinstance(address, str) or not address.isascii() or address.lower() != account:

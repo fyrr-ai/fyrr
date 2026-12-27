@@ -26,9 +26,7 @@ MESSAGE = {
 }
 
 
-@pytest.fixture
-def chat(monkeypatch):
-    monkeypatch.setenv("FYRR_TEST_CHAT", "synthetic")
+def _space():
     space = SPACE.copy()
     first = {"messages": [], "nextPageToken": "a+b"}
     last = {"messages": [MESSAGE]}
@@ -37,6 +35,10 @@ def chat(monkeypatch):
     calls = []
 
     class Handler(JsonHandler):
+        def do_POST(self):
+            assert self.path == "/fake/request_log"
+            self.send_json(200, {"result": len(calls)})
+
         def do_GET(self):
             url = urlsplit(self.path)
             auth = self.headers.get("Authorization")
@@ -57,7 +59,14 @@ def chat(monkeypatch):
             page = last if token else first
             self.send_json(429 if page.pop("limited", False) else 200, page)
 
-    with Serving(Handler) as server:
+    return Serving(Handler), views, calls
+
+
+@pytest.fixture
+def chat(monkeypatch):
+    monkeypatch.setenv("FYRR_TEST_CHAT", "synthetic")
+    server, views, calls = _space()
+    with server:
         settings = {"api_endpoint": server.endpoint, "access_token": {"env": "FYRR_TEST_CHAT"}}
         yield settings, views, calls
 
@@ -289,3 +298,13 @@ def test_profile_bindings(delegated, monkeypatch):
         [grant] = next(scan(known).permissions(None)).documents
         assert grant.readers == ("usr:profile:team:bob",)
         assert calls == (["Bearer synthetic"] * 3 + ["Bearer bob"] * 3) * 2
+
+
+if __name__ == "__main__":
+    import json
+    import sys
+
+    server, _, _ = _space()
+    with server:
+        print(json.dumps({"endpoint": server.endpoint}), flush=True)
+        sys.stdin.read()

@@ -5,6 +5,7 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from datetime import date, datetime
+from functools import cached_property
 from ipaddress import IPv4Address, IPv6Address
 from urllib.parse import quote, unquote, urlsplit
 
@@ -15,9 +16,7 @@ from .._html import text
 from .._http import MAX_ENTRIES, entries
 from .._profiles import Principal
 from .._snapshot import Document
-from .._snapshot_http import client
 from ..arrow import Upsert
-from ..config import ConfigError
 from ..validate import MAX_URI_BYTES, check_text
 from .config import Scope, Settings
 
@@ -122,6 +121,10 @@ class GoogleCalendar(DelegatedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
+    @cached_property
+    def _client(self):
+        return self.context.settings.sessions("calendar.events.readonly", quota=self.context)
+
     def _visible(self, profile: Principal, current: dict[str, str]) -> set[str]:
         # Google can give each account a different link to the same event.
         personal = self._delegate(profile)._access_revisions()
@@ -137,11 +140,7 @@ class GoogleCalendar(DelegatedSnapshot[Settings, Scope]):
         params = {"eventTypes": "default", "singleEvents": "false", "showDeleted": "false"}
         tokens: set[str] = set()
         events: set[str] = set()
-        token = self.context.settings.access_token.reveal()
-        if not token.isascii() or not token.isprintable() or " " in token:
-            raise ConfigError("settings.access_token", "invalid Google Calendar token")
-        auth = {"Authorization": f"Bearer {token}"}
-        with client(self.context.settings.api_endpoint, auth, quota=self.context) as api:
+        with self._client() as api:
             while True:
                 page, headers = api.get_with_headers(path, params=params)
                 error = ValueError("google_calendar_page_invalid")

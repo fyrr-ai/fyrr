@@ -7,8 +7,8 @@
 >   and sent dates (needs v0.3.0).
 > - **Leaves out** drafts, spam, trash and, by default,
 >   [attachments](#search-attachments-needs-v030).
-> - **Needs** an OAuth access token with `gmail.readonly`. Such a token can read the whole
->   mailbox; the connector keeps to the label.
+> - **Needs** a delegated service account (needs v0.3.0) or an OAuth token.
+>   Both use `gmail.readonly`, which can read the whole mailbox. fyrr keeps to the label.
 > - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles), and suit only
 >   very [small labels](#limits).
 > - **Tested** only against an imitation of the service, so start with test data
@@ -21,8 +21,7 @@
 2. Turn on the Gmail API, and get an OAuth access token for the account with the
    [`gmail.readonly`
    scope](https://developers.google.com/workspace/gmail/api/auth/scopes). Put it into
-   `FYRR_GMAIL_TOKEN` in the writer's environment. The connector does not renew it:
-   replace it before it expires, and restart the writer.
+   `FYRR_GMAIL_TOKEN` in the writer's environment.
 3. Find the label's `id` in the [label
    list](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.labels/list).
    Upper and lower case matter. For the inbox use `INBOX`.
@@ -47,6 +46,22 @@ label_id = "Label_123"
 as labels.
 
 Readers also get the replies and forwarded mail quoted in a message.
+
+Pasted tokens expire. To [replace the token](../cli.md#replace-a-google-access-token),
+map `FYRR_GMAIL_TOKEN = "gmail-ops"` under `[writer.credentials]` and run
+`fyrr writer credential --name gmail-ops --from-env FYRR_GMAIL_TOKEN`.
+
+## Automatic renewal for content (needs v0.3.0)
+
+Have a Workspace administrator authorize the service account's client ID for
+[domain-wide delegation](https://developers.google.com/identity/protocols/oauth2/service-account)
+with `https://www.googleapis.com/auth/gmail.readonly`. The writer acts as
+`scope.account`. For personal Gmail accounts, keep the pasted token.
+
+Put the [JSON key](https://developers.google.com/workspace/guides/create-credentials)
+in `FYRR_GMAIL_KEY`. Under `[sources.settings]`, replace `access_token` with
+`service_account = { env = "FYRR_GMAIL_KEY" }`.
+Keep the default API endpoint. The writer renews the token during the scan.
 
 ## Documents
 
@@ -193,6 +208,8 @@ and recovery, label changes and deletion. Check search and fetch as two readers
 before and after revoking one credential.
 
 ## Synchronized access
+
+Even with a service account, [replace each personal token](../cli.md#replace-a-google-access-token) before it expires.
 
 Use this only when several people have access to **the same mailbox**, each with a
 credential of their own. Alice's own mailbox with a label of the same name gives her

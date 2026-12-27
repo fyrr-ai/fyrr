@@ -5,7 +5,7 @@
 > - **Reads** the `.txt`, `.md` and [subtitle](README.md#subtitles-needs-v030) objects under
 >   one bucket prefix, in its subfolders too, and
 >   [PDF and Office files](#pdf-and-office-files) if you turn them on.
-> - **Needs** a Google OAuth access token that can list and read the objects.
+> - **Needs** a service account (needs v0.3.0) or a token that can list and read objects.
 > - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
 > - **Tested** only against an imitation of the service, so start with test data
 >   ([what this means](README.md#all-connectors)).
@@ -17,7 +17,7 @@
 2. Get an OAuth access token with the
    [read-only scope](https://docs.cloud.google.com/storage/docs/oauth-scopes)
    `https://www.googleapis.com/auth/devstorage.read_only`. Put it into `FYRR_GCS_TOKEN` in the
-   writer's environment. The connector does not renew it: replace it before it expires.
+   writer's environment.
 3. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
@@ -40,6 +40,21 @@ prefix = "docs/"
   also matches `docs-private/guide.md`.
 
 IAM policies and object ACLs are not copied into fyrr.
+
+Pasted tokens expire. To [replace the token](../cli.md#replace-a-google-access-token),
+map `FYRR_GCS_TOKEN = "gcs-engineering-guides"` under `[writer.credentials]` and run
+`fyrr writer credential --name gcs-engineering-guides --from-env FYRR_GCS_TOKEN`.
+
+## Automatic renewal for content (needs v0.3.0)
+
+Grant the [service account](https://docs.cloud.google.com/storage/docs/authentication)
+the two object permissions above on the bucket. The writer uses the read-only
+scope directly, without impersonating a user.
+
+Put the [JSON key](https://developers.google.com/workspace/guides/create-credentials)
+in `FYRR_GCS_KEY`. Under `[sources.settings]`, replace `access_token` with
+`service_account = { env = "FYRR_GCS_KEY" }`.
+Keep the default API endpoint. The writer renews the token during the scan.
 
 ## Documents
 
@@ -91,6 +106,8 @@ text. For a scan, add a text layer with OCR, then sync and commit again.
   quarantine and are not downloaded.
 
 ## Synchronized access
+
+Even with a service account, [replace each personal token](../cli.md#replace-a-google-access-token) before it expires.
 
 First [set up `sync`](access.md#set-it-up). Each person needs an OAuth token of their own:
 

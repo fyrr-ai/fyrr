@@ -1,34 +1,26 @@
 """Credentials and scope for Google Chat."""
 
-from .._profiles import Principal, profiles
-from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
+from .._google import GoogleSettings
+from ..config import ORIGIN, ConfigError, ConfigModel, setting
 
 
-class Profile(Principal):
-    access_token: Secret = secret(description="Reader's Google Chat user OAuth token")
-
-
-class Settings(ConfigModel):
-    profiles: list[Profile] = profiles()
-    access_token: Secret = secret(
-        description="Google Chat OAuth token with chat.spaces.readonly and chat.messages.readonly"
-    )
+class Settings(GoogleSettings):
     api_endpoint: str = setting(
         description="Trusted Google Chat API origin without the version path",
         default="https://chat.googleapis.com",
         pattern=ORIGIN,
     )
 
+    subject: str | None = setting(
+        description="Workspace user the service account acts as",
+        default=None,
+        pattern=r"^[A-Za-z0-9._+'-]+@[A-Za-z0-9.-]+$",
+    )
+
     def __post_init__(self):
-        if self.api_endpoint != self.api_endpoint.strip():
-            raise ConfigError("settings.api_endpoint", "unexpected whitespace")
-        if any(p.user_id != p.user_id.strip() for p in self.profiles):
-            raise ConfigError("settings.profiles.user_id", "unexpected whitespace")
-        if len({p.user_id for p in self.profiles}) != len(self.profiles):
-            raise ConfigError("settings.profiles", "duplicate user ID")
-        tokens = [self.access_token, *(p.access_token for p in self.profiles)]
-        if len(set(tokens)) != len(tokens):
-            raise ConfigError("settings.profiles", "use a dedicated token for each account")
+        super().__post_init__()
+        if self.service_account and (not self.subject or self.subject != self.subject.strip()):
+            raise ConfigError("settings.subject", "service_account needs a Workspace user address")
 
 
 class Scope(ConfigModel):

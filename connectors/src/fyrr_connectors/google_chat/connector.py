@@ -3,11 +3,11 @@
 import re
 from collections.abc import Iterator
 from datetime import datetime
+from functools import cached_property
 
 from .. import _http
 from .._delegated import DelegatedSnapshot
 from .._snapshot import Document
-from .._snapshot_http import client
 from .config import Scope, Settings
 
 
@@ -54,15 +54,19 @@ class GoogleChat(DelegatedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
+    @cached_property
+    def _client(self):
+        return self.context.settings.sessions(
+            "chat.spaces.readonly",
+            "chat.messages.readonly",
+            subject=self.context.settings.subject,
+            quota=self.context,
+        )
+
     def documents(self) -> Iterator[Document]:
         identity = self.context.scope.space_id
         space = f"spaces/{identity}"
-        settings = self.context.settings
-        token = settings.access_token.reveal()
-        if not re.fullmatch(r"[!-~]+", token):
-            raise ValueError("google_chat_token_invalid")
-        auth = {"Authorization": f"Bearer {token}"}
-        with client(settings.api_endpoint, auth, quota=self.context) as api:
+        with self._client() as api:
             info = api.get(f"/v1/{space}", params={})
             match info:
                 case {

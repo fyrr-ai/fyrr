@@ -1027,3 +1027,31 @@ FYRR_JIRA_API_TOKEN = "jira"
 
 If the command exits 1 with `lease_lost`, another writer took over the namespace meanwhile, and
 its value stays. Run the command again if you still want yours.
+
+#### Replace a Google access token
+
+A pasted token expires. To replace it without editing the source each time, keep
+its `access_token` reference and add a mapping under `[writer.credentials]`.
+For the Gmail example, the first entry reads the mailbox. Add the second only
+if Alice has a reader profile.
+
+```toml
+[writer.credentials]
+FYRR_GMAIL_TOKEN = "gmail-ops"
+FYRR_GMAIL_ALICE = "gmail-ops-alice"
+```
+
+With the [namespace and encryption key](#store-a-credential) ready, put each new
+token in its own environment variable. Run the matching command before expiry.
+Repeat it with the same name to replace that token for the next run.
+
+```sh
+fyrr writer credential --name gmail-ops --from-env FYRR_GMAIL_TOKEN
+fyrr writer credential --name gmail-ops-alice --from-env FYRR_GMAIL_ALICE
+```
+
+For another source, substitute its variable and a unique stored name in both
+places. A refused personal token excludes that reader. For a failed content
+read, run `fyrr writer status --sources --json` on the writer host (needs v0.3.0).
+In `last_failure.next`, “refused authentication” means check the credential or
+delegation. “Denied access” means check the permissions on the source.

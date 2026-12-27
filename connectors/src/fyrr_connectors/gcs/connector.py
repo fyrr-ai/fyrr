@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 from collections.abc import Iterator
-from functools import partial
+from functools import cached_property, partial
 from urllib.parse import quote
 
 from .. import _http
@@ -13,8 +13,6 @@ from .._file_scan import BlockedFile, FileScan
 from .._files import FORMATS, TEXT, require_documents
 from .._item_scan import ItemError
 from .._snapshot import File
-from .._snapshot_http import client
-from ..config import ConfigError
 from .config import Scope, Settings, valid_path
 
 
@@ -80,11 +78,8 @@ def _objects(api, path: str, scope: Scope, listed) -> Iterator[dict]:
 
 @_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
 def _download(api, path, generation, size, *, _retry):
-    api.pages += 1
-    if api.pages > _http.MAX_PAGES:
-        raise ValueError("invalid_page")
-    with _http.response(
-        api.session, "GET", api.origin + path, params={"alt": "media", "generation": generation}
+    with api.response(
+        "GET", path, _retry, params={"alt": "media", "generation": generation}
     ) as response:
         if response.status_code == 403:
             data = _http.read_body(response, _http.MAX_RESPONSE, ValueError("response_limit"))
@@ -138,17 +133,18 @@ class GCS(DelegatedFiles[Settings, Scope], FileScan[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
+    @cached_property
+    def _client(self):
+        return self.context.settings.sessions(
+            "devstorage.read_only", headers={"Accept-Encoding": "identity"}
+        )
+
     def documents(self) -> Iterator[File]:
         scope = self.context.scope
         path = f"/storage/v1/b/{scope.bucket}/o"
         if scope.include_documents:
             require_documents()
-        settings = self.context.settings
-        token = settings.access_token.reveal()
-        if not token.isascii() or not token.isprintable() or " " in token:
-            raise ConfigError("settings.access_token", "invalid Google Cloud Storage token")
-        headers = {"Authorization": f"Bearer {token}", "Accept-Encoding": "identity"}
-        with self._session(client(settings.api_endpoint, headers)) as api:
+        with self._session(self._client()) as api:
             for item in _objects(api, path, scope, self._listed):
                 name = item["name"]
                 uri = f"gs://{scope.bucket}/{quote(name, errors='surrogatepass')}"

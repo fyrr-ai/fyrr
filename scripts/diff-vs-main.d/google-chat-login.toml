@@ -1,0 +1,43 @@
+# Replace a refused access token without editing the source.
+storage = ["local"]
+
+[fixture]
+documents = 0
+publish = false
+env = { FYRR_TEST_OLD = "expired", FYRR_TEST_NEW = "synthetic" }
+
+[fixture.fake]
+script = "test_google_chat.py"
+request_log = true
+source = """
+[writer.credentials]
+FYRR_GOOGLE_CHAT_TOKEN = "team-chat"
+
+[[sources]]
+id = "team-chat"
+type = "google-chat"
+permissions = "fixed"
+readers = ["grp:allow"]
+settings = { api_endpoint = "{endpoint}", access_token = { env = "FYRR_GOOGLE_CHAT_TOKEN" } }
+scope = { space_id = "AAAA" }
+"""
+
+[[step]]
+name = "store the old token"
+run = ["writer", "credential", "--name", "team-chat", "--from-env", "FYRR_TEST_OLD"]
+want = 0
+
+[[step]]
+name = "refuse the old token"
+run = ["writer", "sync", "team-chat", "--kind", "content"]
+want = 1
+
+[[step]]
+name = "replace the token"
+run = ["writer", "credential", "--name", "team-chat", "--from-env", "FYRR_TEST_NEW"]
+want = 0
+
+[[step]]
+name = "read both pages"
+run = ["writer", "sync", "team-chat", "--kind", "content"]
+want = 0

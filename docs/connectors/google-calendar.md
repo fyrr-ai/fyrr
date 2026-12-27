@@ -5,7 +5,7 @@
 > - **Reads** the events of one Google calendar, past ones too.
 > - **Leaves out** cancelled, private and confidential events, guest lists, conference details and
 >   attachments.
-> - **Needs** an OAuth access token with `calendar.events.readonly`.
+> - **Needs** a service account (needs v0.3.0) or an OAuth access token with `calendar.events.readonly`.
 > - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
 > - **Tested** only against an imitation of the service, so start with test data
 >   ([what this means](README.md#all-connectors)).
@@ -15,8 +15,7 @@
 1. Turn on the Google Calendar API, and get an OAuth access token with
    [`calendar.events.readonly`](https://developers.google.com/workspace/calendar/api/v3/reference/events/list)
    for an account that can see the details of events, not only free and busy times. Put it
-   into `FYRR_GOOGLE_CALENDAR_TOKEN` in the writer's environment. The connector does not
-   renew it: replace it before it expires.
+   into `FYRR_GOOGLE_CALENDAR_TOKEN` in the writer's environment.
 2. Copy the calendar ID from **Settings → Integrate calendar**. Use the whole ID with its
    domain; the alias `primary` is refused.
 3. Add the source, then [try it and publish it](README.md#add-a-source).
@@ -34,6 +33,21 @@ access_token = { env = "FYRR_GOOGLE_CALENDAR_TOKEN" }
 [sources.scope]
 calendar_id = "team@example.org"
 ```
+
+Pasted tokens expire. To [replace the token](../cli.md#replace-a-google-access-token),
+map `FYRR_GOOGLE_CALENDAR_TOKEN = "team-events"` under `[writer.credentials]` and run
+`fyrr writer credential --name team-events --from-env FYRR_GOOGLE_CALENDAR_TOKEN`.
+
+## Automatic renewal for content (needs v0.3.0)
+
+[Share the calendar](https://developers.google.com/workspace/calendar/api/concepts/sharing)
+with the service account's `client_email` as a reader who can see event details.
+The writer requests `calendar.events.readonly` and needs no delegation.
+
+Put the [JSON key](https://developers.google.com/workspace/guides/create-credentials)
+in `FYRR_GOOGLE_CALENDAR_KEY`. Under `[sources.settings]`, replace `access_token` with
+`service_account = { env = "FYRR_GOOGLE_CALENDAR_KEY" }`.
+Keep the default API endpoint. The writer renews the token during the scan.
 
 ## Documents
 
@@ -75,6 +89,8 @@ A calendar can have up to 100,000 events, counting the ones that are left out. G
 Calendar has a [quota for each minute](README.md#what-every-connector-does).
 
 ## Synchronized access
+
+Even with a service account, [replace each personal token](../cli.md#replace-a-google-access-token) before it expires.
 
 First [set up `sync`](access.md#set-it-up). Each person needs an OAuth token of their own:
 
