@@ -287,7 +287,7 @@ directory takes no key.
 - **The configuration holds no secrets**, only `{ env = "VAR" }`
   [references](configuration.md#secrets). fyrr refuses a secret in the file without repeating
   it, and `fyrr config show` hides secret fields.
-- **Output holds no private data.** Errors, logs, cursors, telemetry and status never carry the
+- **Diagnostics stay private.** Errors, ordinary logs, metrics, cursors, telemetry and status never carry the
   text or title of a document, a person, an e-mail address, a query or a secret.
 - **Encrypted in storage**, with AES-256-GCM under `identity.encryption_key`: directory
   snapshots, membership lists, the SCIM state and stored credentials. Published documents are
@@ -297,6 +297,21 @@ directory takes no key.
   for a connector is decrypted only in the connector's worker. One for the directory or
   for the administration of the writer is decrypted by the writer. Readers never load
   them.
+
+## Search privacy
+
+**Needs v0.3.0.** The optional [HTTP audit log](configuration.md#http-audit-log)
+records the documents the reader returned. It cannot prove delivery or that
+anyone read them. A shared key identifies only the key. Local and stdio readers
+with their own bucket access bypass this log.
+
+Before enabling it, tell people what you collect, why, who can see it and when
+you will delete it. Treat linkable hashes, document IDs and
+[reports with names](cli.md#audit-lookup) as personal data. Restrict access to
+investigators, protect copies in transit and at rest, and delete them on a short
+schedule, for example after 30 days. Include backups and exports. Leave query
+text off unless you have a separate reason and have informed users. People can
+type sensitive data into searches.
 
 ## Worker isolation
 

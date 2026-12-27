@@ -155,7 +155,7 @@ fn raw_email(resource: &Value) -> Result<&str> {
     }
     Ok(value)
 }
-fn email(resource: &Value) -> Result<String> {
+pub(crate) fn email(resource: &Value) -> Result<String> {
     let value = raw_email(resource)?;
     if !is_valid_email(value) {
         return Err(ScimError::new(400, "invalidValue"));

@@ -194,6 +194,7 @@ async fn tool_json_keeps_served_namespace_non_idle_while_in_flight() {
         room_reply: None,
     });
     let state = Arc::new(HttpState {
+        audit: None,
         namespaces: Arc::new(Namespaces::new(
             config.clone(),
             crate::generation::MemoryPool::new(Arc::new(Semaphore::new(1)), 0),

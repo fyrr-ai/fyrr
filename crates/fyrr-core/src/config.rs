@@ -752,6 +752,12 @@ impl fmt::Debug for OidcConfig {
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HttpConfig {
+    /// Append HTTP search and fetch audit lines to a private file or "stdout".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_log: Option<String>,
+    /// Include search text in the dedicated audit stream.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub audit_queries: bool,
     /// Allow anonymous queries only on the configured open API namespace.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub public_read: bool,
@@ -796,6 +802,8 @@ impl fmt::Debug for HttpConfig {
         let Self {
             listen,
             public_url,
+            audit_log,
+            audit_queries,
             connect_page,
             oauth_client_id,
             public_read,
@@ -807,6 +815,8 @@ impl fmt::Debug for HttpConfig {
         f.debug_struct("HttpConfig")
             .field("listen", listen)
             .field("public_url", &redacted_url(public_url))
+            .field("audit_log", &audit_log.is_some())
+            .field("audit_queries", audit_queries)
             .field("connect_page", connect_page)
             .field("oauth_client_id", oauth_client_id)
             .field("public_read", public_read)

@@ -1283,6 +1283,17 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "audit_log": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Append HTTP search and fetch audit lines to a private file or \"stdout\"."
+        },
+        "audit_queries": {
+          "type": "boolean",
+          "description": "Include search text in the dedicated audit stream."
+        },
         "public_read": {
           "type": "boolean",
           "description": "Allow anonymous queries only on the configured open API namespace."

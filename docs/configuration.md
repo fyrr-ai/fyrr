@@ -88,6 +88,22 @@ example of the format and leaves out keys that a running deployment may need, su
   ([what is fixed](tuning.md#what-is-fixed)). `writer status` names the ones that differ.
 - **For your editor**, `schemas/config.schema.json` is the JSON Schema of the file.
 
+## HTTP audit log
+
+**Needs v0.3.0.** To record which documents the HTTP reader returned, first
+[agree on access and retention](security.md#search-privacy). Add these settings
+to the existing `[reader.http]` table and restart each reader.
+
+```toml
+audit_log = "/var/log/fyrr/audit.jsonl"
+audit_queries = false
+```
+
+Omit `audit_log` to leave auditing off. Create the private parent directory first,
+or use `audit_log = "stdout"` with a dedicated collector. Only `audit_queries = true`
+adds query text. It has no effect without a destination. Monitor
+[dropped lines](operations.md#http-audit-log) from the first request.
+
 ## Secrets
 
 The file never holds a secret. It names an environment variable instead:

@@ -240,6 +240,8 @@ when the files do not fit the memory of the reader. If it fails with
 | `writer mcp [--allow-explain]` | [Diagnose problems over stdio](#writer-diagnostics) on the writer host (needs v0.3.0). |
 | `writer status [--sources] [--json]` | Shows pending work, quarantine and the age of rights. Both flags need v0.3.0. [Details](#status). |
 | `writer unlinked-accounts` | Lists active source accounts without a person on the writer host. Requires a terminal. [Complete the links file](identity.md#link-source-accounts-to-people) (needs v0.3.0). |
+| `writer audit FILES… --person PERSON [--since TIME] [--until TIME]` | [Look up](#audit-lookup) a person or API key in reader audit files (needs v0.3.0). |
+| `writer audit FILES… --document ID [--source SOURCE] [--people FILE] [--since TIME] [--until TIME]` | Find who received a document (needs v0.3.0). |
 | `writer explain --person PERSON --source SOURCE --root-id ID` | [Explain access](#explain-access) to one document on the writer host (needs v0.3.0). |
 | `writer explain --person PERSON --url URL` | Look up a published document by its exact source URL (needs v0.3.0). |
 | `writer maintain` | Removes deleted data, compacts files and updates indexes. [Details](#maintain). |
@@ -595,6 +597,26 @@ The tools suggest commands for you to run. They never sync or change settings.
 Only `--allow-explain` enables `writer_explain`. It takes `person` and either
 `source` with `root_id` or `url`. **Enabling it sends the access explanation
 to the AI model provider.** It can reveal that a hidden document exists.
+
+### Audit lookup
+
+**Needs v0.3.0.** On the writer host, pass one or more
+[HTTP audit files](operations.md#http-audit-log) to `writer audit`. Select a
+canonical login or API key name with `--person`, or a root ID with `--document`.
+Use `--source` if IDs repeat across sources. RFC 3339 times include `--since`
+and exclude `--until`.
+
+The command matches the configured namespace and prints JSONL in file order
+with the time, hash, resolved name and returned document IDs. Protect this
+output. It uses the current directory bindings, hashing key and API key
+secrets. SCIM also uses the writer's encryption key. Other directory snapshots
+contain only hashes. For a document lookup, supply `--people` with a private
+UTF-8 directory export, one canonical login per line. A person lookup needs
+only that person's login.
+
+An unresolved name is null. Rotated keys and changed or reassigned logins can
+make current names incomplete or misleading. A malformed line stops the
+command with a nonzero exit. Discard partial reports and check the input.
 
 ### Explain access
 

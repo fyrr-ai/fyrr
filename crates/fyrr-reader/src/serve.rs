@@ -166,12 +166,30 @@ impl Drop for Admitted {
 /// Account a response until the transport sends it or drops the disconnected body.
 #[derive(Default)]
 pub(crate) struct ResponseClaims {
+    pub(crate) documents: Option<std::sync::Mutex<Vec<fyrr_core::mcp::DocumentKey>>>,
     /// The answer before the transport drops its structure. A later error wins.
     pub(crate) outcome: std::sync::Mutex<crate::metrics::ToolOutcome>,
     admission: std::sync::OnceLock<tokio::sync::OwnedSemaphorePermit>,
     scratch: std::sync::Mutex<Option<Arc<tokio::sync::OwnedSemaphorePermit>>>,
 }
 impl ResponseClaims {
+    pub(crate) fn new(audit: bool) -> Self {
+        Self {
+            documents: audit.then(Default::default),
+            ..Self::default()
+        }
+    }
+
+    fn returned<'a>(&self, documents: impl Iterator<Item = (&'a String, &'a String)>) {
+        if let Some(slot) = &self.documents {
+            *crate::sync::lock(slot) = documents
+                .map(|(source_id, root_id)| fyrr_core::mcp::DocumentKey {
+                    source_id: source_id.clone(),
+                    root_id: root_id.clone(),
+                })
+                .collect();
+        }
+    }
     pub(crate) fn admit(&self, slots: &Arc<tokio::sync::Semaphore>) -> Result<()> {
         let permit = slots.clone().try_acquire_owned().map_err(|_| Busy)?;
         self.admission.set(permit).map_err(|_| Busy)

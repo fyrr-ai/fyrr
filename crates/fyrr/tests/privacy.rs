@@ -152,22 +152,35 @@ fn http_reader_configuration_and_startup_keep_identity_and_credentials_private()
     let subject = sentinels.mark("http-subject");
     let operator = sentinels.mark("http-operator");
     let config = sandbox.input("http.toml", &format!("[namespace]\nname='privacy-http'\n[storage]\nuri='s3://privacy-http'\nendpoint='http://127.0.0.1:9'\nallow_http=true\n[embedding]\nendpoint='http://127.0.0.1:9/v1'\n[identity]\nstdio_user='{subject}'\nhashing_key={{env='HTTP_SENTINEL_KEY'}}\n[identity.oidc]\nissuer='http://127.0.0.1:9'\naudience='fyrr'\njwks_url='http://127.0.0.1:9/jwks'\n[reader.http]\nlisten='127.0.0.1:0'\npublic_url='http://127.0.0.1:9/mcp'\noperator_credential={{env='HTTP_SENTINEL_OPERATOR'}}\n"));
+    let input = sandbox.input("audit.jsonl", &operator);
     for args in [
         vec!["config", "show"],
         vec!["reader", "serve"],
         vec!["reader", "check"],
         vec!["reader", "prewarm"],
+        vec![
+            "writer",
+            "audit",
+            "--person",
+            &subject,
+            input.to_str().unwrap(),
+        ],
     ] {
-        let mut command = vec!["--config", config.to_str().unwrap()];
-        command.extend(args);
-        let output = sandbox.run(
-            command,
+        let output = sandbox.configured(
+            &config,
+            &args,
             &[
                 ("HTTP_SENTINEL_KEY", &operator),
                 ("HTTP_SENTINEL_OPERATOR", &operator),
             ],
         );
         assert_clean(&sentinels, &output, &sandbox, "HTTP reader diagnostics");
+        if args.contains(&"audit") {
+            assert_eq!(
+                output.status.code(),
+                Some(if cfg!(feature = "writer") { 1 } else { 69 })
+            );
+        }
     }
 
     // API keys: the secret, the name and the hashes derived from them stay out of

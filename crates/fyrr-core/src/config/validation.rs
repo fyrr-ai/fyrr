@@ -231,6 +231,16 @@ fn identity_urls_and_http(config: &Config, error: &mut impl FnMut(&str, String))
         }
     }
     if let Some(http) = &config.reader.http {
+        if http
+            .audit_log
+            .as_ref()
+            .is_some_and(|p| p.trim().is_empty() || p.contains('\0'))
+        {
+            error(
+                "reader.http.audit_log",
+                "requires a file path or stdout".into(),
+            );
+        }
         if secure_url(&http.public_url).is_none_or(|url| url.path() != "/mcp") {
             error(
                 "reader.http.public_url",

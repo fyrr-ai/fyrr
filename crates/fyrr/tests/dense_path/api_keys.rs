@@ -686,6 +686,187 @@ async fn bad_secret_does_not_block_revocation() {
     assert_eq!(identity(&deployment.commit).await.0, generation);
 }
 
+async fn audit(deployment: &Deployment, key: &Key, team: &fyrr_core::directory::DirectorySnapshot) {
+    use std::os::unix::fs::PermissionsExt;
+    let root = &deployment.root;
+    let log = root.join("audit log.jsonl");
+    let issuer = &deployment.issuer;
+    let config = fyrr_core::config::load(&deployment.commit).unwrap().config;
+    let hash = fyrr_storage::api_key_deployment_hash(&config, &key.secret).unwrap();
+    let first = issuer.token("subject-1", json!({}), json!({}));
+    let second = issuer.token("subject-2", json!({}), json!({}));
+    let one = &team.users[1].subjects[0];
+    let two = &team.users[2].subjects[0];
+    let ns = &deployment.namespace;
+    let doc = |i| json!({"source_id":"incremental","root_id":deployment.doc(i)});
+    let timeout = Duration::from_secs(10);
+    let poll = Duration::from_millis(20);
+    for (destination, queries) in [
+        (log.as_path(), ""),
+        (&log, "audit_queries=true"),
+        (root.as_ref(), ""),
+    ] {
+        let reserve = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let metrics = reserve.local_addr().unwrap();
+        drop(reserve);
+        let mut reader = Reader::start_appended(&deployment.worker, root, |address, base| {
+            format!("\n[identity.oidc]\nissuer='{0}'\naudience='fyrr-http-test'\njwks_url='{0}/jwks'\n\
+                [reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\nmetrics_listen='{metrics}'\n\
+                user_requests_per_minute=2\naudit_log='{1}'\n{queries}\n", issuer.url,destination.display())
+        }).await;
+        assert_eq!(path_query(&reader, &first, ns).await.0, 200);
+        let scrape = async || {
+            let url = format!("http://{metrics}/metrics");
+            reader
+                .client
+                .get(url)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+        };
+        if destination != log {
+            wait_until_async("a dropped line", timeout, poll, async || {
+                let lost = scrape()
+                    .await
+                    .contains("fyrr_reader_audit_dropped_total 1\n");
+                lost.then_some(()).ok_or(())
+            })
+            .await;
+            reader.stop().await;
+            continue;
+        }
+        let expected = json!([
+            ["json", "search", one, 200, [doc(1)]],
+            ["mcp", "search", two, 200, [doc(2)]],
+            ["json", "search", null, 401, []],
+            ["mcp", "unknown", null, 401, []],
+            ["json", "search", two, 403, []],
+            ["mcp", "search", one, 200, []],
+            ["json", "search", one, 429, []],
+            ["json", "fetch", hash, 200, [doc(1)]],
+            ["chatgpt", "search", hash, 200, [doc(1)]],
+        ]);
+        if queries.is_empty() {
+            let hits = reader.call(&second, 1, "search", search()).await;
+            assert_eq!(roots(&hits), [deployment.doc(2)]);
+            assert_eq!(path_query(&reader, &secret(99), ns).await.0, 401);
+            assert_eq!(refusal(&reader, &secret(99)).await.0, 401);
+            let url = format!("{}/v1/namespaces/{ns}/query", reader.base);
+            let admin = json!({"query":"fixture query","diagnostics":true});
+            let response = reader
+                .client
+                .post(url)
+                .bearer_auth(&second)
+                .json(&admin)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 403);
+            let empty = json!({"query":"fixture query","projects":["absent"]});
+            assert!(roots(&reader.call(&first, 2, "search", empty).await).is_empty());
+            assert_eq!(path_query(&reader, &first, ns).await.0, 429);
+            let url = format!("{}/v1/namespaces/{ns}/fetch", reader.base);
+            let response = reader
+                .client
+                .post(url)
+                .bearer_auth(&key.secret)
+                .json(&json!({"documents":[doc(1),doc(2)]}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let params = json!({"name":"search","arguments":{"query":"fixture query"}});
+            let response = reader
+                .rpc_at("/mcp/chatgpt", &key.secret, 3, "tools/call", params)
+                .await;
+            assert_eq!(response.status(), 200);
+        }
+        let expected = expected.as_array().unwrap();
+        let count = expected.len() + usize::from(!queries.is_empty());
+        let lines = wait_until("audit lines", timeout, poll, || {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            (text.matches('\n').count() >= count)
+                .then_some(text)
+                .ok_or(())
+        });
+        let mut diagnostics = scrape().await;
+        reader.stop().await;
+        diagnostics.push_str(&reader.stderr_text());
+        let mode = std::fs::metadata(&log).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        for marker in [
+            &first,
+            &second,
+            &key.secret,
+            key.name,
+            "fixture document",
+            "http-1@example.test",
+        ] {
+            assert!(!lines.contains(marker) && !diagnostics.contains(marker));
+        }
+        for marker in ["fixture query", &hash, one, two, &deployment.doc(1)] {
+            assert!(!diagnostics.contains(marker));
+        }
+        let rows: Vec<Value> = lines
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), count);
+        if !queries.is_empty() {
+            assert_eq!(rows[expected.len()]["queries"], json!(["fixture query"]));
+            continue;
+        }
+        assert!(!lines.contains("fixture query"));
+        for (row, want) in rows.iter().zip(expected) {
+            let time = row["time"].as_str().unwrap();
+            assert!(time.ends_with('Z') && chrono::DateTime::parse_from_rfc3339(time).is_ok());
+            assert!(row["duration_ms"].is_u64());
+            let actual = json!([
+                row["client"],
+                row["tool"],
+                row["principal"],
+                row["status"],
+                row["documents"]
+            ]);
+            assert_eq!(&actual, want);
+            let hits = want[4].as_array().unwrap().len();
+            assert_eq!(row["hits"], hits);
+            let sources = if hits == 0 {
+                json!([])
+            } else {
+                json!(["incremental"])
+            };
+            assert_eq!(row["sources"], sources);
+        }
+    }
+    let people = root.join("people");
+    std::fs::write(&people, "http-1@example.test\nhttp-2@example.test\n").unwrap();
+    let lookup = |args: &[&str]| {
+        let out = writer(&deployment.commit, &[key])
+            .args(["writer", "audit"])
+            .arg(&log)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", report(&out));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let id = deployment.doc(1);
+    let found = lookup(&["--document", &id, "--people", people.to_str().unwrap()]);
+    assert!(
+        found.contains(key.name)
+            && found.contains("http-1@example.test")
+            && !found.contains("http-2@example.test")
+    );
+    let then = "2000-01-01T00:00:00Z";
+    let found = lookup(&["--person", "http-2@example.test", "--since", then]);
+    assert!(found.contains(&deployment.doc(2)) && !found.contains(&id));
+    assert!(lookup(&["--document", &id, "--until", then]).is_empty());
+}
+
 #[tokio::test]
 #[ignore = "real HTTP MCP executable, pinned JWKS and local storage; scripts/ci"]
 async fn oidc_and_keys_coexist() {
@@ -742,6 +923,8 @@ async fn oidc_and_keys_coexist() {
         .unwrap();
     assert_eq!(metadata.status(), 200);
     reader.stop().await;
+
+    audit(&deployment, &key, &team).await;
 
     // Twenty people share one published group. Use the shipped admission
     // cache and leave both request limits out of the reader configuration.

@@ -1,5 +1,7 @@
 //! The `fyrr writer` subcommands, full build only.
 
+mod audit;
+pub use audit::Audit;
 mod connect;
 pub use connect::Connect;
 
@@ -115,6 +117,8 @@ pub enum WriterCommand {
     },
     /// Explain one person's access at the served publication. Requires the writer's encryption key.
     Explain(Explain),
+    /// Look up documents returned to a person or people who received a document.
+    Audit(Audit),
     /// List active source accounts with no matching person. Requires a terminal.
     UnlinkedAccounts,
     /// Publish a retained version of a write API namespace again.
@@ -328,6 +332,7 @@ pub fn run(
             | WriterCommand::Keys
             | WriterCommand::Verify
             | WriterCommand::Document(_)
+            | WriterCommand::Audit(_)
             | WriterCommand::Explain(_)
     );
     with_config(path, existing, |loaded, runtime| {
@@ -540,6 +545,7 @@ pub fn run(
             WriterCommand::Document(action) => {
                 runtime_command(runtime, crate::membership::document::run(config, action))
             }
+            WriterCommand::Audit(args) => runtime.block_on(args.run(config)),
             WriterCommand::Explain(args) => {
                 runtime_command(runtime, crate::membership::explain::run(config, args))
             }

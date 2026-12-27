@@ -102,7 +102,7 @@ enum Command {
     /// Read-only serving (the fyrr-reader image).
     #[command(subcommand)]
     Reader(ReaderCommand),
-    /// Sync, commit, maintenance and administration (full build only).
+    /// Sync, commit, maintenance, audit lookup and administration (full build only).
     #[cfg(feature = "writer")]
     #[command(subcommand)]
     Writer(fyrr_writer::cli::WriterCommand),
