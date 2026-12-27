@@ -78,6 +78,8 @@ def outlook(monkeypatch, mail):
             ):
                 return self.send_json(400, {})
             if url.path == path and parse_qs(url.query) == {"$select": ["id,isHidden"]}:
+                if token == "test-token" and "passes" in mail:
+                    mail.update(next(mail["passes"]))
                 if mail.get("denied") and token == profiles[0]["user_id"]:
                     return self.send_json(403, {})
                 return self.send_json(200, folder)
@@ -110,7 +112,7 @@ def outlook(monkeypatch, mail):
                 if url.path == parent + "/attachments/" + quote(file["id"], safe=""):
                     if mail.get("personal_denial") and token == profiles[0]["user_id"]:
                         return self.send_json(403, {})
-                    if "file_status" in mail:
+                    if mail.get("file_status"):
                         return self.send_json(mail["file_status"], {})
                     return self.send_json(200, file)
             if url.path != path + "/messages" or folder.get("isHidden"):
@@ -135,11 +137,12 @@ def outlook(monkeypatch, mail):
                 "$top": ["25"],
             }:
                 return self.send_json(400, {})
+            limited = "limited" in mail and token == profiles[mail["limited"]]["user_id"]
             self.send_json(
                 200,
                 {
                     "value": [
-                        {**MESSAGE, "hasAttachments": False},
+                        {**MESSAGE, "hasAttachments": False, "isDraft": limited},
                         {**MESSAGE, "id": "draft", "isDraft": True, "hasAttachments": True},
                     ],
                     "@odata.nextLink": server.endpoint + url.path + "?$skip=25",
@@ -332,7 +335,14 @@ def test_attachment_access(outlook, mail):
     mail["personal_denial"] = True
     grants = outlook("permissions", enabled=True, toRecipients=[]).documents[0]["body"]
     assert [doc["readers"] for doc in grants["documents"]] == [both, both[1:]]
-    del mail["personal_denial"]
+    mail["limited"] = 0
+    mail["passes"] = iter([{"personal_denial": True}, {"personal_denial": False}])
+    assert readers() == both[1:]
+    # A one-pass denial of the folder itself still invalidates the run.
+    mail["passes"] = iter([{"denied": True}, {"denied": False}])
+    with pytest.raises(ValueError, match="unstable_permissions"):
+        readers()
+    del mail["passes"], mail["limited"]
     mail["denied"] = True
     assert readers() == both[1:]
     with pytest.raises(ValueError, match="outlook_message_invalid"):
@@ -370,7 +380,22 @@ def test_attachment_recovery(outlook, mail, failure):
     both = next(source().permissions(None)).documents[0].readers
     assert len(both) == 2
 
-    mail.update(failure, denied=True)
+    # The attachment is the second reader's only message. A miss in either
+    # pass must not hold up the first reader's unrelated folder revocation.
+    mail["limited"] = 1
+    one, shared = next(source().permissions(None)).documents
+    assert one.readers == both[:1] and shared.readers == both
+    mail["denied"] = True
+    valid = {"current": {}, "file_status": None}
+    mail["passes"] = iter([failure, valid, valid, failure])
+    assert all(not grant.readers for grant in next(source().permissions(None)).documents)
+    assert not next(source().members(None)).users
+    del mail["passes"]
+    mail.update(valid)
+    assert next(source().permissions(None)).documents[1].readers == both[1:]
+
+    del mail["limited"]
+    mail.update(failure)
     one, withheld = next(source().permissions(None)).documents
     assert one.readers == both[1:] and not withheld.readers
     assert [user.id for user in next(source().members(None)).users] == [both[1][4:]]
