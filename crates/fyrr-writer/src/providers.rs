@@ -308,6 +308,16 @@ pub(crate) fn check_sources(config: &Config, discovery: &Discovery) -> Vec<Issue
     issues
 }
 
+pub(crate) fn google_endpoint(provider: &str) -> Option<&'static str> {
+    match provider {
+        "gmail" => Some("https://gmail.googleapis.com"),
+        "google-calendar" => Some("https://www.googleapis.com"),
+        "google-chat" => Some("https://chat.googleapis.com"),
+        "gcs" => Some("https://storage.googleapis.com"),
+        _ => None,
+    }
+}
+
 /// What only `fyrr config check` reports: a source that its connector refuses
 /// at every sync, and one whose people nobody, or only one person, in the
 /// directory can match. A sync does not ask, so one such source does not stop
@@ -352,6 +362,31 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
                 issues.push(Issue::error(
                     at("settings.api_endpoint"),
                     "use the default Graph endpoint with app",
+                ));
+            }
+        }
+        if let Some(default) = google_endpoint(&source.provider) {
+            let account = source.settings.contains_key("service_account");
+            if account == source.settings.contains_key("access_token") {
+                issues.push(Issue::error(
+                    at("settings"),
+                    "set exactly one of access_token or service_account",
+                ));
+            }
+            let endpoint = source.settings.get("api_endpoint").and_then(Value::as_str);
+            if account && endpoint.is_some_and(|url| url != default) {
+                issues.push(Issue::error(
+                    at("settings.api_endpoint"),
+                    "use the default API with service_account",
+                ));
+            }
+            if account
+                && source.provider == "google-chat"
+                && !source.settings.contains_key("subject")
+            {
+                issues.push(Issue::error(
+                    at("settings.subject"),
+                    "required with service_account",
                 ));
             }
         }

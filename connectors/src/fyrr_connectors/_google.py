@@ -39,7 +39,7 @@ class GoogleSettings(ConfigModel):
         if len(tokens) != 1 + len(self.profiles):
             raise ConfigError("settings.profiles", "use a dedicated token for each account")
 
-    def sessions(self, *scopes: str, subject=None, quota=None, headers=None):
+    def sessions(self, *scopes: str, subject=None, quota=None, headers=None, invalid_token=None):
         """Share the token across walks of this connector, never across profiles."""
         from ._snapshot_http import client
 
@@ -48,7 +48,7 @@ class GoogleSettings(ConfigModel):
         if self.access_token:
             value = self.access_token.reveal()
             if not re.fullmatch(r"[!-~]+", value):
-                raise ConfigError("settings.access_token", "invalid Google token")
+                raise invalid_token or ConfigError("settings.access_token", "invalid Google token")
             headers["Authorization"] = f"Bearer {value}"
         else:
             assert self.service_account

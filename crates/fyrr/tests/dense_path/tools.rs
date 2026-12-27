@@ -9,6 +9,45 @@ use std::sync::atomic::Ordering;
 
 #[test]
 #[ignore = "real writer executable on local storage; scripts/ci"]
+fn google_login_failures_in_writer_status_on_storage() {
+    let chat = synthetic::Server::start("test_google_chat.py");
+    let (config, _root) = setup_sized(Backend::selected(), 0);
+    let source = format!(
+        "[[sources]]\nid='chat'\ntype='google-chat'\n{}\nscope.space_id='AAAA'\n\
+         settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_CHAT'}}",
+        synthetic::FIXED,
+        chat.endpoint
+    );
+    let base = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{base}\n{source}\n")).unwrap();
+    hosts::command(&config, &["writer", "namespace", "create"]);
+    for (token, cause, hint) in [
+        ("expired", "google_token_refused", "refused authentication"),
+        (
+            "bad token",
+            "google_chat_token_invalid",
+            "settings.access_token",
+        ),
+    ] {
+        let output = synthetic::sync(
+            &config,
+            "chat",
+            ("FYRR_TEST_CHAT", token),
+            &["--kind", "content"],
+        );
+        assert_eq!(output.status.code(), Some(1), "{}", report(&output));
+        let status = hosts::command(&config, &["writer", "status", "--sources", "--json"]);
+        let failure = &status["sources"]["chat"]["last_failure"];
+        assert_eq!(failure["cause"], cause, "{failure}");
+        assert!(
+            failure["next"].as_str().unwrap().contains(hint),
+            "{failure}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
 fn tools_writer_diagnostics_on_storage() {
     let (config, _root, _) = fixture();
     let mut server = Mcp::spawn(

@@ -117,7 +117,20 @@ fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
 
 pub(crate) fn status(config: &Config, source: &SourceConfig) -> Option<serde_json::Value> {
     let failure: Failure = read(&path(config, source)?)?;
-    let (code, cause) = failure.codes();
+    let (code, mut cause) = failure.codes();
+    // A data API can reject a token just as the token endpoint can reject a grant.
+    if cause == Some("http_failure")
+        && matches!(
+            failure.code,
+            Code::Worker(Diagnostic::ProviderDetail(
+                _,
+                ProviderReason::CredentialRefused
+            ))
+        )
+        && crate::providers::google_endpoint(&source.provider).is_some()
+    {
+        cause = Some("google_token_refused");
+    }
     let mut result = serde_json::json!({
         "code":code, "cause":cause, "at":failure.at, "retry_at":failure.retry_at,
     });

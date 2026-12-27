@@ -814,6 +814,51 @@ scope.team_id = "c5016ea0-d0a7-42db-aa67-463aea143149"
         }
         let sync = "permissions = \"sync\"\nintervals = { permissions = \"1h\", members = \"1h\" }";
         let fixed = "permissions = \"fixed\"\nreaders = [\"grp:x\"]";
+        let account = "service_account = {env='KEY'}";
+        let token = "access_token = {env='TOKEN'}";
+        let choice = "settings: set exactly one of access_token or service_account";
+        let endpoint = "settings.api_endpoint: use the default API with service_account";
+        let subject = "settings.subject: required with service_account";
+        for (login, user, error) in [
+            ("", "", choice),
+            (&format!("{account}\n{token}"), "", choice),
+            (
+                &format!("{account}\napi_endpoint='https://other.example'"),
+                "",
+                endpoint,
+            ),
+            (account, "", subject),
+            (account, "subject='member@example.org'", ""),
+            (token, "", ""),
+        ] {
+            let mut sources = String::new();
+            for (provider, scope) in [
+                ("gmail", "account='ops@example.org', label_id='INBOX'"),
+                ("google-calendar", "calendar_id='team@example.org'"),
+                ("gcs", "bucket='example', prefix='docs/'"),
+                ("google-chat", "space_id='AAAA'"),
+            ] {
+                sources.push_str(&format!(
+                    "\n[[sources]]\nid='{provider}'\ntype='{provider}'\n{fixed}\nscope={{{scope}}}\n[sources.settings]\n{login}\n"
+                ));
+            }
+            sources.push_str(user); // Only Chat needs a subject.
+            let path = sandbox.input("fyrr.toml", &config_with(&sources));
+            let config = config_arg(&path);
+            let output = fyrr(&["--config", &config, "config", "check", "--no-env"], false);
+            let (_, stderr) = text(&output);
+            if error.is_empty() {
+                assert!(output.status.success(), "{stderr}");
+            } else {
+                assert_eq!(output.status.code(), Some(EXIT_CONFIG), "{stderr}");
+                for index in if error == subject { 3..4 } else { 0..4 } {
+                    assert!(
+                        stderr.contains(&format!("sources[{index}].{error}")),
+                        "{stderr}"
+                    );
+                }
+            }
+        }
         let graph = r#"type = "onedrive"
 [sources.settings.app]
 tenant_id = "11111111-1111-4111-8111-111111111111"

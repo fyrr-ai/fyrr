@@ -61,6 +61,7 @@ class GoogleChat(DelegatedSnapshot[Settings, Scope]):
             "chat.messages.readonly",
             subject=self.context.settings.subject,
             quota=self.context,
+            invalid_token=ValueError("google_chat_token_invalid"),
         )
 
     def documents(self) -> Iterator[Document]:
