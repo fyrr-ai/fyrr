@@ -6,10 +6,10 @@
 [fixture]
 documents = 8
 namespace_settings = "fts_positions = true\n"
-# Keep a partial mirror, smaller than either 27,531-byte initial data file.
+# Keep small index files but stay below the smallest data file (7,870 bytes).
 # Otherwise the lexical and dense lanes can share in-flight page reads
 # depending on when the embedding arrives.
-mirror_max_bytes = 24000
+mirror_max_bytes = 7600
 env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000078" }
 append = """
 [[identity.api_keys]]
