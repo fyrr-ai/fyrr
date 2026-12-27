@@ -30,23 +30,19 @@ fn output(per_query: &[usize], texted: usize) -> SearchOutput {
 }
 
 /// The bytes of the MCP `result` the reader sends for `out`: the tool result
-/// built from it as `serve/mcp.rs` builds it, through the reader's own
-/// `tool_response`, as rmcp's server handler serializes it for the protocol
-/// versions the reader supports.
+/// built and serialized for the 2025 revisions.
 fn sent_len(out: &SearchOutput) -> usize {
     let result = rmcp::model::CallToolResult::structured(serde_json::to_value(out).unwrap());
-    let response = crate::serve::mcp::tool_response(result).unwrap();
-    let mut sent = rmcp::model::ServerResult::from(response);
-    sent.strip_result_type_for_legacy_peer();
-    serde_json::to_vec(&sent).unwrap().len()
+    serde_json::to_vec(&crate::serve::mcp::wire_result(result, false))
+        .unwrap()
+        .len()
 }
 
 fn sent_compact_len(out: &SearchOutput) -> usize {
     let result = crate::serve::compact::tool_result(Ok(crate::serve::compact::format_search(out)));
-    let response = crate::serve::mcp::tool_response(result).unwrap();
-    let mut sent = rmcp::model::ServerResult::from(response);
-    sent.strip_result_type_for_legacy_peer();
-    serde_json::to_vec(&sent).unwrap().len()
+    serde_json::to_vec(&crate::serve::mcp::wire_result(result, false))
+        .unwrap()
+        .len()
 }
 
 fn per_query(out: &SearchOutput, query: u32) -> usize {
@@ -93,6 +89,20 @@ fn wire_size_accounting_matches_serde_with_escaped_text_and_counters() {
                     "{sent:?}"
                 );
             }
+        }
+        for result in [
+            rmcp::model::CallToolResult::structured(serde_json::to_value(&out).unwrap()),
+            crate::serve::compact::tool_result(Ok(crate::serve::compact::format_search(&out))),
+        ] {
+            use crate::serve::mcp::{result_budget, wire_result};
+            let legacy = serde_json::to_vec(&wire_result(result.clone(), false))
+                .unwrap()
+                .len();
+            let modern = serde_json::to_vec(&wire_result(result, true))
+                .unwrap()
+                .len();
+            assert!(modern > legacy);
+            assert_eq!(result_budget(Some(modern), true), Some(legacy));
         }
         // At, one below and one above the budget: the trimmed answer fits,
         // keeps the order of what it holds, and one that fits is untouched.

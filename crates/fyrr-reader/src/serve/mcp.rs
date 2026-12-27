@@ -120,6 +120,7 @@ impl McpService {
 impl ServerHandler for McpService {
     fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
         std::borrow::Cow::Owned(vec![
+            ProtocolVersion::V_2026_07_28,
             ProtocolVersion::V_2025_11_25,
             ProtocolVersion::V_2025_06_18,
             ProtocolVersion::V_2025_03_26,
@@ -128,9 +129,10 @@ impl ServerHandler for McpService {
 
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::default();
+        // The newest revision that can answer an initialize handshake.
         info.protocol_version = ProtocolVersion::V_2025_11_25;
         info.capabilities = ServerCapabilities::builder().enable_tools().build();
-        info.server_info = Implementation::new("fyrr", env!("CARGO_PKG_VERSION"));
+        info.server_info = server_info();
         info.instructions.clone_from(&self.instructions);
         info
     }
@@ -163,7 +165,7 @@ impl ServerHandler for McpService {
     async fn list_tools(
         &self,
         _: Option<PaginatedRequestParams>,
-        _: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, rmcp::ErrorData> {
         // The catalog is the same for every request of a format: built on
         // the first, cloned for the others.
@@ -191,6 +193,11 @@ impl ServerHandler for McpService {
         {
             *description = fyrr_core::mcp::keyword_description(description).into();
         }
+        // rmcp supplies resultType, ttlMs: 0 and cacheScope: private only
+        // for the new revision. Attach identity to the per-request copy.
+        if context.protocol_version() == Some(ProtocolVersion::V_2026_07_28) {
+            list.meta = Some(server_meta());
+        }
         Ok(list)
     }
     async fn call_tool(
@@ -198,6 +205,8 @@ impl ServerHandler for McpService {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
+        let modern = context.protocol_version() == Some(ProtocolVersion::V_2026_07_28);
+        let tool_response = |value| Ok(wire_result(value, modern).into());
         let subject = prepared::<crate::auth::AuthenticatedSubject>(&context.extensions);
         if self.http && subject.is_none() {
             return tool_response(format_error(
@@ -307,6 +316,7 @@ impl ServerHandler for McpService {
         } else {
             0
         };
+        let max = result_budget(self.max_response_bytes, modern);
         let tool = call.name();
         let id = match &call {
             ToolCall::ChatgptFetch(_, place) => Some(place.id()),
@@ -329,12 +339,12 @@ impl ServerHandler for McpService {
                         timing,
                         admitted.claims.clone(),
                         folder,
-                        |tx| Reply::Mcp(tx, id_bytes),
+                        |tx| Reply::Mcp(tx, id_bytes, max),
                     )
                     .await
                     .inspect_err(failed);
                 if format == fyrr_core::config::McpFormat::Chatgpt {
-                    let result = chatgpt::tool_result(tool, answer, id, self.max_response_bytes);
+                    let result = chatgpt::tool_result(tool, answer, id, max);
                     // ChatGPT refuses an empty fetch as an unknown id.
                     if tool == "fetch" && result.is_error == Some(true) {
                         let mut outcome = crate::sync::lock(&admitted.claims.outcome);
@@ -350,7 +360,7 @@ impl ServerHandler for McpService {
             fyrr_core::config::McpFormat::Compact => {
                 let answer = self
                     .run(call, access, timing, admitted.claims.clone(), false, |tx| {
-                        Reply::McpCompact(tx, id_bytes)
+                        Reply::McpCompact(tx, id_bytes, max)
                     })
                     .await
                     .inspect_err(failed);
@@ -371,10 +381,44 @@ fn prepared<T: Clone + Send + Sync + 'static>(extensions: &rmcp::model::Extensio
         .cloned()
 }
 
-pub(crate) fn tool_response(
-    mut value: CallToolResult,
-) -> Result<CallToolResponse, rmcp::ErrorData> {
-    // Preserve the original wire contract; SDK builders default to an explicit result type.
-    value.result_type = None;
-    Ok(value.into())
+fn server_info() -> Implementation {
+    Implementation::new("fyrr", env!("CARGO_PKG_VERSION"))
+}
+
+fn server_meta() -> MetaObject {
+    let mut meta = MetaObject::new();
+    meta.insert(
+        "io.modelcontextprotocol/serverInfo".into(),
+        json!(server_info()),
+    );
+    meta
+}
+
+/// Duplicate stdio IDs are answered directly, outside rmcp's result shaping.
+pub(crate) fn wire_result(mut value: CallToolResult, modern: bool) -> CallToolResult {
+    value.result_type = modern.then_some(ResultType::COMPLETE);
+    value.meta = modern.then(server_meta);
+    value
+}
+
+/// Search and ChatGPT fetch size the legacy result. Reserve the extra
+/// fields once, independent of the content and its text representation.
+pub(crate) fn result_budget(max: Option<usize>, modern: bool) -> Option<usize> {
+    static EXTRA: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        use fyrr_core::limits::{Json, json_len};
+        let size = |modern| {
+            json_len(
+                &wire_result(CallToolResult::success(vec![]), modern),
+                Json::Compact,
+            )
+        };
+        size(true) - size(false)
+    });
+    max.map(|bytes| {
+        if modern {
+            bytes.saturating_sub(*EXTRA)
+        } else {
+            bytes
+        }
+    })
 }

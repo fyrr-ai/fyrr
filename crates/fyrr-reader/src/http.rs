@@ -329,15 +329,28 @@ async fn boundary(
     next: Next,
 ) -> Response {
     let route = route_label(&request);
+    let modern_mcp = request.uri().path() == state.public.path()
+        && request
+            .headers()
+            .get("MCP-Protocol-Version")
+            .is_some_and(|version| version == rmcp::model::ProtocolVersion::V_2026_07_28.as_str());
     let arrived = tokio::time::Instant::now();
     request.extensions_mut().insert(arrived);
     let mut metric = ToolMetric::new(route);
-    let response = tokio::time::timeout(
+    let mut response = tokio::time::timeout(
         REQUEST_TIMEOUT,
         boundary_inner(state, request, next, &mut metric),
     )
     .await
     .unwrap_or_else(|_| error(StatusCode::GATEWAY_TIMEOUT, DeadlineExceeded));
+    // MCP cacheScope binds a result to the caller. HTTP intermediaries
+    // cannot see that field, so keep these responses out of their caches.
+    if modern_mcp {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+    }
     metric.record(&response);
     crate::metrics::observe(
         &crate::metrics::HTTP_REQUESTS,

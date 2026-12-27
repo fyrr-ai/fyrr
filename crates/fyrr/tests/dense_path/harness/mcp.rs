@@ -40,6 +40,18 @@ impl Mcp {
         )
     }
     pub(crate) fn spawn(command: &mut Command, log: Option<&Path>) -> Self {
+        let mut client = Self::connect(command, log);
+        client.initialize("2025-03-26");
+        client
+    }
+    pub(super) fn initialize(&mut self, version: &str) {
+        self.send(json!({"jsonrpc":"2.0","id":"ready","method":"initialize","params":{"protocolVersion":version,"capabilities":{},"clientInfo":{"name":"fyrr-tests","version":"1"}}}));
+        let ready = self.read();
+        assert_eq!(ready["id"], "ready");
+        assert_eq!(ready["result"]["protocolVersion"], version);
+        self.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    }
+    pub(super) fn connect(command: &mut Command, log: Option<&Path>) -> Self {
         static NEXT_LOG: AtomicU64 = AtomicU64::new(0);
         let stderr_log = log.map(Path::to_owned).unwrap_or_else(|| {
             crate::common::target_tmp().join(format!(
@@ -73,16 +85,12 @@ impl Mcp {
                 }
             }
         });
-        let mut client = Self {
+        Self {
             child,
             output,
             next: 0,
             stderr_log,
-        };
-        client.send(json!({"jsonrpc":"2.0","id":"ready","method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"fyrr-tests","version":"1"}}}));
-        assert_eq!(client.read()["id"], "ready");
-        client.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
-        client
+        }
     }
     pub(super) fn send(&mut self, value: Value) {
         let input = self.child.stdin.as_mut().unwrap();

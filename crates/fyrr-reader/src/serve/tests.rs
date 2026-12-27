@@ -30,7 +30,7 @@ async fn submit(
         .sender
         .send(Job {
             request,
-            reply: Reply::Mcp(reply, 0),
+            reply: Reply::Mcp(reply, 0, service.max_response_bytes),
             access: RequestAccess::Stdio,
             response_claims,
             strong: false,

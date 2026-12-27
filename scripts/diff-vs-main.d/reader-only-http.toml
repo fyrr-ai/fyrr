@@ -72,6 +72,20 @@ name = "prewarm the already warm namespace"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/prewarm", want = 202, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = {} }
 snapshot = false
 
+[[expect]]
+match = '^discover MCP without a handshake \| (status: 400 -> 200|answer\.error\.(code: -32022|data\.requested: "2026-07-28"|data\.supported: \["2025-11-25", "2025-06-18", "2025-03-26"\]|message: "Unsupported protocol version") -> -)$'
+why = "The reader accepts the first request at 2026-07-28."
+
+[[expect]]
+match = '^discover MCP without a handshake \| answer\.result\.(resultType: - -> "complete"|cacheScope: - -> "private"|ttlMs: - -> 0|supportedVersions: - -> \["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"\]|capabilities\.tools: - -> \{\}|instructions: - -> "fyrr searches .*"|_meta\.io\.modelcontextprotocol/serverInfo\.(name: - -> "fyrr"|version: - -> "[0-9.]+"))$'
+why = "Discovery returns the supported versions, private cache hints and server information."
+
+[[step]]
+name = "discover MCP without a handshake"
+http = { method = "POST", path = "/mcp", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY", Accept = "application/json, text/event-stream", Mcp-Method = "server/discover", MCP-Protocol-Version = "2026-07-28" }, body = { jsonrpc = "2.0", id = 1, method = "server/discover", params._meta = { "io.modelcontextprotocol/protocolVersion" = "2026-07-28", "io.modelcontextprotocol/clientCapabilities" = {} } } }
+requests = "local"
+snapshot = false
+
 [[step]]
 name = "query"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong", deadline_ms = 120000 } }

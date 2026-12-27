@@ -1209,6 +1209,118 @@ async fn phrase_rows(positions: bool, vectors: bool) -> (PathBuf, FixtureRoot, W
     (config, root, writer)
 }
 
+#[tokio::test]
+#[ignore = "real HTTP and stdio readers on local storage; scripts/ci"]
+async fn tools_mcp_revisions_on_storage() {
+    const MODERN: &str = "2026-07-28";
+    const VERSIONS: [&str; 4] = [MODERN, "2025-11-25", "2025-06-18", "2025-03-26"];
+    let (config, root, _writer) = phrase_rows(true, true).await;
+    let reader = Reader::start_http(&config, &root).await;
+    let golden: Value =
+        serde_json::from_str(include_str!("../../../../fixtures/mcp/tools-list.json")).unwrap();
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion":MODERN,
+        "io.modelcontextprotocol/clientCapabilities":{},
+        "io.modelcontextprotocol/clientInfo":{"name":"fyrr-tests","version":"1"}
+    });
+    let server = json!({"name":"fyrr","version":env!("CARGO_PKG_VERSION")});
+    let http = async |version: &str, message: &Value, key| {
+        let mut request = reader
+            .client
+            .post(format!("{}/mcp", reader.base))
+            .bearer_auth(secret(key))
+            .header("Accept", "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", version);
+        if version == MODERN {
+            request = request.header("Mcp-Method", message["method"].as_str().unwrap());
+            if let Some(name) = message["params"]["name"].as_str() {
+                request = request.header("Mcp-Name", name);
+            }
+        }
+        let response = request.json(message).send().await.unwrap();
+        assert!(response.headers().get("Mcp-Session-Id").is_none());
+        let status = response.status().as_u16();
+        let cache = response.headers().get("cache-control").cloned();
+        let reply = response.json::<Value>().await.unwrap();
+        if status == 200 && version == MODERN {
+            assert_eq!(cache.unwrap(), "no-store");
+        }
+        (status, reply)
+    };
+    for version in VERSIONS {
+        let modern = version == MODERN;
+        let mut params = json!({});
+        let mut expected = golden.clone();
+        if modern {
+            params["_meta"] = meta.clone();
+            expected["resultType"] = json!("complete");
+            expected["ttlMs"] = json!(0);
+            expected["cacheScope"] = json!("private");
+            expected["_meta"] = json!({"io.modelcontextprotocol/serverInfo":server});
+        }
+        // The first HTTP request can list tools without a probe or handshake.
+        let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":params});
+        let (status, reply) = http(version, &list, READ_KEY).await;
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["result"], expected);
+        let mut stdio = Mcp::connect(
+            Command::new(crate::common::binary())
+                .arg("--config")
+                .arg(&config)
+                .args(["reader", "serve"]),
+            None,
+        );
+        if modern {
+            let discover =
+                json!({"jsonrpc":"2.0","id":2,"method":"server/discover","params":params});
+            stdio.send(discover.clone());
+            let info = stdio.read();
+            assert_eq!(
+                http(version, &discover, READ_KEY).await,
+                (200, info.clone())
+            );
+            assert_eq!(info["result"]["supportedVersions"], json!(VERSIONS));
+            assert_eq!(info["result"]["capabilities"]["tools"], json!({}));
+            for field in ["resultType", "ttlMs", "cacheScope", "_meta"] {
+                assert_eq!(info["result"][field], expected[field]);
+            }
+        } else {
+            stdio.initialize(version);
+        }
+        stdio.send(list.clone());
+        assert_eq!(stdio.read()["result"], expected);
+        params["name"] = json!("search");
+        params["arguments"] = json!({"query":"alpha","output":"metadata"});
+        let call = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":params});
+        stdio.send(call.clone());
+        let (status, response) = http(version, &call, READ_KEY).await;
+        assert_eq!(status, 200, "{response}");
+        for reply in [stdio.read(), response] {
+            let result = &reply["result"];
+            assert_eq!(
+                result.get("resultType"),
+                expected.get("resultType"),
+                "{reply}"
+            );
+            assert_eq!(result.get("_meta"), expected.get("_meta"));
+            assert!(!body(result.clone())["hits"].as_array().unwrap().is_empty());
+        }
+        if modern {
+            let bare = json!({"jsonrpc":"2.0","id":4,"method":"tools/list","params":{}});
+            stdio.send(bare.clone());
+            assert_eq!(stdio.read()["error"]["code"], -32602);
+            assert_eq!(http(version, &bare, READ_KEY).await.0, 400);
+            let (status, bad) = http("2025-11-25", &list, READ_KEY).await;
+            assert_eq!(status, 400);
+            assert_eq!(bad["error"]["code"], -32020);
+            let (status, denied) = http(version, &list, WRITE_KEY).await;
+            assert_eq!(status, 403);
+            assert!(denied.get("result").is_none());
+        }
+        stdio.finish(false);
+    }
+}
+
 async fn phrase_fixture(positions: bool) -> (FixtureRoot, Writer, Reader) {
     let (config, root, writer) = phrase_rows(positions, true).await;
     let reader = Reader::start_http(&config, &root).await;

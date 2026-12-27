@@ -312,12 +312,11 @@ pub(super) async fn execute(
     let result = outcome.and_then(|mut answer| {
         match &mut answer {
             Answer::Search(output) => {
-                let max = reader.namespace.config.reader.max_response_bytes;
                 // HTTP JSON is trimmed by `encode_json_response` in the reply arm.
                 let (max, sent) = match job.reply {
                     Reply::Json(_) => (None, crate::response_budget::Sent::Json),
-                    Reply::Mcp(_, _) => (max, crate::response_budget::Sent::Mcp),
-                    Reply::McpCompact(_, _) => (max, crate::response_budget::Sent::McpCompact),
+                    Reply::Mcp(_, _, max) => (max, crate::response_budget::Sent::Mcp),
+                    Reply::McpCompact(_, _, max) => (max, crate::response_budget::Sent::McpCompact),
                 };
                 fit_search(output, max, sent)?;
                 if !matches!(job.reply, Reply::Json(_)) {
@@ -377,7 +376,7 @@ pub(super) async fn execute(
             });
             deliver(&reader, timing, request, tx, bytes, claims, aggregate).await;
         }
-        Reply::Mcp(tx, id_bytes) => {
+        Reply::Mcp(tx, id_bytes, _) => {
             let structured = result.and_then(|answer| match answer {
                 Answer::Search(output) if reader.current.chatgpt_search => {
                     let signer = fyrr_storage::Hasher::new(&reader.namespace.config);
@@ -398,7 +397,7 @@ pub(super) async fn execute(
             });
             deliver(&reader, timing, request, tx, structured, claims, aggregate).await;
         }
-        Reply::McpCompact(tx, id_bytes) => {
+        Reply::McpCompact(tx, id_bytes, _) => {
             let formatted = result.and_then(|answer| match answer {
                 Answer::Search(output) => Ok(compact::format_search(&output)),
                 Answer::Aggregate(output, mut bytes) => {

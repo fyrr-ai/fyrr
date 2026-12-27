@@ -75,8 +75,10 @@ where
                 if duplicate {
                     // rmcp tracks requests by ID too; never let a duplicate overwrite
                     // an executing request's cancellation or response ownership.
-                    let mut result = mcp::format_error(self.mcp_format, Busy, None);
-                    result.result_type = None;
+                    let modern = request.request.get_meta().protocol_version()
+                        == Some(ProtocolVersion::V_2026_07_28);
+                    let result =
+                        mcp::wire_result(mcp::format_error(self.mcp_format, Busy, None), modern);
                     self.inner
                         .send(ServerJsonRpcMessage::Response(JsonRpcResponse {
                             jsonrpc: Default::default(),
