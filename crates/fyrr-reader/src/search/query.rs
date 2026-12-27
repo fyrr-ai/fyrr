@@ -150,11 +150,20 @@ impl PreparedReader {
         deadline: Option<Instant>,
     ) -> Result<SearchOutput> {
         args.validate().map_err(|_| InvalidArgument)?;
-        let (total, before, telemetry, _pin) = self.request_prologue(!args.is_listing()).await?;
+        let defer = !args.is_listing() && self.defer_document_keys();
+        let (total, before, telemetry, _pin) =
+            self.request_prologue(!args.is_listing() && !defer).await?;
         // An unknown included attribute is refused even when nothing matches.
         self.returned_columns(args.members.fields.as_ref())?;
         rerank::scored_column(self, args.members.rerank.as_ref())?;
         ranking::check(&self.manifest.settings.namespace.attributes, args)?;
+        // A pending grant selects no rows. Keep it pending only if no scoring
+        // term exists anywhere, so the normal validation and output checks run.
+        if defer && self.rows.complete().is_none() && !self.lexical_miss(args).await {
+            self.build_rows()
+                .await
+                .map_err(|_| AuthorizationUnavailable)?;
+        }
         let deadline = deadline.unwrap_or_else(|| {
             total
                 + std::time::Duration::from_millis(u64::from(

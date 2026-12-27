@@ -947,6 +947,8 @@ Both `hide` and `show` take either `--source SOURCE --root-id ID` or `--url URL`
 Use the IDs even before indexing, or after the URL changes. For a write API row,
 use source `_api` and the row ID. A URL must match exactly one published document.
 For `document_url_not_unique`, check the URL or use the IDs.
+If `writer serve` is busy and `hide` or `show` exits with 75 (`committer_busy`),
+retry the command.
 
 The commands return `changed` and the policy's `schema_version`. Repeating a
 change returns `false`. Keep the output of `list` private. It contains every

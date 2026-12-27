@@ -95,7 +95,7 @@ impl PreparedReader {
         self.current.granted = true;
         // An HTTP request has no rights before its subject is bound.
         if self.current.public {
-            self.public_admission().await?;
+            self.public_admission(rows).await?;
         } else if self.namespace.config.reader.http.is_some() && self.scope.principal().is_none() {
             return Err(AuthorizationUnavailable);
         }
@@ -159,7 +159,7 @@ impl PreparedReader {
         Ok(())
     }
 
-    async fn public_admission(&mut self) -> Result<()> {
+    async fn public_admission(&mut self, rows: bool) -> Result<()> {
         let admission = self
             .generation
             .public_rows
@@ -179,7 +179,12 @@ impl PreparedReader {
         // The generation-wide mask proves that every content row belongs to
         // the open API source. A withdrawal needs a mask keyed by policy too.
         if !self.policy.hidden_documents.is_empty() {
-            return self.build_rows().await;
+            self.rows = RowSelection::Pending;
+            return if rows {
+                self.build_rows().await
+            } else {
+                Ok(())
+            };
         }
         self.bind(admission);
         self.settle_once().await;
@@ -210,7 +215,7 @@ impl PreparedReader {
         self.build_rows().await
     }
 
-    async fn build_rows(&mut self) -> Result<()> {
+    pub(super) async fn build_rows(&mut self) -> Result<()> {
         let build_started = Instant::now();
         let (admission, built) = match self.admission_plan()? {
             AdmissionPlan::Cached(admission) => (admission, false),
@@ -401,9 +406,18 @@ impl PreparedReader {
         Ok(())
     }
 
+    /// A withdrawn document makes the mask read document keys. A lexical miss
+    /// can be proved from the index alone, before building that mask.
+    pub(super) fn defer_document_keys(&self) -> bool {
+        !self.policy.hidden_documents.is_empty() && !self.published().embedding().reader_live
+    }
+
     /// What stdio builds before it serves: its one subject is known then, so
     /// its walk is outside every request.
     pub(crate) async fn prepare_admission(&mut self) -> Result<()> {
+        if self.defer_document_keys() {
+            return self.grant();
+        }
         self.rebuild_admission().await?;
         self.route().await
     }
@@ -1185,7 +1199,7 @@ impl PreparedReader {
             return Err(AuthorizationUnavailable);
         }
         self.scope.resolve(principal.key.clone());
-        if rows {
+        if rows && !self.defer_document_keys() {
             self.rebuild_admission().await
         } else {
             self.grant()

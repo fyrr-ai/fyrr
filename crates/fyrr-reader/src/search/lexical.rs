@@ -157,6 +157,46 @@ async fn open_fts_segments(
 }
 
 impl PreparedReader {
+    /// A proof of absence only. Any uncertainty, unindexed fragment, other
+    /// ranking input or alternative spelling needs the full document mask.
+    pub(super) async fn lexical_miss(&self, args: &QueryRequest) -> bool {
+        let search = &args.search;
+        let Some(query) = search.query.as_deref() else {
+            return false;
+        };
+        if !matches!(self.rows, RowSelection::Pending)
+            || search.vector.is_some()
+            || search.vectors.is_some()
+            || search.vector_attribute.is_some()
+            || search.me.is_some()
+            || search.filter_tree().is_some()
+            || args.members.retrieval == Some(Retrieval::Vector)
+            || args.members.query_attributes.is_some()
+            || args.members.query_fuzziness.is_some()
+            || Self::fts_requires_sql_prefilter(
+                &self.dataset,
+                &self.generation.publication.indexes,
+                &TextMatch::default(),
+            )
+        {
+            return false;
+        }
+        let Ok(tokenizer) = self
+            .generation
+            .publication
+            .tokenizers
+            .get(&self.manifest.settings.namespace.analyzer)
+        else {
+            return false;
+        };
+        let Ok(terms) = crate::excerpt::query_terms(tokenizer.box_clone().as_mut(), query) else {
+            return false;
+        };
+        self.match_frequencies(TextMatch::TEXT, &terms)
+            .await
+            .is_some_and(|counts| counts.iter().all(|&count| count == 0))
+    }
+
     /// One batched lookup per local segment. A missing statistic only
     /// rules out reordering, never the query itself.
     pub(crate) async fn match_frequencies(

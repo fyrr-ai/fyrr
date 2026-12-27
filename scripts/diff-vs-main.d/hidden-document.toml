@@ -3,6 +3,7 @@ storage = ["local"]
 
 [fixture]
 documents = 2
+reader_live = false
 publish = true
 
 [[step]]
@@ -22,6 +23,15 @@ snapshot = false
 name = "commit"
 host = "commit"
 run = ["writer", "commit"]
+want = 0
+snapshot = false
+
+# A separate mirror keeps the matching search cold too.
+[[step]]
+name = "cold miss"
+bin = "reader"
+host = "commit"
+run = ["reader", "search", "absentterm"]
 want = 0
 snapshot = false
 
@@ -65,21 +75,37 @@ match = '^(hide|show) \| (request GET ok head\.json: 0 -> 2|request PUT ok head\
 why = "Each new command takes the lease and publishes one policy without touching the dataset."
 
 [[expect]]
-match = '^(sync a new revision|commit|search while hidden|repeat while hidden|search after show) \| request GET ok policy/(1-\{hex\}\.json: [13] -> 0|[23]-\{hex\}\.json: 0 -> [13])$'
+match = '^(sync a new revision|commit|cold miss|search while hidden|repeat while hidden|search after show) \| request GET ok policy/(1-\{hex\}\.json: [13] -> 0|[23]-\{hex\}\.json: 0 -> [13])$'
 why = "The same number of reads follows the head to the current policy generation."
 
 [[expect]]
-match = '^(search|repeat) while hidden \| report\[0\]: .*"root_id": "0.txt".*"root_id": "1.txt".* -> (?!.*"root_id": "0.txt").*"root_id": "1.txt".*"dense_candidates_fetched": 1, "lexical_candidates_fetched": 1,'
-why = "The new revision of 0.txt is absent from both candidate sets."
+match = '^(search|repeat) while hidden \| report\[0\]: .*"root_id": "0.txt".*"root_id": "1.txt".* -> (?!.*"root_id": "0.txt").*"root_id": "1.txt".*"lexical_candidates_fetched": 1,'
+why = "The new revision of 0.txt is absent from the lexical candidates."
 
 [[expect]]
 match = '^(?:search|repeat) while hidden \| messages\[[01]\]: "authorization_cache subjects=1 estimated_private_bytes=\d+ accounted_bytes=\d+ (capacity_subjects=\d+ capacity_bytes=\d+)" -> "authorization_cache subjects=1 estimated_private_bytes=\d+ accounted_bytes=\d+ \1"$'
 why = "The cached mask covers one fewer fragment."
 
 [[expect]]
-match = '^search while hidden \| request GET ok dataset\.lance/_indices/\{uuid\}/(bitmap_page_lookup\.lance: (9|10) -> (9|10)|page_lookup\.lance: [7-9] -> [7-9])$'
-why = "On the same main binary against itself, Lance read the two cold lookup files 10 vs 9 and 9 vs 7 times."
+match = '^search while hidden \| request GET ok dataset\.lance/_indices/\{uuid\}/(bitmap_page_lookup\.lance: (9|10) -> (9|10)|page_lookup\.lance: ([7-9]|10) -> ([7-9]|10))$'
+why = "Repeated main runs read the two cold lookup files 9 to 10 and 7 to 10 times."
 
 [[expect]]
-match = '^search while hidden \| requests by kind GET dataset\.lance: 3[4-7] -> 3[4-7]$'
+match = '^search while hidden \| requests by kind GET dataset\.lance: 3[4-8] -> 3[4-8]$'
 why = "Both main runs made 18 other dataset reads. The repeat and the search after show must match exactly."
+
+[[expect]]
+match = '^cold miss \| (messages: - -> \[\]|request GET ok dataset\.lance/(_deletions/0-9-\{hex\}\.arrow: 1 -> 0|_indices/\{uuid\}/(auxiliary|index)\.idx: 2 -> 0))$'
+why = "A term absent from all segments needs no row mask, deletion file or vector routing."
+
+[[expect]]
+match = '^(cold miss \| messages\[[01]\]|(search|repeat) while hidden \| messages\[1\]): "authorization_cache subjects=1 estimated_private_bytes=\d+ accounted_bytes=\d+ capacity_subjects=\d+ capacity_bytes=\d+" -> -$'
+why = "The miss caches no admission. The lexical hits cache a mask without vector partition maps."
+
+[[expect]]
+match = '^cold miss \| request GET ok dataset\.lance/_indices/\{uuid\}/(bitmap_page_lookup\.lance: (9|10) -> [89]|page_lookup\.lance: ([7-9]|10) -> ([7-9]|10))$'
+why = "Cold lookup counts vary. The miss does not need the grant's source bitmap."
+
+[[expect]]
+match = '^cold miss \| requests by kind GET dataset\.lance: 3[2-6] -> (2[6-9]|30)$'
+why = "The miss saves five fixed reads and one bitmap lookup. Neither side reads a data file."
