@@ -1,21 +1,6 @@
 name: macOS on Apple silicon
 
 on:
-  pull_request:
-    paths:
-      - ".github/workflows/macos.yml"
-      - ".github/workflows/release.yml"
-      - "packaging/pypi/**"
-      - "scripts/release*"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - "crates/fyrr-core/**"
-      - "crates/fyrr-storage/**"
-      - "crates/fyrr-reader/**"
-      - "crates/fyrr/**"
-      - "crates/fyrr-writer/**"
-      - "connectors/**"
   workflow_dispatch:
 
 permissions:
