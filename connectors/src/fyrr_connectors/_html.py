@@ -157,7 +157,7 @@ _ROWS = _ROW_GROUPS | {"tr"}
 _P_PARENTS = (_CLOSES_P | _EMBEDDED | _ROW_GROUPS | {"summary", "body", "html"}) - _VOID - {"p"}
 # Each optional end tag can be implied by a sibling start or a parent end.
 _OPTIONAL = {
-    "p": (_CLOSES_P, _P_PARENTS),
+    "p": (_CLOSES_P | _ROW_GROUPS, _P_PARENTS),
     "li": ({"li"}, {"ul", "ol", "menu"}),
     **dict.fromkeys(("dt", "dd"), ({"dt", "dd"}, {"dl"})),
     "option": ({"option", "optgroup"}, {"select", "datalist", "optgroup"}),
