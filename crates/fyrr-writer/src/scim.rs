@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher as StdHasher};
 use std::rc::Rc;
+use tokio::time::Instant;
 
 pub(crate) const USER_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
 pub(crate) const GROUP_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:Group";
@@ -1165,7 +1166,7 @@ impl std::fmt::Debug for Mutation {
         f.write_str("Mutation(<redacted>)")
     }
 }
-/// How long a SCIM change may take to read what is published and write what
+/// How long a SCIM change may take to acquire the lease, read and write what
 /// it publishes, all but the head write. That write is not under it: once
 /// sent it is awaited, as a directory pull's is, since storage may take it
 /// after the response is lost.
@@ -1194,10 +1195,14 @@ struct Change {
     value: Option<Value>,
 }
 pub(crate) async fn mutate(config: &Config, mut request: Mutation) -> Result<(u16, Value)> {
-    let held = crate::lease::Held::acquire_unscanned(config).await?;
-    let built = tokio::time::timeout(DEADLINE, build(config, &mut request, held.lease()))
-        .await
-        .unwrap_or_else(|_| Err(ScimError::new(503, "temporarilyUnavailable")));
+    let deadline = Instant::now() + DEADLINE;
+    let held = crate::lease::Held::wait_unscanned(config, deadline).await?;
+    let build = build(config, &mut request, held.lease());
+    let built = match tokio::time::timeout_at(deadline, build).await {
+        // Synchronous work can finish without yielding to the timer.
+        Ok(result) if Instant::now() < deadline => result,
+        _ => Err(ScimError::new(503, "temporarilyUnavailable")),
+    };
     let Change {
         head,
         before,
@@ -2387,6 +2392,46 @@ mod tests {
         };
         changed_value(apply_mutation(&mut bounded, &patch_trim, 10_000, None));
         assert!(bounded.replays.len() <= MAX_REPLAYS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scim_waits_in_memory_for_the_local_holder_until_its_deadline() {
+        use crate::lease::{Held, tests};
+
+        let (config, root) = tests::created("scim-wait").await;
+        let held = Held::acquire_unscanned(&config).await.unwrap();
+        // Any probe of storage while the local holder works would fail.
+        let head = root.join("namespaces/scim-wait/head.json");
+        let hidden = root.join("held");
+        std::fs::rename(&head, &hidden).unwrap();
+        let change = || mutate(&config, post_user(json!({}), None));
+        let began = Instant::now();
+        let restore = async {
+            // Restore the head before the holder renews at 20 seconds.
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            std::fs::rename(hidden, head).unwrap();
+        };
+        let (first, next, ()) = tokio::join!(change(), change(), restore);
+        assert_eq!(began.elapsed(), std::time::Duration::from_secs(30));
+        for error in [first.unwrap_err(), next.unwrap_err()] {
+            assert_eq!(
+                (error.status, error.code, error.retryable),
+                (503, Some("committer_busy"), true)
+            );
+        }
+        held.release().await.unwrap();
+
+        // A conditional acquisition already sent must finish. If its answer
+        // is late, return the lease without starting the change.
+        let error = tests::answered_late(DEADLINE, change()).await.unwrap_err();
+        assert_eq!((error.status, error.code), (503, Some("committer_busy")));
+        Held::acquire_unscanned(&config)
+            .await
+            .unwrap()
+            .release()
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

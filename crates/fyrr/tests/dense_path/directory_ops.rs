@@ -601,9 +601,46 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
     let renamed = patch(
         json!([{"op":"replace","value":{"id":parent["id"],(format!("{GROUP}:displayName")):"Team"}}]),
     );
-    parent = service
-        .request(Method::PATCH, &group_path, renamed, None, 200)
+    // Two changes arrive while a different process holds the lease. Only
+    // the first can still match the group's version when its turn comes.
+    let lease = super::write_service::held_lease(&commit).await;
+    let rename = || {
+        service
+            .client
+            .patch(format!("{}{group_path}", service.endpoint))
+            .bearer_auth(SCIM_TOKEN)
+            .header("If-Match", version(&parent))
+            .json(&renamed)
+            .send()
+    };
+    let busy = || {
+        std::fs::read_to_string(root.join("service.stderr"))
+            .unwrap()
+            .matches("writer_busy holder=")
+            .count()
+    };
+    let before = busy();
+    let release = async {
+        wait_until_async(
+            "SCIM found the lease busy",
+            Duration::from_secs(10),
+            Duration::from_millis(20),
+            async || (busy() > before).then_some(()).ok_or(()),
+        )
         .await;
+        lease.release().await.unwrap();
+    };
+    let (a, b, ()) = tokio::join!(rename(), rename(), release);
+    let mut replies = [a.unwrap(), b.unwrap()];
+    replies.sort_by_key(|r| r.status());
+    assert_eq!(replies.each_ref().map(|r| r.status().as_u16()), [200, 412]);
+    let [accepted, stale] = replies;
+    assert_eq!(
+        stale.json::<Value>().await.unwrap()["scimType"],
+        "invalidVers"
+    );
+    parent = accepted.json().await.unwrap();
+    assert_eq!(parent["displayName"], "Team");
     assert_eq!(parent["members"].as_array().unwrap().len(), 2);
     let mut projected = parent.clone();
     projected.as_object_mut().unwrap().remove("members");

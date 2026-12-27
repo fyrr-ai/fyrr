@@ -352,6 +352,7 @@ impl Model for LeaseModel {
                     h.ttl,
                     precondition_is_certain,
                     &format!("{NAMESPACE}:w{writer}"),
+                    None,
                 )
                 .await;
                 h.clear_fault();
@@ -415,6 +416,7 @@ impl Model for LeaseModel {
                     h.ttl,
                     precondition_is_certain,
                     &tag_a,
+                    None,
                 );
                 let fut_b = async {
                     // Wait until A reaches its conditional PUT (if head is free),
@@ -429,6 +431,7 @@ impl Model for LeaseModel {
                         h.ttl,
                         precondition_is_certain,
                         &tag_b,
+                        None,
                     )
                     .await;
                     resume.notify_one();
@@ -773,6 +776,7 @@ impl Model for LeaseModel {
             h.ttl,
             !h.s3_mode,
             &format!("{NAMESPACE}:healer"),
+            None,
         )
         .await
         .map_err(|e| {

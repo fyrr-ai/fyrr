@@ -12,11 +12,12 @@ use fyrr_core::{Contract, SchemaVersion, write_contract};
 use fyrr_storage::{StorageError, delete_if_match, namespace_store};
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, UpdateVersion};
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 pub(crate) use step::within_step;
 // The time of the last renewal is the runtime's, which a test can pause.
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tokio::time::Instant;
 
 /// Stop between renewals, never by cancelling a conditional write whose
@@ -309,10 +310,44 @@ async fn free_head(
     free_head_on(store, root.join("head.json"), &config.namespace.name).await
 }
 
+/// SCIM waits in order. Only the first waiter can ask storage, and it
+/// sleeps through a local publication until the holder drops its sender.
+/// The stored lease still decides every acquisition, including takeovers.
+#[derive(Default)]
+struct Local {
+    queue: Mutex<()>,
+    holder: std::sync::Mutex<Option<watch::Receiver<()>>>,
+}
+
+impl Local {
+    fn for_namespace(config: &Config) -> Arc<Self> {
+        static ACTIVE: std::sync::Mutex<BTreeMap<String, Weak<Local>>> =
+            std::sync::Mutex::new(BTreeMap::new());
+        let key = fyrr_storage::dataset_uri(config);
+        let mut active = ACTIVE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(local) = active.get(&key).and_then(Weak::upgrade) {
+            return local;
+        }
+        active.retain(|_, local| local.strong_count() > 0);
+        let local = Arc::new(Self::default());
+        active.insert(key, Arc::downgrade(&local));
+        local
+    }
+
+    fn holder(&self) -> std::sync::MutexGuard<'_, Option<watch::Receiver<()>>> {
+        self.holder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// A lease that is renewed until it is released.
 pub(crate) struct Held {
     lease: Arc<LeaseGuard>,
     keepalive: Renewal,
+    _local: (Arc<Local>, watch::Sender<()>),
 }
 impl Held {
     /// The lease of a caller that publishes content: it also lets the
@@ -328,8 +363,49 @@ impl Held {
     /// Acquire without starting a scan of the served content.
     pub(crate) async fn acquire_unscanned(config: &Config) -> Result<Self> {
         let lease = LeaseGuard::acquire(config).await?;
+        Ok(Self::start(lease, Local::for_namespace(config)))
+    }
+
+    fn start(lease: Arc<LeaseGuard>, local: Arc<Local>) -> Self {
         let keepalive = lease.keepalive();
-        Ok(Self { lease, keepalive })
+        let (sender, receiver) = watch::channel(());
+        *local.holder() = Some(receiver);
+        Self {
+            lease,
+            keepalive,
+            _local: (local, sender),
+        }
+    }
+
+    /// Wait only for contention. Never cancel a conditional acquisition:
+    /// if it answers late we must still release the lease it took.
+    pub(crate) async fn wait_unscanned(config: &Config, deadline: Instant) -> Result<Self> {
+        let local = Local::for_namespace(config);
+        let _turn = tokio::time::timeout_at(deadline, local.queue.lock())
+            .await
+            .map_err(|_| WriterError::CommitterBusy)?;
+        loop {
+            let holder = local.holder().clone();
+            if let Some(mut holder) = holder {
+                let _ = tokio::time::timeout_at(deadline, holder.changed())
+                    .await
+                    .map_err(|_| WriterError::CommitterBusy)?;
+            }
+            if Instant::now() >= deadline {
+                return Err(WriterError::CommitterBusy);
+            }
+            match LeaseGuard::acquire_before(config, Some(deadline)).await {
+                Err(WriterError::CommitterBusy) => {
+                    let retry = Instant::now() + crate::commit::direct::RETRY;
+                    tokio::time::sleep_until(retry.min(deadline)).await;
+                }
+                Ok(lease) if Instant::now() >= deadline => {
+                    let _ = lease.release().await;
+                    return Err(WriterError::CommitterBusy);
+                }
+                result => return result.map(|lease| Self::start(lease, local.clone())),
+            }
+        }
     }
 
     pub(crate) fn lease(&self) -> &LeaseGuard {
@@ -438,8 +514,18 @@ impl LeaseGuard {
         ttl: Duration,
         precondition_is_certain: bool,
         holder_tag: &str,
+        deadline: Option<Instant>,
     ) -> Result<Arc<Self>> {
-        let (store, path, expected, mut head) = free_head_on(store, path, namespace).await?;
+        let read = free_head_on(store, path, namespace);
+        let (store, path, expected, mut head) = match deadline {
+            Some(end) => tokio::time::timeout_at(end, read)
+                .await
+                .map_err(|_| WriterError::CommitterBusy)??,
+            None => read.await?,
+        };
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(WriterError::CommitterBusy);
+        }
         let now = fyrr_core::clock::now();
         let lease = new_lease(
             head.lease.as_ref(),
@@ -471,6 +557,10 @@ impl LeaseGuard {
     }
 
     pub async fn acquire(config: &Config) -> Result<Arc<Self>> {
+        Self::acquire_before(config, None).await
+    }
+
+    async fn acquire_before(config: &Config, deadline: Option<Instant>) -> Result<Arc<Self>> {
         // Before the lease is taken: a failure after it would leave it held.
         let observed = fyrr_storage::observed_durability(config)?;
         let (store, root) = namespace_store(config)?;
@@ -488,6 +578,7 @@ impl LeaseGuard {
             ttl,
             precondition_is_certain,
             &holder_tag,
+            deadline,
         )
         .await?;
         // Another process may have held the lease since this one wrote, and

@@ -13,7 +13,7 @@ use tokio::time::Instant;
 
 /// How long the writes to a namespace wait before they are tried again when
 /// their publication failed or another holds the lease.
-const RETRY: Duration = Duration::from_millis(500);
+pub(crate) const RETRY: Duration = Duration::from_millis(500);
 /// How long a process publishes to a namespace with no gap of [`GAP`], and
 /// holds its lease for writes that the committer does not come to.
 pub(crate) const TURN: Duration = Duration::from_secs(10);

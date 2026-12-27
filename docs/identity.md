@@ -412,9 +412,11 @@ group read. Other projections are not supported.
 | The same | The namespace is read-only, or a newer fyrr release has written it | [Make it writable](http-api.md#freezing-a-namespace), or upgrade the writer |
 | `500` | The change may or may not be published. The log says `event=scim_failed status=500 code=outcome_unknown` | Read the resource before you repeat the change |
 
-A change has 30 seconds to read and write what it publishes. After that it answers `503` and
-publishes nothing. Once the last write has started, which makes the change visible, the
-answer waits for storage, however long that takes.
+A change has 30 seconds to read and write what it publishes. With v0.3.0, that time
+includes waiting for a busy namespace. The writer then checks `If-Match` and applies
+the change to the latest published users and groups. If time runs out, it answers
+`503` and publishes nothing. Once the final write starts, the answer waits for
+storage, however long that takes.
 
 ##### Provision from Microsoft Entra ID or Okta
 
