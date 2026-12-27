@@ -161,7 +161,16 @@ pub struct ListFiltersOutput {
     pub attributes: std::collections::BTreeMap<String, FilterValues>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub attributes_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sources: Option<SourceReads>,
     pub metadata: ResponseMetadata,
+}
+
+/// The last completed content read by visible source ID. A missing time is unknown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SourceReads {
+    pub last_read_at: std::collections::BTreeMap<String, Option<McpTime>>,
+    pub note: String,
 }
 
 /// Values the caller may read, or `too_many` beyond 64.

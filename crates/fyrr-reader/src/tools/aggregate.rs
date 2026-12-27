@@ -585,7 +585,7 @@ impl PreparedReader {
         };
         let mut groups = Groups::new(&group_by, &measures, &mut bytes);
         let metadata = self
-            .scan_documents(args.filter.as_ref(), &columns, |batch, rows| {
+            .scan_documents(args.filter.as_ref(), &columns, None, |batch, rows| {
                 groups.add(batch, rows)
             })
             .await?;

@@ -235,6 +235,15 @@ pub(crate) fn format_list_filters(output: &ListFiltersOutput) -> String {
     if output.attributes_truncated {
         lines.push("more attribute keys omitted".into());
     }
+    if let Some(sources) = &output.sources {
+        lines.push(format!("committed_at: {}", output.metadata.committed_at));
+        lines.push("last_read_at:".into());
+        for (id, at) in &sources.last_read_at {
+            let time = at.map_or_else(|| "unknown".into(), |at| at.to_string());
+            lines.push(format!("  {id}: {time}"));
+        }
+        lines.push(sources.note.clone());
+    }
     append_metadata_notices(&output.metadata, &mut lines);
     lines.join("\n")
 }
@@ -488,6 +497,7 @@ mod tests {
             },
             attributes: Default::default(),
             attributes_truncated: false,
+            sources: None,
             authors: FilterValues {
                 status: FilterStatus::Values,
                 values: Vec::new(),

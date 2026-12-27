@@ -115,6 +115,52 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
     let (config, root, text) = fixture();
     let mut client = Mcp::open(&config);
     let counts = body(client.call("list_filters", json!({})));
+    assert!(counts.get("sources").is_none());
+    assert!(
+        counts["metadata"]["telemetry"]["stage_s3_requests"]
+            .get("source_reads")
+            .is_none()
+    );
+    let sources = || json!({"include_sources":true});
+    let fresh = body(client.call("list_filters", sources()));
+    let reported = || {
+        let status = super::hosts::command(&config, &["writer", "status", "--sources"]);
+        let at = &status["sources"]["allowed"]["last_read_at"];
+        fyrr_core::mcp::McpTime(serde_json::from_value(at.clone()).unwrap()).to_string()
+    };
+    let first = reported();
+    assert_eq!(fresh["sources"]["last_read_at"], json!({"allowed":first}));
+    assert_eq!(
+        fresh["metadata"]["telemetry"]["stage_s3_requests"]["source_reads"],
+        1
+    );
+    assert_eq!(
+        fresh["metadata"]["committed_at"],
+        counts["metadata"]["committed_at"]
+    );
+    // Another completed read advances the cursor without a publication.
+    fyrr_core::clock::advance(std::time::Duration::from_secs(5)).unwrap();
+    super::hosts::worker_sync(&config, &["allowed", "--kind", "content"]);
+    let next = body(client.call("list_filters", sources()));
+    let second = reported();
+    assert_ne!(first, second);
+    assert_eq!(next["sources"]["last_read_at"], json!({"allowed":second}));
+    assert_eq!(
+        next["metadata"]["publication_id"],
+        fresh["metadata"]["publication_id"]
+    );
+    // A missing or malformed cursor cannot supply a read time.
+    let cursor = super::write_service::storage(&config).join("cursors/allowed-content.json");
+    let saved = std::fs::read(&cursor).unwrap();
+    let moved = cursor.with_extension("saved");
+    std::fs::rename(&cursor, &moved).unwrap();
+    let missing = body(client.call("list_filters", sources()));
+    assert_eq!(missing["sources"]["last_read_at"], json!({"allowed":null}));
+    std::fs::rename(&moved, &cursor).unwrap();
+    std::fs::write(&cursor, b"{}").unwrap();
+    let damaged = body(client.call("list_filters", sources()));
+    assert_eq!(damaged["sources"]["last_read_at"], json!({"allowed":null}));
+    std::fs::write(&cursor, saved).unwrap();
     assert_eq!(
         counts["projects"]["values"],
         json!([{"value":"public-project","count":8}])
@@ -584,7 +630,10 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
     );
     assert!(fetch_txt.contains("test://shared"), "{fetch_txt}");
     assert!(fetch_txt.starts_with("# r0"), "{fetch_txt}");
-    let filters_txt = compact_text_of(compact.call("list_filters", json!({})), false);
+    let filters_txt = compact_text_of(compact.call("list_filters", sources()), false);
+    assert!(filters_txt.contains("not connected or not allowed"));
+    assert!(filters_txt.contains("allowed: "));
+    assert!(filters_txt.contains("committed_at: "));
     assert!(
         filters_txt.contains("projects: public-project (8)"),
         "{filters_txt}"
@@ -1353,6 +1402,19 @@ async fn tools_mcp_revisions_on_storage() {
             assert_eq!(result.get("_meta"), expected.get("_meta"));
             assert!(!body(result.clone())["hits"].as_array().unwrap().is_empty());
         }
+        // Direct writes have no connector read time.
+        params["name"] = json!("list_filters");
+        params["arguments"] = json!({"include_sources":true});
+        let sources = json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":params});
+        stdio.send(sources.clone());
+        let (status, response) = http(version, &sources, READ_KEY).await;
+        assert_eq!(status, 200);
+        for reply in [stdio.read(), response] {
+            let output = body(reply["result"].clone());
+            let times = output["sources"]["last_read_at"].as_object().unwrap();
+            assert_eq!(times, json!({"_api":null}).as_object().unwrap());
+            assert!(output["metadata"]["committed_at"].is_string());
+        }
         if modern {
             let bare = json!({"jsonrpc":"2.0","id":4,"method":"tools/list","params":{}});
             stdio.send(bare.clone());
@@ -2084,7 +2146,30 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
         }
     }
     for (name, holds) in reads {
-        let listed = body(reader.call(&key(name), 2, "list_filters", json!({})).await);
+        let listed = body(
+            reader
+                .call(
+                    &key(name),
+                    2,
+                    "list_filters",
+                    json!({"include_sources":true}),
+                )
+                .await,
+        );
+        let times = listed["sources"]["last_read_at"].as_object().unwrap();
+        let expected = match name {
+            "ten" => vec!["allowed", "fixed"],
+            "none" => vec![],
+            _ => vec!["allowed"],
+        };
+        assert_eq!(times.keys().collect::<Vec<_>>(), expected);
+        assert!(times.values().all(Value::is_string));
+        assert!(
+            listed["sources"]["note"]
+                .as_str()
+                .unwrap()
+                .contains("not connected or not allowed")
+        );
         let web = (0..=100).filter(|n| holds(*n) && n % 5 != 0).count();
         let expected = if web == 0 {
             json!([])
@@ -2273,6 +2358,7 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
     let mut client = Mcp::open(&config);
     let mut ask = |name: &str| -> Option<usize> {
         let response = match name {
+            "list_filters" => client.call(name, json!({"include_sources":true})),
             "aggregate" => client.call(name, json!({"aggregations": count})),
             "listing" => client.call(
                 "search",
@@ -2289,12 +2375,19 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
         }
         let answer = body(response);
         Some(match name {
+            "list_filters" => answer["sources"]["last_read_at"].as_object().unwrap().len(),
             "aggregate" => {
                 usize::try_from(answer["groups"][0]["values"][0].as_u64().unwrap()).unwrap()
             }
             _ => answer["hits"].as_array().unwrap().len(),
         })
     };
+    assert_eq!(ask("list_filters"), Some(2));
+    // Withdrawing the only document removes the whole source from the reply.
+    change_document(&config, "hide", "fixed", "one.txt");
+    assert_eq!(ask("list_filters"), Some(1));
+    change_document(&config, "show", "fixed", "one.txt");
+    assert_eq!(ask("list_filters"), Some(2));
     assert_eq!(ask("aggregate"), Some(11));
     assert_eq!(ask("listing"), Some(11));
     assert_eq!(ask("search"), Some(11));
@@ -2322,6 +2415,7 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
     assert_eq!(ask("search"), Some(1));
     assert_eq!(ask("listing"), Some(1));
     assert_eq!(ask("aggregate"), Some(1));
+    assert_eq!(ask("list_filters"), Some(1));
     drop(client);
 
     let second = json!({"order_by": by_key, "offset": 40, "limit": 40, "deadline_ms": 120_000});
@@ -2332,6 +2426,17 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
         "authorization_unavailable",
     );
     assert!(!armed.load(Ordering::SeqCst), "the listing read no row");
+    let after = body(
+        reader
+            .call(
+                &key("all"),
+                7,
+                "list_filters",
+                json!({"include_sources":true}),
+            )
+            .await,
+    );
+    assert_eq!(after["sources"]["last_read_at"], json!({}));
     // The next page is read under the new rights, as is a page read again.
     for offset in [0, 40, 80] {
         let mut page = second.clone();

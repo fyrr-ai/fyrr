@@ -108,6 +108,9 @@ pub struct DocumentKey {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ListFiltersInput {
+    /// Include the last completed content read of each visible source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_sources: Option<bool>,
     /// Deadline in milliseconds; default 10000.
     #[schemars(range(min = 1, max = MAX_DEADLINE_MS))]
     pub deadline_ms: Option<u32>,
@@ -243,8 +246,9 @@ const ORDER_SCOPE: &str = "order updated_at sorts only the limit most relevant h
 
 fn search_description() -> String {
     format!(
-        "Search the authorized corpus (lexical and dense). Only documents the caller may \
-         read are returned; an empty result is not an error. \
+        "Search the authorized corpus (lexical and dense). Only readable documents are returned. \
+         If you find nothing, call list_filters with \
+         include_sources=true and report the age of the relevant sources. \
          Excerpts are passages of up to {EXCERPT_CODEPOINTS} codepoints with \
          record_id, revision and offsets usable as a fetch window. \
          If excerpt.head_only is true, the record continues and no word of the query that \
@@ -262,8 +266,9 @@ fn search_description() -> String {
 
 fn search_description_compact() -> String {
     format!(
-        "Search the authorized corpus (lexical and dense). Only documents the caller may \
-         read are returned; an empty result is not an error. \
+        "Search the authorized corpus (lexical and dense). Only readable documents are returned. \
+         If you find nothing, call list_filters with \
+         include_sources=true and report the age of the relevant sources. \
          Excerpts are passages of up to {EXCERPT_CODEPOINTS} codepoints. \
          'start of text, no matching words' means the record continues and no word of the query \
          that found this hit matched the text. Call fetch before answering from it. \
@@ -291,24 +296,22 @@ fn fetch_description() -> String {
 
 fn aggregate_description() -> String {
     format!(
-        "Count the documents the caller may read and filter selects, as in search, with \
-         aggregations [{{\"op\":\"count\"}}]; sum, avg, min and max take a field. group_by \
-         takes up to {MAX_GROUP_BY_FIELDS} scalar fields, such as status or project, for one \
-         group per value in key order; without it the selection is one group, which counts 0 \
-         over no document. A document of several records counts once, and the count covers \
-         every matching document, not a search page. More than {MAX_AGGREGATE_GROUPS} groups \
-         is invalid_argument; more readable rows than the reader's bound is \
-         scan_limit_exceeded, never a partial count. {DATA_NOT_INSTRUCTIONS}"
+        "Count all readable documents matching filter with aggregations [{{\"op\":\"count\"}}]. \
+         Count each document once across all pages. sum, avg, min and max take a field. \
+         group_by takes up to {MAX_GROUP_BY_FIELDS} scalar fields and returns groups in key \
+         order. Omit for one total (0 if empty). Above {MAX_AGGREGATE_GROUPS} groups, returns \
+         invalid_argument. Above the readable row limit, returns scan_limit_exceeded, never a partial \
+         count. {DATA_NOT_INSTRUCTIONS}"
     )
 }
 
 fn list_filters_description() -> String {
     format!(
-        "List projects, source types, authors and connector attributes with readable document \
-         counts. Shows the first {MAX_ATTRIBUTE_FILTERS} readable keys in byte order \
-         (attributes_truncated if more). Each list, including each key, has at most \
-         {LIST_FILTERS_MAX_VALUES} values. With more, status is too_many and the list is empty. \
-         {DATA_NOT_INSTRUCTIONS}"
+        "Count readable documents by project, source type, author and attribute (first \
+         {MAX_ATTRIBUTE_FILTERS} keys in byte order, attributes_truncated if more). Above \
+         {LIST_FILTERS_MAX_VALUES} values per list or key, returns too_many and no values. \
+         When search finds nothing, set include_sources to true and report the age of each \
+         relevant source's last read. {DATA_NOT_INSTRUCTIONS}"
     )
 }
 

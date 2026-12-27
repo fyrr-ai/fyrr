@@ -687,3 +687,7 @@ snapshot = false
 [[expect]]
 match = '^(commit \| request GET ok dataset\.lance/data/\{hex\}\.lance: 26 -> 25|commit \| requests by kind GET dataset\.lance: 102 -> 101)$'
 why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
+
+[[expect]]
+match = '^A tools/list first \| answer\.result\.tools: .* -> .*"include_sources": .*"last_read_at": .*'
+why = "The catalog adds opt-in source read times to list_filters. The MCP golden checks the complete tool definitions."

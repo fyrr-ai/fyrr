@@ -22,6 +22,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 - [Compare alternatives](docs/alternatives.md) covers permissions, hosting, prices and a side-by-side trial.
 - [Open WebUI](docs/team-chat.md) adds browser chat to the team server with a shared key or each person's Keycloak login.
+- [MCP `list_filters`](docs/mcp-tools.md#source-freshness-needs-v030) with `include_sources` shows when fyrr last read each source you can search and when it published the index (needs v0.3.0).
 - The reader accepts [MCP `2026-07-28`](docs/mcp-tools.md#transport) over HTTP and stdio without a handshake (needs v0.3.0).
 - [Test your own questions](docs/team-server.md#test-your-own-questions) on the team server to check search rankings and verify that a second person cannot find or fetch a restricted page.
 - The writer can index local files on Apple silicon Macs. See [worker limits on macOS](docs/security.md#worker-limits-on-apple-silicon-needs-v030) (needs v0.3.0).

@@ -439,7 +439,10 @@ async fn filters(
 ) -> serde_json::Value {
     let reply = cache_test_enqueue(
         service,
-        ToolCall::ListFilters(fyrr_core::mcp::ListFiltersInput { deadline_ms: None }),
+        ToolCall::ListFilters(fyrr_core::mcp::ListFiltersInput {
+            include_sources: None,
+            deadline_ms: None,
+        }),
         subject.clone(),
     )
     .await

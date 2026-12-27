@@ -4,6 +4,7 @@ use crate::{Result, WriterError};
 use fyrr_core::config::Config;
 use fyrr_core::connector::{CursorState, SyncKind};
 use fyrr_core::parse_contract;
+pub(crate) use fyrr_storage::cursor_path;
 use fyrr_storage::namespace_store;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, UpdateVersion, path::Path};
 use std::sync::Arc;
@@ -48,11 +49,6 @@ pub struct CursorLease {
     held: Mutex<HeldCursor>,
     ttl: Duration,
     observed: fyrr_storage::ObservedDurability,
-}
-pub(crate) fn cursor_path(root: &Path, source: &str, kind: SyncKind) -> Path {
-    root.clone()
-        .join("cursors")
-        .join(format!("{source}-{}.json", kind.as_str()))
 }
 
 /// The lease of no worker, whose generation the next one follows.

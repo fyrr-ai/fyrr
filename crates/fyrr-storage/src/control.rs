@@ -4,10 +4,18 @@
 use super::StorageError;
 use super::stores::{namespace_store, unopened_store};
 use fyrr_core::config::Config;
+use fyrr_core::connector::SyncKind;
 use fyrr_core::{Contract, parse_contract};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 #[cfg(feature = "writer-support")]
 use std::sync::Arc;
+
+/// The cursor a worker updates after reading a source.
+pub fn cursor_path(root: &Path, source: &str, kind: SyncKind) -> Path {
+    root.clone()
+        .join("cursors")
+        .join(format!("{source}-{}.json", kind.as_str()))
+}
 
 pub async fn read_contract<T: Contract>(
     store: &dyn ObjectStore,

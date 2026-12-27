@@ -132,6 +132,11 @@ http = { method = "POST", path = "/mcp", want = 200, headers = { Authorization =
 snapshot = false
 
 [[step]]
+name = "check source freshness"
+http = { method = "POST", path = "/mcp", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY", Accept = "application/json, text/event-stream" }, body = { jsonrpc = "2.0", id = 1, method = "tools/call", params = { name = "list_filters", arguments = { include_sources = true } } } }
+snapshot = false
+
+[[step]]
 name = "stop reader 2"
 stop = "reader"
 snapshot = false
@@ -196,3 +201,23 @@ why = "Each readable document contributes its label once, including the two-reco
 [[expect]]
 match = '^list readable filters \| answer\.result\.content: .* -> .*attributes.*test\.label.*$'
 why = "The text block repeats structuredContent, including the new counts and per-run timings."
+
+[[expect]]
+match = '^check source freshness \| answer\.result\.(?:content: .*invalid_argument.* -> .*last_read_at.*|isError: true -> false|structuredContent\.(?:code|message|retryable): .* -> -)$'
+why = "The new list_filters argument succeeds where main rejects it."
+
+[[expect]]
+match = '^check source freshness \| answer\.result\.structuredContent\.(?:attributes\.test\.label|authors|projects|source_types|metadata)\..*: - -> .+$'
+why = "The successful call includes the same counts and publication metadata as list readable filters, plus telemetry for reading the cursor."
+
+[[expect]]
+match = '^check source freshness \| answer\.result\.structuredContent\.sources\.(?:last_read_at\.incremental: - -> "\{time\}"|note: - -> "Not listed can mean not connected or not allowed\. Empty sources are also omitted\.")$'
+why = "Only incremental has readable documents. The reply dates its content read and explains omissions."
+
+[[expect]]
+match = '^check source freshness \| (?:request GET not_modified|requests by kind GET) head\.json: 1 -> 4$'
+why = "A successful call performs the same head checks as list readable filters. The invalid argument on main stops after the first check."
+
+[[expect]]
+match = '^check source freshness \| (?:request GET ok cursors/incremental-content\.json|requests by kind GET cursors): 0 -> 1$'
+why = "Opting in reads the one visible source's content cursor once."

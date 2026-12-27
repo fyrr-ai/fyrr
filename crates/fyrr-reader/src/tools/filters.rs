@@ -933,6 +933,54 @@ impl PreparedReader {
         )
         .await
     }
+    /// Read mutable cursors only after the permission-filtered scan, before
+    /// the final grant check. A read can be newer than the pinned publication.
+    async fn source_reads(&self, sources: &mut SourceReads) -> Result<()> {
+        use fyrr_core::connector::{API_SOURCE_ID, CursorState, SyncKind};
+        use fyrr_storage::{StorageError, cursor_path, read_optional_contract};
+
+        let kind = SyncKind::Content;
+        for (id, at) in &mut sources.last_read_at {
+            if id == API_SOURCE_ID {
+                continue;
+            }
+            let path = cursor_path(&self.namespace.control_root, id, kind);
+            let cursor =
+                match read_optional_contract::<CursorState>(self.control_store.as_ref(), &path)
+                    .await
+                {
+                    Ok(Some(cursor)) => cursor,
+                    Ok(None)
+                    | Err(StorageError::PublicationInvalid | StorageError::NamespaceLayoutOld) => {
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+            if cursor.namespace != self.manifest.namespace
+                || cursor.source_id != *id
+                || cursor.kind != kind
+                || cursor.updated_at <= chrono::DateTime::UNIX_EPOCH
+            {
+                continue;
+            }
+            // A restored cursor behind the published chain cannot date its last read.
+            if let Some(end) = self
+                .manifest
+                .chains
+                .get(id)
+                .and_then(|kinds| kinds.get(&kind))
+                && cursor
+                    .last
+                    .as_ref()
+                    .is_none_or(|last| last.sequence <= end.sequence && last != end)
+            {
+                continue;
+            }
+            *at = Some(McpTime(cursor.updated_at));
+        }
+        Ok(())
+    }
+
     /// Scans once the documents the caller may read and `filter` selects, and
     /// calls `visit` with each batch and the rows in it that are the first row
     /// of a document, which hold `columns`. Group by `source_id` and `root_id`
@@ -945,6 +993,7 @@ impl PreparedReader {
         &mut self,
         filter: Option<&Filter>,
         columns: &[&str],
+        mut sources: Option<&mut SourceReads>,
         mut visit: impl FnMut(&RecordBatch, &[usize]) -> Result<()>,
     ) -> Result<ResponseMetadata> {
         let (start, before, mut telemetry, _pin) = self.request_prologue(false).await?;
@@ -958,7 +1007,10 @@ impl PreparedReader {
             } else {
                 &["source_id", "root_id"]
             };
-            let projection: BTreeSet<&str> = key.iter().chain(columns).copied().collect();
+            let mut projection: BTreeSet<&str> = key.iter().chain(columns).copied().collect();
+            if sources.is_some() {
+                projection.insert("source_id");
+            }
             let mut scan = self.dataset.scan();
             scan.project(&projection.into_iter().collect::<Vec<_>>())
                 .map_err(|_| IncompatibleIndex)?;
@@ -993,11 +1045,26 @@ impl PreparedReader {
                 #[cfg(test)]
                 self.test_hooks.filter_scan.wait_once().await;
                 if !rows.is_empty() {
+                    if let Some(sources) = &mut sources {
+                        let ids = strings(&batch, "source_id")?;
+                        for &row in &rows {
+                            let id = ids.value(row);
+                            if !sources.last_read_at.contains_key(id) {
+                                sources.last_read_at.insert(id.to_owned(), None);
+                            }
+                        }
+                    }
                     visit(&batch, &rows)?;
                 }
             }
             telemetry.filter_rows_scanned = cost as u64;
             self.stage(&mut telemetry, "filter_counts", stage, counters);
+            if let Some(sources) = sources {
+                let stage = Instant::now();
+                let counters = self.mirror.counters();
+                self.source_reads(sources).await?;
+                self.stage(&mut telemetry, "source_reads", stage, counters);
+            }
             Ok(self.metadata(telemetry))
         }
         .await;
@@ -1036,8 +1103,14 @@ impl PreparedReader {
         let mut attributes = BTreeMap::<String, BTreeMap<String, u64>>::new();
         let mut attributes_truncated = false;
         let columns = ["project", "source_type", "author", "attributes"];
+        let mut sources = args.include_sources.unwrap_or(false).then(|| SourceReads {
+            last_read_at: BTreeMap::new(),
+            note:
+                "Not listed can mean not connected or not allowed. Empty sources are also omitted."
+                    .into(),
+        });
         let metadata = self
-            .scan_documents(None, &columns, |batch, rows| {
+            .scan_documents(None, &columns, sources.as_mut(), |batch, rows| {
                 for (map, column) in counts.iter_mut().zip(columns) {
                     let values = strings(batch, column)?;
                     for &row in rows {
@@ -1116,6 +1189,7 @@ impl PreparedReader {
                 .map(|(key, map)| (key, values(map)))
                 .collect(),
             attributes_truncated,
+            sources,
             metadata,
         })
     }
