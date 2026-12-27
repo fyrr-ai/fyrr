@@ -118,9 +118,13 @@ For history alone, turn off `issues`, `pull_requests`, `prose` and `code`.
 - The ID is `github:repo:<repository ID>:commit:<SHA>`. A repository rename
   keeps the ID. Commits have the same readers as other repository documents.
 - After a force-push or a smaller depth, the next complete content sync
-  removes commits outside the window. A missing branch needs confirmation
-  from the branch list. An interrupted history read removes no commits.
-  With `sync`, the next complete permissions read also unbinds old commits.
+  removes commits outside the window. An interrupted history read removes
+  no commits. With `sync`, the next complete permissions read also removes
+  access to commits outside the window.
+- With `history_depth > 0`, a deleted pinned branch removes its files and
+  commits even for a repository selected by ID or name. Two complete branch
+  lists must confirm its absence. If a full page lacks a next link, fyrr
+  checks the following page before accepting the list as complete.
 
 ## Documents
 

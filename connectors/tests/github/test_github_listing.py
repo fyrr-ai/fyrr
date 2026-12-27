@@ -383,3 +383,28 @@ def test_history_needs_complete_pinned_pages_and_confirmed_branch_absence(github
     assert not index.listing()
     assert all(not d.containers for b in index.run("permissions") for d in b.documents)
     assert len(index.sync()) == 3 and not index.published
+
+
+@pytest.mark.parametrize("kind", ["content", "permissions", "reconcile"])
+def test_full_branch_page_without_next_cannot_prove_absence(github, index, kind):
+    index.mode = "sync"
+    index.scope["repositories"][0].update(history_depth=3)
+    github.collaborator(1, 7)
+    github.page_size = 100
+    for n in range(100):
+        github.branch(1, {}, f"branch-{n}")
+    del github.heads[1, "main"]
+    github.branch(1, {"README.md": "Keep me."})
+    before = index.sync()
+    assert len(before) == 2
+    permissions = list(index.run("permissions"))
+    assert permissions[0].container_grants[0].readers == ("usr:github.com:7",)
+    github.fail("/repos/synthetic/repo-1/branches/main", 404, times=2)
+    github.next_url = lambda url: None
+    with pytest.raises(ApiError, match="404"):
+        for batch in index.run(kind):
+            assert kind == "content" and not index.apply(batch)
+    assert set(index.published) == set(before)
+    # Exactly 100 remaining branches can be confirmed by an empty second page.
+    del github.heads[1, "main"]
+    assert not index.listing()

@@ -278,7 +278,13 @@ class Client:
         raise ValueError("github_paging_limit")
 
     def pages(
-        self, path: str, params=None, *, key: str | None = None, repository: int | None = None
+        self,
+        path: str,
+        params=None,
+        *,
+        key: str | None = None,
+        repository: int | None = None,
+        confirm_end: bool = False,
     ) -> Iterator[list[dict[str, Any]]]:
         arguments = {**(params or {})}
         arguments.setdefault("per_page", 100)
@@ -308,6 +314,11 @@ class Client:
                 by_id(path, repository),
             )
             if target is None:
+                # A full page can lose its next link. Probe the next offset
+                # before taking the absence of a branch as proof of deletion.
+                if confirm_end and len(entries) == arguments["per_page"]:
+                    current += 1
+                    continue
                 if total is not None and count != total:
                     raise ValueError("github_listing_incomplete")
                 return

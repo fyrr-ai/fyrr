@@ -98,7 +98,9 @@ class Tree:
                     raise
                 # Confirm a missing pin across all pages. A missing default
                 # is safe to skip only if the repository has no branches.
-                for entries in self.client.pages(repo.path + "/branches", repository=repo.id):
+                for entries in self.client.pages(
+                    repo.path + "/branches", repository=repo.id, confirm_end=scope.history_depth > 0
+                ):
                     for entry in entries:
                         name = entry.get("name")
                         if not isinstance(name, str) or not valid_branch(name):
