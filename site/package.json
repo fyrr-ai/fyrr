@@ -44,7 +44,7 @@
     "@types/subset-font": "2.3.0",
     "playwright": "^1.66.1",
     "subset-font": "2.10.0",
-    "typescript": "^7.0.2",
+    "typescript": "^7.1.2",
     "wrangler": "4.177.0"
   },
   "overrides": {
