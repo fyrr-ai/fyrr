@@ -2,15 +2,17 @@
 
 > **In short**
 >
-> - **Reads** the messages with one label in one Gmail account.
+> - **Reads** one label in one account or in the mailboxes of a
+>   [Workspace group](#team-mailboxes-needs-v030) (needs v0.3.0).
 > - **Indexes** the subject and body. You can also search for senders, recipients
 >   and sent dates (needs v0.3.0).
 > - **Leaves out** drafts, spam, trash and, by default,
 >   [attachments](#search-attachments-needs-v030).
 > - **Needs** a delegated service account (needs v0.3.0) or an OAuth token.
 >   Both use `gmail.readonly`, which can read the whole mailbox. fyrr keeps to the label.
-> - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles), and suit only
->   very [small labels](#limits).
+> - **Rights with `sync`** go to each mailbox owner for team mail. For one
+>   shared mailbox, use [reader profiles](access.md#reader-profiles) and a
+>   [small label](#limits).
 > - **Tested** only against an imitation of the service, so start with test data
 >   ([what this means](README.md#all-connectors)).
 
@@ -63,9 +65,68 @@ in `FYRR_GMAIL_KEY`. Under `[sources.settings]`, replace `access_token` with
 `service_account = { env = "FYRR_GMAIL_KEY" }`.
 Keep the default API endpoint. The writer renews the token during the scan.
 
+## Team mailboxes (needs v0.3.0)
+
+Each person searches only their own copy, even when two people have the
+same message. Team mail has **not been checked against a live Google
+Workspace account**.
+
+1. Make a Workspace group for people who opt in. Add each person directly.
+   fyrr skips nested groups, domain entries and suspended users.
+2. Enable Gmail and the Admin SDK Directory API. Set up the [service
+   account](#automatic-renewal-for-content-needs-v030) with domain-wide
+   delegation for `https://www.googleapis.com/auth/gmail.readonly` and
+   `https://www.googleapis.com/auth/admin.directory.group.member.readonly`.
+3. [Set up synchronized rights](access.md#set-it-up). Use a new source.
+   Leave out `account`, `access_token`, `profiles` and fixed readers.
+
+```toml
+[[sources]]
+id = "team"
+type = "gmail"
+permissions = "sync"
+[sources.intervals]
+permissions = "15m"
+members = "15m"
+[sources.settings]
+service_account = { env = "FYRR_GMAIL_KEY" }
+[sources.scope]
+group = "team@example.org"
+admin = "admin@example.org"
+label_id = "INBOX"
+since_days = 30
+```
+
+`admin` must be able to [list group members](https://developers.google.com/workspace/admin/directory/reference/rest/v1/members/list).
+fyrr reads Gmail as each member and checks the primary address and label.
+[Connect](access.md#connect-accounts-to-people) `usr:gmail:team:<Directory user ID>`
+to that person. Their document IDs are `gmail:<Directory user ID>:<message-id>`.
+The group itself gets no rights.
+
+`since_days` is a **rolling window** of 1–365 days (default 30), starting
+with the first import. Messages age out. A permissions sync and commit
+withdraw access when a person leaves or a message leaves the window or
+label. Reconcile and commit remove the copies. Two complete group lists
+must agree. A failed group read leaves published documents and rights in
+place. An unreadable mailbox keeps its documents without grants until a
+successful permissions sync and commit.
+
+Allow up to 1,000 group entries and 100,000 message IDs across the team.
+Each sync has 10,000 API requests including retries, apart from OAuth.
+Repeat content sync and commit to resume. The cursor saves one user and
+message position. Each mailbox list must fit in a run. Permissions,
+members and reconcile each need room for two walks of the filtered IDs.
+
+**Calculated for 100 mailboxes** with 10 messages each, one page per list,
+no attachments or retries and 100 ms per request. Content takes two group
+requests plus 100 × (profile, label, list and 10 message reads), or 1,302.
+Permissions and members each take 602. Add 101 token exchanges per sync.
+That is 2,809 requests, about 281 seconds before embedding and commit.
+Actual time depends on latency and quotas.
+
 ## Documents
 
-Each message is one document with the ID `gmail:<account>:<message-id>`.
+In single-mailbox mode, each message is one document with the ID `gmail:<account>:<message-id>`.
 It holds the subject, or `(No subject)`, and the message text. When the message
 has both plain text and HTML versions, fyrr prefers plain text. If the plain
 text is blank, fyrr reads the text from the HTML (needs v0.3.0).
@@ -121,7 +182,7 @@ distinguishes files with the same name. Nested parts use numbers like `2.1`.
   requests leave room for fewer messages per run. Use a small label and
   raise [`--timeout`](../cli.md#sync-sources) for `writer sync` or
   `writer serve` if downloads and extraction take too long.
-- With `fixed`, everyone in `readers` can search the attachments. With `sync`,
+- With `fixed`, everyone in `readers` can search the attachments. With single-mailbox `sync`,
   each reader and the primary account must prove the indexed message revision,
   including the part IDs, file bytes and extracted text. Losing mailbox access
   removes that reader's grants on the next permissions sync and commit.
@@ -169,6 +230,8 @@ waits.
 
 ## Limits
 
+These estimates cover a single mailbox.
+
 Gmail allows each user [6,000 quota units a
 minute](https://developers.google.com/workspace/gmail/api/guides/quotas), and one message
 costs 60. So the connector reads about 100 messages a minute.
@@ -208,6 +271,8 @@ and recovery, label changes and deletion. Check search and fetch as two readers
 before and after revoking one credential.
 
 ## Synchronized access
+
+This section covers a single shared mailbox.
 
 Even with a service account, [replace each personal token](../cli.md#replace-a-google-access-token) before it expires.
 

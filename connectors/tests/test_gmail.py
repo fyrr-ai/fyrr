@@ -871,6 +871,187 @@ def test_reader_revisions(gmail, monkeypatch):
     assert [(r["op"], r["root_id"]) for r in deleted] == [("delete", first), ("delete", second)]
 
 
+def test_team_mailboxes(monkeypatch):
+    from file_scans import scan
+    from google_drive.fake_drive import ADMIN, TOKEN_AUDIENCE, FakeDrive, FakeServer
+
+    world = FakeDrive()
+    members = []
+    for uid in "abc":
+        email = f"{uid}@example.com"
+        world.user(email)
+        members.append({"id": uid, "type": "USER", "status": "ACTIVE", "email": email})
+    settings = {"service_account": {"env": "FYRR_KEY"}}
+    scope = {"group": "team@example.com", "admin": ADMIN, "label_id": LABEL, "since_days": 7}
+    known = {}
+    calls, windows = [], []
+    failure = None
+    tail = {}
+    original = _http.session
+
+    def source():
+        return scan("gmail", settings, scope, known, readers=())
+
+    def answer(request):
+        if request.method == "POST":
+            assert request.url == TOKEN_AUDIENCE
+            status, data = login.token(
+                {k: v[0] for k, v in parse_qs(request.body.decode()).items()}
+            )
+            return status, data, {}
+        token = request.headers["Authorization"].removeprefix("Bearer ")
+        account, scopes = login._tokens[token]
+        url = urlsplit(request.url)
+        query = parse_qs(url.query)
+        calls.append((account, url.path))
+        if account == ADMIN:
+            assert scopes == {
+                "https://www.googleapis.com/auth/admin.directory.group.member.readonly"
+            }
+            assert url.netloc == "admin.googleapis.com"
+            assert url.path.endswith("/groups/team%40example.com/members")
+            assert query["includeDerivedMembership"] == ["false"]
+            if not members:
+                return 200, {"members": []}, {}
+            if "pageToken" not in query:
+                return (
+                    200,
+                    {"members": [{"type": "GROUP"}, {"type": "CUSTOMER"}], "nextPageToken": TOKEN},
+                    {},
+                )
+            assert query["pageToken"] == [TOKEN]
+            return 200, {"members": members, **tail}, {}
+        assert scopes == {"https://www.googleapis.com/auth/gmail.readonly"}
+        assert url.netloc == "gmail.googleapis.com"
+        path = url.path.removeprefix("/gmail/v1/users/me/")
+        if account == failure:
+            return 403, {}, {}
+        if path == "profile":
+            return 200, {"emailAddress": account}, {}
+        if path == f"labels/{LABEL}":
+            return 200, {"id": LABEL}, {}
+        if path == "messages":
+            windows.append(query["q"][0])
+            assert query["labelIds"] == [LABEL]
+            if "pageToken" not in query:
+                return 200, {"messages": [{"id": "shared"}], "nextPageToken": TOKEN}, {}
+            assert query["pageToken"] == [TOKEN]
+            return 200, {"messages": [{"id": "private"}]}, {}
+        identity = path.split("/")[1]
+        text = "Přehled 東京" if identity == "shared" else account
+        payload = _multipart(
+            "mixed", _part("text/plain", text), _part("text/plain", account, filename="owner.txt")
+        )
+        return 200, MESSAGE | {"id": identity, "payload": payload}, {}
+
+    def session(headers=None):
+        opened = original(headers)
+        opened.mount("https://", WorldAdapter(answer))
+        return opened
+
+    def grants():
+        return {
+            g.root_id: g.readers for batch in source().permissions(None) for g in batch.documents
+        }
+
+    def listed():
+        return {root for batch in source().listing(None) for root in batch.root_ids}
+
+    with FakeServer(world) as login:
+        from time import time
+
+        key = json.loads(login.service_account)
+        monkeypatch.setenv("FYRR_KEY", json.dumps(key | {"token_uri": TOKEN_AUDIENCE}))
+        monkeypatch.setattr(_http, "session", session)
+        start = int(time()) - 7 * 86400
+        cursor = None
+        with monkeypatch.context() as patch:
+            patch.setattr(_http, "MAX_PAGES", 9)
+            for _ in range(10):
+                calls.clear()
+                batches = list(source().content(cursor))
+                assert len(calls) <= 9
+                for batch in batches:
+                    cursor = batch.cursor
+                    assert len(cursor.encode()) <= 16384
+                    for row in batch.changes.to_pylist():
+                        assert row["root_id"] not in known and not row["readers"]
+                        assert row["permission_revision"] == "fyrr:require-proof:v1"
+                        known[row["root_id"]] = row["source_revision"]
+                if len(known) == 6:
+                    break
+        assert windows and all(
+            q.startswith("-in:drafts after:")
+            and start <= int(q.split(":")[-1]) <= int(time()) - 7 * 86400
+            for q in windows
+        )
+        expected = {
+            f"gmail:{u}:{msg}": (f"usr:gmail:docs:{u}",)
+            for u in "abc"
+            for msg in ("shared", "private")
+        }
+        assert known.keys() == listed() == expected.keys()
+        assert grants() == expected
+        assert {u.id for b in source().members(None) for u in b.users} == {
+            f"gmail:docs:{u}" for u in "abc"
+        }
+        scope["include_attachments"] = True
+        for batch in source().content(cursor):
+            for row in batch.changes.to_pylist():
+                uid = row["root_id"].split(":")[1]
+                assert row["sections"][1]["text"].endswith(f"{uid}@example.com")
+        members.pop(0)
+        for invalid in (
+            {"partial": True},
+            {"nextPageToken": TOKEN},
+            {"members": [members[0] | {"email": "bad"}]},
+            {"members": members * 501},
+        ):
+            tail = invalid
+            for kind in ("content", "reconcile", "permissions", "members"):
+                with pytest.raises(ValueError, match="gmail_group"):
+                    next(source().run(kind, None))
+        tail = {}
+        failure = "b@example.com"
+        retained = {r for r in known if not r.startswith("gmail:a:")}
+        assert listed() == retained
+        assert grants() == {r: v if r.startswith("gmail:c:") else () for r, v in expected.items()}
+        changes = [r for b in source().content(None) for r in b.changes.to_pylist()]
+        assert {r["root_id"] for r in changes if r["op"] == "delete"} == known.keys() - retained
+        assert {r["root_id"] for r in changes if r["op"] == "upsert"} == {
+            r for r in known if r.startswith("gmail:c:")
+        }
+        failure = None
+        assert grants() == {r: v if r in retained else () for r, v in expected.items()}
+        members[0]["status"] = "SUSPENDED"
+        assert listed() == {r for r in known if r.startswith("gmail:c:")}
+        members.clear()
+        assert not listed() and not any(grants().values())
+
+
+def test_team_configuration():
+    from file_scans import scan
+
+    key = {"service_account": {"env": "FYRR_KEY"}}
+    scope = {"group": "team@example.com", "admin": ACCOUNT, "label_id": LABEL}
+    scan("gmail", key, scope, {}, readers=())
+    for bad in (
+        {"account": ACCOUNT},
+        {"admin": "bad"},
+        {"group": ""},
+        {"since_days": 0},
+        {"since_days": 366},
+    ):
+        with pytest.raises(ConfigError):
+            scan("gmail", key, scope | bad, {}, readers=())
+    token = {"access_token": {"env": "FYRR_TOKEN"}}
+    with pytest.raises(ConfigError, match="sync"):
+        scan("gmail", key, scope, {})
+    for settings in (token, key | {"profiles": [{"user_id": "reader", **token}]}):
+        with pytest.raises(ConfigError, match="service_account"):
+            scan("gmail", settings, scope, {}, readers=())
+
+
 if __name__ == "__main__":
     # Serve the same label to scripts/diff-vs-main.
     import sys

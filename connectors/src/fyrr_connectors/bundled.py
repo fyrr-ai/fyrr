@@ -240,7 +240,10 @@ def gitlab() -> dict[str, Any]:
 
 def gmail() -> dict[str, Any]:
     return _cloud_info(
-        "gmail", "Gmail", "Messages with one label in one Gmail mailbox", fixed_first=True
+        "gmail",
+        "Gmail",
+        "One Gmail label in a mailbox or the mailboxes of a Workspace group",
+        fixed_first=True,
     ) | {"min_sdk_version": "0.1.4"}
 
 
