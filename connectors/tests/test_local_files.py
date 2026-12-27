@@ -1258,6 +1258,15 @@ def test_html_sections_and_replacements(tmp_path, monkeypatch, subtests) -> None
         ("<ul><li><p hidden>note</ul>Visible", "Visible"),
         ("<dl><dt><p hidden>note<dd>A<dt>B</dl>", "A\nB"),
         ("<table><tr><td><p hidden>note<td>A<tr><td>B</table><p>more", "A\nB\nmore"),
+        ("<table><colgroup><col><tr><td><p hidden>note</table>Visible", "Visible"),
+        ("<table><caption>Prices<tr><td>A<p hidden>note</table>Visible", "Prices\nA\nVisible"),
+        ("<div><span>Intro<p hidden>note</div>Visible", "Intro\nVisible"),
+        ("<my-card><p hidden>note</my-card>noise<p>Visible", "Visible"),
+        (
+            "<p hidden><svg><foreignObject><dialog open>noise</dialog></foreignObject>"
+            "</svg>note</p>Visible",
+            "Visible",
+        ),
         ("<p hidden>note<button><div>noise</div></button></p>Visible", "Visible"),
         ("<label>Name</label><input><label>Mail</label>", "Name\nMail"),
         (

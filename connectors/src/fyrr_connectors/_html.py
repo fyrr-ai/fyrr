@@ -1,6 +1,7 @@
 """Extract article text without loading embedded or linked resources."""
 
 import re
+from collections import Counter
 from html.parser import HTMLParser
 from io import StringIO
 
@@ -146,10 +147,10 @@ _CLOSES_P = (_BLOCKS - {"br"}) | {
     "menu",
     "search",
 }
-_P_SCOPE = _SKIP | {"button"}
-_REQUIRES_P_END = {"a", "audio", "del", "ins", "map", "noscript", "video"}
-_OPTIONAL_ITEMS = {"li", "dt", "dd", "th", "td", "tr", "thead", "tbody", "tfoot", "option"}
-_ITEM_CONTAINERS = {"ul", "ol", "menu", "dl", "table", "select", "tbody", "thead", "tfoot", "tr"}
+_P_SCOPE = _SKIP | {"button", "svg", "math", "object", "marquee", "applet"}
+_P_PARENTS = (
+    (_CLOSES_P | {"summary", "tbody", "thead", "tfoot", "button", "body", "html"}) - _VOID - {"p"}
+)
 MAX_HTML_SECTIONS = 10_000
 
 
@@ -160,6 +161,7 @@ class _FileArticle(_VisibleArticle):
         super().__init__()
         self.parts: list[tuple[str | None, str]] = []
         self.parents: list[str] = []
+        self.open_blocks: Counter[str] = Counter()
         self.heading = self.has_text = False
         self.sections = 0
 
@@ -183,11 +185,11 @@ class _FileArticle(_VisibleArticle):
         self.heading = self.has_text = False
 
     def handle_starttag(self, tag, attrs):
-        # A block closes a hidden paragraph, except inside a button or skipped content.
+        # A block can close a hidden paragraph only in the same scope.
         if self.hidden and self.hidden[-1] == "p":
             if tag in _CLOSES_P:
                 self.hidden.pop()
-            elif tag in _P_SCOPE or (self.parents and self.parents[-1] == tag):
+            elif tag in _P_SCOPE:
                 self.hidden.append(tag)
                 return
         if self._hide(tag, {key: value or "" for key, value in reversed(attrs)}):
@@ -202,21 +204,19 @@ class _FileArticle(_VisibleArticle):
             self.flush()
             self.heading = tag in _HEADINGS
         super().handle_starttag(tag, attrs)
-        if not self.hidden and tag not in _VOID and tag != "p":
+        if not self.hidden and tag in _P_PARENTS:
             self.parents.append(tag)
+            self.open_blocks[tag] += 1
 
     def handle_endtag(self, tag):
-        if not self.hidden or self.hidden == ["p"]:
-            # A container can end both the item and its last paragraph.
-            if tag in _ITEM_CONTAINERS:
-                while (
-                    self.parents and self.parents[-1] in _OPTIONAL_ITEMS and self.parents[-1] != tag
-                ):
-                    self.parents.pop()
-            if self.parents and self.parents[-1] == tag:
-                self.parents.pop()
-                if self.hidden and tag not in _REQUIRES_P_END:
-                    self.hidden.pop()
+        # Counts avoid scanning the whole stack for unmatched end tags.
+        if self.open_blocks[tag] and (not self.hidden or self.hidden == ["p"]):
+            while True:
+                parent = self.parents.pop()
+                self.open_blocks[parent] -= 1
+                if parent == tag:
+                    break
+            self.hidden.clear()
         if not self.hidden and self.heading and tag in _HEADINGS:
             self.flush()
         super().handle_endtag(tag)
