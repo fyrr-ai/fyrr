@@ -10,7 +10,7 @@ export function SearchButton() {
 }
 export function Sidebar({ title, children }: { title: string; children: ReactNode }) {
   const [open, setOpen] = useState(false);
-  return <div className="side"><button className="side__toggle" aria-expanded={open} aria-controls="docs-nav" onClick={() => setOpen(!open)}>{title}<span aria-hidden="true">{open ? '−' : '+'}</span></button>
+  return <div className="side"><button className="side__toggle" aria-expanded={open} aria-controls="docs-nav" onClick={() => setOpen(!open)}>{title}<span>{open ? 'Close' : 'Menu'}</span></button>
     <div id="docs-nav" className={`side__body${open ? ' is-open' : ''}`}><SearchButton />{children}</div></div>;
 }
 export function Contents({ toc, children }: { toc: TableOfContents; children: ReactNode }) {

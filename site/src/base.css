@@ -11,6 +11,7 @@
   --panel: #0a0a0a;
   --font: GeistSans, "Geist Fallback", system-ui, -apple-system, sans-serif;   /* faces: .content/geist-sans.css */
   --gutter: 40px;
+  --header: 48px;   /* its height: the docs start and stick below it */
   color-scheme: dark;
 }
 * { box-sizing: border-box; }
@@ -24,7 +25,7 @@ ol, ul { list-style: none; }
 
 /* ===== header ===== */
 .header { position: fixed; inset: 0 0 auto; z-index: 10; padding: 0 24px; padding-top: env(safe-area-inset-top, 0px); background: var(--paper); border-bottom: 1px solid var(--line); font-size: 15px; }
-.header__row { display: flex; justify-content: space-between; align-items: center; height: 48px; }
+.header__row { display: flex; justify-content: space-between; align-items: center; height: var(--header); }
 .logo { display: flex; align-items: center; color: var(--fg); }
 .logo svg { display: block; height: 36px; width: auto; }
 .nav { display: flex; align-items: center; }
@@ -32,14 +33,20 @@ ol, ul { list-style: none; }
 .nav__item:hover { color: var(--fg-muted); }
 .nav__item[aria-current="page"] { color: var(--yellow); }
 .nav__gh { display: flex; align-items: center; gap: 7px; height: 32px; margin-left: 12px; padding: 0 12px; font-weight: 500; background: var(--yellow); color: #0a0a0a; transition: background-color .15s; }
-.nav__gh:hover { background: #fff3a0; }
+.nav__gh:hover { background-color: #fff3a0; }
 @media (max-width: 991px) {
   .nav > :not(.nav__item--keep):not(.nav__gh) { display: none; }
 }
-@media (max-width: 640px) {
-  .header { padding-inline: 20px; }
-  .nav__item { padding-inline: 8px; font-size: 13px; white-space: nowrap; }
-  .nav__gh { margin-left: 6px; padding-inline: 10px; font-size: 13px; }
+@media (max-width: 640px) {   /* every link is as high as the header, so a thumb hits it; GitHub is only its icon */
+  :root { --header: 56px; }
+  .header { padding-inline: 20px 12px; font-size: 17px; font-weight: 500; }
+  .logo, .nav, .nav__gh { height: 100%; }
+  .logo { padding-right: 16px; }
+  .logo svg { height: 40px; }
+  .nav { align-items: stretch; }
+  .nav__item { white-space: nowrap; }
+  .nav__gh { justify-content: center; gap: 0; width: 56px; margin: 0; padding: 0; border: 8px solid transparent; background-clip: padding-box; font-size: 0; }
+  .nav__gh svg { width: 20px; height: 20px; }
 }
 @keyframes rise { from { opacity: 0; transform: translateY(10px); } }
 
@@ -106,6 +113,7 @@ ol, ul { list-style: none; }
   .stage--wide { padding: 16px; }
   .sub { font-size: 17px; line-height: 25px; }
   .legal { position: static; width: 100%; justify-content: center; padding: 24px 0; }
+  .code { padding: 16px; font-size: 13px; line-height: 22px; white-space: pre-wrap; overflow-wrap: anywhere; text-indent: 2ch hanging each-line; }   /* a command cut off at the edge cannot be read */
 }
 @media (prefers-reduced-motion: reduce) {
   .js .rv { opacity: 1; transform: none; transition: none; }

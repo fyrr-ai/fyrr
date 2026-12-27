@@ -18,7 +18,7 @@ try {
   await page.route('http://dist/**', route => route.fulfill({ path: 'dist' + new URL(route.request().url()).pathname }));
   await page.goto('http://dist/index.html', { waitUntil: 'networkidle' });
   await page.addStyleTag({ content: 'header.header, .screen > canvas, h2, .tiles + p { visibility: hidden !important }' });
-  for (const [name, first, last] of [['access', '.ask', '.finds'], ['system', '.arch', '.arch'], ['teams', '.setups', '.setups'], ['connectors', '.tiles', '.tiles']]) {
+  for (const [name, first, last] of [['access', '.ask', '.access > .no'], ['system', '.arch', '.arch'], ['teams', '.setups', '.setups'], ['connectors', '.tiles', '.tiles']]) {
     const clip = await page.evaluate(([first, last]) => {
       const top = document.querySelector(first).getBoundingClientRect().top + scrollY - 40;
       return { x: 0, y: top, width: innerWidth, height: document.querySelector(last).getBoundingClientRect().bottom + scrollY + 40 - top };

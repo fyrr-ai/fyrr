@@ -73,7 +73,7 @@ Readers answer from the last published version, even while the writer is down.
 
 No server until everyone joins.
 
-![Just you: a folder on your laptop, no server. Your team: one shared S3 bucket, no server, everyone who can open it can read all of it. The company: one fyrr server in front of the bucket checks the company login, and everyone finds only what they may read.](docs/assets/teams.png)
+![Just you: a folder on your laptop, no server. Your team: one shared S3 bucket, no server. Everyone who can open it can read all of it, permissions per person need a server. The company: one fyrr server in front of the bucket checks the company login, and everyone finds only what they may read.](docs/assets/teams.png)
 
 Start with [your own notes](docs/local-cache.md), [a shared bucket](docs/deployment.md#topology),
 [a team server](docs/team-server.md) or [company login](docs/http-users.md).

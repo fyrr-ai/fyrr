@@ -158,7 +158,7 @@
   const coasts = [
     [say.querySelector('canvas'), { up: true, seed: 3, ship: say.querySelector('p'), room: () => bottom(say) - bottom(say.querySelector('p')) - 24 }],
     [access.querySelector('.top'), { seed: 41, room: () => above(access) }],
-    [access.querySelector('.bottom'), { up: true, seed: 77, ink: RED, room: () => (bottom(access) - bottom(access.querySelector('.finds'))) / 2 }],
+    [access.querySelector('.bottom'), { up: true, seed: 77, ink: RED, room: () => (bottom(access) - bottom(access.lastElementChild)) / 2 }],
     [teams.querySelector('canvas'), { seed: 23, ink: RED, room: () => above(teams) }],
     ...[...document.querySelectorAll('.sand canvas')].map((canvas, i) => [canvas, { up: i % 2 === 0, seed: 5 + i * 13, ink: SAND, low: .25, room: () => canvas.parentElement.clientHeight / 2 }]),
   ];
