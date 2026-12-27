@@ -37,15 +37,24 @@ fn login_failures_in_writer_status_on_storage() {
     let chat = synthetic::Server::start("test_google_chat.py");
     let box_api = synthetic::Server::start("test_box.py");
     let dropbox = synthetic::Server::start("test_dropbox.py");
+    let azure = synthetic::Server::start("test_azure_blob.py");
     let zoom = synthetic::Server::start("test_zoom.py");
     let (config, root) = setup_sized(Backend::selected(), 0);
-    embed(&root, &["Standup\n\nEva: Příliš\nžlutý\nYuki: 東京"]);
+    embed(
+        &root,
+        &[
+            "Úvod #1?.MD\n\nPříručka 🦊",
+            "Standup\n\nEva: Příliš\nžlutý\nYuki: 東京",
+        ],
+    );
     let source = format!(
         "[[sources]]\nid='chat'\ntype='google-chat'\n{}\nscope.space_id='AAAA'\n\
          settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_ACCESS'}}\n\
          [[sources]]\nid='box'\ntype='box'\n{}\nscope.folder_id='42'\n\
          settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_ACCESS'}}\n\
          [[sources]]\nid='dropbox'\ntype='dropbox'\n{}\nscope.folder_path='/Docs'\n\
+         settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_ACCESS'}}\n\
+         [[sources]]\nid='azure'\ntype='azure-blob'\n{}\nscope.container='team-docs'\nscope.prefix='tým/docs/'\n\
          settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_ACCESS'}}\n\
          [[sources]]\nid='zoom'\ntype='zoom'\n{}\nscope.host_id='host1'\n\
          scope.from_date='2026-03-01'\nscope.to_date='2026-03-10'\n\
@@ -56,6 +65,8 @@ fn login_failures_in_writer_status_on_storage() {
         box_api.endpoint,
         synthetic::FIXED,
         dropbox.endpoint,
+        synthetic::FIXED,
+        azure.endpoint,
         synthetic::FIXED,
         zoom.endpoint
     );
@@ -81,6 +92,19 @@ fn login_failures_in_writer_status_on_storage() {
             "limited-marker",
             "rate_header_invalid",
             "rate limit",
+        ),
+        ("azure", "denied-marker", "http_failure", "denied access"),
+        (
+            "azure",
+            "limited-marker",
+            "rate_header_invalid",
+            "rate limit",
+        ),
+        (
+            "azure",
+            "expired-marker",
+            "azure_blob_token_refused",
+            "Storage Blob Data Reader",
         ),
         ("zoom", "denied-marker", "http_failure", "denied access"),
         (
@@ -132,14 +156,16 @@ fn login_failures_in_writer_status_on_storage() {
             }
         }
     }
-    synthetic::synced(&synthetic::sync(
-        &config,
-        "zoom",
-        ("FYRR_TEST_ACCESS", "synthetic"),
-        &["--kind", "content"],
-    ));
-    let status = hosts::command(&config, &["writer", "status", "--sources", "--json"]);
-    assert!(status["sources"]["zoom"]["last_failure"].is_null());
+    for id in ["zoom", "azure"] {
+        synthetic::synced(&synthetic::sync(
+            &config,
+            id,
+            ("FYRR_TEST_ACCESS", "synthetic"),
+            &["--kind", "content"],
+        ));
+        let status = hosts::command(&config, &["writer", "status", "--sources", "--json"]);
+        assert!(status["sources"][id]["last_failure"].is_null());
+    }
 }
 
 #[test]

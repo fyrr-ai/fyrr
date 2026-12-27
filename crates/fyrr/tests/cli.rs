@@ -952,6 +952,48 @@ scope.team_id = "c5016ea0-d0a7-42db-aa67-463aea143149"
                 error,
             );
         }
+        let azure = "app = {tenant_id='11111111-1111-4111-8111-111111111111', client_id='22222222-2222-4222-8222-222222222222', client_secret={env='KEY'}}";
+        let account = "https://example.blob.core.windows.net";
+        let custom = "https://example.blob.core.windows.net.other.test";
+        for (origin, login, error) in [
+            (account, "", choice),
+            (account, &format!("{azure}\n{token}"), choice),
+            (
+                custom,
+                azure,
+                "settings.api_endpoint: use an Azure Blob account endpoint with app",
+            ),
+            (
+                account,
+                &azure.replace("11111111-", ""),
+                "settings.app.tenant_id",
+            ),
+            (
+                account,
+                &azure.replace("22222222-", ""),
+                "settings.app.client_id",
+            ),
+            (
+                account,
+                &azure.replace("{env='KEY'}", "'inline'"),
+                "settings.app.client_secret",
+            ),
+            (
+                account,
+                &azure.replace(", client_secret={env='KEY'}", ""),
+                "settings.app",
+            ),
+            (account, azure, ""),
+            ("https://example.z50.blob.storage.azure.net", azure, ""),
+            (custom, token, ""),
+        ] {
+            check_app(
+                "azure-blob",
+                "container='docs'\nscope.prefix='team/'",
+                &format!("api_endpoint='{origin}'\n{login}"),
+                error,
+            );
+        }
         let graph = r#"type = "onedrive"
 [sources.settings.app]
 tenant_id = "11111111-1111-4111-8111-111111111111"

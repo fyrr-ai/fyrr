@@ -31,6 +31,13 @@ fn compiled(pattern: &str) -> regex::Regex {
     regex::Regex::new(pattern).unwrap_or_else(|error| unreachable!("valid pattern: {error}"))
 }
 
+// Standard and DNS zone endpoints in the public Azure cloud.
+static AZURE_BLOB_ORIGIN: LazyLock<regex::Regex> = LazyLock::new(|| {
+    compiled(
+        r"^https://[a-z0-9]{3,24}\.(?:blob\.core\.windows|z(?:[1-9]|[1-4][0-9]|50)\.blob\.storage\.azure)\.net$",
+    )
+});
+
 /// Distribution names shown in listings.
 static DISPLAYABLE: LazyLock<regex::Regex> =
     LazyLock::new(|| compiled(r"^[A-Za-z0-9][A-Za-z0-9._+!-]{0,99}$"));
@@ -331,7 +338,12 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
             source.provider.as_str(),
             "sharepoint" | "onedrive" | "teams" | "outlook" | "outlook-calendar"
         );
-        if graph || matches!(source.provider.as_str(), "box" | "dropbox" | "zoom") {
+        if graph
+            || matches!(
+                source.provider.as_str(),
+                "azure-blob" | "box" | "dropbox" | "zoom"
+            )
+        {
             if source.provider == "teams" && sync && !source.scope.contains_key("channel_id") {
                 issues.push(Issue::error(
                     at("scope.channel_id"),
@@ -358,7 +370,15 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
                     "cannot be used with app",
                 ));
             }
-            if app {
+            if app && source.provider == "azure-blob" {
+                let endpoint = source.settings.get("api_endpoint").and_then(Value::as_str);
+                if endpoint.is_some_and(|url| !AZURE_BLOB_ORIGIN.is_match(url)) {
+                    issues.push(Issue::error(
+                        at("settings.api_endpoint"),
+                        "use an Azure Blob account endpoint with app",
+                    ));
+                }
+            } else if app {
                 let (default, name) = match source.provider.as_str() {
                     "box" => ("https://api.box.com", "Box"),
                     "dropbox" => ("https://api.dropboxapi.com", "Dropbox"),

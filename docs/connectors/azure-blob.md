@@ -6,7 +6,8 @@
 >   and [subtitle](README.md#subtitles-needs-v030) blobs under
 >   one container prefix, in its subfolders too, and
 >   [PDF and Office files](#pdf-and-office-files) if you turn them on.
-> - **Needs** a Microsoft Entra access token that can list and read the blobs.
+> - **Needs** a Microsoft Entra access token or an [app registration](#renew-the-content-token)
+>   (needs v0.3.0) that can list and read the blobs.
 > - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
 > - **Tested** only against an imitation of the service, so start with test data
 >   ([what this means](README.md#all-connectors)).
@@ -19,8 +20,9 @@
 2. Get an [access
    token](https://learn.microsoft.com/en-us/rest/api/storageservices/authorize-with-azure-active-directory)
    for `https://storage.azure.com/`. Put it into `FYRR_AZURE_TOKEN` in the writer's
-   environment, without the word `Bearer`. The connector does not renew it: replace it
-   before it expires.
+   environment, without the word `Bearer`. Replace a pasted token
+   before it expires. For automatic renewal, [use an app](#renew-the-content-token)
+   instead.
 3. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
@@ -47,6 +49,46 @@ prefix = "team/"
 To test against [Azurite](https://github.com/Azure/Azurite#production-style-url), use its
 production-style HTTPS address, such as `https://devstoreaccount1.blob.localhost:10000`,
 with a certificate that the writer trusts.
+
+## Renew the content token
+
+**Needs v0.3.0.** The writer can renew its own token during a long scan.
+We tested renewal with a simulated service only. We have not tried it with
+a live Azure account.
+
+1. [Register an app](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-register-app)
+   in the storage account's tenant. Copy the Directory (tenant) ID and
+   Application (client) ID from the overview.
+2. [Create a client secret](https://learn.microsoft.com/en-us/entra/identity-platform/how-to-add-credentials).
+   Put its **value** in `FYRR_AZURE_CLIENT_SECRET` on the writer and replace
+   it before the secret expires.
+3. Assign [Storage Blob Data Reader](https://learn.microsoft.com/en-us/azure/storage/blobs/assign-azure-role-data-access)
+   to the app's service principal on the container.
+4. Keep `api_endpoint` and replace the `access_token` line in the example
+   with this block. Use your own IDs.
+
+```toml
+[sources.settings.app]
+tenant_id = "11111111-1111-4111-8111-111111111111"
+client_id = "22222222-2222-4222-8222-222222222222"
+client_secret = { env = "FYRR_AZURE_CLIENT_SECRET" }
+```
+
+With an app, use the account's [Azure Blob endpoint](https://learn.microsoft.com/en-us/azure/storage/common/storage-account-overview#storage-account-endpoints),
+either `https://<account>.blob.core.windows.net` or
+`https://<account>.z<N>.blob.storage.azure.net` (N from 1 to 50).
+For Azurite or a custom domain, use a pasted token.
+
+The writer uses [Entra client credentials](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-client-creds-grant-flow)
+with the [Azure Storage](https://learn.microsoft.com/en-us/rest/api/storageservices/authorize-with-azure-active-directory)
+scope `https://storage.azure.com/.default`. It keeps the token in memory
+and renews it before expiry. On a 401 while listing or downloading blobs,
+it gets a fresh token and retries that request once.
+
+If `fyrr writer status --sources` or its `--json` output shows
+`azure_blob_token_refused`, check the tenant ID, client ID, secret and
+Storage Blob Data Reader role. If you pasted a token, replace it.
+A successful sync of the same kind clears the failure.
 
 ## Documents
 
@@ -99,12 +141,29 @@ text. For a scan, add a text layer with OCR, then sync and commit again.
 
 ## Synchronized access
 
-First [set up `sync`](access.md#set-it-up). Each person needs an access token of their own:
+First [set up `sync`](access.md#set-it-up). The app reads content only.
+Each reader needs a separate personal Entra token for Azure Storage.
+The writer never renews these tokens or uses the app to act as a reader.
 
 ```toml
 [[sources.settings.profiles]]
 user_id = "alice"
 access_token = { env = "FYRR_AZURE_ALICE" }
+```
+
+To replace Alice's token without restarting the writer, add this mapping
+to the [writer credentials](../cli.md#store-a-credential).
+
+```toml
+[writer.credentials]
+FYRR_AZURE_ALICE = "azure-alice"
+```
+
+Put her new personal token in `FYRR_AZURE_ALICE` and run this command
+before each expiry. The next permissions sync uses the new token.
+
+```sh
+fyrr writer credential --name azure-alice --from-env FYRR_AZURE_ALICE
 ```
 
 [Connect](access.md#connect-accounts-to-people)

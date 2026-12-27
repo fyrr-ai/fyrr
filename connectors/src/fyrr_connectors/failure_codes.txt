@@ -16,6 +16,8 @@ azure_blob_metadata_invalid
 azure_blob_page_invalid
 azure_blob_partial_response
 azure_blob_path_invalid
+azure_blob_token_invalid
+azure_blob_token_refused
 azure_blob_xml_invalid
 azure_blob_xml_limit
 azure_devops_content_invalid

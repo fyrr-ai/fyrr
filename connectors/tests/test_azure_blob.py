@@ -1,18 +1,20 @@
 """Loopback Azure Blob REST scans through the installed provider."""
 
 import hashlib
+import json
 import sys
+from contextlib import contextmanager
 from dataclasses import asdict
 from itertools import product
 from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
 from documents import pdf, word
-from fake_http import JsonHandler, Serving
+from fake_http import JsonHandler, Serving, WorldAdapter
 from file_scans import TALK, check_content, check_quarantine, only_quarantined, talk_sections
 from file_scans import scan as file_scan
 
-from fyrr_connectors import _http, runtime, testkit
+from fyrr_connectors import _http, _snapshot_http, host, runtime, testkit
 from fyrr_connectors.azure_blob.config import Scope, Settings
 from fyrr_connectors.azure_blob.connector import _matches_endpoint
 from fyrr_connectors.config import ConfigError
@@ -39,20 +41,36 @@ def test_azurite_endpoint_must_echo_the_local_account():
 @pytest.fixture
 def azure(monkeypatch):
     monkeypatch.setenv("FYRR_TEST_AZURE", "synthetic")
+    with _serve() as fixture:
+        yield fixture
+
+
+@contextmanager
+def _serve():
+    requests = []
     calls = []
     versions = {"synthetic": "0xABC"}
     download: dict = {"status": 200, "body": BODY, "headers": {"ETag": ETAG}}
 
     class Handler(JsonHandler):
+        def do_POST(self):
+            if self.path == "/fake/request_log":
+                result = {"total": len(requests), "personal": requests.count("alice")}
+                requests.clear()
+                return self.send_json(200, {"result": result})
+            self.send_json(404, {})
+
         def do_GET(self):
             token = self.headers.get("Authorization", "").removeprefix("Bearer ")
+            requests.append(token)
             if (
                 token not in versions
                 or self.headers["Authorization"] != "Bearer " + token
                 or not self.headers.get("x-ms-date")
                 or not self.headers.get("x-ms-version")
             ):
-                return self.send_json(401, {})
+                status = {"denied-marker": 403, "limited-marker": 429}
+                return self.send_json(status.get(token, 401), {"error": "response-marker"})
             url = urlsplit(self.path)
             query = parse_qs(url.query)
             calls.append((url.path, query, self.headers.get("If-Match")))
@@ -105,6 +123,169 @@ def azure(monkeypatch):
             ).documents[-1]["body"]
 
         yield run, pages, download, calls, server.endpoint, versions
+
+
+def test_app_renewal(azure, monkeypatch, caplog, capsys):
+    _, pages, _, _, endpoint, _ = azure
+    origin = "https://example.blob.core.windows.net"
+    tenant = "11111111-1111-4111-8111-111111111111"
+    client = "22222222-2222-4222-8222-222222222222"
+    secret = "marker-secret+&="
+    caplog.set_level("DEBUG")
+    monkeypatch.setenv("SECRET", secret)
+    monkeypatch.setenv("ALICE", "marker-alice")
+    monkeypatch.setenv("BOB", "marker-bob")
+    app = dict(tenant_id=tenant, client_id=client, client_secret={"env": "SECRET"})
+    profiles = [
+        {"user_id": user, "access_token": {"env": user.upper()}} for user in ("alice", "bob")
+    ]
+    source = dict(
+        provider="azure-blob",
+        source_id="docs",
+        permissions="sync",
+        settings=dict(app=app, api_endpoint=origin, profiles=profiles),
+        scope=SCOPE,
+        limits=asdict(testkit.DEFAULT_LIMITS),
+    )
+    listing = "/team-docs"
+    calls, issued = [], []
+    now = 0
+    login = api = 200
+    invalid = None
+    original = _http.session
+
+    def answer(request):
+        nonlocal now
+        auth = request.headers.get("Authorization")
+        assert "Cookie" not in request.headers
+        if request.url == f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token":
+            assert (
+                request.method == "POST" and auth is None and "x-ms-version" not in request.headers
+            )
+            assert request.headers["Content-Type"] == "application/x-www-form-urlencoded"
+            assert parse_qs(request.body) == {
+                "grant_type": ["client_credentials"],
+                "client_id": [client],
+                "client_secret": [secret],
+                "scope": ["https://storage.azure.com/.default"],
+            }
+            if login != 200:
+                return login, {"error": secret}, {"Location": "https://other.example/leak"}
+            if invalid is not None:
+                return 200, invalid, {}
+            token = f"marker-issued-{len(issued)}"
+            issued.append("Bearer " + token)
+            return 200, {"access_token": token, "expires_in": 100}, {"Set-Cookie": "id=login"}
+        url = urlsplit(request.url)
+        assert request.method == "GET" and request.url.startswith(origin + "/")
+        assert url.path in (listing, PATH)
+        assert request.headers.get("If-Match") == (ETAG if url.path == PATH else None)
+        calls.append((url.path, auth))
+        if api != 200 and url.path == failure_path:
+            return api, {"error": auth}, {"Retry-After": "0"}
+        if (
+            auth == "Bearer marker-alice"
+            or len(issued) == 2
+            or (len(issued) == 3 and url.path == PATH)
+        ):
+            return 401, {"error": auth}, {}
+        if url.path == PATH:
+            return 200, BODY, {"Content-Length": str(len(BODY)), "ETag": ETAG}
+        if len(issued) == 1:
+            now += 95
+        page = pages[1 if "marker" in parse_qs(url.query) else 0]
+        return 200, page.replace(endpoint, origin).encode(), {}
+
+    def session(headers=None):
+        opened = original(headers)
+        opened.mount("https://", WorldAdapter(answer))
+        return opened
+
+    monkeypatch.setattr(_http, "session", session)
+    monkeypatch.setattr(_snapshot_http, "monotonic", lambda: now)
+    monkeypatch.setattr(_http.time, "sleep", lambda wait: None)
+    monkeypatch.setattr("requests.sessions.get_netrc_auth", lambda url: ("user", "password"))
+    [batch] = runtime.open_connector(source).content(None)
+    [row] = batch.changes.to_pylist()
+    one, two, three, four = issued
+    assert calls == [(listing, one), (listing, two), (listing, three), (PATH, three), (PATH, four)]
+    output = [row, batch.cursor]
+    calls.clear()
+    known = {row["root_id"]: row["source_revision"]}
+
+    def permissions():
+        entries = iter([list(known.items())])
+        scan = runtime.open_connector(
+            source, revision_view=(lambda roots: known, lambda: next(entries, []))
+        )
+        return next(scan.permissions(None)).documents
+
+    [grant] = permissions()
+    assert grant.readers == ("usr:profile:docs:bob",)
+    assert calls.count((listing, "Bearer marker-alice")) == 2
+    assert calls.count((PATH, "Bearer marker-bob")) == 2
+    assert len(issued) == 5
+    with monkeypatch.context() as patch:
+        patch.setenv("ALICE", secret)
+        with pytest.raises(ConfigError, match="dedicated token"):
+            permissions()
+        patch.setitem(profiles[0]["access_token"], "env", "SECRET")
+        with pytest.raises(ConfigError, match="dedicated token"):
+            runtime.open_connector(source)
+
+    for login, status, path, count, cause in [
+        (307, 200, listing, 0, "other"),
+        (400, 200, listing, 0, "credential_refused"),
+        (401, 200, listing, 0, "credential_refused"),
+        (403, 200, listing, 0, "permission_missing"),
+        (429, 200, listing, 0, "rate_limited"),
+        (500, 200, listing, 0, "other"),
+        (503, 200, listing, 0, "other"),
+        (200, 401, listing, 2, "credential_refused"),
+        (200, 401, PATH, 4, "credential_refused"),
+        (200, 403, listing, 1, "permission_missing"),
+        (200, 429, listing, 6, "rate_limited"),
+        (200, 500, listing, 6, "other"),
+        (200, 503, PATH, 8, "other"),
+    ]:
+        api, failure_path = status, path
+        calls.clear()
+        with pytest.raises((_http.ApiError, ValueError)) as failure:
+            next(runtime.open_connector(source).content(None))
+        report = host._failure(failure.value)
+        assert len(calls) == count and report["cause"] == cause
+        assert (report["code"] == "azure_blob_token_refused") == (login in (400, 401))
+        output.extend([str(failure.value), report])
+    login = api = 200
+    valid = {"access_token": "marker-issued", "expires_in": 100}
+    for body in (
+        b"marker-invalid",
+        b" " * (64 << 10) + json.dumps(valid).encode(),
+        [],
+        {"access_token": "marker-issued"},
+        {"expires_in": 100},
+        valid | {"error": secret},
+        valid | {"access_token": "bad token"},
+        *(valid | {"expires_in": n} for n in (False, True, 0, -1, 2**31, "1", 1.5)),
+    ):
+        invalid = body
+        with pytest.raises(ValueError, match=r"^azure_blob_token_invalid$") as failure:
+            next(runtime.open_connector(source).content(None))
+        output.extend([str(failure.value), host._failure(failure.value)])
+    for settings in ({}, {"app": app, "access_token": {"env": "ALICE"}}):
+        with pytest.raises(ConfigError, match="exactly one"):
+            Settings.parse({"api_endpoint": origin, **settings})
+    for other in (
+        endpoint,
+        origin + ".other.test",
+        origin + ":8080",
+        "https://example.z51.blob.storage.azure.net",
+        origin.replace("example", "a.b"),
+    ):
+        with pytest.raises(ConfigError, match="api_endpoint"):
+            Settings.parse({"api_endpoint": other, "app": app})
+    output.extend([caplog.text, *capsys.readouterr()])
+    assert "marker-" not in str(output)
 
 
 def test_recursive_listing_and_conditional_download(azure):
@@ -466,3 +647,10 @@ def test_reader_revisions(azure, monkeypatch):
     with pytest.raises(ConfigError, match="duplicate user ID"):
         scan("new")
     assert not calls
+
+
+if __name__ == "__main__":
+    with _serve() as (*_, endpoint, versions):
+        versions["alice"] = versions["synthetic"]
+        print(json.dumps({"endpoint": endpoint}), flush=True)
+        sys.stdin.read()
