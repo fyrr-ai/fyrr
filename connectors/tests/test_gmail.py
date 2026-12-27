@@ -1117,33 +1117,48 @@ def test_team_malformed_message(team):
 
 
 @pytest.mark.parametrize("failure", [404, "response_limit"])
-def test_team_message_failure(team, failure):
+@pytest.mark.parametrize("full", [False, True])
+def test_team_message_failure(team, monkeypatch, failure, full):
     team.members[:] = team.members[1:2]
     team.messages["b@example.com"] = ["first", "lost", "last"]
     team.plain.add("first")
     team.scope["include_attachments"] = True
-    cursor = team.sync(None)
-    # Dropping attachments requires a new copy of lost and last, but not first.
-    team.scope["include_attachments"] = False
+    with monkeypatch.context() as patch:
+        if full:
+            # Publish body-only copies while the encoded attachments exceed the limit.
+            patch.setattr(_http, "MAX_RESPONSE", 4096)
+            team.copies = 250
+        [initial] = team.source().content(None)
+    team.known.update((r["root_id"], r["source_revision"]) for r in initial.changes.to_pylist())
+    # A full refresh can now add the files. A normal sync drops them instead.
+    team.scope["include_attachments"] = full
     team.messages["b@example.com"].append("new")
     if failure == 404:
         team.refused = "lost"
     else:
         team.oversized = "lost"
-    [batch] = team.source().content(cursor)
+    [batch] = team.source(full=full).content(initial.cursor)
     rows = {r["root_id"]: r for r in batch.changes.to_pylist()}
     assert {"gmail:b:last", "gmail:b:new"} <= rows.keys()
-    assert len(rows["gmail:b:last"]["sections"]) == 1
+    assert len(rows["gmail:b:last"]["sections"]) == 1 + full
     if failure == 404:
         assert "gmail:b:lost" not in rows
     else:
         assert rows["gmail:b:lost"]["sections"][0]["text"] == "\0"
-    team.known.update((root, row["source_revision"]) for root, row in rows.items())
+    # Quarantine leaves the previously published revision in place.
+    for root in ("gmail:b:last", "gmail:b:new"):
+        team.known[root] = rows[root]["source_revision"]
     assert {root for root, readers in team.grants().items() if not readers} == {"gmail:b:lost"}
     team.refused = team.oversized = None
-    team.sync(batch.cursor)
-    assert [p.split("/")[-1] for _, p in team.calls if "/messages/" in p] == ["lost"]
+    cursor = team.sync(batch.cursor)
+    if full:
+        assert team.known["gmail:b:lost"].startswith("files:")
+        assert not any(p.endswith("/messages/first") for _, p in team.calls)
+    else:
+        assert [p.split("/")[-1] for _, p in team.calls if "/messages/" in p] == ["lost"]
     assert all(team.grants().values())
+    team.sync(cursor)
+    assert not any("/messages/" in p for _, p in team.calls)
 
 
 @pytest.mark.parametrize("failure", [403, 404, "refresh", "full"])

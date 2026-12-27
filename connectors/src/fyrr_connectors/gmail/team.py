@@ -118,6 +118,10 @@ class Team:
                 yield uid, api, ids
                 self.pages = api.pages
 
+    def _quarantine(self, uid: str, identity: str) -> Upsert:
+        doc = _document(self.accounts[uid], identity, "", "\0", None)
+        return self.gmail._document_change(replace(doc, root_id=f"gmail:{uid}:{identity}"))
+
     def _row(self, api, uid: str, identity: str) -> Upsert | None:
         account = self.accounts[uid]
         scope = self.context.scope
@@ -137,10 +141,9 @@ class Team:
                 incomplete=incomplete,
             )
         except ValueError as error:
-            if not str(error).startswith("gmail_") and str(error) != "response_limit":
+            if not str(error).startswith("gmail_"):
                 raise
-            # Quarantine only the malformed or oversized message.
-            doc = _document(account, identity, "", "\0", None)
+            return self._quarantine(uid, identity)
         if doc is None:
             return None
         row = self.gmail._document_change(replace(doc, root_id=f"gmail:{uid}:{identity}"))
@@ -249,6 +252,7 @@ class Team:
                 missing.difference_update(prefix + i for i in ids)
                 saved = pending.get(uid, after if uid == start else "")
                 offset = ids.index(saved) + 1 if saved in ids else 0
+                retry = False
                 for index, identity in enumerate(ids):
                     root = prefix + identity
                     if index < offset and root in known:
@@ -260,20 +264,29 @@ class Team:
                     except (ValueError, _http.ApiError) as error:
                         if str(error) == "invalid_page":
                             raise
-                        failed.add(uid)
-                        # A listed message can disappear before its detail read.
-                        if getattr(error, "status", 0) == 404:
-                            continue
-                        break
+                        # A normal scan would skip the old published revision.
+                        # Keep the full refresh checkpoint before the first failure.
+                        if uid in pending and root in known:
+                            retry = True
+                        if str(error) == "response_limit":
+                            row = self._quarantine(uid, identity)
+                        else:
+                            failed.add(uid)
+                            if getattr(error, "status", 0) == 404:
+                                continue
+                            break
                     # A new arrival before the saved message must not rewind the cursor.
                     last = saved if index < offset else identity
+                    if retry:
+                        last = pending[uid]
                     if row and row.source_revision != known.get(root):
                         yield row, lambda u=uid, i=last: advance(u, i)
                     else:
                         advance(uid, last)
                         yield None
                 else:
-                    pending.pop(uid, None)
+                    if not retry:
+                        pending.pop(uid, None)
                 # Even an unchanged mailbox can exhaust the listing budget.
                 advance(uid, "")
             # A resumed pass skipped a prefix. Only an unbroken walk can
