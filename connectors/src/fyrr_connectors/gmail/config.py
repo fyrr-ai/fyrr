@@ -15,35 +15,29 @@ class Settings(GoogleSettings):
 
 
 EXCLUDED = {"DRAFT", "SPAM", "TRASH"}
-EMAIL = r"^[A-Za-z0-9._+'-]+@[A-Za-z0-9.-]+$"
+_LABEL = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
+_TEAM_EMAIL = (
+    r"^(?=.{1,254}$)(?=.{1,64}@)"
+    r"[a-zA-Z0-9_+'-]+(?:[.][a-zA-Z0-9_+'-]+)*@"
+    rf"{_LABEL}(?:[.]{_LABEL})+$"
+)
 
 
 def address(value) -> bool:
-    if not isinstance(value, str) or len(value) > 254:
-        return False
-    local, _, domain = value.partition("@")
-    return (
-        len(local) <= 64
-        and re.fullmatch(r"[a-zA-Z0-9_+'-]+(?:[.][a-zA-Z0-9_+'-]+)*", local) is not None
-        and "." in domain
-        and all(
-            re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
-            for label in domain.split(".")
-        )
-    )
+    return isinstance(value, str) and re.fullmatch(_TEAM_EMAIL, value) is not None
 
 
 class Scope(ConfigModel):
     account: str = setting(
         default="",
         description="Primary email address returned by the Gmail profile",
-        pattern=EMAIL,
+        pattern=r"^[A-Za-z0-9._+'-]+@[A-Za-z0-9.-]+$",
     )
     group: str | None = setting(
-        default=None, description="Opt-in Workspace group email", pattern=EMAIL
+        default=None, description="Opt-in Workspace group email", pattern=_TEAM_EMAIL
     )
     admin: str | None = setting(
-        default=None, description="Directory reader for the group", pattern=EMAIL
+        default=None, description="Directory reader for the group", pattern=_TEAM_EMAIL
     )
     since_days: int | None = setting(
         default=None, minimum=1, maximum=365, description="Days of team mail to keep (default 30)"

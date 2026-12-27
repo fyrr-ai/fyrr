@@ -1,6 +1,7 @@
 """Gmail label scans through the installed provider and a loopback Gmail API."""
 
 import json
+import re
 from base64 import urlsafe_b64encode
 from copy import deepcopy
 from dataclasses import asdict, replace
@@ -879,10 +880,14 @@ def team(monkeypatch):
 
     world = FakeDrive()
     members = []
-    for uid in "abc":
+
+    def join(uid):
         email = f"{uid}@example.com"
         world.user(email)
         members.append({"id": uid, "type": "USER", "status": "ACTIVE", "email": email})
+
+    for uid in "abc":
+        join(uid)
     settings = {"service_account": {"env": "FYRR_KEY"}}
     scope = {"group": "team@example.com", "admin": ADMIN, "label_id": LABEL, "since_days": 7}
     state = SimpleNamespace(
@@ -892,7 +897,9 @@ def team(monkeypatch):
         calls=[],
         windows=[],
         failure=None,
-        extra=[],
+        join=join,
+        messages={},
+        quota=None,
         refused=None,
         tail={},
         directory=iter(()),
@@ -945,15 +952,17 @@ def team(monkeypatch):
         if path == "messages":
             state.windows.append(query["q"][0])
             assert query["labelIds"] == [LABEL]
+            ids = state.messages.get(account, ["shared", "private"])
             if "pageToken" not in query:
-                return 200, {"messages": [{"id": "shared"}], "nextPageToken": TOKEN}, {}
+                return 200, {"messages": [{"id": ids[0]}], "nextPageToken": TOKEN}, {}
             assert query["pageToken"] == [TOKEN]
-            ids = ["private", *state.extra] if account == "b@example.com" else ["private"]
-            return 200, {"messages": [{"id": i} for i in ids]}, {}
+            return 200, {"messages": [{"id": i} for i in ids[1:]]}, {}
         identity = path.split("/")[1]
-        if account == "b@example.com" and identity == state.refused:
-            if identity == "third":
+        if account == state.quota:
+            reads = sum(u == account and "/messages/" in p for u, p in state.calls)
+            if reads > (6 if scope["include_attachments"] else 2):
                 return 403, _quota("userRateLimitExceeded"), {}
+        if account == "b@example.com" and identity == state.refused:
             return 404, {}, {}
         text = "Přehled 東京" if identity == "shared" else account
         if "/attachments/" in path:
@@ -982,11 +991,21 @@ def team(monkeypatch):
     def listed():
         return {root for batch in source().listing(None) for root in batch.root_ids}
 
+    def sync(cursor, *, full=False):
+        state.calls.clear()
+        for batch in source(full=full).content(cursor):
+            cursor = batch.cursor
+            for row in batch.changes.to_pylist():
+                assert len(row["sections"]) == 1 + scope["include_attachments"]
+                state.known[row["root_id"]] = row["source_revision"]
+        return cursor
+
     with FakeServer(world) as login:
         key = json.loads(login.service_account)
         monkeypatch.setenv("FYRR_KEY", json.dumps(key | {"token_uri": TOKEN_AUDIENCE}))
         monkeypatch.setattr(_http, "session", session)
         state.source = source
+        state.sync = sync
         state.grants = grants
         state.listed = listed
         yield state
@@ -1119,18 +1138,9 @@ def test_team_attachments(team, monkeypatch, failure):
 def test_team_refresh_retry(team, monkeypatch, failure):
     quota = failure == "quota"
     if quota:
-        team.extra = ["third", "fourth", "fifth"]
+        team.messages["b@example.com"] = ["shared", "private", "third", "fourth", "fifth"]
     team.scope["include_attachments"] = not quota
-
-    def sync(cursor, *, full=False):
-        for batch in team.source(full=full).content(cursor):
-            cursor = batch.cursor
-            for row in batch.changes.to_pylist():
-                assert len(row["sections"]) == 1 + team.scope["include_attachments"]
-                team.known[row["root_id"]] = row["source_revision"]
-        return cursor
-
-    cursor = sync(None)
+    cursor = team.sync(None)
     team.scope["include_attachments"] = False
     with monkeypatch.context() as patch:
         if failure == 403:
@@ -1138,25 +1148,67 @@ def test_team_refresh_retry(team, monkeypatch, failure):
             # Run out of budget in the next mailbox after the failed profile.
             patch.setattr(_http, "MAX_PAGES", 16)
         elif quota:
-            team.refused = "third"
+            team.quota = "b@example.com"
         else:
             team.refused = "shared"
             team.failure = "c@example.com"
-        cursor = sync(cursor, full=quota)
-    team.failure = team.refused = None
-    if not quota:
+        cursor = team.sync(cursor, full=quota)
+    team.failure = team.refused = team.quota = None
+    if quota:
+        team.messages["b@example.com"].insert(0, "new")
+        # Spend the last request on a new arrival before the saved message.
+        with monkeypatch.context() as patch:
+            patch.setattr(_http, "MAX_PAGES", 9)
+            cursor = team.sync(cursor)
+        assert "gmail:b:new" in team.known
+    else:
         grants = team.grants()
         assert grants["gmail:a:shared"] and not grants["gmail:b:shared"]
-    team.calls.clear()
-    sync(cursor)
+    team.sync(cursor)
     assert not any(user == "a@example.com" for user, _ in team.calls)
     reads = [
         path.split("/")[-1]
         for user, path in team.calls
         if user == "b@example.com" and "/messages/" in path
     ]
-    assert reads == (team.extra if quota else ["shared", "private"])
+    assert reads == (["third", "fourth", "fifth"] if quota else ["shared", "private"])
     assert all(team.grants().values())
+
+
+def test_team_persistent_failure(team):
+    team.scope["include_attachments"] = True
+    cursor = team.sync(None)
+    team.failure = "b@example.com"
+    team.scope["include_attachments"] = False
+    cursor = team.sync(cursor)
+    team.join("0")
+    for uid in "ac":
+        team.messages[f"{uid}@example.com"] = ["new", "shared", "private"]
+    cursor = team.sync(cursor)
+    assert {"gmail:a:new", "gmail:c:new", "gmail:0:shared", "gmail:0:private"} <= team.known.keys()
+    team.failure = None
+    assert not team.grants()["gmail:b:shared"]
+    team.sync(cursor)
+    assert all(team.grants().values())
+
+
+@pytest.mark.parametrize("attachments", [False, True])
+def test_team_quota_after_failure(team, monkeypatch, attachments):
+    team.scope["include_attachments"] = attachments
+    team.join("d")
+    team.failure = "b@example.com"
+    team.quota = "c@example.com"
+    ids = ["one", "two", "three", "four", "five"]
+    for uid in "cd":
+        team.messages[f"{uid}@example.com"] = ids
+    # Two messages per run, including each download and parent recheck.
+    budget = 19 if attachments else 15
+    monkeypatch.setattr(_http, "MAX_PAGES", budget)
+    cursor = None
+    for _ in range(6):
+        cursor = team.sync(cursor)
+        assert len(team.calls) <= budget
+    assert {f"gmail:{uid}:{i}" for uid in "cd" for i in ids} <= team.known.keys()
 
 
 def test_team_configuration():
@@ -1167,7 +1219,10 @@ def test_team_configuration():
     scan("gmail", key, scope, {}, readers=())
     fields = Scope.json_schema()["properties"]
     for field in ("group", "admin"):
-        assert fields[field]["pattern"] == fields["account"]["pattern"]
+        pattern = fields[field]["pattern"]
+        assert re.fullmatch(pattern, "a.b+c@sub-domain.example.com")
+        for invalid in ("team@example", "a@b", "admin@-example.org", "a@example-.org", "a..b@c.d"):
+            assert not re.fullmatch(pattern, invalid)
     for bad in (
         {"account": ACCOUNT},
         {"admin": "bad"},

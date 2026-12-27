@@ -80,12 +80,15 @@ class Team:
         self.query = f"-in:drafts after:{int(time()) - (scope.since_days or 30) * 86400}"
         self.sessions: dict = {}
 
-    def _walk(self, start: str = "", after: str = ""):
+    def _walk(self, start: str = "", after: str = "", failed: set[str] | None = None):
         label = self.context.scope.label_id
         total = 0
-        for uid, account in sorted(self.accounts.items()):
-            if uid < start or (uid == start and not after):
+        # A failed refresh pins the checkpoint. Wrap back to earlier mailboxes
+        # for new arrivals only if the resumed walk hits a failure.
+        for uid in sorted(self.accounts, key=lambda uid: (uid < start, uid)):
+            if (uid < start and not failed) or (uid == start and not after):
                 continue
+            account = self.accounts[uid]
             if uid not in self.sessions:
                 self.sessions[uid] = self.context.settings.sessions(
                     "gmail.readonly", subject=account
@@ -200,7 +203,7 @@ class Team:
 
         def changes():
             nonlocal position
-            for uid, api, ids in self._walk(start, after):
+            for uid, api, ids in self._walk(start, after, failed if mode == "refresh" else None):
                 prefix = f"gmail:{uid}:"
                 if mode == "refresh":
                     # "~" precedes the first message. An empty ID skips this mailbox.
@@ -211,9 +214,17 @@ class Team:
                     continue
                 missing.difference_update(prefix + i for i in ids)
                 offset = ids.index(after) + 1 if uid == start and after in ids else 0
-                for identity in ids[offset:]:
+                for index, identity in enumerate(ids):
                     root = prefix + identity
-                    if mode == "scan" and known.get(root, "").startswith(_BODY_ONLY):
+                    if index < offset and root in known:
+                        continue
+                    # Replaying a prefix would spend the same quota every run.
+                    # With files off, still replace any copy that may contain them.
+                    if (
+                        (mode == "scan" or failed)
+                        and root in known
+                        and (scope.include_attachments or known[root].startswith(_BODY_ONLY))
+                    ):
                         continue
                     try:
                         row = self._row(api, uid, identity)
@@ -222,10 +233,12 @@ class Team:
                             raise
                         failed.add(uid)
                         break
+                    # A new arrival before the saved message must not rewind the cursor.
+                    checkpoint = after if index < offset else identity
                     if row and row.source_revision != known.get(root):
-                        yield row, lambda u=uid, i=identity: advance(u, i)
+                        yield row, lambda u=uid, i=checkpoint: advance(u, i)
                     else:
-                        advance(uid, identity)
+                        advance(uid, checkpoint)
                         yield None
                 # Even an unchanged mailbox can exhaust the listing budget.
                 advance(uid, "")
@@ -245,7 +258,8 @@ class Team:
             if missing:
                 missing -= self.roots(known)
         except ValueError as error:
-            if str(error) != "invalid_page" or not position or (position == cursor and not failed):
+            stalled = position == cursor and not failed and not batcher
+            if str(error) != "invalid_page" or not position or stalled:
                 raise
             if batcher:
                 yield ContentBatch(changes=batcher.take()[1], cursor=position)
