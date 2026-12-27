@@ -276,8 +276,6 @@ class Team:
                 saved = pending.get(uid, after if uid == start else "")
                 offset = ids.index(saved) + 1 if saved in ids else 0
                 retry = retries.setdefault(uid, set())
-                if retry:
-                    retry.intersection_update(ids)
                 for index, identity in enumerate(ids):
                     root = prefix + identity
                     if identity not in retry:
@@ -333,6 +331,10 @@ class Team:
                 yield replace(batch, cursor=sent)
             if missing:
                 missing -= self.roots(known)
+                # Only two complete walks can retire a missing message's retry.
+                for uid, retry in retries.items():
+                    if retry:
+                        retries[uid] = {i for i in retry if f"gmail:{uid}:{i}" not in missing}
         except ValueError as error:
             position = checkpoint()
             stalled = position == cursor and not failed and not batcher

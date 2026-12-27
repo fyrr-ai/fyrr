@@ -905,6 +905,7 @@ def team(monkeypatch):
         refused=None,
         oversized=None,
         tail={},
+        message_pages=iter(()),
         directory=iter(()),
         damaged=False,
         copies=1,
@@ -960,7 +961,8 @@ def team(monkeypatch):
             if "pageToken" not in query:
                 return 200, {"messages": [{"id": ids[0]}], "nextPageToken": TOKEN}, {}
             assert query["pageToken"] == [TOKEN]
-            return 200, {"messages": [{"id": i} for i in ids[1:]]}, {}
+            page = next(state.message_pages, ids[1:])
+            return 200, {"messages": [{"id": i} for i in page]}, {}
         identity = path.split("/")[1]
         if account == state.quota:
             reads = sum(u == account and "/messages/" in p for u, p in state.calls)
@@ -1121,8 +1123,8 @@ def test_team_malformed_message(team):
 
 
 @pytest.mark.parametrize("failure", [404, "response_limit"])
-@pytest.mark.parametrize("full", [False, True])
-def test_team_message_failure(team, monkeypatch, failure, full):
+@pytest.mark.parametrize(("full", "omit_once"), [(False, False), (True, False), (True, True)])
+def test_team_message_failure(team, monkeypatch, failure, full, omit_once):
     team.members[:] = team.members[1:2]
     team.messages["b@example.com"] = ["first", "lost", "last"]
     team.plain.add("first")
@@ -1153,8 +1155,13 @@ def test_team_message_failure(team, monkeypatch, failure, full):
     for root in ("gmail:b:last", "gmail:b:new"):
         team.known[root] = rows[root]["source_revision"]
     assert {root for root, readers in team.grants().items() if not readers} == {"gmail:b:lost"}
+    cursor = batch.cursor
+    if omit_once:
+        # Only the first walk misses lost. The second still lists it for retry.
+        team.message_pages = iter([["last", "new"]])
+        cursor = team.sync(cursor)
     team.refused = team.oversized = None
-    cursor = team.sync(batch.cursor)
+    cursor = team.sync(cursor)
     if full:
         assert team.known["gmail:b:lost"].startswith("files:")
     reads = [p.split("/messages/")[1] for _, p in team.calls if "/messages/" in p]
