@@ -9,7 +9,6 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from email.message import Message
-from itertools import chain, islice
 from typing import Self
 from urllib.parse import quote
 
@@ -191,6 +190,29 @@ def _read(api, identity: str, account: str, label: str) -> Document | None:
     return None if EXCLUDED.intersection(labels) else _message(item, account)
 
 
+def _verified_prefix(ids: list[str], account: str, known: dict[str, str], saved: str) -> set[str]:
+    # The first indexed ID anchors the prefix even when earlier arrivals
+    # have since been published. Unknown IDs still need a read on every run.
+    match = re.fullmatch(r"([0-9]{1,6}):([a-zA-Z0-9_-]+):([0-9a-f]{64})", saved)
+    if not match:
+        return set()
+    count, first, expected = match.groups()
+    digest = hashlib.sha256()
+    verified: set[str] = set()
+    for identity in ids:
+        if not verified and identity != first:
+            continue
+        root = f"gmail:{account}:{identity}"
+        if root in known:
+            verified.add(root)
+            digest.update(f"{identity}:{known[root]}\n".encode())
+            if len(verified) == int(count):
+                if digest.hexdigest() == expected:
+                    return verified
+                break
+    return set()
+
+
 class Gmail(DelegatedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
@@ -266,43 +288,53 @@ class Gmail(DelegatedSnapshot[Settings, Scope]):
         seen: set[str] = set()
         batcher = ContentBatcher(self.context.limits)
         digest = hashlib.sha256()
+        published = 0
+        first = ""
         complete = False
 
         def checkpoint() -> str:
-            return (
-                f"{stamp}:{len(seen)}:{digest.hexdigest()}" if refresh and not complete else stamp
-            )
+            if refresh and not complete:
+                return f"{stamp}:{published}:{first}:{digest.hexdigest()}"
+            return stamp
 
         def changes() -> Iterator[Upsert | None]:
-            nonlocal complete, digest
+            nonlocal complete, first, published
             with self._mailbox() as (api, account, label):
                 ids = _ids(api, label, account)
-                # A reset, renderer upgrade or change of audience needs fresh
-                # bodies even for indexed IDs. Resume only a matching prefix
-                # of the live listing and the writer's durable revisions.
-                if refresh and not self.context.full and cursor and cursor.startswith(stamp + ":"):
-                    count = cursor.split(":")[2]
-                    if re.fullmatch(r"[0-9]{1,6}", count):
-                        prefix = list(islice(ids, int(count)))
-                        for identity in prefix:
-                            root = f"gmail:{account}:{identity}"
-                            seen.add(root)
-                            digest.update(f"{identity}:{known.get(root, '')}\n".encode())
-                        if checkpoint() != cursor:
-                            ids = chain(prefix, ids)
-                            digest = hashlib.sha256()
-                            seen.clear()
+                resume = not self.context.full and cursor and cursor.startswith(stamp + ":")
+                verified: set[str] = set()
+                available = _http.MAX_ENTRIES
+                if self.context.permissions == "sync" or resume:
+                    listed = list(ids)
+                    if self.context.permissions == "sync":
+                        # Each access walk needs the complete listing plus one
+                        # independent body read for every indexed message in it.
+                        indexed = sum(f"gmail:{account}:{i}" in known for i in listed)
+                        available = _http.MAX_PAGES - api.pages - indexed
+                    if resume and cursor:
+                        verified = _verified_prefix(
+                            listed, account, known, cursor[len(stamp) + 1 :]
+                        )
+                    ids = iter(listed)
                 for identity in ids:
                     root = f"gmail:{account}:{identity}"
-                    if not refresh and root in known:
-                        seen.add(root)
+                    if root not in known and available <= 0:
                         continue
-                    if doc := _read(api, identity, account, label):
+                    change = None
+                    if root not in verified and (refresh or root not in known):
+                        doc = _read(api, identity, account, label)
+                        if doc is None:
+                            continue
                         change = self._listed_change(doc, known, seen)
-                        seen.add(root)
-                        if refresh:
-                            revision = change.source_revision if change else known[root]
-                            digest.update(f"{identity}:{revision}\n".encode())
+                    seen.add(root)
+                    if root not in known:
+                        available -= 1
+                    elif refresh:
+                        first = first or identity
+                        published += 1
+                        revision = change.source_revision if change else known[root]
+                        digest.update(f"{identity}:{revision}\n".encode())
+                    if change or (refresh and root not in verified):
                         yield change
             # A root missed by this walk might return on confirmation. Do
             # not mark its old audience or rendering as already refreshed.

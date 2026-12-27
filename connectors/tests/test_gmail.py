@@ -291,7 +291,7 @@ def test_explicit_scope():
             Scope.parse({"account": account, "label_id": label})
 
 
-@pytest.mark.parametrize(("size", "width"), [(9899, 100), (9900, 100), (10001, 37)])
+@pytest.mark.parametrize(("size", "width"), [(9899, 100), (9900, 100), (10001, 37), (10500, 500)])
 def test_large_label(monkeypatch, size, width):
     monkeypatch.setenv("FYRR_GMAIL_TOKEN", "test-token")
     source = {
@@ -303,13 +303,21 @@ def test_large_label(monkeypatch, size, width):
         "scope": {"account": ACCOUNT, "label_id": LABEL},
         "limits": asdict(testkit.DEFAULT_LIMITS),
     }
-    label = [str(i) for i in range(size)]
+    synchronized = size == 10500
+    label = [str(i) for i in range(60 if synchronized else size)]
+    revoked = False
+    if synchronized:
+        monkeypatch.setenv("FYRR_GMAIL_READER", "reader")
+        source.update(permissions="sync", readers=[])
+        source["settings"]["profiles"] = [
+            {"user_id": "alice", "access_token": {"env": "FYRR_GMAIL_READER"}}
+        ]
     known: dict[str, str] = {}
     calls: list[str] = []
     sizes: list[int] = []
     original = _http.session
     cursor = None
-    interrupted = size > 9900
+    interrupted = size == 10001
     expired = retry = interrupted
     remove_between_pages = False
     monkeypatch.setattr("time.sleep", lambda _: None)
@@ -321,7 +329,9 @@ def test_large_label(monkeypatch, size, width):
         calls.append(path)
         status = 200
         body: dict
-        if path == "profile":
+        if revoked and request.headers["Authorization"] == "Bearer reader":
+            status, body = 403, {}
+        elif path == "profile":
             body = {"emailAddress": ACCOUNT}
         elif path == f"labels/{LABEL}":
             body = {"id": LABEL, "messagesTotal": len(label)}
@@ -343,6 +353,8 @@ def test_large_label(monkeypatch, size, width):
             assert path.startswith("messages/")
             identity = path.split("/")[1]
             body = {**MESSAGE, "id": identity, "payload": _part("text/plain", "Příloha 東京")}
+            if identity == "bad":
+                body["payload"]["body"] = {"size": 1, "data": "_w"}
             if retry:
                 retry = False
                 status, body = 503, {}
@@ -370,6 +382,8 @@ def test_large_label(monkeypatch, size, width):
             for row in batch.changes.to_pylist():
                 if row["op"] == "delete":
                     del known[row["root_id"]]
+                elif row["sections"][0]["text"] == "\0":
+                    assert row["root_id"] == f"gmail:{ACCOUNT}:bad"
                 else:
                     assert row["readers"] == source["readers"]
                     known[row["root_id"]] = row["source_revision"]
@@ -378,6 +392,26 @@ def test_large_label(monkeypatch, size, width):
 
     def roots():
         return {f"gmail:{ACCOUNT}:{i}" for i in label}
+
+    if synchronized:
+        load()
+        assert len(known) == 60
+        grants = next(scan().permissions(None)).documents
+        assert {g.root_id for g in grants} == known.keys()
+        assert all(g.readers == ("usr:profile:mail:alice",) for g in grants)
+        label[:0] = [str(i) for i in range(60, size)]
+        load()
+        revoked = True
+        calls.clear()
+        grants = [g for batch in scan().permissions(None) for g in batch.documents]
+        assert len(known) == 10000 - 2 - 21
+        assert {g.root_id for g in grants} == known.keys()
+        assert all(not g.readers for g in grants)
+        assert len(calls) == 2 * (10000 + 1)
+        calls.clear()
+        assert not next(scan().members(None)).users
+        assert len(calls) == 2 * (10000 + 1)
+        return
 
     started = monotonic()
     if interrupted:
@@ -401,6 +435,27 @@ def test_large_label(monkeypatch, size, width):
         print("update" if new else "repeat", size, len(calls), sum(sizes), monotonic() - started)
         assert known.keys() == roots()
         assert len(calls) == 2 + (len(label) + width - 1) // width + new
+
+    if not interrupted:
+        # A forced refresh spans two reads. A quarantine has no indexed
+        # revision, and new mail can shift every page before the restart.
+        if size == 9899:
+            label.insert(0, "bad")
+        settled = cursor
+        source["full"] = True
+        load()
+        assert cursor != settled
+        source["full"] = False
+        if size == 9900:
+            label.insert(0, "newest")
+        calls.clear()
+        load()
+        assert known.keys() == roots() - {f"gmail:{ACCOUNT}:bad"}
+        assert cursor == settled
+        assert "messages/0" not in calls and f"messages/{size - 1}" in calls
+        assert ("messages/bad" if size == 9899 else "messages/newest") in calls
+        if size == 9899:
+            label.remove("bad")
 
     if interrupted:
         expired = True

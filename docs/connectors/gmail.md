@@ -80,10 +80,11 @@ so the connector checks each one. A message that is not valid UTF-8 goes into qu
 
 ## Large labels (needs v0.3.0)
 
-You can import more than 9,899 messages with `fixed`. Repeat the normal content
-sync and commit until the sync reports no more changes. Do the same after a
-timeout. If a token expired, replace it first. Use `--full` only to start a fresh
-read, then leave it off to resume.
+With `fixed`, you can import up to 100,000 messages across several runs.
+Repeat the normal content sync and commit until there are no more changes
+apart from quarantined messages. These can be reported again on each run.
+After a timeout, resume with a normal sync. Replace expired access tokens
+first. Use `--full` only to start a fresh read, then leave it off to resume.
 
 Each run checks the mailbox and label and starts listing IDs from the first
 page. It asks for up to 500 IDs at a time. Gmail can return fewer. A page
@@ -91,7 +92,9 @@ token never has to survive a restart. Outside drafts, [only labels can
 change](https://developers.google.com/workspace/gmail/api/guides/sync), so
 fyrr can skip the bodies of messages it already has. It reads them again on
 upgrade, after a change of fixed readers or if the saved progress is invalid.
-A changed order or revision can restart that check.
+The refresh checks its saved position against indexed IDs and revisions.
+It reads new mail and retries quarantined messages along the way. A change
+to the order or revision of indexed messages can restart that check.
 
 Each walk has 10,000 requests, including retries, and at most 100,000 IDs.
 The list itself must fit. If a message disappears during download or a page
@@ -124,8 +127,19 @@ costs 60. So the connector reads about 100 messages a minute.
   readers. All tokens for one mailbox from one Google Cloud project share the quota. Keep
   the label to about 10 messages for one reader, or 5 for three. Rights checks
   still require two complete walks per account. Each account must independently
-  open the right mailbox and read the indexed revision. A pending import of
-  other messages does not block a revocation.
+  open the right mailbox and read the indexed revision.
+
+With `sync` (needs v0.3.0), each permissions or members walk needs two
+requests for the mailbox and label, one per list page and one per indexed
+message still on the label. With no retries, the ceiling is **9,998 minus
+the number of pages**. This allows 9,978 messages with 500 IDs per page,
+or 9,899 with 100. A label of 10,500 messages on 21 pages has room for
+9,977 indexed messages. The content sync reserves space for the messages
+already indexed and leaves excess messages unindexed.
+
+Shorter pages, label growth and retries can leave less room on a later
+walk. If the indexed messages no longer fit, the rights check can fail.
+Keep the label small enough for each account to finish both walks.
 
 [Live verification](https://github.com/fyrr-ai/fyrr/issues/477) still needs a
 disposable mailbox. Check actual quotas, short pages, token expiry, interruption
