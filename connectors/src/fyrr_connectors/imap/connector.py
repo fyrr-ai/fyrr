@@ -1,19 +1,26 @@
 """Read one IMAP mailbox over verified TLS without changing message flags."""
 
+import codecs
+import hashlib
 import imaplib
+import json
 import re
 import ssl
 from collections.abc import Iterator
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from email import policy
 from email.message import EmailMessage, MIMEPart
 from email.parser import BytesParser
-from itertools import pairwise
+from itertools import islice, pairwise
 from urllib.parse import quote
 
 from .. import _mail
 from .._delegated import DelegatedSnapshot
+from .._files import FORMATS, file_text, require_documents
 from .._snapshot import MAX_ENTRIES, Document
+from ..arrow import Location, Section, Upsert
+from ..local_files import _fit
 from .config import Scope, Settings
 
 MAX_BYTES = 16 << 20
@@ -23,7 +30,7 @@ class _StructureLimit(Exception):
     pass
 
 
-def _parse(raw: bytes) -> EmailMessage:
+def _parse(raw: bytes, attachments: bool) -> EmailMessage:
     # All parts share these limits. The root counts as the first part.
     parts = 1
     remaining_bytes = 256 * 1024
@@ -65,7 +72,13 @@ def _parse(raw: bytes) -> EmailMessage:
                 raise _StructureLimit
             super().set_raw(name, value)
 
-    return BytesParser(Message, policy=policy.strict).parsebytes(raw)
+    # Record defects on individual parts so a broken attachment cannot
+    # discard a readable sibling. Keep the root and body decoding strict.
+    parser_policy = policy.default if attachments else policy.strict
+    message = BytesParser(Message, policy=parser_policy).parsebytes(raw)
+    if attachments and message.defects:
+        raise message.defects[0]
+    return message
 
 
 class _Session(imaplib.IMAP4_SSL):
@@ -150,7 +163,8 @@ def _fetch(client, uid: bytes) -> tuple[bytes, datetime | None] | None:
 
 def _body(part: MIMEPart) -> _mail.Body:
     if (
-        len(part.get_all("Content-Type", [])) > 1
+        (part.policy is policy.default and part.defects)
+        or len(part.get_all("Content-Type", [])) > 1
         or part.get_filename() is not None
         or len(part.get_all("Content-Disposition", [])) > 1
         or part.get_content_disposition() not in (None, "inline")
@@ -160,27 +174,141 @@ def _body(part: MIMEPart) -> _mail.Body:
     if kind.startswith("multipart/"):
         return _mail.multipart(kind, (_body(child) for child in part.iter_parts()))
     if kind in ("text/plain", "text/html"):
+        part.policy = policy.strict
         return _mail.inline(kind, lambda: part.get_content(errors="strict"))
     return ""
 
 
-def _render(raw: bytes) -> tuple[str, str]:
+def _render(raw: bytes, attachments: bool) -> tuple[str, str, EmailMessage | None]:
     # The FETCH was verified: a message too large or not readable is quarantined.
     if len(raw) > MAX_BYTES:
-        return "(No subject)", "\0"
+        return "(No subject)", "\0", None
     try:
-        message = _parse(raw)
+        message = _parse(raw, attachments)
         title = str(message.get("Subject", "")).strip() or "(No subject)"
         content = _mail.content(_body(message), message)
         # Some codecs can produce lone surrogates even with strict decoding.
         title.encode("utf-8")
         content.encode("utf-8")
-        return title, content
+        return title, content, message if attachments else None
     except (MemoryError, OSError, ImportError):
         raise
     except Exception:
         # MIME parsers and message-selected codecs have no common error type.
-        return "(No subject)", "\0"
+        return "(No subject)", "\0", None
+
+
+def _named(part: MIMEPart, path: str = "") -> Iterator[tuple[str, str, MIMEPart]]:
+    try:
+        kind = part.get_content_type()
+        name = part.get_filename()
+        if (
+            part.defects
+            or kind.startswith("message/")
+            or kind
+            in (
+                "multipart/encrypted",
+                "application/pkcs7-mime",
+                "application/x-pkcs7-mime",
+                "application/pgp-encrypted",
+            )
+            or part.get_content_disposition() not in (None, "inline", "attachment")
+            or any(
+                len(values) > 1 or any(getattr(v, "defects", ()) for v in values)
+                for key in ("Content-Type", "Content-Disposition", "Content-Transfer-Encoding")
+                if (values := part.get_all(key))
+            )
+        ):
+            return
+    except (MemoryError, OSError, ImportError):
+        raise
+    except Exception:
+        return
+    if name and not part.is_multipart():
+        yield path or "1", name, part
+    elif kind.startswith("multipart/") and not name and not part.is_attachment():
+        for number, child in enumerate(part.iter_parts(), 1):
+            yield from _named(child, f"{path}.{number}" if path else str(number))
+
+
+def _sections(path: str, name: str, text: str) -> Iterator[Section]:
+    # The reader returns record text, not the connector's location. Keep
+    # the part number and filename in every 16 KiB record, even on a long file.
+    header = f"Attachment {path} · {_fit(name)}\n"
+    room = 16_384 - len(header.encode())
+    remaining = memoryview(text.encode())
+    index = 0
+    while remaining:
+        body, used = codecs.utf_8_decode(remaining[:room])
+        if used < len(remaining) and (word := re.search(r"\s(\S+)\Z", body)):
+            used -= len(word[1].encode())
+            body = body[: word.start(1)]
+        location = Location(kind="attachment", label=path, index=index)
+        yield Section(text=header + body, location=location)
+        remaining = remaining[used:]
+        index += 1
+
+
+def _attachments(
+    message: EmailMessage, limit: int, remaining: int
+) -> Iterator[tuple[Section, bytes]]:
+    # All transfer encodings below are non-expanding. The one bounded
+    # literal caps decoding even for a part that crosses the input budget.
+    for path, name, part in islice(_named(message), 8):
+        if remaining <= 0 or limit <= 0:
+            return
+        if not name.lower().endswith((".txt", ".md", *FORMATS)):
+            continue
+        try:
+            encoding = str(part.get("Content-Transfer-Encoding", "7bit")).lower()
+            if encoding not in ("7bit", "8bit", "binary", "quoted-printable", "base64"):
+                continue
+            data = part.get_payload(decode=True)
+            if not isinstance(data, bytes):
+                continue
+            limit -= len(data)
+            if limit < 0:
+                return
+            if part.defects:
+                continue
+            text = None if name.lower().endswith(FORMATS) else data.decode("utf-8-sig")
+        except (MemoryError, OSError, ImportError):
+            raise
+        except Exception:
+            continue
+        if text is None:
+            try:
+                text = file_text(name, data, remaining)
+            except (ValueError, OSError) as error:
+                raise RuntimeError("document_worker_failed") from error
+        if not text.strip() or "\0" in text or len(text.encode()) > remaining:
+            continue
+        sections = list(_sections(path, name, text))
+        size = sum(len(section.text.encode()) for section in sections)
+        if size > remaining:
+            continue
+        remaining -= size
+        stamp = hashlib.sha256(json.dumps([path, name]).encode())
+        stamp.update(data)
+        for section in sections:
+            yield section, stamp.digest()
+
+
+@dataclass(frozen=True)
+class _Message(Document):
+    attachments: tuple[tuple[Section, bytes], ...]
+
+    def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
+        row = super().upsert(readers, limit)
+        if not self.attachments:
+            return row
+        digest = hashlib.sha256(row.source_revision.encode())
+        sections = list(row.sections)
+        for section, stamp in self.attachments:
+            digest.update(stamp)
+            digest.update(hashlib.sha256(section.text.encode()).digest())
+            sections.append(section)
+        return replace(row, sections=sections, source_revision=digest.hexdigest())
 
 
 class IMAP(DelegatedSnapshot[Settings, Scope]):
@@ -189,6 +317,8 @@ class IMAP(DelegatedSnapshot[Settings, Scope]):
 
     def documents(self) -> Iterator[Document]:
         settings = self.context.settings
+        if self.context.scope.include_attachments:
+            require_documents()
         password = settings.password.reveal()
         mailbox = self.context.scope.mailbox
         if any(
@@ -232,8 +362,18 @@ class IMAP(DelegatedSnapshot[Settings, Scope]):
             if fetched is None:
                 continue
             raw, received = fetched
-            title, content = _render(raw) if received else ("(No subject)", "\0")
-            yield Document(
+            title, content, message = (
+                _render(raw, self.context.scope.include_attachments)
+                if received
+                else ("(No subject)", "\0", None)
+            )
+            attachments: tuple[tuple[Section, bytes], ...] = ()
+            if message is not None:
+                limit = self.context.limits.document_max_bytes
+                size = len(title.encode()) + (2 + len(content.encode()) if content else 0)
+                attachments = tuple(_attachments(message, limit, limit - size))
+            doc = _Message(
+                attachments=attachments,
                 root_id=f"imap:{settings.username}@{host}:{folder}:{epoch.decode()}:{uid.decode()}",
                 source_type="imap-message",
                 source_uri=f"imaps://{host}/{folder};UIDVALIDITY={epoch.decode()}/;UID={uid.decode()}",
@@ -241,5 +381,7 @@ class IMAP(DelegatedSnapshot[Settings, Scope]):
                 text=content,
                 updated_at=received,
             )
+            # Preserve the message if the combined row exceeds a batch or preparation limit.
+            yield replace(doc, attachments=()) if attachments and not self._readable(doc) else doc
         if {"UIDVALIDITY", "UIDNOTSTICKY"} & client.untagged_responses.keys():
             raise ValueError("imap_mailbox_changed")

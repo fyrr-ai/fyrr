@@ -1,11 +1,12 @@
 """IMAPS through the installed provider, a TLS server and Arrow."""
 
 import ssl
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from email import policy
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler
+from io import BytesIO
 from ipaddress import ip_address
 from itertools import product
 
@@ -13,6 +14,7 @@ import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from documents import pdf, word
 from fake_http import Serving
 from mail_parts import bodies, check_repair, wire_headers
 
@@ -68,7 +70,7 @@ def _fetch(uid):
     return b"UID FETCH %d (UID FLAGS INTERNALDATE BODY.PEEK[]<0.16777217>)" % uid
 
 
-def _mailbox(context):
+def _mailbox(context, commands=None):
     message = EmailMessage(policy=policy.SMTP)
     message["Subject"] = "Přehled"
     alternative = EmailMessage()
@@ -115,6 +117,8 @@ def _mailbox(context):
             view = {key: responses[key] for key in (b"CAPABILITY", b"LOGOUT")}
             while line := self.rfile.readline():
                 tag, _, command = line.rstrip().partition(b" ")
+                if commands is not None:
+                    commands.append(command if not command.startswith(b"LOGIN ") else b"LOGIN")
                 if command in views:
                     view = views[command]
                     self.wfile.write(tag + b" OK logged in\r\n")
@@ -132,11 +136,16 @@ def _mailbox(context):
 
 
 @pytest.fixture
-def mailbox(monkeypatch, tls):
+def commands():
+    return []
+
+
+@pytest.fixture
+def mailbox(monkeypatch, tls, commands):
     context, ca = tls
     monkeypatch.setenv("SSL_CERT_FILE", ca)
     monkeypatch.setenv("FYRR_IMAP_PASSWORD", "test-token")
-    server, views, responses = _mailbox(context)
+    server, views, responses = _mailbox(context, commands)
     with server:
         port = int(server.endpoint.rsplit(":", 1)[1])
 
@@ -202,6 +211,100 @@ def test_message_body(mailbox):
         content = testkit.run_sync("imap", "content", settings=settings, scope=SCOPE)
         first, _ = content.documents[0]["body"]["changes"]
         assert first["sections"] == [{"text": "Update" + ("\n\n" + expected if expected else "")}]
+
+
+def _attached(*files):
+    message = _multipart("mixed", _part("text/plain", "Body"))
+    for name, data in files:
+        message.add_attachment(data, maintype="application", subtype="octet-stream", filename=name)
+    return message
+
+
+def test_attachments(mailbox, commands):
+    from pypdf import PdfWriter
+
+    settings, _, responses = mailbox
+    expected = []
+
+    def sync(message, scope, limit=8 << 20):
+        commands.clear()
+        responses[_fetch(7)] = _literal(b"UID 7 FLAGS () ", message.as_bytes())
+        result = testkit.run_sync(
+            "imap",
+            "content",
+            settings=settings,
+            scope=scope,
+            limits=replace(testkit.DEFAULT_LIMITS, document_max_bytes=limit),
+        )
+        if not expected:
+            assert [c for c in commands if c.startswith(b"UID")] == [
+                b"UID SEARCH ALL",
+                *map(_fetch, (7, 9, 10, 11)),
+            ]
+            expected.extend(commands)
+        assert commands == expected
+        first, _ = result.documents[0]["body"]["changes"]
+        return first
+
+    encrypted = PdfWriter(clone_from=BytesIO(pdf()))
+    encrypted.encrypt("test")
+    buf = BytesIO()
+    encrypted.write(buf)
+    name = "Přehled 1.DOCX"
+    message = _attached(
+        ("bad.pdf", buf.getvalue()),
+        ("broken.docx", b"bad"),
+        ("unknown.zip", b"secret"),
+        ("empty.txt", b""),
+        ("bad.txt", b"secret"),
+    )
+    message.get_payload()[-1].set_payload("!!!!")
+    nested = _attached((name, word("First")), (name, word("東京 secondonly")))
+    message.attach(nested)
+    message.add_attachment(pdf(), maintype="application", subtype="pdf", filename="ok.pdf")
+    message.add_attachment("ninth", filename="over.txt")
+    default = sync(message, SCOPE)
+    assert default["sections"] == [{"text": "(No subject)\n\nBody"}]
+    scope = {**SCOPE, "include_attachments": True}
+    row = sync(message, scope)
+    assert row["root_id"] == default["root_id"]
+    assert row["metadata"] == default["metadata"]
+    assert row["source_revision"] != default["source_revision"]
+    assert row["sections"] == default["sections"] + [
+        {
+            "text": f"Attachment {path} · {filename}\n{text}",
+            "location": {"kind": "attachment", "label": path, "index": 0},
+        }
+        for path, filename, text in (
+            ("7.2", name, "First"),
+            ("7.3", name, "東京 secondonly"),
+            ("8", "ok.pdf", "Document number 42"),
+        )
+    ]
+    wrapped = _attached()
+    wrapped.attach(_multipart("encrypted", _attached(("cipher.txt", b"secret"))))
+    wrapped.add_attachment(_attached(("forward.txt", b"secret")))
+    external = _part("message/external-body", "Content-Type: text/plain\r\n\r\nsecret")
+    external.set_param("access-type", "URL")
+    external.set_param("URL", "https://example.invalid/file.txt")
+    external.add_header("Content-Disposition", "attachment", filename="other.txt")
+    wrapped.attach(external)
+    broken = _part("multipart/mixed", "no boundary")
+    broken.add_header("Content-Disposition", "attachment", filename="invalid.txt")
+    wrapped.attach(broken)
+    assert sync(wrapped, scope) == default
+
+    text = "東京 " * 2340 + "secondonly"
+    large = sync(_attached(("long.md", text.encode())), scope)
+    _, first, last = large["sections"]
+    header = "Attachment 2 · long.md\n"
+    assert first["text"].startswith(header) and last["text"].startswith(header)
+    assert first["text"][len(header) :] + last["text"][len(header) :] == text
+    assert last["location"] == {"kind": "attachment", "label": "2", "index": 1}
+    # Invalid data spends the decoded budget too. The body always gets priority.
+    for data in (b"\xff" * 60, b"x" * 65, b"x" * 60):
+        limited = _attached(("big.txt", data), ("end.md", b"second"))
+        assert sync(limited, scope, 64) == default
 
 
 def test_read_only_folder(mailbox, monkeypatch):
@@ -495,6 +598,36 @@ def test_delegated_mailbox(mailbox, monkeypatch):
             assert grant.permission_revision.startswith(
                 f"fyrr:proof:v1:{known[grant.root_id]}:"
             ) == bool(expected)
+
+    with monkeypatch.context() as patch:
+        patch.setitem(source, "scope", {**SCOPE, "include_attachments": True})
+
+        def attached(*files):
+            raw = _attached(*[("note.txt", data) for data in files]).as_bytes()
+            return {**original, first: _literal(b"UID 7 FLAGS () ", raw)}
+
+        views[primary] = views[alice] = attached(b"first", b"secondonly")
+        # With a UTF-8 BOM the text is identical but the attachment bytes differ.
+        views[bob] = attached(b"first", b"\xef\xbb\xbfsecondonly")
+        rows = next(scan({}).content(None)).changes.to_pylist()
+        indexed = {r["root_id"]: r["source_revision"] for r in rows}
+        assert rows[0]["sections"][-1]["text"].endswith("secondonly")
+        assert next(scan(indexed).permissions(None)).documents[0].readers == (
+            "usr:profile:ops:alice",
+        )
+        del views[alice]
+        assert not next(scan(indexed).permissions(None)).documents[0].readers
+        views[alice] = views[primary]
+        for current in (attached(b"first", b"replacement"), attached(b"first"), attached()):
+            views[primary] = current
+            assert not next(scan(indexed).permissions(None)).documents[0].readers
+            [row] = next(scan(indexed).content(None)).changes.to_pylist()
+            assert row["root_id"] == one and row["source_revision"] != indexed[one]
+            assert all("secondonly" not in s["text"] for s in row["sections"])
+        views[primary] = {**original, first: _literal(b"UID 7 FLAGS (\\Deleted) ", b"\r\n")}
+        [row] = next(scan(indexed).content(None)).changes.to_pylist()
+        assert row["op"] == "delete" and row["root_id"] == one
+        views[bob] = original
 
     known = revisions["full"]
     views[primary] = {**states["malformed"], last: b""}

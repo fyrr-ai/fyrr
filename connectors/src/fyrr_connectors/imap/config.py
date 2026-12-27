@@ -33,3 +33,6 @@ class Scope(ConfigModel):
         description="Exact IMAP mailbox name in ASCII or modified UTF-7",
         pattern=r"^[ -!#-\[\]-~]+$",
     )
+    include_attachments: bool = setting(
+        default=False, description="Extract text from named attachments with the documents extra"
+    )

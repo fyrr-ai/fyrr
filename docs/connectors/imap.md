@@ -4,8 +4,8 @@
 >
 > - **Reads** the messages of one folder on an IMAP server, without marking them as read.
 > - **Indexes** the subject and body. You can also search for senders, recipients
->   and sent dates (needs v0.3.0).
-> - **Leaves out** drafts, messages flagged as deleted, attachments and subfolders.
+>   and sent dates, and opt into attachment text (needs v0.3.0).
+> - **Leaves out** drafts, messages flagged as deleted, subfolders and, by default, attachments.
 > - **Needs** a login and a password. OAuth and STARTTLS are not supported.
 > - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles), all for the same login.
 
@@ -91,6 +91,41 @@ server creates the folder anew, its messages get new IDs. A message that cannot 
 or has an invalid `INTERNALDATE` goes into quarantine. The scan continues.
 
 Mail that arrives during a run is picked up by the next one.
+
+## Search attachments (needs v0.3.0)
+
+To find a message by words in its attachments, install the `documents` extra
+in the writer's Python environment. Set `include_attachments = true` next to
+`mailbox` under `[sources.scope]`. Run a content sync and, with synchronized
+access, a permissions sync. Commit both together.
+
+fyrr reads named UTF-8 `.txt` and `.md` files and
+[PDF and Office files](README.md#pdf-and-office-files) (`.pdf`, `.docx`,
+`.xlsx`, `.pptx`). A hit links to the message. Each record starts with the
+MIME part number and filename, for example `Attachment 3 · report.docx`.
+Two files with the same name have different numbers. A nested part can
+have a number like `2.1`.
+
+- Each scan uses the same read-only fetch for the message and all its parts.
+  Extraction adds local work on each account, including during rights checks.
+- fyrr considers up to eight named file parts in message order, including
+  inline files. It skips attached messages and encrypted containers. It
+  does not open external links.
+- The [message size limit](#limits) bounds transfer decoding. The decoded files
+  together must fit `writer.document_max_bytes`. At the first file that
+  crosses this limit, extraction stops. The subject, body and attachment
+  text together have the same limit. The body takes priority. A file whose
+  text does not fit is skipped in full.
+- Unsupported, empty, encrypted, damaged or timed-out files add no text.
+  The message and its other readable files remain searchable. If the
+  document parser cannot start, the sync fails. Check the `documents` extra.
+
+The attachments share the message's readers. With `sync`, the primary
+login and each reader must see the indexed revision, including the bytes
+of the indexed attachments. A reader who loses mailbox access loses the
+message and all its attachments after the next permissions sync and commit.
+Replacing or removing a file updates the whole message on the next content
+sync. Turning the option off removes attachment text the same way.
 
 ## Limits
 
