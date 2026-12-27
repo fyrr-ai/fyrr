@@ -13,7 +13,7 @@ from time import monotonic
 from typing import Protocol, overload
 from uuid import uuid4
 
-from ._files import FORMATS, TEXT, file_text
+from ._files import FORMATS, TEXT, file_sections, file_text
 from ._local_probe import SUBTITLES
 from .arrow import Delete, Metadata, Section, Upsert, _instant, rows_to_json
 from .connector import (
@@ -57,10 +57,10 @@ class _Entry:
     status: str | None = None
     updated_at: datetime | None = None
 
-    def _upsert(self, text: str, readers: tuple[str, ...], limit: int) -> Upsert:
+    def _metadata(self) -> Metadata:
         from .local_files import _fit
 
-        metadata = Metadata(
+        return Metadata(
             source_uri=self.source_uri,
             source_type=self.source_type,
             title=_fit(self.title),
@@ -69,6 +69,9 @@ class _Entry:
             # Hash the instant Arrow publishes, independent of the reading account's zone.
             updated_at=_instant("metadata.updated_at", self.updated_at),
         )
+
+    def _upsert(self, text: str, readers: tuple[str, ...], limit: int) -> Upsert:
+        metadata = self._metadata()
         text = self.title + "\n\n" + text if text else self.title
         digest = hashlib.sha256(
             json.dumps([asdict(metadata), sorted(readers)], default=str).encode()
@@ -116,7 +119,7 @@ class Document(_Entry):
         return change
 
 
-# Bump when decoding or document extraction changes.
+# Bump to force a new download. Page and heading labels follow the next edit.
 EXTRACTION_VERSION = "1"
 
 
@@ -181,9 +184,24 @@ class File(_Entry):
             text = "\0"
         elif name.endswith(FORMATS):
             try:
-                text = file_text(self.title, data, limit)
+                sections = (
+                    [Section(text=file_text(self.title, data, limit))]
+                    if legacy
+                    else file_sections(self.title, data, limit, title=self.title)
+                )
             except (ValueError, OSError) as error:
                 raise RuntimeError("document_worker_failed") from error
+            if not sections:
+                return None
+            text = sections[0].text
+            if not legacy and text != "\0":
+                return Upsert(
+                    root_id=self.root_id,
+                    source_revision=self.revision(data, readers, limits),
+                    metadata=self._metadata(),
+                    sections=sections,
+                    readers=readers,
+                )
         else:
             try:
                 text = data.decode("utf-8-sig")

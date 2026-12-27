@@ -693,7 +693,10 @@ def test_upload_limits_quarantine_only_the_affected_document(drive: FakeDrive, i
         assert changes["next"]["sections"][0]["text"].endswith("Keep indexing.")
         worker.side_effect = None
         worker.return_value.returncode = 0
-        worker.return_value.stdout = b"Recovered."
+        worker.return_value.stdout = b""
+        with pytest.raises(ValueError, match="document_worker_failed"):
+            index.sync(extensions=["docx", "gdoc"])
+        worker.return_value.stdout = b'[[null,"Recovered."]]'
         assert set(index.sync(extensions=["docx", "gdoc"])) == {"slow"}
         if sys.platform.startswith("linux"):
             drive.put("cpu", word("Slow"), owner=ALICE, mime=MIME_TYPES["docx"])
@@ -709,7 +712,7 @@ def test_uploaded_documents_only_when_selected(drive: FakeDrive):
     drive.put("sheet", xlsx({"Team": [["Příliš", 42]]}), owner=ALICE, mime=MIME_TYPES["xlsx"])
     drive.put("slides", pptx([["First"], ["東京"]]), owner=ALICE, mime=MIME_TYPES["pptx"])
     drive.put("word", word("Žluťoučký 🦊"), owner=ALICE, mime=MIME_TYPES["docx"])
-    drive.put("manual", pdf(), owner=ALICE, mime=MIME_TYPES["pdf"])
+    drive.put("manual", pdf("First", "", "Document number 42"), owner=ALICE, mime=MIME_TYPES["pdf"])
     drive.put("broken", b"bad", owner=ALICE, mime=MIME_TYPES["docx"])
     assert Index().sync() == {}
     index = Index()
@@ -718,7 +721,12 @@ def test_uploaded_documents_only_when_selected(drive: FakeDrive):
     assert "Příliš | 42" in changes["sheet"]["sections"][0]["text"]
     assert "First\n\n東京" in changes["slides"]["sections"][0]["text"]
     assert changes["word"]["sections"][0]["text"].endswith("Žluťoučký 🦊")
-    assert changes["manual"]["sections"][0]["text"].endswith("Document number 42")
+    first, third = changes["manual"]["sections"]
+    assert first["text"].endswith("[Page 1]\nFirst")
+    assert third == {
+        "text": "[Page 3]\nDocument number 42",
+        "location": {"kind": "page", "label": "Page 3", "index": 3},
+    }
     assert changes["manual"]["metadata"]["source_type"] == "google-drive-pdf"
     assert changes["broken"]["sections"] == [{"text": "\0"}]
     assert not _exports(drive, "sheet")

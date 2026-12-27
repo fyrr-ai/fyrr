@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 import pytest
 import urllib3
-from documents import pdf, word
+from documents import PAGE_ONE, pdf, word
 from fake_http import JsonHandler, Serving, WorldAdapter
 from jsonschema import Draft202012Validator
 
@@ -363,7 +363,7 @@ def test_document_extraction(graph, monkeypatch):
     scope = dict(SCOPE, include_documents=True)
     for name, data, expected in (
         ("guide.DOCX", word("Čtení 東京"), "guide.DOCX\n\nČtení 東京"),
-        ("manual.pdf", pdf(), "manual.pdf\n\nDocument number 42"),
+        ("manual.pdf", pdf(), "manual.pdf\n\n[Page 1]\nDocument number 42"),
         ("bad.xlsx", b"invalid", "\0"),
         ("bad.pptx", b"invalid", "\0"),
     ):
@@ -378,7 +378,10 @@ def test_document_extraction(graph, monkeypatch):
             responses.update({BASE + "/ok": other, BASE + "/ok/content": BODY})
             responses[CHILDREN]["value"].append(other)
         row = run(scope=scope).documents[0]["body"]["changes"][0]
-        assert row["sections"] == [{"text": expected}]
+        section = {"text": expected}
+        if name.endswith(".pdf"):
+            section["location"] = PAGE_ONE
+        assert row["sections"] == [section]
     for name, data in (("blank.txt", b" \n"), ("empty.docx", word(""))):
         item = dict(FILE, name=name, size=len(data))
         responses.update({CHILDREN: {"value": [item]}, ITEM: item, CONTENT: data})

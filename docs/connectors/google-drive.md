@@ -128,9 +128,12 @@ Each file is one document. Its ID is the Drive file ID.
 - **Sheets** give one section for each group of rows of a sheet, up to 16 KiB. Each group
   repeats the header row. A row too long to fit beside the header stands alone, without it.
 - **Slides** give one section for each slide.
-- **Uploaded files** give one section for each file. For [PDF and Office
-  files](README.md#pdf-and-office-files), install the `documents` extra and add
-  their types to `extensions`.
+- **Uploaded PDF and Office files** need the `documents` extra and their types in
+  `extensions`. [PDF pages and DOCX headings](README.md#pdf-and-office-files) start
+  new sections (needs v0.3.0). The upgrade does not download unchanged uploads or
+  embed them again. The next edit picks up the new layout, with an embedding per
+  new record if you use vectors.
+- **XLSX, PPTX, CSV and plain text uploads** give one section per file.
 - **The file's name** can be searched too. A file without any text is not published.
 
 **Sync counts (needs v0.3.0).** A complete listing reports how many files in scope

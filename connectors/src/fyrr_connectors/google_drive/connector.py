@@ -22,7 +22,7 @@ from urllib.parse import quote
 
 from google.auth.exceptions import RefreshError
 
-from .._files import file_text, require_documents
+from .._files import file_sections, require_documents
 from .._filters import accounts
 from ..arrow import (
     Delete,
@@ -222,11 +222,9 @@ class GoogleDrive(Connector[Settings, Scope]):
                     current.get(k) != file[k] for k in ("version", "mimeType")
                 ):
                     return QUARANTINE
-                body = (
-                    file_text("." + ext, data, limit)
-                    if ext in DOCUMENT_TYPES
-                    else text_upload(data, ext)
-                )
+                if ext in DOCUMENT_TYPES:
+                    return file_sections("." + ext, data, limit, title=title)
+                body = text_upload(data, ext)
                 if not body.strip():
                     return []
                 text = f"{title}\n\n{body}" if title else body

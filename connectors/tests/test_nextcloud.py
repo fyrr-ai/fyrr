@@ -9,7 +9,7 @@ from urllib.parse import quote
 from xml.etree import ElementTree as ET
 
 import pytest
-from documents import pdf, word
+from documents import PAGE_ONE, pdf, word
 from fake_http import JsonHandler, Serving, WorldAdapter
 from file_scans import (
     TALK,
@@ -387,7 +387,7 @@ def test_subtitles(dav):
 def test_documents(dav, monkeypatch):
     run, calls, listing, download, settings, _ = dav
     for suffix, data, expected in (
-        ("PDF", pdf(), "Document number 42"),
+        ("PDF", pdf(), "[Page 1]\nDocument number 42"),
         ("xlsx", b"invalid", "\0"),
         ("pptx", b"invalid", "\0"),
         ("docx", word(""), None),
@@ -411,7 +411,10 @@ def test_documents(dav, monkeypatch):
         else:
             [change] = result["changes"]
             text = name + "\n\n" + expected
-            assert change["sections"] == [{"text": text}]
+            section = {"text": text}
+            if suffix == "PDF":
+                section["location"] = PAGE_ONE
+            assert change["sections"] == [section]
     # A profile proves the indexed bytes without running the document worker again.
     monkeypatch.setenv("FYRR_TEST_BOB", "reader")
     settings["profiles"] = [

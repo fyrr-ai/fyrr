@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 import requests
-from documents import pdf, word
+from documents import PAGE_ONE, pdf, word
 from fake_http import JsonHandler, Serving
 from file_scans import check_quarantine, only_quarantined
 from file_scans import scan as file_scan
@@ -485,7 +485,7 @@ def test_optional_documents(dropbox, monkeypatch):
     assert not any(path == DOWNLOAD for path, _ in calls)
     for name, data, text in (
         ("Notes.DOCX", word("Žluťoučký 🦊"), "Notes.DOCX\n\nŽluťoučký 🦊"),
-        ("Manual.pdf", pdf(), "Manual.pdf\n\nDocument number 42"),
+        ("Manual.pdf", pdf(), "Manual.pdf\n\n[Page 1]\nDocument number 42"),
         ("Bad.xlsx", b"broken", "\0"),
         ("Bad.pptx", b"broken", "\0"),
     ):
@@ -496,7 +496,10 @@ def test_optional_documents(dropbox, monkeypatch):
             page["entries"] = [sibling("first"), entry, sibling("last")]
         change = run(documents=True)["changes"][len(page["entries"]) // 2]
         page["entries"] = [entry]
-        assert change["sections"] == [{"text": text}]
+        section = {"text": text}
+        if name.endswith(".pdf"):
+            section["location"] = PAGE_ONE
+        assert change["sections"] == [section]
     download["data"] = word("")
     entry.update(file("Notes.DOCX"), size=len(download["data"]))
     with monkeypatch.context() as patch:

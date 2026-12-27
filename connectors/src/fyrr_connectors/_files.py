@@ -1,13 +1,19 @@
 """Opt-in binary file formats for file sources. Discovery needs only the SDK."""
 
+import codecs
+import json
 import os
+import re
 import signal
 import subprocess
 import sys
+from collections.abc import Iterator
 from importlib.util import find_spec
 
 from ._local_probe import SUBTITLES
+from .arrow import Location, Section
 from .config import ConfigModel, setting
+from .validate import MAX_METADATA_VALUE_BYTES
 
 TEXT = (".txt", ".md", *sorted(SUBTITLES))
 FORMATS = (".pdf", ".docx", ".xlsx", ".pptx")
@@ -24,8 +30,47 @@ def require_documents() -> None:
         raise ImportError("document extraction needs fyrr-connectors[documents]")
 
 
-def file_text(name: str, data: bytes | bytearray, limit: int) -> str:
-    """Empty text removes a document. Rejected or timed-out files go to quarantine."""
+def _records(
+    marker: int | str | None, text: str, index: int, prefix: str, reserve: int
+) -> Iterator[Section]:
+    """Repeat the location in the text since search and fetch return the text alone."""
+    if marker is None:
+        yield Section(text=prefix + text)
+        return
+    if isinstance(marker, int):
+        kind, label, index = "page", f"Page {marker}", marker
+        repeat = f"[{label}]\n"
+        prefix += repeat
+    else:
+        kind, label = "heading", marker
+        repeat = label + "\n\n"  # The first part already starts with the heading.
+    remaining = memoryview(text.encode())
+    part = 1
+    while remaining:
+        room = 16_384 - len(prefix.encode()) - reserve
+        if room < 4:
+            raise ValueError("title too long")
+        body, used = codecs.utf_8_decode(remaining[:room])
+        if (
+            used < len(remaining)
+            and (word := re.search(r"\s(\S+)\Z", body))
+            and word.start(1) > len(body) // 2
+        ):
+            used -= len(word[1].encode())
+            body = body[: word.start(1)]
+        # Locations must be unique within the document, even across continuations.
+        suffix = "" if part == 1 else f" (part {part})"
+        name = label.encode()[: MAX_METADATA_VALUE_BYTES - len(suffix)].decode(errors="ignore")
+        location = Location(kind=kind, label=name + suffix, index=index)
+        yield Section(text=prefix + body, location=location)
+        remaining = remaining[used:]
+        reserve = 0
+        prefix = repeat
+        part += 1
+
+
+def _parse(name: str, data: bytes | bytearray, limit: int) -> list[tuple[int | str | None, str]]:
+    quarantine: list[tuple[int | str | None, str]] = [(None, "\0")]
     suffix = name.rsplit(".", 1)[1].lower()
     # Keep credentials and SDK protocol streams out of the parser process.
     env = {"OPENBLAS_NUM_THREADS": "1", "OPENPYXL_LXML": "False"}
@@ -41,11 +86,62 @@ def file_text(name: str, data: bytes | bytearray, limit: int) -> str:
             env=env,
         )
     except subprocess.TimeoutExpired:
-        return "\0"
+        return quarantine
     if sys.platform.startswith("linux") and result.returncode == -signal.SIGXCPU:
-        return "\0"
+        return quarantine
     if result.returncode == 65:  # EX_DATAERR from _extract
-        return "\0"
-    if result.returncode or len(result.stdout) > limit:
+        return quarantine
+    if result.returncode:
         raise ValueError("document_worker_failed")
-    return result.stdout.decode("utf-8")
+    try:
+        parts = json.loads(result.stdout)
+    except ValueError as error:
+        raise ValueError("document_worker_failed") from error
+    if not isinstance(parts, list) or any(
+        not isinstance(part, list)
+        or len(part) != 2
+        or not isinstance(part[1], str)
+        or not part[1].strip()
+        or not (
+            (part[0] is None and index == 0)
+            or (suffix == "pdf" and type(part[0]) is int and 1 <= part[0] <= 0xFFFFFFFF)
+            or (suffix == "docx" and isinstance(part[0], str) and part[0])
+        )
+        for index, part in enumerate(parts)
+    ):
+        raise ValueError("document_worker_failed")
+    if sum(len(text.encode()) for _, text in parts) > limit:
+        raise ValueError("document_worker_failed")
+    return parts
+
+
+def file_text(name: str, data: bytes | bytearray, limit: int) -> str:
+    """The flat text used for mail attachments and pre-upgrade permission proofs."""
+    return "\n\n".join(text for _, text in _parse(name, data, limit))
+
+
+def file_sections(
+    name: str,
+    data: bytes | bytearray,
+    limit: int,
+    *,
+    title: str | None = None,
+    reserve: int = 0,
+) -> list[Section]:
+    """Empty text removes a document. Rejected or timed-out files go to quarantine."""
+    quarantine = [Section(text="\0")]
+    parts = _parse(name, data, limit)
+    prefix = f"{title}\n\n".encode(errors="replace").decode() if title else ""
+    sections = []
+    try:
+        for index, (marker, text) in enumerate(parts):
+            for section in _records(marker, text, index, prefix, reserve):
+                limit -= len(section.text.encode())
+                if limit < 0 or "\0" in section.text:
+                    return quarantine
+                sections.append(section)
+            prefix = ""
+            reserve = 0
+    except ValueError:
+        return quarantine
+    return sections

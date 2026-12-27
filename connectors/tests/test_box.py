@@ -215,7 +215,7 @@ def test_document_extraction(box, monkeypatch):
     rows = run().documents[0]["body"]["changes"]
     assert [row["sections"][0]["text"] for row in rows] == [
         "guide.DOCX\n\nČtení 東京",
-        "manual.pdf\n\nDocument number 42",
+        "manual.pdf\n\n[Page 1]\nDocument number 42",
         "\0",
         "\0",
     ]
