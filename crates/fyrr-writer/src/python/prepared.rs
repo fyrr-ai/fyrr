@@ -210,18 +210,21 @@ impl Preparation<'_> {
         }
         preparation.backpressure(&pending, full)?;
         let fingerprint = source.pre_index.as_ref().map(|step| step.fingerprint());
+        let transition = kind == SyncKind::Content
+            && state
+                .pre_index_in_progress
+                .as_ref()
+                .or(state.pre_index.as_ref())
+                != fingerprint.as_ref();
         let refresh =
             kind == SyncKind::Content && fingerprint.is_some() && state.pre_index != fingerprint;
-        if refresh {
-            state.schema_version = fyrr_core::connector::CURSOR_CONTRACT_VERSION;
-            // Even the first page can outlive an interrupted refresh. Invalidate
-            // the old completion before publishing anything under another policy
-            // so rolling back also offers those revisions to the old policy.
-            if state.pre_index.take().is_some() {
-                lease.write(state.clone()).await?;
-            }
-        }
-        let full = full || refresh;
+        // A retry still needs the refresh revision view, but replaying the
+        // beginning of an incremental log could replace newer revisions.
+        let full = if refresh {
+            transition || state.cursor.is_none() || file_access(source)
+        } else {
+            full
+        };
         // A killed worker may have announced a binding without confirming it.
         // Our new lease fences it, so restore its last confirmed position.
         if source.provider == "linear"
@@ -237,6 +240,15 @@ impl Preparation<'_> {
         // earlier retries until the walk reaches their files.
         if full && !(kind == SyncKind::Content && file_access(source)) {
             state.cursor = None;
+        }
+        if transition {
+            // Persist the reset and its policy together before the first page.
+            // Removing the step must invalidate the old completion too, while
+            // keeping the source position for ordinary incremental reads.
+            state.schema_version = fyrr_core::connector::CURSOR_CONTRACT_VERSION;
+            state.pre_index = None;
+            state.pre_index_in_progress = fingerprint.clone();
+            lease.write(state.clone()).await?;
         }
         // The first permissions read of a source that was `fixed` ends the reader list
         // published for it: like one that replaces a rejection, it leaves nothing out, reads
@@ -320,6 +332,10 @@ impl Preparation<'_> {
         if kind == SyncKind::Content {
             state.without_text = stats.without_text;
             state.pre_index = fingerprint;
+            state.pre_index_in_progress = None;
+            if state.pre_index.is_none() {
+                state.schema_version = fyrr_core::SchemaVersion::new(2, 0);
+            }
         }
         if kind == SyncKind::Reconcile && stats.listing_complete {
             state.last_complete_listing = Some(state.updated_at);

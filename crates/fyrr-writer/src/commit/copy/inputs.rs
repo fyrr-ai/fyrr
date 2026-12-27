@@ -640,6 +640,7 @@ mod tests {
             last: None,
             last_complete_listing: None,
             pre_index: None,
+            pre_index_in_progress: None,
             without_text: None,
             completed_generation: 0,
         };

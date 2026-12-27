@@ -348,7 +348,9 @@ publish the batch and unblock the source.
 
 [Masking text](configuration.md#mask-text-before-indexing-needs-v030) writes
 a 2.1 content cursor and 6.1 batches. A writer that supports only 2.0 cursors
-cannot resume that source, even after you remove the setting.
+cannot resume that source while masking is active. After removing the setting,
+finish a content sync with the new writer to restore the 2.0 cursor and
+publish all pending batches before downgrading.
 
 ### Refusal codes
 

@@ -438,7 +438,10 @@ masked rows stay masked until their source revision changes.
 
 Enabling the table or changing its settings starts a full read at the next
 content sync. Budget for downloading the source again, one call per document,
-new embeddings and storage. Change `version` when the service changes its rules.
+new embeddings and storage. After an interruption, a source with an incremental
+cursor resumes at its last confirmed batch. Switching back to a previous
+version starts a new pass, including after an interrupted removal of the step.
+Change `version` when the service changes its rules.
 Rotating the value of the environment variable alone does not trigger a scan.
 A dry run makes no calls to the step and estimates embedding costs conservatively.
 

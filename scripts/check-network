@@ -554,6 +554,70 @@ settings.profiles = [{username = "nobody", uid = 65534}]""")
     counts = json.loads(fyrr("writer", "status", "--sources").stdout)["quarantine"]
     assert counts == {"pre_index_failed": 1}, counts
     assert not json.loads(fyrr("reader", "search", "obsolete").stdout)["hits"]
+
+    # Removing a policy must invalidate it before even the first unmasked
+    # page. Restore it after a row limit stops the second page.
+    unordered = template.replace("incremental-test", "incremental-unordered")
+    captured = work / "content-cursor.json"
+    for publish in (False, True):
+        masked = unordered.replace('name = "notes"', f'name = "restore{int(publish)}"')
+        config.write_text(masked)
+        fixture.write_text(json.dumps({"content_log": [[old]]}))
+        replacement = "protected"
+        fyrr("writer", "namespace", "create")
+        fyrr(*sync)
+        fyrr(*commit)
+        updates = [[old], [dict(new, texts=["rawupdate"])], [dict(old, id="b")]]
+        fixture.write_text(json.dumps({"content_log": updates, "capture_cursors": True}))
+        config.write_text(masked.split("[sources.pre_index]")[0] + "row_error = 1\n")
+        partial = fyrr(*sync, check=False)
+        assert partial.returncode and json.loads(partial.stdout)["error"] == "source_row_limit", partial
+        assert json.loads(captured.read_text()) == "1"
+        if publish:
+            fyrr(*commit)
+            assert json.loads(fyrr("reader", "search", "rawupdate").stdout)["hits"]
+        config.write_text(masked)
+        calls.clear()
+        fyrr(*sync)
+        fyrr(*commit)
+        assert not json.loads(fyrr("reader", "search", "rawupdate").stdout)["hits"], publish
+        assert "rawupdate" in calls and json.loads(captured.read_text()) is None
+        assert len(json.loads(fyrr("reader", "search", "protected").stdout)["hits"]) == 2
+
+    # An interrupted full refresh of an unordered log must resume at the
+    # last confirmed batch, even when each revision replaces the same root.
+    progress = unordered.replace('name = "notes"', 'name = "progress"')
+    names = [f"rollbacktext{i}" for i in range(12)]
+    changes = [[dict(old, revision=name, texts=[name])] for name in names]
+    changes.append([{"id": "a", "delete": True}])
+    config.write_text(progress.split("[sources.pre_index]")[0])
+    fixture.write_text(json.dumps({"content_log": changes[:1]}))
+    fyrr("writer", "namespace", "create")
+    fyrr(*sync)
+    fyrr(*commit)
+    config.write_text(progress.replace('timeout = "1s"', 'timeout = "2s"'))
+    fixture.write_text(json.dumps({"content_log": changes, "capture_cursors": True}))
+    passthrough = True
+    calls.clear()
+    for attempt in range(5):
+        before = len(calls)
+        result = fyrr(*sync, "--timeout", "8s", check=False)
+        assert json.loads(captured.read_text()) == (str(before) if before else None), calls
+        assert before < len(calls) and calls == names[:len(calls)], calls
+        fyrr(*commit)
+        if not result.returncode:
+            break
+        assert json.loads(result.stdout)["error"] == "pre_index_timeout", result
+        assert json.loads(fyrr("reader", "search", calls[-1]).stdout)["hits"]
+    assert attempt and not result.returncode and calls == names, calls
+    assert not json.loads(fyrr("reader", "search", names[-1]).stdout)["hits"]
+    assert json.loads(fyrr("writer", "status", "--sources").stdout)["sources"]["notes"]["documents"] == 0
+    config.write_text(progress.split("[sources.pre_index]")[0])
+    fyrr(*sync)
+    assert json.loads(captured.read_text()) == str(len(changes))
+    cursor = json.loads((work / "index/namespaces/progress/cursors/notes-content.json").read_text())
+    assert cursor["schema_version"] == "2.0" and not any(k.startswith("pre_index") for k in cursor)
+
     del settings["PYTHONPATH"]
 
     print("Pre-index HTTPS, skip, quarantine, revisions, stored bytes and rights passed")

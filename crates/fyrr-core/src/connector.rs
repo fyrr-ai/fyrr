@@ -367,6 +367,9 @@ pub struct CursorState {
     /// Settings of the last complete pre-index pass, for content cursors only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_index: Option<String>,
+    /// Settings of the pre-index pass resuming from this content cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_index_in_progress: Option<String>,
     /// Like last_complete_listing, a monitoring hint outside the cursor contract.
     /// Blank files in the last completed content read, when nonzero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -587,6 +590,12 @@ impl Contract for CursorState {
         check_id("source_id", &self.source_id)?;
         if let Some(step) = &self.pre_index {
             crate::limits::check_digest("pre_index", step)?;
+        }
+        if let Some(step) = &self.pre_index_in_progress {
+            crate::limits::check_digest("pre_index_in_progress", step)?;
+            if self.pre_index.is_some() {
+                return Err("a pre-index pass cannot be both complete and in progress".into());
+            }
         }
         if let Some(cursor) = &self.cursor {
             check_cursor("cursor", cursor)?;

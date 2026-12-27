@@ -43,6 +43,13 @@
       ],
       "description": "Settings of the last complete pre-index pass, for content cursors only."
     },
+    "pre_index_in_progress": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Settings of the pre-index pass resuming from this content cursor."
+    },
     "lease": {
       "anyOf": [
         {
