@@ -76,7 +76,7 @@ name. Empty files stay out of the index.
 
 After the upgrade, the next sync republishes only the files that gain a name in the
 text. If you raise either limit later, the next sync adds any names that now fit.
-[HTML files](#html-files-needs-v030) keep their published layout until edited.
+[HTML files](#html-files-needs-v030) keep their published layout until their revision changes.
 You do not need `--full`. With `permissions = "sync"`, run a permissions sync and commit
 to make the new revisions visible.
 
@@ -127,10 +127,11 @@ from every reader until the files are back and the next permissions run is commi
 Make sure `include` matches `.html` and `.htm`. Each [HTML heading](README.md#html-files-needs-v030)
 starts a section even when `markdown_sections` is off.
 
-Content sync still reads the bytes to check for changes. Already indexed files keep
-their original text, including markup and scripts, until the next edit, even with
-`--full`. The upgrade alone costs no new embeddings. Edit the file, sync and commit
-to replace that text. Each new record can cost an embedding. With `permissions = "sync"`,
+Content sync still reads the bytes to check for changes. The upgrade alone keeps
+the indexed text, including markup and scripts, even with `--full`. It costs no new
+embeddings. Edit the file, sync and commit to replace that text. Changing `readers`
+with `permissions = "fixed"` also makes the next sync extract unchanged HTML again.
+Each new record can cost an embedding. With `permissions = "sync"`,
 sync permissions and commit again to make the new revision visible.
 
 ## Subtitles (needs v0.3.0)

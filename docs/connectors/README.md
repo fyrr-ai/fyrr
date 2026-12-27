@@ -359,15 +359,19 @@ A short excerpt can start past it. Ask for `output: "content"` or
 
 [Local files](local-files.md#html-files-needs-v030), Azure Blob Storage, Box, Dropbox,
 Google Cloud Storage, Nextcloud, OneDrive, S3, SharePoint and SMB read UTF-8 `.html`
-and `.htm` files without the `documents` extra. They leave out tags, comments, scripts,
-styles, `noscript`, navigation and footers. They do not load linked resources.
+and `.htm` files without the `documents` extra. They leave out tags, comments, `<title>`,
+scripts, styles, `noscript`, hidden elements, navigation and footers. They do not load
+linked resources.
 
 - A file with no text left counts as **without text**. A commit removes its old text.
 - An invalid UTF-8 file, an unclosed script or a file over the size limit goes into
   [quarantine](../architecture.md#terms). Both the file and its text, including repeated
-  headings, must fit `writer.document_max_bytes`. A refusal or a failed read keeps
-  the last good version. If a remote source has no readable files, the sync fails
-  with `no_readable_items` and deletes nothing.
+  headings, must fit `writer.document_max_bytes`. A file can have at most 10,000
+  sections including continuation records. Files over that limit go into quarantine.
+- A refusal or failed read keeps the last good version in the index. With
+  `permissions = "sync"`, the next [permissions run and commit](access.md#what-readers-see-when-something-changes)
+  block access until the connector can confirm the file again. If a remote source
+  has no readable files, the sync fails with `no_readable_items` and deletes nothing.
 
 The remote connectors download matching HTML files in scope on the first content sync
 after the upgrade. These files count toward the source limit of 100,000 documents.

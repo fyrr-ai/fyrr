@@ -1215,7 +1215,7 @@ def test_html_sections_and_replacements(tmp_path, monkeypatch, subtests) -> None
     assert writer.listing([tmp_path]) == [path.name]
 
     path.write_text(
-        "<head>noise<title>noise</title><style>noise</style></head>"
+        "<head> <title>noise</title><style>noise</style></head>"
         "<nav>noise</nav><!--noise--><p>Úvod &amp; text</p>"
         "<H1>Žluťoučký <b>k&#x16f;ň</b></H1><script>noise</script>"
         "<p>Malý <i>kůň</i><br>東京</p><noscript><h2>noise</h2></noscript>"
@@ -1239,7 +1239,39 @@ def test_html_sections_and_replacements(tmp_path, monkeypatch, subtests) -> None
         },
     ]
     writer.commit()
-    for data in (b"<p>partial<script>noise", b"\xff", b"\0", b"x" * 65537):
+    # Each replacement must preserve the visible body even with optional end tags.
+    for markup, expected in (
+        ("<head><title>Page</title><span>Úvod</span>", "Úvod"),
+        (
+            "<head><title>Page</title><a href=x>Release notes</a> and <b>all text</b>",
+            "Release notes and all text",
+        ),
+        ("<head> <style>noise</style><script>noise</script>Čtení", "Čtení"),
+        ("<p hidden>noise<p>Visible</p>", "Visible"),
+        ("<p hidden><template><div>noise</div></template><p>Visible</p>", "Visible"),
+        ("<p style='display:none'>noise<div>Visible block</div>", "Visible block"),
+        (
+            "<summary>Refunds</summary>Within <button>Send</button>Today",
+            "Refunds\nWithin\nSend\nToday",
+        ),
+        ("<select><option>One<option>Two</select>", "One\nTwo"),
+    ):
+        with subtests.test(markup=markup):
+            path.write_text("<!doctype html><html lang=en>" + markup + "</html>")
+            [row] = writer.sync([tmp_path])
+            writer.pending.clear()
+            assert row["op"] == "upsert" and row["sections"] == [{"text": expected}]
+    with subtests.test(heading="wrapped"):
+        path.write_text("<h2><div>Uninstall</div></h2>Steps")
+        [row] = writer.sync([tmp_path])
+        writer.pending.clear()
+        assert row["sections"] == [
+            {
+                "text": "Uninstall\n\nSteps",
+                "location": {"kind": "heading", "index": 0, "label": "Uninstall"},
+            }
+        ]
+    for data in (b"<p>partial<script>noise", b"\xff", b"\0", b"x" * 65537, b"<h1>a" * 10_001):
         with subtests.test(size=len(data)):
             path.write_bytes(data)
             [row] = writer.sync([tmp_path])

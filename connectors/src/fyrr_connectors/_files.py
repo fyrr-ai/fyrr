@@ -10,6 +10,7 @@ import sys
 from collections.abc import Iterator
 from importlib.util import find_spec
 
+from ._html import MAX_HTML_SECTIONS
 from ._local_probe import SUBTITLES
 from .arrow import Location, Section
 from .config import ConfigModel, setting
@@ -139,7 +140,8 @@ def file_sections(
         flat = prefix + "\n\n".join(text for _, text in parts)
         if len(flat.encode()) <= limit and "\0" not in flat:
             return [Section(text=flat)]
-    sections = []
+    html = name.lower().endswith(HTML)
+    sections: list[Section] = []
     try:
         for index, (marker, text) in enumerate(parts):
             if title is None and not isinstance(marker, int) and not text.lstrip("\ufeff").strip():
@@ -147,12 +149,16 @@ def file_sections(
                 continue
             records = (
                 [Section(text=prefix + text)]
-                if marker is None and not name.lower().endswith(HTML)
+                if marker is None and not html
                 else _records(marker, text, index, prefix, reserve)
             )
             for section in records:
                 limit -= len(section.text.encode())
-                if limit < 0 or "\0" in section.text:
+                if (
+                    limit < 0
+                    or "\0" in section.text
+                    or (html and len(sections) >= MAX_HTML_SECTIONS)
+                ):
                     return quarantine
                 sections.append(section)
             prefix = ""

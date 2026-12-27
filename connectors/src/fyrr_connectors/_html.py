@@ -45,6 +45,8 @@ _SKIP = {"script", "style", "template", "iframe", "noscript"}
 
 
 class _Article(HTMLParser):
+    _blocks = _BLOCKS
+
     def __init__(self):
         super().__init__()
         self.out = StringIO()
@@ -53,7 +55,7 @@ class _Article(HTMLParser):
     def handle_starttag(self, tag, attrs):
         if tag in _SKIP:
             self.hidden.append(tag)
-        elif not self.hidden and tag in _BLOCKS:
+        elif not self.hidden and tag in self._blocks:
             self.out.write("\n")
 
     def handle_startendtag(self, tag, attrs):
@@ -67,7 +69,7 @@ class _Article(HTMLParser):
         if self.hidden:
             if tag == self.hidden[-1]:
                 self.hidden.pop()
-        elif tag in _BLOCKS:
+        elif tag in self._blocks:
             self.out.write("\n")
 
     def handle_data(self, data):
@@ -134,13 +136,25 @@ class _VisibleArticle(_Article):
 
 
 _HEADINGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
+_CLOSES_P = (_BLOCKS - {"br", "caption", "dd", "dt", "li", "td", "th", "tr"}) | {
+    "details",
+    "fieldset",
+    "form",
+    "hgroup",
+    "menu",
+    "search",
+}
+MAX_HTML_SECTIONS = 10_000
 
 
 class _FileArticle(_VisibleArticle):
+    _blocks = _BLOCKS | _CLOSES_P | {"summary", "option", "button"}
+
     def __init__(self):
         super().__init__()
         self.parts: list[tuple[str | None, str]] = []
-        self.heading = self.in_head = False
+        self.heading = self.has_text = False
+        self.sections = 0
 
     def flush(self) -> None:
         from .local_files import _fit
@@ -150,38 +164,47 @@ class _FileArticle(_VisibleArticle):
         if not self.parts:
             body = body.lstrip("\ufeff").lstrip()
         if body:
+            # Bound section count before passing the parsed file to the connector.
+            if self.heading or not self.parts:
+                self.sections += 1
+                if self.sections > MAX_HTML_SECTIONS:
+                    raise ValueError
             if self.heading:
                 body = " ".join(body.split())
             self.parts.append((_fit(body) if self.heading else None, body))
         self.out = StringIO()
-        self.heading = False
+        self.heading = self.has_text = False
 
     def handle_starttag(self, tag, attrs):
+        # A block closes a hidden paragraph, except inside skipped content.
+        if self.hidden and self.hidden[-1] == "p":
+            if tag in _CLOSES_P:
+                self.hidden.pop()
+            elif tag in _SKIP:
+                self.hidden.append(tag)
+                return
         if self._hide(tag, {key: value or "" for key, value in reversed(attrs)}):
             return
-        if tag == "head":
-            self.in_head = True
-        elif tag == "body" or tag in _BLOCKS:
-            self.in_head = False  # The closing head tag is optional.
-        if tag in {"title", "nav", "footer"}:
+        # Skip metadata elements individually. With optional head and body
+        # tags, even plain text after the title starts the body.
+        if tag in {"title", "noframes", "nav", "footer"}:
             self.hidden.append(tag)
             return
         # A new block also ends a heading whose closing tag was omitted.
-        if tag in _HEADINGS or (self.heading and tag in _BLOCKS and tag != "br"):
+        if tag in _HEADINGS or (self.heading and self.has_text and tag in _BLOCKS and tag != "br"):
             self.flush()
             self.heading = tag in _HEADINGS
         super().handle_starttag(tag, attrs)
 
     def handle_endtag(self, tag):
-        if not self.hidden and tag == "head":
-            self.in_head = False
         if not self.hidden and self.heading and tag in _HEADINGS:
             self.flush()
         super().handle_endtag(tag)
 
     def handle_data(self, data):
-        if not self.in_head:
-            super().handle_data(data)
+        if self.heading and not self.hidden and data.strip():
+            self.has_text = True
+        super().handle_data(data)
 
 
 def file_parts(data: bytes) -> list[tuple[str | None, str]]:
