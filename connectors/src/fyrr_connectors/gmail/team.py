@@ -14,6 +14,7 @@ from .._snapshot import Grant
 from .._snapshot_http import client
 from ..arrow import Delete, Upsert, document_changes
 from ..connector import ContentBatch, ContentBatcher
+from ..validate import MAX_CURSOR_BYTES, MAX_ID_BYTES
 from .config import address
 from .connector import Gmail, _document, _ids, _read, _verify
 
@@ -203,28 +204,40 @@ class Team:
         stamp = (
             f"gmail-team1:{int(scope.include_attachments)}:{self.context.limits.document_max_bytes}"
         )
+        # A full refresh can fail on a published ID that a normal scan would skip.
+        # Keep those IDs separate from the last message reached in each mailbox.
+        extra, _, progress = (cursor or "").rpartition(";")
+        retries: dict[str, set[str]] = {}
+        if not self.context.full and (progress == stamp or progress.startswith(stamp + ":")):
+            for entry in extra.split(","):
+                uid, _, identity = entry.partition(":")
+                if uid in self.accounts and f"gmail:{uid}:{identity}" in known:
+                    retries.setdefault(uid, set()).add(identity)
         pending = (
             dict.fromkeys(self.accounts, "")
             if self.context.full
-            else unfinished(cursor or "", stamp, self.accounts)
+            else unfinished(progress, stamp, self.accounts)
         )
         resume = not self.context.full and re.fullmatch(
             stamp + r":(refresh|scan):([a-zA-Z0-9_-]{1,128}):(~|[a-zA-Z0-9_-]{0,512})",
-            cursor or "",
+            progress,
         )
         if resume:
             mode, start, after = resume.groups()
         else:
-            mode = "scan" if not pending and cursor == stamp else "refresh"
+            mode = "scan" if not pending and progress == stamp else "refresh"
             start = after = ""
         refresh = mode != "scan"
         position = ""
         missing = set(known)
         failed: set[str] = set()
+        unconfirmed: set[str] = set()
         batcher = ContentBatcher(self.context.limits)
 
-        def advance(uid, identity):
+        def advance(uid, identity, recovered=""):
             nonlocal position
+            if recovered:
+                retries[uid].discard(recovered)
             if uid in pending and identity not in ("", "~"):
                 pending[uid] = identity
             # Keep processing healthy mailboxes, but never checkpoint past the
@@ -233,13 +246,23 @@ class Team:
                 position = f"{stamp}:{mode}:{uid}:{identity}"
 
         def checkpoint():
-            return full_cursor(stamp, pending) if pending else position
+            extra = ",".join(f"{u}:{i}" for u in sorted(retries) for i in sorted(retries[u]))
+            if extra:
+                extra += ";"
+                # Reserve room for a scan position or the pending range marker.
+                # Replay affected mailboxes rather than dropping an oversized retry list.
+                if len(extra) + len(stamp) + len(":refresh:") + MAX_ID_BYTES > MAX_CURSOR_BYTES:
+                    return full_cursor(stamp, pending | {u: "" for u in retries if retries[u]})
+            if pending:
+                return full_cursor(extra + stamp, pending)
+            return extra + position if position else ""
 
         def finish():
-            return checkpoint() if pending or (refresh and failed) else stamp
+            nonlocal position
+            if not (refresh and failed):
+                position = stamp
 
         def changes():
-            nonlocal position
             for uid, api, ids in self._walk(start, after, failed if refresh else None, pending):
                 prefix = f"gmail:{uid}:"
                 if refresh:
@@ -252,50 +275,56 @@ class Team:
                 missing.difference_update(prefix + i for i in ids)
                 saved = pending.get(uid, after if uid == start else "")
                 offset = ids.index(saved) + 1 if saved in ids else 0
-                retry = False
+                retry = retries.setdefault(uid, set())
+                if retry:
+                    retry.intersection_update(ids)
                 for index, identity in enumerate(ids):
                     root = prefix + identity
-                    if index < offset and root in known:
-                        continue
-                    if uid not in pending and known.get(root, "").startswith(self.prefixes):
-                        continue
+                    if identity not in retry:
+                        if index < offset and root in known:
+                            continue
+                        if uid not in pending and known.get(root, "").startswith(self.prefixes):
+                            continue
+                    recovered = ""
                     try:
                         row = self._row(api, uid, identity)
+                        recovered = identity
                     except (ValueError, _http.ApiError) as error:
                         if str(error) == "invalid_page":
                             raise
-                        # A normal scan would skip the old published revision.
-                        # Keep the full refresh checkpoint before the first failure.
-                        if uid in pending and root in known:
-                            retry = True
                         if str(error) == "response_limit":
                             row = self._quarantine(uid, identity)
+                        elif getattr(error, "status", 0) == 404:
+                            row = None
                         else:
                             failed.add(uid)
-                            if getattr(error, "status", 0) == 404:
-                                continue
                             break
+                        if uid in pending and root in known:
+                            retry.add(identity)
+                        if row is None:
+                            # A saved 404 retry protects against deletion without pinning the scan.
+                            if identity in retry:
+                                unconfirmed.add(uid)
+                            else:
+                                failed.add(uid)
                     # A new arrival before the saved message must not rewind the cursor.
                     last = saved if index < offset else identity
-                    if retry:
-                        last = pending[uid]
                     if row and row.source_revision != known.get(root):
-                        yield row, lambda u=uid, i=last: advance(u, i)
+                        yield row, lambda u=uid, i=last, r=recovered: advance(u, i, r)
                     else:
-                        advance(uid, last)
+                        advance(uid, last, recovered)
                         yield None
                 else:
-                    if not retry:
-                        pending.pop(uid, None)
+                    pending.pop(uid, None)
                 # Even an unchanged mailbox can exhaust the listing budget.
                 advance(uid, "")
             # A resumed pass skipped a prefix. Only an unbroken walk can
             # nominate missing messages from active mailboxes for deletion.
-            retained = self.accounts.keys() if start else failed
+            retained = self.accounts.keys() if start else failed | unconfirmed
             missing.difference_update(r for r in known if r.split(":")[1] in retained)
 
             if not missing:
-                position = finish()
+                finish()
 
         sent = cursor
         try:
@@ -315,7 +344,8 @@ class Team:
                 yield ContentBatch(changes=document_changes([]), cursor=position)
             return
         deletes = (Delete(root_id=r) for r in self.gmail._deletable(missing))
-        end = finish()
+        finish()
+        end = checkpoint()
         for batch in self.gmail._batches(deletes, batcher):
             sent = end
             yield replace(batch, cursor=end)

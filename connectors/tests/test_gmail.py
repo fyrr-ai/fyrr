@@ -1012,6 +1012,10 @@ def team(monkeypatch):
             cursor = batch.cursor
             assert len(cursor.encode()) <= 16_384
             for row in batch.changes.to_pylist():
+                if row["sections"][0]["text"] == "\0":
+                    # Quarantine leaves the previously published revision in place.
+                    assert row["root_id"] == f"gmail:b:{state.oversized}"
+                    continue
                 attached = (
                     scope["include_attachments"]
                     and row["root_id"].split(":")[-1] not in state.plain
@@ -1153,9 +1157,8 @@ def test_team_message_failure(team, monkeypatch, failure, full):
     cursor = team.sync(batch.cursor)
     if full:
         assert team.known["gmail:b:lost"].startswith("files:")
-        assert not any(p.endswith("/messages/first") for _, p in team.calls)
-    else:
-        assert [p.split("/")[-1] for _, p in team.calls if "/messages/" in p] == ["lost"]
+    reads = [p.split("/messages/")[1] for _, p in team.calls if "/messages/" in p]
+    assert reads == (["lost", "lost/attachments/file", "lost"] if full else ["lost"])
     assert all(team.grants().values())
     team.sync(cursor)
     assert not any("/messages/" in p for _, p in team.calls)
@@ -1326,6 +1329,36 @@ def test_team_attachment_retry(team, monkeypatch, failure):
         assert all(team.grants().values())
     team.sync(cursor)
     assert not any("/messages/" in path for _, path in team.calls)
+
+
+@pytest.mark.parametrize("failure", [404, "response_limit"])
+def test_team_full_message_retry(team, monkeypatch, failure):
+    team.members.pop(0)
+    team.scope["include_attachments"] = False
+    team.messages["b@example.com"] = ["first", "lost"]
+    initial = cursor = team.sync(None)
+    if failure == 404:
+        team.refused = "lost"
+    else:
+        team.oversized = "lost"
+    tail = [f"m{i}" for i in range(10)]
+    team.messages["b@example.com"].extend(tail)
+    team.messages["c@example.com"] = ["shared", "private", "other"]
+    reads = []
+    with monkeypatch.context() as patch:
+        # Directory and mailbox lists leave room for only part of the tail.
+        patch.setattr(_http, "MAX_PAGES", 16)
+        for i in range(3):
+            cursor = team.sync(cursor, full=i == 0)
+            reads.extend(p.split("/")[-1] for _, p in team.calls if "/messages/m" in p)
+    assert reads == tail
+    assert team.grants()["gmail:c:other"]
+    cursor = team.sync(cursor)
+    assert [p.split("/")[-1] for _, p in team.calls if "/messages/" in p] == ["lost"]
+    team.messages["b@example.com"].remove("lost")
+    [batch] = team.source().content(cursor)
+    assert [r["root_id"] for r in batch.changes.to_pylist()] == ["gmail:b:lost"]
+    assert batch.cursor == initial
 
 
 @pytest.mark.parametrize("cut", ["denied", "quota", "budget"])
