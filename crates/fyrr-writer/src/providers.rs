@@ -327,10 +327,11 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
     for (index, source) in config.sources.iter().enumerate() {
         let at = |field: &str| format!("sources[{index}].{field}");
         let sync = source.permissions == PermissionsMode::Sync;
-        if matches!(
+        let graph = matches!(
             source.provider.as_str(),
             "sharepoint" | "onedrive" | "teams" | "outlook" | "outlook-calendar"
-        ) {
+        );
+        if graph || source.provider == "box" {
             if source.provider == "teams" && sync && !source.scope.contains_key("channel_id") {
                 issues.push(Issue::error(
                     at("scope.channel_id"),
@@ -344,25 +345,33 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
                     "set exactly one of access_token or app",
                 ));
             }
-            if app && sync {
+            if graph && app && sync {
                 issues.push(Issue::error(
                     at("settings.app"),
                     "works only with permissions = \"fixed\"",
                 ));
             }
             let profiles = source.settings.get("profiles").and_then(Value::as_array);
-            if app && profiles.is_some_and(|p| !p.is_empty()) {
+            if graph && app && profiles.is_some_and(|p| !p.is_empty()) {
                 issues.push(Issue::error(
                     at("settings.profiles"),
                     "cannot be used with app",
                 ));
             }
             let endpoint = source.settings.get("api_endpoint").and_then(Value::as_str);
-            if app && endpoint.is_some_and(|url| url != "https://graph.microsoft.com") {
-                issues.push(Issue::error(
-                    at("settings.api_endpoint"),
+            let (default, message) = if graph {
+                (
+                    "https://graph.microsoft.com",
                     "use the default Graph endpoint with app",
-                ));
+                )
+            } else {
+                (
+                    "https://api.box.com",
+                    "use the default Box endpoint with app",
+                )
+            };
+            if app && endpoint.is_some_and(|url| url != default) {
+                issues.push(Issue::error(at("settings.api_endpoint"), message));
             }
         }
         if let Some(default) = google_endpoint(&source.provider) {

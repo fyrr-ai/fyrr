@@ -295,6 +295,20 @@ def decode_json(data: bytes, error: Exception):
         raise error from None
 
 
+def bearer_token(raw: bytes, invalid: ValueError) -> tuple[str, int]:
+    data = decode_json(raw, invalid)
+    if (
+        not isinstance(data, dict)
+        or "error" in data
+        or not isinstance(token := data.get("access_token"), str)
+        or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token)
+        or type(seconds := data.get("expires_in")) is not int
+        or not 0 < seconds <= 2**31 - 1
+    ):
+        raise invalid
+    return token, seconds
+
+
 def entries(value, error: Exception, item_type=dict):
     if not isinstance(value, list) or any(not isinstance(item, item_type) for item in value):
         raise error

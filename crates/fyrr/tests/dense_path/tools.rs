@@ -7,23 +7,66 @@ use super::*;
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 
+fn writer_terminal(config: &Path, args: &[&str]) -> Vec<String> {
+    let output = Command::new("python3")
+        .args([
+            "-c",
+            "import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))",
+        ])
+        .arg(common::binary())
+        .arg("--config")
+        .arg(config)
+        .arg("writer")
+        .args(args)
+        .env("VIRTUAL_ENV", common::repo().join("connectors/.venv"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", report(&output));
+    // The pseudo-terminal also captures the fixed-permissions warnings.
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.starts_with("warning: "))
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+}
+
 #[test]
 #[ignore = "real writer executable on local storage; scripts/ci"]
-fn google_login_failures_in_writer_status_on_storage() {
+fn login_failures_in_writer_status_on_storage() {
     let chat = synthetic::Server::start("test_google_chat.py");
+    let box_api = synthetic::Server::start("test_box.py");
     let (config, _root) = setup_sized(Backend::selected(), 0);
     let source = format!(
         "[[sources]]\nid='chat'\ntype='google-chat'\n{}\nscope.space_id='AAAA'\n\
-         settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_CHAT'}}",
+         settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_ACCESS'}}\n\
+         [[sources]]\nid='box'\ntype='box'\n{}\nscope.folder_id='42'\n\
+         settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_ACCESS'}}",
         synthetic::FIXED,
-        chat.endpoint
+        chat.endpoint,
+        synthetic::FIXED,
+        box_api.endpoint
     );
     let base = std::fs::read_to_string(&config).unwrap();
     std::fs::write(&config, format!("{base}\n{source}\n")).unwrap();
     hosts::command(&config, &["writer", "namespace", "create"]);
-    for (token, cause, hint) in [
-        ("expired", "google_token_refused", "refused authentication"),
+    for (id, token, cause, hint) in [
         (
+            "box",
+            "expired-marker",
+            "box_token_refused",
+            "refused authentication",
+        ),
+        ("box", "denied-marker", "http_failure", "denied access"),
+        ("box", "limited-marker", "rate_header_invalid", "rate limit"),
+        (
+            "chat",
+            "expired",
+            "google_token_refused",
+            "refused authentication",
+        ),
+        (
+            "chat",
             "bad token",
             "google_chat_token_invalid",
             "settings.access_token",
@@ -31,18 +74,25 @@ fn google_login_failures_in_writer_status_on_storage() {
     ] {
         let output = synthetic::sync(
             &config,
-            "chat",
-            ("FYRR_TEST_CHAT", token),
+            id,
+            ("FYRR_TEST_ACCESS", token),
             &["--kind", "content"],
         );
         assert_eq!(output.status.code(), Some(1), "{}", report(&output));
         let status = hosts::command(&config, &["writer", "status", "--sources", "--json"]);
-        let failure = &status["sources"]["chat"]["last_failure"];
+        let failure = &status["sources"][id]["last_failure"];
         assert_eq!(failure["cause"], cause, "{failure}");
         assert!(
             failure["next"].as_str().unwrap().contains(hint),
             "{failure}"
         );
+        if id == "box" {
+            let table = writer_terminal(&config, &["status", "--sources"]).join("\n");
+            assert!(table.contains(cause) && table.contains(hint), "{table}");
+            for text in [table, status.to_string(), report(&output)] {
+                assert!(!text.contains(token) && !text.contains("response-marker"));
+            }
+        }
     }
 }
 
@@ -2645,29 +2695,7 @@ Path(sys.argv[2]).write_bytes(pdf())
     std::fs::write(&config, text).unwrap();
     success(&config, &["writer", "namespace", "create"]);
 
-    let terminal = |args: &[&str]| {
-        let output = Command::new("python3")
-            .args([
-                "-c",
-                "import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))",
-            ])
-            .arg(common::binary())
-            .arg("--config")
-            .arg(&config)
-            .arg("writer")
-            .args(args)
-            .env("VIRTUAL_ENV", common::repo().join("connectors/.venv"))
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", report(&output));
-        // The pseudo-terminal also captures the fixed-permissions warnings.
-        String::from_utf8(output.stdout)
-            .unwrap()
-            .lines()
-            .filter(|line| !line.starts_with("warning: "))
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    };
+    let terminal = |args: &[&str]| writer_terminal(&config, args);
     let mut lines = terminal(&["sync"]);
     lines.sort();
     assert_eq!(

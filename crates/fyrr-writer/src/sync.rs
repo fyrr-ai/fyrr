@@ -850,6 +850,9 @@ pub(crate) fn provider_hint(
             (false, _) if code == Some("file_source_empty") => Some(
                 "The service lists nothing at all in the folder or prefix of the scope, so its documents stay in the index. Check the scope, and that the server has its disk mounted. If you emptied it on purpose, put any file in it and sync again.",
             ),
+            (false, _) if code == Some("box_token_refused") => Some(
+                "Box refused authentication. Check the app credentials, authorization and subject or replace the pasted access token.",
+            ),
             (false, _) if code == Some("google_chat_token_invalid") => Some(
                 "Check settings.access_token and supply the Google Chat access token without whitespace.",
             ),

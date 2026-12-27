@@ -65,7 +65,7 @@ class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
         data = {
             key: value
             for key, value in vars(primary).items()
-            if key != "profiles" and not isinstance(value, Secret)
+            if key not in ("profiles", "app") and not isinstance(value, Secret)
         }
         data.update(vars(profile))
         del data["user_id"]
@@ -112,11 +112,11 @@ class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
             return {}
         # Distinct environment references can still hold the same credential.
         # HTTP recipients can ignore whitespace at the edges of a bearer token.
-        seen = {
-            value.reveal().strip()
-            for value in vars(self.context.settings).values()
-            if isinstance(value, Secret)
-        }
+        primary = vars(self.context.settings)
+        values = list(primary.values())
+        if app := primary.get("app"):
+            values.extend(vars(app).values())
+        seen = {value.reveal().strip() for value in values if isinstance(value, Secret)}
         configured = []
         for profile in profiles:
             try:

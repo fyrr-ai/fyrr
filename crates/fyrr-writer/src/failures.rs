@@ -127,9 +127,14 @@ pub(crate) fn status(config: &Config, source: &SourceConfig) -> Option<serde_jso
                 ProviderReason::CredentialRefused
             ))
         )
-        && crate::providers::google_endpoint(&source.provider).is_some()
     {
-        cause = Some("google_token_refused");
+        cause = match source.provider.as_str() {
+            "box" => Some("box_token_refused"),
+            provider if crate::providers::google_endpoint(provider).is_some() => {
+                Some("google_token_refused")
+            }
+            _ => cause,
+        };
     }
     let mut result = serde_json::json!({
         "code":code, "cause":cause, "at":failure.at, "retry_at":failure.retry_at,

@@ -4,12 +4,15 @@ storage = ["local"]
 [fixture]
 documents = 0
 publish = false
-env = { FYRR_BOX_TOKEN = "synthetic", FYRR_BOX_ALICE = "alice" }
+env = { FYRR_BOX_TOKEN = "synthetic" }
 
 [fixture.fake]
 script = "test_box.py"
 request_log = true
 source = """
+[writer.credentials]
+FYRR_BOX_ALICE_TOKEN = "box-alice"
+
 [[sources]]
 id = "docs"
 type = "box"
@@ -22,10 +25,16 @@ api_endpoint = "{endpoint}"
 access_token = { env = "FYRR_BOX_TOKEN" }
 [[sources.settings.profiles]]
 user_id = "alice"
-access_token = { env = "FYRR_BOX_ALICE" }
+access_token = { env = "FYRR_BOX_ALICE_TOKEN" }
 [sources.scope]
 folder_id = "42"
 """
+
+[[step]]
+name = "store the old personal token"
+env = { FYRR_BOX_ALICE_TOKEN = "expired" }
+run = ["writer", "credential", "--name", "box-alice", "--from-env", "FYRR_BOX_ALICE_TOKEN"]
+want = 0
 
 [[step]]
 name = "read only direct files"
@@ -36,6 +45,23 @@ want = 0
 name = "publish the file"
 host = "commit"
 run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "check access with the expired personal token"
+run = ["writer", "sync", "docs", "--kind", "permissions"]
+want = 0
+
+[[step]]
+name = "publish the check without Alice"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "replace the personal token"
+env = { FYRR_BOX_ALICE_TOKEN = "alice" }
+run = ["writer", "credential", "--name", "box-alice", "--from-env", "FYRR_BOX_ALICE_TOKEN"]
 want = 0
 
 [[step]]

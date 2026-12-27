@@ -103,14 +103,5 @@ def _exchange(url, method, body, headers, **kwargs):
             if status != 200:
                 raise _http.ApiError("http_failure", status=status)
             raw = _http.read_body(response, 64 << 10, invalid)
-    data = _http.decode_json(raw, invalid)
-    if (
-        not isinstance(data, dict)
-        or "error" in data
-        or not isinstance(token := data.get("access_token"), str)
-        or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token)
-        or type(seconds := data.get("expires_in")) is not int
-        or not 0 < seconds <= 2**31 - 1
-    ):
-        raise invalid
+    _http.bearer_token(raw, invalid)
     return SimpleNamespace(status=status, data=raw)

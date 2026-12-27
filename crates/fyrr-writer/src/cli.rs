@@ -753,6 +753,9 @@ fn status_table(report: &serde_json::Value) -> String {
                     table,
                     "  {id} failed at {at}: {code}{cause}, retry: {retry}"
                 );
+                if let Some(next) = failure["next"].as_str() {
+                    let _ = writeln!(table, "    {next}");
+                }
             }
             if let Some(count) = row["without_text"].as_u64() {
                 let _ = writeln!(table, "  {id} content: {count} without text");

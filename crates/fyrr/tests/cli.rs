@@ -859,6 +859,39 @@ scope.team_id = "c5016ea0-d0a7-42db-aa67-463aea143149"
                 }
             }
         }
+        let app = "app = {client_id='client', client_secret={env='KEY'}, subject_type='enterprise', subject_id='42'}";
+        let choice = "settings: set exactly one of access_token or app";
+        for (login, error) in [
+            ("", choice),
+            (&format!("{app}\n{token}"), choice),
+            (
+                &format!("{app}\napi_endpoint='https://other.example'"),
+                "settings.api_endpoint: use the default Box endpoint with app",
+            ),
+            (
+                &app.replace("enterprise", "group"),
+                "settings.app.subject_type",
+            ),
+            (&app.replace("42", "0"), "settings.app.subject_id"),
+            (app, ""),
+            (token, ""),
+        ] {
+            let path = sandbox.input(
+                "fyrr.toml",
+                &config_with(&format!(
+                    "\n[[sources]]\nid='box'\ntype='box'\n{sync}\nscope.folder_id='42'\n[sources.settings]\n{login}\nprofiles=[{{user_id='alice',access_token={{env='ALICE'}}}}]\n"
+                )),
+            );
+            let config = config_arg(&path);
+            let output = fyrr(&["--config", &config, "config", "check", "--no-env"], false);
+            let (_, stderr) = text(&output);
+            if error.is_empty() {
+                assert!(output.status.success(), "{stderr}");
+            } else {
+                assert_eq!(output.status.code(), Some(EXIT_CONFIG), "{stderr}");
+                assert!(stderr.contains(&format!("sources[0].{error}")), "{stderr}");
+            }
+        }
         let graph = r#"type = "onedrive"
 [sources.settings.app]
 tenant_id = "11111111-1111-4111-8111-111111111111"

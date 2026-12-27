@@ -516,6 +516,7 @@ Under `sources`, look up the source ID from your configuration.
 - `last_failure` (needs v0.3.0) shows the latest failure of a source worker.
   It gives the error `code`, the provider's `cause` (`null` if unknown) and the
   time `at` in UTC. Where known, `next` gives the next step.
+  The terminal shows it below the failure too.
   `retry_at` is the next attempt that `writer serve` scheduled, in UTC. A one-off
   `writer sync` schedules no retry, so this field is `null`.
   A successful read of the failed kind clears the failure. A dry run or a skipped

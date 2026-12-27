@@ -39,6 +39,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - The [team server](docs/team-login.md) can import a Keycloak realm for Google Workspace, Microsoft Entra ID or [LDAP and Active Directory](docs/team-login.md#ldap-or-active-directory) sign-in.
 - [Dropbox](docs/connectors/dropbox.md#scope) can index a folder tree or the whole token root with `include_subfolders = true` (needs v0.3.0).
 - [OneDrive](docs/connectors/onedrive.md#read-a-tree-needs-v030) and [SharePoint](docs/connectors/sharepoint.md#add-a-library-folder) can index a folder tree or a whole drive or library with `include_subfolders = true` (needs v0.3.0).
+- [Box](docs/connectors/box.md#renew-the-content-token) can renew its content token during a scan with a Client Credentials Grant app (needs v0.3.0).
 - [Box](docs/connectors/box.md#scope) can index a folder tree or the whole account with `include_subfolders = true` (needs v0.3.0).
 - [Nextcloud](docs/connectors/nextcloud.md#read-a-tree-needs-v030) can index a tree starting at a folder or the account's files root with `include_subfolders = true` (needs v0.3.0).
 - [SMB](docs/connectors/smb.md#read-a-tree-needs-v030) can index a folder tree or a whole share with `include_subfolders = true` (needs v0.3.0).
