@@ -114,10 +114,11 @@ successful permissions sync and commit.
 
 Allow up to 1,000 group entries and 100,000 message IDs across the team.
 Each sync has 10,000 API requests including retries, apart from OAuth.
-Repeat content sync and commit to resume. The cursor saves one user and
-message position and whether a refresh is in progress. A normal sync resumes
-an interrupted `--full` or attachment setting change at the first unfinished
-mailbox, after its last successful message. After you turn off attachments,
+Repeat content sync and commit to resume. After an interrupted `--full`,
+a normal sync resumes each unfinished mailbox after its last successful
+message and checks the others for new mail. If the positions exceed the
+16 KiB cursor limit, fyrr restarts the remaining range of mailboxes.
+After you turn off attachments,
 sync permissions and commit to hide copies with attachment text until their
 replacements are ready. Each mailbox list must fit in a run. Permissions,
 members and reconcile each need room for two walks of the filtered IDs.
@@ -195,7 +196,10 @@ distinguishes files with the same name. Nested parts use numbers like `2.1`.
   The subject, body and extracted text share `writer.document_max_bytes`.
   A file that does not fit is skipped in full. If the combined message
   exceeds the commit budget, fyrr keeps the original message alone.
-- Each content pass reads the messages again. Files included in the message
+- Each single-mailbox content pass reads the messages again. Team mail skips
+  current copies. It retries incomplete downloads and refreshes affected
+  messages when you change `include_attachments` or `writer.document_max_bytes`.
+  Use `--full` to reread every message. Files included in the message
   cost no extra requests. For separate files, each account makes up to eight
   extra GET requests and reads the message once more to check it. These
   requests leave room for fewer messages per run. Use a small label and
@@ -208,9 +212,9 @@ distinguishes files with the same name. Nested parts use numbers like `2.1`.
 - If Gmail denies a file, reports it missing or changes the message during
   download, the other messages still sync. Content keeps the last published
   version for retry. A permissions sync withholds the affected grant until
-  both checks succeed. Replacing or detaching a file updates the message on
-  the next content pass and commit. Turning the option off also removes the
-  attachment text.
+  both checks succeed. After a file changes or is detached, run a content
+  sync (with `--full` for team mail), sync permissions and commit. Turning
+  the option off also removes the attachment text.
 
 ## Large labels (needs v0.3.0)
 

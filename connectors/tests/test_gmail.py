@@ -906,6 +906,7 @@ def team(monkeypatch):
         tail={},
         directory=iter(()),
         damaged=False,
+        copies=1,
         downloads=iter(()),
     )
     original = _http.session
@@ -970,14 +971,18 @@ def team(monkeypatch):
         text = "Přehled 東京" if identity == "shared" else account
         if identity in state.plain:
             return 200, MESSAGE | {"id": identity, "payload": _part("text/plain", text)}, {}
+        data = account.encode() * state.copies
         if "/attachments/" in path:
             status = (
                 next(state.downloads, 200)
                 if account == "a@example.com" and identity == "shared"
                 else 200
             )
-            return status, _file(account.encode())["body"], {}
-        remote = _file(b"", body={"attachmentId": "file", "size": len(account)})
+            body = _file(data)["body"]
+            if status == "wrong size":
+                return 200, body | {"size": len(data) + 1}, {}
+            return status, body, {}
+        remote = _file(b"", body={"attachmentId": "file", "size": len(data)})
         payload = _multipart("mixed", _part("text/plain", text), remote)
         if state.damaged and account == "a@example.com" and identity == "shared":
             payload["headers"] = [{"name": "X Mailer", "value": "broken"}]
@@ -1000,6 +1005,7 @@ def team(monkeypatch):
         state.calls.clear()
         for batch in source(full=full).content(cursor):
             cursor = batch.cursor
+            assert len(cursor.encode()) <= 16_384
             for row in batch.changes.to_pylist():
                 attached = (
                     scope["include_attachments"]
@@ -1171,11 +1177,15 @@ def test_team_refresh_retry(team, monkeypatch, failure):
             patch.setattr(_http, "MAX_PAGES", 9)
             cursor = team.sync(cursor)
         assert "gmail:b:new" in team.known
+        team.messages["a@example.com"] = ["new", "shared", "private"]
     else:
         grants = team.grants()
         assert grants["gmail:a:shared"] and not grants["gmail:b:shared"]
     team.sync(cursor)
-    assert not any(user == "a@example.com" for user, _ in team.calls)
+    earlier = [
+        p.split("/")[-1] for u, p in team.calls if u == "a@example.com" and "/messages/" in p
+    ]
+    assert earlier == (["new"] if quota else [])
     reads = [
         path.split("/")[-1]
         for user, path in team.calls
@@ -1220,6 +1230,77 @@ def test_team_enable_attachments_during_failure(team):
     assert all(
         bool(readers) == root.endswith(":private") for root, readers in team.grants().items()
     )
+
+
+def test_team_attachment_limit(team, monkeypatch):
+    team.scope["include_attachments"] = True
+    team.copies = 100
+    cursor = None
+    for limit, sections in [(1024, 1), (8192, 2), (1024, 1)]:
+        monkeypatch.setattr(
+            testkit, "DEFAULT_LIMITS", replace(testkit.DEFAULT_LIMITS, document_max_bytes=limit)
+        )
+        [batch] = team.source().content(cursor)
+        cursor = batch.cursor
+        rows = batch.changes.to_pylist()
+        assert len(rows) == 6 and all(len(r["sections"]) == sections for r in rows)
+        team.known.update((r["root_id"], r["source_revision"]) for r in rows)
+        assert all(team.grants().values())
+        team.sync(cursor)
+        assert not any("/messages/" in path for _, path in team.calls)
+
+
+def test_team_malformed_attachment_retry(team):
+    team.scope["include_attachments"] = True
+    team.downloads = iter(["wrong size"])
+    [batch] = team.source().content(None)
+    rows = batch.changes.to_pylist()
+    assert len(rows[0]["sections"]) == 1
+    team.known.update((r["root_id"], r["source_revision"]) for r in rows)
+    assert not team.grants()["gmail:a:shared"]
+    cursor = team.sync(batch.cursor)
+    assert all(team.grants().values())
+    team.sync(cursor)
+    assert not any("/messages/" in path for _, path in team.calls)
+
+
+@pytest.mark.parametrize("cut", ["denied", "quota", "budget"])
+def test_team_full_checkpoints(team, monkeypatch, cut):
+    team.scope["include_attachments"] = False
+    ids = [str(i) for i in range(130)]
+    team.messages["c@example.com"] = ids
+    if cut == "budget":
+        # A list of individual checkpoints for the untouched tail exceeds 16 KiB.
+        for i in range(130):
+            team.join(f"z{i}")
+            team.members[-1]["id"] = f"z{i:0127}"
+    cursor = team.sync(None)
+    team.failure = "b@example.com"
+    with monkeypatch.context() as patch:
+        if cut == "budget":
+            # Directory (4), first mailbox (6), failed profile (1), last list (4).
+            patch.setattr(_http, "MAX_PAGES", 115)
+        else:
+            team.quota = "c@example.com"
+            team.quota_limit = 0 if cut == "denied" else 100
+        cursor = team.sync(cursor, full=True)
+    team.quota = None
+    if cut == "denied":
+        team.failure = None
+    cursor = team.sync(cursor)
+    reads = [(u, p.split("/")[-1]) for u, p in team.calls if "/messages/" in p]
+    if cut == "budget":
+        assert sum(u.startswith("z") for u, _ in reads) == 260
+    assert [i for u, i in reads if u == "c@example.com"] == (ids if cut == "denied" else ids[100:])
+    assert not any(u == "a@example.com" for u, _ in reads)
+    if cut == "denied":
+        assert [i for u, i in reads if u == "b@example.com"] == ["shared", "private"]
+    else:
+        team.failure = None
+        cursor = team.sync(cursor)
+        assert [u for u, path in team.calls if "/messages/" in path] == ["b@example.com"] * 2
+    team.sync(cursor)
+    assert not any("/messages/" in path for _, path in team.calls)
 
 
 @pytest.mark.parametrize("full", [False, True])

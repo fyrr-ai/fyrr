@@ -204,7 +204,7 @@ def _ids(api, label: str, account: str, query: str = "-in:drafts") -> Iterator[s
 
 
 def _read(
-    api, identity: str, account: str, label: str, attachments: bool = False
+    api, identity: str, account: str, label: str, attachments: bool = False, *, incomplete=None
 ) -> Document | None:
     try:
         item = api.get(f"{_USER}/messages/{identity}", params={"format": "full"})
@@ -220,7 +220,12 @@ def _read(
         return None
     doc = _message(item, account, attachments)
     if attachments:
-        return replace(doc, attach=partial(attach, api, f"{_USER}/messages/{identity}", item))
+        return replace(
+            doc,
+            attach=partial(
+                attach, api, f"{_USER}/messages/{identity}", item, incomplete=incomplete
+            ),
+        )
     return doc
 
 

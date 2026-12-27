@@ -4,7 +4,7 @@ import base64
 import hashlib
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from email import policy
 from email.header import decode_header, make_header
@@ -95,32 +95,45 @@ def _stable_message(item: dict) -> dict:
     return item | {"payload": stable_part(item.get("payload"))}
 
 
-def attach(api, parent: str, item: dict, row: Upsert, limit: int) -> Upsert:
+def attach(
+    api,
+    parent: str,
+    item: dict,
+    row: Upsert,
+    limit: int,
+    *,
+    incomplete: Callable[[], None] | None = None,
+) -> Upsert:
     budget = min(limit, MAX_RESPONSE)
     remaining = limit - len(row.sections[0].text.encode())
     sections = list(row.sections)
     digest = hashlib.sha256(row.source_revision.encode())
     downloaded = False
+    malformed = False
     for path, name, part in islice(_named(item["payload"]), MAX_FILES):
         body = part.get("body")
-        if not isinstance(body, dict) or not name.lower().endswith((".txt", ".md", *FORMATS)):
+        if not name.lower().endswith((".txt", ".md", *FORMATS)):
             continue
         if part["mimeType"].partition(";")[0].strip().lower() in _ENCRYPTED:
             continue
-        size = body.get("size")
-        if type(size) is not int or not 0 < size <= budget or remaining <= 0:
+        if not isinstance(body, dict) or type(size := body.get("size")) is not int or size < 0:
+            malformed = True
+            continue
+        if not 0 < size <= budget or remaining <= 0:
             continue
         if "attachmentId" in body:
             identity = body["attachmentId"]
             if not isinstance(identity, str) or not re.fullmatch(
                 r"[a-zA-Z0-9_-]{1,4096}={0,2}", identity
             ):
+                malformed = True
                 continue
             downloaded = True
             try:
                 body = api.get(f"{parent}/attachments/{identity}", params={})
             except ValueError as error:
                 if str(error) in ("response_limit", "response_invalid"):
+                    malformed = True
                     continue
                 raise
             if (
@@ -136,11 +149,13 @@ def attach(api, parent: str, item: dict, row: Upsert, limit: int) -> Upsert:
             or not isinstance(data, str)
             or len(data.rstrip("=")) != (size * 8 + 5) // 6
         ):
+            malformed = True
             continue
         budget -= size
         try:
             raw = decoded(body)
         except ValueError:
+            malformed = True
             continue
         parts = extract(path, name, raw, remaining)
         if not parts:
@@ -151,6 +166,8 @@ def attach(api, parent: str, item: dict, row: Upsert, limit: int) -> Upsert:
         digest.update(hashlib.sha256(raw).digest())
         for section in parts:
             digest.update(hashlib.sha256(section.text.encode()).digest())
+    if malformed and incomplete:
+        incomplete()
     if downloaded:
         try:
             current = api.get(parent, params={"format": "full"})

@@ -1990,7 +1990,7 @@ values = ["1302 + 3 * 602 + 4 * 101", "(1302 + 3 * 602 + 4 * 101) * 0.1"]
 
 [[limit]]
 doc = "docs/connectors/gmail.md"
-texts = ["header value over 32 KiB", "individual mailbox over 1 KiB", "16 MiB response limit"]
+texts = ["header value over 32 KiB", "individual mailbox over 1 KiB", "16 MiB response limit", "16 KiB cursor limit"]
 
 [[limit]]
 doc = "docs/connectors/granola.md"

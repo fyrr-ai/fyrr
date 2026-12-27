@@ -13,11 +13,39 @@ from .._snapshot import Grant
 from .._snapshot_http import client
 from ..arrow import Delete, Upsert, document_changes
 from ..connector import ContentBatch, ContentBatcher
+from ..validate import MAX_CURSOR_BYTES
 from .config import address
 from .connector import Gmail, _document, _ids, _read, _verify
 
 _BODY_ONLY = "body:"
-_FILES = "files:"
+
+
+def _full_cursor(stamp: str, pending: dict[str, str]) -> str:
+    # IDs are ASCII and contain neither delimiter. On overflow, replay just
+    # the remaining range rather than losing a mailbox or truncating an ID.
+    prefix = stamp + ":pending:"
+    entries = [f"{uid}:{pending[uid]}" for uid in sorted(pending)]
+    size = len(prefix) + sum(map(len, entries)) + len(entries) - 1
+    boundary = ""
+    while size + len(boundary) > MAX_CURSOR_BYTES:
+        entry = entries.pop()
+        size -= len(entry) + 1
+        boundary = ",*" + entry.partition(":")[0]
+    return prefix + ",".join(entries) + boundary
+
+
+def _unfinished(cursor: str, stamp: str, accounts: dict[str, str]) -> dict[str, str]:
+    prefix = stamp + ":pending:"
+    pending: dict[str, str] = {}
+    if cursor.startswith(prefix):
+        for entry in cursor[len(prefix) :].split(","):
+            if entry.startswith("*"):
+                pending.update((uid, "") for uid in accounts if uid >= entry[1:])
+                break
+            uid, sep, after = entry.partition(":")
+            if uid in accounts and sep and re.fullmatch(r"[a-zA-Z0-9_-]{0,512}", after):
+                pending[uid] = after
+    return pending
 
 
 def _members(api, group: str) -> dict[str, str]:
@@ -70,7 +98,10 @@ class Team:
         self.gmail = gmail
         self.context = gmail.context
         scope = self.context.scope
-        self.prefixes = (_FILES, _BODY_ONLY + _FILES) if scope.include_attachments else _BODY_ONLY
+        self.files = (
+            f"files:{self.context.limits.document_max_bytes}:" if scope.include_attachments else ""
+        )
+        self.prefixes = (self.files, _BODY_ONLY + self.files) if self.files else _BODY_ONLY
         key = self.context.settings.service_account
         assert key and scope.group and scope.admin
         token = ServiceToken(key, ("admin.directory.group.member.readonly",), scope.admin)
@@ -82,12 +113,15 @@ class Team:
         self.query = f"-in:drafts after:{int(time()) - (scope.since_days or 30) * 86400}"
         self.sessions: dict = {}
 
-    def _walk(self, start: str = "", after: str = "", failed: set[str] | None = None):
+    def _walk(self, start: str = "", after: str = "", failed: set[str] | None = None, pending=None):
         label = self.context.scope.label_id
         total = 0
         # A failed refresh pins the checkpoint. Wrap back to earlier mailboxes
         # for new arrivals only if the resumed walk hits a failure.
-        for uid in sorted(self.accounts, key=lambda uid: (uid < start, uid)):
+        order = sorted(
+            self.accounts, key=lambda uid: (uid not in pending if pending else uid < start, uid)
+        )
+        for uid in order:
             if (uid < start and not failed) or (uid == start and not after):
                 continue
             account = self.accounts[uid]
@@ -115,8 +149,21 @@ class Team:
     def _row(self, api, uid: str, identity: str) -> Upsert | None:
         account = self.accounts[uid]
         scope = self.context.scope
+        files = self.files
+
+        def incomplete():
+            nonlocal files
+            files = ""
+
         try:
-            doc = _read(api, identity, account, scope.label_id, scope.include_attachments)
+            doc = _read(
+                api,
+                identity,
+                account,
+                scope.label_id,
+                scope.include_attachments,
+                incomplete=incomplete,
+            )
         except ValueError as error:
             if not str(error).startswith("gmail_"):
                 raise
@@ -127,9 +174,9 @@ class Team:
         row = self.gmail._document_change(replace(doc, root_id=f"gmail:{uid}:{identity}"))
         # A plain message can have been checked for files without yielding any.
         mark = _BODY_ONLY if len(row.sections) == 1 else ""
-        if scope.include_attachments:
-            mark += _FILES
-        return replace(row, source_revision=mark + row.source_revision)
+        if row.sections[0].text == "\0":
+            return row
+        return replace(row, source_revision=mark + files + row.source_revision)
 
     def roots(self, known: dict[str, str], *, permissions: bool = False) -> set[str]:
         roots: set[str] = set()
@@ -181,14 +228,19 @@ class Team:
         stamp = (
             f"gmail-team1:{int(scope.include_attachments)}:{self.context.limits.document_max_bytes}"
         )
+        pending = (
+            dict.fromkeys(self.accounts, "")
+            if self.context.full
+            else _unfinished(cursor or "", stamp, self.accounts)
+        )
         resume = not self.context.full and re.fullmatch(
-            stamp + r":(refresh|scan|full|retry):([a-zA-Z0-9_-]{1,128}):(~|[a-zA-Z0-9_-]{0,512})",
+            stamp + r":(refresh|scan):([a-zA-Z0-9_-]{1,128}):(~|[a-zA-Z0-9_-]{0,512})",
             cursor or "",
         )
         if resume:
             mode, start, after = resume.groups()
         else:
-            mode = "full" if self.context.full else "scan" if cursor == stamp else "refresh"
+            mode = "scan" if not pending and cursor == stamp else "refresh"
             start = after = ""
         refresh = mode != "scan"
         position = ""
@@ -198,21 +250,22 @@ class Team:
 
         def advance(uid, identity):
             nonlocal position
+            if uid in pending and identity not in ("", "~"):
+                pending[uid] = identity
             # Keep processing healthy mailboxes, but never checkpoint past the
             # first failed refresh, even if a later mailbox runs out of budget.
             if not refresh or not failed:
                 position = f"{stamp}:{mode}:{uid}:{identity}"
 
+        def checkpoint():
+            return _full_cursor(stamp, pending) if pending else position
+
         def finish():
-            if not refresh or not failed:
-                return stamp
-            # A full walk reached the end. Only the interrupted mailbox still
-            # needs a forced reread, not the healthy mailboxes that followed it.
-            return position.replace(f"{stamp}:full:", f"{stamp}:retry:", 1)
+            return checkpoint() if pending or (refresh and failed) else stamp
 
         def changes():
             nonlocal position
-            for uid, api, ids in self._walk(start, after, failed if refresh else None):
+            for uid, api, ids in self._walk(start, after, failed if refresh else None, pending):
                 prefix = f"gmail:{uid}:"
                 if refresh:
                     # "~" precedes the first message. An empty ID skips this mailbox.
@@ -222,17 +275,13 @@ class Team:
                     advance(uid, "")
                     continue
                 missing.difference_update(prefix + i for i in ids)
-                offset = ids.index(after) + 1 if uid == start and after in ids else 0
-                force = (
-                    self.context.full
-                    or (mode == "full" and not failed)
-                    or (mode == "retry" and uid == start)
-                )
+                saved = pending.get(uid, after if uid == start else "")
+                offset = ids.index(saved) + 1 if saved in ids else 0
                 for index, identity in enumerate(ids):
                     root = prefix + identity
                     if index < offset and root in known:
                         continue
-                    if not force and known.get(root, "").startswith(self.prefixes):
+                    if uid not in pending and known.get(root, "").startswith(self.prefixes):
                         continue
                     try:
                         row = self._row(api, uid, identity)
@@ -242,12 +291,14 @@ class Team:
                         failed.add(uid)
                         break
                     # A new arrival before the saved message must not rewind the cursor.
-                    checkpoint = after if index < offset else identity
+                    last = saved if index < offset else identity
                     if row and row.source_revision != known.get(root):
-                        yield row, lambda u=uid, i=checkpoint: advance(u, i)
+                        yield row, lambda u=uid, i=last: advance(u, i)
                     else:
-                        advance(uid, checkpoint)
+                        advance(uid, last)
                         yield None
+                else:
+                    pending.pop(uid, None)
                 # Even an unchanged mailbox can exhaust the listing budget.
                 advance(uid, "")
             # A resumed pass skipped a prefix. Only an unbroken walk can
@@ -261,11 +312,12 @@ class Team:
         sent = cursor
         try:
             for batch in self.gmail._batches(changes(), batcher):
-                sent = position
+                sent = checkpoint()
                 yield replace(batch, cursor=sent)
             if missing:
                 missing -= self.roots(known)
         except ValueError as error:
+            position = checkpoint()
             stalled = position == cursor and not failed and not batcher
             if str(error) != "invalid_page" or not position or stalled:
                 raise
