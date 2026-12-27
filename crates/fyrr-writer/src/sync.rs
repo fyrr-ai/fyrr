@@ -853,6 +853,12 @@ pub(crate) fn provider_hint(
             (false, _) if code == Some("azure_blob_token_refused") => Some(
                 "Azure Blob Storage refused authentication. Check the tenant ID, client ID, client secret and Storage Blob Data Reader role or replace the pasted access token.",
             ),
+            (false, _) if code == Some("azure_devops_token_refused") => Some(
+                "Azure DevOps refused authentication. Check the Entra tenant ID, client ID and client secret. Add the service principal to the Azure DevOps organization and grant read access to the project, or replace the personal access token.",
+            ),
+            (false, _) if code == Some("azure_devops_token_invalid") => Some(
+                "Check the Entra token response or supply settings.personal_access_token without whitespace.",
+            ),
             (false, _) if code == Some("box_token_refused") => Some(
                 "Box refused authentication. Check the app credentials, authorization and subject or replace the pasted access token.",
             ),

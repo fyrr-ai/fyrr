@@ -897,10 +897,15 @@ scope.team_id = "c5016ea0-d0a7-42db-aa67-463aea143149"
             }
         }
         let check_app = |provider: &str, scope: &str, login: &str, error: &str| {
+            let field = if provider == "azure-devops" {
+                "personal_access_token"
+            } else {
+                "access_token"
+            };
             let path = sandbox.input(
                 "fyrr.toml",
                 &config_with(&format!(
-                    "\n[[sources]]\nid='{provider}'\ntype='{provider}'\n{sync}\nscope.{scope}\n[sources.settings]\n{login}\nprofiles=[{{user_id='alice',access_token={{env='ALICE'}}}}]\n"
+                    "\n[[sources]]\nid='{provider}'\ntype='{provider}'\n{sync}\nscope.{scope}\n[sources.settings]\n{login}\nprofiles=[{{user_id='alice',{field}={{env='ALICE'}}}}]\n"
                 )),
             );
             let config = config_arg(&path);
@@ -1028,6 +1033,35 @@ scope.team_id = "c5016ea0-d0a7-42db-aa67-463aea143149"
                 "azure-blob",
                 "container='docs'\nscope.prefix='team/'",
                 &format!("api_endpoint='{origin}'\n{login}"),
+                error,
+            );
+        }
+        let pat = "personal_access_token={env='PAT'}";
+        let choice = "settings: set exactly one of personal_access_token or app";
+        for (login, error) in [
+            ("", choice),
+            (&format!("{azure}\n{pat}"), choice),
+            (
+                &format!("{azure}\napi_endpoint='{custom}'"),
+                "settings.api_endpoint: use the default Azure DevOps endpoint with app",
+            ),
+            (&azure.replace("11111111-", ""), "settings.app.tenant_id"),
+            (&azure.replace("22222222-", ""), "settings.app.client_id"),
+            (
+                &azure.replace("{env='KEY'}", "'inline'"),
+                "settings.app.client_secret",
+            ),
+            (
+                &azure.replace(", client_secret={env='KEY'}", ""),
+                "settings.app",
+            ),
+            (azure, ""),
+            (&format!("{pat}\napi_endpoint='{custom}'"), ""),
+        ] {
+            check_app(
+                "azure-devops",
+                "organization='fyrr'\nscope.project='Ops team'\nscope.work_item_ids=[42]",
+                login,
                 error,
             );
         }

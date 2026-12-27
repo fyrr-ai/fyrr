@@ -1,0 +1,83 @@
+# Count Basic requests before and after replacing a personal Azure DevOps PAT.
+storage = ["local"]
+
+[fixture]
+documents = 0
+publish = false
+env = { FYRR_AZURE_DEVOPS_PAT = "synthetic" }
+
+[fixture.fake]
+script = "test_azure_devops.py"
+request_log = true
+source = """
+[writer.credentials]
+FYRR_AZURE_DEVOPS_ALICE = "devops-alice"
+
+[[sources]]
+id = "azure-devops-ops"
+type = "azure-devops"
+permissions = "sync"
+[sources.intervals]
+permissions = "5m"
+members = "5m"
+[sources.settings]
+api_endpoint = "{endpoint}"
+personal_access_token = { env = "FYRR_AZURE_DEVOPS_PAT" }
+[[sources.settings.profiles]]
+user_id = "alice"
+personal_access_token = { env = "FYRR_AZURE_DEVOPS_ALICE" }
+[sources.scope]
+organization = "fyrr"
+project = "Ops team"
+work_item_ids = [42]
+"""
+
+[[step]]
+name = "store the old personal token"
+env = { FYRR_AZURE_DEVOPS_ALICE = "expired" }
+run = ["writer", "credential", "--name", "devops-alice", "--from-env", "FYRR_AZURE_DEVOPS_ALICE"]
+want = 0
+
+[[step]]
+name = "read a work item"
+run = ["writer", "sync", "azure-devops-ops", "--kind", "content"]
+want = 0
+
+[[step]]
+name = "publish the work item"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "check access with the expired personal token"
+run = ["writer", "sync", "azure-devops-ops", "--kind", "permissions"]
+want = 0
+
+[[step]]
+name = "publish the check without Alice"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "replace the personal token"
+env = { FYRR_AZURE_DEVOPS_ALICE = "alice" }
+run = ["writer", "credential", "--name", "devops-alice", "--from-env", "FYRR_AZURE_DEVOPS_ALICE"]
+want = 0
+
+[[step]]
+name = "verify access to the work item"
+run = ["writer", "sync", "azure-devops-ops", "--kind", "content", "--kind", "permissions"]
+want = 0
+
+[[step]]
+name = "publish access"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "reconcile unchanged work items"
+run = ["writer", "sync", "azure-devops-ops", "--kind", "reconcile"]
+want = 0

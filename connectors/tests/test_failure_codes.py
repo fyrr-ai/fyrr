@@ -25,7 +25,7 @@ COMPOSED = {
     "source_config_invalid",
     *(
         f"{provider}_token_{reason}"
-        for provider in ("azure_blob", "box", "dropbox", "zoom")
+        for provider in ("azure_blob", "azure_devops", "box", "dropbox", "zoom")
         for reason in ("invalid", "refused")
     ),
     *(prefix + code for prefix in ("", "jira_", "slack_") for code in SHARED),

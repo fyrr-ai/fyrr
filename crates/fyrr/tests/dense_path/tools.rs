@@ -38,11 +38,13 @@ fn login_failures_in_writer_status_on_storage() {
     let box_api = synthetic::Server::start("test_box.py");
     let dropbox = synthetic::Server::start("test_dropbox.py");
     let azure = synthetic::Server::start("test_azure_blob.py");
+    let devops = synthetic::Server::start("test_azure_devops.py");
     let zoom = synthetic::Server::start("test_zoom.py");
     let (config, root) = setup_sized(Backend::selected(), 0);
     embed(
         &root,
         &[
+            "Výpadek\n\nDéjà & 東京",
             "Úvod #1?.MD\n\nPříručka 🦊",
             "Standup\n\nEva: Příliš\nžlutý\nYuki: 東京",
         ],
@@ -56,6 +58,8 @@ fn login_failures_in_writer_status_on_storage() {
          settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_ACCESS'}}\n\
          [[sources]]\nid='azure'\ntype='azure-blob'\n{}\nscope.container='team-docs'\nscope.prefix='tým/docs/'\n\
          settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_ACCESS'}}\n\
+         [[sources]]\nid='devops'\ntype='azure-devops'\n{}\nscope.organization='fyrr'\nscope.project='Ops team'\nscope.work_item_ids=[42]\n\
+         settings.api_endpoint='{}'\nsettings.personal_access_token={{env='FYRR_TEST_ACCESS'}}\n\
          [[sources]]\nid='zoom'\ntype='zoom'\n{}\nscope.host_id='host1'\n\
          scope.from_date='2026-03-01'\nscope.to_date='2026-03-10'\n\
          settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_ACCESS'}}",
@@ -67,6 +71,8 @@ fn login_failures_in_writer_status_on_storage() {
         dropbox.endpoint,
         synthetic::FIXED,
         azure.endpoint,
+        synthetic::FIXED,
+        devops.endpoint,
         synthetic::FIXED,
         zoom.endpoint
     );
@@ -105,6 +111,25 @@ fn login_failures_in_writer_status_on_storage() {
             "expired-marker",
             "azure_blob_token_refused",
             "Storage Blob Data Reader",
+        ),
+        (
+            "devops",
+            "bad token",
+            "azure_devops_token_invalid",
+            "settings.personal_access_token",
+        ),
+        ("devops", "denied-marker", "http_failure", "denied access"),
+        (
+            "devops",
+            "limited-marker",
+            "rate_header_invalid",
+            "rate limit",
+        ),
+        (
+            "devops",
+            "expired-marker",
+            "azure_devops_token_refused",
+            "service principal",
         ),
         ("zoom", "denied-marker", "http_failure", "denied access"),
         (
@@ -156,7 +181,7 @@ fn login_failures_in_writer_status_on_storage() {
             }
         }
     }
-    for id in ["zoom", "azure"] {
+    for id in ["zoom", "azure", "devops"] {
         synthetic::synced(&synthetic::sync(
             &config,
             id,

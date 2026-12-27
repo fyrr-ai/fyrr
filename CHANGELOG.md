@@ -43,6 +43,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - HTTP readers can show a public [setup page](docs/connect.md#the-team-setup-page) with the server address, Claude connector links and instructions for each assistant (needs v0.3.0).
 - The [team server](docs/team-login.md) can import a Keycloak realm for Google Workspace, Microsoft Entra ID or [LDAP and Active Directory](docs/team-login.md#ldap-or-active-directory) sign-in.
 - [Azure Blob Storage](docs/connectors/azure-blob.md#renew-the-content-token) can renew its content token during a scan with a Microsoft Entra app (needs v0.3.0).
+- [Azure DevOps](docs/connectors/azure-devops.md#renew-the-content-token) can renew its content token during a scan with a Microsoft Entra service principal (needs v0.3.0).
 - [Zoom](docs/connectors/zoom.md#renew-the-content-token) can renew its content token during a scan with a Server-to-Server OAuth app (needs v0.3.0).
 - [Dropbox](docs/connectors/dropbox.md#renew-the-content-token) can renew its content token during a scan with an offline refresh token (needs v0.3.0).
 - [Dropbox](docs/connectors/dropbox.md#scope) can index a folder tree or the whole token root with `include_subfolders = true` (needs v0.3.0).

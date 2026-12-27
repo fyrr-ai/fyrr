@@ -341,7 +341,7 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
         if graph
             || matches!(
                 source.provider.as_str(),
-                "azure-blob" | "box" | "dropbox" | "zoom"
+                "azure-blob" | "azure-devops" | "box" | "dropbox" | "zoom"
             )
         {
             if source.provider == "teams" && sync && !source.scope.contains_key("channel_id") {
@@ -351,10 +351,15 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
                 ));
             }
             let app = source.settings.contains_key("app");
-            if app == source.settings.contains_key("access_token") {
+            let token = if source.provider == "azure-devops" {
+                "personal_access_token"
+            } else {
+                "access_token"
+            };
+            if app == source.settings.contains_key(token) {
                 issues.push(Issue::error(
                     at("settings"),
-                    "set exactly one of access_token or app",
+                    format!("set exactly one of {token} or app"),
                 ));
             }
             if graph && app && sync {
@@ -380,6 +385,7 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
                 }
             } else if app {
                 let (default, name) = match source.provider.as_str() {
+                    "azure-devops" => ("https://dev.azure.com", "Azure DevOps"),
                     "box" => ("https://api.box.com", "Box"),
                     "dropbox" => ("https://api.dropboxapi.com", "Dropbox"),
                     "zoom" => ("https://api.zoom.us", "Zoom"),

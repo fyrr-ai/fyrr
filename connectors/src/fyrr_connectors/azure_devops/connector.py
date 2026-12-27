@@ -2,13 +2,15 @@
 
 from base64 import b64encode
 from collections.abc import Iterator
+from functools import cached_property, partial
+from http.cookiejar import DefaultCookiePolicy
 from urllib.parse import quote, urlencode
 
 from .._delegated import DelegatedSnapshot
 from .._html import text
 from .._http import entries
 from .._snapshot import Document
-from .._snapshot_http import client
+from .._snapshot_http import OAuthToken, client
 from .config import Scope, Settings
 
 
@@ -90,17 +92,34 @@ class AzureDevOps(DelegatedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
-    def documents(self) -> Iterator[Document]:
-        scope = self.context.scope
-        name = quote(scope.project, safe="")
-        base = f"/{scope.organization}/{name}"
+    @cached_property
+    def _client(self):
         settings = self.context.settings
+        headers = {"Accept": "application/json"}
+        if app := settings.app:
+            token = OAuthToken(
+                "azure_devops",
+                f"https://login.microsoftonline.com/{app.tenant_id}/oauth2/v2.0/token",
+                grant_type="client_credentials",
+                client_id=app.client_id,
+                client_secret=app.client_secret,
+                scope="499b84ac-1321-427f-aa17-267ca6975798/.default",
+            )
+            return partial(client, settings.api_endpoint, headers, token=token)
+        assert settings.personal_access_token
         pat = settings.personal_access_token.reveal()
         if not pat.isascii() or not pat.isprintable() or " " in pat:
             raise ValueError("azure_devops_token_invalid")
         basic = b64encode(f":{pat}".encode()).decode("ascii")
-        headers = {"Authorization": f"Basic {basic}", "Accept": "application/json"}
-        with client(settings.api_endpoint, headers) as api:
+        headers["Authorization"] = f"Basic {basic}"
+        return partial(client, settings.api_endpoint, headers)
+
+    def documents(self) -> Iterator[Document]:
+        scope = self.context.scope
+        name = quote(scope.project, safe="")
+        base = f"/{scope.organization}/{name}"
+        with self._client() as api:
+            api.session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=()))
             if scope.work_item_ids is not None:
                 readable = False
                 for doc in _work_items(api, base, scope, scope.work_item_ids):

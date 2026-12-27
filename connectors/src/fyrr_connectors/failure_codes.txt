@@ -25,6 +25,7 @@ azure_devops_file_invalid
 azure_devops_project_mismatch
 azure_devops_response_invalid
 azure_devops_token_invalid
+azure_devops_token_refused
 azure_devops_work_item_invalid
 bitbucket_draft_invalid
 bitbucket_pagination_invalid

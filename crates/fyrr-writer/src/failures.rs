@@ -130,6 +130,7 @@ pub(crate) fn status(config: &Config, source: &SourceConfig) -> Option<serde_jso
     {
         cause = match source.provider.as_str() {
             "azure-blob" => Some("azure_blob_token_refused"),
+            "azure-devops" => Some("azure_devops_token_refused"),
             "box" => Some("box_token_refused"),
             "dropbox" => Some("dropbox_token_refused"),
             "zoom" => Some("zoom_token_refused"),

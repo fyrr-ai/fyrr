@@ -43,7 +43,9 @@ Only allow the hosts of the sources you configure.
 
 | Worker | Destination | Request data in addition to authentication | Setting |
 | --- | --- | --- | --- |
-| GitHub, GitLab, Bitbucket, Azure DevOps | `api.github.com`, `gitlab.com`, `api.bitbucket.org`, `dev.azure.com` | Installation token exchange for GitHub, repositories, projects, refs, paths, issue and review IDs | `api_endpoint` |
+| GitHub, GitLab, Bitbucket | `api.github.com`, `gitlab.com`, `api.bitbucket.org` | Installation token exchange for GitHub, repositories, projects, refs, paths, issue and review IDs | `api_endpoint` |
+| Azure DevOps | `dev.azure.com` | Organization, project, work item IDs, wiki and repository IDs and paths | `api_endpoint` with a PAT |
+| [Azure DevOps app](connectors/azure-devops.md#renew-the-content-token) (needs v0.3.0) | `https://login.microsoftonline.com/<tenant_id>/oauth2/v2.0/token` | Tenant ID, client ID, client secret and Azure DevOps scope | `app`, default API origin only |
 | Jira Cloud, Confluence Cloud | `api.atlassian.com`, also the Jira site for site requests | Cloud, project, issue, space, page and user IDs | `api_endpoint`, `cloud_id`, `site_url` |
 | Asana, ClickUp, Linear, monday.com, Trello | `app.asana.com`, `api.clickup.com`, `api.linear.app`, `api.monday.com`, `api.trello.com` | Project, list, team and board queries | `api_endpoint` |
 | Airtable, Coda, GitBook, Guru, Miro, Notion | `api.airtable.com`, `coda.io`, `api.gitbook.com`, `api.getguru.com`, `api.miro.com`, `api.notion.com` | Table, document, space, collection, board and page IDs | `api_endpoint` |
