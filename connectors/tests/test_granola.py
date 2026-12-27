@@ -112,7 +112,10 @@ def test_notes(monkeypatch, subtests, request):
 
     def run(kind="content", broken=None, **options):
         faults[:] = broken or []
-        return testkit.run_sync("granola", kind, settings=settings, scope=SCOPE, **options)
+        try:
+            return testkit.run_sync("granola", kind, settings=settings, scope=SCOPE, **options)
+        finally:
+            faults.clear()
 
     first = run()
     one, two = first.documents[-1]["body"]["changes"]
@@ -136,9 +139,15 @@ def test_notes(monkeypatch, subtests, request):
         ),
         revision_view=(lambda roots: known, None),
     )
-    assert not list(connector.content(first.cursor))
-    assert len(calls) == 2  # Two list pages, no details.
+    with subtests.test(case="unchanged overlap"):
+        assert not list(connector.content(first.cursor))
+        assert len(calls) == 7  # Two list pages, one inline note, one paged transcript.
     assert parse_qs(urlsplit(calls[0]).query)["updated_after"] == ["2026-01-27T15:29:59Z"]
+    with subtests.test(case="same timestamp edit"):
+        notes[0] = dict(NOTE, summary_text="Amended", transcript=[dict(LINE, text="plum")])
+        [batch] = connector.content(first.cursor)
+        [edit] = batch.changes.to_pylist()
+        assert edit["sections"][0]["text"] == "Úterý\n\nAmended\n\nplum"
     notes[0] = dict(NOTE, updated_at="2026-01-27T15:40:00Z")
     [batch] = connector.content(first.cursor)
     [edit] = batch.changes.to_pylist()
@@ -147,12 +156,36 @@ def test_notes(monkeypatch, subtests, request):
     removed = run().documents[-1]["body"]["changes"][-1]
     assert (removed["op"], removed["root_id"]) == ("delete", other["id"])
     assert run("reconcile").documents[-1]["body"]["root_ids"] == [one["root_id"]]
+    with subtests.test(case="final list cursor"):
+        assert run("reconcile", ("notes", {"cursor": "a+b=1"})).documents[-1]["body"]["complete"]
+    with subtests.test(case="delete alongside quarantine"):
+        notes[0] = dict(NOTE, title="Bad link", web_url="bad")
+        [batch] = connector.content(first.cursor)
+        bad, gone = batch.changes.to_pylist()
+        assert bad["sections"][0]["text"] == "\0"
+        assert (gone["op"], gone["root_id"]) == ("delete", other["id"])
+    notes[0] = NOTE
+    tombstone = dict(SUMMARY, id=other["id"], deleted_at=WHEN)
+    for malformed in (
+        *(
+            {k: v for k, v in tombstone.items() if k != field}
+            for field in ("title", "owner", "created_at")
+        ),
+        dict(tombstone, owner={"email": "guest@example.org"}),
+        dict(tombstone, owner=dict(USER, email="invalid")),
+        dict(tombstone, title=1),
+        dict(tombstone, created_at="invalid"),
+        dict(tombstone, updated_at="2026-01-27T15:30:12-24:00"),
+        dict(tombstone, deleted_at="2026-01-27T15:30:12+00:99"),
+    ):
+        for kind in ("content", "reconcile"):
+            with subtests.test(kind=kind, item=malformed), pytest.raises(ValueError):
+                run(kind, ("notes", {"notes": [malformed]}))
     for fields in (
         {"hasMore": True},
         {"hasMore": 0},
         {"partial": True},
         {"notes": []},
-        {"cursor": "a+b=1"},
         {"notes": [SUMMARY]},
         {"notes": [dict(SUMMARY, id=other["id"], deleted_at="bad")]},
     ):
@@ -163,6 +196,7 @@ def test_notes(monkeypatch, subtests, request):
         ({"web_url": "https://notes.granola.ai@elsewhere.test/d/abc"}, None),
         ({"summary_text": "ž" * 60}, None),
         ({"transcript": [LINE, LINE]}, ("transcript", {"hasMore": True})),
+        ({"transcript": [LINE, LINE]}, ("transcript", {"cursor": "extra"})),
     ]:
         with subtests.test(changes=changes):
             notes[0] = dict(NOTE, **changes)
@@ -171,6 +205,27 @@ def test_notes(monkeypatch, subtests, request):
             ).documents[-1]["body"]["changes"]
             assert bad["sections"] == [{"text": "\0"}]
             assert good["sections"] == two["sections"]
+
+
+@pytest.mark.parametrize("max_rows", [1, 256])
+@pytest.mark.parametrize("deleted", [False, True])
+def test_content_batch_limits(monkeypatch, max_rows, deleted):
+    monkeypatch.setenv("FYRR_GRANOLA_TOKEN", "synthetic")
+    notes = [
+        dict(NOTE, id=f"not_{i:014d}", deleted_at=WHEN if deleted else None)
+        for i in range(max_rows + 1)
+    ]
+    with serve(notes, []) as server:
+        result = testkit.run_sync(
+            "granola",
+            "content",
+            scope=SCOPE,
+            settings=dict(api_endpoint=server.endpoint, api_token={"env": "FYRR_GRANOLA_TOKEN"}),
+            limits=replace(testkit.DEFAULT_LIMITS, max_rows=max_rows),
+        )
+    assert [len(batch) for batch in result.record_batches] == [max_rows, 1]
+    assert result.documents[0]["cursor"]["end"] == "start"
+    assert result.cursor != "start"
 
 
 if __name__ == "__main__":

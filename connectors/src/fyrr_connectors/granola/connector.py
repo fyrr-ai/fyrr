@@ -10,7 +10,7 @@ from .. import _http
 from .._snapshot import MAX_KNOWN, Snapshot
 from .._snapshot_http import client
 from ..arrow import Delete, Metadata, Section, Upsert
-from ..connector import ContentBatch, ContentBatcher, ListingBatch
+from ..connector import ContentBatch, ContentBatcher, ListingBatch, plain_address
 from ..discord.connector import _reject_constant, _unique_keys
 from ..local_files import _fit
 from .config import Scope, Settings
@@ -45,19 +45,17 @@ def _pages(api, path, key, size, **params):
         if (
             (seen and not rows)
             or len(rows) > size
-            or page.get("hasMore") is not (cursor is not None)
+            or not isinstance(cursor, str | None)
+            or type(page.get("hasMore")) is not bool
         ):
             raise invalid
-        if cursor is None:
+        if not page["hasMore"]:
+            # Only the transcript endpoint promises a null final cursor.
+            if key == "transcript" and cursor is not None:
+                raise invalid
             yield from rows
             return
-        if (
-            not rows
-            or not isinstance(cursor, str)
-            or not cursor.strip()
-            or len(cursor) > 4096
-            or cursor in seen
-        ):
+        if not rows or cursor is None or not cursor.strip() or len(cursor) > 4096 or cursor in seen:
             raise invalid
         seen.add(cursor)
         params["cursor"] = cursor
@@ -67,7 +65,8 @@ def _pages(api, path, key, size, **params):
 
 def _time(value):
     if not isinstance(value, str) or not re.fullmatch(
-        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})",
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
+        r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])",
         value,
     ):
         raise ValueError("invalid_page")
@@ -84,21 +83,27 @@ def _notes(api, filters):
     notes: dict[str, tuple[datetime, bool, str]] = {}
     for item in _pages(api, _NOTES, "notes", 30, **filters):
         key = item.get("id")
+        owner = item.get("owner")
         if (
             not isinstance(key, str)
             or not re.fullmatch("not_[a-zA-Z0-9]{14}", key)
             or key in notes
             or len(notes) >= _http.MAX_ENTRIES
             or item.get("object") != "note"
+            or not isinstance(item.get("title", False), str | None)
+            or not isinstance(owner, dict)
+            or not isinstance(owner.get("name", False), str | None)
+            or not plain_address(owner.get("email"))
             or item.keys() & {"error", "errors", "partial", "truncated"}
         ):
             raise ValueError("invalid_page")
+        _time(item.get("created_at"))
         updated = _time(item.get("updated_at"))
         deleted = item.get("deleted_at", False)
         if deleted is not None:
             _time(deleted)
         # Keep the original timestamp precision and detect edits to a title at the boundary.
-        version = json.dumps([item["updated_at"], item.get("title")]).encode()
+        version = json.dumps([item["updated_at"], item["title"]]).encode()
         notes[key] = (updated, deleted is not None, hashlib.sha256(version).hexdigest())
     return notes
 
@@ -196,11 +201,14 @@ class Granola(Snapshot[Settings, Scope]):
         filters = self._filters()
         scope = [ctx.settings.api_endpoint, filters, sorted(ctx.readers)]
         prefix = hashlib.sha256(json.dumps(scope).encode()).hexdigest() + ":"
+        boundary = None
         if ctx.full or not cursor or not cursor.startswith(prefix):
             cursor = "start"
         else:
-            after = _time(cursor[len(prefix) :])
-            filters["updated_after"] = (after - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            boundary = _time(cursor[len(prefix) :])
+            filters["updated_after"] = (boundary - timedelta(seconds=1)).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
         start = datetime.now(UTC)
         batcher = ContentBatcher(ctx.limits)
         retry = False
@@ -212,7 +220,8 @@ class Granola(Snapshot[Settings, Scope]):
                 if deleted:
                     continue
                 stamp = prefix + version + ":"
-                if not ctx.full and known.get(key, "").startswith(stamp):
+                # The summary and transcript can change at the same listed timestamp.
+                if not ctx.full and updated != boundary and known.get(key, "").startswith(stamp):
                     continue
                 try:
                     row = self._row(api, key, updated, stamp, batcher, known)
@@ -237,17 +246,16 @@ class Granola(Snapshot[Settings, Scope]):
                     )
                 if known.get(key) == row.change.source_revision:
                     continue
-                if not batcher.fits(row):
+                if batcher.full or not batcher.fits(row):
                     yield ContentBatch(changes=batcher.take()[1], cursor=cursor)
                 batcher.add(row)
-        # Delay explicit tombstones until every page and detail request has finished.
-        if not retry:
-            for key, (_, deleted, _) in notes.items():
-                if deleted and (not lookup or key in known):
-                    row = batcher.encode(Delete(root_id=key))
-                    if not batcher.fits(row):
-                        yield ContentBatch(changes=batcher.take()[1], cursor=cursor)
-                    batcher.add(row)
+        # Quarantine holds the cursor back, but the complete list still proves deletions.
+        for key, (_, deleted, _) in notes.items():
+            if deleted and (not lookup or key in known):
+                row = batcher.encode(Delete(root_id=key))
+                if batcher.full or not batcher.fits(row):
+                    yield ContentBatch(changes=batcher.take()[1], cursor=cursor)
+                batcher.add(row)
         # Revisit the boundary, including notes that arrived during pagination.
         end = cursor
         if notes and not retry:

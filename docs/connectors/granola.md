@@ -51,14 +51,17 @@ so the connector refuses `permissions = "sync"`.
 Counts exclude retries. Each list costs one GET per page of up to 30 notes,
 at least one GET even when empty.
 
-- Content costs one list plus one GET with `include=transcript` per new or
-  changed live note. A `413 TRANSCRIPT_TOO_LARGE` adds one GET for the note
-  alone and one GET per transcript page of up to 100 segments.
-- Later runs use `updated_after` with a one-second overlap and skip known
-  revisions. An unchanged source costs one GET if the overlap fits one page.
-  For one new note with an inline transcript the first sync costs three
-  GETs including reconciliation. After widening key access, run
-  `fyrr writer sync meetings --full` and commit to include older notes.
+- The first content sync and `--full` cost one list plus one GET with
+  `include=transcript` per live note. A `413 TRANSCRIPT_TOO_LARGE` adds
+  one GET for the note alone and one GET per transcript page of up to
+  100 segments.
+- Later runs use `updated_after` with a one-second overlap. They fetch
+  details for new and changed notes and every live note at the last
+  saved timestamp. This catches edits even when the title and timestamp
+  stay the same. With one list page and inline transcripts, an unchanged
+  content sync costs one GET plus one per live note at that timestamp.
+  For one note, that is two GETs on repeat and three on the first sync
+  including reconciliation.
 - Only keys with access to all workspace notes see `deleted_at`. Other
   removals wait for reconciliation (daily by default). It costs one full
   list, plus a second full list if any indexed ID is missing. Both must
@@ -67,6 +70,12 @@ at least one GET even when empty.
   document limit also applies. A transcript can span up to 1,000 pages
   and 100,000 segments. A bad note goes into quarantine.
   fyrr keeps its last good version and retries from the same position.
+
+Run `fyrr writer sync meetings --full` and `fyrr writer commit` after
+widening key access or moving an older note into the selected folder
+without changing `updated_at`. **If an admin disables transcript access,
+run the same full sync and commit to remove previously indexed
+transcripts.** Check for quarantined notes that kept their last good version.
 
 ## Check with a test account
 
