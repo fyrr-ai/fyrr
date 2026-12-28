@@ -21,6 +21,8 @@ _TYPES = {
 
 
 def _body(response, retry, size):
+    if response.status_code in (403, 404, 410):
+        return None
     if response.status_code != 200:
         return _http.json_response(response, retry, ValueError, _http.MAX_RESPONSE)
     error = ValueError("confluence_attachment_invalid")

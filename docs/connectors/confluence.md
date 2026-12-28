@@ -114,7 +114,8 @@ skips downloads for matching indexed versions. Each new or changed file takes
 one [download request](https://developer.atlassian.com/cloud/confluence/rest/v1/api-group-content---attachments/)
 and usually one redirect. A second pass confirms deletions. Files without
 text have no indexed version, so fyrr can download them again. A full read
-downloads all eligible files.
+downloads all eligible files. Listings, downloads and redirects count toward
+the limit of 10,000 requests per pass.
 
 fyrr reads UTF-8 text, Markdown, CSV, HTML, PDF, DOCX, XLSX and PPTX.
 `writer sync` and [`writer status --sources`](../cli.md#status) count files over
