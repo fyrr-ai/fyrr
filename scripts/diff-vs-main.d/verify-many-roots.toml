@@ -2320,7 +2320,3 @@ why = "one state scan of 1,100 roots reads each data file of the first publicati
 [[expect]]
 match = '^commit the (first|second) read \| (request GET ok dataset\.lance/data/\{hex\}\.lance|requests by kind GET dataset\.lance): (\d+) -> (\d+)$'
 why = "fewer pages read the unindexed data files fewer times (#908)"
-
-[[expect]]
-match = '^commit the first read \| request GET ok dataset\.lance/_indices/\{uuid\}/bitmap_page_lookup\.lance: 8 -> 7$'
-why = "the root B-tree rules out all 1,100 new IDs without opening the source bitmap for the stored state (#1315)"

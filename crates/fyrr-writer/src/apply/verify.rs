@@ -68,10 +68,9 @@ pub(super) fn verified_pages<'a>(
     })
 }
 
-/// A large IN list is compiled once per B-tree segment. Probe the same pages
-/// with Lance's batched lookup instead. Stop on any match, even a deleted
-/// row or another source. Only skip fragments ruled out before that match.
-/// The publication's new rows still need the same independent verification.
+/// A large IN list is compiled once per B-tree segment. Probe disjoint
+/// segments with Lance's batched lookup, leaving data pages to the scan.
+/// Verify the publication's unindexed rows independently as before.
 ///
 /// An overlay can change a key after indexing. Leave its replay to the scanner.
 pub(super) async fn root_fragments(
@@ -93,21 +92,33 @@ pub(super) async fn root_fragments(
         return Ok(None);
     }
     let keys = std::sync::Arc::new(arrow_array::StringArray::from_iter_values(roots));
-    let mut misses = 0;
-    for segment in &segments {
+    let mut probes = segments.iter().map(|segment| async {
         let index = open_scalar_index(dataset, "root_id", segment, &NoOpMetricsCollector).await?;
         if index.index_type() != lance_index::IndexType::BTree {
-            return Ok(None);
+            return Ok::<_, lance::Error>(false);
+        }
+        // Statistics are a hint only. Leave overlapping pages to the scan
+        // instead of reading them twice when they exceed the index cache.
+        let stats = index.statistics()?;
+        let (Some(min), Some(max)) = (stats["min"].as_str(), stats["max"].as_str()) else {
+            return Ok(false);
+        };
+        if roots.iter().any(|key| (min..=max).contains(&key.as_str())) {
+            return Ok(false);
         }
         let mut matches = index.lookup(keys.clone(), &NoOpMetricsCollector)?;
-        if matches.try_next().await?.is_some() {
-            break;
-        }
-        misses += 1;
-    }
-    if misses == 0 {
+        Ok(matches.try_next().await?.is_none())
+    });
+    // If even the first segment overlaps, leave the rest in the scanner's
+    // hands. Opening every directory twice can evict other indexes.
+    let Some(first) = probes.next() else {
+        return Ok(None);
+    };
+    if !first.await? {
         return Ok(None);
     }
+    let rest = futures::future::try_join_all(probes).await?;
+    let misses = 1 + rest.into_iter().take_while(|absent| *absent).count();
     // Keep any fragment shared with the matching or an unchecked segment.
     let (absent, possible) = segments.split_at(misses);
     let mut covered = fyrr_storage::coverage(absent, "root_id_idx");

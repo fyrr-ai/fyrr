@@ -471,7 +471,7 @@ mod tests {
             .canonicalize()
             .unwrap()
             .join(format!("apply-joins-{}", std::process::id()));
-        let roots: Vec<_> = (0..32).map(|n| format!("root-{n}")).collect();
+        let roots: Vec<_> = (0..32).map(|n| format!("root-{n:02}")).collect();
         // Of the fragments, all, half or none are indexed, as in a later publication and
         // in the first.
         for indexed in [32, 16, 0] {
@@ -516,6 +516,11 @@ mod tests {
             } else {
                 let ids: Vec<_> = scope.unwrap().into_iter().map(|f| f.id).collect();
                 assert_eq!(ids, (indexed as u64..32).collect::<Vec<_>>());
+                // A missing key inside the first segment's range would require
+                // a data page. Leave that segment to the normal scan.
+                page[0] = format!("{}!", roots[0]);
+                let scope = verify::root_fragments(&dataset, &page).await.unwrap();
+                assert!(scope.is_none());
                 // A late match keeps its own segment and the tail. The scan
                 // need not repeat the lookup in the first segment.
                 page[0].clone_from(&roots[indexed - 1]);
