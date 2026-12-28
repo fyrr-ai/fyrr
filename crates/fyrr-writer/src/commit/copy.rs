@@ -1102,6 +1102,7 @@ async fn write_cursors(
         state.without_text = None;
         state.too_large = None;
         state.unsupported_type = None;
+        state.unread_parts.clear();
         // No members are applied in the copy: its first read replaces none.
         if state.kind == SyncKind::Members {
             state.completed_generation = state.rejection_generation;
@@ -1487,6 +1488,7 @@ mod tests {
             without_text: None,
             too_large: None,
             unsupported_type: None,
+            unread_parts: Default::default(),
             completed_generation: 5,
         };
         let specs = [

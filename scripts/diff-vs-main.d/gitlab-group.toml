@@ -1,0 +1,39 @@
+# A healthy group resumes with the same project, member and storage requests.
+[fixture]
+documents = 0
+publish = false
+env = { FYRR_TEST_GITLAB = "test-token" }
+
+[fixture.fake]
+script = "test_gitlab.py"
+request_log = true
+source = """
+[[sources]]
+id = "gitlab"
+type = "gitlab"
+permissions = "sync"
+intervals = { permissions = "15m", members = "15m" }
+[sources.settings]
+token = { env = "FYRR_TEST_GITLAB" }
+api_endpoint = "{endpoint}"
+[sources.scope]
+group_id = 9
+"""
+
+[[step]]
+name = "index three projects on main"
+connector = "base"
+run = ["writer", "sync", "gitlab", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "publish the group"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "resume the group"
+run = ["writer", "sync", "gitlab", "--kind", "content", "--kind", "permissions", "--kind", "members", "--kind", "reconcile"]
+want = 0

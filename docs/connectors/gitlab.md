@@ -65,6 +65,15 @@ Filter on `project` with the full path, for example `group/subgroup/repo`. When 
 moves out or is deleted, fyrr removes its documents after two complete scans miss it and
 the writer commits the change. A failed or incomplete list cannot remove documents.
 
+Two complete, successful empty project lists confirm that all projects are gone.
+
+If one project returns `403`, `404` or `500`, its documents stay in the index.
+Other projects still sync. With `sync`, a permissions read revokes access to
+that project's documents on `403` or `404`. After a `500`, it leaves published
+rights in place and grants no new access to that project. A member sync
+that encounters a `500` keeps the last complete account list. Check
+[`unread_parts`](../cli.md#sync-sources), restore access or retry, then sync and commit.
+
 ## Repository files (needs v0.3.0)
 
 To find deployment instructions and other project documentation, add `prose = true`

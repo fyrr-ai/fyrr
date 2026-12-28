@@ -310,7 +310,13 @@ def exercise(
         deadline = time.monotonic() + (60 if name == "google-calendar" else 0)
         while True:
             try:
-                cli("writer", "sync", "live", *rights)
+                report = cli("writer", "sync", "live", *rights)
+                if name == "gitlab" and root_id is None:
+                    [permissions] = json.loads(report)["kinds"]
+                    assert permissions["stats"]["unread_parts"] == {"forbidden": 1}
+                    status = json.loads(cli("writer", "status", "--json"))
+                    [read] = [r for r in status["source_reads"] if r["kind"] == "permissions"]
+                    assert read["unread_parts"] == {"forbidden": 1}
                 cli("writer", "commit")
                 return expect()
             except (AssertionError, subprocess.CalledProcessError):

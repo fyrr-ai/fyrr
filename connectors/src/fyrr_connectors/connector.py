@@ -11,6 +11,7 @@ within `context.limits`.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -215,6 +216,10 @@ class Connector(Generic[SettingsT, ScopeT]):
 
     def __init__(self, context: SourceContext[SettingsT, ScopeT]) -> None:
         self.context = context
+        self._unread_parts: dict[str, str] = {}
+
+    def _unread_counts(self) -> dict[str, int]:
+        return dict(Counter(self._unread_parts.values()))
 
     _too_large = 0
     _unsupported_type = 0

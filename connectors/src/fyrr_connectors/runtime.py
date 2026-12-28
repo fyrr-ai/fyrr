@@ -268,7 +268,7 @@ def run(
     revision_view: tuple[Any, Any] | None = None,
     *,
     revision_proofs: bool = False,
-    skipped: dict[str, int] | None = None,
+    skipped: dict[str, int | dict[str, int]] | None = None,
 ) -> Generator[tuple[str, Any], None, int]:
     """Run one sync kind of one source (its JSON, or the JSON the host has parsed
     already); yields (header JSON, rows or None). Any provider failure becomes a
@@ -290,6 +290,8 @@ def run(
             header, rows = encode(parsed["source_id"], sync_kind, start, batch)
             yield json.dumps(header), rows
             start = batch.cursor
+        if skipped is not None and connector._unread_parts:
+            skipped["unread_parts"] = connector._unread_counts()
         if sync_kind == SyncKind.CONTENT and skipped is not None:
             if connector._too_large:
                 skipped["too_large"] = connector._too_large

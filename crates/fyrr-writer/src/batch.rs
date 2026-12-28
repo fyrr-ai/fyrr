@@ -113,6 +113,8 @@ pub(crate) struct KindStats {
     pub too_large: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsupported_type: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unread_parts: fyrr_core::connector::UnreadParts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding_text_refused: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

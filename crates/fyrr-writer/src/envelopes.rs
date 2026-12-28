@@ -60,6 +60,9 @@ async fn source_reads(
                     "last_read_at": state.as_ref().map(|s| s.updated_at),
                     "age_ms": state.as_ref().map(|s| (now - s.updated_at).num_milliseconds().max(0)),
                 });
+                if let Some(cursor) = &state && !cursor.unread_parts.is_empty() {
+                    read["unread_parts"] = serde_json::json!(cursor.unread_parts);
+                }
                 if let Some(skipped) = crate::batch::SkippedProjects::read(
                     &source.provider, kind, state.as_ref().and_then(|s| s.cursor.as_deref()),
                 ) {
@@ -511,6 +514,9 @@ async fn source_status(
             "quarantine_entries": (!incomplete || !counts.is_empty()).then_some(counts),
         });
         if let Some(cursor) = &cursor {
+            if !cursor.unread_parts.is_empty() {
+                row["unread_parts"] = json!(cursor.unread_parts);
+            }
             for (reason, count) in [
                 ("without_text", cursor.without_text),
                 ("too_large", cursor.too_large),

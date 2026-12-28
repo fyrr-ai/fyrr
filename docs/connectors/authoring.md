@@ -276,8 +276,10 @@ space, team, channel, site, book or mailbox.
 3. **List parts on every run.** Discover additions automatically. Store IDs so
    renames move nothing. Remove a part only after two complete lists omit it.
 4. **Leave documents and rights intact when the list is uncertain.** Fail the
-   run if the list fails, ends early or comes back empty, or a configured name
-   matches nothing.
+   run if the list fails, ends early or a configured name matches nothing.
+   Treat a suddenly empty list as uncertain. For a GitLab group, two complete,
+   successful project lists that are both empty confirm removal. Delete the
+   documents and revoke access on the usual schedule.
 5. **Isolate an unreadable part.** Keep its documents. Let the other parts add,
    update and delete theirs. Fail the whole run for a refused credential, a rate
    limit or an unreachable service.

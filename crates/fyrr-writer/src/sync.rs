@@ -256,6 +256,11 @@ impl PreparedReport {
             if let Some(error) = kind.error {
                 parts.push(format!("{} failed ({error})", kind.kind.as_str()));
             } else if let Some(stats) = &kind.stats {
+                if let Some(counts) =
+                    crate::cli::unread_parts(&serde_json::json!(stats.unread_parts))
+                {
+                    parts.push(format!("{} {counts}", kind.kind.as_str()));
+                }
                 match kind.kind {
                     SyncKind::Reconcile if stats.listing_complete && !worker_failed => {
                         if let Some(total) = stats.listing_from_start {
@@ -1011,6 +1016,9 @@ fn print_report(plan: &Plan<'_>, report: &SourceReport) {
         if let Some(count) = stats.unsupported_type {
             println!("  unsupported_type={count}");
         }
+        if let Some(counts) = crate::cli::unread_parts(&serde_json::json!(stats.unread_parts)) {
+            println!("  {counts}");
+        }
         if let Some(skipped) = &stats.skipped_projects {
             println!("  {skipped}");
         }
@@ -1548,10 +1556,14 @@ mod report_tests {
                 .collect::<std::collections::BTreeSet<_>>()
                 .len()
         );
-        let stats = KindStats {
+        let mut wire = json!(KindStats {
             permission_documents: 17,
             ..Default::default()
-        };
+        });
+        wire["unread_parts"] = json!({"private name": 1});
+        assert!(serde_json::from_value::<KindStats>(wire.clone()).is_err());
+        wire["unread_parts"] = json!({"transient_failure": 2});
+        let stats: KindStats = serde_json::from_value(wire).unwrap();
         for code in codes {
             assert!(WriterError::parse(code).is_some(), "{code}");
             let top = value(report(json!({"error":code})).unwrap());
@@ -1568,6 +1580,10 @@ mod report_tests {
             assert_eq!(read["kinds"][0]["provider_calls"], 3);
             assert_eq!(read["kinds"][0]["reserved_microusd"], 4);
             assert_eq!(read["kinds"][1]["stats"]["permission_documents"], 17);
+            assert_eq!(
+                read["kinds"][1]["stats"]["unread_parts"]["transient_failure"],
+                2
+            );
         }
         // Why the provider failed survives the worker's report.
         for cause in [

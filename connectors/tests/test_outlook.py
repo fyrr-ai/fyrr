@@ -675,7 +675,9 @@ def test_team_mailboxes(team, monkeypatch):
         assert {r for r, g in team.grants().items() if g} == {
             r for r in rows if _user("a") not in r and r != old
         }
-        changes = [r for b in team.source().content(None) for r in b.changes.to_pylist()]
+        reader = team.source()
+        changes = [r for b in reader.content(None) for r in b.changes.to_pylist()]
+        assert reader._unread_counts() == {"document_limit": 1}
         assert {(r["op"], r["root_id"]) for r in changes} == {("delete", old), ("upsert", new)}
     # One sighting prevents deletion. Both walks must agree to grant access.
     team.listings = iter([(1, 1), (2, 2)])

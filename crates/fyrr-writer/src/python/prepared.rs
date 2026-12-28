@@ -326,6 +326,7 @@ impl Preparation<'_> {
         // A completed read, even one that found nothing, moves the schedule and
         // is the record of the source's last read.
         state.updated_at = fyrr_core::clock::now();
+        state.unread_parts.clone_from(&stats.unread_parts);
         if kind == SyncKind::Content {
             state.without_text = stats.without_text;
             state.too_large = stats.too_large;

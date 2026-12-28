@@ -346,6 +346,14 @@ old text. Add a text layer with OCR, then sync and commit again.
 also report **too large** and **unsupported type** (needs v0.3.0). JSON includes
 `stats.too_large` and `stats.unsupported_type` when positive.
 
+**Unread parts** (needs v0.3.0) counts distinct GitLab projects or team mailboxes
+that a sync kind could not read. JSON includes `stats.unread_parts` only when
+positive. For example, `{"forbidden": 2}` means two projects returned `403`.
+A `404` gives `not_found`, a repeated `500` gives `transient_failure`.
+Team mail reports `document_limit` for an oversized mailbox and `unreadable`
+for other mailbox list failures. No names appear. Do not add counts across
+sync kinds, as the same project can fail in each one.
+
 The namespace must exist: run [`writer namespace create`](#create-freeze-and-list-namespaces)
 once before the first sync. A dry run works without it.
 
@@ -539,6 +547,9 @@ Under `sources`, look up the source ID from your configuration.
   A person's access can narrow what they find.
 - `without_text`, `too_large` and `unsupported_type` (needs v0.3.0) give nonzero counts
   from the last completed content read, even before a commit. These files stay out of quarantine.
+- [`unread_parts`](#sync-sources) (needs v0.3.0) gives counts by reason from the
+  last completed content read. The `source_reads` rows show the same field for
+  permissions and members. A successful read of every part clears that kind's count.
 - For a [Slack source](connectors/slack.md#the-first-sync) above 64 channels,
   `unread_channels` counts channels whose first read has yet to finish, as of the
   last saved batch (needs v0.3.0).

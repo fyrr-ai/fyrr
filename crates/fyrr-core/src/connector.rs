@@ -344,6 +344,19 @@ pub struct ListingPart {
     pub root_ids: Vec<String>,
 }
 
+/// Only these reasons may leave a provider as counts of unread parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnreadReason {
+    Forbidden,
+    NotFound,
+    TransientFailure,
+    DocumentLimit,
+    Unreadable,
+}
+
+pub type UnreadParts = std::collections::BTreeMap<UnreadReason, u64>;
+
 /// The durable per-source, per-kind cursor the worker keeps on S3.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CursorState {
@@ -381,6 +394,9 @@ pub struct CursorState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     pub unsupported_type: Option<u64>,
+    #[serde(default, skip_serializing_if = "UnreadParts::is_empty")]
+    #[schemars(skip)]
+    pub unread_parts: UnreadParts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<crate::publication::Lease>,
     /// The newest envelope this cursor confirmed. Only the envelopes that

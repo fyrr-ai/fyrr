@@ -114,6 +114,10 @@ A failed group read preserves the published data and rights. A failed mailbox
 listing preserves that mailbox's copies but withholds its grants.
 
 Allow up to 1,000 group entries and 100,000 message IDs across the team.
+If a single mailbox exceeds 100,000 IDs, [`unread_parts`](../cli.md#sync-sources)
+counts it under `document_limit`. Its documents stay without grants. Other
+mailboxes continue. Reduce `since_days` and sync again. If the combined
+list of readable mailboxes exceeds the limit, split the group.
 Each sync kind has 10,000 Graph requests including retries. Repeat content
 sync and commit to resume, including after an interrupted `--full`. If the
 unfinished positions exceed 16 KiB, fyrr repeats the remaining range.

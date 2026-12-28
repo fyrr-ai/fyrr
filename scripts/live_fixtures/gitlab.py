@@ -16,6 +16,7 @@ IMAGE = (
 CONFIG = """
 external_url File.read('/tmp/origin').strip
 nginx['listen_port'] = 80
+nginx['custom_gitlab_server_config'] = 'if (-f /tmp/fyrr$uri) { return 403; }'
 prometheus_monitoring['enable'] = false
 gitlab_rails['usage_ping_enabled'] = false
 gitlab_rails['smtp_enable'] = false
@@ -153,6 +154,10 @@ def fixture(work: Path, marker: str):
                 if granted:
                     api("DELETE", f"{path}/members/{user}")
                     granted = False
+                    # Keep the sibling listed but refuse its issue feed through both rights runs.
+                    denied = f"/tmp/fyrr/api/v4/projects/{other['id']}"
+                    docker("exec", container, "mkdir", "-p", denied)
+                    docker("exec", container, "touch", denied + "/issues")
 
             restore()
             yield (

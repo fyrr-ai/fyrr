@@ -655,6 +655,16 @@ fn report_error(error: &WriterError) {
     }
 }
 
+pub(crate) fn unread_parts(counts: &serde_json::Value) -> Option<String> {
+    let counts = counts.as_object()?;
+    let reasons = counts
+        .iter()
+        .map(|(code, n)| format!("{code}={n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    (!counts.is_empty()).then(|| format!("unread_parts {reasons}"))
+}
+
 fn status_table(report: &serde_json::Value) -> String {
     use std::fmt::Write;
     let projects = |row: &serde_json::Value| {
@@ -779,6 +789,9 @@ fn status_table(report: &serde_json::Value) -> String {
                     );
                 }
             }
+            if let Some(counts) = unread_parts(&row["unread_parts"]) {
+                let _ = writeln!(table, "  {id} content: {counts}");
+            }
             if let Some(skipped) = projects(row) {
                 let _ = writeln!(table, "  {id} content: {skipped}");
             }
@@ -805,6 +818,10 @@ fn status_table(report: &serde_json::Value) -> String {
     }
     for read in report["source_reads"].as_array().into_iter().flatten() {
         let id = read["source_id"].as_str().unwrap_or_default();
+        if let Some(counts) = unread_parts(&read["unread_parts"]) {
+            let kind = read["kind"].as_str().unwrap_or_default();
+            let _ = writeln!(table, "{id} {kind}: {counts}");
+        }
         if let Some(skipped) = projects(read) {
             let kind = read["kind"].as_str().unwrap_or_default();
             let _ = writeln!(table, "{id} {kind}: {skipped}");
@@ -1075,13 +1092,16 @@ mod tests {
     fn status_table_shows_recovery_and_the_sources_behind_warnings() {
         let mut report = serde_json::json!({
             "recovery":{"accepted_at":null,"pending":[{"entry":"team:members","reason":"awaiting_read"}]},
-            "sources":{"chat":{"unread_channels":44}},
+            "sources":{"chat":{"unread_channels":44,"unread_parts":{"document_limit":1}}},
+            "source_reads":[{"source_id":"team","kind":"permissions","unread_parts":{"forbidden":2}}],
             "kept_reader_sources":["notes"],
             "unsynced_sources":["archive"],
             "retired_sources_configured":["old"],
         });
         let table = super::status_table(&report);
         assert!(table.contains("chat: 44 unread channels"));
+        assert!(table.contains("chat content: unread_parts document_limit=1"));
+        assert!(table.contains("team permissions: unread_parts forbidden=2"));
         assert!(table.contains("recovery closed"));
         assert!(table.contains("team:members") && table.contains("awaiting_read"));
         for field in [

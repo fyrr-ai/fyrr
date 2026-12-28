@@ -1079,7 +1079,9 @@ def test_team_mailboxes(team, monkeypatch):
         assert grants() == {
             r: () if r.startswith("gmail:a:") or r == old else v for r, v in expected.items()
         }
-        changes = [r for b in source().content(None) for r in b.changes.to_pylist()]
+        reader = source()
+        changes = [r for b in reader.content(None) for r in b.changes.to_pylist()]
+        assert reader._unread_counts() == {"document_limit": 1}
         assert {(r["op"], r["root_id"]) for r in changes} == {("delete", old), ("upsert", new)}
     assert {u.id for b in source().members(None) for u in b.users} == {
         f"gmail:docs:{u}" for u in "abc"

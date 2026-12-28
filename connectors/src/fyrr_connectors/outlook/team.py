@@ -153,6 +153,7 @@ class Team:
             except (ValueError, _http.ApiError) as error:
                 if str(error) == "request_limit":
                     raise
+                self.source._unread_mailbox(uid, error)
                 fid, ids = "", None
             if ids is not None:
                 total += len(ids)

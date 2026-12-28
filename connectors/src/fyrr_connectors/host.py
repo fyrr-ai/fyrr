@@ -49,7 +49,8 @@ The host sends ``ready`` first; the worker then sends one request at a time:
     batch (``H``, or ``B`` and ``A``), ``done``, ``failed`` or ``oversize``.
     On completion, ``without_text`` counts blank files in a content read or
     IDs left out of reconciliation. Content may also report nonzero counts
-    for ``too_large`` and ``unsupported_type``. A run can finish without a batch.
+    for ``too_large`` and ``unsupported_type``. Any kind may report ``unread_parts``
+    by fixed reason code. A run can finish without a batch.
     ``failed`` always has a closed ``cause`` and includes ``code`` only for
     errors listed in `runtime.FAILURE_CODES`. A JSON Lines error appends its line number.
     While a ``next`` runs, the provider may call back: the host sends
@@ -82,7 +83,7 @@ from .config import ConfigError
 from .jsonl import InvalidLine
 
 #: Bumped when the frame layout or the messages change incompatibly.
-PROTOCOL_VERSION = 5
+PROTOCOL_VERSION = 6
 
 JSON, DOCUMENT, HEADER, BATCH, ROWS = b"J", b"R", b"H", b"B", b"A"
 _FRAME = struct.Struct(">cI")
@@ -417,7 +418,7 @@ class Host:
                 if self._callbacks
                 else None
             )
-            self._skipped: dict[str, int] = {}
+            self._skipped: dict[str, int | dict[str, int]] = {}
             self._run = runtime.run(
                 source,
                 request["kind"],
