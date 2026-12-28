@@ -154,6 +154,9 @@ For example, `linear/api_key` supplies `FYRR_TEST_CONNECTOR_LINEAR_API_KEY`.
 Use `zulip-cloud` for the hosted Zulip credentials.
 For YouTrack Cloud, use a permanent YouTrack token
 in `youtrack/token` and set the service origin in `settings.api_endpoint`.
+For Google Drive, put a service account's JSON key on one line in
+`google-drive/token` and share a single Google Doc with that account as a
+viewer. A service account cannot own the document, because it has no storage.
 
 Each authenticated source also needs an `expected` object alongside
 `settings` and `scope`. Set `root_id` to a stable test document and `query`
