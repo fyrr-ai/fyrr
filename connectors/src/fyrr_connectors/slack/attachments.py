@@ -29,12 +29,21 @@ def _download(client, url, size, html, max_bytes, *, _retry):
         web_page = kind in ("text/html", "application/xhtml+xml")
         if response.status_code == 200 and web_page and not (attached and html):
             raise ValueError("slack_response_invalid")
-        try:
-            if attached or response.status_code != 200:
+        if attached or response.status_code != 200:
+            try:
                 return body(response, _retry, size, _SizeMismatch())
-            data = _http.read_body(response, max_bytes, _SizeMismatch())
-        except _SizeMismatch:
-            return None
+            except _SizeMismatch:
+                return None
+        # Keep the bounded prefix for the login check even if the response overflows.
+        response.raw.enforce_content_length = True
+        data = bytearray()
+        overflow = False
+        for part in response.iter_content(64 << 10):
+            remaining = max_bytes - len(data)
+            data.extend(part[:remaining])
+            if len(part) > remaining:
+                overflow = True
+                break
         # Consume each leading comment once, without backtracking into its contents.
         if re.match(
             rb"(?:\xef\xbb\xbf)?\s*(?:<!--.*?-->\s*)*+<(?:!doctype\s+html|html|form)\b",
@@ -42,7 +51,7 @@ def _download(client, url, size, html, max_bytes, *, _retry):
             re.I | re.S,
         ):
             raise ValueError("slack_response_invalid")
-        return data if len(data) == size else None
+        return bytes(data) if not overflow and len(data) == size else None
 
     with _http.response(client.session, "GET", url, client.token, auth=lambda r: r) as response:
         if response.status_code not in (302, 303):

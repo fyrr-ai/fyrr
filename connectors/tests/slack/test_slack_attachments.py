@@ -271,3 +271,16 @@ def test_login_instead_of_file(slack, slack_index, kind, size):
     slack.download_headers = {"Content-Type": kind}
     with pytest.raises(ValueError, match="slack_response_invalid"):
         slack_index.sync()
+
+
+def test_oversized_download_checks_login_before_quarantine(slack, slack_index):
+    slack_index.scope["include_attachments"] = True
+    slack.download_headers = {"Content-Type": "application/octet-stream"}
+    length = slack_index.limits.document_max_bytes + 1
+    slack.upload(1, data=b"x" * length, size=37)
+    assert slack_index.sync()[ROOT]["sections"][0]["text"] == "\0"
+
+    login = b"<!-- Slack -->\n<!doctype html><html><form>Sign in to Slack</form>"
+    slack.upload(1, data=login.ljust(length), size=37)
+    with pytest.raises(ValueError, match="slack_response_invalid"):
+        slack_index.sync()
