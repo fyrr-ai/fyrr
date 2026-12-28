@@ -301,23 +301,38 @@ impl Preparation<'_> {
             config.clone(),
         ));
         let revision_batches = preparation.revision_stream(&dataset, &revisions).await?;
+        let group_permissions = kind == SyncKind::Permissions && gitlab_group(source);
+        let context = ReadContext {
+            started: run.started,
+            refresh,
+            full,
+            base: &base,
+            pending: &pending,
+            permission_stream,
+            replaces_rejection: replaces_rejection
+                || listed
+                || (group_permissions && pending.replacing(&source.id)),
+            recovering: recovering.as_ref(),
+            recovering_listing: head.recovering
+                && kind == SyncKind::Reconcile
+                && gitlab_group(source)
+                && source.permissions == fyrr_core::config::PermissionsMode::Sync,
+        };
+        if group_permissions
+            && context.whole_permissions()
+            && pending.confirmed_waits
+            && !replaces_rejection
+        {
+            // A fixed list has no per-document permissions to carry forward.
+            let prior = if listed { None } else { dataset.as_deref() };
+            preparation
+                .begin_whole_read(&head, &mut state, context, prior)
+                .await?;
+        }
         let stats = preparation
             .read(
                 &mut state,
-                ReadContext {
-                    started: run.started,
-                    refresh,
-                    full,
-                    base: &base,
-                    pending: &pending,
-                    permission_stream,
-                    replaces_rejection: replaces_rejection || listed,
-                    recovering: recovering.as_ref(),
-                    recovering_listing: head.recovering
-                        && kind == SyncKind::Reconcile
-                        && crate::batch::group_listing(source)
-                        && source.permissions == fyrr_core::config::PermissionsMode::Sync,
-                },
+                context,
                 RevisionView {
                     dataset: &dataset,
                     pending: revisions,
@@ -408,11 +423,21 @@ struct ReadContext<'a> {
     recovering_listing: bool,
 }
 
+impl ReadContext<'_> {
+    fn whole_permissions(self) -> bool {
+        self.replaces_rejection || self.recovering.is_some_and(|r| r.awaited)
+    }
+}
+
 /// A permissions read of a namespace behind a recovery gate: whether the gate
 /// waits for it, and the published container grants it compares with.
 struct Recovering {
     awaited: bool,
     grants: std::collections::BTreeMap<String, fyrr_core::connector::ContainerGrant>,
+}
+
+fn gitlab_group(source: &fyrr_core::config::SourceConfig) -> bool {
+    source.provider == "gitlab" && crate::batch::group_listing(source)
 }
 
 fn linear_bindings(cursor: &str) -> impl Iterator<Item = (&str, &str)> {
@@ -617,7 +642,7 @@ impl Preparation<'_> {
         // A permission read is held the same way: its roots are put as
         // parts, and the envelope that ends the read confirms them all.
         let mut permissions = crate::prepare::HeldPermissions::new(limits);
-        let whole = replaces_rejection || recovering.is_some_and(|r| r.awaited);
+        let whole = context.whole_permissions();
         let pending_read = state
             .last
             .as_ref()
@@ -625,8 +650,7 @@ impl Preparation<'_> {
                 self.kind == SyncKind::Permissions
                     && pending.confirmed_waits
                     && !whole
-                    && self.source.provider == "gitlab"
-                    && self.source.scope.contains_key("group_id")
+                    && gitlab_group(self.source)
             })
             .map(|last| last.id.clone());
         let mut named = std::collections::BTreeSet::new();

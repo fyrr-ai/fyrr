@@ -214,12 +214,11 @@ impl HeldPermissions {
     /// The pending documents already carry reader tokens.
     pub(crate) async fn retain_verified(
         &mut self,
-        config: &Config,
         source: &str,
         dataset: Option<&lance::Dataset>,
         documents: Vec<DocumentPermission>,
-        state: &CursorState,
-        base: &Option<BaseHead>,
+        largest: u64,
+        replacing: bool,
     ) -> Result<()> {
         let previous = if let Some(dataset) = dataset {
             let roots = documents
@@ -232,10 +231,9 @@ impl HeldPermissions {
         } else {
             Default::default()
         };
-        let largest = self.largest_header(config, source, state, base)?;
         for mut document in documents {
             let prior = previous.get(&document.root_id);
-            if retain_published(&mut document, prior) {
+            if retain_published(&mut document, prior) || replacing {
                 self.push_tokens(document, largest)?;
             }
         }
@@ -245,7 +243,7 @@ impl HeldPermissions {
     /// The bytes of the largest header a part of this read can have, its
     /// lists empty: a `previous` and a sequence of the most digits, its other
     /// fields as they stay through the read.
-    pub(super) fn largest_header(
+    pub(crate) fn largest_header(
         &self,
         config: &Config,
         source: &str,

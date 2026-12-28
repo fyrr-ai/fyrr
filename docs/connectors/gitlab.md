@@ -68,8 +68,9 @@ the writer commits the change. A failed or incomplete list cannot remove documen
 Two complete, successful empty project lists confirm that all projects are gone.
 
 If one project returns `403`, `404` or `500`, its documents stay in the index.
-Other projects still sync. With `sync`, a permissions read revokes access to
-that project's documents on `403` or `404`. After a `500`, existing readers keep
+Other projects still sync if the run stays within its time and request limits.
+With `sync`, a permissions read revokes access to that project's documents
+on `403` or `404`. After a `500`, existing readers keep
 access to unchanged documents unless a removal is pending. New readers wait
 for a successful permissions read. If one reader replaces another, neither
 may have access until then. Changed documents stay hidden until GitLab

@@ -226,9 +226,111 @@ pub(super) struct Pending {
     rewind: Option<(String, u32)>,
 }
 
+impl Pending {
+    pub(super) fn replacing(&self, source: &str) -> bool {
+        self.confirmed_waits
+            && self
+                .published
+                .rewind(source, SyncKind::Permissions)
+                .is_some()
+    }
+
+    async fn permission(
+        &self,
+        config: &fyrr_core::config::Config,
+        id: &str,
+    ) -> Result<PreparedEnvelope> {
+        let (_, root) = fyrr_storage::namespace_store(config)?;
+        let path = root.clone().join("envelopes").join(format!("{id}.json"));
+        match self
+            .bodies
+            .get::<Kept>(crate::scratch::index::Evidence::Preparation, path.as_ref())?
+        {
+            Some((_, held)) => Ok(held.value),
+            None => crate::io::stored_link(self.store.as_ref(), &root, id)
+                .await?
+                .ok_or(WriterError::PublicationInvalid),
+        }
+    }
+}
+
 impl Preparation<'_> {
-    /// On a partial read only, check the most recent pending decision for
-    /// each root the provider left out. Follow confirmed links, newest first.
+    /// Before contacting the group, replace a waiting whole read in one cursor
+    /// write. A closed copy still needs a fresh read. Otherwise keep the
+    /// removals at the original position relative to content.
+    pub(super) async fn begin_whole_read(
+        &self,
+        head: &ServingHead,
+        state: &mut CursorState,
+        context: ReadContext<'_>,
+        dataset: Option<&lance::Dataset>,
+    ) -> Result<()> {
+        let pending = context.pending;
+        let last = state.last.take().ok_or(WriterError::PublicationInvalid)?;
+        state.last = pending
+            .published
+            .watermark(&self.source.id, self.kind)
+            .cloned();
+        state.updated_at = chrono::DateTime::UNIX_EPOCH;
+        let copy = context.recovering.is_some_and(|r| r.awaited);
+        let mut held = crate::prepare::HeldPermissions::new(crate::batch::Limits::for_source(
+            self.config,
+            self.source,
+        ));
+        let mut base = None;
+        if !copy {
+            let end = pending.permission(self.config, &last.id).await?;
+            if !crate::apply::complete_read(&end)
+                || end.source_id != self.source.id
+                || end.envelope_id != last.id
+            {
+                return Err(WriterError::PublicationInvalid);
+            }
+            base = end.base_head;
+            state.cursor = end.cursor.start;
+            // An empty whole read ends a fixed list. For a replacement,
+            // retain the readers verified for the published revision.
+            if let Some(dataset) = dataset {
+                self.retain_pending(
+                    ReadContext {
+                        base: &base,
+                        ..context
+                    },
+                    Some(dataset),
+                    last.id,
+                    Default::default(),
+                    &mut held,
+                    state,
+                )
+                .await?;
+            }
+        }
+        // The cursor lease excludes other reads. Serialize just the switch
+        // with commit and retry if it has already published a different view.
+        crate::lease::LeaseGuard::with_unscanned(self.config, |guard| async move {
+            if served_identity(&guard.head().await?) != served_identity(head) {
+                return Err(WriterError::SyncBusy);
+            }
+            if copy {
+                self.lease.write(state.clone()).await
+            } else {
+                crate::prepare::permission_end(
+                    self.config,
+                    &self.source.id,
+                    &mut held,
+                    state,
+                    self.lease,
+                    base,
+                    true,
+                )
+                .await
+            }
+        })
+        .await
+    }
+
+    /// Follow confirmed links newest first. A replacement restates every
+    /// decision. A partial read only corrects grants the provider left out.
     pub(super) async fn retain_pending(
         &self,
         context: ReadContext<'_>,
@@ -240,19 +342,10 @@ impl Preparation<'_> {
     ) -> Result<()> {
         let pending = context.pending;
         let mut next = Some(last);
-        let (_, root) = fyrr_storage::namespace_store(self.config)?;
+        let replacing = context.whole_permissions();
         let mut sequence = state.sequence;
         while let Some(id) = next.filter(|id| !pending.published.contains(id)) {
-            let path = root.clone().join("envelopes").join(format!("{id}.json"));
-            let envelope = match pending
-                .bodies
-                .get::<Kept>(crate::scratch::index::Evidence::Preparation, path.as_ref())?
-            {
-                Some((_, held)) => held.value,
-                None => crate::io::stored_link(pending.store.as_ref(), &root, &id)
-                    .await?
-                    .ok_or(WriterError::PublicationInvalid)?,
-            };
+            let envelope = pending.permission(self.config, &id).await?;
             let EnvelopePayload::Permissions(mut payload) = envelope.payload else {
                 return Err(WriterError::PublicationInvalid);
             };
@@ -267,18 +360,22 @@ impl Preparation<'_> {
                 .checked_sub(1)
                 .ok_or(WriterError::PublicationInvalid)?;
             next = envelope.previous;
-            payload
-                .documents
-                .retain(|d| named.insert(d.root_id.clone()) && !d.readers.is_empty());
+            payload.documents.retain(|d| {
+                named.insert(d.root_id.clone()) && (replacing || !d.readers.is_empty())
+            });
             if !payload.documents.is_empty() {
                 permissions
                     .retain_verified(
-                        self.config,
                         &self.source.id,
                         dataset,
                         payload.documents,
-                        state,
-                        context.base,
+                        permissions.largest_header(
+                            self.config,
+                            &self.source.id,
+                            state,
+                            context.base,
+                        )?,
+                        replacing,
                     )
                     .await?;
                 crate::prepare::permission_parts(
@@ -653,6 +750,114 @@ impl Preparation<'_> {
 mod tests {
     use super::*;
     use crate::scratch::index::Evidence;
+
+    #[test]
+    fn only_gitlab_groups_need_every_project_for_recovery() {
+        for (provider, key, required) in [
+            ("gitlab", "group_id", true),
+            ("gitlab", "project_id", false),
+            ("outlook", "group_id", false),
+            ("gmail", "group", false),
+        ] {
+            let source = serde_json::from_value(serde_json::json!({
+                "id": "docs", "type": provider, "permissions": "sync", "scope": {(key): 1}
+            }))
+            .unwrap();
+            assert_eq!(gitlab_group(&source), required, "{provider}");
+            assert_eq!(crate::batch::group_listing(&source), key != "project_id");
+        }
+    }
+
+    #[tokio::test]
+    async fn whole_permission_rereads_confirm_only_the_required_access() {
+        let (mut config, root) = crate::lease::tests::created("group-reread").await;
+        config.sources.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "own", "type": "gitlab", "permissions": "sync", "scope": {"group_id": 9}
+            }))
+            .unwrap(),
+        );
+        let kind = SyncKind::Permissions;
+        let head = fyrr_storage::optional_head(&config).await.unwrap().unwrap();
+        let credentials = crate::secrets::Credentials::default();
+        for copy in [false, true] {
+            let lease = crate::sync_lease::CursorLease::acquire(&config, "own", kind)
+                .await
+                .unwrap();
+            let prep = Preparation {
+                config: &config,
+                source: &config.sources[0],
+                kind,
+                lease: &lease,
+                credentials: &credentials,
+                revision_orders: false,
+            };
+            let mut cursor = lease.state().await.unwrap();
+            let mut held = crate::prepare::HeldPermissions::new(crate::batch::Limits::for_source(
+                &config,
+                prep.source,
+            ));
+            crate::prepare::permission_end(
+                &config,
+                "own",
+                &mut held,
+                &mut cursor,
+                &lease,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+            let pending = prep
+                .scan(&mut CommandCache::default(), &head)
+                .await
+                .unwrap();
+            let recovery = Recovering {
+                awaited: copy,
+                grants: Default::default(),
+            };
+            let context = ReadContext {
+                started: tokio::time::Instant::now(),
+                refresh: false,
+                full: false,
+                base: &None,
+                pending: &pending,
+                permission_stream: true,
+                replaces_rejection: !copy,
+                recovering: Some(&recovery),
+                recovering_listing: false,
+            };
+            let prior = cursor.last.clone();
+            let mut stale = head.clone();
+            stale.recovering = !head.recovering;
+            assert_eq!(
+                prep.begin_whole_read(&stale, &mut cursor.clone(), context, None)
+                    .await,
+                Err(WriterError::SyncBusy)
+            );
+            assert_eq!(lease.state().await.unwrap().last, prior);
+            prep.begin_whole_read(&head, &mut cursor, context, None)
+                .await
+                .unwrap();
+            lease.release().await.unwrap();
+            let stored = crate::sync_lease::CursorLease::peek(&config, "own", kind)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(stored.last, prior);
+            assert_eq!(stored.last.is_none(), copy);
+            if let Some(last) = stored.last {
+                let (store, path) = fyrr_storage::namespace_store(&config).unwrap();
+                let end = crate::io::stored_link(store.as_ref(), &path, &last.id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(crate::apply::complete_read(&end));
+                assert!(end.previous.is_none());
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn file_access_uses_providers_with_download_retries() {

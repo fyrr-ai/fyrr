@@ -281,8 +281,8 @@ space, team, channel, site, book or mailbox.
    successful project lists that are both empty confirm removal. Delete the
    documents and revoke access on the usual schedule.
 5. **Isolate an unreadable part.** Keep its documents. Let the other parts add,
-   update and delete theirs. Fail the whole run for a refused credential, a rate
-   limit or an unreachable service.
+   update and delete theirs within the run's time and request limits. Fail the
+   whole run for a refused credential, a rate limit or an unreachable service.
    - Identify the part from the document ID where possible. Otherwise check each
      missing document by ID before deleting it, as Notion does. Suspend all
      deletions only if neither check is possible.
@@ -291,9 +291,10 @@ space, team, channel, site, book or mailbox.
      grants. Hide changed documents until a successful read verifies access.
      A clear `403` or `404` revokes access for everyone. Team mail withholds
      access after every mailbox failure.
-   - A restored copy needs a complete listing and verified permissions.
-     A partial read cannot satisfy either requirement. A permissions read that
-     replaces a rejected read or switches from `fixed` to `sync` must also be complete.
+   - A restored GitLab group needs a complete listing and verified permissions.
+     A permissions read that replaces a rejected read or switches from `fixed`
+     to `sync` must also be complete. Team mail can finish recovery with
+     explicit empty grants for unreadable mailboxes.
    - Report counts of unread parts by fixed error code in `writer sync` and
      `writer status`. Never include part names.
 6. **Name the limit.** Use `document_limit` above 100,000 documents and
