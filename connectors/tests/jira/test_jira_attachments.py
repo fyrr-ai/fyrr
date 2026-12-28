@@ -84,10 +84,9 @@ def test_jira_files_only_in_restricted_comments(jira, jira_index):
         author={"accountId": "bot"},
     )
     comment["body"]["content"][0]["content"].append({"type": "text", "text": "体.TXT"})
-    public = jira.comment(101, 202, "open.txt")["body"]
-    public["content"][0]["content"][0]["marks"] = [
-        {"type": "link", "attrs": {"href": jira.site + "/secure/attachment/5/same.txt"}}
-    ]
+    public = jira.comment(101, 202, "open.txt ")["body"]
+    link = {"type": "link", "attrs": {"href": jira.site + "/secure/attachment/5/same.txt"}}
+    public["content"][0]["content"].append({"type": "text", "text": "secret.txt", "marks": [link]})
     jira.comment(101, 203, "secret.txt", jsdPublic=False)
     jira.comment(101, 205, "https://other.invalid/rest/api/3/attachment/content/7")
     initial = {d.root_id: d for b in jira_index.run("permissions") for d in b.documents}
@@ -157,6 +156,7 @@ def test_jira_files_only_in_restricted_comments(jira, jira_index):
         ("příloha.txt", unicodedata.normalize("NFD", "PŘÍLOHA.txt")),
         (unicodedata.normalize("NFD", "příloha.txt"), "PŘÍLOHA.txt"),
         ("my plan.txt", "my\u00a0plan.txt"),
+        ("plan.txt", "№plan.txt"),
         ("secret.txt", "_secret.txt_"),
         ("secret.txt", "-secret.txt-"),
         ("secret.txt", "secret.txt.Nesdílet"),
@@ -181,7 +181,9 @@ def test_jira_restricted_file_references(jira, jira_index, name, reference):
     jira_index.scope["include_attachments"] = True
     jira.issue(101, description=adf(f"_{name}_"))
     jira.attachment(101, 9, name, "private")
-    comment = jira.comment(101, 201, visibility={"type": "group", "identifier": "g1"})
+    comment = jira.comment(
+        101, 201, "floorplan.txt", visibility={"type": "group", "identifier": "g1"}
+    )
     jira_index.sync()
     root = f"jira:{jira.cloud}:attachment:101:9"
     assert root in jira_index.published
@@ -199,41 +201,58 @@ def test_jira_restricted_file_references(jira, jira_index, name, reference):
 
 
 @pytest.mark.parametrize(
-    ("visible", "hidden", "public"),
+    ("visible", "hidden", "public", "label"),
     [
-        ("výkaz%20leden.txt", "výkaz leden.txt", "link"),
-        ("výkaz%20leden.txt", "výkaz leden.txt", "card"),
-        ("výkaz%20leden.txt", "výkaz leden.txt", "description"),
-        ("výkaz%20leden.txt", "výkaz leden.txt", "comment"),
-        ("plan.txt", "myplan.txt", None),
-        ("a.txt", "data.txt", None),
-        ("report.pdf.md", "final-report.pdf.md", None),
-        ("plan.txt", "plan.txt.md", None),
-        ("plan.txt", "my_plan.txt", None),
-        ("plan.txt", "nášplan.txt", None),
-        ("plan.txt", "2026 plan.txt", None),
-        ("plán.txt", "výročníplán.txt", None),
-        ("Q3 report.txt", "report.txt", "comment"),
-        ("Q3 report.txt", "report.txt", "link"),
+        ("výkaz%20leden.txt", "výkaz leden.txt", "link", "výkaz%20leden.txt"),
+        ("výkaz%20leden.txt", "výkaz leden.txt", "card", None),
+        ("výkaz%20leden.txt", "výkaz leden.txt", "description", None),
+        ("výkaz%20leden.txt", "výkaz leden.txt", "comment", "výkaz%20leden.txt"),
+        ("plan.txt", "myplan.txt", None, None),
+        ("a.txt", "data.txt", None, None),
+        ("report.pdf.md", "final-report.pdf.md", None, None),
+        ("plan.txt", "plan.txt.md", None, None),
+        ("plan.txt", "my_plan.txt", None, None),
+        ("plan.txt", "nášplan.txt", None, None),
+        ("plan.txt", "2026 plan.txt", None, None),
+        ("plán.txt", "výročníplán.txt", None, None),
+        ("Q3 report.txt", "report.txt", "comment", "Q3 report.txt"),
+        ("Q3 report.txt", "report.txt", "link", "Q3 report.txt"),
+        ("Q3 report.txt", "report.txt", "adjacent", "请看Q3 report.txt。"),
+        ("Q3 report.txt", "report.txt", "adjacent", "添付Q3 report.txt を参照"),
+        ("Q3 report.txt", "report.txt", "adjacent", "-Q3 report.txt"),
+        ("Q3 report.txt", "report.txt", "adjacent", "_Q3 report.txt"),
+        ("最新 報告.txt", "報告.txt", "adjacent", "添付最新 報告.txt"),
+        ("report.txt Q3.txt", "report.txt", "adjacent", "report.txt Q3.txtを参照"),
+        ("Q3 report.txt", "report.txt", "comment", "See Q3\u00a0report.txt"),
+        ("Q3 report.txt", "report.txt", "link", "Q3\u00a0report.txt"),
+        ("Výkaz report.txt", "report.txt", "comment", "See Vy\u0301kaz report.txt"),
+        ("Výkaz report.txt", "report.txt", "link", "Vy\u0301kaz report.txt"),
+        ("Q3 report.txt", "report.txt", "link", "report.txt"),
+        ("Q3 report.txt", "report.txt", "node", "report.txt"),
     ],
 )
-def test_jira_distinguishes_similar_attachment_names(jira, jira_index, visible, hidden, public):
+def test_jira_distinguishes_similar_attachment_names(
+    jira, jira_index, visible, hidden, public, label
+):
     jira_index.mode = "sync"
     jira_index.scope["include_attachments"] = True
     fields = jira.issue(101)["fields"]
     jira.attachment(101, 17, visible, "shared")
     jira.attachment(101, 18, hidden, "private")
     private = f"{hidden} /rest/api/3/attachment/content/18"
-    if public in ("description", "comment", "card"):
+    if public and public != "adjacent":
         private += " " + visible
     if public == "description":
         fields["description"] = adf(visible)
     elif public:
-        body = jira.comment(101, 201, visible)["body"]
-        if public == "link":
-            body["content"][0]["content"][0]["marks"] = [
-                {"type": "link", "attrs": {"href": "/rest/api/3/attachment/content/17"}}
-            ]
+        body = jira.comment(101, 201, label or visible)["body"]
+        if public in ("link", "node"):
+            link = {"type": "link", "attrs": {"href": "/rest/api/3/attachment/content/17"}}
+            children = body["content"][0]["content"]
+            if public == "link":
+                children[0]["marks"] = [link]
+            else:
+                body["content"][0]["content"] = [dict(link, content=children)]
         elif public == "card":
             url = jira.site + "/secure/attachment/17/" + visible
             body["content"] = [{"type": "inlineCard", "attrs": {"url": url}}]

@@ -21,11 +21,17 @@ _MEDIA = re.compile(r"https://api\.media\.atlassian\.com/file/([\w-]+)")
 
 
 def _normalized(value):
-    return unicodedata.normalize("NFKC", value).casefold()
+    return re.sub(
+        r"[\u00a0\u2000-\u200a\u202f\u205f\u3000]", " ", unicodedata.normalize("NFC", value)
+    ).casefold()
 
 
-def _longest(names):
-    return "|".join(map(re.escape, sorted(names, key=len, reverse=True)))
+def _attachment_link(node):
+    attrs = node.get("attrs", {})
+    return node.get("type") == "link" and any(
+        isinstance(url, str) and _LINK.search(unquote(url).casefold())
+        for url in (attrs.get("href"), attrs.get("url"))
+    )
 
 
 def _strings(data):
@@ -43,6 +49,14 @@ def _strings(data):
 
 def _references(values, origins=()):
     """Keep media IDs separate from Jira's numeric attachment IDs."""
+
+    def display(node):
+        if origins and (
+            _attachment_link(node) or any(map(_attachment_link, node.get("marks", [])))
+        ):
+            return "\n"
+        return node.get("text", "\n")
+
     ids: set[str] = set()
     media: set[str] = set()
     text = []
@@ -64,6 +78,9 @@ def _references(values, origins=()):
             for key in ("href", "url"):
                 if isinstance(url := attrs.get(key), str):
                     targets.append(url)
+            # Only the target identifies a public attachment, never its link label.
+            if origins and _attachment_link(node):
+                continue
             if not origins:
                 stack.append(attrs.get("title"))
                 if "data" in attrs:
@@ -71,7 +88,7 @@ def _references(values, origins=()):
             children = node.get("content", [])
             # Formatting can split a filename across adjacent text nodes.
             if children:
-                text.append("".join(c.get("text", "\n") for c in children))
+                text.append("".join(map(display, children)))
             stack.extend(children)
             stack.extend(node.get("marks", []))
     if origins:
@@ -93,6 +110,7 @@ def _references(values, origins=()):
             r"https?://\S+|/\S+", lambda m: public_target(m[0]), "\n".join(text).casefold()
         )
         body += "\n" + "\n".join(public_target(unquote(url).casefold()) for url in targets)
+        body = _normalized(body)
     else:
         # A restricted mention may be a literal filename or a URL-encoded one.
         raw = "\n".join([*text, *targets])
@@ -122,16 +140,25 @@ def _hidden(connector, fields, comments, rows):
     origins = (connector.identity.site.casefold() + "/", connector.client.origin.casefold() + "/")
     shown, open_media, visible = _references(public, origins)
     # Match each span once so "Q3 report.txt" cannot also name "report.txt".
-    names = Counter(row["filename"].casefold() for row in rows)
-    secret_names = set(re.findall(_longest({_normalized(row["filename"]) for row in rows}), secret))
-    public_names = set(re.findall(rf"(?<![\w.-])(?:{_longest(names)})(?![\w-]|\.\w)", visible))
+    names = Counter(_normalized(row["filename"]) for row in rows)
+    ordered = sorted(names, key=len, reverse=True)
+    restricted = "|".join(
+        (r"(?<![a-z])" if "a" <= name[0] <= "z" else "") + re.escape(name) for name in ordered
+    )
+    secret_names = set(re.findall(restricted, secret))
+    # An atomic group prevents a failed end boundary from retrying a shorter
+    # prefix. Consume the whole name even if either boundary fails.
+    longest = "(?>" + "|".join(map(re.escape, ordered)) + ")"
+    public_names = {
+        name
+        for name in re.findall(rf"(?<![\w.-])({longest})(?![\w-]|\.\w)|{longest}", visible)
+        if name
+    }
     for row in rows:
-        identity, name = str(row["id"]), row["filename"].casefold()
-        content = unquote(row.get("content", "")).casefold()
+        identity, name = str(row["id"]), _normalized(row["filename"])
+        content = _normalized(unquote(row.get("content", "")))
         url_pattern = re.escape(content) + r"(?![\w-])"
-        if _normalized(row["filename"]) in secret_names or (
-            content and re.search(url_pattern, secret)
-        ):
+        if name in secret_names or (content and re.search(url_pattern, secret)):
             hidden.add(identity)
         # An ambiguous public filename cannot release either copy.
         if (names[name] == 1 and name in public_names) or (
