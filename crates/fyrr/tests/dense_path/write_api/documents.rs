@@ -139,6 +139,107 @@ async fn identity_write_api_upserts_searches_fetches_deletes_and_refuses_on_stor
     assert!(!indexes.contains(&"source_uri_idx"));
     assert!(!indexes.contains(&"record_id_idx"));
 
+    // A later upsert can replace the default URI and fill previously empty columns.
+    let uri = "https://example.test/čaj";
+    let replace = json!({"upserts":[{"id":"a1","text":"blue shirt","readers":["grp:allow"],
+        "source_uri":uri,"source_type":"page","author":"Žofie","project":"Shop",
+        "updated_at":"2026-09-23T14:00:00+02:00"}]});
+    assert_eq!(
+        writer.post(WRITE_KEY, namespace, &replace).await,
+        (200, json!({"upserted":1,"deleted":0}))
+    );
+    let changed = super::super::hosts::publication(&config).await.1;
+    assert_eq!(
+        changed.settings.namespace.attributes,
+        manifest.settings.namespace.attributes
+    );
+    assert_metadata_indexes(&changed);
+    let mut reader = Mcp::open(&config);
+    let fetch = body(reader.call("fetch", json!({"uri":uri})));
+    let by_id = body(reader.call("fetch", json!({"source_id":"_api","root_id":"a1"})));
+    assert_eq!(fetch["documents"], by_id["documents"]);
+    assert_eq!(
+        body(reader.call("fetch", json!({"uri":"a1"})))["documents"],
+        json!([])
+    );
+    let document = &fetch["documents"][0];
+    assert_eq!(document["source_uri"], uri);
+    assert_eq!(document["source_type"], "page");
+    assert_eq!(document["updated_at"], "2026-09-23T12:00:00Z");
+    for (field, op, value, other) in [
+        ("author", "eq", "Žofie", "B"),
+        ("project", "eq", "Shop", "Ops"),
+        (
+            "updated_at",
+            "gte",
+            "2026-09-23T12:00:00Z",
+            "2026-09-23T12:00:01Z",
+        ),
+    ] {
+        let filter = json!({"field":field,"op":op,"value":value});
+        let found = body(reader.call("search", json!({"query":"blue shirt","filter":filter})));
+        let hit = &found["hits"][0];
+        assert_eq!(hit["root_id"], "a1", "{found}");
+        assert_eq!(hit[field], value);
+        assert_eq!(document[field], value);
+        let filter = json!({"field":field,"op":op,"value":other});
+        let excluded = body(reader.call("search", json!({"query":"blue shirt","filter":filter})));
+        assert_eq!(excluded["hits"], json!([]));
+    }
+    drop(reader);
+
+    for (field, value, code) in [
+        ("source_uri", json!(1), "body_invalid"),
+        ("source_uri", json!(""), "document_invalid"),
+        ("source_uri", json!("  "), "document_invalid"),
+        ("source_uri", json!("č".repeat(2049)), "document_invalid"),
+        ("source_uri", json!("a\nb"), "document_invalid"),
+        ("source_type", json!(" "), "document_invalid"),
+        ("source_type", json!("a".repeat(513)), "document_invalid"),
+        ("author", json!("a".repeat(1025)), "document_invalid"),
+        ("project", json!(false), "body_invalid"),
+        ("updated_at", json!("2026-09-23"), "body_invalid"),
+    ] {
+        let mut invalid = replace.clone();
+        invalid["upserts"][0][field] = value;
+        assert_eq!(
+            writer.post(WRITE_KEY, namespace, &invalid).await,
+            (400, json!({"error":code})),
+            "{field}"
+        );
+    }
+    for (request, code) in [
+        (
+            json!({"patches":[{"id":"a1","author":null}]}),
+            "attribute_name_reserved",
+        ),
+        (
+            json!({"patch_where":{"filter":{"field":"author","op":"eq","value":"Žofie"},
+            "set":{"source_uri":"other"}}}),
+            "attribute_undeclared",
+        ),
+    ] {
+        assert_eq!(
+            writer.post(ADMIN_KEY, namespace, &request).await,
+            (400, json!({"error":code}))
+        );
+    }
+    let clear = json!({"upserts":[{"id":"a1","text":"blue shirt","readers":["grp:allow"],
+        "source_uri":null,"source_type":null,"author":null,"project":null,"updated_at":null}]});
+    assert_eq!(writer.post(WRITE_KEY, namespace, &clear).await.0, 200);
+    let mut reader = Mcp::open(&config);
+    assert_eq!(
+        body(reader.call("fetch", json!({"uri":uri})))["documents"],
+        json!([])
+    );
+    let reset = body(reader.call("fetch", json!({"uri":"a1"})));
+    let document = &reset["documents"][0];
+    assert_eq!(document["source_type"], "api");
+    for field in ["author", "project", "updated_at"] {
+        assert!(document[field].is_null());
+    }
+    drop(reader);
+
     // The namespace's settings are fixed; a row that names an attribute that
     // is not declared and has no value to infer a type from (`null`) is refused.
     assert_eq!(
@@ -319,6 +420,23 @@ async fn identity_write_api_upserts_searches_fetches_deletes_and_refuses_on_stor
     assert!(!events.contains("blue shirt"), "no text in the log");
 }
 
+fn assert_metadata_indexes(manifest: &ContentManifest) {
+    let layout = manifest.stats.documents.as_ref().unwrap();
+    assert!(layout.one_record_per_document && !layout.uri_is_root);
+    let empty = manifest.stats.empty_metadata.as_ref().unwrap();
+    for column in ["author", "project", "updated_at"] {
+        assert!(!empty.proves_empty(column), "{column}");
+    }
+    for name in [
+        "source_uri_idx",
+        "author_idx",
+        "project_idx",
+        "updated_at_idx",
+    ] {
+        assert!(manifest.indexes.iter().any(|i| i.name == name), "{name}");
+    }
+}
+
 /// A patch writes the attributes it names and leaves the document as stored:
 /// the text, the vector (nothing is embedded) and the readers. It shares its
 /// request with upserts and deletes, and never creates a document.
@@ -328,19 +446,26 @@ async fn identity_write_api_patches_a_document_and_keeps_what_it_does_not_name_o
     use arrow_array::Array;
     let (config, root, writer) = started("").await;
     embed(&root, &["blue shirt", "red hat", "green coat"]);
+    let uri = "https://example.test/shared";
     let post = async |body: Value| writer.post(WRITE_KEY, "dense-fixture", &body).await;
     assert_eq!(
         post(json!({
             "settings": {"attributes": {"price": "float", "stock": "int", "count": "uint",
                 "uid": "uuid", "blob": "bytes", "tags": {"array": "string"}}},
             "upserts": [
-                {"id": "a1", "text": "blue shirt", "price": 12.5, "stock": 3, "readers": ["grp:allow"]},
-                {"id": "a2", "text": "red hat", "price": 4.0, "readers": ["usr:nobody"]},
+                {"id": "a1", "text": "blue shirt", "price": 12.5, "stock": 3, "readers": ["grp:allow"],
+                    "source_uri": uri, "author":"A", "project":"P", "updated_at":"2026-01-01T00:00:00Z"},
+                {"id": "a2", "text": "red hat", "price": 4.0, "source_uri":uri, "readers": ["usr:nobody"]},
             ],
         }))
         .await,
         (200, json!({"upserted": 2, "deleted": 0}))
     );
+    assert_metadata_indexes(&super::super::hosts::publication(&config).await.1);
+    let shared = || body(Mcp::open(&config).call("fetch", json!({"uri":uri})))["documents"].clone();
+    let visible = shared();
+    assert_eq!(visible.as_array().unwrap().len(), 1);
+    assert_eq!(visible[0]["root_id"], "a1");
     let vector_before = stored(&config, "root_id = 'a1'").await["vector"].to_data();
     let calls = root.embedding.calls();
 
@@ -355,6 +480,9 @@ async fn identity_write_api_patches_a_document_and_keeps_what_it_does_not_name_o
         )
     );
     assert_eq!(root.embedding.calls(), calls, "a patch embeds nothing");
+    let patched = shared();
+    assert_eq!(patched[0]["author"], "A");
+    assert_eq!(patched[0]["source_type"], "api");
     let one = stored(&config, "root_id = 'a1'").await;
     assert_eq!(one.num_rows(), 1);
     assert_eq!(one["vector"].to_data(), vector_before);
@@ -391,6 +519,15 @@ async fn identity_write_api_patches_a_document_and_keeps_what_it_does_not_name_o
         1
     );
 
+    // The URI belongs to both documents. Each grant changes only its own document.
+    assert_eq!(
+        post(json!({"patches":[{"id":"a2","readers":["grp:allow"]}]}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(shared().as_array().unwrap().len(), 2);
+
     // `null` clears an attribute; readers named by a patch replace the stored ones.
     assert_eq!(
         post(json!({"patches": [{"id": "a1", "stock": null, "readers": ["usr:nobody"]}]})).await,
@@ -406,6 +543,9 @@ async fn identity_write_api_patches_a_document_and_keeps_what_it_does_not_name_o
         1
     );
     assert!(!hits(&config, "blue shirt").contains(&"a1".to_owned()));
+    let remaining = shared();
+    assert_eq!(remaining.as_array().unwrap().len(), 1);
+    assert_eq!(remaining[0]["root_id"], "a2");
 
     // One request holds upserts, patches and deletes, all or none.
     assert_eq!(

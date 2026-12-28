@@ -175,6 +175,17 @@ shorten the text for `text_too_large`.
 - **Deadline.** `deadline_ms` counts from the arrival of the request.
 - **Cancelling.** Close the connection. fyrr cancels the request like a cancelled MCP call.
 
+### Fetch by URI or ID
+
+With [document metadata](http-write.md#document-metadata-needs-v030) (needs v0.3.0),
+send `{"uri":"https://example.test/guide/backup"}` to `POST /v1/namespaces/company/fetch`.
+Several documents can share a URI. Each reader gets only the documents they may read.
+Follow `next_cursor` for more results. To fetch the same API document even after its
+URI changes, send `{"source_id":"_api","root_id":"backup"}`.
+
+Use the same [filters](mcp-tools.md#filters) for API and connector documents. For example,
+`{"field":"project","op":"eq","value":"Ops"}` selects documents in the Ops project.
+
 ### Namespaces that do not exist
 
 The reader does not tell a caller without access whether a namespace exists. A namespace

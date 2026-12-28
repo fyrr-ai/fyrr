@@ -35,11 +35,11 @@ from .models import (
     RecallRequest,
     SearchHit,
     SearchOutput,
+    UpsertRow,
     WriteCondition,
     WriteKey,
     WriteRequest,
     WriteResponse,
-    WriteRow,
 )
 
 # Longer than the 10 s default deadline of a read (`deadline_ms`), so the server
@@ -293,7 +293,7 @@ def _json_bytes(value: object) -> int:
 
 
 def upsert_batches(
-    rows: Iterable[WriteRow],
+    rows: Iterable[UpsertRow],
     *,
     max_rows: int = 1000,
     max_bytes: int = 8 * 1024 * 1024,

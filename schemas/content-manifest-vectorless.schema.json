@@ -272,7 +272,7 @@
               "type": "null"
             }
           ],
-          "description": "Present: the writer serves `POST /v1/namespaces/{namespace}/documents`,\nand a namespace created from this file or through that route takes its\ndocuments only from the API (no `[[sources]]`). The keys are the\ndefaults of a new namespace; an existing one keeps its own."
+          "description": "Enables `POST /v1/namespaces/{namespace}/documents` for the `_api` source.\nConnector sources can share the namespace. New namespaces use these\ndefaults and existing ones keep their own settings."
         }
       },
       "required": [

@@ -478,7 +478,7 @@ export interface WriteRequest {
    */
   settings?: Record<string, unknown> | null;
   /** Rows that replace the documents with their ids. */
-  upserts?: WriteRow[];
+  upserts?: UpsertRow[];
   /** IDs to delete. */
   deletes?: string[];
   /** Rows that write some attributes of a document that exists. */
@@ -500,7 +500,28 @@ export interface WriteRequest {
   patch_where?: PatchWhere | null;
 }
 
-/** One row of `upserts` or `patches`. */
+/** An upsert replaces the document. Omitted or null metadata resets to its defaults. */
+export interface UpsertRow {
+  /** The row's key in the namespace. */
+  id: string;
+  /** `usr:<id>` or `grp:<id>`; an open namespace refuses them (`readers_not_enforced`). */
+  readers?: string[];
+  /** The vector of the row's text, of the namespace's dimension. */
+  vector?: number[] | null;
+  /** Exact URI for fetch, 1–4096 bytes. Defaults to `id`. */
+  source_uri?: string | null;
+  /** Kind of document, 1–512 bytes. Defaults to `api`. */
+  source_type?: string | null;
+  /** Document author, 1–1024 bytes. */
+  author?: string | null;
+  /** Project the document belongs to, 1–1024 bytes. */
+  project?: string | null;
+  /** Source update time as an RFC 3339 timestamp. */
+  updated_at?: string | null;
+  [key: string]: unknown;
+}
+
+/** Fields common to upserts and patches. Patches cannot set document metadata. */
 export interface WriteRow {
   /** The row's key in the namespace. */
   id: string;
@@ -647,10 +668,9 @@ export interface NamespaceSettings {
    */
   vectors?: Record<string, VectorAttribute>;
   /**
-   * Present: the writer serves `POST /v1/namespaces/{namespace}/documents`,
-   * and a namespace created from this file or through that route takes its
-   * documents only from the API (no `[[sources]]`). The keys are the
-   * defaults of a new namespace; an existing one keeps its own.
+   * Enables `POST /v1/namespaces/{namespace}/documents` for the `_api` source.
+   * Connector sources can share the namespace. New namespaces use these
+   * defaults and existing ones keep their own settings.
    */
   write_api?: WriteApiSettings | null;
 }

@@ -668,7 +668,7 @@ struct Admitted {
 mod tests {
     use super::schema::columns_unchanged;
     use super::*;
-    use fyrr_core::http_api::{PatchWhere, WriteRequest, WriteRow};
+    use fyrr_core::http_api::{PatchWhere, UpsertRow, WriteRequest, WriteRow};
 
     /// A waiting request reserves nothing until it fits. A stream can
     /// grow to the limit ahead of it, but never into another body's space.
@@ -1404,7 +1404,14 @@ mod tests {
         let request = WriteRequest {
             idempotency_key: Some("example".into()),
             settings: Some(Map::from_iter([("attributes".into(), json!({}))])),
-            upserts: vec![row("a")],
+            upserts: vec![UpsertRow {
+                row: row("a"),
+                source_uri: Some("https://example.test/guide".into()),
+                source_type: Some("guide".into()),
+                author: Some("A".into()),
+                project: Some("P".into()),
+                updated_at: Some(chrono::DateTime::UNIX_EPOCH),
+            }],
             deletes: vec!["b".into()],
             patches: vec![row("c")],
             conditions: BTreeMap::from([("a".into(), filter.clone().into())]),

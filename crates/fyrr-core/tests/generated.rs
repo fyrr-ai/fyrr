@@ -267,6 +267,22 @@ fn every_request_body_of_the_http_api_names_all_of_its_members() {
             assert_eq!(serde_json::from_value::<WriteRequest>(body).is_ok(), valid);
         }
     }
+    for (metadata, valid) in [
+        (
+            json!({"source_uri":null,"source_type":"page","author":"A","project":"P",
+            "updated_at":"2026-09-23T12:00:00Z"}),
+            true,
+        ),
+        (json!({"source_uri":1}), false),
+        (json!({"updated_at":true}), false),
+    ] {
+        let mut row = metadata;
+        row["id"] = json!("a");
+        row["text"] = json!("page");
+        let body = json!({"upserts":[row]});
+        assert_eq!(write.is_valid(&body), valid, "{body}");
+        assert_eq!(serde_json::from_value::<WriteRequest>(body).is_ok(), valid);
+    }
     let row = jsonschema::validator_for(&spec["components"]["schemas"]["WriteRow"]).unwrap();
     for (value, valid) in [
         (serde_json::json!({"id":"a"}), true),

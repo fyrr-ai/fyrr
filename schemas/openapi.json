@@ -2011,7 +2011,7 @@
           "upserts": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/WriteRow"
+              "$ref": "#/components/schemas/UpsertRow"
             },
             "description": "Rows that replace the documents with their ids."
           },
@@ -2061,6 +2061,74 @@
         },
         "description": "The body of `POST /v1/namespaces/{namespace}/documents`."
       },
+      "UpsertRow": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The row's key in the namespace."
+          },
+          "readers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "`usr:<id>` or `grp:<id>`; an open namespace refuses them (`readers_not_enforced`)."
+          },
+          "vector": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "number",
+              "format": "float"
+            },
+            "description": "The vector of the row's text, of the namespace's dimension."
+          },
+          "source_uri": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Exact URI for fetch, 1–4096 bytes. Defaults to `id`."
+          },
+          "source_type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Kind of document, 1–512 bytes. Defaults to `api`."
+          },
+          "author": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Document author, 1–1024 bytes."
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Project the document belongs to, 1–1024 bytes."
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Source update time as an RFC 3339 timestamp."
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": true,
+        "description": "An upsert replaces the document. Omitted or null metadata resets to its defaults."
+      },
       "WriteRow": {
         "type": "object",
         "properties": {
@@ -2091,7 +2159,7 @@
           "id"
         ],
         "additionalProperties": true,
-        "description": "One row of `upserts` or `patches`."
+        "description": "Fields common to upserts and patches. Patches cannot set document metadata."
       },
       "PatchWhere": {
         "type": "object",
@@ -2453,7 +2521,7 @@
                 "type": "null"
               }
             ],
-            "description": "Present: the writer serves `POST /v1/namespaces/{namespace}/documents`,\nand a namespace created from this file or through that route takes its\ndocuments only from the API (no `[[sources]]`). The keys are the\ndefaults of a new namespace; an existing one keeps its own."
+            "description": "Enables `POST /v1/namespaces/{namespace}/documents` for the `_api` source.\nConnector sources can share the namespace. New namespaces use these\ndefaults and existing ones keep their own settings."
           }
         },
         "required": [
