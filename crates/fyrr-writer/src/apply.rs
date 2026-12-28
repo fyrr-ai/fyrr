@@ -16,6 +16,13 @@ pub(crate) const FIRST_RECORD: &str =
 /// Content with this permission revision requires a grant for the same source revision.
 pub(crate) const REQUIRE_PROOF: &str = "fyrr:require-proof:v1";
 
+/// A first publication with API writes uses the same apply and verification
+/// paths as a later one, even when its first group contains only connectors.
+pub(crate) fn api_content(envelope: &PreparedEnvelope) -> bool {
+    envelope.source_id == fyrr_core::connector::API_SOURCE_ID
+        && matches!(envelope.payload, EnvelopePayload::Content(_))
+}
+
 /// What the content of a publication wrote.
 #[derive(Debug, Default)]
 pub(crate) struct Written {

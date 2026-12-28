@@ -272,14 +272,14 @@ impl WriterEmbedding {
         let storage_uri = config.storage.uri.clone();
         let storage_endpoint = config.storage.endpoint.clone();
         let namespace = config.namespace.name.clone();
-        let source = source.to_owned();
+        let cache_source = source.to_owned();
         let (root, cap, local) = tokio::task::spawn_blocking(move || -> Result<_> {
             let (root, cap) = scope_for(
                 &embedding,
                 &storage_uri,
                 storage_endpoint.as_deref(),
                 &namespace,
-                &source,
+                &cache_source,
             )?;
             let local = LocalCache::open(root.clone())?;
             Ok((root, cap, local))
@@ -291,6 +291,7 @@ impl WriterEmbedding {
             .insert(root.clone(), Arc::new(std::sync::Mutex::new(local)));
         Ok(Self::with(
             config,
+            source,
             ScopeState::Resolved { root, cap },
             Arc::new(tokio::sync::Mutex::new(kept)),
         ))
@@ -314,7 +315,7 @@ impl WriterEmbedding {
             namespace: config.namespace.name.clone(),
             source: source.to_owned(),
         };
-        let mut opened = Self::with(config, scope, cell);
+        let mut opened = Self::with(config, source, scope, cell);
         opened.spent = Some(spent);
         Ok(opened)
     }
@@ -324,12 +325,12 @@ impl WriterEmbedding {
         self.turn = None;
     }
 
-    fn with(config: &Config, scope: ScopeState, shared: SharedEmbedding) -> Self {
+    fn with(config: &Config, source: &str, scope: ScopeState, shared: SharedEmbedding) -> Self {
         Self {
             config: config.embedding.clone(),
             element: config.namespace.settings.dense_element,
             metric: config.namespace.settings.dense_metric,
-            quarantine: config.namespace.settings.write_api.is_none(),
+            quarantine: source != fyrr_core::connector::API_SOURCE_ID,
             spent: None,
             scope,
             shared,
@@ -1748,6 +1749,39 @@ mod tests {
             requests + 5,
             "the batches that succeeded were cached"
         );
+    }
+
+    #[tokio::test]
+    async fn only_connector_sources_quarantine_refused_embeddings() {
+        let scratch = Scratch::new();
+        // Refuse the single character, but answer both recovery probes.
+        let (endpoint, _) = provider(
+            |_| 200,
+            |arrival, _| {
+                Answer::After(
+                    std::time::Duration::ZERO,
+                    if arrival.is_multiple_of(3) { 413 } else { 200 },
+                )
+            },
+        )
+        .await;
+        let mut config = provider_config(&scratch, &endpoint);
+        let mut api = WriterEmbedding::open_shared(
+            &config,
+            fyrr_core::connector::API_SOURCE_ID,
+            Arc::default(),
+            Arc::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            api.embed(&["1"]).await,
+            Err(WriterError::EmbeddingTextRefused)
+        );
+
+        config.namespace.settings.write_api = Some(serde_json::from_str("{}").unwrap());
+        let mut connector = WriterEmbedding::open(&config, "docs").await.unwrap();
+        assert_eq!(connector.embed(&["1"]).await.unwrap(), [Vec::<f32>::new()]);
+        assert!(connector.has_cached_refusal(&["1"]).await.unwrap());
     }
 
     #[tokio::test]

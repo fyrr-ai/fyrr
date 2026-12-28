@@ -802,6 +802,9 @@ async fn with_filter_writes<'a>(
     let Some(writes) = &payload.filter_writes else {
         return Ok(Ok(std::borrow::Cow::Borrowed(&payload.documents)));
     };
+    if envelope.source_id != fyrr_core::connector::API_SOURCE_ID {
+        return Ok(Err(WriterError::EnvelopeInvalid));
+    }
     // A change of the envelope whose condition is not met writes nothing, and
     // leaves the filters to write on their own. One that is met needs no test
     // again.
@@ -1761,6 +1764,34 @@ mod tests {
         );
         let allowed = matching(&config, &dataset, &below(BOUND)).await.unwrap();
         assert_eq!(allowed.unwrap().len(), BOUND);
+
+        // A connector cannot use an API filter to select its roots.
+        let mut envelope = crate::commit::direct::tests::envelope(&config);
+        envelope.source_id = "docs".into();
+        let EnvelopePayload::Content(payload) = &mut envelope.payload else {
+            unreachable!()
+        };
+        payload.documents.clear();
+        payload.filter_writes = Some(Box::new(FilterWrites {
+            source_revision: "rev".into(),
+            revision_order: 1,
+            delete: Some(below(1)),
+            patch: None,
+        }));
+        let EnvelopePayload::Content(payload) = &envelope.payload else {
+            unreachable!()
+        };
+        let expanded = with_filter_writes(
+            &config,
+            &dataset,
+            &envelope,
+            payload,
+            &mut Written::default(),
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(expanded, Err(WriterError::EnvelopeInvalid));
         std::fs::remove_dir_all(storage).ok();
     }
 

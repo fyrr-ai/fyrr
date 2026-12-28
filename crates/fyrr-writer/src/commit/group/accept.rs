@@ -196,7 +196,7 @@ pub(super) async fn verify_content(
 ) -> Result<Option<crate::apply::Verified>> {
     let mut verification = Ok(crate::apply::Verified::default());
     // A first publication of the API is applied like a later one.
-    let bulk = head.content.is_none() && config.namespace.settings.write_api.is_none();
+    let bulk = head.content.is_none() && !envelopes.iter().any(crate::apply::api_content);
     if bulk {
         for envelope in envelopes {
             if matches!(envelope.payload, EnvelopePayload::Content(_)) {

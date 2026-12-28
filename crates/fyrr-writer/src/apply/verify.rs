@@ -99,6 +99,8 @@ pub(crate) async fn verify_publication(
     written: &Written,
 ) -> Result<Verified> {
     let mut verified = Verified::default();
+    // An omission proof must cover all live rows in this publication.
+    let check_metadata = envelopes.iter().any(super::api_content);
     // What the envelopes say of each root, by source: its rows are read once, however
     // many of them name it, and in one scan with those of a document of every other
     // envelope of a group.
@@ -155,7 +157,7 @@ pub(crate) async fn verify_publication(
                 let sources = strings(&batch, "source_id")?;
                 let texts = strings(&batch, "searchable_text")?;
                 let revisions = strings(&batch, "source_revision")?;
-                let metadata = if config.namespace.settings.write_api.is_some() {
+                let metadata = if check_metadata {
                     let column = |name| {
                         batch
                             .column_by_name(name)

@@ -160,20 +160,22 @@ impl<'a> ContentWork<'a> {
                 content_envelopes.to_vec()
             };
         let groups = super::accept::content_groups(&verified_content);
-        let mut created = false;
+        let created = self.dataset.is_none()
+            && verified_content
+                .iter()
+                .copied()
+                .any(crate::apply::api_content);
+        if created {
+            // API requests need an empty table for conditions and typed columns
+            // before any group is applied.
+            self.overwrite(Vec::new()).await?;
+        }
         for group in groups {
             if group.is_empty() {
                 continue;
             }
-            if self.dataset.is_none() && config.namespace.settings.write_api.is_some() {
-                // Rows of the API reach their typed columns through the commit
-                // path of any later publication: start from the empty table.
-                self.overwrite(Vec::new()).await?;
-                created = true;
-            }
             if self.dataset.is_some() {
-                let api = config.namespace.settings.write_api.is_some();
-                for step in api_steps(&group, api) {
+                for step in api_steps(&group) {
                     self.apply_step(step, &mut verified_fragments, sequence, rejected)
                         .await?;
                 }
@@ -242,13 +244,11 @@ impl<'a> ContentWork<'a> {
         let mut fragments = Vec::new();
         // Lance keys the live store by its wrapper and resolved options.
         // Ambient credentials are absent from that key.
-        let session = (config.namespace.settings.write_api.is_some()
-            && config.storage.access_key_id.is_some()
+        let share_session = config.storage.access_key_id.is_some()
             && matches!(
                 config.storage.backend(),
                 Some(fyrr_core::config::StorageBackend::S3 { .. })
-            ))
-        .then(|| ds.session());
+            );
         for run in crate::apply::StepState::runs(step) {
             lease.head().await?;
             let mut state = crate::apply::StepState::read(config, ds, run).await?;
@@ -284,7 +284,9 @@ impl<'a> ContentWork<'a> {
                     .entry(&envelope.source_id)
                     .or_default()
                     .extend(changed);
-                fragments.extend(crate::apply::write_rows(config, rows, session.clone()).await?);
+                let session =
+                    (share_session && crate::apply::api_content(envelope)).then(|| ds.session());
+                fragments.extend(crate::apply::write_rows(config, rows, session).await?);
             }
         }
         roots.retain(|_, roots| !roots.is_empty());
@@ -477,14 +479,13 @@ impl<'a> ContentWork<'a> {
 /// A patch or condition by ID reads only its own roots, so it can share
 /// the step. A filter may observe or change any other root. Give it its
 /// own step between the writes it must see and those that must see it.
-fn api_steps<'a>(group: &'a [&'a PreparedEnvelope], api: bool) -> Vec<&'a [&'a PreparedEnvelope]> {
-    if !api {
-        return vec![group];
-    }
+fn api_steps<'a>(group: &'a [&'a PreparedEnvelope]) -> Vec<&'a [&'a PreparedEnvelope]> {
     let mut steps = Vec::new();
     let mut start = 0;
     for (at, envelope) in group.iter().enumerate() {
-        if matches!(&envelope.payload, EnvelopePayload::Content(p) if p.filter_writes.is_none()) {
+        if envelope.source_id != fyrr_core::connector::API_SOURCE_ID
+            || !matches!(&envelope.payload, EnvelopePayload::Content(p) if p.filter_writes.is_some())
+        {
             continue;
         }
         if start < at {
@@ -532,7 +533,7 @@ mod tests {
     #[test]
     fn only_filters_need_their_own_step_in_a_disjoint_api_group() {
         let plain = content(|_| {});
-        let condition = content(|payload| {
+        let mut condition = content(|payload| {
             payload.documents[0].condition = Some(
                 serde_json::from_value(
                     serde_json::json!({"field": "root_id", "op": "eq", "value": "x"}),
@@ -543,7 +544,7 @@ mod tests {
         let prior = content(|payload| {
             payload.documents[0].expected_prior_revision = Some("r1".into());
         });
-        let filter = content(|payload| {
+        let mut filter = content(|payload| {
             payload.filter_writes = Some(Box::new(fyrr_core::envelope::FilterWrites {
                 source_revision: "r2".into(),
                 revision_order: 2,
@@ -556,16 +557,17 @@ mod tests {
                 patch: None,
             }));
         });
+        condition.source_id = fyrr_core::connector::API_SOURCE_ID.into();
+        let connector_filter = filter.clone();
+        filter.source_id = fyrr_core::connector::API_SOURCE_ID.into();
         let group = [&plain, &condition, &prior, &filter, &condition, &plain];
-        let lengths = |api| {
-            api_steps(&group, api)
-                .iter()
-                .map(|step| step.len())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(lengths(true), [3, 1, 2]);
-        assert_eq!(lengths(false), [6]);
-        assert_eq!(api_steps(&[&condition], true).len(), 1);
+        let lengths = api_steps(&group)
+            .iter()
+            .map(|step| step.len())
+            .collect::<Vec<_>>();
+        assert_eq!(lengths, [3, 1, 2]);
+        assert_eq!(api_steps(&[&condition]).len(), 1);
+        assert_eq!(api_steps(&[&plain, &connector_filter, &prior]).len(), 1);
     }
 
     /// Under either manifest naming scheme, the version after an opened one
