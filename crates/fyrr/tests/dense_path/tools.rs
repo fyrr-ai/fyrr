@@ -13,6 +13,7 @@ fn writer_terminal(config: &Path, args: &[&str]) -> Vec<String> {
             "-c",
             "import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))",
         ])
+        .env("FYRR_TEST_CONFLUENCE", "synthetic")
         .arg(common::binary())
         .arg("--config")
         .arg(config)
@@ -3014,7 +3015,7 @@ Path(sys.argv[2]).write_bytes(pdf())
         "[sources.scope]",
         "[sources.scope]\ninclude_documents = true",
     );
-    std::fs::write(&config, text).unwrap();
+    std::fs::write(&config, &text).unwrap();
     success(&config, &["writer", "namespace", "create"]);
 
     let terminal = |args: &[&str]| writer_terminal(&config, args);
@@ -3077,6 +3078,35 @@ Path(sys.argv[2]).write_bytes(pdf())
         assert!(!forced[0].contains(marker));
         assert!(!published.to_string().contains(marker));
         assert!(!table.contains(marker));
+    }
+    let wiki = synthetic::Server::start("test_confluence.py");
+    let source = format!(
+        "{text}\n[[sources]]\nid='wiki'\ntype='confluence'\n{}\n\
+         settings.api_endpoint='{}'\nsettings.site_url='https://example.atlassian.net'\n\
+         settings.cloud_id='11111111-1111-4111-8111-111111111111'\n\
+         settings.api_token={{env='FYRR_TEST_CONFLUENCE'}}\n\
+         scope.spaces=[42]\nscope.include_attachments=true",
+        synthetic::FIXED,
+        wiki.endpoint
+    );
+    std::fs::write(&config, source).unwrap();
+    assert_eq!(
+        terminal(&["sync", "wiki", "--kind", "content"]),
+        ["wiki: 1 new or updated, 1 without text, 1 too large, 1 unsupported type, 0 quarantined."]
+    );
+    let [line] = &terminal(&["sync", "wiki", "--kind", "content", "--json"])[..] else {
+        panic!("one JSON report expected")
+    };
+    let report: Value = serde_json::from_str(line).unwrap();
+    let published = status();
+    let table = terminal(&["status", "--sources"]).join("\n");
+    for key in ["without_text", "too_large", "unsupported_type"] {
+        assert_eq!(report["stats"][key], 1);
+        assert_eq!(published["sources"]["wiki"][key], 1);
+        assert!(
+            table.contains(&format!("wiki content: 1 {}", key.replace('_', " "))),
+            "{table}"
+        );
     }
 }
 

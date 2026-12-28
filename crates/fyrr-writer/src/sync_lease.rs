@@ -517,6 +517,8 @@ pub fn initial_cursor(config: &Config, source: &str, kind: SyncKind) -> CursorSt
         pre_index: None,
         pre_index_in_progress: None,
         without_text: None,
+        too_large: None,
+        unsupported_type: None,
         completed_generation: 0,
     }
 }

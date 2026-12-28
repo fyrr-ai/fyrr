@@ -11,12 +11,14 @@ from datetime import datetime
 from urllib.parse import parse_qs, unquote
 
 from .. import _http
+from .._files import require_documents
 from .._filters import attributes, name
-from .._snapshot import Document, Grant, SyncedSnapshot
+from .._snapshot import MAX_ENTRIES, Document, File, Grant, SyncedSnapshot
 from .._snapshot_http import _Client, client
 from ..arrow import Location, Section, Upsert
 from ..jira import adf
 from ..jira.members import account_id, actor_id, user_id
+from .attachments import attachment
 from .config import Scope, Settings
 
 _PARAMS = {"status": "current", "body-format": "atlas_doc_format", "limit": "25"}
@@ -74,6 +76,8 @@ def _cursor(links, headers, path) -> str | None:
 
 def _results(api, settings, path, *, children=False):
     params = _PARAMS.copy()
+    if path.endswith("/attachments"):
+        del params["body-format"]
     if children:
         # The children endpoint does not accept a status filter.
         del params["status"]
@@ -198,6 +202,7 @@ def _comments(api, settings, page_id, uri):
 
 @dataclass(frozen=True)
 class _Page(Document):
+    space_name: str | None
     api: _Client | None
     settings: Settings
 
@@ -225,7 +230,7 @@ class _Page(Document):
         return replace(change, sections=sections, source_revision=revision.hexdigest())
 
 
-def _document(page, settings, space, api, space_name, sync) -> Document:
+def _document(page, settings, space, api, space_name, sync) -> _Page:
     if page.get("spaceId") != str(space) or page.get("status") != "current":
         raise ValueError("confluence_page_out_of_scope")
     try:
@@ -254,6 +259,7 @@ def _document(page, settings, space, api, space_name, sync) -> Document:
         text,
         api=api,
         settings=settings,
+        space_name=space_name,
         project=str(space),
         author=name(page, "authorId"),
         author_account=actor_id(settings.cloud_id, page.get("authorId")) if sync else None,
@@ -277,14 +283,25 @@ class Confluence(SyncedSnapshot[Settings, Scope]):
             settings.api_endpoint, {"Authorization": f"Bearer {settings.api_token.reveal()}"}
         )
 
-    def documents(self) -> Iterator[Document]:
+    _reconcile_revisions = True
+
+    def _confirm_roots(self, known, missing):
+        # A deletion only needs a second read of the missing roots.
+        candidates = {root: "" if self.context.full else known[root] for root in missing}
+        return self._walk(lambda: candidates, indexed_only=True)
+
+    def documents(self) -> Iterator[Document | File]:
+        self._parents: dict[str, str] = {}
+        if self.context.scope.include_attachments:
+            require_documents()
+        limit = min(_http.MAX_RESPONSE, self.context.limits.document_max_bytes)
         settings = self.context.settings
         with self._client() as api:
             names = {s.id: s.name for s in self.context.scope.space_names}
             for space in self.context.scope.spaces:
                 path = f"/wiki/api/v2/spaces/{space}/pages"
                 for page in _results(api, settings, path):
-                    yield _document(
+                    parent = _document(
                         page,
                         settings,
                         space,
@@ -292,6 +309,27 @@ class Confluence(SyncedSnapshot[Settings, Scope]):
                         names.get(space),
                         self.context.permissions == "sync",
                     )
+                    yield parent
+                    if not self.context.scope.include_attachments:
+                        continue
+                    files = f"/wiki/api/v2/pages/{page['id']}/attachments"
+                    for row in _results(api, settings, files):
+                        doc = attachment(api, parent, row)
+                        if doc is None:
+                            continue
+                        if doc.root_id in self._parents or len(self._parents) >= MAX_ENTRIES:
+                            raise ValueError("invalid_snapshot")
+                        self._parents[doc.root_id] = parent.root_id
+                        if doc.size is not None and doc.size <= limit:
+                            yield doc
+                        elif self._listing_blanks is not None:
+                            # Include skipped IDs only in the count of items found.
+                            self._listing_blanks.add(doc.root_id)
+                        elif self._first_walk is None:
+                            if doc.size is None:
+                                self._unsupported_type += 1
+                            else:
+                                self._too_large += 1
 
     def access(self) -> dict[str, Grant]:
         settings = self.context.settings
@@ -304,11 +342,12 @@ class Confluence(SyncedSnapshot[Settings, Scope]):
             for root, revision in self._access_revisions().items()
             if self._known.get(root) == revision
         }
-        if len(eligible) * len(accounts) > _http.MAX_PAGES:
+        pages = [root for root in eligible if root not in self._parents]
+        if len(pages) * len(accounts) > _http.MAX_PAGES:
             raise PermissionCheckLimit("confluence_permission_limit")
         result = {}
         with self._client() as api:
-            for root, revision in eligible.items():
+            for root in pages:
                 page = root.rsplit(":", 1)[1]
                 path = f"/ex/confluence/{settings.cloud_id}/wiki/rest/api/content/{page}"
                 readers = []
@@ -331,5 +370,8 @@ class Confluence(SyncedSnapshot[Settings, Scope]):
                         raise ValueError("confluence_permission_invalid")
                     if check["hasPermission"]:
                         readers.append("usr:" + user_id(settings.cloud_id, account))
-                result[root] = Grant(revision, tuple(readers))
+                result[root] = Grant(eligible[root], tuple(readers))
+        for root, parent in self._parents.items():
+            if root in eligible and parent in result:
+                result[root] = Grant(eligible[root], result[parent].readers)
         return result

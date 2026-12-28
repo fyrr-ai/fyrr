@@ -770,8 +770,14 @@ fn status_table(report: &serde_json::Value) -> String {
                     let _ = writeln!(table, "    {next}");
                 }
             }
-            if let Some(count) = row["without_text"].as_u64() {
-                let _ = writeln!(table, "  {id} content: {count} without text");
+            for reason in ["without_text", "too_large", "unsupported_type"] {
+                if let Some(count) = row[reason].as_u64() {
+                    let _ = writeln!(
+                        table,
+                        "  {id} content: {count} {}",
+                        reason.replace('_', " ")
+                    );
+                }
             }
             if let Some(skipped) = projects(row) {
                 let _ = writeln!(table, "  {id} content: {skipped}");

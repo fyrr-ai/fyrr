@@ -328,6 +328,8 @@ impl Preparation<'_> {
         state.updated_at = fyrr_core::clock::now();
         if kind == SyncKind::Content {
             state.without_text = stats.without_text;
+            state.too_large = stats.too_large;
+            state.unsupported_type = stats.unsupported_type;
             state.pre_index = fingerprint;
             state.pre_index_in_progress = None;
             if state.pre_index.is_none() {

@@ -126,6 +126,8 @@ pub(super) async fn drive_provider<E: Copy>(
     }
     if request.kind == SyncKind::Content {
         checker.stats.without_text = run.without_text;
+        checker.stats.too_large = run.too_large;
+        checker.stats.unsupported_type = run.unsupported_type;
     } else if request.kind == SyncKind::Reconcile
         && let Some(count) = run.without_text
         && let Some(total) = &mut checker.stats.listing_from_start

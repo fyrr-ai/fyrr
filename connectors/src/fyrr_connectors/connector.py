@@ -216,6 +216,9 @@ class Connector(Generic[SettingsT, ScopeT]):
     def __init__(self, context: SourceContext[SettingsT, ScopeT]) -> None:
         self.context = context
 
+    _too_large = 0
+    _unsupported_type = 0
+
     def _without_text(self) -> int:
         """Files without text in this content read or omitted from its listing."""
         return 0

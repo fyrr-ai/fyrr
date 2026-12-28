@@ -339,6 +339,10 @@ positive, JSON includes `stats.without_text`. A changes-only read counts only
 files it checked. If a scan replaces a readable file, the next commit removes the
 old text. Add a text layer with OCR, then sync and commit again.
 
+[Confluence attachments](connectors/confluence.md#attachments-needs-v030)
+also report **too large** and **unsupported type** (needs v0.3.0). JSON includes
+`stats.too_large` and `stats.unsupported_type` when positive.
+
 The namespace must exist: run [`writer namespace create`](#create-freeze-and-list-namespaces)
 once before the first sync. A dry run works without it.
 
@@ -530,8 +534,8 @@ Under `sources`, look up the source ID from your configuration.
 - `documents` counts published documents once each, even with multiple sections.
   A completed read with zero documents may be empty or still waiting for a commit.
   A person's access can narrow what they find.
-- `without_text` (needs v0.3.0) gives the nonzero count from the last completed
-  content read, even before a commit. These files stay out of quarantine.
+- `without_text`, `too_large` and `unsupported_type` (needs v0.3.0) give nonzero counts
+  from the last completed content read, even before a commit. These files stay out of quarantine.
 - For a [Slack source](connectors/slack.md#the-first-sync) above 64 channels,
   `unread_channels` counts channels whose first read has yet to finish, as of the
   last saved batch (needs v0.3.0).

@@ -376,6 +376,12 @@ pub struct CursorState {
     #[schemars(skip)]
     pub without_text: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub too_large: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub unsupported_type: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<crate::publication::Lease>,
     /// The newest envelope this cursor confirmed. Only the envelopes that
     /// chain back from it, through their `previous`, are committable: the

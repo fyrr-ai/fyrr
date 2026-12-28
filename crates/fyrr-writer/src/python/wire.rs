@@ -9,7 +9,7 @@ use std::io::{self, IoSlice};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Bumped with the Python side when the frames or messages change.
-pub(super) const PROTOCOL_VERSION: u64 = 4;
+pub(super) const PROTOCOL_VERSION: u64 = 5;
 
 const HEADER_LEN: usize = 5;
 

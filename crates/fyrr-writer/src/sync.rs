@@ -273,6 +273,12 @@ impl PreparedReport {
                         if let Some(count) = stats.without_text {
                             parts.push(format!("{count} without text"));
                         }
+                        if let Some(count) = stats.too_large {
+                            parts.push(format!("{count} too large"));
+                        }
+                        if let Some(count) = stats.unsupported_type {
+                            parts.push(format!("{count} unsupported type"));
+                        }
                         if stats.quarantined == 0 {
                             parts.push("0 quarantined".to_owned());
                         } else {
@@ -974,6 +980,12 @@ fn print_report(plan: &Plan<'_>, report: &SourceReport) {
         );
         if let Some(count) = stats.without_text {
             println!("  without_text={count}");
+        }
+        if let Some(count) = stats.too_large {
+            println!("  too_large={count}");
+        }
+        if let Some(count) = stats.unsupported_type {
+            println!("  unsupported_type={count}");
         }
         if let Some(skipped) = &stats.skipped_projects {
             println!("  {skipped}");

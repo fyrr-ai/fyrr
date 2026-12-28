@@ -198,7 +198,10 @@ indexed content stays the same. Add `--only <provider>` to repeat one check.
   roles App admin and User access admin. To test footer comments, give its OAuth
   client the additional scope `read:comment:confluence` and keep a footer comment
   on the test page. Then set `scope.comments` to `true` and `expected.query` to
-  a unique word found only in that comment.
+  a unique word in that comment. To check attachments, grant the sync client
+  `read:attachment:confluence`, set `scope.include_attachments` to `true` and
+  attach a PDF containing the query to the page named by `expected.root_id`.
+  Use the same word in the comment and PDF when testing both.
 - **Jira** hands the project lead from the person in `reader_account_id` to the
   sync account and back. Nobody else may browse the project. The reader must be a
   person, because the connector grants nothing to service accounts, so the check

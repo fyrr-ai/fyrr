@@ -110,6 +110,10 @@ pub(crate) struct KindStats {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub without_text: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub too_large: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported_type: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding_text_refused: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped_projects: Option<SkippedProjects>,

@@ -2,8 +2,9 @@
 
 > **In short**
 >
-> - **Reads** current pages, nested pages and optionally [footer comments](#footer-comments-needs-v030).
-> - **Leaves out** inline comments, attachments, media, blog posts and old versions.
+> - **Reads** current pages and nested pages. You can include
+>   [footer comments](#footer-comments-needs-v030) and [attachments](#attachments-needs-v030).
+> - **Leaves out** inline comments, embedded media, blog posts and old versions.
 > - **Needs** the API token of a service account.
 > - **Rights with `sync`** come from Confluence, for
 >   [the accounts you list](#synchronized-access).
@@ -93,6 +94,33 @@ default 10-minute limit, raise [`--timeout`](../cli.md#sync-sources) on `writer 
 or `writer serve`. If listing pages and reading discussions together exceed 10,000
 requests per pass, split the spaces into smaller sources. The document size limit
 applies to the whole page including its discussion.
+
+## Attachments (needs v0.3.0)
+
+To search files attached to pages, set `include_attachments = true` under
+`[sources.scope]`, give the token `read:attachment:confluence` and install the
+`documents` extra of `fyrr-connectors`. The default is `false` and makes no
+attachment requests.
+
+Each file is a separate `confluence-attachment` document. A hit names the page
+and file and links to the page. Its `project` is the space name, falling back
+to the space key or ID. The file has the page's readers. With `sync`, both
+access passes check the listed file version and reuse the page's permission
+check for each account. A changed or missing version loses its grant.
+
+Each pass [lists attachments](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-attachment/)
+in groups of 25 per page, even on unchanged pages. An incremental content read
+skips downloads for matching indexed versions. Each new or changed file takes
+one [download request](https://developer.atlassian.com/cloud/confluence/rest/v1/api-group-content---attachments/)
+and usually one redirect. A second pass confirms deletions. Files without
+text have no indexed version, so fyrr can download them again. A full read
+downloads all eligible files.
+
+fyrr reads UTF-8 text, Markdown, CSV, HTML, PDF, DOCX, XLSX and PPTX.
+`writer sync` and [`writer status --sources`](../cli.md#status) count files over
+`writer.document_max_bytes` or 16 MiB as `too_large`, unknown formats as
+`unsupported_type` and blank files or scans without a text layer as
+`without_text`. A commit removes any previously indexed text for these files.
 
 ## Synchronized access
 
