@@ -73,7 +73,9 @@ def _references(values, origins=()):
                 elif attrs.get("id"):
                     key = str(attrs["id"])
                     (ids if key.isdecimal() else media).add(key)
-                if not origins or not (attrs.get("attachmentId") or attrs.get("id")):
+                if not origins or not (
+                    attrs.get("attachmentId") or attrs.get("id") or attrs.get("url")
+                ):
                     stack.extend([attrs.get("alt"), attrs.get("fileName"), attrs.get("filename")])
             for key in ("href", "url"):
                 if isinstance(url := attrs.get(key), str):
@@ -140,7 +142,7 @@ def _hidden(connector, fields, comments, rows):
     origins = (connector.identity.site.casefold() + "/", connector.client.origin.casefold() + "/")
     shown, open_media, visible = _references(public, origins)
     # Match each span once so "Q3 report.txt" cannot also name "report.txt".
-    names = Counter(_normalized(row["filename"]) for row in rows)
+    names = Counter(_normalized(row["filename"].strip()) for row in rows)
     ordered = sorted(names, key=len, reverse=True)
     restricted = "|".join(
         (r"(?<![a-z])" if "a" <= name[0] <= "z" else "") + re.escape(name) for name in ordered
@@ -155,7 +157,7 @@ def _hidden(connector, fields, comments, rows):
         if name
     }
     for row in rows:
-        identity, name = str(row["id"]), _normalized(row["filename"])
+        identity, name = str(row["id"]), _normalized(row["filename"].strip())
         content = _normalized(unquote(row.get("content", "")))
         url_pattern = re.escape(content) + r"(?![\w-])"
         if name in secret_names or (content and re.search(url_pattern, secret)):

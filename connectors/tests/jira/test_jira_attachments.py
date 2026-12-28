@@ -160,6 +160,8 @@ def test_jira_files_only_in_restricted_comments(jira, jira_index):
         ("my  plan.txt", "my plan.txt"),
         ("my plan.txt", "my \u00a0plan.txt"),
         ("my plan.txt", "my\tplan.txt"),
+        (" report.txt", "report.txt"),
+        ("\u00a0report.txt", "report.txt"),
         ("plan.txt", "№plan.txt"),
         ("secret.txt", "_secret.txt_"),
         ("secret.txt", "-secret.txt-"),
@@ -237,6 +239,8 @@ def test_jira_restricted_file_references(jira, jira_index, name, reference):
         ("Q3 report.txt", "report.txt", "node", "report.txt"),
         ("Q3 report.txt", "report.txt", "media-link", "report.txt"),
         ("Q3 report.txt", "report.txt", "media", "report.txt"),
+        ("Q3 report.txt", "report.txt", "external-jira", "report.txt"),
+        ("Q3 report.txt", "report.txt", "external-media", "report.txt"),
     ],
 )
 def test_jira_distinguishes_similar_attachment_names(
@@ -255,10 +259,10 @@ def test_jira_distinguishes_similar_attachment_names(
         fields["description"] = adf(visible)
     elif public:
         body = jira.comment(101, 201, label or visible)["body"]
+        href = "/rest/api/3/attachment/content/17"
+        if public in ("media-link", "external-media"):
+            href = f"https://api.media.atlassian.com/file/{media}/binary"
         if public in ("link", "node", "media-link"):
-            href = "/rest/api/3/attachment/content/17"
-            if public == "media-link":
-                href = f"https://api.media.atlassian.com/file/{media}/binary"
             link = {"type": "link", "attrs": {"href": href}}
             children = body["content"][0]["content"]
             if public == "node":
@@ -267,6 +271,9 @@ def test_jira_distinguishes_similar_attachment_names(
                 children[0]["marks"] = [link]
         elif public == "media":
             body["content"] = [{"type": "media", "attrs": {"id": media, "alt": label}}]
+        elif public in ("external-jira", "external-media"):
+            attrs = {"type": "external", "url": href, "alt": label}
+            body["content"] = [{"type": "media", "attrs": attrs}]
         elif public == "card":
             url = jira.site + "/secure/attachment/17/" + visible
             body["content"] = [{"type": "inlineCard", "attrs": {"url": url}}]
