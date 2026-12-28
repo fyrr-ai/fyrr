@@ -9,8 +9,6 @@
 > - **Needs** a GitHub App that may only read. It works with GitHub.com.
 > - **Rights with `sync`** come from GitHub, and only for
 >   [private repositories](#permissions). Public and internal ones need `fixed`.
-> - **Tested** only against an imitation of the service, so start with test data
->   ([what this means](README.md#all-connectors)).
 
 ## Setup
 

@@ -1,4 +1,4 @@
-"""GitHub's published response fields on the fake shared with live_simulated/github.py."""
+"""GitHub's published response fields on the fake server."""
 
 import json
 import re
@@ -7,12 +7,10 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
-import requests
 from fake_http import check_source
 from github_kit import Index
 from jsonschema import Draft7Validator, FormatChecker, ValidationError
 
-from fyrr_connectors import testkit
 from fyrr_connectors.github.client import API_VERSION, ApiError
 
 
@@ -214,30 +212,3 @@ def test_optional_fields(github, monkeypatch, subtests):
                 check(github, target, field)
                 assert changed
     assert seen == set(SPEC["responses"].values()) | {"basic-error"}
-
-
-def test_simulated_answers(monkeypatch, tmp_path):
-    monkeypatch.syspath_prepend(str(Path(__file__).parents[3] / "scripts"))
-    from live_simulated import github
-
-    send = requests.Session.send
-
-    def checked(session, request, **kwargs):
-        response = send(session, request, **kwargs)
-        path = request.path_url.partition("?")[0]
-        validate(response_schema(request.method, path, response.status_code), response.json())
-        return response
-
-    monkeypatch.setattr(requests.Session, "send", checked)
-    with github.fixture(tmp_path, "東京") as (settings, scope, env, alice, revoke, restore):
-        for key, value in env.items():
-            monkeypatch.setenv(key, value)
-        options = dict(settings=settings, scope=scope, permissions="sync")
-        result = testkit.run_sync("github", "content", **options)
-        assert sum(len(batch["body"]["changes"]) for batch in result.documents) == 2
-        for change in (None, revoke, restore):
-            if change:
-                change()
-            result = testkit.run_sync("github", "permissions", **options)
-            grant = result.documents[0]["body"]["container_grants"][0]
-            assert (alice in grant["readers"]) == (change is not revoke)

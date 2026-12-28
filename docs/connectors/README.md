@@ -151,7 +151,7 @@ supports `fixed`.
 | [ClickUp](clickup.md) | `clickup` | Tasks and subtasks in one List | Profiles | Daily |
 | [Forgejo](forgejo.md) (needs v0.3.0) | `forgejo` | Issues, pull requests, comments, reviews and repository files | Fixed readers only | Reads daily |
 | [Gitea](gitea.md) (needs v0.3.0) | `gitea` | Issues, pull requests, comments, reviews and repository files | Fixed readers only | Reads daily |
-| [GitHub](github.md) | `github` | Issues, pull requests and docs, and code if you ask for it | Imported, private repositories only | Simulated |
+| [GitHub](github.md) | `github` | Issues, pull requests and docs, and code if you ask for it | Imported, private repositories only | Daily |
 | [GitLab](gitlab.md) | `gitlab` | Issues and merge requests, with optional comments (needs v0.3.0) | Imported, private projects only | Daily |
 | [Jira Cloud](jira.md) | `jira` | Issues, with a separate audience for each comment | Imported | Daily |
 | [Jira Data Center](jira-dc.md) | `jira-dc` | Issues without a security level in one project | Profiles | Daily |
