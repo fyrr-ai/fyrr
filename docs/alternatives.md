@@ -49,6 +49,9 @@ The last column lists work to budget for if you build your own index.
 
 ## Try fyrr alongside what you already use
 
+If you run Onyx, [move one source at a time](move-from-onyx.md). The guide
+lists the matching connectors and what you can bring over as JSON Lines.
+
 1. Keep your existing search running. Pick a small project with test data.
    When you [add it to a separate index](connectors/README.md#add-a-source),
    use a read-only credential and choose [synced permissions](connectors/access.md#set-it-up)

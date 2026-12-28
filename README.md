@@ -82,6 +82,7 @@ No server until everyone joins.
 
 Start with [your own notes](docs/local-cache.md), [a shared bucket](docs/deployment.md#topology),
 [a team server](docs/team-server.md) or [company login](docs/http-users.md).
+Already running Onyx? [Move one source at a time](docs/move-from-onyx.md).
 
 ## 57 connectors
 
@@ -119,7 +120,7 @@ Read it at [fyrr.dev/docs](https://fyrr.dev/docs). Agents start at
 
 | Section | Pages |
 | --- | --- |
-| Get started | [Quickstart](docs/quickstart.md) · [Connect an agent](docs/connect.md) · [Local cache with Docker Compose](docs/local-cache.md) · [How fyrr works](docs/architecture.md) · [Compare alternatives](docs/alternatives.md) |
+| Get started | [Quickstart](docs/quickstart.md) · [Connect an agent](docs/connect.md) · [Local cache with Docker Compose](docs/local-cache.md) · [How fyrr works](docs/architecture.md) · [Compare alternatives](docs/alternatives.md) · [Move from Onyx](docs/move-from-onyx.md) |
 | Guides | [Test against local storage](docs/guides/testing.md) · [Vector search](docs/guides/vector-search.md) · [Full-text search](docs/guides/full-text-search.md) · [Hybrid search with fusion](docs/guides/hybrid-search.md) · [Permissions on written documents](docs/guides/permissions.md) · [Bulk loading](docs/guides/bulk-loading.md) |
 | Run it | [Deployment](docs/deployment.md) · [Will a company of 150 people fit?](docs/sizing.md) · [A team server with Docker Compose](docs/team-server.md) · [Company sign-in with Keycloak](docs/team-login.md) · [Team chat with Open WebUI](docs/team-chat.md) · [HTTP login and users](docs/http-users.md) · [Security model](docs/security.md) · [Where data goes](docs/network.md) · [Operations](docs/operations.md) · [Retired and blocked sources](docs/blocked-sources.md) · [Backup and restore](docs/backup.md) · [Compatibility and upgrades](docs/upgrades.md) · [Query the data with DuckDB](docs/duckdb.md) · [Storage request costs](docs/storage-costs.md) · [AWS Lambda (experimental)](docs/lambda.md) · [Software factories](docs/software-factory.md) |
 | Reference | [CLI](docs/cli.md) · [Configuration](docs/configuration.md) · [Identity and access](docs/identity.md) · [Reader and writer](docs/reader-writer.md) · [Namespace settings](docs/tuning.md) · [Search performance and memory](docs/performance.md) · [MCP tools](docs/mcp-tools.md) · [HTTP JSON API](docs/http-api.md) · [Search over HTTP](docs/http-search.md) · [Write documents over HTTP](docs/http-write.md) · [API reference](docs/api-reference.md) · [Guarantees](docs/guarantees.md) · [Limits](docs/limits.md) |

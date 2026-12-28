@@ -26,6 +26,11 @@ export const navigation = [
         "alternatives.md",
         "Compare alternatives",
         "Compare permissions, sources, hosting and prices, then try the same questions in two systems."
+      ],
+      [
+        "move-from-onyx.md",
+        "Move from Onyx",
+        "Try the same questions in Onyx and fyrr, check who can read the results and move one source at a time."
       ]
     ]
   ],
