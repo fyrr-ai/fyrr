@@ -213,6 +213,127 @@ def test_shared_drive_membership_changes_without_any_file_change(
     )
 
 
+def test_drive_settings_apply_to_unchanged_files_and_moves(drive: FakeDrive, index: Index) -> None:
+    for name in ("a", "b"):
+        drive.drive(name, name, [ALICE])
+    drive.put("folder", drive="a", mime=FOLDER)
+    drive.share("folder", type="group", emailAddress="team@example.com")
+    drive.put("doc", b"Body", drive="a", parent="folder")
+    drive.share("doc", type="user", emailAddress=BOB)
+    open_file = (["grp:team@example.com", f"usr:{BOB}"], ["a"])
+    assert _state(index.permissions()[0]) == {"doc": open_file}
+
+    settings = drive.drives["a"]["restrictions"]
+    settings["driveMembersOnly"] = True
+    drive.logs["a"].append("a")
+    assert _state(index.permissions()[0]) == {"doc": ([], ["a"])}
+    drive.requests.clear()
+    assert index.permissions() == ({}, {})
+    assert not any(path.endswith(("/files", "/doc/permissions")) for path in drive.paths())
+    settings["driveMembersOnly"] = False
+    assert _state(index.permissions()[0]) == {"doc": open_file}
+
+    del drive.drives["b"]["restrictions"]
+    drive.move("doc", drive="b", parent="b")
+    assert _state(index.permissions()[0]) == {"doc": ([], ["b"])}
+    for value in (None, 0, "false"):
+        drive.drives["b"]["restrictions"] = {"domainUsersOnly": False, "driveMembersOnly": value}
+        drive.touch("doc")
+        assert _state(index.permissions()[0]) == {"doc": ([], ["b"])}
+    drive.move("doc", drive="a", parent="a")
+    assert _state(index.permissions()[0]) == {"doc": ([f"usr:{BOB}"], ["a"])}
+
+
+def test_domain_settings_use_the_drives_organization_and_directory(
+    drive: FakeDrive, index: Index
+) -> None:
+    team, external = "team@example.com", "guest@other.example"
+    drive.group(team, (BOB, "USER"))
+    drive.group("other@example.com")
+    drive.page_size = 1
+    for name in ("local", "remote"):
+        drive.drive(name, name, [ALICE, ADMIN], foreign=name == "remote")
+        drive.join(name, type="user", emailAddress=external)
+        drive.join(name, type="group", emailAddress=team)
+        drive.put(name + "-doc", b"Body", drive=name)
+        drive.share(name + "-doc", type="user", emailAddress=external)
+        drive.share(name + "-doc", type="user", emailAddress=BOB)
+        drive.share(name + "-doc", type="group", emailAddress=team)
+        drive.share(name + "-doc", type="group", emailAddress="outside@example.com")
+        for domain in ("other.example", "example.com"):
+            drive.share(name + "-doc", type="domain", domain=domain, allowFileDiscovery=True)
+        drive.drives[name]["restrictions"]["domainUsersOnly"] = True
+
+    def sync():
+        drive.requests.clear()
+        result = index.permissions(owners=[ALICE], my_drive=False)
+        assert (
+            sum(path.endswith("/drives") and user == ADMIN for user, path, _ in drive.requests) == 1
+        )
+        assert drive.paths().count("/admin/directory/v1/groups") == 2
+        assert not any(path.endswith("/members") for path in drive.paths())
+        return result
+
+    docs, grants = sync()
+    local = ["grp:domain:example.com", f"grp:{team}", f"usr:{BOB}"]
+    assert _state(docs) == {"local-doc": (local, ["local"]), "remote-doc": ([], [])}
+    assert list(grants["local"].readers) == [f"grp:{team}", f"usr:{ALICE}"]
+    assert not grants["remote"].readers
+    assert sync() == ({}, {})
+    drive.user(BOB, suspended=True)
+    del drive.groups[team]
+    drive.group("third@example.com")
+    docs, grants = sync()
+    assert _state(docs)["local-doc"] == (["grp:domain:example.com"], ["local"])
+    assert grants["local"].readers == [f"usr:{ALICE}"]
+    drive.user(BOB)
+    del drive.groups["third@example.com"]
+    drive.group(team, (BOB, "USER"))
+    assert _state(sync()[0])["local-doc"] == (local, ["local"])
+    drive.drives["local"]["restrictions"]["driveMembersOnly"] = True
+    assert _state(sync()[0])["local-doc"] == ([], ["local"])
+
+
+def test_optional_directory_reads_recover_without_a_file_edit(
+    drive: FakeDrive, index: Index
+) -> None:
+    team = "team@example.com"
+    drive.group(team, (BOB, "USER"))
+    drive.group("next@example.com")
+    drive.page_size = 1
+    for name in ("a", "b"):
+        drive.drive(name, name, [ALICE])
+        drive.drives[name]["restrictions"] = {"driveMembersOnly": False}
+        drive.put("doc-" + name, b"Body", drive=name)
+        drive.share("doc-" + name, type="group", emailAddress=team)
+    drive.put("mine", b"Body", owner=ALICE, shared_with=(BOB,))
+    first, _ = index.permissions()
+    assert first["doc-a"].readers == [f"grp:{team}"]
+    drive.unshare("mine", f"p-{BOB}")
+    for path in ("/groups", "/drives"):
+        drive.requests.clear()
+        drive.fail(
+            lambda name, params, path=path: (
+                name.endswith(path) and "pageToken" in params and drive.requests[-1][0] == ADMIN
+            ),
+            403,
+            "forbidden",
+        )
+        docs, _ = index.permissions()
+        if path == "/groups":
+            assert docs["mine"].readers == [f"usr:{ALICE}"]
+        for name in ("doc-a", "doc-b"):
+            assert not docs[name].readers
+            if path == "/drives":
+                assert not docs[name].containers
+                assert docs[name].permission_revision == UNREAD
+        assert sum(name.endswith(path) and user == ADMIN for user, name, _ in drive.requests) == 2
+        recovered, _ = index.permissions()
+        assert _state(recovered) == {
+            name: ([f"grp:{team}"], [name[-1]]) for name in ("doc-a", "doc-b")
+        }
+
+
 def test_a_changed_folder_rereads_the_files_beneath_it(drive: FakeDrive, index: Index) -> None:
     drive.put("folder", owner=ALICE, mime=FOLDER)
     drive.put("sub", owner=ALICE, mime=FOLDER, parent="folder")
@@ -243,6 +364,19 @@ def test_a_limited_access_folder_never_inherits_the_drive(drive: FakeDrive, inde
         "doc-open": ([], ["drive-eng"]),
     }
     assert list(grants["drive-eng"].readers) == [f"usr:{ALICE}", f"usr:{BOB}"]
+
+    drive.drives["drive-eng"]["restrictions"]["driveMembersOnly"] = True
+    team = "team@example.com"
+    drive.join("drive-eng", type="group", emailAddress=team)
+    drive.join("drive-eng", type="user", emailAddress=CAROL, expirationTime="2030-01-01")
+    drive.share("vault", type="group", emailAddress=team)
+    drive.share("doc-secret", type="user", emailAddress=BOB)
+    documents, _ = index.permissions()
+    assert _state(documents)["doc-secret"] == ([f"grp:{team}", f"usr:{BOB}"], [])
+    drive.leave("drive-eng", f"p-{BOB}")
+    drive.leave("drive-eng", f"p-{team}")
+    documents, _ = index.permissions()
+    assert _state(documents)["doc-secret"] == ([], [])
 
 
 def test_explicit_grants_to_every_member_are_not_drive_inheritance(

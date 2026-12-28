@@ -176,6 +176,27 @@ People connect by themselves: somebody who signs in to fyrr with their Workspace
 needs no link. A suspended or archived user reads nothing, and an address from another
 domain belongs to nobody.
 
+### Shared drive settings (needs v0.3.0)
+
+[Drive settings](https://support.google.com/a/users/answer/12380484) also apply
+to shares on files and folders. With `sync`, the next permissions run checks
+unchanged files again when a restriction changes. It reads permissions without
+downloading the text.
+
+- **Members only.** A file that inherits the drive uses its membership. In a
+  limited-access folder, the same person or group must have both a share on
+  the file or folder and a membership on the drive. A share to a person and
+  membership through a different group do not establish that match.
+- **Organization only.** fyrr checks the administrator's list of drives and
+  the active Workspace directory. Only local users, groups and domains
+  qualify. An account link alone does not establish membership. If fyrr
+  cannot confirm the drive belongs to this organization, nobody gets access.
+  If the group list is unavailable, group shares wait for a successful read.
+
+Both restrictions apply together. When Google omits a setting, fyrr treats it
+as enabled. Changes to membership or directory eligibility can also cause a
+new permissions read of the affected drive.
+
 ### Keep a manager of every shared drive in scope
 
 Google shows who may open a file [only to people who can edit
@@ -204,7 +225,8 @@ Two more cases:
 - Files in a folder with limited access that the reading member cannot open are not
   indexed at all.
 - A drive that belongs to another organization does not show its members. Only people with
-  access to the file itself, or to a folder above it, find it.
+  access to the file itself, or to a folder above it, find it when both drive
+  settings allow it.
 
 With `fixed`, you can still use delegation to read as specific people.
 List their addresses in `owners` and grant the `drive.readonly` scope.

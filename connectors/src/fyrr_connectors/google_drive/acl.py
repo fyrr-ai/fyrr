@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from ..connector import DocumentPermission
+from google.auth.exceptions import RefreshError
+
+from ..connector import DocumentPermission, plain_address
+from .bounds import Budget
 from .client import ApiError
-from .feeds import CAPABILITIES, MANAGER, PAGE_SIZE, Feed, rank
-from .permissions import PERMISSION_FIELDS, elsewhere, readers, revision
+from .feeds import CAPABILITIES, MANAGER, PAGE_SIZE, Feed, Restrictions, rank
+from .permissions import PERMISSION_FIELDS, elsewhere, member_drives, reader, readers, revision
 
 if TYPE_CHECKING:
     from .connector import GoogleDrive
@@ -37,6 +40,28 @@ def drive_permissions(connector: GoogleDrive, drive_id: str) -> list[dict[str, A
     return listed_permissions(connector, connector._admin, drive_id, useDomainAdminAccess="true")
 
 
+def domain_drives(connector: GoogleDrive) -> frozenset[str]:
+    """Only the administrator's drive listing identifies the local organization."""
+    if isinstance(connector._domain_drives, Exception):
+        raise connector._domain_drives
+    if connector._domain_drives is None:
+        pages = connector._client.pages(
+            connector._admin,
+            "drives",
+            useDomainAdminAccess="true",
+            pageSize=PAGE_SIZE,
+            fields="nextPageToken,drives(id)",
+        )
+        ids = set()
+        budget = Budget()
+        for page in pages:
+            for drive in page["drives"]:
+                budget.add(drive["id"])
+                ids.add(drive["id"])
+        connector._domain_drives = frozenset(ids)
+    return connector._domain_drives
+
+
 def drive_members(connector: GoogleDrive, drive_id: str) -> list[dict[str, Any]]:
     """The drive's members, read as the administrator; none for a drive of
     another organization, whose members its own administrator alone may read."""
@@ -45,21 +70,116 @@ def drive_members(connector: GoogleDrive, drive_id: str) -> list[dict[str, Any]]
     except ApiError as error:
         if error.transient or error.status not in (403, 404):
             raise
-        if connector._domain_drives is None:
-            # Raises too if the administrator lost the privilege: no drive is hidden then.
-            pages = connector._client.pages(
-                connector._admin,
-                "drives",
-                useDomainAdminAccess="true",
-                pageSize=PAGE_SIZE,
-                fields="nextPageToken,drives(id)",
-            )
-            connector._domain_drives = frozenset(
-                drive["id"] for page in pages for drive in page.get("drives", [])
-            )
-        if drive_id in connector._domain_drives:
+        if drive_id in domain_drives(connector):
             raise
         return []
+
+
+class Domain:
+    """Evidence shared by all local drives in one permissions pass."""
+
+    def __init__(self, connector: GoogleDrive) -> None:
+        self.connector = connector
+        self.users: set[str] = set()
+        for email in connector._active:
+            if plain_address(email):
+                email = email.lower()
+                self.users.update((f"usr:{email}", f"grp:domain:{email.split('@')[1]}"))
+        self.revision = revision(self.users)
+        self.groups: set[str] | None = None
+        self.group_revision = ""
+        self.groups_unavailable = False
+
+    def read_groups(self) -> None:
+        if self.groups is not None:
+            return
+        budget = Budget()
+        groups = set()
+        try:
+            for group in self.connector._directory_groups():
+                budget.add(group)
+                if plain_address(group["email"]):
+                    groups.add(f"grp:{group['email'].lower()}")
+        except (ApiError, RefreshError, ValueError, KeyError, TypeError):
+            # No partial list. The next complete one restores eligible shares.
+            groups.clear()
+            self.groups_unavailable = True
+        self.groups = groups
+        self.group_revision = revision(groups)
+
+
+def member_tokens(members: list[dict[str, Any]]) -> dict[str, str]:
+    return {
+        member["id"]: token
+        for member in members
+        if isinstance(member["id"], str)
+        and member["id"]
+        and member.get("type") in ("user", "group")
+        and (token := reader(member))
+        and any(
+            detail.get("permissionType") == "member" and detail.get("inherited") is False
+            for detail in member.get("permissionDetails") or ()
+        )
+    }
+
+
+class Drive:
+    """Full inheritance evidence stays separate from eligible readers."""
+
+    def __init__(self, connector: GoogleDrive, drive_id: str, previous: str) -> None:
+        rules = connector._restrictions[drive_id]
+        listed = drive_members(connector, drive_id)
+        self.ids = frozenset(member["id"] for member in listed)
+        self.original_ids = self.ids
+        self.members = member_tokens(listed) if rules.members_only else None
+        self.local: Domain | None = None
+        self.withheld = self.uses_groups = False
+        if rules.domain_only:
+            try:
+                local = drive_id in domain_drives(connector)
+            except (ApiError, RefreshError, ValueError, KeyError, TypeError) as error:
+                # Withhold these drives without blocking revokes on the others.
+                connector._domain_drives = error
+                local = False
+            if local:
+                if connector._domain is None:
+                    connector._domain = Domain(connector)
+                self.local = connector._domain
+                self.uses_groups = previous.startswith("g:")
+            else:
+                self.withheld = True
+        self.tokens = self.filter(
+            sorted(set(self.members.values())) if self.members is not None else readers(listed)[0]
+        )
+        self.fingerprint = revision(self.tokens)
+        if rules.domain_only or rules.members_only:
+            inputs = [
+                revision(self.ids),
+                self.local.revision if self.local else "",
+                str(self.withheld),
+            ]
+            if self.members is not None:
+                inputs.append(revision(f"{key}:{value}" for key, value in self.members.items()))
+            self.fingerprint = "r:" + revision(self.tokens, inputs)
+
+    def filter(self, tokens: list[str]) -> list[str]:
+        if self.withheld:
+            return []
+        if not self.local:
+            return tokens
+        if self.uses_groups or any(
+            t.startswith("grp:") and not t.startswith("grp:domain:") for t in tokens
+        ):
+            self.uses_groups = True
+            self.local.read_groups()
+        groups = self.local.groups or ()
+        return [token for token in tokens if token in self.local.users or token in groups]
+
+    def stamp(self) -> str:
+        """A drive follows group changes once any file or the drive uses them."""
+        if self.uses_groups and self.local:
+            return "g:" + revision([self.fingerprint], [self.local.group_revision])
+        return self.fingerprint
 
 
 def file_permissions(
@@ -106,7 +226,7 @@ def confirm_editor(connector: GoogleDrive, feed: Feed) -> None:
 
 
 def document_permission(
-    connector: GoogleDrive, feed: Feed, file: dict[str, Any], drives: dict[str, frozenset[str]]
+    connector: GoogleDrive, feed: Feed, file: dict[str, Any], drives: dict[str, Drive]
 ) -> DocumentPermission | None:
     """The file's readers; None when it vanished since the change was read."""
     listed = file.get("permissions")
@@ -118,22 +238,51 @@ def document_permission(
         listed = file_permissions(connector, feed, file["id"])
         if listed is None:
             return None
-        if not listed:
+        # A permission list can already describe another drive. Only its
+        # own feed can apply that drive's restrictions and membership.
+        if not listed or any(
+            origin != feed.drive_id and connector._restrictions.get(origin) != Restrictions()
+            for origin in member_drives(listed)
+        ):
             return DocumentPermission(root_id=file["id"], permission_revision=UNREAD, readers=())
     with connector._drives_lock:
         drive = drives.get(feed.drive_id or "")
-        tokens, inherits = readers(listed, drive, feed.drive_id)
-        if drive and not inherits:
+        tokens, inherits = readers(
+            listed, drive.ids if drive else None, feed.drive_id, drive.members if drive else None
+        )
+        if drive and drive.ids and not inherits:
             # A member left since the drive was read, or a limited-access folder.
-            drive = drives[feed.drive_id or ""] = frozenset(
-                permission["id"] for permission in drive_permissions(connector, feed.drive_id or "")
-            )
-            tokens, inherits = readers(listed, drive, feed.drive_id)
+            refreshed = drive_permissions(connector, feed.drive_id or "")
+            drive.ids = frozenset(permission["id"] for permission in refreshed)
+            if drive.members is not None:
+                current = member_tokens(refreshed)
+                drive.members = {
+                    key: token for key, token in drive.members.items() if current.get(key) == token
+                }
+            tokens, inherits = readers(listed, drive.ids, feed.drive_id, drive.members)
+        if drive:
+            tokens = drive.filter(tokens)
+            if drive.withheld or (
+                drive.members is not None and not drive.original_ids <= drive.ids
+            ):
+                # A refreshed list cannot extend the grant already handed over.
+                inherits = False
     # The list states the inheritance; a folder above may still cut it.
     inherits = inherits and not connector._folders.limited(feed, file)
     containers = [feed.drive_id] if inherits and feed.drive_id else []
+    if containers and drive and drive.members is not None:
+        tokens = []
     # While the drive's members are unknown, so is that nobody may read the file.
-    unknown = drive is not None and not drive and not tokens
+    unknown = (
+        drive is not None
+        and not tokens
+        and not containers
+        and (
+            not drive.ids
+            or drive.withheld
+            or (drive.uses_groups and drive.local and drive.local.groups_unavailable)
+        )
+    )
     return DocumentPermission(
         root_id=file["id"],
         permission_revision=UNREAD if unknown else revision(tokens, containers),

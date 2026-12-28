@@ -72,6 +72,7 @@ def test_a_member_who_joins_after_a_refresh_is_no_direct_reader(drive, index):
         ("b", None, None, "/doc/permissions"),
         ("b", "writer", [ALICE, BOB, "carol@example.com"], "/changes"),
         ("b", "reader", [], "/changes"),
+        ("restricted", "writer", [], "/changes"),
         # Bob does not know this one.
         ("c", "writer", [ALICE], "/changes"),
         # Nobody manages it: the list of a file in this folder names no drive at all.
@@ -91,6 +92,9 @@ def test_a_file_that_leaves_has_the_readers_its_feeds_user_is_told(
     drive.join("a", role, type="user", emailAddress=ALICE)
     drive.join("b", type="user", emailAddress="carol@example.com")
     drive.drive("c", "c", [])
+    if home == "restricted":
+        drive.drive(home, home, [BOB])
+        drive.drives[home]["restrictions"]["driveMembersOnly"] = True
     to = "c" if home == "box" else home
     if alice:
         drive.join(to, alice, type="user", emailAddress=ALICE)

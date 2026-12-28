@@ -53,6 +53,7 @@ def readers(
     permissions: Sequence[Mapping[str, Any]],
     drive: frozenset[str] | None = None,
     drive_id: str | None = None,
+    eligible: Mapping[str, str] | None = None,
 ) -> tuple[list[str], bool]:
     """A file's row readers and whether its permission list states that it
     inherits the whole shared drive.
@@ -67,16 +68,24 @@ def readers(
     file still shows are dropped rather than frozen onto the rows, and so is
     a member's permission whose origin the API does not give. An empty `drive`
     has unknown members: only what the API calls the file's own counts.
+    On a members-only drive, a share must also match the same eligible
+    member by both permission ID and token.
     """
 
     def details(permission: Mapping[str, Any]) -> Sequence[Mapping[str, Any]]:
         return permission.get("permissionDetails") or ()
 
     def from_drive(detail: Mapping[str, Any]) -> bool:
-        return detail.get("inherited") is True and detail.get("inheritedFrom") == drive_id
+        return (
+            detail.get("inherited") is True
+            and detail.get("inheritedFrom") == drive_id
+            and (eligible is None or detail.get("permissionType") == "member")
+        )
 
     def granted(detail: Mapping[str, Any]) -> bool:
         """On the file itself, or inherited from a named folder."""
+        if eligible is not None and detail.get("permissionType") != "file":
+            return False
         if detail.get("inherited") is False:
             return True
         return detail.get("inherited") is True and detail.get("inheritedFrom") not in (
@@ -101,20 +110,29 @@ def readers(
         if any(map(from_drive, details(permission)))
     }
     inherits = bool(drive and drive_id and drive <= members)
-    return sorted({token for token in map(reader, own) if token}), inherits
+    tokens = {
+        token
+        for permission in own
+        if (token := reader(permission))
+        and (eligible is None or eligible.get(permission.get("id", "")) == token)
+    }
+    return sorted(tokens), inherits
+
+
+def member_drives(permissions: Iterable[Mapping[str, Any]]) -> set[str]:
+    return {
+        detail["inheritedFrom"]
+        for permission in permissions
+        for detail in permission.get("permissionDetails") or ()
+        if detail.get("permissionType") == "member" and detail.get("inheritedFrom") is not None
+    }
 
 
 def elsewhere(permissions: Iterable[Mapping[str, Any]], drive_id: str | None) -> bool:
     """Whether a list is not that of a file in the shared drive `drive_id`. Such a file is
     open to members of this drive, at least to its managers, whom no folder shuts out,
     and to none of another drive: the file may have moved between two pages."""
-    drives = {
-        detail.get("inheritedFrom")
-        for permission in permissions
-        for detail in permission.get("permissionDetails") or ()
-        if detail.get("permissionType") == "member"
-    }
-    return drives - {None} != {drive_id}
+    return member_drives(permissions) != {drive_id}
 
 
 def revision(tokens: Iterable[str], containers: Iterable[str] = ()) -> str:

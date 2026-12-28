@@ -56,13 +56,14 @@ from .feeds import (
     Cursor,
     Feed,
     Folders,
+    Restrictions,
     beneath,
     content_pages,
     discover,
     pages,
 )
 from .listing import Listing
-from .permissions import PERMISSION_FIELDS, _principal, principals, readers, revision
+from .permissions import PERMISSION_FIELDS, _principal, principals, revision
 
 #: Bumped when the exported text of an unchanged file would differ; below 100,
 #: as it orders the republished file after its earlier export (`_order`).
@@ -151,8 +152,8 @@ class GoogleDrive(Connector[Settings, Scope]):
         )
         self._client = Client(settings.service_account.reveal(), settings.api_endpoint)
         self._folders = Folders(self._client, scope.folders)
-        #: The domain's shared drives, once a drive's members were refused.
-        self._domain_drives: frozenset[str] | None = None
+        self._domain: acl.Domain | None = None
+        self._domain_drives: frozenset[str] | Exception | None = None
         #: Whether the user of a shared drive's feed was refused a permission list: from
         #: then on a user who can edit the drive is asked first.
         self._refused = False
@@ -177,6 +178,11 @@ class GoogleDrive(Connector[Settings, Scope]):
             fields="primaryEmail,suspended,archived",
         )
 
+    def _directory_groups(self) -> Iterator[dict[str, Any]]:
+        return self._directory(
+            "groups", "groups", customer="my_customer", maxResults=200, fields="email"
+        )
+
     def _open(self, sync_only: bool = False, *, refused: set[str] | None = None) -> list[Feed]:
         """Without owners, read as the service account for fixed permissions
         or as every active Directory user for synchronized permissions."""
@@ -186,12 +192,22 @@ class GoogleDrive(Connector[Settings, Scope]):
         users = [owner.strip().lower() for owner in scope.owners]
         if self._sync:
             active = [
-                user["primaryEmail"].lower()
+                user["primaryEmail"]
                 for user in self._directory_users()
                 if not (user.get("suspended") or user.get("archived"))
             ]
-            users = [user for user in active if not users or user in users]
-        return discover(self._client, scope, users, self._sync, refused)
+            if sync_only:
+                self._active = active
+            users = [user.lower() for user in active if not users or user.lower() in users]
+        self._restrictions: dict[str, Restrictions] = {}
+        return discover(
+            self._client,
+            scope,
+            users,
+            self._sync,
+            refused,
+            self._restrictions if sync_only else None,
+        )
 
     def _published(self, roots: list[str]) -> dict[str, str] | None:
         """Published and pending revisions of `roots`; None without the worker."""
@@ -565,7 +581,7 @@ class GoogleDrive(Connector[Settings, Scope]):
         state.retain(feeds)
         # Shared-drive membership first. The writer publishes the whole read at
         # once, so a revoke waits for the read to complete.
-        drives: dict[str, frozenset[str]] = {}
+        drives: dict[str, acl.Drive] = {}
         grants = [
             ContainerGrant(
                 container_id=drive_id,
@@ -577,18 +593,21 @@ class GoogleDrive(Connector[Settings, Scope]):
         ]
         for feed in feeds:
             if feed.drive_id is not None:
-                members = acl.drive_members(self, feed.drive_id)
-                drives[feed.drive_id] = frozenset(member["id"] for member in members)
-                tokens, _ = readers(members)
-                state.follow(feed, bool(members))
-                if state.grants.get(feed.drive_id) != revision(tokens):
-                    state.grants[feed.drive_id] = revision(tokens)
+                old = state.grants.get(feed.drive_id, "")
+                drive = drives[feed.drive_id] = acl.Drive(self, feed.drive_id, old)
+                stamp = drive.stamp()
+                # Plain grant revisions also cover cursors without settings.
+                if old != stamp and (":" in stamp or ":" in old):
+                    state.restart(feed.key)
+                state.follow(feed, bool(drive.ids))
+                if old != stamp:
+                    state.grants[feed.drive_id] = stamp
                     grants.append(
                         ContainerGrant(
                             container_id=feed.drive_id,
                             container_kind="drive",
-                            permission_revision=revision(tokens),
-                            readers=tokens,
+                            permission_revision=revision(drive.tokens),
+                            readers=drive.tokens,
                         )
                     )
         durable, sent = state.encode(), cursor
@@ -640,14 +659,20 @@ class GoogleDrive(Connector[Settings, Scope]):
                     )
                     for document in read:
                         if document is not None:
-                            if feed.drive_id and document.permission_revision == acl.UNREAD:
+                            if (
+                                feed.drive_id
+                                and document.permission_revision == acl.UNREAD
+                                and not drives[feed.drive_id].withheld
+                            ):
                                 refused = True
-                                members_known = bool(drives[feed.drive_id])
+                                members_known = bool(drives[feed.drive_id].ids)
                                 state.unread[feed.drive_id] = feed.asked(members_known)
                             if len(pending) >= LOOKUP_ROWS:
                                 yield from flush()
                             pending[document.root_id] = document
                 step()
+                if feed.drive_id:
+                    state.grants[feed.drive_id] = drives[feed.drive_id].stamp()
                 durable = state.encode()
             if refused and feed.rank:
                 acl.confirm_editor(self, feed)
@@ -680,11 +705,7 @@ class GoogleDrive(Connector[Settings, Scope]):
                     edges=True,
                 )
             )
-            for group in bounded(
-                self._directory(
-                    "groups", "groups", customer="my_customer", maxResults=200, fields="email"
-                )
-            )
+            for group in bounded(self._directory_groups())
         }
         users, found = principals(self._directory_users(), groups)
         snapshot_id = hashlib.sha256(f"{cursor}:{time.time_ns()}".encode()).hexdigest()
