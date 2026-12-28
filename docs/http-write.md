@@ -180,6 +180,7 @@ everything again each time, or change only a part with a [patch](#patches).
 | the text | Required, under the key `text_attribute` (default `text`). At most 16 KiB, without a NUL character. |
 | `readers` | A list of `usr:<id>` and `grp:<id>`, each at most 600 bytes. An open namespace refuses it, even when empty: `400 readers_not_enforced`. |
 | `vector` | The vector of the text, as a list of numbers. Omit it or send `null` for keyword search only (needs v0.3.0) or to let a configured provider embed the text. |
+| [document metadata](#document-metadata-needs-v030) | Optional source URI, source type, author, project and update time. |
 | an [attribute](tuning.md#namespaceattributes) | Its value. fyrr adds an undeclared attribute with a [type inferred](tuning.md#inferred-attributes) from the value. |
 | a [vector attribute](tuning.md#namespacevectors) | A list of numbers or `null`. A `multi` one takes a list of such lists. |
 
@@ -216,6 +217,33 @@ To declare the model in the first request, use `settings.embedding`.
 - `fingerprint` is derived from them, so leave it out. One that does not match is
   `400 settings_invalid` for a new namespace and `409 namespace_settings_fixed` for an
   existing one.
+
+### Document metadata (needs v0.3.0)
+
+Give a document a link to its original page and filter it alongside connector documents.
+Send these fields directly on an upsert. They need no attribute declarations.
+This example uses a private namespace (`open = false`).
+
+```json
+{"upserts":[{"id":"backup","text":"Run the restore job.","readers":["grp:engineering"],
+ "source_uri":"https://example.test/guide/backup","source_type":"guide",
+ "author":"Ada","project":"Ops","updated_at":"2026-09-23T14:00:00+02:00"}]}
+```
+
+| Field | Value | Omitted or `null` |
+| --- | --- | --- |
+| `source_uri` | URI to show and fetch, up to 4096 bytes | The document's `id` |
+| `source_type` | Kind of document, up to 512 bytes | `api` |
+| `author`, `project` | Up to 1024 bytes each | No value |
+| `updated_at` | RFC 3339 timestamp with an offset or `Z`, stored in UTC | No value |
+
+Use nonempty strings without surrounding whitespace or control characters.
+A string outside these bounds returns `400 document_invalid`. A wrong type or invalid
+timestamp returns `400 body_invalid`. The time follows the [datetime rules](tuning.md#namespaceattributes).
+
+Each upsert resets omitted fields to their defaults. Both `patches` and `patch_where`
+preserve these fields and refuse attempts to set them. To change one, send a full upsert
+with the same `id` and include the readers again for a private namespace.
 
 ## Patches
 
@@ -585,7 +613,7 @@ that it [inferred](tuning.md#inferred-attributes).
 | `empty_request` | `400` | The request holds no change. | Send at least one change or `settings`. |
 | `id_missing` | `400` | A row has no `id`, or one that is not a string. | Add it. |
 | `duplicate_id` | `400` | An `id` occurs twice in the request. | Keep one change for each `id`. |
-| `document_invalid` | `400` | An `id`, a reader token or a text breaks its [rule](#rows). | Check length, whitespace, control and NUL characters, and `usr:` or `grp:`. |
+| `document_invalid` | `400` | An `id`, a reader token, a text or a metadata string breaks its [rule](#rows). | Check length, whitespace, control and NUL characters, and `usr:` or `grp:`. |
 | `text_missing` | `400` | An upsert has no text, or a text is empty or not a string. | Send it under `text_attribute`. |
 | `text_not_patchable` | `400` | A patch changes a text without its vector, or `patch_where` changes a text. | See [Patches](#patches). |
 | `namespace_has_no_vectors` | `400` | A row supplies a vector in a keyword-only namespace (needs v0.3.0). | Omit the vector or [create a vector namespace](#rows). |

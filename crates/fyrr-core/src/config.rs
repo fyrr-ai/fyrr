@@ -154,10 +154,9 @@ pub struct PersistedSettings {
     /// stays the default attribute of every namespace. Needs `write_api`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub vectors: crate::attributes::VectorAttributes,
-    /// Present: the writer serves `POST /v1/namespaces/{namespace}/documents`,
-    /// and a namespace created from this file or through that route takes its
-    /// documents only from the API (no `[[sources]]`). The keys are the
-    /// defaults of a new namespace; an existing one keeps its own.
+    /// Enables `POST /v1/namespaces/{namespace}/documents` for the `_api` source.
+    /// Connector sources can share the namespace. New namespaces use these
+    /// defaults and existing ones keep their own settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_api: Option<WriteApiSettings>,
 }

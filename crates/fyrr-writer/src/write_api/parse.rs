@@ -335,6 +335,11 @@ pub(super) type Patches = Vec<(String, DocumentPatch)>;
 
 /// A row that passed its checks.
 pub(super) struct Upsert {
+    pub(super) source_uri: Option<String>,
+    pub(super) source_type: Option<String>,
+    pub(super) author: Option<String>,
+    pub(super) project: Option<String>,
+    pub(super) updated_at: Option<chrono::DateTime<chrono::Utc>>,
     pub(super) id: String,
     pub(super) readers: Vec<String>,
     pub(super) text: String,
@@ -1014,12 +1019,31 @@ pub(super) fn checked(
             }
             column.push(own);
         }
+        // Only upserts take metadata. The shared document check enforces
+        // string bounds before publishing any part of the request.
+        let mut string = |name: &str| match row.remove(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value)),
+            _ => Err(ApiError::BODY_INVALID),
+        };
+        let source_uri = string("source_uri")?;
+        let source_type = string("source_type")?;
+        let author = string("author")?;
+        let project = string("project")?;
+        let updated_at = string("updated_at")?
+            .map(|s| fyrr_core::attributes::parse_datetime(&s).ok_or(ApiError::BODY_INVALID))
+            .transpose()?;
         if row.keys().any(|name| !attributes.contains_key(name)) {
             return Err(ApiError::ATTRIBUTE_UNDECLARED);
         }
         conditions.bind(&id, Some(&row), attributes)?;
         columns.push(&row)?;
         rows.push(Upsert {
+            source_uri,
+            source_type,
+            author,
+            project,
+            updated_at,
             id,
             readers,
             text,
@@ -1099,17 +1123,24 @@ pub(super) fn inferred_attributes(
         .as_ref()
         .map_or("text", |api| api.text_attribute.as_str());
     let mut schema = settings.namespace.attributes.clone();
-    let reserved = |name: &str| {
+    let reserved = |name: &str, upsert: bool| {
         matches!(name, "id" | "readers" | "vector")
+            || (upsert
+                && matches!(
+                    name,
+                    "source_uri" | "source_type" | "author" | "project" | "updated_at"
+                ))
             || name == text_key
             || settings.namespace.vectors.contains_key(name)
     };
-    for raw in body.upserts.0.iter().chain(&body.patches.0) {
+    let upserts = body.upserts.0.iter().map(|row| (row, true));
+    let patches = body.patches.0.iter().map(|row| (row, false));
+    for (raw, upsert) in upserts.chain(patches) {
         let Ok(row) = read::<BTreeMap<String, &RawValue>>(raw) else {
             continue;
         };
         for (name, raw) in row {
-            if !reserved(&name) && !schema.contains_key(&name) {
+            if !reserved(&name, upsert) && !schema.contains_key(&name) {
                 let value = read::<Value>(raw)?;
                 // serde_json promotes integer overflow to f64. Only the first
                 // element determines an array's type. Inspect that number's

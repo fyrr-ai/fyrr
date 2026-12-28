@@ -21,11 +21,11 @@ import type {
   RecallRequest,
   SearchHit,
   SearchOutput,
+  UpsertRow,
   WriteCondition,
   WriteKey,
   WriteRequest,
   WriteResponse,
-  WriteRow,
 } from "./models.ts";
 
 // Longer than the 10 s default deadline of a read (`deadline_ms`), so the server answers
@@ -388,7 +388,7 @@ export class Client {
 
 /** Group ready upserts in order. Send each request separately and wait for its answer. */
 export function* upsertBatches(
-  rows: Iterable<WriteRow>,
+  rows: Iterable<UpsertRow>,
   { maxRows = 1000, maxBytes = 8 * 1024 * 1024, conditions }: {
     maxRows?: number;
     maxBytes?: number;
@@ -398,7 +398,7 @@ export function* upsertBatches(
   checkedNumber("maxRows", maxRows, 1, true, 50_000);
   checkedNumber("maxBytes", maxBytes, 1, true, 256 * 1024 * 1024);
 
-  let upserts: WriteRow[] = [];
+  let upserts: UpsertRow[] = [];
   const seen = new Set<string>();
   const filters = new Map<string, WriteCondition>();
   let size = 0;

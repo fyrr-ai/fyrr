@@ -56,16 +56,16 @@ fn changes(
         let mut change = change(ChangeOp::Upsert, row.id.clone());
         change.readers = row.readers;
         change.metadata = Some(DocumentMetadata {
-            source_uri: row.id,
-            source_type: "api".into(),
+            source_uri: row.source_uri.unwrap_or(row.id),
+            source_type: row.source_type.unwrap_or_else(|| "api".into()),
             title: None,
-            author: None,
+            author: row.author,
             team: None,
-            project: None,
+            project: row.project,
             status: None,
             labels: Vec::new(),
             created_at: None,
-            updated_at: None,
+            updated_at: row.updated_at,
             connector_map: None,
         });
         change.sections = vec![Section {

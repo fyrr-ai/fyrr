@@ -151,7 +151,7 @@ pub struct NamespaceList {
     pub next_cursor: Option<String>,
 }
 
-/// One row of `upserts` or `patches`.
+/// Fields common to upserts and patches. Patches cannot set document metadata.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WriteRow {
     /// The row's key in the namespace.
@@ -170,6 +170,28 @@ pub struct WriteRow {
     /// The text under the key `text_attribute`, and a value for any declared attribute.
     #[serde(flatten)]
     pub values: Map<String, Value>,
+}
+
+/// An upsert replaces the document. Omitted or null metadata resets to its defaults.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UpsertRow {
+    #[serde(flatten)]
+    pub row: WriteRow,
+    /// Exact URI for fetch, 1–4096 bytes. Defaults to `id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_uri: Option<String>,
+    /// Kind of document, 1–512 bytes. Defaults to `api`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_type: Option<String>,
+    /// Document author, 1–1024 bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// Project the document belongs to, 1–1024 bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Source update time as an RFC 3339 timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<DateTime<Utc>>,
 }
 
 // Omitting readers leaves them untouched on a patch. An explicit null is invalid.
@@ -204,7 +226,7 @@ pub struct WriteRequest {
     pub settings: Option<Map<String, Value>>,
     /// Rows that replace the documents with their ids.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub upserts: Vec<WriteRow>,
+    pub upserts: Vec<UpsertRow>,
     /// IDs to delete.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deletes: Vec<String>,

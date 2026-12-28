@@ -388,7 +388,7 @@ class WriteRequest(TypedDict):
     `attribute_removal_refused`, rows with it `schema_change_with_rows`, and a
     namespace with no publication yet `namespace_not_published`.
     """
-    upserts: NotRequired[list[WriteRow]]
+    upserts: NotRequired[list[UpsertRow]]
     """Rows that replace the documents with their ids."""
     deletes: NotRequired[list[str]]
     """IDs to delete."""
@@ -524,10 +524,9 @@ class NamespaceSettings(TypedDict):
     stays the default attribute of every namespace. Needs `write_api`.
     """
     write_api: NotRequired[WriteApiSettings | None]
-    """Present: the writer serves `POST /v1/namespaces/{namespace}/documents`,
-    and a namespace created from this file or through that route takes its
-    documents only from the API (no `[[sources]]`). The keys are the
-    defaults of a new namespace; an existing one keeps its own.
+    """Enables `POST /v1/namespaces/{namespace}/documents` for the `_api` source.
+    Connector sources can share the namespace. New namespaces use these
+    defaults and existing ones keep their own settings.
     """
 
 
@@ -1004,7 +1003,11 @@ Duration: TypeAlias = str
 AggregateOp: TypeAlias = Literal["count", "sum", "avg", "min", "max"]
 
 
-# One row of `upserts` or `patches`.
+# An upsert replaces the document. Omitted or null metadata resets to its defaults.
+UpsertRow: TypeAlias = dict[str, Any]
+
+
+# Fields common to upserts and patches. Patches cannot set document metadata.
 WriteRow: TypeAlias = dict[str, Any]
 
 
