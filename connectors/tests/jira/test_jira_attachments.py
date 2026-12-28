@@ -1,5 +1,6 @@
 """Attached files through Jira's content, reconciliation and permission feeds."""
 
+import unicodedata
 from dataclasses import asdict, replace
 
 import pytest
@@ -142,6 +143,53 @@ def test_jira_files_only_in_restricted_comments(jira, jira_index):
     jira.delete(101)
     assert all(not g.readers and not g.containers for g in grants().values())
     assert len(jira_index.sync()) == len(records) and not jira_index.published
+
+
+@pytest.mark.parametrize(
+    ("name", "reference"),
+    [
+        ("výkaz%20leden.txt", "výkaz%20leden.txt"),
+        ("výkaz leden.txt", "_výkaz%20leden.txt_"),
+        ("sleva 50%20.txt", "sleva 50%20.txt"),
+        ("秘密.txt", "添付の秘密.txtを見てください"),
+        ("秘密.txt", "请看秘密.txt文件"),
+        ("비밀.txt", "비밀.txt를 보세요"),
+        ("příloha.txt", unicodedata.normalize("NFD", "PŘÍLOHA.txt")),
+        (unicodedata.normalize("NFD", "příloha.txt"), "PŘÍLOHA.txt"),
+        ("my plan.txt", "my\u00a0plan.txt"),
+        ("secret.txt", "_secret.txt_"),
+        ("notes.txt", {"type": "expand", "attrs": {"title": "notes.txt"}}),
+        ("notes.txt", {"type": "nestedExpand", "attrs": {"title": "notes.txt"}}),
+        (
+            "notes.txt",
+            {
+                "type": "inlineCard",
+                "attrs": {"data": {"links": [{"url": "/rest/api/3/attachment/content/9"}]}},
+            },
+        ),
+        ("notes.txt", "/rest/api/3/attachment/thumbnail/9"),
+    ],
+)
+def test_jira_restricted_file_references(jira, jira_index, name, reference):
+    jira_index.mode = "sync"
+    jira_index.scope["include_attachments"] = True
+    jira.issue(101, description=adf(f"_{name}_"))
+    jira.attachment(101, 9, name, "private")
+    comment = jira.comment(101, 201, visibility={"type": "group", "identifier": "g1"})
+    jira_index.sync()
+    root = f"jira:{jira.cloud}:attachment:101:9"
+    assert root in jira_index.published
+
+    if isinstance(reference, str):
+        comment["body"] = adf(reference)
+    else:
+        comment["body"]["content"] = [reference]
+        # Hidden card metadata in a public comment cannot prove a public mention.
+        jira.comment(101, 202)["body"]["content"] = [reference]
+    grants = {d.root_id: d for b in jira_index.run("permissions") for d in b.documents}
+    assert not grants[root].readers and not grants[root].containers
+    assert root not in jira_index.listing()
+    assert jira_index.sync()[root]["op"] == "delete"
 
 
 def test_jira_skips_replace_indexed_files(jira, jira_index):
