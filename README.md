@@ -127,8 +127,11 @@ Read it at [fyrr.dev/docs](https://fyrr.dev/docs). Agents start at
 
 ## Contributing
 
-Bug reports, connector requests and pull requests are welcome. For a larger change, open an
-[issue](https://github.com/fyrr-ai/fyrr/issues/new/choose) first. [CONTRIBUTING.md](CONTRIBUTING.md)
+Ask a question in [Q&A](https://github.com/fyrr-ai/fyrr/discussions/categories/q-a) or tell
+others [how you use fyrr](https://github.com/fyrr-ai/fyrr/discussions/categories/show-and-tell).
+Bug reports, connector requests and pull requests are welcome. To start, take a
+[good first issue](https://github.com/fyrr-ai/fyrr/labels/good%20first%20issue). For a larger change,
+open an [issue](https://github.com/fyrr-ai/fyrr/issues/new/choose) first. [CONTRIBUTING.md](CONTRIBUTING.md)
 covers the build and the tests. Report vulnerabilities privately as described in
 [SECURITY.md](SECURITY.md), and follow the [code of conduct](CODE_OF_CONDUCT.md).
 
