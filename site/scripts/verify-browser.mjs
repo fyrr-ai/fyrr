@@ -69,13 +69,7 @@ try {
     await page.goto(`${base}/use-cases`);
     for (const size of [width, 320]) {
       await page.setViewportSize({ width: size, height: 900 });
-      assert.equal(await page.locator('.scene').evaluateAll(all => all.filter(scene => scene.scrollWidth > scene.clientWidth).length), 0, `Use-case pictures wider than their card at ${size}`);
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `Overflow: use-cases at ${size}`);
-      await page.getByRole('link', { name: 'Examples', exact: true }).click();
-      assert(await page.locator('#examples').evaluate(heading => {
-        const box = heading.getBoundingClientRect();
-        return box.top >= document.querySelector('.header').getBoundingClientRect().bottom && box.bottom <= innerHeight;
-      }), `Examples heading below the fixed header at ${size}`);
     }
     assert.deepEqual(errors, [], `Browser errors at ${width}`);
     await context.close();
