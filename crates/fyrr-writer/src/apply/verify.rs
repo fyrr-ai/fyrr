@@ -69,9 +69,9 @@ pub(super) fn verified_pages<'a>(
 }
 
 /// A large IN list is compiled once per B-tree segment. Probe the same pages
-/// with Lance's batched lookup instead. A match for any source, even a deleted
-/// row, leaves the full scan in charge. A miss rules out only covered fragments:
-/// the publication's new rows still need the same independent verification.
+/// with Lance's batched lookup instead. Stop on any match, even a deleted
+/// row or another source. Only skip fragments ruled out before that match.
+/// The publication's new rows still need the same independent verification.
 ///
 /// An overlay can change a key after indexing. Leave its replay to the scanner.
 pub(super) async fn root_fragments(
@@ -93,6 +93,7 @@ pub(super) async fn root_fragments(
         return Ok(None);
     }
     let keys = std::sync::Arc::new(arrow_array::StringArray::from_iter_values(roots));
+    let mut misses = 0;
     for segment in &segments {
         let index = open_scalar_index(dataset, "root_id", segment, &NoOpMetricsCollector).await?;
         if index.index_type() != lance_index::IndexType::BTree {
@@ -100,10 +101,19 @@ pub(super) async fn root_fragments(
         }
         let mut matches = index.lookup(keys.clone(), &NoOpMetricsCollector)?;
         if matches.try_next().await?.is_some() {
-            return Ok(None);
+            break;
         }
+        misses += 1;
     }
-    let covered = fyrr_storage::coverage(&segments, "root_id_idx");
+    if misses == 0 {
+        return Ok(None);
+    }
+    // Keep any fragment shared with the matching or an unchecked segment.
+    let (absent, possible) = segments.split_at(misses);
+    let mut covered = fyrr_storage::coverage(absent, "root_id_idx");
+    for id in fyrr_storage::coverage(possible, "root_id_idx") {
+        covered.remove(&id);
+    }
     let remaining = fragments
         .iter()
         .filter(|f| !covered.contains(&crate::narrow_u32(f.id)))

@@ -516,6 +516,12 @@ mod tests {
             } else {
                 let ids: Vec<_> = scope.unwrap().into_iter().map(|f| f.id).collect();
                 assert_eq!(ids, (indexed as u64..32).collect::<Vec<_>>());
+                // A late match keeps its own segment and the tail. The scan
+                // need not repeat the lookup in the first segment.
+                page[0].clone_from(&roots[indexed - 1]);
+                let scope = verify::root_fragments(&dataset, &page).await.unwrap();
+                let ids: Vec<_> = scope.unwrap().into_iter().map(|f| f.id).collect();
+                assert_eq!(ids, ((indexed / 2) as u64..32).collect::<Vec<_>>());
             }
             // A marker in either segment or in the tail is still an existing root.
             for at in [0, 15, 31] {
