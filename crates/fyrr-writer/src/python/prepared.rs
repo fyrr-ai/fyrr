@@ -313,6 +313,10 @@ impl Preparation<'_> {
                     permission_stream,
                     replaces_rejection: replaces_rejection || listed,
                     recovering: recovering.as_ref(),
+                    recovering_listing: head.recovering
+                        && kind == SyncKind::Reconcile
+                        && crate::batch::group_listing(source)
+                        && source.permissions == fyrr_core::config::PermissionsMode::Sync,
                 },
                 RevisionView {
                     dataset: &dataset,
@@ -401,6 +405,7 @@ struct ReadContext<'a> {
     permission_stream: bool,
     replaces_rejection: bool,
     recovering: Option<&'a Recovering>,
+    recovering_listing: bool,
 }
 
 /// A permissions read of a namespace behind a recovery gate: whether the gate
@@ -606,12 +611,25 @@ impl Preparation<'_> {
             source["related_cursors"] = serde_json::json!([cursor]);
         }
         let source_json = source.to_string();
-        // shortcut: a members snapshot is held whole until the provider read
-        // ends, as the commit holds it whole too.
+        // Hold the members snapshot or the final part of a recovery
+        // listing until the provider reports which parts it read.
         let mut held: Vec<ConnectorBatch> = Vec::new();
         // A permission read is held the same way: its roots are put as
         // parts, and the envelope that ends the read confirms them all.
         let mut permissions = crate::prepare::HeldPermissions::new(limits);
+        let whole = replaces_rejection || recovering.is_some_and(|r| r.awaited);
+        let pending_read = state
+            .last
+            .as_ref()
+            .filter(|_| {
+                self.kind == SyncKind::Permissions
+                    && pending.confirmed_waits
+                    && !whole
+                    && self.source.provider == "gitlab"
+                    && self.source.scope.contains_key("group_id")
+            })
+            .map(|last| last.id.clone());
+        let mut named = std::collections::BTreeSet::new();
         // A read that repeats the published rights writes nothing: only when
         // nothing of the source waits to be published, so the published
         // rows are what the committer applies the read to, and not when the
@@ -620,6 +638,7 @@ impl Preparation<'_> {
             Some(dataset)
                 if self.kind == SyncKind::Permissions
                     && !replaces_rejection
+                    && pending_read.is_none()
                     && !pending.source_pending =>
             {
                 Some(
@@ -675,6 +694,11 @@ impl Preparation<'_> {
                     held.push(batch);
                     Ok(())
                 } else if self.kind == SyncKind::Permissions {
+                    if pending_read.is_some()
+                        && let BatchBody::PermissionChanges { documents, .. } = &batch.body
+                    {
+                        named.extend(documents.iter().map(|d| d.root_id.clone()));
+                    }
                     if let Some(repeats) = &mut repeats {
                         repeats
                             .retain_changes(self.config, &self.source.id, &mut batch)
@@ -690,6 +714,13 @@ impl Preparation<'_> {
                         base,
                     )
                     .await
+                } else if context.recovering_listing
+                    && matches!(&batch.body, BatchBody::Listing(p) if p.last && p.complete)
+                {
+                    // Only the provider's final report confirms that every
+                    // part of this listing was readable.
+                    held.push(batch);
+                    Ok(())
                 } else {
                     crate::prepare::non_content(
                         self.config,
@@ -711,6 +742,26 @@ impl Preparation<'_> {
             return Err(code);
         }
         driven?;
+        if context.recovering_listing {
+            for batch in &mut held {
+                if !checker.covers_all_parts()
+                    && let BatchBody::Listing(part) = &mut batch.body
+                {
+                    part.complete = false;
+                    checker.stats.listing_complete = false;
+                }
+                crate::prepare::non_content(
+                    self.config,
+                    &self.source.id,
+                    batch,
+                    state,
+                    self.lease,
+                    base.clone(),
+                    false,
+                )
+                .await?;
+            }
+        }
         // A read that replaces one that may hold a removal is a whole snapshot too.
         if self.kind == SyncKind::Members
             && (checker.stats.batches > 0 || replaces_rejection)
@@ -719,6 +770,25 @@ impl Preparation<'_> {
             return Err(WriterError::MembershipSnapshotIncomplete);
         }
         if self.kind == SyncKind::Permissions {
+            if !checker.covers_all_parts() {
+                if whole {
+                    return Err(WriterError::ProviderFailureCause(
+                        Some("transient_failure"),
+                        crate::ProviderReason::Other,
+                    ));
+                }
+                if let Some(last) = pending_read {
+                    self.retain_pending(
+                        context,
+                        dataset.as_deref(),
+                        last,
+                        named,
+                        &mut permissions,
+                        state,
+                    )
+                    .await?;
+                }
+            }
             crate::prepare::permission_end(
                 self.config,
                 &self.source.id,
@@ -726,14 +796,16 @@ impl Preparation<'_> {
                 state,
                 self.lease,
                 base.clone(),
-                replaces_rejection || recovering.is_some_and(|r| r.awaited),
+                whole,
             )
             .await?;
         }
         // A members read ends with a complete-read envelope only when it
         // replaces a rejected generation: it alone consumes the rejection
         // markers. Any other members read writes nothing beyond its parts.
-        self.members_end(&held, state, context).await?;
+        if self.kind == SyncKind::Members {
+            self.members_end(&held, state, context).await?;
+        }
         Ok(checker.finish(&self.source.provider))
     }
 

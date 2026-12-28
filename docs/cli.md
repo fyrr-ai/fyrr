@@ -548,8 +548,9 @@ Under `sources`, look up the source ID from your configuration.
 - `without_text`, `too_large` and `unsupported_type` (needs v0.3.0) give nonzero counts
   from the last completed content read, even before a commit. These files stay out of quarantine.
 - [`unread_parts`](#sync-sources) (needs v0.3.0) gives counts by reason from the
-  last completed content read. The `source_reads` rows show the same field for
-  permissions and members. A successful read of every part clears that kind's count.
+  last completed content read. `reconcile_unread_parts` gives the counts from
+  the last reconciliation. The `source_reads` rows show `unread_parts` for
+  permissions and members. Reading every part clears only that kind's count.
 - For a [Slack source](connectors/slack.md#the-first-sync) above 64 channels,
   `unread_channels` counts channels whose first read has yet to finish, as of the
   last saved batch (needs v0.3.0).

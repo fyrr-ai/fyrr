@@ -513,6 +513,16 @@ async fn source_status(
             "quarantine_history": if incomplete {"incomplete"} else {"complete"},
             "quarantine_entries": (!incomplete || !counts.is_empty()).then_some(counts),
         });
+        // A listing advances independently of the content and authorization reads.
+        if crate::batch::group_listing(source) {
+            match crate::sync_lease::CursorLease::peek(config, id, SyncKind::Reconcile).await {
+                Ok(Some(state)) if !state.unread_parts.is_empty() => {
+                    row["reconcile_unread_parts"] = json!(state.unread_parts);
+                }
+                Ok(_) | Err(WriterError::CursorInvalid) => {}
+                Err(error) => return Err(error),
+            }
+        }
         if let Some(cursor) = &cursor {
             if !cursor.unread_parts.is_empty() {
                 row["unread_parts"] = json!(cursor.unread_parts);

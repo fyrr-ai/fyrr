@@ -18,6 +18,15 @@ use fyrr_core::version::Contract;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
+/// Only group scans can report unread parts on a listing.
+pub(crate) fn group_listing(source: &fyrr_core::config::SourceConfig) -> bool {
+    match source.provider.as_str() {
+        "gitlab" | "outlook" => source.scope.contains_key("group_id"),
+        "gmail" => source.scope.contains_key("group"),
+        _ => false,
+    }
+}
+
 /// Bounds of one content batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub(crate) struct Limits {
@@ -215,6 +224,19 @@ impl BatchChecker {
             cursor,
             listing: None,
             stats: KindStats::default(),
+        }
+    }
+
+    /// Refusals and withheld mailboxes explicitly revoke access. Only
+    /// transient failures omit permissions. A listing needs every part.
+    pub(crate) fn covers_all_parts(&self) -> bool {
+        if self.kind == SyncKind::Permissions {
+            !self
+                .stats
+                .unread_parts
+                .contains_key(&fyrr_core::connector::UnreadReason::TransientFailure)
+        } else {
+            self.stats.unread_parts.is_empty()
         }
     }
 
@@ -1146,6 +1168,15 @@ mod tests {
         checker.check(&listing, None).expect("listing");
         assert_eq!(checker.stats.listed_root_ids, 2);
         assert!(checker.stats.listing_complete);
+        use fyrr_core::connector::UnreadReason::{Forbidden, NotFound, TransientFailure};
+        let mut permissions = BatchChecker::new("src", SyncKind::Permissions, limits(), None);
+        assert!(checker.covers_all_parts() && permissions.covers_all_parts());
+        for reason in [Forbidden, NotFound, TransientFailure] {
+            checker.stats.unread_parts.insert(reason, 1);
+            permissions.stats.unread_parts.insert(reason, 1);
+            assert!(!checker.covers_all_parts());
+            assert_eq!(permissions.covers_all_parts(), reason != TransientFailure);
+        }
         let mut checker = BatchChecker::new("src", SyncKind::Reconcile, limits(), None);
         let error = checker
             .check(&listing, Some(&empty_document_changes()))

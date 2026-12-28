@@ -69,9 +69,16 @@ Two complete, successful empty project lists confirm that all projects are gone.
 
 If one project returns `403`, `404` or `500`, its documents stay in the index.
 Other projects still sync. With `sync`, a permissions read revokes access to
-that project's documents on `403` or `404`. After a `500`, it leaves published
-rights in place and grants no new access to that project. A member sync
-that encounters a `500` keeps the last complete account list. Check
+that project's documents on `403` or `404`. After a `500`, existing readers keep
+access to unchanged documents unless a removal is pending. New readers wait
+for a successful permissions read. If one reader replaces another, neither
+may have access until then. Changed documents stay hidden until GitLab
+confirms their readers. A member sync that encounters a `500` keeps the last
+complete account list.
+
+A [restored copy](../backup.md#backup-and-copy) waits for a complete listing
+and a complete permissions read. If you configured a members interval, it
+also waits for a complete account list. Check
 [`unread_parts`](../cli.md#sync-sources), restore access or retry, then sync and commit.
 
 ## Repository files (needs v0.3.0)

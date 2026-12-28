@@ -204,6 +204,7 @@ enum Body {
 }
 
 pub(super) struct Pending {
+    published: Arc<crate::commit::Taken>,
     /// The same content cursor that confirmed the pending revision chain.
     pub(super) content_cursor: Option<String>,
     /// Whether an envelope of the source, of any kind but members, which change
@@ -226,6 +227,74 @@ pub(super) struct Pending {
 }
 
 impl Preparation<'_> {
+    /// On a partial read only, check the most recent pending decision for
+    /// each root the provider left out. Follow confirmed links, newest first.
+    pub(super) async fn retain_pending(
+        &self,
+        context: ReadContext<'_>,
+        dataset: Option<&lance::Dataset>,
+        last: String,
+        mut named: std::collections::BTreeSet<String>,
+        permissions: &mut crate::prepare::HeldPermissions,
+        state: &mut CursorState,
+    ) -> Result<()> {
+        let pending = context.pending;
+        let mut next = Some(last);
+        let (_, root) = fyrr_storage::namespace_store(self.config)?;
+        let mut sequence = state.sequence;
+        while let Some(id) = next.filter(|id| !pending.published.contains(id)) {
+            let path = root.clone().join("envelopes").join(format!("{id}.json"));
+            let envelope = match pending
+                .bodies
+                .get::<Kept>(crate::scratch::index::Evidence::Preparation, path.as_ref())?
+            {
+                Some((_, held)) => held.value,
+                None => crate::io::stored_link(pending.store.as_ref(), &root, &id)
+                    .await?
+                    .ok_or(WriterError::PublicationInvalid)?,
+            };
+            let EnvelopePayload::Permissions(mut payload) = envelope.payload else {
+                return Err(WriterError::PublicationInvalid);
+            };
+            if envelope.source_id != self.source.id
+                || envelope.envelope_id != id
+                || envelope.sequence > sequence
+            {
+                return Err(WriterError::PublicationInvalid);
+            }
+            sequence = envelope
+                .sequence
+                .checked_sub(1)
+                .ok_or(WriterError::PublicationInvalid)?;
+            next = envelope.previous;
+            payload
+                .documents
+                .retain(|d| named.insert(d.root_id.clone()) && !d.readers.is_empty());
+            if !payload.documents.is_empty() {
+                permissions
+                    .retain_verified(
+                        self.config,
+                        &self.source.id,
+                        dataset,
+                        payload.documents,
+                        state,
+                        context.base,
+                    )
+                    .await?;
+                crate::prepare::permission_parts(
+                    self.config,
+                    &self.source.id,
+                    permissions,
+                    state,
+                    self.lease,
+                    context.base,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn scan(
         &self,
         cache: &mut CommandCache,
@@ -317,6 +386,7 @@ impl Preparation<'_> {
             }
         }
         Ok(Pending {
+            published: published.clone(),
             content_cursor: content.and_then(|state| state.cursor).or(fallback),
             source_pending,
             content_paths,

@@ -3,7 +3,7 @@
 use super::{build_envelope, put_envelope};
 use crate::{Result, WriterError};
 use fyrr_core::config::Config;
-use fyrr_core::connector::{ConnectorBatch, CursorState, SyncKind};
+use fyrr_core::connector::{ConnectorBatch, CursorState, DocumentPermission, SyncKind};
 use fyrr_core::envelope::*;
 use fyrr_core::write_contract;
 use std::sync::Arc;
@@ -190,10 +190,7 @@ impl HeldPermissions {
         let largest = self.largest_header(config, source, state, base)?;
         for mut document in documents {
             document.readers = tokens(&document.readers)?;
-            let bytes = item_bytes(&document);
-            self.alone(largest, bytes)?;
-            self.documents
-                .insert(document.root_id.clone(), (document, bytes));
+            self.push_tokens(document, largest)?;
         }
         for mut grant in container_grants {
             grant.readers = tokens(&grant.readers)?;
@@ -203,6 +200,45 @@ impl HeldPermissions {
                 .insert(grant.container_id.clone(), (grant, bytes));
         }
         self.end = Some(batch.cursor.end);
+        Ok(())
+    }
+
+    fn push_tokens(&mut self, document: DocumentPermission, largest: u64) -> Result<()> {
+        let bytes = item_bytes(&document);
+        self.alone(largest, bytes)?;
+        self.documents
+            .insert(document.root_id.clone(), (document, bytes));
+        Ok(())
+    }
+
+    /// The pending documents already carry reader tokens.
+    pub(crate) async fn retain_verified(
+        &mut self,
+        config: &Config,
+        source: &str,
+        dataset: Option<&lance::Dataset>,
+        documents: Vec<DocumentPermission>,
+        state: &CursorState,
+        base: &Option<BaseHead>,
+    ) -> Result<()> {
+        let previous = if let Some(dataset) = dataset {
+            let roots = documents
+                .iter()
+                .map(|d| d.root_id.clone())
+                .collect::<Vec<_>>();
+            crate::apply::content_state(dataset, source, &roots, &Default::default())
+                .await?
+                .0
+        } else {
+            Default::default()
+        };
+        let largest = self.largest_header(config, source, state, base)?;
+        for mut document in documents {
+            let prior = previous.get(&document.root_id);
+            if retain_published(&mut document, prior) {
+                self.push_tokens(document, largest)?;
+            }
+        }
         Ok(())
     }
 
@@ -436,4 +472,75 @@ pub(super) fn permission_envelope(
         state,
         base.clone(),
     )
+}
+
+/// Keep a pending removal. A reader also needs a published proof for
+/// the same revision. A later complete read states its own proof again.
+fn retain_published(
+    grant: &mut DocumentPermission,
+    published: Option<&crate::apply::DocumentState>,
+) -> bool {
+    use fyrr_core::limits::{Json, digest_json};
+    let verified = published.filter(|s| !s.deleted).and_then(|state| {
+        let revision = state.revision.as_deref()?;
+        let prior = state.permission.as_ref()?;
+        let bound = crate::apply::PermissionState::proof_revision(&grant.permission_revision)?;
+        (prior.proves(Some(revision)) && bound == revision).then_some((revision, prior))
+    });
+    let count = grant.readers.len();
+    grant
+        .readers
+        .retain(|reader| verified.is_some_and(|(_, p)| p.readers.binary_search(reader).is_ok()));
+    if grant.readers.len() == count {
+        return false;
+    }
+    grant.permission_revision = match verified {
+        Some((revision, _)) if !grant.readers.is_empty() => {
+            let digest = digest_json(&grant.readers, Json::Contract);
+            format!("fyrr:proof:v1:{revision}:retained-{}", &digest[7..])
+        }
+        _ => crate::apply::REQUIRE_PROOF.into(),
+    };
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::apply::{DocumentState, PermissionState};
+    use fyrr_core::connector::DocumentPermission;
+
+    #[test]
+    fn retained_readers_require_both_proofs_for_the_same_revision() {
+        let published = DocumentState {
+            revision: Some("first".into()),
+            permission: Some(PermissionState {
+                revision: Some("fyrr:proof:v1:first:published".into()),
+                readers: vec!["a".into(), "b".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for (revision, pending, expected) in [
+            ("first", vec!["a"], vec!["a"]),
+            ("first", vec!["a", "b", "c"], vec!["a", "b"]),
+            ("first", vec!["c"], vec![]),
+            ("first", vec!["b", "c"], vec!["b"]),
+            ("second", vec!["a"], vec![]),
+        ] {
+            let mut grant = DocumentPermission {
+                root_id: "root".into(),
+                permission_revision: format!("fyrr:proof:v1:{revision}:pending"),
+                readers: pending.into_iter().map(String::from).collect(),
+                containers: Vec::new(),
+            };
+            let old = grant.clone();
+            let changed = super::retain_published(&mut grant, Some(&published));
+            assert_eq!(grant.readers, expected);
+            assert_eq!(changed, grant.readers != old.readers);
+            assert_eq!(
+                changed,
+                grant.permission_revision != old.permission_revision
+            );
+        }
+    }
 }

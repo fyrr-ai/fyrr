@@ -75,10 +75,18 @@ impl PermissionState {
         self.revision.as_deref()?.strip_prefix("fyrr:proof:v1:")
     }
 
-    pub(super) fn proves(&self, revision: Option<&str>) -> bool {
-        self.proof()
-            .and_then(|proof| proof.rsplit_once(':'))
-            .is_some_and(|(bound, _)| Some(bound) == revision)
+    pub(crate) fn proof_revision(value: &str) -> Option<&str> {
+        value
+            .strip_prefix("fyrr:proof:v1:")?
+            .rsplit_once(':')
+            .map(|(bound, _)| bound)
+    }
+
+    pub(crate) fn proves(&self, revision: Option<&str>) -> bool {
+        self.revision
+            .as_deref()
+            .and_then(Self::proof_revision)
+            .is_some_and(|bound| Some(bound) == revision)
     }
 
     pub(super) fn readers_for(&self, revision: Option<&str>) -> &[String] {
