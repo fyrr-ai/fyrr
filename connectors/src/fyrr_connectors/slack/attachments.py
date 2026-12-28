@@ -20,25 +20,29 @@ class _SizeMismatch(Exception):
 
 
 @_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
-def _download(client, url, size, html, *, _retry):
+def _download(client, url, size, html, max_bytes, *, _retry):
     def read(response):
+        # A login page can have status 200 and a different size from the file.
+        kind = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+        disposition = response.headers.get("Content-Disposition", "").partition(";")[0]
+        attached = disposition.strip().lower() == "attachment"
+        web_page = kind in ("text/html", "application/xhtml+xml")
+        if response.status_code == 200 and web_page and not (attached and html):
+            raise ValueError("slack_response_invalid")
         try:
-            data = body(response, _retry, size, _SizeMismatch())
+            if attached or response.status_code != 200:
+                return body(response, _retry, size, _SizeMismatch())
+            data = _http.read_body(response, max_bytes, _SizeMismatch())
         except _SizeMismatch:
             return None
-        if isinstance(data, bytes):
-            # Login pages can arrive with status 200. Markup examples inside a file are fine.
-            kind = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
-            disposition = response.headers.get("Content-Disposition", "").partition(";")[0]
-            attached = disposition.strip().lower() == "attachment"
-            if kind in ("text/html", "application/xhtml+xml"):
-                if not (attached and html):
-                    raise ValueError("slack_response_invalid")
-            elif not attached and re.match(
-                rb"(?:\xef\xbb\xbf)?\s*<(?:!doctype\s+html|html|form)\b", data, re.I
-            ):
-                raise ValueError("slack_response_invalid")
-        return data
+        # Consume each leading comment once, without backtracking into its contents.
+        if re.match(
+            rb"(?:\xef\xbb\xbf)?\s*(?:<!--.*?-->\s*)*+<(?:!doctype\s+html|html|form)\b",
+            data,
+            re.I | re.S,
+        ):
+            raise ValueError("slack_response_invalid")
+        return data if len(data) == size else None
 
     with _http.response(client.session, "GET", url, client.token, auth=lambda r: r) as response:
         if response.status_code not in (302, 303):
@@ -92,6 +96,7 @@ def files(source, channel, messages=None):
         return
     shares = None
     client, identity = source.client, source.identity
+    max_bytes = min(source.context.limits.document_max_bytes, _http.MAX_RESPONSE)
     for row in client.files(channel.id):
         key, url = row["id"], row.get("url_private_download")
         if row.get("mode") not in ("hosted", "snippet") or row.get("is_external") or not url:
@@ -163,7 +168,7 @@ def files(source, channel, messages=None):
             updated_at=date(updated),
             version=json.dumps([kind, version, url.partition("?")[0]]),
             size=size if supported(name, kind) else None,
-            read=partial(_download, client, url, size, name.lower().endswith(HTML)),
+            read=partial(_download, client, url, size, name.lower().endswith(HTML), max_bytes),
         )
 
 

@@ -258,3 +258,16 @@ def test_only_the_first_download_gets_credentials(slack, slack_index, monkeypatc
     slack.upload(2, "login.html", b"<html>Sign in to Slack</html>")
     with pytest.raises(ValueError):
         slack_index.sync()
+
+
+@pytest.mark.parametrize(
+    "kind,size",
+    [("text/html", 37), ("text/html", 177), ("application/octet-stream", None)],
+)
+def test_login_instead_of_file(slack, slack_index, kind, size):
+    slack_index.scope["include_attachments"] = True
+    login = b" <!-- Slack -->\n<!doctype html><html><form>Sign in to Slack</form></html>"
+    slack.upload(1, data=login, size=size or len(login))
+    slack.download_headers = {"Content-Type": kind}
+    with pytest.raises(ValueError, match="slack_response_invalid"):
+        slack_index.sync()
