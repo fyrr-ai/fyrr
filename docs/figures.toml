@@ -1,5 +1,5 @@
 # Every published performance figure and where it comes from.
-# `scripts/check-docs` reads README.md, site/src/*.html and docs/**/*.md. It
+# `scripts/check-docs` reads README.md, site/src/**/*.html and docs/**/*.md. It
 # fails when a figure differs from its results file or its arithmetic, when the
 # file is missing, when the file does not record a field below, when its commit
 # is not in the history, and when a page states a figure in ms, seconds, %,
@@ -73,6 +73,177 @@ doc = "site/src/use-cases.html"
 results = "site/data/homepage-runs.json"
 text = "fyrr searches a million documents in ~{}&nbsp;ms"
 values = ["million_repeat_p50"]
+
+[[figure]]
+doc = "site/src/blog.html"
+results = "site/data/homepage-runs.json"
+row = "products[name=fyrr].runs[documents=1000000]"
+text = '<h2>A million documents in <b>{} ms</b>, with no database</h2>'
+values = ["repeat_c1_ms.p50"]
+
+[[figure]]
+doc = "site/src/blog.html"
+results = "site/data/homepage-runs.json"
+row = "products[name=fyrr].runs[documents=1000000]"
+text = 'and what the {} ms leaves out.'
+values = ["repeat_c1_ms.p50"]
+
+[[figure]]
+doc = "site/src/blog/a-million-documents-in-13-ms.html"
+results = "site/data/homepage-runs.json"
+row = "products[name=fyrr].runs[documents=1000000]"
+text = '<title>A million documents in {} ms, with no database · fyrr</title>'
+values = ["repeat_c1_ms.p50"]
+
+[[figure]]
+doc = "site/src/blog/a-million-documents-in-13-ms.html"
+results = "site/data/homepage-runs.json"
+row = "products[name=fyrr].runs[documents=1000000]"
+text = 'A million documents in <b>{} ms</b>, with no database'
+values = ["repeat_c1_ms.p50"]
+
+[[figure]]
+doc = "site/src/blog/a-million-documents-in-13-ms.html"
+results = "site/data/homepage-runs.json"
+row = "products[name=fyrr].runs[documents=1000000]"
+text = 'a search over a million documents in about {} milliseconds'
+values = ["repeat_c1_ms.p50"]
+
+[[figure]]
+doc = "site/src/blog/a-million-documents-in-13-ms.html"
+results = "site/data/homepage-runs.json"
+row = "products[name=fyrr].runs[documents=1000000]"
+text = 'What the {} ms leaves out'
+values = ["repeat_c1_ms.p50"]
+
+[[figure]]
+doc = "site/src/blog/a-million-documents-in-13-ms.html"
+results = "site/data/homepage-runs.json"
+row = "products[name=fyrr].runs[documents=1000000]"
+text = 'could never fit into {} ms'
+values = ["repeat_c1_ms.p50"]
+
+[[figure]]
+doc = "site/src/blog/a-million-documents-in-13-ms.html"
+results = "site/data/homepage-runs.json"
+row = "products[name=fyrr].runs[documents=1000000]"
+text = '<span>The same question again</span><span>{} ms</span><small>{} ms</small>'
+values = [{ at = "repeat_c1_ms.p50", format = ".1f" }, "repeat_c1_ms.p95"]
+
+[[figure]]
+doc = "site/src/blog/a-million-documents-in-13-ms.html"
+results = "site/data/homepage-runs.json"
+row = "products[name=fyrr].runs[documents=1000000]"
+text = '<span>A new question</span><span>{} ms</span><small>{} ms</small>'
+values = [{ at = "first_ask_c1_ms.p50", format = ".1f" }, "first_ask_c1_ms.p95"]
+
+[[figure]]
+doc = "site/src/blog/a-million-documents-in-13-ms.html"
+results = "site/data/homepage-runs.json"
+row = "products[name=fyrr].runs[documents=1000000]"
+text = '<span>The same again, 8 asking at once</span><span>{} ms</span><small>{} ms</small>'
+values = [{ at = "repeat_c8_ms.p50", format = ".1f" }, "repeat_c8_ms.p95"]
+
+[[figure]]
+doc = "site/src/blog/a-million-documents-in-13-ms.html"
+results = "site/data/homepage-runs.json"
+row = "products[name=fyrr].runs[documents=1000000]"
+text = '<span>A new one, 8 asking at once</span><span>{} ms</span><small>{} ms</small>'
+values = [{ at = "first_ask_c8_ms.p50", format = ".1f" }, "first_ask_c8_ms.p95"]
+
+[[figure]]
+doc = "site/src/blog/a-million-documents-in-13-ms.html"
+results = "site/data/homepage-runs.json"
+row = "products[name=fyrr].runs[documents=1000000]"
+text = 'A new question took {} ms.'
+values = [{ at = "first_ask_c1_ms.p50", format = ".1f" }]
+
+[[figure]]
+doc = "site/src/blog/a-million-documents-in-13-ms.html"
+results = "site/data/homepage-runs.json"
+row = "products[name=fyrr].runs[documents=1000000]"
+text = 'A question it has not seen took {} ms.'
+values = ["first_ask_c1_ms.p50"]
+
+[[figure]]
+doc = "site/src/blog/a-million-documents-in-13-ms.html"
+results = "site/data/homepage-runs.json"
+row = "products[name=fyrr].runs[documents=1000000]"
+text = 'and what the {} ms leaves out.'
+values = ["repeat_c1_ms.p50"]
+
+[[figure]]
+doc = "site/src/blog/a-million-documents-in-13-ms.html"
+results = "site/data/homepage-runs.json"
+row = "products[name=fyrr].runs[documents=1000000]"
+text = 'the median was {} ms for repeats and {} ms for new questions'
+values = [{ at = "repeat_c8_ms.p50", format = ".1f" }, { at = "first_ask_c8_ms.p50", format = ".1f" }]
+
+[[figure]]
+doc = "site/src/blog/a-million-documents-in-13-ms.html"
+results = "site/data/homepage-runs.json"
+row = "products[name=fyrr].runs[documents=1000000]"
+text = 'One new question in twenty took {} ms or more.'
+values = ["first_ask_c1_ms.p95"]
+
+[[figure]]
+doc = "site/src/blog/a-million-documents-in-13-ms.html"
+results = "site/data/homepage-runs.json"
+row = "products[name=fyrr].runs[documents=1000000]"
+text = '<b>{}<span>min</span></b>'
+values = [{ at = "index_seconds", scale = 0.016666666666666666 }]
+
+[[figure]]
+doc = "site/src/blog/a-million-documents-in-13-ms.html"
+results = "site/data/homepage-runs.json"
+row = "products[name=fyrr].runs[documents=1000000]"
+text = '<b>{}<span>MB</span></b>'
+values = [{ at = "idle_memory_bytes", scale = 0.000001 }]
+
+[[figure]]
+doc = "site/src/blog/a-million-documents-in-13-ms.html"
+results = "site/data/homepage-runs.json"
+row = "products[name=fyrr].runs[documents=1000000]"
+text = 'and {} GB at the peak of indexing'
+values = [{ at = "peak_memory_bytes", format = ".1f", scale = 0.000000001 }]
+
+[[figure]]
+doc = "site/src/blog/a-million-documents-in-13-ms.html"
+results = "site/data/homepage-runs.json"
+row = "products[name=fyrr].runs[documents=1000000]"
+text = '<b>{}<span>GB</span></b>'
+values = [{ at = "stored_bytes", format = ".1f", scale = 0.000000001 }]
+
+[[figure]]
+doc = "site/src/blog/a-million-documents-in-13-ms.html"
+results = "site/data/homepage-runs.json"
+row = "products[name=fyrr].runs[documents=1000000]"
+text = 'our million documents are {} GB of files.'
+values = [{ at = "stored_bytes", format = ".1f", scale = 0.000000001 }]
+
+# One frame of a 60 Hz screen.
+[[derived]]
+doc = "site/src/blog/a-million-documents-in-13-ms.html"
+text = "a 60 Hz screen needs {} ms to draw one frame"
+values = [{ expr = "1000 / 60", format = ".1f" }]
+
+[[derived]]
+doc = "site/src/blog/a-million-documents-in-13-ms.html"
+text = "The thin line marks {} ms, one frame of a 60 Hz screen."
+values = [{ expr = "1000 / 60", format = ".1f" }]
+
+[[limit]]
+doc = "site/src/blog/a-million-documents-in-13-ms.html"
+texts = [
+  "Looks at the head every 30 s.",
+  "Every 30 seconds the reader looks at the head.",
+  "A reader looks for a new version every 30 seconds",
+  "The copy may take 8 GiB of disk unless you set another limit",
+]
+
+[[example]]
+doc = "site/src/blog/a-million-documents-in-13-ms.html"
+texts = ["Slowest 5% from", "with the slowest 5% beside it", "an Intel i9-12900H with 32 GB of memory"]
 
 # Amazon S3 Standard list prices in dollars per request: GET and HEAD $0.0004
 # per 1,000; PUT, COPY, POST and LIST $0.005 per 1,000.

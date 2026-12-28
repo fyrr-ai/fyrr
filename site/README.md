@@ -21,7 +21,7 @@ Workers Static Assets runtime at `http://localhost:8486`, including its HTML
 routing, compression, headers, redirects and 404 handling.
 
 The build copies `../docs/`, exports Fumadocs and search, adds the homepage,
-the use-cases page and the 404 page, and checks links,
+the use-cases page, the blog and the 404 page, and checks links,
 anchors, assets and navigation coverage. Links outside `docs/` point to GitHub.
 It also writes `robots.txt`, `sitemap.xml` and `llms.txt` from the docs
 navigation, so a new docs page is listed in all three.
@@ -79,8 +79,8 @@ exported. Remove these exceptions once `bun.lock` holds no `domutils` older than
 
 Every other advisory remains fatal.
 
-The browser check visits every docs page and the use-cases page on desktop
-and phone, checks for horizontal overflow and browser errors, and exercises
+The browser check visits every docs page, the use-cases page and the blog on
+desktop and phone, checks for horizontal overflow and browser errors, and exercises
 search, result navigation, redirected URLs, the desktop table of contents and
 exact code copying. Install Chromium once with
 `bunx playwright install chromium`; `CHROME_PATH` can select another binary.
@@ -90,12 +90,14 @@ exact code copying. Install Chromium once with
 | Path | Content |
 | --- | --- |
 | `src/base.css` | Styles of every page: tokens, font, header, headings, buttons, call to action and footer. Pages add only their own layout |
-| `src/screens.css` | Styles the homepage and the use-cases page share: large type on flat colours |
+| `src/screens.css` | Styles the homepage, the use-cases page and the blog share: large type on flat colours |
 | `src/head.html`, `src/header.html`, `src/cta.html`, `src/footer.html` | Shared charset/viewport/favicon, header, call to action and footer markup |
 | `src/site.js` | Shared reveal, footer sea and lighthouse |
 | `lib/site.ts` | Assembles the shared pieces for the static pages (`scripts/finalize.ts`) and the docs layout |
 | `src/page.html` | Homepage |
 | `src/use-cases.html` | Use-cases page |
+| `src/blog.html` | Blog: the list of posts, newest first |
+| `src/blog/*.html` | Posts. A file becomes `/blog/<its name>`; add it to the list in `src/blog.html` and register its figures in `../docs/figures.toml` |
 | `data/homepage-runs.json` | The measured runs behind the homepage's table, published as `/homepage-runs.json` |
 | `src/*.js` | Procedural map, coasts, fog and homepage interactions |
 | `src/404.html` | Custom 404 page |

@@ -66,13 +66,15 @@ try {
     const copiedCode = await page.evaluate(() => navigator.clipboard.readText());
     assert.equal(copiedCode.trimEnd(), expectedCode.trimEnd(), 'Copy keeps the exact code text');
     await page.screenshot({ path: `${process.env.REPORT_DIR ?? '../target'}/fumadocs-${width}.png` });
-    await page.goto(`${base}/use-cases`);
-    for (const size of [width, 320]) {
-      await page.setViewportSize({ width: size, height: 900 });
-      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `Overflow: use-cases at ${size}`);
+    for (const path of ['/use-cases', '/blog', '/blog/a-million-documents-in-13-ms']) {
+      await page.goto(`${base}${path}`);
+      for (const size of [width, 320]) {
+        await page.setViewportSize({ width: size, height: 900 });
+        assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `Overflow: ${path} at ${size}`);
+      }
     }
     assert.deepEqual(errors, [], `Browser errors at ${width}`);
     await context.close();
-    console.log(`${width}px: ${navigation.reduce((count, [, entries]) => count + entries.length, 0)} docs pages, legacy URL, Unicode font loading, search, result navigation, ${width >= 992 ? 'desktop table of contents, ' : ''}exact code copying, use cases passed`);
+    console.log(`${width}px: ${navigation.reduce((count, [, entries]) => count + entries.length, 0)} docs pages, legacy URL, Unicode font loading, search, result navigation, ${width >= 992 ? 'desktop table of contents, ' : ''}exact code copying, use cases, blog passed`);
   }
 } finally { await browser.close(); }
