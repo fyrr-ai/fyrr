@@ -13,6 +13,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -299,6 +300,24 @@ def exercise(
         if not ok:
             raise AssertionError("expected document missing")
 
+    def revoked():
+        if hits():
+            raise AssertionError("revoked document visible")
+
+    def sync_rights(expect):
+        # Google's servers can disagree for minutes after a sharing change. A sync that
+        # meets this keeps the old rights, and a later one brings the new ones.
+        deadline = time.monotonic() + (60 if name == "google-calendar" else 0)
+        while True:
+            try:
+                cli("writer", "sync", "live", *rights)
+                cli("writer", "commit")
+                return expect()
+            except (AssertionError, subprocess.CalledProcessError):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(2)
+
     visible()
     if name == "teams" and revoke:
         from live_simulated.teams import check_thread
@@ -313,14 +332,9 @@ def exercise(
         cli("writer", "commit")
         visible()
         revoke()
-        cli("writer", "sync", "live", *rights)
-        cli("writer", "commit")
-        if hits():
-            raise AssertionError("revoked document visible")
+        sync_rights(revoked)
         restore()
-        cli("writer", "sync", "live", *rights)
-        cli("writer", "commit")
-        visible()
+        sync_rights(visible)
         if name == "s3":
             # RustFS policies do not prove AWS IAM behavior.
             return "COMPATIBILITY (RustFS)"

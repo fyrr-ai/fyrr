@@ -7,8 +7,6 @@
 >   attachments.
 > - **Needs** a service account (needs v0.3.0) or an OAuth access token with `calendar.events.readonly`.
 > - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
-> - **Tested** only against an imitation of the service, so start with test data
->   ([what this means](README.md#all-connectors)).
 
 ## Setup
 

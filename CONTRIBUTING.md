@@ -216,6 +216,11 @@ indexed content stays the same. Add `--only <provider>` to repeat one check.
   requests and Metadata. Its key in `github/private_key` does not expire. The
   entry also needs the person's numeric `reader_id`. The check has no token for
   them and compares the effective permission that GitHub reports.
+- **Google Calendar** deletes and adds the sharing rule of a second service
+  account. The first service account creates and owns the calendar, so the check
+  needs only a Google Cloud project with the Calendar API and no billing. Share
+  the calendar with nobody else. Store both JSON keys on one line. They do not
+  expire.
 - **Jira** hands the project lead from the person in `reader_account_id` to the
   sync account and back. Nobody else may browse the project. The reader must be a
   person, because the connector grants nothing to service accounts, so the check
