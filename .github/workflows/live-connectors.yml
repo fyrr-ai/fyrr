@@ -142,6 +142,8 @@ jobs:
       knowledge: ${{ matrix.group == 'knowledge' && (steps.verify.outputs.knowledge || '{}') || '' }}
       gitlab: ${{ matrix.group == 'gitlab' && (steps.verify.outputs.gitlab || '{}') || '' }}
       gitea-forgejo: ${{ matrix.group == 'gitea-forgejo' && (steps.verify.outputs.gitea-forgejo || '{}') || '' }}
+      mattermost: ${{ matrix.group == 'mattermost' && (steps.verify.outputs.mattermost || '{}') || '' }}
+      paperless-ngx: ${{ matrix.group == 'paperless-ngx' && (steps.verify.outputs.paperless-ngx || '{}') || '' }}
       discourse: ${{ matrix.group == 'discourse' && (steps.verify.outputs.discourse || '{}') || '' }}
       zulip: ${{ matrix.group == 'zulip' && (steps.verify.outputs.zulip || '{}') || '' }}
       youtrack: ${{ matrix.group == 'youtrack' && (steps.verify.outputs.youtrack || '{}') || '' }}
@@ -152,7 +154,7 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
-        group: [storage, knowledge, gitlab, gitea-forgejo, discourse, zulip, youtrack, confluence-dc, jira-dc, simulated]
+        group: [storage, knowledge, gitlab, gitea-forgejo, mattermost, paperless-ngx, discourse, zulip, youtrack, confluence-dc, jira-dc, simulated]
     steps:
       - *checkout
       - *uv

@@ -73,6 +73,10 @@ check the account's history access.
 
 ## Check locally
 
+The daily Docker check reads a public channel with a non-admin account.
+A fixed reader finds both a thread reply and a standalone post. An outsider
+finds neither.
+
 1. Start [Mattermost Docker Preview](https://docs.mattermost.com/deployment-guide/quick-start-evaluation/docker-preview)
    on loopback. Create a team, a public channel and a test account. In the
    System Console, enable personal access tokens (`EnableUserAccessTokens`). Follow

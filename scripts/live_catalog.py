@@ -14,6 +14,8 @@ GROUPS = {
     "knowledge": ("bookstack", "mediawiki", "outline"),
     "gitlab": ("gitlab",),
     "gitea-forgejo": ("gitea", "forgejo"),
+    "mattermost": ("mattermost",),
+    "paperless-ngx": ("paperless-ngx",),
     "discourse": ("discourse",),
     "zulip": ("zulip",),
     "youtrack": ("youtrack",),
