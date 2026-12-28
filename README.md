@@ -3,10 +3,15 @@
 </p>
 
 <p align="center">
-  <a href="https://fyrr.dev">Website</a> ·
-  <a href="#quick-start">Quick start</a> ·
-  <a href="https://fyrr.dev/docs">Docs</a> ·
-  <a href="CHANGELOG.md">Changelog</a>
+  <a href="https://github.com/fyrr-ai/fyrr/releases"><img src="https://img.shields.io/github/v/release/fyrr-ai/fyrr?color=ffea5d" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-ffea5d" alt="License: Apache-2.0"></a>
+</p>
+
+<p align="center">
+  <a href="https://fyrr.dev"><img src="https://img.shields.io/badge/-Website-ffea5d?style=for-the-badge" alt="Website"></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/-Quick_start-ffea5d?style=for-the-badge" alt="Quick start"></a>
+  <a href="https://fyrr.dev/docs"><img src="https://img.shields.io/badge/-Docs-ffea5d?style=for-the-badge" alt="Docs"></a>
+  <a href="https://github.com/fyrr-ai/fyrr/discussions"><img src="https://img.shields.io/badge/-Discussions-ffea5d?style=for-the-badge" alt="Discussions"></a>
 </p>
 
 fyrr is open source full-text and vector search for teams and their agents: blazing fast, scalable
