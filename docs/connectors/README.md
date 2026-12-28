@@ -3,7 +3,7 @@
 > **In short**
 >
 > - A connector copies documents, and who may read them, from one service into
->   fyrr. There are 63 of them, listed [below](#all-connectors).
+>   fyrr. There are 64 of them, listed [below](#all-connectors).
 > - To add one, install it, give it a read-only credential, describe it in
 >   `fyrr.toml`, then sync and commit.
 > - For other services, [import a JSON Lines file](jsonl.md) (needs v0.3.0) or
@@ -157,6 +157,7 @@ supports `fixed`.
 | [Jira Data Center](jira-dc.md) | `jira-dc` | Issues without a security level in one project | Profiles | Daily |
 | [Linear](linear.md) | `linear` | Issues in the teams you select | Profiles | Daily |
 | [monday.com](monday.md) | `monday` | Items on one board | Profiles | Daily |
+| [Shortcut](shortcut.md) (needs v0.3.0) | `shortcut` | Stories and epics of one workspace with comments | Fixed readers only | Simulated |
 | [Trello](trello.md) | `trello` | Open cards on one board | Profiles | Daily |
 | [YouTrack](youtrack.md) | `youtrack` | Unrestricted issues in one project | Profiles | Daily |
 

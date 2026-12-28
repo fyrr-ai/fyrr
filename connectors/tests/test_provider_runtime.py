@@ -83,6 +83,7 @@ BUNDLED = [
     "salesforce",
     "servicenow",
     "sharepoint",
+    "shortcut",
     "slack",
     "smb",
     "snowflake",
@@ -125,7 +126,15 @@ def test_bundled_connectors_are_installed_providers() -> None:
         for entry in discovered["providers"]
         if entry["info"]["connection_types"] == ["fixed"]
     }
-    assert fixed_only == {"forgejo", "gitea", "granola", "jsonl", "mattermost", "paperless-ngx"}
+    assert fixed_only == {
+        "forgejo",
+        "gitea",
+        "granola",
+        "jsonl",
+        "mattermost",
+        "paperless-ngx",
+        "shortcut",
+    }
     # Only Google Drive states a revision order (#915).
     ordered = {
         entry["entry_point"]

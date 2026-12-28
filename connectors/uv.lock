@@ -619,6 +619,9 @@ servicenow = [
 sharepoint = [
     { name = "requests" },
 ]
+shortcut = [
+    { name = "requests" },
+]
 slack = [
     { name = "requests" },
 ]
@@ -731,6 +734,7 @@ requires-dist = [
     { name = "requests", marker = "extra == 'salesforce'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'servicenow'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'sharepoint'", specifier = ">=2.32,<3" },
+    { name = "requests", marker = "extra == 'shortcut'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'slack'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'snowflake'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'teams'", specifier = ">=2.32,<3" },
@@ -742,7 +746,7 @@ requires-dist = [
     { name = "requests", marker = "extra == 'zulip'", specifier = ">=2.32,<3" },
     { name = "smbprotocol", marker = "extra == 'smb'", specifier = ">=1.15,<2" },
 ]
-provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "jsonl", "airtable", "asana", "azure-blob", "azure-devops", "bitbucket", "bookstack", "box", "clickup", "coda", "confluence", "confluence-dc", "discord", "discourse", "dropbox", "dynamics-365", "forgejo", "gcs", "gitbook", "gitea", "gitlab", "gmail", "google-calendar", "google-chat", "granola", "guru", "hubspot", "imap", "intercom", "linear", "mattermost", "mediawiki", "miro", "monday", "nextcloud", "onedrive", "onenote", "outline", "postgresql", "outlook", "outlook-calendar", "paperless-ngx", "rss", "s3", "salesforce", "servicenow", "sharepoint", "smb", "snowflake", "teams", "trello", "web", "youtrack", "zendesk", "zoom", "zulip"]
+provides-extras = ["testkit", "documents", "google-drive", "notion", "github", "slack", "jira", "jira-dc", "jsonl", "airtable", "asana", "azure-blob", "azure-devops", "bitbucket", "bookstack", "box", "clickup", "coda", "confluence", "confluence-dc", "discord", "discourse", "dropbox", "dynamics-365", "forgejo", "gcs", "gitbook", "gitea", "gitlab", "gmail", "google-calendar", "google-chat", "granola", "guru", "hubspot", "imap", "intercom", "linear", "mattermost", "mediawiki", "miro", "monday", "nextcloud", "onedrive", "onenote", "outline", "postgresql", "outlook", "outlook-calendar", "paperless-ngx", "rss", "s3", "salesforce", "servicenow", "sharepoint", "shortcut", "smb", "snowflake", "teams", "trello", "web", "youtrack", "zendesk", "zoom", "zulip"]
 
 [package.metadata.requires-dev]
 dev = [

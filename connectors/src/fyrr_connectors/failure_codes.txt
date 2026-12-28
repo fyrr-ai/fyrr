@@ -529,6 +529,10 @@ sharepoint_page_invalid
 sharepoint_site_invalid
 sharepoint_state_invalid
 sharepoint_url_invalid
+shortcut_comment_invalid
+shortcut_item_invalid
+shortcut_page_invalid
+shortcut_workspace_mismatch
 slack_acl_snapshot_limit
 slack_auth_failure
 slack_batch_limit

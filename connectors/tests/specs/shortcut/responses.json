@@ -1,0 +1,217 @@
+{
+  "source": "https://registry.npmjs.org/@shortcut/client/-/client-3.6.0.tgz (lib/v4/generated/data-contracts.d.cts)",
+  "fetched": "2026-12-26",
+  "license": "MIT (see LICENSE)",
+  "projection": "REST API v4 GET responses that the connector reads. The TypeScript interfaces as JSON schemas, with the fields that it uses. A question mark means not required, and null means nullable. Most fields are optional there because the fields parameter can leave them out.",
+  "responses": {
+    "/api/v4/whoami": "WhoamiEntityWrapper",
+    "/api/v4/{workspace-slug}/stories": "StoryEntityListWrapper",
+    "/api/v4/{workspace-slug}/epics": "EpicEntityListWrapper",
+    "/api/v4/{workspace-slug}/stories/{story-public-id}/comments": "StoryCommentEntityListWrapper",
+    "/api/v4/{workspace-slug}/epics/{epic-public-id}/comments": "EpicCommentEntityListWrapper"
+  },
+  "components": {
+    "schemas": {
+      "WhoamiEntityWrapper": {
+        "type": "object",
+        "required": ["$schema", "entity"],
+        "properties": {
+          "$schema": {"type": "string"},
+          "entity": {"$ref": "#/components/schemas/Whoami"}
+        }
+      },
+      "Whoami": {
+        "type": "object",
+        "properties": {
+          "entity_type": {"type": "string", "enum": ["whoami"]},
+          "workspace": {"$ref": "#/components/schemas/WorkspaceSlim"}
+        }
+      },
+      "WorkspaceSlim": {
+        "type": "object",
+        "properties": {
+          "entity_type": {"type": "string", "enum": ["workspace:slim"]},
+          "slug": {"type": "string"}
+        }
+      },
+      "StoryEntityListWrapper": {
+        "type": "object",
+        "required": ["$schema", "current_items", "current_page", "entities", "total_items", "total_pages"],
+        "properties": {
+          "$schema": {"type": "string"},
+          "current_items": {"type": "integer"},
+          "current_page": {"type": "integer"},
+          "entities": {"type": "array", "items": {"$ref": "#/components/schemas/Story"}},
+          "next_page_url": {"type": "string"},
+          "total_items": {"type": "integer"},
+          "total_pages": {"type": "integer"}
+        }
+      },
+      "EpicEntityListWrapper": {
+        "type": "object",
+        "required": ["$schema", "current_items", "current_page", "entities", "total_items", "total_pages"],
+        "properties": {
+          "$schema": {"type": "string"},
+          "current_items": {"type": "integer"},
+          "current_page": {"type": "integer"},
+          "entities": {"type": "array", "items": {"$ref": "#/components/schemas/Epic"}},
+          "next_page_url": {"type": "string"},
+          "total_items": {"type": "integer"},
+          "total_pages": {"type": "integer"}
+        }
+      },
+      "StoryCommentEntityListWrapper": {
+        "type": "object",
+        "required": ["$schema", "current_items", "current_page", "entities", "total_items", "total_pages"],
+        "properties": {
+          "$schema": {"type": "string"},
+          "current_items": {"type": "integer"},
+          "current_page": {"type": "integer"},
+          "entities": {"type": "array", "items": {"$ref": "#/components/schemas/Comment"}},
+          "next_page_url": {"type": "string"},
+          "total_items": {"type": "integer"},
+          "total_pages": {"type": "integer"}
+        }
+      },
+      "EpicCommentEntityListWrapper": {
+        "type": "object",
+        "required": ["$schema", "current_items", "current_page", "entities", "total_items", "total_pages"],
+        "properties": {
+          "$schema": {"type": "string"},
+          "current_items": {"type": "integer"},
+          "current_page": {"type": "integer"},
+          "entities": {"type": "array", "items": {"$ref": "#/components/schemas/ThreadedComment"}},
+          "next_page_url": {"type": "string"},
+          "total_items": {"type": "integer"},
+          "total_pages": {"type": "integer"}
+        }
+      },
+      "Story": {
+        "type": "object",
+        "properties": {
+          "app_url": {"type": "string"},
+          "archived": {"type": "boolean"},
+          "comments": {"$ref": "#/components/schemas/NestedCommentSlimList"},
+          "description": {"type": "string"},
+          "entity_type": {"type": "string", "enum": ["story"]},
+          "id": {"type": "integer"},
+          "name": {"type": "string"},
+          "requester": {"$ref": "#/components/schemas/MemberSlim"},
+          "updated_at": {"type": "string", "format": "date-time"},
+          "workflow_state": {"$ref": "#/components/schemas/WorkflowStateSlim"}
+        }
+      },
+      "Epic": {
+        "type": "object",
+        "properties": {
+          "app_url": {"type": "string"},
+          "archived": {"type": "boolean"},
+          "comments": {"$ref": "#/components/schemas/NestedThreadedCommentSlimList"},
+          "description": {"type": "string"},
+          "entity_type": {"type": "string", "enum": ["epic"]},
+          "epic_state": {"$ref": "#/components/schemas/EpicStateSlim"},
+          "id": {"type": "integer"},
+          "name": {"type": "string"},
+          "requester": {"$ref": "#/components/schemas/MemberSlim", "nullable": true},
+          "updated_at": {"type": "string", "format": "date-time"}
+        }
+      },
+      "NestedCommentSlimList": {
+        "type": "object",
+        "required": ["current_items", "entities", "list_url", "total_items"],
+        "properties": {
+          "current_items": {"type": "integer"},
+          "entities": {"type": "array", "items": {"$ref": "#/components/schemas/CommentSlim"}},
+          "list_url": {"type": "string"},
+          "total_items": {"type": "integer"}
+        }
+      },
+      "NestedThreadedCommentSlimList": {
+        "type": "object",
+        "required": ["current_items", "entities", "list_url", "total_items"],
+        "properties": {
+          "current_items": {"type": "integer"},
+          "entities": {"type": "array", "items": {"$ref": "#/components/schemas/ThreadedCommentSlim"}},
+          "list_url": {"type": "string"},
+          "total_items": {"type": "integer"}
+        }
+      },
+      "CommentSlim": {
+        "type": "object",
+        "required": ["app_url", "deleted", "entity_type", "id", "text", "uri"],
+        "properties": {
+          "app_url": {"type": "string", "nullable": true},
+          "deleted": {"type": "boolean"},
+          "entity_type": {"type": "string", "enum": ["comment:slim"]},
+          "id": {"type": "integer", "nullable": true},
+          "text": {"type": "string", "nullable": true},
+          "uri": {"type": "string", "nullable": true}
+        }
+      },
+      "ThreadedCommentSlim": {
+        "type": "object",
+        "properties": {
+          "app_url": {"type": "string"},
+          "deleted": {"type": "boolean"},
+          "entity_type": {"type": "string", "enum": ["threaded-comment:slim"]},
+          "id": {"type": "integer"},
+          "text": {"type": "string"},
+          "uri": {"type": "string"}
+        }
+      },
+      "Comment": {
+        "type": "object",
+        "properties": {
+          "app_url": {"type": "string", "nullable": true},
+          "deleted": {"type": "boolean"},
+          "entity_type": {"type": "string", "enum": ["comment"]},
+          "id": {"type": "integer", "nullable": true},
+          "text": {"type": "string", "nullable": true},
+          "uri": {"type": "string", "nullable": true}
+        }
+      },
+      "ThreadedComment": {
+        "type": "object",
+        "properties": {
+          "app_url": {"type": "string", "nullable": true},
+          "deleted": {"type": "boolean"},
+          "entity_type": {"type": "string", "enum": ["threaded-comment"]},
+          "id": {"type": "integer", "nullable": true},
+          "text": {"type": "string", "nullable": true},
+          "uri": {"type": "string", "nullable": true}
+        }
+      },
+      "MemberSlim": {
+        "type": "object",
+        "required": ["entity_type", "id", "name", "uri"],
+        "properties": {
+          "entity_type": {"type": "string", "enum": ["member:slim"]},
+          "id": {"type": "string"},
+          "name": {"type": "string"},
+          "uri": {"type": "string"}
+        }
+      },
+      "WorkflowStateSlim": {
+        "type": "object",
+        "required": ["entity_type", "id", "name", "uri", "workflow_name"],
+        "properties": {
+          "entity_type": {"type": "string", "enum": ["workflow-state:slim"]},
+          "id": {"type": "integer"},
+          "name": {"type": "string"},
+          "uri": {"type": "string"},
+          "workflow_name": {"type": "string"}
+        }
+      },
+      "EpicStateSlim": {
+        "type": "object",
+        "required": ["entity_type", "id", "name", "type"],
+        "properties": {
+          "entity_type": {"type": "string", "enum": ["epic-state:slim"]},
+          "id": {"type": "integer"},
+          "name": {"type": "string"},
+          "type": {"type": "string"}
+        }
+      }
+    }
+  }
+}

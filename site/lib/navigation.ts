@@ -508,6 +508,11 @@ export const navigation = [
         "Pages of one site, and the files of a library folder."
       ],
       [
+        "connectors/shortcut.md",
+        "Shortcut",
+        "Stories and epics with their comments."
+      ],
+      [
         "connectors/slack.md",
         "Slack",
         "Conversations and threads in public and private channels."
