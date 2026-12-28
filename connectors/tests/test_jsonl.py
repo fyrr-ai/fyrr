@@ -122,19 +122,39 @@ def test_onyx_export(tmp_path, monkeypatch, caplog):
         yield cases[0]
         try:
             raise OSError
-        except OSError:
-            logger.warning("failed to read the next document")
+        except OSError as exc:
+            logger.warning("Failed to fetch attachments for page %s: %s", 1, exc)
+
+    attachment = "Error processing attachment %s: %s"
+
+    def reported(_, warning):
+        yield cases[0]
+        logger.warning(*warning)
+
+    for warning in (
+        ("Failed to fetch message email_id=%r; skipping", "2"),
+        ("Skipping TestRail case because case id is missing or invalid: %s", None),
+        ("Item without ID found, skipping",),
+        ("Item %s details not found, skipping", "2"),
+        (attachment, "a.csv", "Failed to download attachment: 500"),
+        (attachment, {"unexpected": True}),
+    ):
+        counts = export["Counts"]()
+        with pytest.raises(export["Refused"]):
+            snapshot(failed, "private-42", lambda _, w=warning: reported(_, w), counts)
+        assert counts.failed == 1
+        assert not failed.exists()
+    with pytest.raises(export["Refused"]):
+        snapshot(failed, "private-42", partial, export["Counts"]())
 
     def _process_page(_):
         yield cases[0]
-        logger.warning("Error processing attachment %s: %s", "a.csv", "failed")
+        logger.warning(attachment, "a.zip", "Unsupported file type: a.zip")
+        logger.warning(attachment, "b.txt", "No text extracted for b.txt")
 
-    for load in (partial, _process_page):
-        counts = export["Counts"]()
-        with pytest.raises(export["Refused"]):
-            snapshot(failed, "private-42", load, counts)
-        assert counts.failed == 1
-        assert not failed.exists()
+    counts = export["Counts"]()
+    snapshot(tmp_path / "healthy", "private-42", _process_page, counts)
+    assert counts.written == 1 and not counts.failed
     assert not any(record.name == logger.name for record in caplog.records)
     assert path.read_bytes() == line
 

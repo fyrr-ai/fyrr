@@ -66,6 +66,29 @@ def check_reads(counts):
     logger = logging.getLogger("onyx.utils.logger")
     failed = False
 
+    def skipped_read(record):
+        # Drupal Wiki uses one template for failures, unsupported types and empty files.
+        if record.msg == "Error processing attachment %s: %s":
+            match record.args:
+                case (_, str() as reason):
+                    return reason.startswith("Failed to ")
+                case _:
+                    return True
+        # Inspect only the template. Some connectors report a skip outside an except block.
+        message = record.msg.casefold() if isinstance(record.msg, str) else ""
+        return "skipping" in message and any(
+            term in message
+            for term in (
+                "failed",
+                "invalid",
+                "missing",
+                "unreadable",
+                "without id",
+                "not found",
+                "instead got",
+            )
+        )
+
     def inspect_read(record):
         nonlocal failed
         # Optional bucket discovery and parser fallbacks can still succeed.
@@ -74,15 +97,9 @@ def check_reads(counts):
             "Failed to process with Unstructured: %s. Falling back to normal processing.",
         ):
             return False
-        # Drupal Wiki reports attachment errors after leaving the except block.
         if record.levelno >= logging.ERROR or (
             record.levelno >= logging.WARNING
-            and (
-                sys.exception() is not None
-                or record.exc_info
-                or record.funcName == "_process_page"
-                or record.msg == "Item %s details not found, skipping"
-            )
+            and (sys.exception() is not None or record.exc_info or skipped_read(record))
         ):
             failed = True
         return False

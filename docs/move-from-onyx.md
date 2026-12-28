@@ -64,8 +64,10 @@ The script publishes nothing if it detects a failed read, incomplete table,
 invalid row or export without text. It checks for errors that Onyx only
 logs. In that case `failed` counts at least one failure because the log
 may omit the number of affected documents. Check the connector in Onyx,
-the space available and the Onyx version. A provider can still omit data
-silently. Check the contents as well as the counts before replacing files.
+the space available and the Onyx version. Even when the export succeeds,
+Onyx can skip or truncate documents at a source's size limit. A provider
+can also omit data silently. Check both contents and counts before
+replacing files.
 
 ### Try one file on the sample server
 
