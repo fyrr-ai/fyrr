@@ -495,7 +495,7 @@ texts = [
   "expect to wait about 10 seconds for each process",
   "| Body | 256 MiB, or",
   "| One row | 1 MiB |",
-  "| Text of a row | 16 KiB |",
+  "| Text of a row or section | 16 KiB |",
   "| `settings` | 64 KiB |",
   "with 512 bytes for each row | 1.5 GiB |",
   "| Pause while the body arrives | 30 seconds |",

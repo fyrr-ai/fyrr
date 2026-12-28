@@ -103,8 +103,9 @@ COPY documents TO 'documents.parquet' (FORMAT parquet);
 
 ## Columns
 
-One row is one *record*. A document written through the API is one record. A connector
-document can be several, with the same `source_id` and `root_id`.
+One row is one *record*. A connector document or an API document with
+[sections](http-write.md#sections-needs-v030) (needs v0.3.0) can span several
+rows with the same `source_id` and `root_id`.
 
 | Column | What it holds |
 | --- | --- |

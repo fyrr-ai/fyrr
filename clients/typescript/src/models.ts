@@ -508,6 +508,8 @@ export interface UpsertRow {
   readers?: string[];
   /** The vector of the row's text, of the namespace's dimension. */
   vector?: number[] | null;
+  /** Ordered passages instead of the row's text and vector. Locations must be distinct. */
+  sections?: Section[] | null;
   /** Exact URI for fetch, 1–4096 bytes. Defaults to `id`. */
   source_uri?: string | null;
   /** Kind of document, 1–512 bytes. Defaults to `api`. */
@@ -519,6 +521,33 @@ export interface UpsertRow {
   /** Source update time as an RFC 3339 timestamp. */
   updated_at?: string | null;
   [key: string]: unknown;
+}
+
+/** A section of document text with its location (heading, sheet, slide, page). */
+export interface Section {
+  text: string;
+  location?: Location | null;
+  /** Only readers also named on the document. Omit to inherit its readers. Refused in open namespaces. */
+  readers?: string[];
+  /**
+   * The section's own vector, stored as its record in place of an embedding
+   * of the text. It has the namespace's dimension, finite elements and a
+   * nonzero length, and the text is one chunk (at most 16 KiB).
+   */
+  vector?: number[] | null;
+}
+
+/** Where a section sits in its source document. */
+export interface Location {
+  /**
+   * `heading`, `sheet`, `slide`, `page`, `message` or another
+   * connector-defined kind.
+   */
+  kind: string;
+  /** Human label: heading text, sheet name. */
+  label?: string | null;
+  /** Ordinal: slide or page number, first sheet row. */
+  index?: number | null;
 }
 
 /** Fields common to upserts and patches. Patches cannot set document metadata. */

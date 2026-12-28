@@ -89,11 +89,17 @@ impl Payload {
         #[derive(Deserialize)]
         struct FirstRow {
             vector: Option<serde::de::IgnoredAny>,
+            sections: Option<Vec<Passage>>,
+        }
+        #[derive(Deserialize)]
+        struct Passage {
+            vector: Option<serde::de::IgnoredAny>,
         }
         let Some(row) = self.upserts.0.first() else {
             return Ok(false);
         };
-        Ok(read::<FirstRow>(row)?.vector.is_some())
+        let row = read::<FirstRow>(row)?;
+        Ok(row.vector.is_some() || row.sections.iter().flatten().any(|s| s.vector.is_some()))
     }
 }
 
@@ -342,8 +348,7 @@ pub(super) struct Upsert {
     pub(super) updated_at: Option<chrono::DateTime<chrono::Utc>>,
     pub(super) id: String,
     pub(super) readers: Vec<String>,
-    pub(super) text: String,
-    pub(super) vector: Option<Vec<f32>>,
+    pub(super) sections: Vec<Section>,
 }
 
 impl From<fyrr_core::attributes::AttributeError> for ApiError {
@@ -976,24 +981,79 @@ pub(super) fn checked(
             .cloned()
             .collect(),
     );
+    // A published attribute or text key named "sections" keeps its meaning.
+    let accepts_sections = text_key != "sections"
+        && !attributes.contains_key("sections")
+        && !vectors.contains_key("sections");
+    let open = config
+        .namespace
+        .settings
+        .write_api
+        .as_ref()
+        .is_some_and(|api| api.open);
+    let mut sectioned = false;
+    let (mut supplied, mut missing) = (false, false);
     for raw in std::mem::take(&mut body.upserts.0) {
         let (id, row) = Row::keyed_with_named(raw, config, text_key, &vector_specs)?;
         unique(&id)?;
         let readers = row.readers?.unwrap_or_default();
-        let text = row.text?.ok_or(ApiError::TEXT_MISSING)?;
-        if text.len() > crate::chunk::MAX_BYTES {
-            // A row is one record: no chunking. The reader counts every row
-            // of such a namespace as a document
-            // (`PreparedReader::scan_documents`).
-            return Err(ApiError::TEXT_TOO_LARGE);
+        let mut values = row.attributes;
+        let sections = if accepts_sections
+            && let Some(value) = values.remove("sections")
+            && let Some(sections) =
+                fyrr_core::http_api::write_sections(value).map_err(|_| ApiError::BODY_INVALID)?
+        {
+            if row.text?.is_some() || row.vector?.is_some() {
+                return Err(ApiError::DOCUMENT_INVALID);
+            }
+            sectioned = true;
+            for section in &sections {
+                if open && section.readers.is_some() {
+                    return Err(ApiError::READERS_NOT_ENFORCED);
+                }
+                if section.text.len() > crate::chunk::MAX_BYTES {
+                    return Err(ApiError::TEXT_TOO_LARGE);
+                }
+                if let Some(vector) = &section.vector {
+                    supplied = true;
+                    if config.embedding.omitted {
+                        return Err(WriterError::NamespaceHasNoVectors.into());
+                    }
+                    fyrr_reader::embedding::validate(
+                        vector,
+                        config.embedding.vector_dimensions(),
+                        config.namespace.settings.dense_element,
+                    )
+                    .map_err(|_| ApiError::VECTOR_INVALID)?;
+                } else {
+                    missing = true;
+                }
+            }
+            sections
+        } else {
+            let text = row.text?.ok_or(ApiError::TEXT_MISSING)?;
+            if text.len() > crate::chunk::MAX_BYTES {
+                return Err(ApiError::TEXT_TOO_LARGE);
+            }
+            let vector = row.vector?;
+            supplied |= vector.is_some();
+            missing |= vector.is_none();
+            vec![Section {
+                text,
+                location: None,
+                readers: None,
+                vector,
+            }]
+        };
+        // Keep the provider's existing per-row fallback for simple writes.
+        if sectioned && supplied && missing {
+            return Err(ApiError::VECTOR_INVALID);
         }
-        // The row's own vector, or the provider's embedding of its text.
-        let vector = row.vector?;
-        if vector.is_none() && !config.embedding.omitted && config.embedding.endpoint.is_empty() {
+        if missing && !config.embedding.omitted && config.embedding.endpoint.is_empty() {
             return Err(ApiError::EMBEDDING_NOT_CONFIGURED);
         }
         let named_row = row.named;
-        let mut row = row.attributes;
+        let mut row = values;
         // A vector attribute left out or `null` is null. One that names the
         // attribute it is embedded from takes the embedding of its value,
         // which the writer makes, unless the row brings the vector.
@@ -1046,8 +1106,7 @@ pub(super) fn checked(
             updated_at,
             id,
             readers,
-            text,
-            vector,
+            sections,
         });
     }
     let mut patches = Vec::with_capacity(body.patches.0.len());
@@ -1124,7 +1183,7 @@ pub(super) fn inferred_attributes(
         .map_or("text", |api| api.text_attribute.as_str());
     let mut schema = settings.namespace.attributes.clone();
     let reserved = |name: &str, upsert: bool| {
-        matches!(name, "id" | "readers" | "vector")
+        matches!(name, "id" | "readers" | "vector" | "sections")
             || (upsert
                 && matches!(
                     name,

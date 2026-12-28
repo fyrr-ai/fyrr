@@ -559,7 +559,9 @@ Private notes require a separate namespace without connectors.
 | `open` | `false` | Who may read API documents. `true` shows them to everybody who may search the namespace. |
 
 **`text_attribute`:** the text is indexed for text search and returned as the content of
-the document. It is embedded when the row carries no `vector`.
+the document. It is embedded when the row carries no `vector`. New namespaces
+reserve `sections` for [multi-record documents](http-write.md#sections-needs-v030)
+(needs v0.3.0).
 
 **`open = false`:** a row is readable by the [reader tokens](architecture.md#terms) that it
 names. A row that names none is readable by nobody.

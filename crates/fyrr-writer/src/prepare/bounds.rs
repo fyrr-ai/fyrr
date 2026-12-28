@@ -371,8 +371,33 @@ fn check_atomic_with_max_rows(
     let mut rows = 0u64;
     let mut bytes = BASE_BYTES.saturating_add(listed_bytes(config, attributes));
     let mut column = 0u64;
+    let mut upsert = 0;
     for change in changes {
         let (work, estimate, widest) = weigh(config, source, change)?;
+        if let ContentChange::Write(judged, _) = change
+            && judged.change.op == ChangeOp::Upsert
+        {
+            // Bound copies before allocating them. Fixed-size vectors are
+            // already counted per record by record_estimate.
+            if work > 1 {
+                for (name, values) in attributes {
+                    if config
+                        .namespace
+                        .settings
+                        .vectors
+                        .get(name)
+                        .is_some_and(|v| !v.multi)
+                    {
+                        continue;
+                    }
+                    let size = crate::apply::row_column_size(values.as_ref(), upsert)?;
+                    let extra = size.saturating_mul(work - 1);
+                    bytes = bytes.saturating_add(extra);
+                    column = column.saturating_add(extra);
+                }
+            }
+            upsert += 1;
+        }
         rows = rows.saturating_add(work);
         bytes = bytes.saturating_add(estimate);
         column = column.saturating_add(widest);

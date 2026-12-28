@@ -74,7 +74,8 @@ pub(crate) use staged::{
 #[cfg(test)]
 pub(crate) use steps::STEP_ROWS;
 pub(crate) use steps::{
-    COLUMN_BYTES, ROW_OVERHEAD_BYTES, Steps, hold_rows, in_steps, row_size, write_rows,
+    COLUMN_BYTES, ROW_OVERHEAD_BYTES, Steps, hold_rows, in_steps, row_column_size, row_size,
+    write_rows,
 };
 #[cfg(test)]
 use verify::verified_pages;

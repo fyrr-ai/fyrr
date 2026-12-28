@@ -276,6 +276,26 @@ fn openapi() -> Value {
     let error = answers.subschema_for::<ErrorBody>();
     let mut schemas = requests.take_definitions(false);
     filter_schemas(&mut schemas);
+    // The HTTP input is closed and bounded more tightly than a connector batch.
+    use fyrr_core::limits::{
+        MAX_ID_BYTES, MAX_METADATA_VALUE_BYTES, MAX_READER_REF_BYTES, MAX_READERS,
+        write::MAX_TEXT_BYTES,
+    };
+    let section = schemas.get_mut("Section").unwrap();
+    section["additionalProperties"] = false.into();
+    section["properties"]["text"]["minLength"] = 1.into();
+    section["properties"]["text"]["maxLength"] = MAX_TEXT_BYTES.into();
+    let readers = &mut section["properties"]["readers"];
+    readers["type"] = "array".into();
+    readers["description"] = "Only readers also named on the document. Omit to inherit its readers. Refused in open namespaces.".into();
+    readers["maxItems"] = MAX_READERS.into();
+    readers["items"]["maxLength"] = MAX_READER_REF_BYTES.into();
+    let location = schemas.get_mut("Location").unwrap();
+    location["additionalProperties"] = false.into();
+    for (field, max) in [("kind", MAX_ID_BYTES), ("label", MAX_METADATA_VALUE_BYTES)] {
+        location["properties"][field]["minLength"] = 1.into();
+        location["properties"][field]["maxLength"] = max.into();
+    }
     // The reader counts every bounded string of a request in bytes
     // (`bounded_text`), as `tools/list` states it.
     schemas.values_mut().for_each(length_in_bytes);

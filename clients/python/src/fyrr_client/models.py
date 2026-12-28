@@ -408,6 +408,31 @@ class WriteRequest(TypedDict):
     """
 
 
+class Section(TypedDict):
+    """A section of document text with its location (heading, sheet, slide, page)."""
+    text: str
+    location: NotRequired[Location | None]
+    readers: NotRequired[list[str]]
+    """Only readers also named on the document. Omit to inherit its readers. Refused in open namespaces."""
+    vector: NotRequired[list[float] | None]
+    """The section's own vector, stored as its record in place of an embedding
+    of the text. It has the namespace's dimension, finite elements and a
+    nonzero length, and the text is one chunk (at most 16 KiB).
+    """
+
+
+class Location(TypedDict):
+    """Where a section sits in its source document."""
+    kind: str
+    """`heading`, `sheet`, `slide`, `page`, `message` or another
+    connector-defined kind.
+    """
+    label: NotRequired[str | None]
+    """Human label: heading text, sheet name."""
+    index: NotRequired[int | None]
+    """Ordinal: slide or page number, first sheet row."""
+
+
 class PatchWhere(TypedDict):
     """The `patch_where` member of a write."""
     filter: Filter

@@ -2086,6 +2086,17 @@
             },
             "description": "The vector of the row's text, of the namespace's dimension."
           },
+          "sections": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/Section"
+            },
+            "description": "Ordered passages instead of the row's text and vector. Locations must be distinct.",
+            "minItems": 1
+          },
           "source_uri": {
             "type": [
               "string",
@@ -2128,6 +2139,89 @@
         ],
         "additionalProperties": true,
         "description": "An upsert replaces the document. Omitted or null metadata resets to its defaults."
+      },
+      "Section": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 16384,
+            "x-maxUtf8Bytes": 16384
+          },
+          "location": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Location"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "readers": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 600,
+              "x-maxUtf8Bytes": 600
+            },
+            "description": "Only readers also named on the document. Omit to inherit its readers. Refused in open namespaces.",
+            "maxItems": 16384
+          },
+          "vector": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "number",
+              "format": "float"
+            },
+            "description": "The section's own vector, stored as its record in place of an embedding\nof the text. It has the namespace's dimension, finite elements and a\nnonzero length, and the text is one chunk (at most 16 KiB)."
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "description": "A section of document text with its location (heading, sheet, slide, page).",
+        "additionalProperties": false
+      },
+      "Location": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "`heading`, `sheet`, `slide`, `page`, `message` or another\nconnector-defined kind.",
+            "minLength": 1,
+            "maxLength": 512,
+            "x-maxUtf8Bytes": 512
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Human label: heading text, sheet name.",
+            "minLength": 1,
+            "maxLength": 1024,
+            "x-maxUtf8Bytes": 1024
+          },
+          "index": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0,
+            "description": "Ordinal: slide or page number, first sheet row."
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "description": "Where a section sits in its source document.",
+        "additionalProperties": false
       },
       "WriteRow": {
         "type": "object",

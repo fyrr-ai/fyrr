@@ -68,12 +68,7 @@ fn changes(
             updated_at: row.updated_at,
             connector_map: None,
         });
-        change.sections = vec![Section {
-            text: row.text,
-            location: None,
-            readers: None,
-            vector: row.vector,
-        }];
+        change.sections = row.sections;
         changes.push(change);
     }
     changes.extend(deletes.into_iter().map(|id| change(ChangeOp::Delete, id)));

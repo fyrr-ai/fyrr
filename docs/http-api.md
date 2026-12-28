@@ -183,6 +183,10 @@ Several documents can share a URI. Each reader gets only the documents they may 
 Follow `next_cursor` for more results. To fetch the same API document even after its
 URI changes, send `{"source_id":"_api","root_id":"backup"}`.
 
+A document written in [sections](http-write.md#sections-needs-v030) (needs v0.3.0)
+returns its visible records in document order. Use the record ID and revision
+from a search hit to fetch a window of that passage.
+
 Use the same [filters](mcp-tools.md#filters) for API and connector documents. For example,
 `{"field":"project","op":"eq","value":"Ops"}` selects documents in the Ops project.
 

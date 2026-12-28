@@ -118,6 +118,16 @@ test("query and fetch the matching revision, count, measure recall and freeze th
   const edited = await client.fetch(namespace, lookup);
   assert.equal(edited.document_changed, true);
   assert.deepEqual(edited.documents, []);
+  const privatePages = freshNamespace();
+  await client.write(privatePages, {
+    settings: { write_api: { open: false } },
+    upserts: [{ id: root_id, readers: ["usr:admin"], sections: [
+      { text: "Čaj", location: { kind: "page", index: 1 }, vector: vector(1) },
+      { text: "Private", readers: ["usr:ann"], vector: vector(2) },
+    ] }],
+  });
+  assert.deepEqual((await client.fetch(privatePages, current)).documents[0]?.records.map(r => r.text), ["Čaj"]);
+  assert.deepEqual((await reader.fetch(privatePages, current)).documents, []);
   assert.equal((await client.describeNamespace(namespace)).namespace, namespace);
   assert.ok((await client.listNamespaces(namespace)).namespaces.includes(namespace));
 });

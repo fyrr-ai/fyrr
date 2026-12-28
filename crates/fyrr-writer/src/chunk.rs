@@ -1,6 +1,6 @@
 //! Whole-unit, zero-overlap chunking. Short units are unchanged.
 
-pub(crate) const MAX_BYTES: usize = 16_384;
+pub(crate) use fyrr_core::limits::write::MAX_TEXT_BYTES as MAX_BYTES;
 
 pub fn chunks(text: &str) -> Vec<&str> {
     let mut result = Vec::new();

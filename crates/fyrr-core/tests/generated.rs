@@ -283,6 +283,23 @@ fn every_request_body_of_the_http_api_names_all_of_its_members() {
         assert_eq!(write.is_valid(&body), valid, "{body}");
         assert_eq!(serde_json::from_value::<WriteRequest>(body).is_ok(), valid);
     }
+    for (sections, valid) in [
+        (
+            json!([{"text":"čaj","location":{"kind":"page","index":1},"readers":[],"vector":[1.0]}]),
+            true,
+        ),
+        (json!([]), false),
+        (json!([{"text":"a","readers":null}]), false),
+        (json!([{"text":"a","location":["page"]}]), false),
+        (json!([{"text":"a","reader":[]}]), false),
+        (json!([{"text":1}]), false),
+        (json!([{"text":"a","location":{"index":2}}]), false),
+        (json!([{"text":"a","readers":"usr:x"}]), false),
+    ] {
+        let body = json!({"upserts":[{"id":"a","sections":sections}]});
+        assert_eq!(write.is_valid(&body), valid, "{body}");
+        assert_eq!(serde_json::from_value::<WriteRequest>(body).is_ok(), valid);
+    }
     let row = jsonschema::validator_for(&spec["components"]["schemas"]["WriteRow"]).unwrap();
     for (value, valid) in [
         (serde_json::json!({"id":"a"}), true),

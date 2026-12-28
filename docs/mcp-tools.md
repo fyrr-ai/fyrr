@@ -139,9 +139,9 @@ A hit must match every filter argument that you send, and one value of each list
 value that does not exist matches nothing and is not an error. Ask
 [`list_filters`](#list_filters) for the values that exist.
 
-**Documents written over the [write API](http-write.md)** have no author, project, date or
-connector labels. So `projects`, `authors`, `updated_after`, `updated_before` and `attributes`
-find none of them. Use `filter` with your own [attributes](tuning.md#namespaceattributes).
+The [write API](http-write.md#document-metadata-needs-v030) accepts `author`, `project`
+and `updated_at` (needs v0.3.0). Use `filter` for your own
+[attributes](tuning.md#namespaceattributes). Connector labels apply only to connector documents.
 
 ### Find your own documents (needs v0.3.0)
 
