@@ -489,7 +489,7 @@ mod tests {
                 let mut written = Dataset::write(rows, directory.to_str().unwrap(), Some(params))
                     .await
                     .unwrap();
-                if n + 1 == indexed {
+                if n + 1 == indexed / 2 {
                     use lance_index::IndexType::{BTree, Bitmap};
                     for (column, index) in [("root_id", BTree), ("source_id", Bitmap)] {
                         let params = lance_index::scalar::ScalarIndexParams::default();
@@ -498,9 +498,33 @@ mod tests {
                             .await
                             .unwrap();
                     }
+                } else if n + 1 == indexed {
+                    written
+                        .optimize_indices(&lance_index::optimize::OptimizeOptions::append())
+                        .await
+                        .unwrap();
                 }
             }
             let dataset = Dataset::open(directory.to_str().unwrap()).await.unwrap();
+            // The B-tree can rule out both segments, never the unindexed tail.
+            let mut page: Vec<_> = (0..verify::PAGE_MIN_ROOTS)
+                .map(|n| format!("příliš '{n}'"))
+                .collect();
+            let scope = verify::root_fragments(&dataset, &page).await.unwrap();
+            if indexed == 0 {
+                assert!(scope.is_none());
+            } else {
+                let ids: Vec<_> = scope.unwrap().into_iter().map(|f| f.id).collect();
+                assert_eq!(ids, (indexed as u64..32).collect::<Vec<_>>());
+            }
+            // A marker in either segment or in the tail is still an existing root.
+            for at in [0, 15, 31] {
+                page[0].clone_from(&roots[at]);
+                let (found, _) = content_state(&dataset, "one", &page, &BTreeSet::new())
+                    .await
+                    .unwrap();
+                assert_eq!(found.keys().collect::<Vec<_>>(), [&roots[at]]);
+            }
             let mut step = dataset.scan();
             step.filter(&keys_filter("one", &roots)).unwrap();
             let in_step = if indexed > 0 { 4 } else { STEP_ROWS };

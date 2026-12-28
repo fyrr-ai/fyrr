@@ -937,7 +937,8 @@ class S3ProxyHandler(http.server.BaseHTTPRequestHandler):
         response = connection.getresponse()
         answer = response.read()
         connection.close()
-        returned = answer if method == "GET" and key.endswith(".json") else b""
+        # Match the local store: an after-PUT event still carries the JSON it wrote.
+        returned = answer if method == "GET" and key.endswith(".json") else sent
         event = {"method": method, "path": key, "after": True, "status": response.status}
         event["body"] = base64.b64encode(returned if response.status == 200 else b"").decode()
         if server.events.observe(event, server.pid, run):

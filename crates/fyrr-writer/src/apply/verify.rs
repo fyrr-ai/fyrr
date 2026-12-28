@@ -68,6 +68,50 @@ pub(super) fn verified_pages<'a>(
     })
 }
 
+/// A large IN list is compiled once per B-tree segment. Probe the same pages
+/// with Lance's batched lookup instead. A match for any source, even a deleted
+/// row, leaves the full scan in charge. A miss rules out only covered fragments:
+/// the publication's new rows still need the same independent verification.
+///
+/// An overlay can change a key after indexing. Leave its replay to the scanner.
+pub(super) async fn root_fragments(
+    dataset: &Dataset,
+    roots: &[String],
+) -> lance::Result<Option<Vec<lance::table::format::Fragment>>> {
+    use lance::index::scalar::{load_named_scalar_segments, open_scalar_index};
+    use lance_index::metrics::NoOpMetricsCollector;
+
+    let fragments = &dataset.manifest().fragments;
+    if roots.len() < PAGE_MIN_ROOTS || fragments.iter().any(|f| !f.overlays.is_empty()) {
+        return Ok(None);
+    }
+    let segments = load_named_scalar_segments(dataset, "root_id", "root_id_idx").await?;
+    let Some(field) = dataset.schema().field("root_id") else {
+        return Ok(None);
+    };
+    if segments.len() < 2 || segments.iter().any(|segment| segment.fields != [field.id]) {
+        return Ok(None);
+    }
+    let keys = std::sync::Arc::new(arrow_array::StringArray::from_iter_values(roots));
+    for segment in &segments {
+        let index = open_scalar_index(dataset, "root_id", segment, &NoOpMetricsCollector).await?;
+        if index.index_type() != lance_index::IndexType::BTree {
+            return Ok(None);
+        }
+        let mut matches = index.lookup(keys.clone(), &NoOpMetricsCollector)?;
+        if matches.try_next().await?.is_some() {
+            return Ok(None);
+        }
+    }
+    let covered = fyrr_storage::coverage(&segments, "root_id_idx");
+    let remaining = fragments
+        .iter()
+        .filter(|f| !covered.contains(&crate::narrow_u32(f.id)))
+        .cloned()
+        .collect();
+    Ok(Some(remaining))
+}
+
 /// What a scan of [`verify_publication`] found of a root.
 #[derive(Default)]
 struct Found {
@@ -177,6 +221,9 @@ pub(crate) async fn verify_publication(
                 lance::Error::NotFound { .. } => WriterError::ChangedRowsInvalid,
                 _ => WriterError::StorageUnavailable,
             };
+            if let Some(fragments) = root_fragments(dataset, page).await.map_err(unread)? {
+                scan.with_fragments(fragments);
+            }
             let mut stream = in_steps(&mut scan)
                 .try_into_stream()
                 .await

@@ -1164,6 +1164,15 @@ pub(super) async fn state_within(
     // of `roots`, so a root counts as one row.
     for page in crate::apply::pages(roots, |_| 1) {
         let mut scan = dataset.scan();
+        if let Some(fragments) = super::verify::root_fragments(dataset, page)
+            .await
+            .map_err(scan_error)?
+        {
+            if fragments.is_empty() {
+                continue;
+            }
+            scan.with_fragments(fragments);
+        }
         scan.project(columns)
             .map_err(|_| WriterError::ChangedRowsInvalid)?
             .filter(&keys_filter(source, page))
