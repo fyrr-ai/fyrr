@@ -16,6 +16,7 @@ MANAGED = {
     "clickup",
     "coda",
     "confluence",
+    "discord",
     "github",
     "hubspot",
     "jira",
@@ -34,7 +35,6 @@ NEEDS = {
     "asana": "A passing check on the free plan. The trial ends in January 2027",
     "azure-blob": "An Azure subscription, which needs a payment card",
     "azure-devops": "An Azure subscription, which needs a payment card",
-    "discord": "A second person in the test server. Bots cannot be readers",
     "dropbox": "A new sign-in behind a human check and a second account",
     "dynamics-365": "A paid Microsoft tenant",
     "gcs": "A Google Cloud project with billing",
@@ -107,8 +107,7 @@ def main():
             f"[Run evidence]({run}). {fixed} additional fixed-reader checks passed on isolated "
             "servers or with managed credentials. A fixed reader finds the document "
             "and an outsider cannot. "
-            "Public observations, reader list edits and RustFS compatibility do not count "
-            "as upstream revocation. "
+            "Public observations and RustFS compatibility do not count as upstream revocation. "
             f"{simulated} connectors passed against local stand-ins. SIMULATED proves what Fyrr "
             "does with the documented answers, not how the provider behaves.",
             "",

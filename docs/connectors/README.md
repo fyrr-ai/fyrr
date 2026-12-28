@@ -165,7 +165,7 @@ supports `fixed`.
 
 | Connector | `type` | Reads | Rights with `sync` | Tested |
 | --- | --- | --- | --- | --- |
-| [Discord](discord.md) | `discord` | Messages in one text channel | Accounts you list | Reads daily |
+| [Discord](discord.md) | `discord` | Messages in one text channel | Accounts you list | Daily |
 | [Gmail](gmail.md) | `gmail` | One label in one mailbox or a Workspace group (team mail needs v0.3.0) | Profiles or mailbox owners | Simulated |
 | [Google Calendar](google-calendar.md) | `google-calendar` | Events on one calendar | Profiles | Simulated |
 | [Google Chat](google-chat.md) | `google-chat` | Text messages in one named space | Profiles | Simulated |

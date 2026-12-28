@@ -164,8 +164,6 @@ def check(binary, name, case, credentials, work, endpoint):
             variable = "FYRR_LIVE_" + field.upper()
             env[variable] = value
             settings[field] = {"env": variable}
-        if name == "discord":
-            reader = "usr:discord:discord.com:" + scope["guild_id"] + ":" + scope["user_ids"][0]
     query, root = expected["query"], expected["root_id"]
     if not query.strip() or not root.strip() or query.startswith("-"):
         raise ValueError
@@ -219,13 +217,10 @@ def exercise(
     else:
         config += 'permissions="fixed"\nreaders=["usr:me"]\n'
 
-    def identity(user, principal, *, exclude=False):
+    def identity(user, principal):
         text = config.replace('stdio_user = "me"', "stdio_user = " + toml(user))
         text = text.replace('stdio_readers = ["usr:me"]', "stdio_readers = " + toml([principal]))
-        selection = scope
-        if exclude:
-            selection = {**scope, "user_ids": []}
-        Path(env["FYRR_CONFIG"]).write_text(text + f"scope={toml(selection)}\n")
+        Path(env["FYRR_CONFIG"]).write_text(text + f"scope={toml(scope)}\n")
 
     rights = ["--kind", "permissions"] + (["--kind", "members"] if name in GROUPED else [])
 
@@ -313,15 +308,6 @@ def exercise(
     cli("writer", "commit")
     if hits():
         raise AssertionError("unexpected outsider result")
-    reader_list = revoke is None and name == "discord"
-    if reader_list:
-        # Change only this disposable index's reader list, never the upstream account.
-        def revoke():
-            identity("me", reader, exclude=True)
-
-        def restore():
-            identity("me", reader)
-
     if revoke:
         identity("me", reader)
         cli("writer", "commit")
@@ -335,8 +321,6 @@ def exercise(
         cli("writer", "sync", "live", *rights)
         cli("writer", "commit")
         visible()
-        if reader_list:
-            return "PASS (reader list revoked and restored)"
         if name == "s3":
             # RustFS policies do not prove AWS IAM behavior.
             return "COMPATIBILITY (RustFS)"
@@ -391,7 +375,6 @@ def probe(binary, name, case, local, endpoint):
     status = json.loads(result.stdout)
     if status not in {
         "PASS (synced, revoked, restored)",
-        "PASS (reader list revoked and restored)",
         "OBSERVED (public search)",
         "PASS (fixed)",
         "FAIL (provider read)",
