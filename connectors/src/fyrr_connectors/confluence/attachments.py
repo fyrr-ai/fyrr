@@ -14,9 +14,7 @@ from ..validate import MAX_METADATA_VALUE_BYTES
 def _download(api, path, size, *, _retry):
     with api.response("GET", path, _retry) as response:
         if response.status_code == 302:
-            api.pages += 1
-            if api.pages > _http.MAX_PAGES:
-                raise ValueError("invalid_page")
+            api.count_request()
         return download(response, _retry, size, ValueError("confluence_attachment_invalid"))
 
 

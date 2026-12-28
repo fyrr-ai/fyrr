@@ -249,7 +249,13 @@ def _posts(api, path: str):
 
     # A repeated tombstone can mask a missing live post in the reported count.
     seen = set()
-    for post in pages(api, path, params={"$top": "50", "$expand": "replies"}, get_page=get_page):
+    for post in pages(
+        api,
+        path,
+        params={"$top": "50", "$expand": "replies"},
+        get_page=get_page,
+        entry_limit_error=ValueError("document_limit"),
+    ):
         identity = post.get("id")
         if not isinstance(identity, str) or identity in seen:
             raise ValueError("teams_message_invalid")

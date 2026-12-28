@@ -264,8 +264,13 @@ everywhere:
 - **A document whose link is over 4,096 bytes** is left out by most connectors, as no
   citation could hold the link. If it was indexed before, it is removed.
 - **A scan has bounds**: for most connectors 100,000 documents, 10,000 requests
-  including retries, and 16 MiB for each response. Split a larger source into several
-  with a narrower scope. Pages name the connectors with other bounds.
+  including retries, and 16 MiB for each response. The connector's page lists exceptions.
+  For `document_limit` or `request_limit` (needs v0.3.0), split the source into
+  separate `[[sources]]` tables with distinct IDs and non-overlapping scopes.
+  For example, give each GitLab project its own `scope.project_id` instead of
+  reading the group. Keep the same permissions and readers. If downloads can
+  resume, retry the content sync first. Before removing an old source's table,
+  [retire it](../blocked-sources.md#retiring-and-purging-sources). Retirement is permanent.
 - **Rate limits** are respected. The connector tries a request up to six times and
   waits up to five minutes in all. When the service asks for more, or does not say for how
   long, the run usually fails, and the next one tries again.

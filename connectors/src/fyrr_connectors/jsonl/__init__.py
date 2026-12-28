@@ -105,10 +105,12 @@ class Jsonl(Snapshot[NoConfig, Scope]):
                         if size > MAX_FILE or len(line) > MAX_LINE or not line.endswith(b"\n"):
                             raise ValueError
                         root = self._document(line).root_id
-                        if root in seen or len(seen) >= MAX_ENTRIES:
+                        if root in seen:
                             raise ValueError
                     except (ValueError, RecursionError):
                         raise InvalidLine(len(seen) + 1) from None
+                    if len(seen) >= MAX_ENTRIES:
+                        raise ValueError("document_limit")
                     seen.add(root)
                     if export is not None:
                         export.write(line)

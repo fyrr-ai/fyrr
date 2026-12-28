@@ -180,7 +180,7 @@ def test_invalid_document_aborts_listing(outline, changes, error):
         ([{**page([DOCUMENT]), "errors": ["partial"]}], "response"),
         ([{**page([DOCUMENT]), "pagination": {"offset": 0, "limit": 25}}], "pagination"),
         ([page([DOCUMENT], limit=24)], "pagination"),
-        ([page(FIRST, total=_http.MAX_ENTRIES + 1)], "pagination"),
+        ([page(FIRST, total=_http.MAX_ENTRIES + 1)], "document_limit"),
         ([page([DOCUMENT], total=True)], "pagination"),
         ([page([DOCUMENT], total=2)], "pagination"),
         ([page([DOCUMENT], offset=1)], "pagination"),
@@ -189,7 +189,8 @@ def test_invalid_document_aborts_listing(outline, changes, error):
 )
 def test_incomplete_listing_fails(outline, pages, error):
     run, _, _ = outline
-    with pytest.raises(ValueError, match=f"^outline_{error}_invalid$"):
+    code = error if error == "document_limit" else f"outline_{error}_invalid"
+    with pytest.raises(ValueError, match=f"^{code}$"):
         run("reconcile", *pages)
 
 
@@ -259,7 +260,7 @@ def test_per_document_readers(outline, monkeypatch):
     calls.clear()
     with monkeypatch.context() as patch:
         patch.setattr(_http, "MAX_PAGES", 1)
-        with pytest.raises(ValueError, match="outline_permission_limit"):
+        with pytest.raises(ValueError, match="request_limit"):
             next(run("permissions", listing, known=known))
         assert [path for path, _, _ in calls] == ["/api/documents.list"]
         [batch] = run("permissions", *subset, *subset, known=known)

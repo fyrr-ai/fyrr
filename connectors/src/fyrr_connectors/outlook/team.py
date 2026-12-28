@@ -150,13 +150,13 @@ class Team:
             try:
                 fid, ids = self._list(path)
             except (ValueError, _http.ApiError) as error:
-                if str(error) == "invalid_page":
+                if str(error) == "request_limit":
                     raise
                 fid, ids = "", None
             if ids is not None:
                 total += len(ids)
                 if total > _http.MAX_ENTRIES:
-                    raise ValueError("outlook_team_limit")
+                    raise ValueError("document_limit")
             yield uid, path, fid, ids
 
     def _prefix(self, key: str) -> str:
@@ -243,7 +243,7 @@ class Team:
                         try:
                             row = self._row(path, fid, uid, identity, key)
                         except (ValueError, _http.ApiError) as error:
-                            if str(error) == "invalid_page":
+                            if str(error) == "request_limit":
                                 raise
                             continue
                         if not row or row.source_revision != self.known[root]:
@@ -309,7 +309,7 @@ class Team:
                     try:
                         row = self._row(path, fid, uid, identity, key)
                     except (ValueError, _http.ApiError) as error:
-                        if str(error) == "invalid_page":
+                        if str(error) == "request_limit":
                             # Give the interrupted mailbox a fresh budget. If
                             # that still fails, let its neighbors go first.
                             if start != uid:
@@ -344,7 +344,7 @@ class Team:
             if missing:
                 missing -= self.roots()
         except ValueError as error:
-            if str(error) != "invalid_page" or (not position and not batcher):
+            if str(error) != "request_limit" or (not position and not batcher):
                 raise
             if batcher:
                 yield ContentBatch(changes=batcher.take()[1], cursor=checkpoint())

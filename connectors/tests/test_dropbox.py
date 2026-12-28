@@ -982,7 +982,7 @@ def test_tree_links_and_limits(tree, monkeypatch):
     for module, name, maximum, code in (
         (connector, "MAX_DEPTH", 2, "dropbox_tree_limit"),
         (_http, "MAX_ENTRIES", 7, "dropbox_tree_limit"),
-        (_http, "MAX_PAGES", 5, "invalid_page"),
+        (_http, "MAX_PAGES", 5, "request_limit"),
     ):
         with monkeypatch.context() as patch:
             patch.setattr(module, name, maximum)
@@ -1026,7 +1026,7 @@ def test_tree_quarantine_and_resume(tree, monkeypatch):
     assert all(r["source_revision"].startswith("invalid:") for r in (space, slash))
     assert [key for _, key in calls if key.startswith("id:")] == ["id:direct"]
     known[direct["root_id"]] = direct["source_revision"]
-    with pytest.raises(ValueError, match="invalid_page"):
+    with pytest.raises(ValueError, match="request_limit"):
         next(batches)
     [batch] = source().content(first.cursor)
     [leaf] = batch.changes.to_pylist()

@@ -672,7 +672,8 @@ def test_sitemap_snapshots(site, monkeypatch):
     for budget in ("remaining", "xml_left", "requests_left", "deadline"):
         limited = scan()
         setattr(limited._site, budget, xml_size - 1 if budget == "xml_left" else 1)
-        with pytest.raises(ValueError, match="web_run_limit"):
+        code = "request_limit" if budget == "requests_left" else "web_run_limit"
+        with pytest.raises(ValueError, match=code):
             next(limited.content(cursor))
 
     for xml, code in [

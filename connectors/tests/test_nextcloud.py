@@ -768,7 +768,7 @@ def test_tree_bounds_and_mounts(dav, monkeypatch):
     for module, limit, allowed, code in (
         (connector, "MAX_DEPTH", 1, "nextcloud_tree_limit"),
         (connector, "MAX_ENTRIES", 3, "nextcloud_tree_limit"),
-        (_http, "MAX_PAGES", 3, "invalid_page"),
+        (_http, "MAX_PAGES", 3, "request_limit"),
     ):
         with monkeypatch.context() as patch:
             patch.setattr(module, limit, allowed)
@@ -979,7 +979,7 @@ def test_resume_past_request_limit(dav, monkeypatch):
                 (row["root_id"], row["source_revision"]) for row in batch.changes.to_pylist()
             )
 
-    with pytest.raises(ValueError, match="invalid_page"):
+    with pytest.raises(ValueError, match="request_limit"):
         sync()
     assert len(known) == len(reads) == _http.MAX_PAGES - 1
     sync()

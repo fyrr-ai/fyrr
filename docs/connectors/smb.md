@@ -120,9 +120,9 @@ Exceeding a limit stops the run before any deletions. Choose a smaller scope.
 
 | Limit | Error |
 | --- | --- |
-| 100,000 entries across the tree, including subfolders and skipped files, excluding `.` and `..` | `invalid_snapshot` |
+| 100,000 entries across the tree, including subfolders and skipped files, excluding `.` and `..` | `document_limit` |
 | 100 folder levels below the selected folder or share | `smb_invalid_listing` |
-| 10,000 SMB requests after connecting to the share | `response_limit` |
+| 10,000 SMB requests after connecting to the share | `request_limit` |
 
 Opening and closing each folder costs two requests, plus one per listing page
 and one to detect the end. With one page per folder, that leaves room for about

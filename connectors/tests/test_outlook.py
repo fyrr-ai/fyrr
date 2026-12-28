@@ -638,7 +638,11 @@ def team(monkeypatch):
     return state
 
 
-def test_team_mailboxes(team):
+def test_team_mailboxes(team, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr("fyrr_connectors._http.MAX_ENTRIES", 4)
+        with pytest.raises(ValueError, match="document_limit"):
+            team.listed()
     team.members.extend(graph_object(kind) for kind in ("device", "servicePrincipal", "group"))
     team.members.extend(
         [team.members[0] | {"userType": "Guest"}, graph_object("user", id=_user("d"))]

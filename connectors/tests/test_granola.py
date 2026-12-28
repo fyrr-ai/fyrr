@@ -117,6 +117,12 @@ def test_notes(monkeypatch, subtests, request):
         finally:
             faults.clear()
 
+    with pytest.raises(ValueError, match="invalid_page"):
+        run("reconcile", ("notes", {"hasMore": 0}))
+    with monkeypatch.context() as patch:
+        patch.setattr("fyrr_connectors._http.MAX_PAGES", 1)
+        with pytest.raises(ValueError, match="request_limit"):
+            run("reconcile")
     first = run()
     one, two = first.documents[-1]["body"]["changes"]
     assert one["metadata"]["source_uri"] == LINK

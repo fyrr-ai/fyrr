@@ -74,9 +74,7 @@ def _body(raw: bytes, headers) -> str:
 
 @_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
 def _download(api, path, *, _retry):
-    api.pages += 1
-    if api.pages > _http.MAX_PAGES:
-        raise ValueError("invalid_page")
+    api.count_request()
     with _http.response(api.session, "GET", api.origin + path) as response:
         if response.status_code != 200:
             return _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE)
@@ -105,7 +103,9 @@ class OneNote(GraphSnapshot[Scope]):
         failure = ValueError("no_readable_items")
         with client(settings.api_endpoint, settings.headers()) as api:
             api.session.hooks["response"].append(_ignore_location)
-            for page in pages(api, path, params=_PARENT):
+            for page in pages(
+                api, path, params=_PARENT, entry_limit_error=ValueError("document_limit")
+            ):
                 identity, title, modified, placed = _metadata(page, section)
                 detail = f"{base}/pages/{quote(identity, safe='')}"
                 try:

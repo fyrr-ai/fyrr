@@ -55,7 +55,7 @@ def _objects(api, path: str, scope: Scope, listed) -> Iterator[dict]:
         for item in items:
             count += 1
             if count > _http.MAX_ENTRIES:
-                raise ValueError("gcs_page_invalid")
+                raise ValueError("document_limit")
             name = item.get("name")
             if (
                 item.get("bucket") != scope.bucket

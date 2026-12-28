@@ -730,7 +730,7 @@ def test_reader_revisions(s3, monkeypatch):
     with monkeypatch.context() as patch:
         # The primary lists both pages. A profile exhausts the budget on its second GET.
         patch.setattr(_http, "MAX_PAGES", 3)
-        with pytest.raises(ValueError, match="invalid_page"):
+        with pytest.raises(ValueError, match="request_limit"):
             next(scan("new").permissions(None))
     with monkeypatch.context() as patch:
         patch.setattr(_http.time, "sleep", lambda wait: None)
@@ -883,7 +883,7 @@ def test_resume_past_request_limit(s3, monkeypatch, full):
                 )
             )
 
-    with pytest.raises(ValueError, match="invalid_page"):
+    with pytest.raises(ValueError, match="request_limit"):
         sync(full=full)
     assert len(lists) + len(reads) == _http.MAX_PAGES
     assert len(known) == len(reads)

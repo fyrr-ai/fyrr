@@ -74,12 +74,10 @@ def _rows(client, table: str, query: str, fields: str) -> Iterator[dict]:
         rows = entries(data.get("result"), error)
         left = int(count)
         # The limit applies before ACL checks. A short page cannot prove absence.
-        if (
-            not total <= read + left <= MAX_ENTRIES
-            or len(rows) != min(_LIMIT, left)
-            or "Link" in headers
-        ):
+        if read + left < total or len(rows) != min(_LIMIT, left) or "Link" in headers:
             raise error
+        if read + left > MAX_ENTRIES:
+            raise ValueError("document_limit")
         total = read + left
         for row in rows:
             if row.keys() & {"error", "errors", "partial", "warnings"}:

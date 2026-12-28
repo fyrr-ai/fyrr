@@ -99,12 +99,14 @@ def _rows(api, resource):
         previous = page - 1 if page > 1 else None
         if (
             data["count"] != count
-            or not 0 <= count <= _http.MAX_ENTRIES
+            or count < 0
             or len(rows) != min(size, count - len(seen))
             or not _link(data.get("next", False), path, params, page + 1 if more else None)
             or not _link(data.get("previous", False), path, params, previous)
         ):
             raise invalid
+        if count > _http.MAX_ENTRIES:
+            raise ValueError("document_limit") if resource == "documents" else invalid
         for row in rows:
             key = row.get("id")
             if not _id(key) or key in seen or (resource == "documents" and key <= last):

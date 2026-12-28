@@ -256,7 +256,11 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
                         raise ValueError("gitlab_branch_invalid")
                 else:
                     identity = _id(item.get("id"))
-                if identity in seen or len(seen) >= _http.MAX_ENTRIES:
+                if identity in seen:
+                    raise ValueError("gitlab_identity_invalid")
+                if len(seen) >= _http.MAX_ENTRIES:
+                    if tree or grows:
+                        raise ValueError("document_limit")
                     raise ValueError("gitlab_identity_invalid")
                 seen.add(identity)
                 yield item

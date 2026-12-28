@@ -54,6 +54,8 @@ def _pages(api, path, key, size, **params):
         seen.add(cursor)
         params["cursor"] = cursor
         yield from rows
+    if key == "notes":
+        raise ValueError("request_limit")
     raise invalid
 
 
@@ -82,7 +84,6 @@ def _notes(api, filters):
             not isinstance(key, str)
             or not re.fullmatch("not_[a-zA-Z0-9]{14}", key)
             or key in notes
-            or len(notes) >= _http.MAX_ENTRIES
             or item.get("object") != "note"
             or not isinstance(item.get("title", False), str | None)
             or not isinstance(owner, dict)
@@ -91,6 +92,8 @@ def _notes(api, filters):
             or item.keys() & {"error", "errors", "partial", "truncated"}
         ):
             raise ValueError("invalid_page")
+        if len(notes) >= _http.MAX_ENTRIES:
+            raise ValueError("document_limit")
         _time(item.get("created_at"))
         updated = _time(item.get("updated_at"))
         deleted = item.get("deleted_at", False)

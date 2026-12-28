@@ -40,7 +40,7 @@ def _select(client, settings: Settings, columns: list[str], sql: str, **options)
         } if re.fullmatch(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", handle):
             if (
                 type(total) is not int
-                or not 0 <= total <= MAX_ENTRIES
+                or total < 0
                 or [item.get("name") for item in entries(types, error)] != columns
             ):
                 raise error
@@ -49,6 +49,8 @@ def _select(client, settings: Settings, columns: list[str], sql: str, **options)
     counts = [part.get("rowCount") for part in entries(parts, error)]
     if not all(type(count) is int and count >= 0 for count in counts) or sum(counts) != total:
         raise error
+    if total > MAX_ENTRIES:
+        raise ValueError("document_limit")
     # Snowflake returns the first partition with metadata, then data-only JSON.
     for index, count in enumerate(counts or [0]):
         if index:

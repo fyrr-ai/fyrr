@@ -130,7 +130,8 @@ text. For a scan, add a text layer with OCR, then sync and commit again.
 
 - Each account can make 10,000 requests per walk, including listing pages,
   downloads and retries. Each folder needs at least one request. If downloads
-  exhaust the budget (`invalid_page`), a content sync can resume on the next run.
+  exhaust the budget (`request_limit`, needs v0.3.0), a content sync can resume
+  on the next run.
   Listings, full reads and synchronized access must fit in the budget.
 - Each walk can list up to 100,000 entries, including subfolders and skipped
   files. With `include_subfolders = true` (needs v0.3.0), this covers the whole

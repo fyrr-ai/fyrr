@@ -339,6 +339,10 @@ impl PreparedReport {
             source_id: &'a str,
             failed: bool,
             kinds: &'a [KindOutcome],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            cause: Option<&'static str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            next: Option<String>,
         }
         #[derive(Serialize)]
         struct Refused<'a> {
@@ -347,6 +351,10 @@ impl PreparedReport {
             failed: bool,
             paid_calls: u64,
         }
+        let limit = self.kinds.iter().flatten().find_map(|kind| {
+            let code = kind.cause?.as_str();
+            limit_hint(&self.source_id, code).map(|hint| (code, hint))
+        });
         for kind in self.kinds.iter_mut().flatten() {
             if let Some(stats) = &mut kind.stats {
                 stats.listing_from_start = None;
@@ -372,6 +380,8 @@ impl PreparedReport {
                 source_id: &self.source_id,
                 failed: self.failed() || worker_failed,
                 kinds,
+                cause: limit.as_ref().map(|(code, _)| *code),
+                next: limit.map(|(_, hint)| hint),
             }),
             None => serde_json::to_string(&Refused {
                 source_id: &self.source_id,
@@ -823,6 +833,17 @@ fn report_from(outcome: &Outcome, expected: &[SyncKind]) -> SourceReport {
     }
 }
 
+fn limit_hint(id: &str, code: &str) -> Option<String> {
+    let limit = match code {
+        "document_limit" => "100,000 documents",
+        "request_limit" => "10,000 requests",
+        _ => return None,
+    };
+    Some(format!(
+        "Source {id}: The scan exceeded the limit of {limit}. Split the source into smaller, non-overlapping scopes."
+    ))
+}
+
 // Both sync modes report once per source. Only a successful, complete
 // reconciliation says anything about how many files matched.
 pub(crate) fn provider_hint(
@@ -834,6 +855,9 @@ pub(crate) fn provider_hint(
     let local = source.provider == "local-files";
     let mut unavailable = false;
     for (code, reason) in failures {
+        if let Some(hint) = code.and_then(|code| limit_hint(id, code)) {
+            return Some(hint);
+        }
         unavailable |= matches!(code, None | Some("source_unavailable"));
         let hint = match (local, reason) {
             (_, ProviderReason::JsonlLine(line)) if source.provider == "jsonl" => {
@@ -1743,6 +1767,28 @@ mod report_tests {
         assert!(fail_flag);
         assert!(messages.is_empty());
         assert_eq!(value(fail_report.printed_with(fail_flag))["failed"], true);
+
+        for (cause, limit) in [
+            ("document_limit", "100,000 documents"),
+            ("request_limit", "10,000 requests"),
+        ] {
+            let kind = KindOutcome::failed(
+                SyncKind::Reconcile,
+                WriterError::ProviderFailureCause(Some(cause), ProviderReason::Other),
+            );
+            let outcome = Outcome::Exited {
+                status: std::process::ExitStatus::from_raw(1 << 8),
+                result: serde_json::to_vec(&json!({"kinds":[kind]})).unwrap(),
+            };
+            let (report, failed, messages) =
+                prepared_outcome(&config.sources[0], &config, &outcome).unwrap();
+            assert!(failed);
+            let printed = value(report.printed());
+            assert_eq!(printed["cause"], cause);
+            assert_eq!(printed["next"], messages[1]);
+            assert!(messages[0].ends_with(cause));
+            assert!(messages[1].contains(limit) && messages[1].contains("Split the source"));
+        }
     }
 
     #[test]

@@ -104,13 +104,16 @@ class _Client:
             raise ValueError("invalid_page")
         return self.trusted_response(method, origin + path, retry, **kwargs)
 
+    def count_request(self) -> None:
+        self.pages += 1
+        if self.pages > _http.MAX_PAGES:
+            raise ValueError("request_limit")
+
     def trusted_response(self, method, url, retry, **kwargs):
         """The caller must validate the URL before sending credentials to it."""
         refresh = False
         while True:
-            self.pages += 1
-            if self.pages > _http.MAX_PAGES:
-                raise ValueError("invalid_page")
+            self.count_request()
             token = self.token(refresh) if self.token else None
             response = _http.response(self.session, method, url, token, **kwargs)
             if response.status_code != 401 or not self.token or retry.refreshed:

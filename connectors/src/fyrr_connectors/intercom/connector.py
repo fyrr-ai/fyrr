@@ -150,12 +150,10 @@ class Intercom(SyncedSnapshot[Settings, Scope]):
                     raise error
                 if "total_count" in data:
                     count = data["total_count"]
-                    if (
-                        type(count) is not int
-                        or not 0 <= count <= MAX_ENTRIES
-                        or total not in (None, count)
-                    ):
+                    if type(count) is not int or count < 0 or total not in (None, count):
                         raise error
+                    if count > MAX_ENTRIES:
+                        raise ValueError("document_limit")
                     total = count
                 if "total_pages" in pages:
                     if last not in (None, pages["total_pages"]):
@@ -164,12 +162,10 @@ class Intercom(SyncedSnapshot[Settings, Scope]):
                 # A page count can lead us to a later total, but only an exact
                 # count can rule out a truncated final page before deletion.
                 if total is None:
-                    if (
-                        last is None
-                        or not page < last <= (MAX_ENTRIES + 49) // 50
-                        or len(rows) != 50
-                    ):
+                    if last is None or page >= last or len(rows) != 50:
                         raise error
+                    if last > (MAX_ENTRIES + 49) // 50:
+                        raise ValueError("document_limit")
                 else:
                     valid_pages = (0, 1) if total == 0 else ((total + 49) // 50,)
                     if last is not None and last not in valid_pages:

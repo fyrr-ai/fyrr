@@ -56,9 +56,7 @@ def _page(data, key: str, seen: set[str]):
 @_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
 def _section(client, path: str, *, _retry):
     """The first page of a section's articles, or None if Zendesk has no such section."""
-    client.pages += 1
-    if client.pages > _http.MAX_PAGES:
-        raise ValueError("invalid_page")
+    client.count_request()
     url = client.origin + path
     with _http.response(client.session, "GET", url, params=_FIRST_PAGE) as response:
         if response.status_code == 404:
@@ -115,13 +113,10 @@ def _document(article, origin: str, locale: str, section: int, seen: set[int]) -
         raise ValueError("zendesk_scope_mismatch")
     # A restricted duplicate must invalidate an earlier public copy.
     identity = article.get("id")
-    if (
-        type(identity) is not int
-        or not 0 < identity < 1 << 63
-        or identity in seen
-        or len(seen) >= MAX_ENTRIES
-    ):
+    if type(identity) is not int or not 0 < identity < 1 << 63 or identity in seen:
         raise ValueError("zendesk_article_invalid")
+    if len(seen) >= MAX_ENTRIES:
+        raise ValueError("document_limit")
     seen.add(identity)
     if not _published(article):
         return None
@@ -196,12 +191,13 @@ def _tickets(client, ids: list[int]) -> Iterator[Document]:
                 type(cid) is not int
                 or not 0 < cid < 1 << 63
                 or cid in seen
-                or len(seen) >= MAX_ENTRIES
                 or not isinstance(item.get("public"), bool)
                 or type(item.get("ticket_id", identity)) is not int
                 or item.get("ticket_id", identity) != identity
             ):
                 raise ValueError("zendesk_comment_invalid")
+            if len(seen) >= MAX_ENTRIES:
+                raise ValueError("document_limit")
             seen.add(cid)
             if not item["public"]:
                 continue

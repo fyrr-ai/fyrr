@@ -255,6 +255,44 @@ class TicketsConnector(Connector):
   `x-fyrr-secret`.
 - **No options:** leave the class out, or use `NoConfig`.
 
+### Reading a whole account (needs v0.3.0)
+
+Follow these rules when adding whole-account reads. A *part* is a project,
+space, team, channel, site, book or mailbox.
+
+1. **Require an explicit choice.** Use the service's term, such as `projects`.
+   Accept IDs, names and patterns. `["*"]` selects all eligible parts. An omitted
+   field never selects everything. `exclude` always wins.
+2. **Protect private parts.** With `fixed`, everyone in `readers` sees every
+   document. Wildcards and patterns must skip personal spaces, private channels,
+   closed teams and projects, and direct messages. Require an explicit ID or key
+   for these. With `sync`, include them only with the service's own access checks.
+   If the service has no privacy marker, say at the top of the connector's page
+   that the account's access is the only boundary. For an app with unrestricted
+   access, as in SharePoint, `*` takes only parts marked open to everyone.
+   Keep private GitHub, GitLab and Bitbucket repositories in scope. There,
+   private just means the repository is not public.
+3. **List parts on every run.** Discover additions automatically. Store IDs so
+   renames move nothing. Remove a part only after two complete lists omit it.
+4. **Leave documents and rights intact when the list is uncertain.** Fail the
+   run if the list fails, ends early or comes back empty, or a configured name
+   matches nothing.
+5. **Isolate an unreadable part.** Keep its documents. Let the other parts add,
+   update and delete theirs. Fail the whole run for a refused credential, a rate
+   limit or an unreachable service.
+   - Identify the part from the document ID where possible. Otherwise check each
+     missing document by ID before deleting it, as Notion does. Suspend all
+     deletions only if neither check is possible.
+   - With `sync`, keep the last published rights after a transient failure.
+     Revoke access for everyone on a clear `403` or `404`. Team mail withholds
+     access after every mailbox failure.
+   - Report counts of unread parts by fixed error code in `writer sync` and
+     `writer status`. Never include part names.
+6. **Name the limit.** Use `document_limit` above 100,000 documents and
+   `request_limit` above 10,000 requests. Explain [how to split the source](README.md#what-every-connector-does).
+   Keep `invalid_snapshot` for repeated document IDs and `invalid_page` for a damaged page.
+7. **Preserve existing configurations.** Keep their document IDs, requests and cursors.
+
 ### What the connector knows about its source
 
 `self.context` is a `SourceContext`:

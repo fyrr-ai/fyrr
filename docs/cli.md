@@ -312,6 +312,9 @@ worker process of its own (`fyrr writer __worker` in the process list).
 **On a terminal (needs v0.3.0),** each source gets one line, for example
 `notes: 3 found, 2 new or updated, 1 without text, 0 quarantined.`
 Pipe the output or add `--json` (needs v0.3.0) for one JSON line per worker report.
+When a scan exceeds a [source limit](connectors/README.md#what-every-connector-does),
+the report includes `cause` (`document_limit` or `request_limit`) and `next` with
+advice on splitting the source (needs v0.3.0).
 A worker that times out before reporting produces no JSON line.
 A dry run keeps its own report and does not take `--json`.
 

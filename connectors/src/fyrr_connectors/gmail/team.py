@@ -108,14 +108,14 @@ class Team:
                     _verify(api, account, label)
                     ids = list(_ids(api, label, uid, self.query))
                 except (ValueError, _http.ApiError) as error:
-                    if str(error) == "invalid_page":
+                    if str(error) == "request_limit":
                         raise
                     # An unreadable mailbox proves neither a deletion nor a grant.
                     ids = None
                 if ids is not None:
                     total += len(ids)
                     if total > _http.MAX_ENTRIES:
-                        raise ValueError("gmail_team_limit")
+                        raise ValueError("document_limit")
                 yield uid, api, ids
                 self.pages = api.pages
 
@@ -173,7 +173,7 @@ class Team:
                     try:
                         row = self._row(api, uid, identity)
                     except (ValueError, _http.ApiError) as error:
-                        if str(error) == "invalid_page":
+                        if str(error) == "request_limit":
                             raise
                         continue
                     if (
@@ -288,7 +288,7 @@ class Team:
                         row = self._row(api, uid, identity)
                         recovered = identity
                     except (ValueError, _http.ApiError) as error:
-                        if str(error) == "invalid_page":
+                        if str(error) == "request_limit":
                             raise
                         if str(error) == "response_limit":
                             row = self._quarantine(uid, identity)
@@ -338,7 +338,7 @@ class Team:
         except ValueError as error:
             position = checkpoint()
             stalled = position == cursor and not failed and not batcher
-            if str(error) != "invalid_page" or not position or stalled:
+            if str(error) != "request_limit" or not position or stalled:
                 raise
             if batcher:
                 yield ContentBatch(changes=batcher.take()[1], cursor=position)

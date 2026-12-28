@@ -124,16 +124,18 @@ def _topic(client, topic: int, seen: set[int]) -> Iterator[Document | None]:
     if not isinstance(title, str) or not title.strip():
         title = "\0"
     count = len(stream)
-    if not 0 < len(posts) <= count <= MAX_ENTRIES or any(
-        type(i) is not int or not 0 < i < 2**63 for i in stream
-    ):
+    if count > MAX_ENTRIES:
+        raise ValueError("document_limit")
+    if not 0 < len(posts) <= count or any(type(i) is not int or not 0 < i < 2**63 for i in stream):
         raise error
 
     # Post numbers can have gaps, and `posts_count` leaves out the notes that a topic
     # was closed, pinned or split. Only the stream gives the complete set of IDs.
     pending = set(stream)
-    if len(pending) != count or not pending.isdisjoint(seen) or len(seen) + count > MAX_ENTRIES:
+    if len(pending) != count or not pending.isdisjoint(seen):
         raise error
+    if len(seen) + count > MAX_ENTRIES:
+        raise ValueError("document_limit")
     seen.update(pending)
     yield from _documents(posts, pending, topic, None if hidden else title, client.origin)
     if hidden:

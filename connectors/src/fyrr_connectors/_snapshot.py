@@ -313,8 +313,10 @@ class Snapshot(Connector[SettingsT, ScopeT]):
         files = False
         for doc in self.documents():
             check_text("root_id", doc.root_id, MAX_ID_BYTES)
-            if doc.root_id in seen or len(seen) >= MAX_ENTRIES:
+            if doc.root_id in seen:
                 raise ValueError("invalid_snapshot")
+            if len(seen) >= MAX_ENTRIES:
+                raise ValueError("document_limit")
             if len(doc.source_uri.encode()) > MAX_URI_BYTES:
                 continue
             seen.add(doc.root_id)
@@ -658,7 +660,7 @@ class SyncedSnapshot(Snapshot[SettingsT, ScopeT]):
     def _checked_access(self) -> dict[str, Grant]:
         result = self.access()
         if len(result) > MAX_ENTRIES:
-            raise ValueError("invalid_snapshot")
+            raise ValueError("document_limit")
         checked = {}
         for root, grant in result.items():
             check_text("root_id", root, MAX_ID_BYTES)

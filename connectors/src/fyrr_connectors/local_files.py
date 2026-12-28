@@ -943,7 +943,7 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                     )
                     current[root] = revision
                     if len(files) > MAX_ENTRIES:
-                        raise ValueError("revision_limit")
+                        raise ValueError("document_limit")
         except ValueError as error:
             if isinstance(error.__cause__, PermissionError):
                 return {}

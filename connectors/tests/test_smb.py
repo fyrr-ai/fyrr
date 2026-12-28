@@ -399,8 +399,8 @@ def test_tree_bounds_and_links(smb, monkeypatch):
     state["link"] = False
     for limit, allowed, code in (
         ("MAX_DEPTH", 1, "smb_invalid_listing"),
-        ("MAX_ENTRIES", 4, "invalid_snapshot"),
-        ("MAX_REQUESTS", 15, "response_limit"),
+        ("MAX_ENTRIES", 4, "document_limit"),
+        ("MAX_REQUESTS", 15, "request_limit"),
     ):
         with monkeypatch.context() as patch:
             patch.setattr(connector, limit, allowed)
@@ -466,7 +466,7 @@ def test_tree_readers(smb, monkeypatch):
     del state["locked"]
     # The listing alone fits, but the profile also has to read the files.
     monkeypatch.setattr(connector, "MAX_REQUESTS", 14)
-    with pytest.raises(RuntimeError, match="response_limit"):
+    with pytest.raises(RuntimeError, match="request_limit"):
         grants()
 
 

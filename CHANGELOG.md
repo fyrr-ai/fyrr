@@ -38,6 +38,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [Private notes](docs/configuration.md#private-notes) let you save, replace and remove text over opt-in writer MCP or from a local file with `fyrr writer note` (needs v0.3.0).
 - [`writer mcp`](docs/cli.md#writer-diagnostics) lets a trusted MCP client check configuration, inspect source failures and test credentials over stdio. Access explanations require `--allow-explain` (needs v0.3.0).
 - [`writer explain`](docs/cli.md#explain-access) shows why a person cannot see a document and what to check next on the writer host (needs v0.3.0).
+- `writer sync` and `writer status --sources` identify [scans over 100,000 documents or 10,000 requests](docs/connectors/README.md#what-every-connector-does) and explain how to split the source (needs v0.3.0).
 - [`writer sync --dry-run`](docs/connectors/README.md#add-a-source) ends on a terminal with how many documents and how much text it read, an upper price for paid embedding services (including model checks), and a warning when a source exceeds its share of the spending limit (needs v0.3.0).
 - [Microsoft Entra ID and Okta sign-in](docs/identity.md#sign-in-with-microsoft-entra-id-or-okta) can match access tokens to SCIM users by immutable ID (needs v0.3.0).
 - [Account links](docs/identity.md#link-source-accounts-to-people) connect source accounts to Keycloak, SCIM or snapshot users from a JSON file. `writer unlinked-accounts` lists accounts still missing a match (needs v0.3.0).

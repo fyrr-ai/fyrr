@@ -31,11 +31,13 @@ def _items(api, path: str, **filters: list[str]) -> Iterator[dict]:
             or type(data.get("pagelen")) is not int
             or data["pagelen"] != 50
             or type(size) is not int
-            or not 0 <= size <= MAX_ENTRIES
+            or size < 0
             or (total is not None and size != total)
             or len(values) != min(50, size - len(seen))
         ):
             raise error
+        if size > MAX_ENTRIES:
+            raise ValueError("document_limit")
         total = size
         for item in values:
             identity = item.get("id")

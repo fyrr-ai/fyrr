@@ -77,8 +77,10 @@ class YouTrack(DelegatedSnapshot[Settings, Scope]):
                 issues = entries(data, ValueError("youtrack_page_invalid"))
                 if not issues:
                     return
-                if len(issues) > _TOP or len(seen) + len(issues) > MAX_ENTRIES:
+                if len(issues) > _TOP:
                     raise ValueError("youtrack_page_invalid")
+                if len(seen) + len(issues) > MAX_ENTRIES:
+                    raise ValueError("document_limit")
                 # Count even restricted issues. A short page can have a successor.
                 for item in issues:
                     issue_id = item.get("id")

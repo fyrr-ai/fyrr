@@ -112,8 +112,10 @@ class Monday(DelegatedSnapshot[Settings, Scope]):
             ):
                 raise error
             total, page = boards[0].get("items_count"), boards[0].get("items_page")
-            if type(total) is not int or not 0 <= total <= MAX_ENTRIES:
+            if type(total) is not int or total < 0:
                 raise error
+            if total > MAX_ENTRIES:
+                raise ValueError("document_limit")
             error = ValueError("monday_pagination_invalid")
             seen: set[str] = set()
             count = 0

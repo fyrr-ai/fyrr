@@ -165,9 +165,7 @@ def _read(api, path, retry, size, limit, *, anonymous=None):
     if anonymous is None:
         opened = api.response("GET", path, retry)
     else:
-        api.pages += 1
-        if api.pages > _http.MAX_PAGES:
-            raise ValueError("invalid_page")
+        api.count_request()
         opened = _http.response(anonymous, "GET", path)
     with opened as response:
         if response.status_code == 200:

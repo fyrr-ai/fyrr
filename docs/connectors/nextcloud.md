@@ -101,8 +101,8 @@ text. For a scan, add a text layer with OCR, then sync and commit again.
 - Each scan allows 10,000 requests per account, including retries. Each folder
   costs one listing, including the starting folder. That leaves at most 9,999
   subfolders without downloads, or 9,999 downloads without subfolders.
-  If content sync stops with `invalid_page`, retry it to skip unchanged indexed
-  files. If the listings alone exceed the budget, choose a smaller tree.
+  If content sync stops with `request_limit` (needs v0.3.0), retry it to skip
+  unchanged indexed files. If the listings alone exceed the budget, choose a smaller tree.
   A full read and each permissions pass must fit in the budget. A failed
   permissions run leaves the last published rights in effect.
 - The listing must fit in 16 MiB and 200,000 XML elements per folder.

@@ -172,9 +172,10 @@ class GoogleCalendar(DelegatedSnapshot[Settings, Scope]):
                         not isinstance(identity, str)
                         or not re.fullmatch(r"[A-Za-z0-9_-]{1,1024}", identity)
                         or identity in events
-                        or len(events) >= MAX_ENTRIES
                     ):
                         raise ValueError("google_calendar_event_invalid")
+                    if len(events) >= MAX_ENTRIES:
+                        raise ValueError("document_limit")
                     events.add(identity)
                     event = _event(item, calendar, api.origin + path)
                     if event is not None:
