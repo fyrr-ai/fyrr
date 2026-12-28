@@ -280,9 +280,6 @@ pub(crate) async fn purge(
     source: &str,
     confirm: bool,
 ) -> Result<serde_json::Value> {
-    if source == API_SOURCE_ID {
-        return Err(WriterError::SourceInvalid);
-    }
     LeaseGuard::with_unscanned(config, |lease| async move {
         let head = lease.head().await?;
         if !confirm {

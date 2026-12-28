@@ -380,7 +380,13 @@ impl Contract for PolicyArtifact {
     }
     fn validate(&self) -> Result<(), String> {
         check_id("namespace", &self.namespace)?;
-        if self.has_connector_grants() && !self.settings.namespace.has_connector_columns() {
+        // Purging the API retires it even in a namespace that never had connectors.
+        let has_connectors = !self.fixed_grants.is_empty()
+            || self
+                .retired_sources
+                .keys()
+                .any(|id| id != crate::connector::API_SOURCE_ID);
+        if has_connectors && !self.settings.namespace.has_connector_columns() {
             return Err("a connector namespace needs its typed connector columns".into());
         }
         if self.retired_sources.len() > MAX_RETIRED_SOURCES {

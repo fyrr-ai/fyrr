@@ -1480,18 +1480,27 @@ async fn identity_write_api_mixed_inputs_on_storage() {
         let documents = |path: &Path, source: &str| {
             body(Mcp::open(path).call("fetch", by_id(source)))["documents"].clone()
         };
-        let copy = namespaces::elsewhere(&config, "copy", None);
-        namespaces::copied(&config, &copy);
-        assert_eq!(documents(&copy, "docs"), json!([]));
-        assert_eq!(documents(&copy, "_api"), kept);
-        assert_eq!(success(&copy, &["writer", "verify"])["verified"], true);
-        success(
-            &copy,
-            &["writer", "namespace", "recovery", "accept-backup-rights"],
-        );
-        for source in ["docs", "_api"] {
-            assert_eq!(documents(&copy, source)[0]["source_id"], source);
-        }
+        let recovered = |name| {
+            let copy = namespaces::elsewhere(&config, name, None);
+            namespaces::copied(&config, &copy);
+            assert_eq!(documents(&copy, "docs"), json!([]));
+            assert_eq!(documents(&copy, "_api"), kept);
+            assert_eq!(success(&copy, &["writer", "verify"])["verified"], true);
+            success(
+                &copy,
+                &["writer", "namespace", "recovery", "accept-backup-rights"],
+            );
+            assert_eq!(documents(&copy, "docs"), connector);
+            assert_eq!(documents(&copy, "_api"), kept);
+            copy
+        };
+        let purged = recovered("purge-api");
+        success(&purged, &["writer", "source", "purge", "_api", "--confirm"]);
+        assert!(source_roots(&purged, "_api").await.is_empty());
+        assert_eq!(documents(&purged, "docs"), connector);
+        assert_eq!(success(&purged, &["writer", "verify"])["verified"], true);
+
+        let copy = recovered("copy");
         input(&root, json!({"cursor":"2","documents":[]}));
         hosts::worker_sync(&copy, &["docs", "--kind", "reconcile"]);
         success(&copy, &["writer", "commit"]);
@@ -1517,13 +1526,11 @@ async fn identity_write_api_mixed_inputs_on_storage() {
         sync("3", &[document], &["docs", "--kind", "permissions"]);
         assert_eq!(documents(&bare, "docs"), json!([]));
         assert_eq!(documents(&bare, "_api"), kept);
-        for action in ["retire", "purge"] {
-            refused(
-                &config,
-                &["writer", "source", action, "_api"],
-                "source_invalid",
-            );
-        }
+        refused(
+            &config,
+            &["writer", "source", "retire", "_api"],
+            "source_invalid",
+        );
         success(&config, &["writer", "source", "retire", "docs"]);
         refused(
             &config,
