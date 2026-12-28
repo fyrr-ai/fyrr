@@ -74,14 +74,13 @@ services:
     depends_on:
       caddy:
         condition: service_healthy
-    env_file: !reset []
+    # Inherit the startup command, but keep login credentials out of the writer.
+    env_file: !override
+      - path: .env.keys
+        required: false
     environment:
       FYRR_DIRECTORY_CLIENT_SECRET: ${FYRR_DIRECTORY_CLIENT_SECRET:?}
       FYRR_ENCRYPTION_KEY: ${FYRR_ENCRYPTION_KEY:?}
-    command:
-      - |
-        fyrr writer namespace create
-        exec fyrr writer serve
 
 configs:
   proxy:

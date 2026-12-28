@@ -161,6 +161,11 @@ uses a connector form and needs an address reachable and trusted from Anthropic.
 
 ## Add or revoke a person
 
+These steps use the standalone server, whose writer reads `.env`. With
+company sign-in, manage people in the directory and follow
+[Add a key for a script](team-login.md#add-a-key-for-a-script) for API keys.
+That setup uses `.env.keys` and different group IDs.
+
 For a new handbook reader, pick a unique name and run this once per person.
 The writer publishes the complete key list at startup and the grants at
 its next commit. Allow the reader another version check.
