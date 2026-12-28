@@ -547,6 +547,8 @@ without `[namespace.write_api]` refuses HTTP writes.
 
 To search both inputs together (needs v0.3.0), include `[[sources]]` in the same file.
 This adds the [five connector attributes](#attributes-of-connector-namespaces).
+Use the same `[[sources]]` blocks on every writer serving this namespace so API
+writes preserve synchronized connector grants.
 An existing API namespace needs all five with the listed types before it can sync
 a connector. Choose a different name for `text_attribute` from any of the five.
 Private notes require a separate namespace without connectors.

@@ -1495,6 +1495,17 @@ async fn identity_write_api_mixed_inputs_on_storage() {
             copy
         };
         let purged = recovered("purge-api");
+        let stored = source_roots(&purged, "_api").await;
+        for changed in [true, false] {
+            let result = success(&purged, &["writer", "source", "retire", "_api"]);
+            assert_eq!(
+                result,
+                json!({"source_id":"_api","retired":true,"changed":changed})
+            );
+            assert_eq!(documents(&purged, "_api"), json!([]));
+            assert_eq!(source_roots(&purged, "_api").await, stored);
+            assert_eq!(documents(&purged, "docs"), connector);
+        }
         success(&purged, &["writer", "source", "purge", "_api", "--confirm"]);
         assert!(source_roots(&purged, "_api").await.is_empty());
         assert_eq!(documents(&purged, "docs"), connector);
@@ -1526,11 +1537,6 @@ async fn identity_write_api_mixed_inputs_on_storage() {
         sync("3", &[document], &["docs", "--kind", "permissions"]);
         assert_eq!(documents(&bare, "docs"), json!([]));
         assert_eq!(documents(&bare, "_api"), kept);
-        refused(
-            &config,
-            &["writer", "source", "retire", "_api"],
-            "source_invalid",
-        );
         success(&config, &["writer", "source", "retire", "docs"]);
         refused(
             &config,
