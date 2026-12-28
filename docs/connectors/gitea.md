@@ -8,8 +8,8 @@
 > - **Needs** a read-only personal access token with `read:repository` and `read:issue`
 >   (or `read:repository` alone when `issues = false` and `pull_requests = false`).
 > - **Rights with `sync`** are refused: use `permissions = "fixed"`.
-> - **Tested** only against an imitation of the service, so start with test data
->   ([what this means](README.md#all-connectors)).
+> - **Tested** daily against a private repository on a local Gitea server. A fixed
+>   reader finds an issue comment and a Markdown file. An outsider finds neither.
 
 ## Setup
 

@@ -141,6 +141,7 @@ jobs:
       storage: ${{ matrix.group == 'storage' && (steps.verify.outputs.storage || '{}') || '' }}
       knowledge: ${{ matrix.group == 'knowledge' && (steps.verify.outputs.knowledge || '{}') || '' }}
       gitlab: ${{ matrix.group == 'gitlab' && (steps.verify.outputs.gitlab || '{}') || '' }}
+      gitea-forgejo: ${{ matrix.group == 'gitea-forgejo' && (steps.verify.outputs.gitea-forgejo || '{}') || '' }}
       discourse: ${{ matrix.group == 'discourse' && (steps.verify.outputs.discourse || '{}') || '' }}
       zulip: ${{ matrix.group == 'zulip' && (steps.verify.outputs.zulip || '{}') || '' }}
       youtrack: ${{ matrix.group == 'youtrack' && (steps.verify.outputs.youtrack || '{}') || '' }}
@@ -151,13 +152,13 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
-        group: [storage, knowledge, gitlab, discourse, zulip, youtrack, confluence-dc, jira-dc, simulated]
+        group: [storage, knowledge, gitlab, gitea-forgejo, discourse, zulip, youtrack, confluence-dc, jira-dc, simulated]
     steps:
       - *checkout
       - *uv
       - *download
       - *prepare
-      - name: Verify revocation against disposable services or local stand-ins
+      - name: Verify access against disposable services or local stand-ins
         id: verify
         timeout-minutes: 25
         env:

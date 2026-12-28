@@ -86,8 +86,12 @@ def main():
             name in MANAGED and external == "PASS (synced, revoked, restored)"
         )
         total += ok
-        fixed += not ok and name in MANAGED and external == "PASS (fixed)"
+        fixed += not ok and (
+            isolated == "PASS (fixed)" or (name in MANAGED and external == "PASS (fixed)")
+        )
         status = "Verified" if ok else NEEDS.get(name, "Missing CI evidence")
+        if not ok and isolated == "PASS (fixed)":
+            status = "Fixed readers only"
         if any(
             result
             and not result.startswith(("PASS (", "OBSERVED (", "COMPATIBILITY (", "SIMULATED ("))
@@ -100,9 +104,10 @@ def main():
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
         print(
             f"## Repeatable access and revocation checks: {total}/{len(names)}",
-            f"[Run evidence]({run}). {fixed} additional fixed-reader checks passed with "
-            "managed credentials. These prove local filtering only. Public observations, "
-            "reader list edits and RustFS compatibility do not count as upstream revocation. "
+            f"[Run evidence]({run}). {fixed} additional fixed-reader checks passed on isolated "
+            "servers or with managed credentials. These prove local filtering only. "
+            "Public observations, reader list edits and RustFS compatibility do not count "
+            "as upstream revocation. "
             f"{simulated} connectors passed against local stand-ins. SIMULATED proves what Fyrr "
             "does with the documented answers, not how the provider behaves.",
             "",

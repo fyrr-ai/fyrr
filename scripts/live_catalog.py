@@ -13,6 +13,7 @@ GROUPS = {
     "storage": ("imap", "local-files", "nextcloud", "postgresql", "rss", "s3", "smb", "web"),
     "knowledge": ("bookstack", "mediawiki", "outline"),
     "gitlab": ("gitlab",),
+    "gitea-forgejo": ("gitea", "forgejo"),
     "discourse": ("discourse",),
     "zulip": ("zulip",),
     "youtrack": ("youtrack",),
