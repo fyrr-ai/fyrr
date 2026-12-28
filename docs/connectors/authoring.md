@@ -264,14 +264,15 @@ space, team, channel, site, book or mailbox.
    Accept IDs, names and patterns. `["*"]` selects all eligible parts. An omitted
    field never selects everything. `exclude` always wins.
 2. **Protect private parts.** With `fixed`, everyone in `readers` sees every
-   document. Wildcards and patterns must skip personal spaces, private channels,
-   closed teams and projects, and direct messages. Require an explicit ID or key
-   for these. With `sync`, include them only with the service's own access checks.
-   If the service has no privacy marker, say at the top of the connector's page
-   that the account's access is the only boundary. For an app with unrestricted
-   access, as in SharePoint, `*` takes only parts marked open to everyone.
-   Keep private GitHub, GitLab and Bitbucket repositories in scope. There,
-   private just means the repository is not public.
+   document. Wildcards and patterns must skip parts the service marks as personal
+   or private, including personal spaces, private channels, closed teams and
+   projects, and direct messages. Require an explicit ID or key for these.
+   With `sync`, include them only with the service's own access checks.
+   If a service has no such mark, the only limit is what the account of fyrr can
+   open, and the page says so in its first lines. An app that can open everything,
+   as in SharePoint, has no such limit. There, `*` takes only what is marked as
+   open to everybody. A repository that is 'private' in GitHub, GitLab or
+   Bitbucket is only not public, so it stays in.
 3. **List parts on every run.** Discover additions automatically. Store IDs so
    renames move nothing. Remove a part only after two complete lists omit it.
 4. **Leave documents and rights intact when the list is uncertain.** Fail the
