@@ -61,6 +61,7 @@ SYNCED = {
     ),
     "discord": ("token",),
     "github": ("private_key",),
+    "google-calendar": ("service_account", "reader_service_account"),
     "hubspot": ("service_key", "client_id", "client_secret", "refresh_token"),
     "jira": ("sync_client_id", "sync_client_secret"),
     "linear": ("api_key", "reader_api_key"),
