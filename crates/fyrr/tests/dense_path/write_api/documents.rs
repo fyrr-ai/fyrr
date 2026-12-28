@@ -602,8 +602,27 @@ async fn identity_write_api_refuses_whole_and_keeps_connector_namespaces_apart_o
     let both = root.join("both.toml");
     std::fs::write(&both, combined).unwrap();
     let check = run(&both, &["config", "check", "--no-env"]);
-    assert!(!check.status.success(), "{}", report(&check));
-    assert!(report(&check).contains("namespace.write_api"));
+    assert!(check.status.success(), "{}", report(&check));
+
+    // Adding a source to the file cannot change an existing API table.
+    let legacy = root.join("legacy.toml");
+    let plain = std::fs::read_to_string(&config).unwrap();
+    let (base, sources) = plain.split_once("[[sources]]").unwrap();
+    let api = format!(
+        "{}\n[namespace.write_api]\n",
+        base.replace("dense-fixture", "legacy")
+    );
+    std::fs::write(&legacy, &api).unwrap();
+    success(&legacy, &["writer", "namespace", "create"]);
+    std::fs::write(&legacy, format!("{api}[[sources]]{sources}")).unwrap();
+    for args in [vec!["writer", "sync", "allowed"], vec!["writer", "commit"]] {
+        let refused = run(&legacy, &args);
+        assert!(
+            !refused.status.success() && report(&refused).contains("api_namespace_has_sources"),
+            "{}",
+            report(&refused)
+        );
+    }
 
     let address = free_address();
     configure(&config, &address, "");
@@ -1241,4 +1260,289 @@ async fn private_notes_on_the_writer() {
     assert_eq!(remove(WRITE_KEY).await, "removed");
     assert_eq!(stored(&config, "true").await.num_rows(), 0);
     assert!(upload("čaj").status.success());
+}
+
+#[tokio::test]
+#[ignore = "real mixed writer and standalone reader on local storage; scripts/ci"]
+async fn identity_write_api_mixed_inputs_on_storage() {
+    use super::super::{
+        hosts,
+        http_reader::Reader,
+        incremental_source::{input, source_roots},
+        namespaces,
+    };
+    let refused = |file: &Path, args: &[&str], code: &str| {
+        let output = run(file, args);
+        assert!(
+            !output.status.success() && report(&output).contains(code),
+            "{}",
+            report(&output)
+        );
+    };
+    let text = "Příliš žluťoučký needle";
+    for open in [true, false] {
+        let (config, root) = setup_sized(Backend::Local, 0);
+        let address = free_address();
+        configure(&config, &address, &format!("open={open}"));
+        let mut api = std::fs::read_to_string(&config)
+            .unwrap()
+            .replace(
+                "roles=['read','admin']\nreaders=['usr:x']",
+                "roles=['read','admin']\nreaders=['grp:other']",
+            )
+            .replace("grp:allow", "usr:x");
+        api.replace_range(
+            api.find("[embedding]").unwrap()..api.find("[identity]").unwrap(),
+            "",
+        );
+        let source = format!(
+            "\n[[sources]]\nid='docs'\ntype='sentinel-docs'\npermissions='sync'\nintervals={{permissions='30m',members='30m'}}\n[sources.scope]\nfixture='{}'\n",
+            root.join("input.json").display()
+        );
+        let bare = root.join("bare.toml");
+        let service = root.join("service.toml");
+        let base = api.split_once("[[identity.api_keys]]").unwrap().0;
+        std::fs::write(&config, format!("{base}{source}")).unwrap();
+        std::fs::write(&bare, base).unwrap();
+
+        let section = |text: &str, readers: Value| {
+            json!({"text":text,"readers":readers,
+            "location":{"kind":"heading","label":text}})
+        };
+        let mut document = json!({"id":"a","text":text,"title":"Shared","author":"A","uri":"a",
+            "readers":["usr:x"],"sections":[section(text,json!(["usr:x","grp:other"])),
+                section("secret",json!(["grp:other"]))]});
+        let mut documents = vec![document.clone()];
+        for i in 0..4 {
+            documents.push(
+                json!({"id":format!("page{i}"),"text":"page","uri":"a","title":"Other",
+                "author":"A","readers":["usr:x"]}),
+            );
+        }
+        let sync = |cursor: &str, docs: &[Value], kinds: &[&str]| {
+            input(
+                &root,
+                json!({"cursor":cursor,"documents":docs,
+                "users":[{"id":"x","email":"fixture@example.test"}]}),
+            );
+            hosts::worker_sync(&config, kinds);
+            success(&config, &["writer", "commit"]);
+        };
+        success(&config, &["writer", "namespace", "create"]);
+        if !open {
+            // Recover an API-only version before the first connector sync.
+            std::fs::write(&service, &api).unwrap();
+            let writer = Writer::start(&service, &root, address).await;
+            for text in ["first", "next"] {
+                let request = json!({"upserts":[{"id":"seed","text":text,"readers":["usr:x"]}]});
+                assert_eq!(
+                    writer.post(ADMIN_KEY, "dense-fixture", &request).await.0,
+                    200
+                );
+            }
+            drop(writer);
+            let head = hosts::publication(&config).await.0;
+            std::fs::remove_file(storage(&config).join(head.content.unwrap().manifest)).unwrap();
+            success(&config, &["writer", "restore", "--missing-head"]);
+        }
+        std::fs::write(&service, format!("{api}{source}")).unwrap();
+        sync(
+            "1",
+            &documents,
+            &["docs", "--kind", "content", "--kind", "members"],
+        );
+        let first = hosts::publication(&config).await.1;
+        refused(
+            &bare,
+            &["writer", "restore", &first.publication_id],
+            "restore_unsupported",
+        );
+        let who = ["writer", "explain", "--person", "fixture-subject"];
+        let explain = success(
+            &bare,
+            &[&who[..], &["--source", "docs", "--root-id", "a"]].concat(),
+        );
+        assert_eq!(explain["reason"], "visible", "{explain}");
+
+        // Check the first publication before a permissions sync can rewrite it.
+        publish_keys(&service);
+        let committed = run_with(
+            &service,
+            &["writer", "commit"],
+            &[
+                ("FYRR_TEST_READ_KEY", &secret(READ_KEY)),
+                ("FYRR_TEST_RECALL_KEY", &secret(RECALL_KEY)),
+            ],
+        );
+        assert!(committed.status.success(), "{}", report(&committed));
+        let reader = Reader::start_http(&service, &root).await;
+        let read = async |key, path: &str, mut request: Value| {
+            request["consistency"] = json!("strong");
+            let (status, answer) = reader
+                .post(secret(key), &format!("dense-fixture/{path}"), &request)
+                .await;
+            assert_eq!(status, 200, "{answer}");
+            answer
+        };
+        let by_id = |source: &str| json!({"source_id":source,"root_id":"a"});
+        let fetch =
+            async |source: &str| read(READ_KEY, "fetch", by_id(source)).await["documents"].clone();
+        let connector = fetch("docs").await;
+        assert_eq!(connector[0]["records"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            read(RECALL_KEY, "fetch", by_id("docs")).await["documents"],
+            json!([])
+        );
+        let writer = Writer::start(&service, &root, address).await;
+        let post = async |request: Value| {
+            let (status, answer) = writer.post(ADMIN_KEY, "dense-fixture", &request).await;
+            assert_eq!(status, 200, "{answer}");
+            answer
+        };
+        let mut row = json!({"id":"a","text":text,"title":"Shared"});
+        if !open {
+            row["readers"] = json!(["usr:x"]);
+        }
+        let upsert = json!({"upserts":[row]});
+        let keyed = json!({"upserts":[row],"idempotency_key":super::lost_answers::write_key(&writer).await});
+        assert_eq!(post(keyed.clone()).await["upserted"], 1);
+        let published = hosts::publication(&config).await.1;
+        assert_eq!(post(keyed).await["upserted"], 1);
+        assert_eq!(
+            hosts::publication(&config).await.1.publication_id,
+            published.publication_id
+        );
+        let title = json!({"field":"title","op":"eq","value":"Shared"});
+        let count = json!({"filter":title,"aggregations":[{"op":"count"}]});
+        let query = json!({"query":"needle","filter":title,"fields":{"scores":true}});
+        let found = read(READ_KEY, "query", query).await;
+        let hits = found["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 2, "{found}");
+        assert_ne!(hits[0]["source_id"], hits[1]["source_id"]);
+        assert!(hits[0]["score"].as_f64().unwrap() >= hits[1]["score"].as_f64().unwrap());
+        assert!(hits[0]["lexical_score"].is_number());
+        assert_eq!(hits[0]["lexical_score"], hits[1]["lexical_score"]);
+        for hit in hits {
+            assert_eq!(hit["root_id"], "a");
+            let window = json!({"record_id":hit["record_id"],"revision":hit["revision"],
+                "start":hit["excerpt"]["start"],"end":hit["excerpt"]["end"]});
+            let args = json!({"source_id":hit["source_id"],"root_id":"a","window":window});
+            let fetched = body(reader.call(&secret(READ_KEY), 1, "fetch", args).await);
+            assert_eq!(
+                fetched["documents"][0]["records"][0]["text"], text,
+                "{fetched}"
+            );
+        }
+        let page = read(READ_KEY, "fetch", json!({"uri":"a"})).await;
+        let next = read(READ_KEY, "fetch", json!({"cursor":page["next_cursor"]})).await;
+        assert_eq!(page["documents"].as_array().unwrap().len(), 5);
+        assert_eq!(next["documents"].as_array().unwrap().len(), 1);
+        for (key, expected) in [(READ_KEY, 2), (RECALL_KEY, u64::from(open))] {
+            let result = read(key, "aggregate", count.clone()).await;
+            assert_eq!(result["groups"][0]["values"][0], expected);
+        }
+        let other = read(RECALL_KEY, "query", json!({"query":"needle secret"})).await;
+        let visible = other["hits"].as_array().unwrap();
+        assert_eq!(visible.len(), usize::from(open), "{other}");
+        assert!(visible.iter().all(|hit| hit["source_id"] == "_api"));
+
+        let before = fetch("_api").await;
+        row["text"] = json!("updated needle");
+        row["amount"] = json!(42);
+        post(json!({"upserts":[row]})).await;
+        let patch = json!({"patches":[{"id":"a","title":"Updated"}]});
+        assert_eq!(post(patch).await["patched"], 1);
+        let conditional = json!({"deletes":["a"],"conditions":{"a":title}});
+        assert_eq!(post(conditional).await["skipped"], 1);
+        let filtered = json!({"patch_where":{"filter":title,"set":{"title":"Bad"}}});
+        assert_eq!(post(filtered).await["patch_where_matched"], 0);
+        let delete = post(json!({"delete_where":title})).await;
+        assert_eq!(delete["delete_where_matched"], 0);
+        assert_ne!(
+            fetch("_api").await[0]["records"][0]["revision"],
+            before[0]["records"][0]["revision"]
+        );
+        if !open {
+            post(json!({"patches":[{"id":"a","readers":["grp:other"]}]})).await;
+            assert_eq!(fetch("_api").await, json!([]));
+            assert_eq!(
+                read(RECALL_KEY, "fetch", by_id("docs")).await["documents"],
+                json!([])
+            );
+        }
+        assert_eq!(post(json!({"deletes":["a"]})).await["deleted"], 1);
+        assert_eq!(fetch("docs").await, connector);
+        post(upsert.clone()).await;
+        let kept = fetch("_api").await;
+        drop(writer);
+        drop(reader);
+
+        let documents = |path: &Path, source: &str| {
+            body(Mcp::open(path).call("fetch", by_id(source)))["documents"].clone()
+        };
+        let copy = namespaces::elsewhere(&config, "copy", None);
+        namespaces::copied(&config, &copy);
+        assert_eq!(documents(&copy, "docs"), json!([]));
+        assert_eq!(documents(&copy, "_api"), kept);
+        assert_eq!(success(&copy, &["writer", "verify"])["verified"], true);
+        success(
+            &copy,
+            &["writer", "namespace", "recovery", "accept-backup-rights"],
+        );
+        for source in ["docs", "_api"] {
+            assert_eq!(documents(&copy, source)[0]["source_id"], source);
+        }
+        input(&root, json!({"cursor":"2","documents":[]}));
+        hosts::worker_sync(&copy, &["docs", "--kind", "reconcile"]);
+        success(&copy, &["writer", "commit"]);
+        assert!(source_roots(&copy, "docs").await.is_empty());
+        assert_eq!(documents(&copy, "_api"), kept);
+        document["revision"] = json!("r2");
+        document["title"] = json!("Revised");
+        document["sections"][1] = section("second", json!(["usr:x"]));
+        sync(
+            "2",
+            std::slice::from_ref(&document),
+            &["docs", "--kind", "content"],
+        );
+        let revised = documents(&bare, "docs");
+        assert_eq!(revised[0]["title"], "Revised", "{revised}");
+        assert_eq!(
+            revised[0]["records"].as_array().unwrap().len(),
+            2,
+            "{revised}"
+        );
+        document["readers"] = json!([]);
+        document["permission_revision"] = json!("p2");
+        sync("3", &[document], &["docs", "--kind", "permissions"]);
+        assert_eq!(documents(&bare, "docs"), json!([]));
+        assert_eq!(documents(&bare, "_api"), kept);
+        for action in ["retire", "purge"] {
+            refused(
+                &config,
+                &["writer", "source", action, "_api"],
+                "source_invalid",
+            );
+        }
+        success(&config, &["writer", "source", "retire", "docs"]);
+        refused(
+            &config,
+            &["writer", "sync", "docs", "--kind", "content"],
+            "source_retired",
+        );
+        assert_eq!(documents(&bare, "_api"), kept);
+        success(&config, &["writer", "source", "purge", "docs", "--confirm"]);
+        assert!(source_roots(&config, "docs").await.is_empty());
+        assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
+        assert_eq!(documents(&bare, "_api"), kept);
+        let writer = Writer::start(&service, &root, address).await;
+        assert_eq!(
+            writer.post(ADMIN_KEY, "dense-fixture", &upsert).await.0,
+            200
+        );
+        assert_eq!(
+            body(Mcp::open(&bare).call("search", json!({"query":"needle"})))["hits"][0]["source_id"],
+            "_api"
+        );
+    }
 }

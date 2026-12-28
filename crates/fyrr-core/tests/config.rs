@@ -2175,6 +2175,34 @@ fn namespace_attributes_are_declared_by_name_and_type() {
             .attributes
             .is_empty()
     );
+    let source = "[[sources]]\nid='docs'\ntype='test'\npermissions='fixed'\nreaders=['grp:allow']";
+    let both = format!("[namespace.write_api]\n{source}");
+    let mixed = parse(&format!("{MINIMAL}\n{both}")).unwrap();
+    assert_eq!(errors(&mixed), Vec::<String>::new());
+    assert!(mixed.config.named("other").sources.is_empty());
+    let settings = &mixed.config.namespace.settings;
+    assert_eq!(
+        settings.attributes,
+        connector.config.namespace.settings.attributes
+    );
+    assert!(settings.attribute_indexes["title"].full_text);
+    for (name, _) in fyrr_core::attributes::CONNECTOR_COLUMNS {
+        assert_error(
+            &format!("{both}\n[namespace.attributes]\n{name}='int'"),
+            "namespace.attributes",
+        );
+        assert_error(
+            &format!("[namespace.write_api]\ntext_attribute='{name}'\n{source}"),
+            "namespace.write_api.text_attribute",
+        );
+    }
+    assert_error(&both.replace("docs", "_api"), "sources[0].id");
+    assert_error(
+        &format!(
+            "{both}\n[writer.serve.admin]\nlisten='127.0.0.1:8080'\noperator_token={{env='TOKEN'}}\n[writer.serve.notes]"
+        ),
+        "writer.serve.notes",
+    );
     let retyped = parse(&format!("{MINIMAL}\n[namespace.attributes]\ntitle='int'")).unwrap();
     assert!(
         errors(&retyped)

@@ -22,7 +22,7 @@
 | Filter and sort by your own fields | [`[namespace.attributes]`](#namespaceattributes) |
 | Make filters or text matches on a field fast | [`[namespace.attribute_indexes]`](#namespaceattribute_indexes) |
 | Search images, titles or token vectors | [`[namespace.vectors]`](#namespacevectors) |
-| Write documents over HTTP instead of syncing sources | [`[namespace.write_api]`](#namespacewrite_api) |
+| Write documents over HTTP | [`[namespace.write_api]`](#namespacewrite_api) |
 | Balance text search against vector search | [`[namespace.retrieval]`](#namespaceretrieval) |
 | Reorder results with a hosted model | [`[namespace.rerank]`](#namespacererank) |
 | Fix slow, imprecise or memory-hungry searches | [Search performance and memory](performance.md) |
@@ -222,7 +222,7 @@ documents:
   [`query_attributes`](http-search.md#matching-tokens). An entry for `title` in
   `[namespace.attribute_indexes]` replaces that default.
 - They are not repeated in the `key=value` labels of a document.
-- A namespace of the write API has none of them.
+- A namespace created with only the write API omits them by default.
 
 An older release may have created a connector namespace without these five. It is refused:
 [switch to a fresh namespace](upgrades.md#switch-to-a-fresh-namespace).
@@ -541,17 +541,20 @@ text_attribute = "text"
 open = false
 ```
 
-With this table, documents come through the
-[document write API](http-write.md) and not from connectors:
+Enable the [document write API](http-write.md) when you create the namespace.
+The writer also needs `[writer.serve.admin]` and the committer. A namespace created
+without `[namespace.write_api]` refuses HTTP writes.
 
-- The process serves the write API. It also needs `[writer.serve.admin]` and the committer.
-- A namespace created from this file has no `[[sources]]`. A connector namespace refuses
-  writes through the API.
+To search both inputs together (needs v0.3.0), include `[[sources]]` in the same file.
+This adds the [five connector attributes](#attributes-of-connector-namespaces).
+An existing API namespace needs all five with the listed types before it can sync
+a connector. Choose a different name for `text_attribute` from any of the five.
+Private notes require a separate namespace without connectors.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `text_attribute` | `"text"` | The key of a row that holds its text. Not one of `attributes`, and not `id`. |
-| `open` | `false` | Who may read a row. `true` shows every row to everybody who may search the namespace. |
+| `open` | `false` | Who may read API documents. `true` shows them to everybody who may search the namespace. |
 
 **`text_attribute`:** the text is indexed for text search and returned as the content of
 the document. It is embedded when the row carries no `vector`.
@@ -559,9 +562,9 @@ the document. It is embedded when the row carries no `vector`.
 **`open = false`:** a row is readable by the [reader tokens](architecture.md#terms) that it
 names. A row that names none is readable by nobody.
 
-**`open = true`:** everybody who may search the namespace reads every row. With
-[`public_read`](reader-writer.md#public-queries), that includes people who are not signed
-in. A write that names `readers` is refused with `400 readers_not_enforced`.
+**`open = true`:** everybody who may search the namespace reads every API document.
+Connector permissions still apply to each document and section.
+[`public_read`](reader-writer.md#public-queries) requires an API-only publication. A write that names `readers` is refused with `400 readers_not_enforced`.
 
 Both keys are [fixed](#what-is-fixed) when the namespace is created.
 

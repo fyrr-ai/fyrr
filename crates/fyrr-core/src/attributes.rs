@@ -43,9 +43,7 @@ pub const BUILT_IN_COLUMNS: [&str; 16] = [
 ];
 
 /// The fields of a connector document's metadata that are typed columns of a
-/// namespace created for connectors. A namespace written through the API has
-/// none of them; a new connector namespace declares them with the attributes of
-/// its file and takes no other type for them.
+/// namespace created with connectors. An API-only namespace need not declare them.
 pub const CONNECTOR_COLUMNS: [(&str, AttributeType); 5] = [
     ("title", AttributeType::String),
     ("team", AttributeType::String),

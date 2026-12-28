@@ -136,8 +136,14 @@ an attribute that `settings` does not declare is `400 attribute_undeclared`.
 
 **Decide who reads before the first write.** In a namespace that is not
 [open](tuning.md#namespacewrite_api) (the default), nobody reads a row that names no
-`readers`. In an open one every signed-in caller reads every row, and a row may not name
-`readers`. A namespace cannot change from one to the other.
+`readers`. In an open one every signed-in caller reads every API row, and an API row
+may not name `readers`. A namespace cannot change from one to the other.
+
+**Search connector and API documents together** (needs v0.3.0). Add
+[`[[sources]]`](tuning.md#namespacewrite_api) when creating the namespace. HTTP
+writes only affect source `_api`, even when a connector uses the same document ID.
+Fetch by `source_id` and `root_id` to select one document. Each connector keeps
+its own access rules.
 
 ## What a write request holds
 
@@ -625,7 +631,7 @@ that it [inferred](tuning.md#inferred-attributes).
 | `attribute_type_change_refused` | `409` | The request gives an attribute another type. | Use a new attribute. |
 | `attribute_removal_refused` | `409` | The request removes an attribute. | Leave the attribute unused. |
 | `namespace_not_published` | `409` | A schema change or a `write-key` request for a namespace that only `settings` were sent to. | Write the first rows. |
-| `namespace_not_writable` | `409` | Connectors fill this namespace. | Write to another namespace. |
+| `namespace_not_writable` | `409` | This namespace was created without the write API. | Write to another namespace. |
 | `namespace_not_empty` | `409` | Objects of a deleted namespace remain under the name, or another deletion took this one over. | If another deletion runs, let it finish. Otherwise [delete it again](http-api.md#if-a-deletion-does-not-finish). |
 | `namespace_changed` | `409` | The namespace was deleted and created again meanwhile. | Check that the new one is meant, then send the request again. |
 | `rejected` | `409` | The writer refused the request when it was to be published, for example because a filter matched over 10,000 documents. | Narrow the filter or split the patches. |

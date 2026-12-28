@@ -294,7 +294,7 @@ pub(crate) async fn atomic(
             queued = Some(QueuedRows::Spill(batch.schema()));
             payload
                 .fragments
-                .push(page::write_fragment(config, batch, staged.clone()).await?);
+                .push(page::write_fragment(config, batch, staged.clone(), None).await?);
         }
     }
     Ok((
@@ -330,6 +330,7 @@ pub(crate) async fn content(
     state: &mut CursorState,
     lease: &crate::sync_lease::CursorLease,
     base_head: Option<BaseHead>,
+    dataset: Option<&lance::Dataset>,
     cache: &mut WriterEmbedding,
     permission_stream: bool,
     complete_batch: bool,
@@ -353,6 +354,7 @@ pub(crate) async fn content(
             state,
             lease,
             base_head.clone(),
+            dataset,
             cache,
             last,
             permission_stream,

@@ -242,7 +242,7 @@ async fn tick(
     let effective = &config
         .with_settings(&policy.settings)
         .ok_or(WriterError::ConfigurationInvalid)?;
-    if effective.namespace.settings.write_api.is_some() && !effective.sources.is_empty() {
+    if !effective.sources.is_empty() && !effective.namespace.settings.has_connector_columns() {
         return Err(WriterError::ApiNamespaceHasSources);
     }
     let idle = group::idle(effective, &head, &policy, &mut read, pins).await?;
@@ -385,7 +385,7 @@ async fn drain(
         let effective = &config
             .with_settings(&current.settings)
             .ok_or(WriterError::ConfigurationInvalid)?;
-        if effective.namespace.settings.write_api.is_some() && !effective.sources.is_empty() {
+        if !effective.sources.is_empty() && !effective.namespace.settings.has_connector_columns() {
             return Err(WriterError::ApiNamespaceHasSources);
         }
         let head = lease.head().await?;

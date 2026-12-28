@@ -662,11 +662,8 @@ fn resolved(root: &std::path::Path) -> std::path::PathBuf {
 /// state rows), making the full `row_sources` dataset scan unnecessary because
 /// [`inputs::recovery`] strips `_api` and `_state:*` from `origins`.
 ///
-/// Creation-time policy fixes `write_api` for a namespace's lifetime and the
-/// committer refuses connector envelopes when `write_api` is set; the extra
-/// checks on retired sources, fixed grants, configs, cursors, chains, carried
-/// inputs and any closed recovery gate guard against any non-API origin ever
-/// being missed.
+/// Check both the publication and the rights it carries. The API setting
+/// alone says nothing about the presence of connector rows.
 fn is_pure_api_namespace(
     policy: &PolicyArtifact,
     source: &Config,
@@ -742,6 +739,9 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
     destination.storage = to.storage.clone();
     destination.identity = to.identity.clone();
     destination.sources = to.sources.clone();
+    if !destination.sources.is_empty() && !destination.namespace.settings.has_connector_columns() {
+        return Err(WriterError::ApiNamespaceHasSources);
+    }
     // The rows hold keyed hashes: another key could not match any of them.
     crate::io::check_hashing_key(&source, identity.hashing_key_mac.as_deref())?;
     if !fyrr_storage::hashing_key_matches(&destination, &hashing_key_mac(&source)?)? {

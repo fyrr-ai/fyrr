@@ -732,7 +732,7 @@ async fn publish_groups(
     let config = &config
         .with_settings(&policy.settings)
         .ok_or(WriterError::ConfigurationInvalid)?;
-    if !config.sources.is_empty() {
+    if config.namespace.settings.write_api.is_none() {
         return Err(WriterError::ApiNamespaceHasSources);
     }
     let mut processed = false;
@@ -1205,7 +1205,6 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_write_that_no_retry_can_publish_does_not_wait() {
         let (_, root) = crate::lease::tests::local_config("sources");
-        // Its configuration is not checked: one that is takes no [[sources]].
         let config = &fyrr_core::config::parse(&format!(
             "[namespace]\nname='sources'\n[storage]\nuri='file://{}'\n\
              [embedding]\nendpoint='http://127.0.0.1:9/v1'\n\

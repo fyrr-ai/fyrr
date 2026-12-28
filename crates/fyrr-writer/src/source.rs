@@ -7,7 +7,7 @@
 use crate::{Result, WriterError};
 use crate::{apply, commit, lease::LeaseGuard, maintenance};
 use fyrr_core::config::Config;
-use fyrr_core::connector::SyncKind;
+use fyrr_core::connector::{API_SOURCE_ID, SyncKind};
 use fyrr_core::envelope::{PreparedEnvelope, chain_position};
 use fyrr_core::publication::{MAX_RETIRED_SOURCES, RetiredSource, ServingHead};
 use fyrr_storage::{namespace_store, optional_head, pinned, sql};
@@ -259,6 +259,9 @@ async fn known(config: &Config, head: &ServingHead, source: &str) -> Result<Hold
 }
 
 pub(crate) async fn retire(config: &Config, source: &str) -> Result<serde_json::Value> {
+    if source == API_SOURCE_ID {
+        return Err(WriterError::SourceInvalid);
+    }
     LeaseGuard::with_unscanned(config, |lease| async move {
         is_known(config, &lease.head().await?, source).await?;
         let changed = mark(config, &lease, source, false).await?;
@@ -277,6 +280,9 @@ pub(crate) async fn purge(
     source: &str,
     confirm: bool,
 ) -> Result<serde_json::Value> {
+    if source == API_SOURCE_ID {
+        return Err(WriterError::SourceInvalid);
+    }
     LeaseGuard::with_unscanned(config, |lease| async move {
         let head = lease.head().await?;
         if !confirm {

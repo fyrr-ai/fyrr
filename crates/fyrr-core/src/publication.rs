@@ -239,7 +239,12 @@ impl NamespaceSettings {
         }
         let mut issues = Vec::new();
         let mut issue = |path: &str, message: String| issues.push(format!("{path}: {message}"));
-        crate::config::check_namespace(&self.namespace, self.vector_dimensions(), &mut issue);
+        crate::config::check_namespace(
+            &self.namespace,
+            self.vector_dimensions(),
+            false,
+            &mut issue,
+        );
         if let Some(rerank) = &self.rerank {
             crate::config::check_rerank(rerank, &mut issue);
         }
@@ -375,11 +380,7 @@ impl Contract for PolicyArtifact {
     }
     fn validate(&self) -> Result<(), String> {
         check_id("namespace", &self.namespace)?;
-        if self.settings.namespace.write_api.is_none()
-            && crate::attributes::missing_connector_columns(&self.settings.namespace.attributes)
-                .next()
-                .is_some()
-        {
+        if self.has_connector_grants() && !self.settings.namespace.has_connector_columns() {
             return Err("a connector namespace needs its typed connector columns".into());
         }
         if self.retired_sources.len() > MAX_RETIRED_SOURCES {
@@ -687,6 +688,7 @@ impl ContentManifest {
             )
         }
         compared(&self.settings) == compared(settings)
+            && (!self.has_connector_sources() || settings.namespace.has_connector_columns())
     }
 }
 

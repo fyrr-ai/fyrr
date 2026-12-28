@@ -173,6 +173,11 @@ impl Config {
     #[must_use]
     pub fn named(&self, name: &str) -> Self {
         let mut config = self.clone();
+        // Sources belong only to the configured namespace. An HTTP request
+        // for another namespace must never carry their fixed grants.
+        if name != self.namespace.name {
+            config.sources.clear();
+        }
         name.clone_into(&mut config.namespace.name);
         config
     }

@@ -16,7 +16,7 @@ pub(super) fn derive_defaults(config: &mut Config, raw: &toml::Table) {
     }
     // A namespace fed by connectors stores their metadata fields as columns,
     // and a query can rank by the title: it has a full-text index.
-    if config.namespace.settings.write_api.is_none() {
+    if config.namespace.settings.write_api.is_none() || !config.sources.is_empty() {
         for (name, kind) in crate::attributes::CONNECTOR_COLUMNS {
             config
                 .namespace
