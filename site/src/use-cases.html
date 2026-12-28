@@ -9,10 +9,9 @@
 <style>
 /*BASE*/
   /* ===== six uses, each a link to its docs page ===== */
-  .screen { min-height: 0; }
   .screen > h2 { text-wrap: balance; }
   .screen > h2 span { margin-top: 6px; font-size: .64em; letter-spacing: -.02em; color: #b9b9bd; }
-  .cases { padding-block: calc(var(--header) + 36px) 140px; }
+  .cases { padding-top: calc(var(--header) + 36px); }
   .cases h1 { font-size: clamp(26px, 8.3vw, 62px); line-height: 1.08; letter-spacing: -.04em; }
   .cases h1 small { display: block; margin-bottom: 14px; font-size: 15px; line-height: 20px; letter-spacing: .1em; text-transform: uppercase; color: var(--yellow); }
   .cases h1 span { color: #a9a9b0; }
@@ -24,7 +23,7 @@
   .cards p { margin-top: 6px; font-size: 18px; line-height: 1.4; color: #b9b9bd; text-wrap: pretty; }
 
   /* ===== a row is one example: the question, what fyrr finds, what the AI makes of it ===== */
-  .examples { padding-block: 88px 72px; background: #1c34c8; }
+  .examples { background: #1c34c8; }
   .examples > h2 span { color: #c3ccff; }
   .asked { margin-top: 32px; }
   .asked li { display: grid; grid-template-columns: minmax(0, 46fr) minmax(0, 30fr) minmax(0, 42fr); gap: 0 40px; align-items: center; padding-block: 16px; border-top: 2px solid #1429a3; }
@@ -47,20 +46,18 @@
   .teams li, .fields li, .when a { padding: 18px 22px 20px; font-size: 17px; line-height: 23px; color: #b9b9bd; text-wrap: pretty; }
   .tiles b { display: block; margin-bottom: 2px; font-size: 20px; line-height: 26px; font-weight: 600; letter-spacing: -.02em; color: #fff; }
   .tiles + .more { font-size: 17px; }
-  .teams { padding-block: 148px; }
   .teams q { display: inline-block; margin-top: 8px; padding: 7px 12px 8px; background: var(--yellow); color: #000; font-size: 16px; line-height: 21px; font-weight: 600; letter-spacing: -.015em; quotes: none; }   /* a question is a yellow bar, as on the home page */
-  .when { --columns: 4; padding-block: 88px 76px; background: #cd261c; }
+  .when { --columns: 4; background: #cd261c; }
   .when li { background: #000; }
   .when a { position: relative; display: block; height: 100%; outline-offset: -2px; }
   .when b { margin-bottom: 8px; padding-right: 34px; text-wrap: balance; }
   .when a::after { position: absolute; right: 20px; top: 22px; }
-  .fields { padding-block: 148px 96px; }
   .fields li { display: grid; grid-template-columns: 48px minmax(0, 1fr); column-gap: 20px; align-content: center; }
   .fields img { grid-row: span 2; align-self: center; }
 
   @media (max-width: 1240px), (max-height: 800px) {
-    .cases { padding-block: calc(var(--header) + 26px) 118px; } .cards { gap: 32px 40px; margin-top: 32px; } .cards h2 { margin-top: 12px; font-size: 22px; } .cards p { font-size: 16px; line-height: 22px; }
-    .examples { padding-block: 72px 56px; } .asked { margin-top: 24px; } .asked li { padding-block: 12px; } .q p { font-size: 20px; line-height: 24px; } .q small { font-size: 15px; line-height: 20px; } .a { font-size: 17px; line-height: 23px; } .screen > .more { margin-top: 20px; font-size: 17px; }
+    .cases { padding-top: calc(var(--header) + 26px); } .cards { gap: 32px 40px; margin-top: 32px; } .cards h2 { margin-top: 12px; font-size: 22px; } .cards p { font-size: 16px; line-height: 22px; }
+    .asked { margin-top: 24px; } .asked li { padding-block: 12px; } .q p { font-size: 20px; line-height: 24px; } .q small { font-size: 15px; line-height: 20px; } .a { font-size: 17px; line-height: 23px; } .screen > .more { margin-top: 20px; font-size: 17px; }
   }
   @media (max-width: 1200px) { .teams, .when { --columns: 2; } }   /* before a question or a reason needs three lines */
   @media (max-width: 1240px) { .asked li { column-gap: 24px; } .q { gap: 14px; } .heads :first-child { padding-left: 62px; } .q p { font-size: 19px; line-height: 23px; } .docs { font-size: 16px; } .docs span { gap: 10px; } }
@@ -71,14 +68,13 @@
     .docs::before, .a::before { display: block; font-size: 14px; line-height: 20px; color: #c3ccff; } .docs::before { content: 'fyrr finds'; } .a::before { content: 'The AI answers'; }
   }
   @media (max-width: 860px) {
-    .cases { padding-block: calc(var(--header) + 24px) 100px; }
+    .cases { padding-top: calc(var(--header) + 24px); }
     .cases h1 small { font-size: 13px; margin-bottom: 8px; }
     .cards { gap: 24px 32px; margin-top: 24px; }
-    .examples { padding-block: 60px 44px; } .asked { margin-top: 20px; }
+    .asked { margin-top: 20px; }
     .screen > h2 { font-size: clamp(26px, 6.8vw, 36px); }
     .screen > h2 span { font-size: 20px; line-height: 1.25; }
     .tiles { gap: 8px; margin-top: 22px; } .teams li, .fields li, .when a { padding: 14px 18px 16px; font-size: 16px; line-height: 22px; } .tiles b { font-size: 18px; line-height: 24px; } .tiles + .more { font-size: 16px; }
-    .teams { padding-block: 104px; } .when { padding-block: 56px 48px; } .fields { padding-block: 104px 64px; }
     .when b { margin-bottom: 4px; } .when a::after { right: 16px; top: 17px; }
   }
   @media (max-width: 680px) {

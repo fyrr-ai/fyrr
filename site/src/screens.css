@@ -14,12 +14,18 @@
 @media (min-width: 641px) and (max-width: 1240px), (min-width: 641px) and (max-height: 800px) { :root { --header: 56px; } .header { font-size: 16px; } .logo svg { height: 40px; } .nav__item { padding-inline: 12px; } .nav__gh { height: 36px; margin-left: 12px; padding-inline: 14px; } }
 @media (min-width: 641px) and (max-width: 860px) { :root { --header: 52px; } .header { padding-inline: 20px; } }
 
-/* ===== a screen: one topic, as high as the window ===== */
-.screen { position: relative; display: flex; flex-direction: column; justify-content: center; min-height: 100vh; min-height: 100svh; padding: 88px max(40px, calc(50vw - 640px)); overflow: clip; background: #000; color: #fff; font-weight: 500; letter-spacing: -.01em; }
+/* ===== a screen: one topic. --gap is the space between two topics, on every page: half the window, so a tall one does not show them crowded.
+   From a topic to its edge: --coast where a coast lies, --edge against it, --sand on each side of the 56px bar of sand ===== */
+:root { --gap: clamp(240px, 50svh, 720px); --coast: calc(var(--gap) * .64); --edge: calc(var(--gap) - var(--coast)); --sand: calc(var(--gap) / 2 - 28px); }
+.screen { position: relative; display: flex; flex-direction: column; padding: var(--edge) max(40px, calc(50vw - 640px)); overflow: clip; background: #000; color: #fff; font-weight: 500; letter-spacing: -.01em; }
 .screen > canvas { position: absolute; left: 0; image-rendering: pixelated; image-rendering: crisp-edges; }   /* a coast, drawn by coast.js */
 .screen > :not(canvas) { position: relative; }
 .screen .top { top: 0; }
 .screen .bottom { bottom: 0; }
+.screen:has(> .top) { padding-top: var(--coast); }
+.screen:has(> .bottom) { padding-bottom: var(--coast); }
+.sand + :is(.screen, .end) { padding-top: var(--sand); }
+.screen:has(+ .sand) { padding-bottom: var(--sand); }
 .screen > :is(h1, h2), #start .title { font-size: 48px; line-height: 1.2; font-weight: 600; letter-spacing: -.035em; }
 .screen > :is(h1, h2) span { display: block; color: #7f7f84; }
 .sand { height: 56px; overflow: clip; background: #000; }   /* a bar of sand keeps two black screens apart */
