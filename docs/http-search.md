@@ -125,9 +125,9 @@ describes the fields that only the JSON route has, and `phrase`, which both have
   `member` in [the error](http-api.md#errors) does.
 - **Permissions always apply.** No field on this page returns a document that the caller
   may not read. Such a document is left out without an error.
-- **Documents of the [write API](http-write.md)** have no author, project, date or connector
-  labels, so the arguments for these find none of them. Use [`filter`](mcp-tools.md#filters)
-  with [attributes of your own](tuning.md#namespaceattributes).
+- The [write API](http-write.md#document-metadata-needs-v030) accepts `author`, `project`
+  and `updated_at` (needs v0.3.0). Use `filter` for your own [attributes](tuning.md#namespaceattributes).
+  Connector labels apply only to connector documents.
 
 ### What goes together
 

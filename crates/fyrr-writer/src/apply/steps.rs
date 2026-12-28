@@ -134,7 +134,7 @@ fn column_size(a: &ArrayRef) -> Result<u64> {
 }
 
 /// What [`column_size`] gives the row `row` of `a` alone, without slicing it.
-fn row_column_size(a: &dyn Array, row: usize) -> Result<u64> {
+pub(crate) fn row_column_size(a: &dyn Array, row: usize) -> Result<u64> {
     let Some(list) = a.as_list_opt::<i32>() else {
         return slice_size(a, row, row + 1);
     };

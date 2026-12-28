@@ -148,7 +148,7 @@ pub(super) async fn stage(
         }
         rows.append(&page, change, &mut embedded)?;
     }
-    let batch = rows.columns.batch(&page)?;
+    let batch = rows.columns.batch(&page, &rows.documents)?;
     Ok((
         ContentPayload {
             embedding: config.embedding.identity(),
@@ -781,7 +781,7 @@ impl RowColumns {
         }
         Ok(count)
     }
-    fn batch(self, page: &Page<'_>) -> Result<Option<RecordBatch>> {
+    fn batch(self, page: &Page<'_>, documents: &[EnvelopeDocument]) -> Result<Option<RecordBatch>> {
         let config = page.config;
         if self.records.is_empty() {
             return Ok(None);
@@ -790,9 +790,29 @@ impl RowColumns {
         let attribute_array = string_lists(self.attributes.iter().map(Vec::as_slice));
         // An API request brings its attribute columns; a connector's rows
         // take theirs from the metadata of their documents.
-        let typed = self
+        let mut typed = self
             .typed
             .map_or_else(|| page.attributes.to_vec(), AttributeColumns::finish);
+        // API attributes are embedded once per document. Repeat them for
+        // each record only after the request has passed its size checks.
+        if page.source.id == API_SOURCE_ID
+            && !typed.is_empty()
+            && documents.iter().any(|d| d.records > 1)
+        {
+            let indices = arrow_array::UInt32Array::from_iter_values(
+                documents
+                    .iter()
+                    .filter(|d| d.intent == DocumentIntent::Replace)
+                    .enumerate()
+                    .flat_map(|(i, d)| {
+                        std::iter::repeat_n(crate::narrow_u32(i as u64), d.records as usize)
+                    }),
+            );
+            for (_, column) in &mut typed {
+                *column = arrow_select::take::take(column.as_ref(), &indices, None)
+                    .map_err(|_| WriterError::DocumentInvalid)?;
+            }
+        }
         let mut columns: Vec<ArrayRef> = vec![
             Arc::new(StringArray::from(self.sources)),
             Arc::new(StringArray::from(self.roots)),

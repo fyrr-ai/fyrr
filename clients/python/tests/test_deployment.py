@@ -14,6 +14,7 @@ from fyrr_client.models import (
     FetchRequest,
     Filter,
     SearchHit,
+    Section,
     WriteRequest,
     WriteRow,
 )
@@ -147,6 +148,26 @@ def test_namespace_routes(deployment: Deployment) -> None:
         )
         edited_page = client.fetch(namespace, lookup)
         assert edited_page["document_changed"] and not edited_page["documents"]
+        sections: list[Section] = [
+            {"text": "Čaj", "location": {"kind": "page", "index": 1}},
+            {"text": "Private", "readers": ["usr:ann"]},
+        ]
+        client.write(
+            namespace,
+            {
+                "upserts": [
+                    {
+                        "id": hit["root_id"],
+                        "sections": sections,
+                        "readers": ["usr:admin", "usr:ann"],
+                    }
+                ]
+            },
+        )
+        assert [r["text"] for r in client.fetch(namespace, current)["documents"][0]["records"]] == [
+            "Čaj"
+        ]
+        assert len(reader.fetch(namespace, current)["documents"][0]["records"]) == 2
         assert client.describe_namespace(namespace)["namespace"] == namespace
         assert namespace in client.list_namespaces(namespace)["namespaces"]
         assert client.delete_namespace(fresh_namespace())["deleted"]

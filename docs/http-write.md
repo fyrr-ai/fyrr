@@ -177,17 +177,12 @@ everything again each time, or change only a part with a [patch](#patches).
 | Member | Value |
 | --- | --- |
 | `id` | Required. A string of 1 to 512 bytes, without surrounding whitespace or control characters. |
-| the text | Required, under the key `text_attribute` (default `text`). At most 16 KiB, without a NUL character. |
+| the text | Required unless you send [sections](#sections-needs-v030). Use the key `text_attribute` (default `text`). At most 16 KiB, without a NUL character. |
 | `readers` | A list of `usr:<id>` and `grp:<id>`, each at most 600 bytes. An open namespace refuses it, even when empty: `400 readers_not_enforced`. |
 | `vector` | The vector of the text, as a list of numbers. Omit it or send `null` for keyword search only (needs v0.3.0) or to let a configured provider embed the text. |
 | [document metadata](#document-metadata-needs-v030) | Optional source URI, source type, author, project and update time. |
 | an [attribute](tuning.md#namespaceattributes) | Its value. fyrr adds an undeclared attribute with a [type inferred](tuning.md#inferred-attributes) from the value. |
 | a [vector attribute](tuning.md#namespacevectors) | A list of numbers or `null`. A `multi` one takes a list of such lists. |
-
-A row is one record. fyrr does not split its text, so split long texts yourself. Give each
-piece an `id` of its own, and the ID of the whole text in an attribute, such as `doc`. A
-search can then return at most one piece of each text, with
-[`"caps":[{"attribute":"doc","max":1}]`](http-search.md#grouping-and-caps).
 
 **Vectors.** A `vector` must have the dimension of the namespace. Very large numbers, and
 vectors that are zero or round to zero, are refused too
@@ -218,6 +213,40 @@ To declare the model in the first request, use `settings.embedding`.
   `400 settings_invalid` for a new namespace and `409 namespace_settings_fixed` for an
   existing one.
 
+### Sections (needs v0.3.0)
+
+To search a long document by passage and fetch it in order, send a nonempty
+`sections` array instead of the row's text and vector. In this private namespace,
+staff can read the first page and operations can read both.
+
+```json
+{"upserts":[{"id":"guide","readers":["grp:staff","grp:ops"],"sections":[
+  {"text":"Restore the backup.","location":{"kind":"page","index":1}},
+  {"text":"Check the logs.","location":{"kind":"page","index":2},"readers":["grp:ops"]}
+]}]}
+```
+
+- Each section makes one record. Give it a nonempty `text` within the
+  [same limit as a single text](#rows), even if the namespace uses another
+  key for the row's text.
+  `"sections":null` selects the single-text form.
+- A `location` has a `kind`, an optional `label` and an optional unsigned 32-bit
+  `index`. The [ID and metadata limits](limits.md) apply to the kind and
+  label. Use distinct, stable locations. They determine record IDs. At most
+  one section can omit its location.
+- Omit `readers` to inherit the document's readers. An explicit list keeps only
+  references also named on the document. An empty list hides that section from
+  everyone. Open namespaces refuse section readers.
+- Supply a `vector` for every section and every other upsert in the request,
+  or omit them all. The same vector rules apply as for a single text.
+- A patch by ID or filter updates attributes and document readers on every
+  record. Section restrictions still apply. To change the text or vectors of
+  a multi-record document, replace it with an upsert. A text patch with a
+  vector on such a document returns `409 rejected`.
+
+New namespaces reserve `sections`. In an existing namespace that already uses
+that name for an attribute or its text key, it keeps its original meaning.
+
 ### Document metadata (needs v0.3.0)
 
 Give a document a link to its original page and filter it alongside connector documents.
@@ -241,6 +270,10 @@ Use nonempty strings without surrounding whitespace or control characters.
 A string outside these bounds returns `400 document_invalid`. A wrong type or invalid
 timestamp returns `400 body_invalid`. The time follows the [datetime rules](tuning.md#namespaceattributes).
 
+Use `source_uri` for fetch. Filters and conditions cannot compare it.
+A condition can compare `updated_at` with a literal timestamp.
+`{"row":"…"}` can only refer to a declared attribute.
+
 Each upsert resets omitted fields to their defaults. Both `patches` and `patch_where`
 preserve these fields and refuse attempts to set them. To change one, send a full upsert
 with the same `id` and include the readers again for a private namespace.
@@ -260,7 +293,8 @@ the document `a1` and clears another:
 - **Readers.** `readers` replaces the whole list.
 - **Text.** For keyword search only (needs v0.3.0), replace text with an upsert.
   A text patch returns `400 text_not_patchable`. In a vector namespace, send the new
-  text together with its `vector`. Text alone returns `400 text_not_patchable` with
+  text together with its `vector` for a single record. Replace a [multi-record
+  document](#sections-needs-v030) with an upsert. Text alone returns `400 text_not_patchable` with
   a provider and `400 embedding_not_configured` without one. A `vector` alone returns
   `400 vector_not_patchable`. A `null` vector counts as left out.
 - **Vector attributes** cannot be patched (`400 vector_not_patchable`). Neither can the
@@ -359,7 +393,7 @@ refused later.
 | Body | 256 MiB, or `writer.commit.group_max_bytes` if that is less | `413 body_too_large` |
 | Upserts, patches and deletes together | 50,000 | `413 too_many_rows` |
 | One row | 1 MiB | `413 row_too_large` |
-| Text of a row | 16 KiB | `413 text_too_large` |
+| Text of a row or section | 16 KiB | `413 text_too_large` |
 | `settings` | 64 KiB | `413 settings_too_large` |
 | Records of the request | `writer.commit.group_max_bytes` | `413 request_too_large` |
 | Stored readers and metadata of the rows, with 512 bytes for each row | 1.5 GiB | `413 request_too_large` |

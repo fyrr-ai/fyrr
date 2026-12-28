@@ -498,6 +498,10 @@ pub(crate) async fn content(
                 });
             }
             let stored = patched.rows(config, held, &document.root_id).await?;
+            // One replacement text and vector cannot describe several records.
+            if patch.text.is_some() && stored.num_rows() != 1 {
+                return refuse("document_invalid").await;
+            }
             match hold_rows(config, &mut held, &stored) {
                 Ok(()) => {}
                 // A patch holds whole rows of what is stored, a size its request
@@ -931,8 +935,8 @@ async fn matching(
     let Ok(filter) = fyrr_reader::filter_sql(filter, &config.namespace.settings.attributes) else {
         return Ok(Err(WriterError::FilterInvalid));
     };
-    // One document of the API is one record: a row past the bound is a document past it.
-    let batch = dataset
+    // The limit counts documents, even when many records match one root.
+    let mut stream = dataset
         .scan()
         .project(&["root_id"])
         .map_err(|_| WriterError::ChangedRowsInvalid)?
@@ -941,18 +945,19 @@ async fn matching(
             sql(fyrr_core::connector::API_SOURCE_ID)
         ))
         .map_err(|_| WriterError::ChangedRowsInvalid)?
-        .limit(i64::try_from(MAX_FILTER_WRITE_DOCUMENTS + 1).ok(), None)
-        .map_err(|_| WriterError::ChangedRowsInvalid)?
-        .try_into_batch()
+        .try_into_stream()
         .await
         .map_err(scan_error)?;
-    if batch.num_rows() > MAX_FILTER_WRITE_DOCUMENTS {
-        return Ok(Err(WriterError::FilterMatchesTooMany));
+    let mut roots = BTreeSet::new();
+    while let Some(batch) = stream.try_next().await.map_err(scan_error)? {
+        for root in strings(&batch, "root_id")?.iter().flatten() {
+            roots.insert(root.to_owned());
+            if roots.len() > MAX_FILTER_WRITE_DOCUMENTS {
+                return Ok(Err(WriterError::FilterMatchesTooMany));
+            }
+        }
     }
-    let roots = strings(&batch, "root_id")?;
-    Ok(Ok((0..batch.num_rows())
-        .map(|row| roots.value(row).to_owned())
-        .collect()))
+    Ok(Ok(roots))
 }
 
 /// The roots that patches read, in the order of the documents, whose stored rows
@@ -1729,7 +1734,7 @@ mod tests {
             Field::new("root_id", DataType::Utf8, false),
             Field::new("version", DataType::Int64, true),
         ]));
-        let rows = BOUND + 1;
+        let rows = BOUND + 2;
         let batch = RecordBatch::try_new(
             schema.clone(),
             vec![
@@ -1738,7 +1743,7 @@ mod tests {
                     rows
                 ])),
                 Arc::new(StringArray::from_iter_values(
-                    (0..rows).map(|r| format!("r{r}")),
+                    (0..rows).map(|r| format!("r{}", r.saturating_sub(1))),
                 )),
                 Arc::new(arrow_array::Int64Array::from_iter_values(0..rows as i64)),
             ],
@@ -1762,7 +1767,9 @@ mod tests {
             matching(&config, &dataset, &below(rows)).await.unwrap(),
             Err(WriterError::FilterMatchesTooMany)
         );
-        let allowed = matching(&config, &dataset, &below(BOUND)).await.unwrap();
+        let allowed = matching(&config, &dataset, &below(BOUND + 1))
+            .await
+            .unwrap();
         assert_eq!(allowed.unwrap().len(), BOUND);
 
         // A connector cannot use an API filter to select its roots.

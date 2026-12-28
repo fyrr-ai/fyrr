@@ -162,6 +162,8 @@ pub mod write {
     /// of the envelope, so the bound keeps one envelope far below
     /// `writer.commit`'s limits.
     pub const MAX_FILTER_WRITE_DOCUMENTS: usize = 10_000;
+    /// One record of text in an upsert or patch.
+    pub const MAX_TEXT_BYTES: usize = 16_384;
     /// Upserts, patches and deletes of one request, together.
     pub const MAX_ROWS: u64 = 50_000;
 }

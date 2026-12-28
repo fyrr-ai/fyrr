@@ -39,15 +39,21 @@ pub(crate) fn configured_identity(config: &Config, generation: u64) -> Result<Id
     })
 }
 
-/// Whether `settings` give `id`, the key of a row of the write API, to an attribute or
-/// to the text, which no row could carry. A namespace is not created with them; one
-/// that was is served and written as before.
-pub(crate) fn takes_row_key(settings: &NamespaceSettings) -> bool {
+/// Reserve row keys only when a namespace or attribute is new. A published
+/// namespace that already used one keeps its original interpretation.
+pub(crate) fn takes_row_key(
+    settings: &NamespaceSettings,
+    current: Option<&NamespaceSettings>,
+) -> bool {
     let namespace = &settings.namespace;
-    namespace
-        .write_api
-        .as_ref()
-        .is_some_and(|api| api.text_attribute == "id" || namespace.attributes.contains_key("id"))
+    namespace.write_api.as_ref().is_some_and(|api| {
+        ["id", "sections"].iter().any(|&name| {
+            (current.is_none()
+                && (api.text_attribute == name || namespace.vectors.contains_key(name)))
+                || (namespace.attributes.contains_key(name)
+                    && current.is_none_or(|old| !old.namespace.attributes.contains_key(name)))
+        })
+    })
 }
 
 /// A namespace that exists: creating it again changes nothing with the same
@@ -120,7 +126,7 @@ async fn create_new(
     // this check are read as they are.
     if !u64::from(settings.vector_dimensions())
         .is_multiple_of(fyrr_core::config::DIMENSIONS_MULTIPLE)
-        || takes_row_key(&settings)
+        || takes_row_key(&settings, None)
         || (!config.sources.is_empty() && !settings.namespace.has_connector_columns())
     {
         return Err(WriterError::SettingsInvalid);

@@ -53,6 +53,7 @@ A row is a maximum unless it says otherwise. The names are those in
 
 | Constant | Value | Unit | What it limits |
 | --- | --- | --- | --- |
+| `limits::write::MAX_TEXT_BYTES` | 16,384 | bytes | Text of a single record, including one section of an upsert. |
 | `limits::write::MAX_ROWS` | 50,000 | rows | Upserts, patches and deletes of one write request, together. More is `413 too_many_rows`. |
 | `limits::write::MAX_FILTER_WRITE_DOCUMENTS` | 10,000 | documents | Documents that one `delete_where` or `patch_where` may match. With more, the request is `409 rejected` and changes nothing. |
 | `limits::schema::MAX_ATTRIBUTES` | 128 | attributes | Typed attributes that a namespace can declare. |

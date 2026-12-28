@@ -141,7 +141,8 @@ async fn identity_write_api_upserts_searches_fetches_deletes_and_refuses_on_stor
 
     // A later upsert can replace the default URI and fill previously empty columns.
     let uri = "https://example.test/čaj";
-    let replace = json!({"upserts":[{"id":"a1","text":"blue shirt","readers":["grp:allow"],
+    let replace = json!({"upserts":[{"id":"a1","readers":["grp:allow"],"stock":7,
+        "sections":[{"text":"blue shirt"},{"text":"green coat","location":{"kind":"page","index":2}}],
         "source_uri":uri,"source_type":"page","author":"Žofie","project":"Shop",
         "updated_at":"2026-09-23T14:00:00+02:00"}]});
     assert_eq!(
@@ -153,7 +154,10 @@ async fn identity_write_api_upserts_searches_fetches_deletes_and_refuses_on_stor
         changed.settings.namespace.attributes,
         manifest.settings.namespace.attributes
     );
-    assert_metadata_indexes(&changed);
+    assert_metadata_indexes(&changed, false);
+    assert!(changed.indexes.iter().any(|i| i.name == "record_id_idx"));
+    assert_eq!(stored(&config, "stock = 7").await.num_rows(), 2);
+    assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
     let mut reader = Mcp::open(&config);
     let fetch = body(reader.call("fetch", json!({"uri":uri})));
     let by_id = body(reader.call("fetch", json!({"source_id":"_api","root_id":"a1"})));
@@ -224,7 +228,51 @@ async fn identity_write_api_upserts_searches_fetches_deletes_and_refuses_on_stor
             (400, json!({"error":code}))
         );
     }
-    let clear = json!({"upserts":[{"id":"a1","text":"blue shirt","readers":["grp:allow"],
+    for sections in [
+        json!([]),
+        json!([{}]),
+        json!([{"text":1}]),
+        json!([["x"]]),
+        json!([{"text":"x","unknown":1}]),
+        json!([{"text":"x","location":["page"]}]),
+        json!([{"text":"x","location":{"kind":"page","index":-1}}]),
+        json!([{"text":"x","location":{"kind":"page","label":"č".repeat(513)}}]),
+        json!([{"text":"x","readers":"usr:x"}]),
+        json!([{"text":"x","readers":null}]),
+        json!([{"text":"x","vector":[1]}]),
+        json!([{"text":"x","vector":vec![0.0;1024]}]),
+        json!([{"text":"x","vector":vector(0,1024)},{"text":"y","location":{"kind":"page"}}]),
+    ] {
+        let request = json!({"upserts":[{"id":"a1","sections":sections}]});
+        assert_eq!(
+            writer.post(WRITE_KEY, namespace, &request).await.0,
+            400,
+            "{request}"
+        );
+    }
+    let text_patch = json!({"patches":[{"id":"a1","text":"red hat","vector":vector(0,1024)}]});
+    assert_eq!(
+        writer.post(WRITE_KEY, namespace, &text_patch).await,
+        (409, json!({"error":"rejected"}))
+    );
+    assert_eq!(stored(&config, "stock = 7").await.num_rows(), 2);
+    let sections = json!([{"text":"blue shirt"}]);
+    for request in [
+        json!({"upserts":[{"id":"a1","text":"blue shirt","sections":sections}]}),
+        json!({"upserts":[{"id":"a1","vector":vector(0,1024),"sections":sections}]}),
+        json!({"upserts":[{"id":"a1","sections":null}]}),
+        json!({"upserts":[{"id":"a1","sections":sections},{"id":"b","text":"red hat","vector":vector(0,1024)}]}),
+        json!({"patches":[{"id":"a1","sections":null}]}),
+        json!({"patch_where":{"filter":{"field":"stock","op":"eq","value":7},"set":{"sections":sections}}}),
+        json!({"settings":{"attributes":{"sections":"string"}}}),
+    ] {
+        assert_eq!(
+            writer.post(ADMIN_KEY, namespace, &request).await.0,
+            400,
+            "{request}"
+        );
+    }
+    let clear = json!({"upserts":[{"id":"a1","text":"blue shirt","sections":null,"readers":["grp:allow"],
         "source_uri":null,"source_type":null,"author":null,"project":null,"updated_at":null}]});
     assert_eq!(writer.post(WRITE_KEY, namespace, &clear).await.0, 200);
     let mut reader = Mcp::open(&config);
@@ -420,9 +468,10 @@ async fn identity_write_api_upserts_searches_fetches_deletes_and_refuses_on_stor
     assert!(!events.contains("blue shirt"), "no text in the log");
 }
 
-fn assert_metadata_indexes(manifest: &ContentManifest) {
+fn assert_metadata_indexes(manifest: &ContentManifest, single: bool) {
     let layout = manifest.stats.documents.as_ref().unwrap();
-    assert!(layout.one_record_per_document && !layout.uri_is_root);
+    assert_eq!(layout.one_record_per_document, single);
+    assert!(!layout.uri_is_root);
     let empty = manifest.stats.empty_metadata.as_ref().unwrap();
     for column in ["author", "project", "updated_at"] {
         assert!(!empty.proves_empty(column), "{column}");
@@ -461,7 +510,7 @@ async fn identity_write_api_patches_a_document_and_keeps_what_it_does_not_name_o
         .await,
         (200, json!({"upserted": 2, "deleted": 0}))
     );
-    assert_metadata_indexes(&super::super::hosts::publication(&config).await.1);
+    assert_metadata_indexes(&super::super::hosts::publication(&config).await.1, true);
     let shared = || body(Mcp::open(&config).call("fetch", json!({"uri":uri})))["documents"].clone();
     let visible = shared();
     assert_eq!(visible.as_array().unwrap().len(), 1);
@@ -659,6 +708,12 @@ async fn identity_write_api_refuses_readers_in_an_open_namespace_on_storage() {
     let refused = |code: &str| (400, json!({ "error": code }));
     let settings = json!({"write_api": {"open": true}, "attributes": {"team": "string"}});
     let plain = json!({"id": "a1", "text": "blue shirt", "vector": vector(1, 1024), "team": "t1"});
+    assert_eq!(
+        post(json!({"settings":settings,"upserts":[{"id":"a",
+        "sections":[{"text":"blue shirt","readers":[]}]}]}))
+        .await,
+        refused("readers_not_enforced")
+    );
     let mut named = plain.clone();
     named["id"] = json!("a2");
     named["readers"] = json!(["usr:ann"]);
@@ -1473,6 +1528,16 @@ async fn identity_write_api_mixed_inputs_on_storage() {
             // Recover an API-only version before the first connector sync.
             std::fs::write(&service, &api).unwrap();
             let writer = Writer::start(&service, &root, address).await;
+            // Without a configured provider, the first section selects
+            // the default dimension, just like a single row's vector.
+            let pages = json!({"upserts":[{"id":"guide","readers":["usr:x"],"sections":[
+                {"text":"čaj","vector":vector(0,1024)},
+                {"text":"tea","location":{"kind":"page","index":2},"vector":vector(1,1024)}
+            ]}]});
+            assert_eq!(
+                writer.post(ADMIN_KEY, "pages", &pages).await,
+                (200, json!({"upserted":1,"deleted":0}))
+            );
             for text in ["first", "next"] {
                 let request = json!({"upserts":[{"id":"seed","text":text,"readers":["usr:x"]}]});
                 assert_eq!(
@@ -1542,6 +1607,8 @@ async fn identity_write_api_mixed_inputs_on_storage() {
         let mut row = json!({"id":"a","text":text,"title":"Shared"});
         if !open {
             row["readers"] = json!(["usr:x"]);
+            row.as_object_mut().unwrap().remove("text");
+            row["sections"] = document["sections"].clone();
         }
         let upsert = json!({"upserts":[row]});
         let keyed = json!({"upserts":[row],"idempotency_key":super::lost_answers::write_key(&writer).await});
@@ -1587,6 +1654,39 @@ async fn identity_write_api_mixed_inputs_on_storage() {
         assert!(visible.iter().all(|hit| hit["source_id"] == "_api"));
 
         let before = fetch("_api").await;
+        if !open {
+            let records = &before[0]["records"];
+            assert_eq!(records.as_array().unwrap().len(), 1);
+            assert_eq!(
+                records[0]["record_id"],
+                connector[0]["records"][0]["record_id"]
+            );
+            // Both writes change all records, but a document grant cannot
+            // override a section's list. The filter counts documents.
+            let both = json!(["usr:x", "grp:other"]);
+            let patch = json!({"patches":[{"id":"a","title":"Both","readers":both}]});
+            assert_eq!(post(patch).await["patched"], 1);
+            assert_eq!(stored(&config, "title = 'Both'").await.num_rows(), 2);
+            assert_eq!(
+                fetch("_api").await[0]["records"].as_array().unwrap().len(),
+                1
+            );
+            let other = read(RECALL_KEY, "fetch", by_id("_api")).await;
+            assert_eq!(
+                other["documents"][0]["records"].as_array().unwrap().len(),
+                2
+            );
+            let patch = json!({"patch_where":{"filter":{"field":"title","op":"eq","value":"Both"},
+                "set":{"readers":["usr:x"],"title":"Shared"}}});
+            assert_eq!(post(patch).await["patch_where_matched"], 1);
+            assert_eq!(stored(&config, "title = 'Shared'").await.num_rows(), 2);
+            assert_eq!(
+                read(RECALL_KEY, "fetch", by_id("_api")).await["documents"],
+                json!([])
+            );
+            assert_eq!(fetch("_api").await[0]["records"], *records);
+        }
+        row.as_object_mut().unwrap().remove("sections");
         row["text"] = json!("updated needle");
         row["amount"] = json!(42);
         post(json!({"upserts":[row]})).await;

@@ -1406,6 +1406,7 @@ mod tests {
             settings: Some(Map::from_iter([("attributes".into(), json!({}))])),
             upserts: vec![UpsertRow {
                 row: row("a"),
+                sections: None,
                 source_uri: Some("https://example.test/guide".into()),
                 source_type: Some("guide".into()),
                 author: Some("A".into()),

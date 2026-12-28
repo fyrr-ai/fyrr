@@ -72,7 +72,7 @@ pub(super) fn changed_schema(
     crate::commit::check_schema_change(current, &next)?;
     if next != *current {
         // One that has it already goes on.
-        check_settings(&next, takes_row_key(&next) && !takes_row_key(current))?;
+        check_settings(&next, takes_row_key(&next, Some(current)))?;
     }
     Ok(next)
 }
@@ -130,7 +130,7 @@ pub(super) async fn resolve_namespace(
             base.embedding = Some(config.embedding.identity());
         }
         let settings = laid_over(&base, requested)?;
-        check_settings(&settings, takes_row_key(&settings))?;
+        check_settings(&settings, takes_row_key(&settings, None))?;
         return Ok((None, settings));
     };
     rewritten::<ServingHead>(head.schema_version)?;
@@ -303,6 +303,18 @@ mod tests {
                 .map_err(|ApiError(status, code)| (status, code))
         };
         for (taken, free) in [
+            (
+                json!({"attributes": {"sections": "int"}}),
+                json!({"attributes": {"section": "int"}}),
+            ),
+            (
+                json!({"vectors": {"sections": {"dimensions": 16}}}),
+                json!({"vectors": {"section": {"dimensions": 16}}}),
+            ),
+            (
+                json!({"write_api": {"text_attribute": "sections"}}),
+                json!({"write_api": {"text_attribute": "section"}}),
+            ),
             (
                 json!({"attributes": {"id": "int"}}),
                 json!({"attributes": {"key": "int"}}),

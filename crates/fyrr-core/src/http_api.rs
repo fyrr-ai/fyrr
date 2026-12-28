@@ -177,6 +177,14 @@ pub struct WriteRow {
 pub struct UpsertRow {
     #[serde(flatten)]
     pub row: WriteRow,
+    /// Ordered passages instead of the row's text and vector. Locations must be distinct.
+    #[serde(
+        default,
+        deserialize_with = "write_sections",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(length(min = 1))]
+    pub sections: Option<Vec<crate::connector::Section>>,
     /// Exact URI for fetch, 1–4096 bytes. Defaults to `id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_uri: Option<String>,
@@ -192,6 +200,32 @@ pub struct UpsertRow {
     /// Source update time as an RFC 3339 timestamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<DateTime<Utc>>,
+}
+
+/// Read connector sections as closed HTTP objects. Serde would otherwise
+/// accept positional arrays and ignore a misspelled reader restriction.
+pub fn write_sections<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<crate::connector::Section>>, D::Error> {
+    use serde::de::Error as _;
+    let Some(values) = Option::<Vec<Value>>::deserialize(d)? else {
+        return Ok(None);
+    };
+    let only = |v: &Value, names: &[&str]| {
+        v.as_object()
+            .is_some_and(|m| m.keys().all(|k| names.contains(&k.as_str())))
+    };
+    if values.is_empty()
+        || values.iter().any(|v| {
+            !only(v, &["text", "location", "readers", "vector"])
+                || v.get("readers").is_some_and(Value::is_null)
+                || v.get("location")
+                    .is_some_and(|loc| !loc.is_null() && !only(loc, &["kind", "label", "index"]))
+        })
+    {
+        return Err(D::Error::custom("invalid sections"));
+    }
+    serde_json::from_value(Value::Array(values)).map_err(D::Error::custom)
 }
 
 // Omitting readers leaves them untouched on a patch. An explicit null is invalid.
