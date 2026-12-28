@@ -9,7 +9,9 @@ import pytest
 from conftest import ALICE, BOB
 from fake_drive import FOLDER
 
+from fyrr_connectors.google_drive.acl import UNREAD
 from fyrr_connectors.google_drive.client import ApiError
+from fyrr_connectors.google_drive.permissions import revision
 
 
 def test_an_empty_domain_reconciles(drive, index):
@@ -62,6 +64,33 @@ def test_a_member_who_joins_after_a_refresh_is_no_direct_reader(drive, index):
     docs, _ = index.permissions(**scope)
     assert "usr:carol@example.com" not in docs["open"].readers
 
+    drive.drives["d"]["restrictions"]["driveMembersOnly"] = True
+    drive.leave("d", "p-carol@example.com")
+    drive.join("d", type="user", emailAddress=BOB)
+    index.permissions(**scope)
+    drive.touch("open")
+    drive.touch("restricted")
+    drive.after(
+        lambda path, params: path.endswith("/files/d/permissions") and "pageToken" in params,
+        lambda: drive.leave("d", f"p-{BOB}"),
+    )
+    docs, _ = index.permissions(**scope)
+    assert not docs["open"].containers and not docs["open"].readers
+    assert docs["restricted"].permission_revision == revision([])
+    drive.join("d", type="user", emailAddress=BOB)
+    pending = str(len(drive.logs["d"]))
+    drive.touch("box")
+    drive.requests.clear()
+    again, _ = index.permissions(**scope)
+    assert again["open"].containers == ["d"]
+    assert any(
+        params["pageToken"] == pending
+        for _, path, params in drive.requests
+        if path.endswith("/changes") and params.get("driveId") == "d"
+    )
+    assert docs["open"].permission_revision == UNREAD
+    assert index.permissions(**scope) == ({}, {})
+
 
 @pytest.mark.parametrize("role", ["reader", "writer"])
 @pytest.mark.parametrize(
@@ -72,6 +101,7 @@ def test_a_member_who_joins_after_a_refresh_is_no_direct_reader(drive, index):
         ("b", None, None, "/doc/permissions"),
         ("b", "writer", [ALICE, BOB, "carol@example.com"], "/changes"),
         ("b", "reader", [], "/changes"),
+        ("restricted", "writer", [], "/changes"),
         # Bob does not know this one.
         ("c", "writer", [ALICE], "/changes"),
         # Nobody manages it: the list of a file in this folder names no drive at all.
@@ -91,6 +121,9 @@ def test_a_file_that_leaves_has_the_readers_its_feeds_user_is_told(
     drive.join("a", role, type="user", emailAddress=ALICE)
     drive.join("b", type="user", emailAddress="carol@example.com")
     drive.drive("c", "c", [])
+    if home == "restricted":
+        drive.drive(home, home, [BOB])
+        drive.drives[home]["restrictions"]["driveMembersOnly"] = True
     to = "c" if home == "box" else home
     if alice:
         drive.join(to, alice, type="user", emailAddress=ALICE)

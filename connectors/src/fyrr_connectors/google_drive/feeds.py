@@ -217,6 +217,14 @@ class Cursor:
             listing = (key, start, None)
         return replace(self, feeds=feeds, starts=starts, listing=listing).encode()
 
+    def restart(self, key: str) -> None:
+        """Relist from page one without skipping pending changes."""
+        if key in self.feeds:
+            self.starts[key] = self.feeds.pop(key)
+        if self.listing and self.listing[0] == key:
+            self.starts[key] = self.listing[1]
+            self.listing = None
+
     def follow(self, feed: Feed, members: bool) -> None:
         """Go on with a shared drive in a permission sync, its `members` known
         or not. The readers it does not know yet may be known now that others
@@ -247,8 +255,28 @@ def _available(pages: Iterator[T], key: str, refused: set[str] | None) -> Iterat
     yield from pages
 
 
+@dataclass(frozen=True)
+class Restrictions:
+    members_only: bool = False
+    domain_only: bool = False
+
+    def include(self, rules: object) -> Restrictions:
+        """Every listing must explicitly allow the wider audience."""
+        if not isinstance(rules, dict):
+            return Restrictions(True, True)
+        return Restrictions(
+            self.members_only or rules.get("driveMembersOnly") is not False,
+            self.domain_only or rules.get("domainUsersOnly") is not False,
+        )
+
+
 def discover(
-    client: Client, scope: Scope, users: Sequence[str], sync: bool, refused: set[str] | None
+    client: Client,
+    scope: Scope,
+    users: Sequence[str],
+    sync: bool,
+    refused: set[str] | None,
+    restrictions: dict[str, Restrictions] | None,
 ) -> list[Feed]:
     """The feeds of the scope, in a stable order. A shared drive is read
     through the first user who lists it."""
@@ -271,13 +299,21 @@ def discover(
         users = [""]
     wanted = set(scope.shared_drives)
     drives: dict[str, Feed] = {}
-    fields = f"id,name,{CAPABILITIES}" if sync else "id,name"
+    fields = "id,name"
+    if sync:
+        fields += f",{CAPABILITIES}"
+    if restrictions is not None:
+        fields += ",restrictions(driveMembersOnly,domainUsersOnly)"
     for user in users if wanted else ():
         pages = client.pages(
             user, "drives", pageSize=PAGE_SIZE, fields=f"nextPageToken,drives({fields})"
         )
         for page in _available(pages, f"u:{_digest(user)}", None if service_account else refused):
             for drive in page.get("drives", []):
+                if restrictions is not None:
+                    # An item may move between the change and its permission list.
+                    current = restrictions.get(drive["id"], Restrictions())
+                    restrictions[drive["id"]] = current.include(drive.get("restrictions"))
                 if ALL_DRIVES in wanted or drive["id"] in wanted:
                     feed = drives.setdefault(
                         drive["id"],
@@ -458,13 +494,7 @@ def pages(
                         # Rejoining can restore files removed by reconciliation
                         # without any file changes in the drive's own log.
                         if feed.joined_drives and change.get("driveId") in feed.joined_drives:
-                            key = f"d:{change['driveId']}"
-                            # Keep pending changes, including trash omitted by the listing.
-                            if key in cursor.feeds:
-                                cursor.starts[key] = cursor.feeds.pop(key)
-                            if cursor.listing and cursor.listing[0] == key:
-                                cursor.starts[key] = cursor.listing[1]
-                                cursor.listing = None
+                            cursor.restart(f"d:{change['driveId']}")
                         continue
                     if kind != "file":
                         raise ValueError("google_drive_listing_invalid")

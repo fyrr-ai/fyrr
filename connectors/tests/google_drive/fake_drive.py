@@ -105,6 +105,7 @@ class FakeDrive:
         """`foreign`: another organization's drive, which `ADMIN` does not administer."""
         self.drives[drive_id] = {
             "foreign": foreign,
+            "restrictions": {"driveMembersOnly": False, "domainUsersOnly": False},
             "id": drive_id,
             "name": name,
             "members": set(members),
@@ -299,6 +300,8 @@ class FakeDrive:
 
     def _drive(self, subject: str, drive: dict[str, Any], fields: str) -> dict[str, Any]:
         resource: dict[str, Any] = {"id": drive["id"], "name": drive["name"]}
+        if "restrictions" in fields and "restrictions" in drive:
+            resource["restrictions"] = _asked(drive["restrictions"], fields)
         if "capabilities" in fields:
             manages = any(
                 grant.get("emailAddress") == subject and grant["role"] == "organizer"
