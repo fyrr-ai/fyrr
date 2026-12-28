@@ -1068,6 +1068,19 @@ def test_team_mailboxes(team, monkeypatch):
     }
     assert known.keys() == listed() == expected.keys()
     assert grants() == expected
+    with monkeypatch.context() as patch:
+        patch.setattr(_http, "MAX_ENTRIES", 4)
+        with pytest.raises(ValueError, match="document_limit"):
+            listed()
+        patch.setitem(team.messages, "a@example.com", ["a", "b", "c", "d", "e"])
+        patch.setitem(team.messages, "b@example.com", ["shared", "new"])
+        old, new = "gmail:b:private", "gmail:b:new"
+        assert listed() == (known.keys() - {old}) | {new}
+        assert grants() == {
+            r: () if r.startswith("gmail:a:") or r == old else v for r, v in expected.items()
+        }
+        changes = [r for b in source().content(None) for r in b.changes.to_pylist()]
+        assert {(r["op"], r["root_id"]) for r in changes} == {("delete", old), ("upsert", new)}
     assert {u.id for b in source().members(None) for u in b.users} == {
         f"gmail:docs:{u}" for u in "abc"
     }

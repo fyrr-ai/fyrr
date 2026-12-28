@@ -31,9 +31,7 @@ def _blob_id(data: bytes, length: int) -> str:
 
 @_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
 def _raw(api, path, limit, *, _retry):
-    api.pages += 1
-    if api.pages > _http.MAX_PAGES:
-        raise ValueError("invalid_page")
+    api.count_request()
     with _http.response(api.session, "GET", api.origin + path) as response:
         if response.status_code != 200:
             return _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE)

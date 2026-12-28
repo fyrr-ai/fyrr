@@ -124,7 +124,9 @@ class OutlookCalendar(GraphSnapshot[Scope]):
         proven = unclear = False
         textless: list[Document] | None = []
         with self._client(Prefer=_PREFER) as api:
-            for item in pages(api, path, params=params):
+            for item in pages(
+                api, path, params=params, entry_limit_error=ValueError("document_limit")
+            ):
                 identity, label = item.get("id"), item.get("sensitivity")
                 flags = item.get("isCancelled"), item.get("isDraft")
                 if (

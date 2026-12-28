@@ -366,7 +366,7 @@ class Dropbox(CheckpointedFiles[Settings, Scope], FileScan[Settings, Scope]):
         if (self._entries or 0) > _http.MAX_ENTRIES:
             if self.context.scope.include_subfolders:
                 raise ValueError("dropbox_tree_limit")
-            raise ValueError("dropbox_page_invalid")
+            raise ValueError("document_limit")
 
     def _files(self, api) -> Iterator[tuple[str, dict]]:
         scope = self.context.scope

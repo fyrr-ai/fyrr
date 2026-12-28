@@ -554,7 +554,7 @@ def test_tree_bounds_and_checkpoint(tree, box, monkeypatch):
     for module, name, maximum, code in (
         (connector, "MAX_DEPTH", 2, "box_tree_limit"),
         (_http, "MAX_ENTRIES", 6, "box_tree_limit"),
-        (_http, "MAX_PAGES", 6, "invalid_page"),
+        (_http, "MAX_PAGES", 6, "request_limit"),
     ):
         with monkeypatch.context() as patch:
             patch.setattr(module, name, maximum)
@@ -578,7 +578,7 @@ def test_tree_bounds_and_checkpoint(tree, box, monkeypatch):
     batches = source().content(None)
     checkpoint = next(batches)
     assert not checkpoint.changes.num_rows
-    with pytest.raises(ValueError, match="invalid_page"):
+    with pytest.raises(ValueError, match="request_limit"):
         next(batches)
     [batch] = source().content(checkpoint.cursor)
     assert batch.changes["root_id"].to_pylist() == ["box:42:8"]

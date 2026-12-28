@@ -45,7 +45,7 @@ class _Connection(Connection):
     def send(self, *args, **kwargs):
         if self.remaining is not None:
             if not self.remaining:
-                raise RuntimeError("response_limit")
+                raise RuntimeError("request_limit")
             self.remaining -= 1
         return super().send(*args, **kwargs)
 
@@ -131,8 +131,10 @@ def _entries(directory, scope, listed):
             raise ValueError("smb_empty_page")
         for item in page:
             raw = item["file_name"].get_value()
-            if raw in seen or (not scope.include_subfolders and len(seen) >= MAX_ENTRIES):
+            if raw in seen:
                 raise ValueError("smb_invalid_listing")
+            if not scope.include_subfolders and len(seen) >= MAX_ENTRIES:
+                raise ValueError("document_limit")
             seen.add(raw)
             try:
                 name = raw.decode("utf-16-le")
@@ -249,7 +251,7 @@ class SMB(DelegatedFiles[Settings, Scope], FileScan[Settings, Scope]):
     def _listed(self, entries: int) -> None:
         super()._listed(entries)
         if (self._entries or 0) > MAX_ENTRIES:
-            raise RuntimeError("invalid_snapshot")
+            raise RuntimeError("document_limit")
 
     def _folder(self, tree, path: str, depth: int) -> Iterator[File]:
         scope = self.context.scope

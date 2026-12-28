@@ -72,7 +72,7 @@ def _items(client, path: str) -> Iterator[dict]:
             if count > MAX_ENTRIES:
                 if content:
                     raise ItemError("coda_content_limit")
-                raise ValueError("coda_id_invalid")
+                raise ValueError("document_limit")
             identity = item.get("id")
             if not isinstance(identity, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,512}", identity):
                 if content:

@@ -165,9 +165,7 @@ def _read(api, path, retry, size, limit, *, anonymous=None):
     if anonymous is None:
         opened = api.response("GET", path, retry)
     else:
-        api.pages += 1
-        if api.pages > _http.MAX_PAGES:
-            raise ValueError("invalid_page")
+        api.count_request()
         opened = _http.response(anonymous, "GET", path)
     with opened as response:
         if response.status_code == 200:
@@ -449,12 +447,12 @@ class GraphFiles(
         return delegate
 
     def _children(self, api, base: str, scope: Scope, folder: str) -> Iterator[tuple[dict, str]]:
-        limit = ValueError("onedrive_tree_limit") if scope.include_subfolders else None
+        limit = ValueError("onedrive_tree_limit" if scope.include_subfolders else "document_limit")
         for item in pages(
             api, f"{base}/{folder}/children", params=_FIELDS, entry_limit_error=limit
         ):
             self._listed(1)
-            if limit and (self._entries or 0) > _http.MAX_ENTRIES:
+            if scope.include_subfolders and (self._entries or 0) > _http.MAX_ENTRIES:
                 raise limit
             identity = _identity(item, scope, folder)
             if identity is not None:

@@ -84,9 +84,7 @@ def _auth(login: str, token: str) -> dict[str, str]:
 def _personal_card(api, identity: str, *, _retry):
     # Only an explicit denial or removal is local to this card. Other failures
     # invalidate the reader's entire pass, including earlier matches.
-    api.pages += 1
-    if api.pages > _http.MAX_PAGES:
-        raise ValueError("invalid_page")
+    api.count_request()
     url = f"{api.origin}/api/v1/cards/{identity}/extended"
     with _http.response(api.session, "GET", url) as response:
         if response.status_code in (403, 404, 410):
@@ -129,8 +127,10 @@ class Guru(DelegatedSnapshot[Settings, Scope]):
         with client(settings.api_endpoint, auth) as api:
             for card in _cards(api):
                 doc = _selected(card, collection)
-                if card["id"] in seen or len(seen) >= _http.MAX_ENTRIES:
+                if card["id"] in seen:
                     raise ValueError("guru_pagination_invalid")
+                if len(seen) >= _http.MAX_ENTRIES:
+                    raise ValueError("document_limit")
                 seen.add(card["id"])
                 if doc:
                     yield doc

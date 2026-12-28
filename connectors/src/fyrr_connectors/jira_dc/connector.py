@@ -127,7 +127,7 @@ class JiraDC(DelegatedSnapshot[Settings, Scope]):
                     or type(limit) is not int
                     or not 1 <= limit <= 51
                     or type(size) is not int
-                    or not 0 <= size <= MAX_ENTRIES
+                    or size < 0
                     or size < total
                     or len(issues) != min(limit, size - start)
                     or data.get("warningMessages") not in (None, [])
@@ -135,6 +135,8 @@ class JiraDC(DelegatedSnapshot[Settings, Scope]):
                     or data.get("errors", {}) != {}
                 ):
                     raise error
+                if size > MAX_ENTRIES:
+                    raise ValueError("document_limit")
                 if last is None:
                     first, began = size, response_headers.get("Date", "")
                 total = size

@@ -363,7 +363,7 @@ def test_sync_permissions_refused(env_token, provider):
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)
-def test_forgejo_truncated_paginated_tree_and_blob_skip(env_token, provider):
+def test_forgejo_truncated_paginated_tree_and_blob_skip(env_token, provider, monkeypatch):
     with forge_fixture(provider) as fx:
         blobs = [fx["add_blob"](f"docs/p{i}.md", f"# Page {i}") for i in range(1001)]
         sha = "a" * 40
@@ -401,6 +401,10 @@ def test_forgejo_truncated_paginated_tree_and_blob_skip(env_token, provider):
             "scope": {**SCOPE, "issues": False, "pull_requests": False, "prose": True},
             "limits": asdict(testkit.DEFAULT_LIMITS),
         }
+        with monkeypatch.context() as patch:
+            patch.setattr("fyrr_connectors._http.MAX_ENTRIES", 1000)
+            with pytest.raises(ValueError, match="document_limit"):
+                list(runtime.open_connector(source).run("content", None))
         batches = list(runtime.open_connector(source).run("content", None))
         rows = [row for b in batches for row in b.changes.to_pylist()]
         known = {row["root_id"]: row["source_revision"] for row in rows}

@@ -635,7 +635,7 @@ def test_graph_resume_download_failure(folder, monkeypatch, nested):
     denied.add(("2", 412))
     monkeypatch.setattr(_http, "MAX_PAGES", 4 + nested + 3 * (provider == "sharepoint"))
     cursor = None
-    with pytest.raises(ValueError, match="invalid_page"):
+    with pytest.raises(ValueError, match="request_limit"):
         for batch in source(nested=nested).content(cursor):
             cursor = batch.cursor
             assert batch.changes.num_rows == 1
@@ -673,7 +673,7 @@ def test_resume_past_request_limit(folder):
     # Graph needs a metadata check after every download, so it takes three runs.
     for _ in range(2 if provider in ("onedrive", "sharepoint") else 1):
         before = len(known)
-        with pytest.raises(ValueError, match="invalid_page"):
+        with pytest.raises(ValueError, match="request_limit"):
             sync()
         assert len(calls) == _http.MAX_PAGES and before < len(known) < count
     sync()
@@ -687,7 +687,7 @@ def test_resume_past_request_limit(folder):
         known.clear()
         cursor = None
         populate(count, blank=range(1, count))
-        with pytest.raises(ValueError, match="invalid_page"):
+        with pytest.raises(ValueError, match="request_limit"):
             sync()
         assert not known and cursor and len(cursor.encode()) <= MAX_CURSOR_BYTES
         sync()
@@ -742,7 +742,7 @@ def test_resume_without_indexed_text(folder, case, monkeypatch):
 
     if case == "blocked":
         populate(count, blocked=count - 1)
-        with pytest.raises(ValueError, match="invalid_page"):
+        with pytest.raises(ValueError, match="request_limit"):
             sync()
         assert len(calls) == _http.MAX_PAGES and not known
         sync()
@@ -771,9 +771,9 @@ def test_resume_without_indexed_text(folder, case, monkeypatch):
         populate(count, blank=set(range(1, count)) - set(files))
         if many:
             known["onedrive:b!docs:5"] = "old"
-            with pytest.raises(ValueError, match="invalid_page"):
+            with pytest.raises(ValueError, match="request_limit"):
                 sync()
-        with pytest.raises(ValueError, match="invalid_page"):
+        with pytest.raises(ValueError, match="request_limit"):
             sync()
         sync()
         assert f"onedrive:b!docs:{count}" in known
@@ -791,7 +791,7 @@ def test_resume_without_indexed_text(folder, case, monkeypatch):
         refused.add(root)
         populate(n + 1, bad=bad)
         if not slow:
-            with pytest.raises(ValueError, match="invalid_page"):
+            with pytest.raises(ValueError, match="request_limit"):
                 sync()
         sync()
         assert not known and len(quarantined) == n
@@ -808,7 +808,7 @@ def test_resume_without_indexed_text(folder, case, monkeypatch):
             cursor = batch.cursor
         else:
             populate(n + 2, bad=bad, blank=[n + 2])
-            with pytest.raises(ValueError, match="invalid_page"):
+            with pytest.raises(ValueError, match="request_limit"):
                 sync()
             assert len(calls) == _http.MAX_PAGES
         sync()
@@ -821,12 +821,12 @@ def test_resume_without_indexed_text(folder, case, monkeypatch):
     elif case == "changed":
         # The first run's pending documents all turn blank before commit.
         populate(count)
-        with pytest.raises(ValueError, match="invalid_page"):
+        with pytest.raises(ValueError, match="request_limit"):
             sync()
         pending = len(known)
         populate(count, version="8", other_version="8", blank=range(1, pending + 1))
         for _ in range(2):
-            with pytest.raises(ValueError, match="invalid_page"):
+            with pytest.raises(ValueError, match="request_limit"):
                 sync()
             assert "box:42:1" in known
         sync()
@@ -838,7 +838,7 @@ def test_resume_without_indexed_text(folder, case, monkeypatch):
     elif case == "mixed":
         bad = [1, *range(90, count, 100)]
         populate(count, blank=range(1, count), bad=bad)
-        with pytest.raises(ValueError, match="invalid_page"):
+        with pytest.raises(ValueError, match="request_limit"):
             sync()
         sync()
         assert quarantined == [f"box:42:{n}" for n in bad]
@@ -854,7 +854,7 @@ def test_resume_without_indexed_text(folder, case, monkeypatch):
         known.update(prior)
         known["box:42:9990"] = "old"
         populate(count, version="8", other_version="8", blank=range(1, 9991), bad=bad)
-        with pytest.raises(ValueError, match="invalid_page"):
+        with pytest.raises(ValueError, match="request_limit"):
             sync()
         sync()
         assert quarantined == list(prior)

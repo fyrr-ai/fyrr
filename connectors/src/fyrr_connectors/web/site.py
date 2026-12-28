@@ -166,7 +166,9 @@ class Site:
         return None
 
     def _check_budget(self):
-        if self.requests_left <= 0 or time.monotonic() >= self.deadline:
+        if self.requests_left <= 0:
+            raise ValueError("request_limit")
+        if time.monotonic() >= self.deadline:
             raise ValueError("web_run_limit")
 
     def _send(self, path, headers):

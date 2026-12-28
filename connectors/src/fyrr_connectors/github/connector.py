@@ -722,7 +722,7 @@ class GitHub(Connector[Settings, Scope]):
             if current != repo:
                 raise ValueError("github_repository_moved_during_listing")
             if len(roots) > MAX_ENTRIES:
-                raise ValueError("github_listing_limit")
+                raise ValueError("document_limit")
         if inventory(self.client, self.scope) != self.installed:
             raise ValueError("github_inventory_changed_during_listing")
         return roots

@@ -99,7 +99,7 @@ def _author(user: object, prefix: str) -> str:
     return "unknown"
 
 
-def _total_header(headers: Any, error: ValueError) -> int:
+def _total_header(headers: Any, error: ValueError, *, documents: bool = False) -> int:
     raw = headers.get("X-Total-Count")
     if raw is None:
         raise error
@@ -107,6 +107,8 @@ def _total_header(headers: Any, error: ValueError) -> int:
         total = int(raw)
     except ValueError:
         raise error from None
+    if documents and total > _http.MAX_ENTRIES:
+        raise ValueError("document_limit")
     if not 0 <= total <= _http.MAX_ENTRIES:
         raise error
     return total
@@ -129,7 +131,7 @@ def _paged(
             path, params={**params, "page": page, "limit": PER_PAGE}
         )
         rows = _http.entries(data, ValueError(f"{prefix}_response_invalid"))
-        page_total = _total_header(headers, error)
+        page_total = _total_header(headers, error, documents=path.endswith("/issues"))
         if total is None:
             total = page_total
         elif page_total != total:
@@ -269,8 +271,10 @@ def _walk_tree(api: _Client, repo_path: str, commit: str, prefix: str) -> list[d
         if not isinstance(body, dict) or not isinstance(body.get("truncated"), bool):
             raise ValueError(f"{prefix}_tree_invalid")
         page_total = body.get("total_count")
-        if type(page_total) is not int or not 0 <= page_total <= _http.MAX_ENTRIES:
+        if type(page_total) is not int or page_total < 0:
             raise ValueError(f"{prefix}_tree_invalid")
+        if page_total > _http.MAX_ENTRIES:
+            raise ValueError("document_limit")
         raw_tree = body.get("tree")
         rows = (
             []

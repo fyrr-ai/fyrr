@@ -190,8 +190,10 @@ def _ids(api, label: str, account: str, query: str = "-in:drafts") -> Iterator[s
             if not isinstance(identity, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", identity):
                 raise ValueError("gmail_id_invalid")
             check_text("root_id", f"gmail:{account}:{identity}", MAX_ID_BYTES)
-            if identity in ids or len(ids) >= _http.MAX_ENTRIES:
+            if identity in ids:
                 raise ValueError("gmail_page_invalid")
+            if len(ids) >= _http.MAX_ENTRIES:
+                raise ValueError("document_limit")
             ids.add(identity)
             yield identity
         if "nextPageToken" not in page:
@@ -448,7 +450,7 @@ class Gmail(AttachmentSnapshot[Settings, Scope]):
                 yield replace(batch, cursor=sent)
         except ValueError as error:
             progressed = checkpoint() != cursor if refresh else bool(seen - known.keys())
-            if str(error) != "invalid_page" or not seen or not progressed:
+            if str(error) != "request_limit" or not seen or not progressed:
                 raise
             if sent != checkpoint():
                 yield ContentBatch(changes=document_changes([]), cursor=checkpoint())

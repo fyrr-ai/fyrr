@@ -40,6 +40,8 @@ def anonymous_access(source: SyncedSnapshot) -> dict[str, Grant]:
 # primary account only needs the listing. Neither result proves a revocation.
 FILE_SCAN_FAILURES = frozenset(
     {
+        "document_limit",
+        "request_limit",
         "invalid_page",
         "invalid_snapshot",
         "response_limit",
@@ -211,7 +213,7 @@ class DelegatedFiles(FileProfiles[SettingsT, ScopeT]):
     """Distinguish a personal denial from an unreadable file on the primary account."""
 
     _reconcile_revisions = True
-    _scan_failures = frozenset({"invalid_page"})
+    _scan_failures = frozenset({"invalid_page", "request_limit"})
 
     def access(self) -> dict[str, Grant]:
         self._primary_reads = {}
@@ -487,7 +489,7 @@ class CheckpointedFiles(DelegatedFiles[SettingsT, ScopeT]):
                     cursor = checkpoint() if first or second else batch.cursor
                     yield replace(batch, cursor=cursor)
             except ValueError as error:
-                if str(error) == "invalid_page":
+                if str(error) == "request_limit":
                     yield from save_progress()
                 raise
             finally:

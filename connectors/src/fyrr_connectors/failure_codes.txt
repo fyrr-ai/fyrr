@@ -67,7 +67,6 @@ confluence_page_invalid
 confluence_page_out_of_scope
 confluence_pages_invalid
 confluence_permission_invalid
-confluence_permission_limit
 confluence_site_mismatch
 discord_history_unverified
 discord_id_invalid
@@ -81,6 +80,7 @@ discord_timestamp_invalid
 discourse_post_invalid
 discourse_stream_invalid
 discourse_topic_invalid
+document_limit
 document_worker_failed
 drive_api_0_incomplete_download
 drive_api_0_pagination_cycle
@@ -227,7 +227,6 @@ gmail_message_invalid
 gmail_message_mismatch
 gmail_page_invalid
 gmail_part_invalid
-gmail_team_limit
 gmail_timestamp_invalid
 gmail_token_invalid
 google_calendar_event_invalid
@@ -454,7 +453,6 @@ onenote_page_changed
 onenote_page_invalid
 outline_document_invalid
 outline_pagination_invalid
-outline_permission_limit
 outline_response_invalid
 outline_timestamp_invalid
 outline_user_invalid
@@ -471,7 +469,6 @@ outlook_folder_mismatch
 outlook_group_changed
 outlook_group_invalid
 outlook_message_invalid
-outlook_team_limit
 outlook_timestamp_invalid
 outlook_visibility_invalid
 paperless_deletion_unverified
@@ -483,6 +480,7 @@ postgresql_row_invalid
 postgresql_row_too_large
 rate_header_invalid
 rate_limited
+request_limit
 response_invalid
 response_limit
 revision_limit

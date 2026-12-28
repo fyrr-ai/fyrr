@@ -315,7 +315,7 @@ def test_effective_page_access_requires_two_matching_checks(sync, monkeypatch):
     scope["account_ids"].append("account:456")
     replies.append(response)
     checks.append(yes)
-    with pytest.raises(PermissionCheckLimit):
+    with pytest.raises(PermissionCheckLimit, match="request_limit"):
         list(open_source(revision).permissions(None))
     assert checks == [yes] and not replies
 

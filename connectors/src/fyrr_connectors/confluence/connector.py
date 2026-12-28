@@ -317,8 +317,10 @@ class Confluence(SyncedSnapshot[Settings, Scope]):
                         doc = attachment(api, parent, row)
                         if doc is None:
                             continue
-                        if doc.root_id in self._parents or len(self._parents) >= MAX_ENTRIES:
+                        if doc.root_id in self._parents:
                             raise ValueError("invalid_snapshot")
+                        if len(self._parents) >= MAX_ENTRIES:
+                            raise ValueError("document_limit")
                         self._parents[doc.root_id] = parent.root_id
                         if doc.size is not None and doc.size <= limit:
                             yield doc
@@ -344,7 +346,7 @@ class Confluence(SyncedSnapshot[Settings, Scope]):
         }
         pages = [root for root in eligible if root not in self._parents]
         if len(pages) * len(accounts) > _http.MAX_PAGES:
-            raise PermissionCheckLimit("confluence_permission_limit")
+            raise PermissionCheckLimit("request_limit")
         result = {}
         with self._client() as api:
             for root in pages:

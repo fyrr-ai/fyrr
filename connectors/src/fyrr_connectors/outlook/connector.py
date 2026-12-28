@@ -222,7 +222,12 @@ class Outlook(AttachmentSnapshot[TokenSettings, Scope], GraphSnapshot[Scope]):
                 return
             proven = unclear = False
             textless: list[Document] | None = []
-            for item in pages(api, path + "/messages", params=params):
+            for item in pages(
+                api,
+                path + "/messages",
+                params=params,
+                entry_limit_error=ValueError("document_limit"),
+            ):
                 identity = item.get("id")
                 if (
                     item.keys() & {"error", "@removed"}

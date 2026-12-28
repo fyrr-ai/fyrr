@@ -43,8 +43,10 @@ def _pages(tree, space: str, revision: str) -> Iterator[dict]:
         page = pending.popleft()
         _validate(page, space, revision)
         identity = _identity(page.get("id"))
-        if identity in seen or len(seen) >= MAX_ENTRIES:
+        if identity in seen:
             raise ValueError("gitbook_tree_invalid")
+        if len(seen) >= MAX_ENTRIES:
+            raise ValueError("document_limit")
         seen.add(identity)
         kind = page.get("type")
         if kind == "link" and "pages" not in page:

@@ -43,7 +43,7 @@ def _published_pages(api, book: int) -> Iterator[int]:
             not isinstance(result, dict)
             or result.keys() != {"data", "total"}
             or type(result["total"]) is not int
-            or not 0 <= result["total"] <= MAX_ENTRIES
+            or result["total"] < 0
             or "Link" in headers
         ):
             raise error
@@ -57,6 +57,8 @@ def _published_pages(api, book: int) -> Iterator[int]:
             or (not rows and offset < result["total"])
         ):
             raise error
+        if result["total"] > MAX_ENTRIES:
+            raise ValueError("document_limit")
         total = result["total"]
         for row in rows:
             identity = _page_id(row, book)

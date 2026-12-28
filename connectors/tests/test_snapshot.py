@@ -51,6 +51,8 @@ def test_only_confirmed_absence_can_delete(monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(_snapshot, "MAX_ENTRIES", 1)
         with pytest.raises(ValueError, match="invalid_snapshot"):
+            list(Scan("aa", known={}).content(None))
+        with pytest.raises(ValueError, match="document_limit"):
             list(Scan("ab", known={}).content(None))
         # The index can hold more than one walk may find: "b" replaced "a" in a run that failed.
         [_, last] = Scan("b", "b").content(None)

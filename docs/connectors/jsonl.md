@@ -69,8 +69,10 @@ lines and 16 MiB per line including its newline. The writer needs temporary
 space for a copy of the file. It validates the whole export before sending
 any changes.
 
+- Above 100,000 lines, `document_limit` means you need to split the export
+  into smaller files, each with its own source.
 - For invalid JSON, an unknown or repeated field, a duplicate ID, a missing
-  newline or a limit violation, the sync reports the line number and keeps
+  newline or a byte limit violation, the sync reports the line number and keeps
   the published documents. Fix the export and sync again.
 - `file_source_empty` means the file is missing or empty. Check the mount
   and `scope.path`. No documents are removed.

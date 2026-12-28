@@ -169,6 +169,7 @@ class SharePoint(GraphFiles[Scope]):
                 api,
                 f"{base}/pages/microsoft.graph.sitePage",
                 params={"$select": "id,publishingState"},
+                entry_limit_error=ValueError("document_limit"),
             ):
                 identity = item.get("id")
                 if (

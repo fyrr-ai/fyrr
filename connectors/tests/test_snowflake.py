@@ -141,16 +141,18 @@ def test_view_required(sql_api):
         ([result([ROW], [1, 1]), {"data": [["2", None, None]], "code": "391908"}], "result"),
         ([result([ROW], [1, 1]), {"data": [["2", None, None]], "statementHandle": "x"}], "result"),
         ([result([ROW], [True])], "result"),
-        ([result([ROW], [1, 100000])], "result"),
+        ([result([ROW], [1, 100000])], "document_limit"),
         ([result([ROW[:-1]], [1])], "row"),
-        ([result([ROW], [1, 1]), {"data": [ROW]}], "duplicate"),
+        ([result([ROW], [1, 1]), {"data": [ROW]}], "invalid_snapshot"),
         ([result([[None, "Title", "Text"]], [1])], "key"),
         ([result([["1", "Title", 10]], [1])], "row"),
     ],
 )
 def test_bad_partition(sql_api, pages, error):
     run, requests, _ = sql_api
-    message = "invalid_snapshot" if error == "duplicate" else f"snowflake_{error}_invalid"
+    message = (
+        error if error in ("document_limit", "invalid_snapshot") else f"snowflake_{error}_invalid"
+    )
     with pytest.raises(ValueError, match=f"^{message}$"):
         run(*pages, kind="reconcile")
     # Reject invalid metadata before attempting any unprovided partition.

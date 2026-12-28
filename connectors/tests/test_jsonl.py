@@ -127,5 +127,6 @@ def test_export_limits(tmp_path, monkeypatch):
             patch.setattr("fyrr_connectors.jsonl." + name, limit)
             assert len(list(connector.content(None))) == 3
             patch.setattr("fyrr_connectors.jsonl." + name, limit - 1)
-            with pytest.raises(ValueError, match="jsonl_invalid_line_"):
+            code = "document_limit" if name == "MAX_ENTRIES" else "jsonl_invalid_line_"
+            with pytest.raises(ValueError, match=code):
                 next(source(path, {"1": "published", "3": "published"}).content(None))

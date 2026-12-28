@@ -344,12 +344,10 @@ class IMAP(DelegatedSnapshot[Settings, Scope]):
         selected = client.checked(client.select(f'"{mailbox}"', readonly=True))
         match selected, client.response("UIDVALIDITY"):
             case ("OK", [bytes(count)]), (_, [bytes(epoch)]) if _number(epoch):
-                if (
-                    not count.isdigit()
-                    or int(count) > MAX_ENTRIES
-                    or "UIDNOTSTICKY" in client.untagged_responses
-                ):
+                if not count.isdigit() or "UIDNOTSTICKY" in client.untagged_responses:
                     raise ValueError("imap_mailbox_invalid")
+                if int(count) > MAX_ENTRIES:
+                    raise ValueError("document_limit")
             case _:
                 raise ValueError("imap_mailbox_invalid")
         settings = self.context.settings

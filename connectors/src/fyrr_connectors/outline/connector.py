@@ -73,11 +73,13 @@ def _page(result, offset: int, total: int | None, grows: bool) -> tuple[list, in
         or any(type(page.get(key)) is not int for key in ("offset", "limit", "total"))
         or page["offset"] != offset
         or page["limit"] != _LIMIT
-        or not 0 <= page["total"] <= _http.MAX_ENTRIES
+        or page["total"] < 0
         or (total is not None and (page["total"] < total or (page["total"] > total and not grows)))
         or len(rows) != min(_LIMIT, page["total"] - offset)
     ):
         raise error
+    if page["total"] > _http.MAX_ENTRIES:
+        raise ValueError("document_limit") if grows else error
     return rows, page["total"]
 
 
@@ -125,7 +127,7 @@ class Outline(SyncedSnapshot[Settings, Scope]):
         }
         # Even an empty reader list costs one request per eligible document.
         if len(eligible) > _http.MAX_PAGES:
-            raise ValueError("outline_permission_limit")
+            raise ValueError("request_limit")
         result = {}
         with self._client() as api:
             host = urlsplit(api.origin).netloc.lower()

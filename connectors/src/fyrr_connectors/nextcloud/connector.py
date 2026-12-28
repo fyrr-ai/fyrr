@@ -99,9 +99,7 @@ def _properties(
 
 @_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
 def _request(api, method, path, *, _retry, **kwargs):
-    api.pages += 1
-    if api.pages > _http.MAX_PAGES:
-        raise ValueError("invalid_page")
+    api.count_request()
     with api.session.request(
         method, api.origin + path, timeout=(10, 30), stream=True, allow_redirects=False, **kwargs
     ) as response:

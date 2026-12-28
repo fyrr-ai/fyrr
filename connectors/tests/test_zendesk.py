@@ -210,7 +210,7 @@ TICKET = {
 COMMENT = {"id": 7, "public": True, "plain_body": "東京 🦊"}
 
 
-def test_public_comments(zendesk):
+def test_public_comments(zendesk, monkeypatch):
     run, calls, origin, _ = zendesk
     tickets = {"tickets": [TICKET, {"id": 43, "is_public": False}]}
     private = {"id": 8, "public": False, "plain_body": "internal"}
@@ -246,6 +246,11 @@ def test_public_comments(zendesk):
         issue, comment = untitled.documents[0]["body"]["changes"]
         assert issue["sections"][0]["text"] == "Ticket #42"
         assert comment["sections"][0]["text"] == "Ticket #42\n\n東京 🦊"
+    with monkeypatch.context() as patch:
+        patch.setattr("fyrr_connectors.zendesk.connector.MAX_ENTRIES", 1)
+        page = {"comments": [private, COMMENT], "meta": {"has_more": False}}
+        with pytest.raises(ValueError, match="document_limit"):
+            run("content", {"tickets": [TICKET]}, page, tickets=[42], token=True)
     removed = {"tickets": [{"id": 42, "status": "deleted"}]}
     assert (
         run("reconcile", removed, removed, tickets=[42], token=True).documents[0]["body"][

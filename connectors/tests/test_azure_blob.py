@@ -544,7 +544,7 @@ def test_resume_after_limit(azure, monkeypatch):
     batches = file_scan("azure-blob", settings, SCOPE, {}).content(None)
     batch = next(batches)
     [first] = batch.changes.to_pylist()
-    with pytest.raises(ValueError, match="invalid_page"):
+    with pytest.raises(ValueError, match="request_limit"):
         next(batches)
     known = {first["root_id"]: first["source_revision"]}
     calls.clear()
@@ -612,7 +612,7 @@ def test_reader_revisions(azure, monkeypatch):
     del download["denied"]
     with monkeypatch.context() as patch:
         patch.setattr(_http, "MAX_PAGES", 3)
-        with pytest.raises(ValueError, match="invalid_page"):
+        with pytest.raises(ValueError, match="request_limit"):
             next(scan("old").permissions(None))
     with monkeypatch.context() as patch:
         patch.setattr(_http.time, "sleep", lambda wait: None)

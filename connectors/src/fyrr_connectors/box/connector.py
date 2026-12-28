@@ -45,9 +45,10 @@ def _items(client, folder: str, scope: Scope, count) -> Iterator[dict]:
                 or not isinstance(identity, str)
                 or not re.fullmatch("[1-9][0-9]*", identity)
                 or (kind, identity) in listed
-                or len(listed) >= _http.MAX_ENTRIES
             ):
                 raise ValueError("box_item_invalid")
+            if len(listed) >= _http.MAX_ENTRIES:
+                raise ValueError("document_limit")
             listed.add((kind, identity))
         marker = page.get("next_marker")
         if "next_marker" not in page or marker == "":
@@ -107,9 +108,7 @@ def _fetch(client, path, *, _retry):
     if not re.fullmatch(r"https://(?:[a-zA-Z0-9-]+\.)+boxcloud\.com/[^#\\\s]+", location):
         raise ValueError("invalid_download_redirect")
     # The signed URL gets neither the bearer nor cookies or .netrc credentials.
-    client.pages += 1
-    if client.pages > _http.MAX_PAGES:
-        raise ValueError("invalid_page")
+    client.count_request()
     with _http.session() as anonymous:
         anonymous.auth = lambda request: request
         with _http.response(anonymous, "GET", location) as response:

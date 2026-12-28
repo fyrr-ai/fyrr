@@ -44,7 +44,7 @@ def _meetings(client, scan: "Zoom") -> Iterator[dict]:
         if (
             type(total) is not int
             or type(pages) is not int
-            or not 0 <= pages <= total <= MAX_ENTRIES
+            or not 0 <= pages <= total
             or counts not in (None, (total, pages))
             or not isinstance(token, str)
             or token != token.strip()
@@ -57,6 +57,8 @@ def _meetings(client, scan: "Zoom") -> Iterator[dict]:
             or bool(token) != (len(tokens) + 1 < pages)
         ):
             raise error
+        if total > MAX_ENTRIES:
+            raise ValueError("document_limit")
         counts = total, pages
         for meeting in meetings:
             if meeting.keys() & {"error", "errors", "partial", "truncated"}:
@@ -112,9 +114,7 @@ def _fetch(client, url, *, _retry):
     if not re.fullmatch(r"https://(?:[a-zA-Z0-9-]+\.)+zoom\.us/[^#\\\s]+", location):
         raise ItemError("invalid_download_redirect")
     # The signed URL gets neither the bearer nor cookies or .netrc credentials.
-    client.pages += 1
-    if client.pages > _http.MAX_PAGES:
-        raise ValueError("invalid_page")
+    client.count_request()
     with _http.session() as anonymous:
         anonymous.auth = lambda request: request
         with _http.response(anonymous, "GET", location) as response:

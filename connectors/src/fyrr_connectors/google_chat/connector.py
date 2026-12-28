@@ -94,9 +94,10 @@ class GoogleChat(DelegatedSnapshot[Settings, Scope]):
                     or parent.get("spaceHistoryState", "HISTORY_ON") != "HISTORY_ON"
                     or parent.get("spaceType", "SPACE") != "SPACE"
                     or resource in seen
-                    or len(seen) >= _http.MAX_ENTRIES
                 ):
                     raise ValueError("google_chat_message_invalid")
+                if len(seen) >= _http.MAX_ENTRIES:
+                    raise ValueError("document_limit")
                 seen.add(resource)
                 if item.keys() & {"privateMessageViewer", "deleteTime", "deletionMetadata"}:
                     continue

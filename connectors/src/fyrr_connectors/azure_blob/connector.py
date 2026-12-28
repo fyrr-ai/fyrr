@@ -129,8 +129,10 @@ def _files(api, scope: Scope, listed) -> Iterator[tuple[str, str, int | None]]:
             )
             if not name.startswith(scope.prefix):
                 raise ValueError("azure_blob_path_invalid")
-            if name in names or len(names) >= _http.MAX_ENTRIES:
+            if name in names:
                 raise ValueError("azure_blob_entry_invalid")
+            if len(names) >= _http.MAX_ENTRIES:
+                raise ValueError("document_limit")
             names.add(name)
             if not name.lower().endswith(extensions):
                 continue

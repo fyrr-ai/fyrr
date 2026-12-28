@@ -415,7 +415,7 @@ def test_retry_limit_leaves_room_for_new_files(gcs, monkeypatch):
     # The last request goes to a saved retry. The next pass must reach z.
     pages = 9999
     names.append("z")
-    with pytest.raises(ValueError, match="invalid_page"):
+    with pytest.raises(ValueError, match="request_limit"):
         sync()
     assert len(reads) == 1 and "docs%2Fb" in reads[0]
     [added] = sync()
@@ -492,7 +492,7 @@ def test_resume_past_request_limit(gcs, monkeypatch):
                 )
             )
 
-    with pytest.raises(ValueError, match="invalid_page"):
+    with pytest.raises(ValueError, match="request_limit"):
         sync()
     assert len(lists) + len(reads) == _http.MAX_PAGES
     assert len(known) == len(reads)
@@ -504,7 +504,7 @@ def test_resume_past_request_limit(gcs, monkeypatch):
     assert len(lists) == 22 and len(reads) == count
 
     locked = 300
-    with pytest.raises(ValueError, match="invalid_page"):
+    with pytest.raises(ValueError, match="request_limit"):
         for batch in source(full=True).content(None):
             cursor = batch.cursor
     assert "*" in cursor
@@ -706,7 +706,7 @@ def test_reader_generations(monkeypatch, subtests):
             assert not run().documents[0].readers
         with monkeypatch.context() as patch:
             patch.setattr(_http, "MAX_PAGES", 1)
-            with pytest.raises(ValueError, match="invalid_page"):
+            with pytest.raises(ValueError, match="request_limit"):
                 run()
         with monkeypatch.context() as patch:
             patch.setattr(_http.time, "sleep", lambda wait: None)
