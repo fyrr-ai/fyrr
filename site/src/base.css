@@ -48,6 +48,7 @@ ol, ul { list-style: none; }
   .nav__gh { justify-content: center; gap: 0; width: 56px; margin: 0; padding: 0; border: 8px solid transparent; background-clip: padding-box; font-size: 0; }
   .nav__gh svg { width: 20px; height: 20px; }
 }
+@media (max-width: 350px) { .logo { padding-right: 8px; } .nav__item { padding-inline: 8px; } }   /* three links and GitHub fit the narrowest phone */
 @keyframes rise { from { opacity: 0; transform: translateY(10px); } }
 
 /* ===== shared building blocks: every page uses these, none redefines them ===== */

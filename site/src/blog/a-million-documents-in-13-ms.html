@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<!--HEAD-->
+<title>A million documents in 13 ms, with no database · fyrr</title>
+<meta name="description" content="How fyrr searches a million documents in about 13 ms with its index in a bucket and no database: what one search does, and the small print on that number.">
+<meta property="og:title" content="A million documents in 13 ms, with no database">
+<meta property="og:description" content="Where the index lives, what one search does, and the small print.">
+<style>
+/*BASE*/
+  /* ===== a post: one column of text, its figures wider and in the material of the homepage ===== */
+  .post { padding: calc(var(--header) + 64px) max(20px, calc(50vw - 520px)) var(--sand); color: #d5d5d9; font-size: 17px; line-height: 27px; letter-spacing: -.01em; }
+  .post > * { max-width: 680px; margin-inline: auto; }
+  .crumbs { font-size: 15px; line-height: 20px; font-weight: 500; letter-spacing: .1em; text-transform: uppercase; color: var(--yellow); }
+  .crumbs a:hover { text-decoration: underline; text-underline-offset: 3px; }
+  .post h1 { margin-top: 18px; font-size: clamp(32px, 6.6vw, 48px); line-height: 1.15; font-weight: 600; letter-spacing: -.035em; color: #fff; text-wrap: balance; }
+  .post h1 b { font-weight: inherit; color: var(--yellow); white-space: nowrap; }
+  .meta { margin-top: 20px; font-size: 16px; line-height: 22px; color: #8c8c91; }
+  .post > .lead { margin-top: 32px; font-size: 21px; line-height: 30px; letter-spacing: -.02em; color: #fff; }
+  .post h2 { margin-top: 64px; scroll-margin-top: calc(var(--header) + 24px); font-size: 34px; line-height: 40px; font-weight: 600; letter-spacing: -.035em; color: #fff; text-wrap: balance; }
+  .post > p, .post > ul { margin-top: 20px; }
+  .post strong { font-weight: 600; color: #fff; }
+  .post > :is(p, ul) a { text-decoration: underline; text-decoration-color: #7f7f84; text-underline-offset: 3px; }
+  .post > :is(p, ul) a:hover { color: var(--yellow); text-decoration-color: currentColor; }
+  .post > ul li { position: relative; padding-left: 26px; }
+  .post > ul li + li { margin-top: 12px; }
+  .post > ul li::before { content: ''; position: absolute; left: 2px; top: 10px; width: 8px; height: 8px; background: var(--yellow); }
+  .post code { padding: 2px 6px; background: #19191c; font: 15px/22px ui-monospace, "SFMono-Regular", Menlo, monospace; }
+
+  /* ===== figures: flat fields, filled tiles, black cards and yellow bars ===== */
+  .post figure { max-width: none; margin-block: 40px 44px; font-weight: 500; line-height: 1.3; color: #fff; }
+  figcaption { max-width: 680px; margin: 12px auto 0; font-size: 15px; line-height: 21px; font-weight: 400; color: #8c8c91; }
+  .field { padding: 40px; }
+  figure b { display: block; font-size: 23px; line-height: 30px; font-weight: 600; letter-spacing: -.02em; }
+  figure small { display: block; font-size: 16px; line-height: 23px; color: #b9b9bd; }
+  .to { position: relative; align-self: center; height: 2px; margin: 0 16px 0 8px; background: #fff; }
+  .to::after { content: ''; position: absolute; right: -8px; top: -6px; border: solid transparent; border-width: 7px 0 7px 10px; border-left-color: #fff; }
+
+  /* two programs and a bucket */
+  .parts { background: #cd261c; }
+  .parts > div { display: grid; grid-template-columns: minmax(0, 1fr) 64px minmax(0, 1fr) 64px minmax(0, 1fr); align-items: center; }
+  .card { padding: 22px 24px 24px; background: #000; }
+  .card small { margin-top: 6px; }
+  .card .copy { margin: 18px -24px -24px; padding: 10px 24px 11px; background: #2b2b2f; color: #fff; }
+  .s3 { padding: 22px 24px 24px; background: var(--yellow); color: #000; }
+  .s3 small { color: #000; }
+  .s3 ul { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; font-size: 16px; line-height: 22px; }
+  .s3 li { padding: 6px 12px 7px; background: #e6d042; }
+  .s3 li:first-child { color: #6b6118; }
+  .s3 .head { background: #000; color: var(--yellow); font-weight: 600; }
+  .parts > p { margin-top: 28px; padding: 14px 24px 15px; background: #a51a12; font-size: 18px; line-height: 25px; color: #ffc4ba; }
+
+  /* cold and warm, the four steps, the bill: tiles */
+  .tiles { display: grid; grid-template-columns: repeat(var(--columns), minmax(0, 1fr)); gap: 16px; }
+  .pair { --columns: 2; } .steps { --columns: 4; } .bill { --columns: 3; }
+  .tiles > li { padding: 24px 26px 26px; background: #19191c; }
+  .tiles p { margin-top: 10px; font-size: 17px; line-height: 24px; color: #b9b9bd; }
+  .way { display: flex; align-items: center; margin-top: 18px; }
+  .way span { flex: none; padding: 11px 16px 12px; background: #fff; color: #000; font-size: 17px; line-height: 22px; font-weight: 600; letter-spacing: -.02em; }
+  .way .to { flex: 1; min-width: 28px; max-width: 72px; }
+  .way .bucket { background: var(--yellow); }
+  .way .disk { background: #2b2b2f; color: #fff; }
+  .way .off { margin-left: auto; background: #2a2817; color: #77703a; text-decoration: line-through; }
+  .asks { display: flex; align-items: center; gap: 18px; margin-bottom: 20px; }
+  .asks p { padding: 13px 22px 14px; background: var(--yellow); color: #000; font-size: 21px; line-height: 27px; font-weight: 600; letter-spacing: -.02em; }
+  .steps b i { margin-right: 10px; font-style: normal; color: var(--yellow); }
+  .gets { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 28px; margin-top: 16px; padding: 16px 26px 17px; background: #19191c; font-size: 18px; line-height: 24px; }
+  .gets small { margin-right: auto; }
+  .gets span { display: flex; align-items: center; gap: 12px; }
+  .gets img { width: 22px; height: 22px; }
+  .bill b { font-size: 46px; line-height: 50px; letter-spacing: -.04em; }
+  .bill b span { margin-left: 6px; font-size: 24px; letter-spacing: -.02em; color: var(--yellow); }
+
+  /* from a million vectors to ten answers, and the four medians: bars on blue */
+  .bars { background: #1c34c8; }
+  .bars ol { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 18px 32px; align-items: center; }
+  .bars li { display: contents; }
+  .bars small { color: #c5ccf5; }
+  .bars i { display: block; width: var(--w); min-width: 10px; height: 26px; background: #fff; }
+  .bars li:last-child i { background: var(--yellow); }
+  .times ol { grid-template-columns: minmax(0, 1fr) auto minmax(0, 1.15fr) auto; gap: 0 28px; }
+  .times li { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; align-items: center; margin-inline: -16px; padding: 13px 16px 14px; }
+  .times span { font-size: 19px; line-height: 25px; font-weight: 600; letter-spacing: -.02em; }
+  .times span + span { font-size: 23px; white-space: nowrap; }
+  .times small { grid-area: 1 / 4; white-space: nowrap; }
+  .times div { position: relative; grid-area: 1 / 3; }
+  .times div::after { content: ''; position: absolute; inset: -4px auto -4px 41.75%; width: 2px; background: #000; opacity: .45; }   /* 16.7 ms on the 40 ms scale */
+  .times li.th { padding-block: 0 6px; }
+  .times li.th > * { font-size: 14px; line-height: 20px; font-weight: 500; letter-spacing: 0; color: #c5ccf5; }
+  .times li.th div::after { content: none; }
+  .times li:nth-child(2) { background: var(--yellow); color: #000; }
+  .times li:nth-child(2) small { color: #000; }
+  .times li:nth-child(2) i { background: #000; }
+  .times li:nth-child(n+3) i { background: #fff; }
+
+  @media (max-width: 980px) {
+    .field { padding: 28px; }
+    .parts > div { grid-template-columns: minmax(0, 1fr); }
+    .parts .to { justify-self: center; width: 2px; height: 26px; margin: 8px 0 14px; }
+    .parts .to::after { inset: auto auto -8px -6px; border-width: 10px 7px 0; border-color: #fff transparent transparent; }
+    .steps { --columns: 2; }
+  }
+  @media (max-width: 860px) { .pair { --columns: 1; } }
+  @media (max-width: 680px) {
+    .post { padding-top: calc(var(--header) + 36px); }
+    .post > .lead { margin-top: 28px; font-size: 20px; line-height: 28px; }
+    .post h2 { margin-top: 52px; font-size: 27px; line-height: 33px; }
+    .post figure { margin-block: 30px 34px; margin-inline: -20px; }
+    figcaption { padding-inline: 20px; }
+    .field { padding: 24px 20px; }
+    figure b { font-size: 20px; line-height: 26px; }
+    .tiles { --columns: 1; gap: 2px; }
+    .tiles > li { padding: 20px 20px 22px; }
+    .asks { margin-inline: 20px; gap: 14px; }
+    .asks p { padding: 10px 14px 11px; font-size: 17px; line-height: 22px; }
+    .gets { margin-top: 2px; padding-inline: 20px; }
+    .way span { padding-inline: 12px; font-size: 16px; }
+    .bill b { font-size: 38px; line-height: 44px; }
+    .bars ol { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+    .bars li + li > div:first-child { margin-top: 14px; }
+    .times ol { display: block; }
+    .times li { grid-template-columns: auto minmax(0, 1fr); gap: 4px 14px; margin-inline: -20px; padding: 12px 20px 13px; }
+    .times li.th { display: none; }
+    .times span:first-child { grid-column: 1 / -1; }
+    .times div { grid-area: 2 / 2; }
+    .times small { grid-area: 3 / 1 / auto / -1; }
+    .times small::before { content: 'slowest 5% from '; }
+  }
+</style>
+</head>
+<body>
+<!--HEADER-->
+<main>
+<article class="post">
+  <header>
+    <p class="crumbs"><a href="/blog">Blog</a> / Engineering</p>
+    <h1>A million documents in <b>13 ms</b>, with no database</h1>
+    <p class="meta"><time datetime="2026-12-28">28 December 2026</time> · 5 min read</p>
+  </header>
+  <p class="lead">How search works when the whole index is files in a bucket, and what the 13 ms leaves out.</p>
+
+  <p>fyrr answers a search over a million documents in about 13 milliseconds, and it has no database. Its whole index is a set of files in an S3 bucket, or in a plain folder.</p>
+  <p>That 13 needs two footnotes before we go on. It is the median for a question the reader has seen before, measured on one machine with the files on a local disk. A question it has not seen took 20 ms. Everything else it leaves out is listed <a href="#small-print">further down</a>, next to every number we measured.</p>
+  <p>If you run search for a team, or you only wonder how a bucket can stand in for a database, this post follows one question from the moment it is asked to its answer.</p>
+
+  <h2 id="system">Two programs and a bucket</h2>
+  <p>Most search products arrive with a cast: a database, a vector database, a search engine, a queue, a cache, and a person who gets paged when two of them stop talking to each other. The four open source products <a href="/#numbers">we measured ourselves against</a> run 6, 6, 12 and 15 services. fyrr runs one binary, in two roles.</p>
+  <figure>
+    <div class="field parts" role="img" aria-label="The writer reads your apps, writes files into the bucket and then moves the head. The bucket, or a plain folder, holds version 41, version 42 and the head, which points to version 42. The reader looks at the head every 30 seconds and answers searches from its own copy of the files on a local disk. Writer and reader never talk to each other.">
+      <div>
+        <div class="card"><b>Writer</b><small>Reads your apps. Writes files into the bucket, then moves the head.</small></div><div class="to"></div>
+        <div class="s3"><b>Bucket</b><small>or a plain folder</small><ul><li>version 41</li><li>version 42</li><li class="head">head → 42</li></ul></div><div class="to"></div>
+        <div class="card"><b>Reader</b><small>Looks at the head every 30 s. Answers searches.</small><small class="copy">its own copy, on a local disk</small></div>
+      </div>
+      <p>Writer and reader never talk to each other. Stop either one and the other carries on.</p>
+    </div>
+    <figcaption>The writer and the reader share nothing but the bucket.</figcaption>
+  </figure>
+  <p>The <strong>writer</strong> reads your apps and turns them into files: the text, the vectors, the full-text index, and who may read what. It puts them into the bucket. The <strong>reader</strong> answers searches from those files.</p>
+  <p>The two never talk to each other. There is no connection between them and no queue. All they share is the bucket, and in it one tiny object that names the current version. We call it the head.</p>
+  <p>When the writer has a new version ready, it uploads the files and then replaces the head in a single step, so a reader sees either the old version or the new one and never half of each. You can stop the writer in the middle of a sentence, and the readers go on answering from the last version it published. You can kill a reader too. It never owned anything, so nothing is lost.</p>
+  <p>The files are in Lance, an open source format and search library for text, vectors and their indexes. We did not invent that part, and we are glad we did not have to.</p>
+
+  <h2 id="bucket">A bucket is slow, so a search never touches it</h2>
+  <p>The obvious objection is that a bucket is slow, and it is. One request takes tens of milliseconds and each one is billed, so a search that went to the bucket every time would be slow and would cost money per question.</p>
+  <p>The reader therefore keeps <a href="/docs/reader-writer#the-local-mirror">its own copy</a> of the published files on a local disk and searches that. The bucket is the library, and the copy is the pile of photocopies on your desk.</p>
+  <figure>
+    <ul class="tiles pair">
+      <li><b>The first search after a start</b>
+        <div class="way"><span>Reader</span><i class="to"></i><span class="bucket">Bucket</span></div>
+        <p>The files have to arrive first, so this one is slower. The answer says so: <code>cache: cold</code>.</p></li>
+      <li><b>Every search after that</b>
+        <div class="way"><span>Reader</span><i class="to"></i><span class="disk">its own disk</span><span class="bucket off">Bucket</span></div>
+        <p>Only the local copy and memory. The bucket gets no request at all, and sends no bill for one.</p></li>
+    </ul>
+    <figcaption>A big new version counts as a start: its files have to arrive too.</figcaption>
+  </figure>
+  <p>Every 30 seconds the reader looks at the head. If there is a new version, it fetches what is new and switches over. If its disk dies, it downloads the copy again, because the bucket stays the truth and the disk is only a convenience.</p>
+  <p>The price is the first search after a start, which has to wait for the files. We did not measure that wait in this run, so this post gives no number for it. The copy may take 8 GiB of disk unless you set another limit, and our million documents are 3.9 GB of files.</p>
+
+  <h2 id="inside">One question, four steps</h2>
+  <p>Say Ada, an engineer, wants to know why her team stopped retrying failed payments. She types the question, or her coding agent asks it for her.</p>
+  <figure>
+    <div class="asks"><img class="face" src="/art/ada.png" width="48" height="48" alt="Ada asks:"><p>Why did we stop retrying failed payments?</p></div>
+    <ol class="tiles steps">
+      <li><b><i>1</i>Who is asking?</b><p>The reader works out which documents Ada may read. Nothing else is looked at from here on.</p></li>
+      <li><b><i>2</i>Same words</b><p>A full-text index scores the documents that share words with the question.</p></li>
+      <li><b><i>3</i>Same meaning</b><p>A vector index finds documents that mean something similar, even in other words.</p></li>
+      <li><b><i>4</i>One list</b><p>Both scores go on one scale and are added. Each document gets one line.</p></li>
+    </ol>
+    <p class="gets"><small>Ada gets</small><span><img src="/art/logos/github.svg" alt="GitHub">Stop payment retries</span><span><img src="/art/logos/slack.svg" alt="Slack">Cards charged twice</span></p>
+    <figcaption>The same question as on our homepage, where three people get three different answers to it.</figcaption>
+  </figure>
+  <p>The order matters. The reader first works out which documents Ada may read, and every later step looks only at those. A document that she may not open cannot win, because it never enters the race.</p>
+  <p>Steps two and four are old craft. Scoring documents by shared words is decades old, and joining two scores is arithmetic. Step three is the one that looks as if it could never fit into 13 ms.</p>
+
+  <h2 id="vectors">Step three: how to skip most of a million vectors</h2>
+  <p>To a computer, the meaning of a text is a vector: a long list of numbers, 1,024 of them in our test. Texts that mean similar things get similar numbers. Comparing Ada's question with every one of a million documents would take about a billion multiplications, and the next question would take a billion more. So the index cheats twice and then owns up.</p>
+  <ul>
+    <li><strong>It does not look everywhere.</strong> Similar vectors are stored together in groups. A search opens a couple of hundred groups nearest to the question and ignores the rest.</li>
+    <li><strong>It squints.</strong> Inside those groups it compares compressed vectors, with every number squeezed into a single bit. That is like describing somebody as “tall, no hat”: useless for a passport, good enough to pick candidates out of a crowd.</li>
+    <li><strong>It owns up.</strong> The best few hundred candidates are compared once more, this time with their full vectors, and only these exact results decide the order.</li>
+  </ul>
+  <figure>
+    <div class="field bars" role="img" aria-label="A million vectors are in the index. A couple of hundred groups of them are compared roughly, a few hundred candidates are compared exactly, and only the answers remain.">
+      <ol>
+        <li><div><b>1,000,000 vectors</b><small>in the index</small></div><i style="--w:100%"></i></li>
+        <li><div><b>A couple of hundred groups</b><small>compared roughly, one bit per number</small></div><i style="--w:24%"></i></li>
+        <li><div><b>A few hundred candidates</b><small>compared exactly</small></div><i style="--w:5%"></i></li>
+        <li><div><b>The answers</b><small>what Ada gets</small></div><i style="--w:0%"></i></li>
+      </ol>
+    </div>
+    <figcaption>Not to scale. To scale, you would not see the last two bars.</figcaption>
+  </figure>
+
+  <h2 id="small-print">What the 13 ms leaves out</h2>
+  <p>Here is every median we measured at a million documents, with the slowest 5% beside it.</p>
+  <figure>
+    <div class="field bars times">
+      <ol>
+        <li class="th"><span>A million documents</span><span>Median</span><small>Slowest 5% from</small><div></div></li>
+        <li><span>The same question again</span><span>13.4 ms</span><small>24 ms</small><div><i style="--w:33.5%"></i></div></li>
+        <li><span>A new question</span><span>20.3 ms</span><small>149 ms</small><div><i style="--w:50.75%"></i></div></li>
+        <li><span>The same again, 8 asking at once</span><span>25.8 ms</span><small>37 ms</small><div><i style="--w:64.5%"></i></div></li>
+        <li><span>A new one, 8 asking at once</span><span>40.0 ms</span><small>69 ms</small><div><i style="--w:100%"></i></div></li>
+      </ol>
+    </div>
+    <figcaption>The thin line marks 16.7 ms, one frame of a 60 Hz screen. The yellow row is the 13 on our homepage.</figcaption>
+  </figure>
+  <p>For scale: a 60 Hz screen needs 16.7 ms to draw one frame, so a repeated search is over before your monitor has finished showing that you pressed Enter. Now the footnotes, in the order in which they would change the number for you.</p>
+  <ul>
+    <li><strong>It is a repeated question.</strong> The reader remembers the vectors of recent questions, so a repeat skips the embedding model. A new question took 20.3 ms.</li>
+    <li><strong>The embedding model was a stand-in.</strong> We searched MS MARCO passages with their published Cohere vectors, which a local endpoint handed out. A real model adds its own time to every new question, and over the internet that can easily be more than the search.</li>
+    <li><strong>The files were in a folder.</strong> The machine was an Intel i9-12900H with 32 GB of memory and an NVMe disk, and the index sat in a folder on that disk. A warm search is built to read the reader's own copy in both cases, but this run measured no bucket, so we claim nothing about one.</li>
+    <li><strong>One person was asking.</strong> With eight asking at once, the median was 25.8 ms for repeats and 40.0 ms for new questions.</li>
+    <li><strong>A median hides the tail.</strong> One new question in twenty took 149 ms or more.</li>
+    <li><strong>Whoever asked could read everything.</strong> For somebody who may read only a sliver of the documents, the vector search has to look further.</li>
+    <li><strong>It is one run of fyrr 0.2.0 with 250 questions,</strong> and your documents are not MS MARCO.</li>
+  </ul>
+  <p>The <a href="/homepage-runs.json">raw results</a> are public, and the docs show <a href="/docs/performance#measure-a-change">how to measure</a> on your own data.</p>
+
+  <h2 id="cost">What a million documents cost</h2>
+  <figure>
+    <ul class="tiles bill">
+      <li><b>20<span>min</span></b><p>to index a million documents, with their vectors already computed</p></li>
+      <li><b>364<span>MB</span></b><p>of memory while it waits for questions, and 2.1 GB at the peak of indexing</p></li>
+      <li><b>3.9<span>GB</span></b><p>of files in the bucket, which each reader copies to a disk of its own</p></li>
+    </ul>
+  </figure>
+
+  <h2 id="give-up">What you give up</h2>
+  <p>Having no database is not free. You pay for it in three places.</p>
+  <ul>
+    <li><strong>News takes half a minute.</strong> A reader looks for a new version every 30 seconds, so a new document is searchable a little after it was published and not in the same instant.</li>
+    <li><strong>The first search waits.</strong> After a start, or after a big new version, the files have to arrive first.</li>
+    <li><strong>Every reader wants a disk.</strong> The copy has to live somewhere.</li>
+  </ul>
+  <p>In return there is nothing to back up except a bucket and nothing to fail over. When you need more capacity, you start another reader. And buckets do not get paged.</p>
+  <p>The longer version is in <a href="/docs/architecture">how fyrr works</a>. The shorter one is the three commands below.</p>
+</article>
+<div class="sand" aria-hidden="true"><canvas></canvas><canvas></canvas></div>
+
+<!--END-->
+</main>
+<!--SCRIPTS-->
+</body>
+</html>

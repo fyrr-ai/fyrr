@@ -26,7 +26,7 @@ Image and release tags in the docs are the workspace version.
 docs/guarantees.md: every row names an existing test, or says `No test yet`.
 docs/limits.md: one row per constant of crates/fyrr-core/src/limits.rs, with
 its value.
-docs/figures.toml: every performance figure of README.md, site/src/*.html and
+docs/figures.toml: every performance figure of README.md, site/src/**/*.html and
 docs/**/*.md equals its committed results file, which records the date, a
 commit in the history, hardware, storage, corpus size and sample counts, or
 the arithmetic it is derived from; every other figure there is a registered
@@ -1018,7 +1018,7 @@ def check_figures():
                 covered.setdefault(doc, []).extend(match.span() for match in matches)
     pages = [
         ROOT / "README.md",
-        *sorted((ROOT / "site/src").glob("*.html")),
+        *sorted((ROOT / "site/src").rglob("*.html")),
         *sorted((ROOT / "docs").rglob("*.md")),
     ]
     for path in pages:

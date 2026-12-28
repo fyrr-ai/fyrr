@@ -1,4 +1,4 @@
-import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { head, renderHeader, renderEnd, footer, siteScripts, logo } from '../lib/site';
 import { navigation, origin } from '../lib/navigation';
 
@@ -27,6 +27,10 @@ await writeFile('dist/index.html', (await page('page.html', '', undefined, 'end'
 await writeFile('dist/homepage-runs.json', runs);
 await writeFile('dist/404.html', await page('404.html', '/', undefined, 'footer', []));
 await writeFile('dist/use-cases.html', await page('use-cases.html', '/', 'use-cases', 'end', ['chart.js', 'coast.js'], screens));
+// The blog: its list of posts, and every post of src/blog under its file name.
+const posts = (await readdir('src/blog')).map(file => `blog/${file}`);
+await mkdir('dist/blog', { recursive: true });
+for (const file of ['blog.html', ...posts]) await writeFile(`dist/${file}`, await page(file, '/', 'blog', 'end', ['chart.js', 'coast.js'], screens));
 // The README banner is not part of the site: scripts/render-pictures.mjs photographs .banner/index.html.
 await mkdir('.banner', { recursive: true });
 await writeFile('.banner/index.html', (await read('banner.html')).replace('<!--HEAD-->', () => head).replace('/*BASE*/', () => style + geist)
@@ -40,7 +44,7 @@ await cp('src/_headers', 'dist/_headers');
 // What crawlers and agents read first: robots.txt, the sitemap and llms.txt, from the same navigation as the docs.
 const docsPages = navigation.flatMap(([group, items]) => items.map(([file, title, description]) =>
   ({ group, title, description, url: `${origin}/docs/${file.replace(/\/?README\.md$/, '').replace(/\.md$/, '')}` })));
-const pages = [`${origin}/`, `${origin}/use-cases`, ...docsPages.map(doc => doc.url)];
+const pages = [`${origin}/`, `${origin}/use-cases`, ...['blog.html', ...posts].map(file => `${origin}/${file.slice(0, -5)}`), ...docsPages.map(doc => doc.url)];
 await writeFile('dist/robots.txt', `User-agent: *\nAllow: /\n\nSitemap: ${origin}/sitemap.xml\n`);
 await writeFile('dist/sitemap.xml', `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${pages.map(url => `<url><loc>${url}</loc></url>`).join('\n')}\n</urlset>\n`);
 await writeFile('dist/llms.txt', [
@@ -53,6 +57,7 @@ await writeFile('dist/llms.txt', [
   '## Overview',
   '',
   `- [Use cases](${origin}/use-cases): company-wide search, context for coding agents, software factories, chat over documents, search in your own app and in-house setups, with example questions by team`,
+  `- [Blog](${origin}/blog): how fyrr works and what we measured`,
   '- [Source code](https://github.com/fyrr-ai/fyrr): the repository, changelog and issues',
   ...navigation.flatMap(([group]) => ['', `## ${group}`, '', ...docsPages.filter(doc => doc.group === group).map(doc => `- [${doc.title}](${doc.url}): ${doc.description}`)]),
   '',

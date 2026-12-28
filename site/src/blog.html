@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<!--HEAD-->
+<title>Blog · fyrr</title>
+<meta name="description" content="How fyrr works and what we measured, from the people who build it.">
+<meta property="og:title" content="Blog · fyrr">
+<meta property="og:description" content="How fyrr works and what we measured, from the people who build it.">
+<style>
+/*BASE*/
+  /* ===== the list of posts, set like a post: each one a tile, what it is about beside its cover ===== */
+  .posts { padding: calc(var(--header) + 64px) max(20px, calc(50vw - 520px)) var(--sand); font-size: 17px; line-height: 27px; letter-spacing: -.01em; color: #b9b9bd; }
+  .posts h1 { font-size: clamp(32px, 6.6vw, 48px); line-height: 1.15; font-weight: 600; letter-spacing: -.035em; color: #fff; }
+  .posts > p { margin-top: 10px; font-size: 21px; line-height: 30px; letter-spacing: -.02em; color: #8c8c91; }
+  .posts > a { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); margin-top: 48px; background: #19191c; }
+  .posts > a > div:first-child { align-self: center; padding: 40px; }
+  .posts small { font-size: 15px; line-height: 20px; font-weight: 500; letter-spacing: .1em; text-transform: uppercase; color: var(--yellow); }
+  .posts h2 { margin-top: 14px; font-size: 34px; line-height: 40px; font-weight: 600; letter-spacing: -.035em; color: #fff; text-wrap: balance; }
+  .posts h2 b { font-weight: inherit; color: var(--yellow); white-space: nowrap; }
+  .posts > a:is(:hover, :focus-visible) h2 { text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 5px; }
+  .posts a p { margin-top: 14px; }
+  .posts a p + p { margin-top: 20px; font-size: 16px; line-height: 22px; color: #8c8c91; }
+  /* a cover: the parts of the post as bars, black and yellow on red */
+  .cover { display: grid; align-content: center; gap: 22px; padding: 40px; background: #cd261c; font-size: 16px; line-height: 22px; font-weight: 500; }
+  .cover span { position: relative; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0 16px; padding: 16px 22px 17px; background: #000; }
+  .cover b { font-size: 21px; line-height: 27px; font-weight: 600; letter-spacing: -.02em; color: #fff; }
+  .cover span + span::before { content: ''; position: absolute; left: 34px; top: -22px; width: 2px; height: 22px; background: #fff; }
+  .cover span:nth-child(2), .cover span:nth-child(2) b { background: var(--yellow); color: #000; }
+  @media (max-width: 860px) {
+    .posts > a { grid-template-columns: minmax(0, 1fr); margin-top: 36px; }
+    .cover { order: -1; padding: 28px; }
+    .posts > a > div:first-child { padding: 28px; }
+  }
+  @media (max-width: 680px) {
+    .posts { padding-top: calc(var(--header) + 36px); }
+    .posts > p { font-size: 20px; line-height: 28px; }
+    .posts > a { margin-inline: -20px; }
+    .cover, .posts > a > div:first-child { padding: 24px 20px; }
+    .posts h2 { font-size: 27px; line-height: 33px; }
+  }
+</style>
+</head>
+<body>
+<!--HEADER-->
+<main>
+<section class="posts">
+  <h1>Blog</h1>
+  <p>How fyrr works, and what we measured.</p>
+  <a href="/blog/a-million-documents-in-13-ms">
+    <div><small>Engineering</small><h2>A million documents in <b>13 ms</b>, with no database</h2><p>How search works when the whole index is files in a bucket, and what the 13 ms leaves out.</p><p><time datetime="2026-12-28">28 December 2026</time> · 5 min read</p></div>
+    <div class="cover" aria-hidden="true"><span><b>Writer</b>reads your apps</span><span><b>Bucket</b>holds the index</span><span><b>Reader</b>answers searches</span></div>
+  </a>
+</section>
+<div class="sand" aria-hidden="true"><canvas></canvas><canvas></canvas></div>
+
+<!--END-->
+</main>
+<!--SCRIPTS-->
+</body>
+</html>
