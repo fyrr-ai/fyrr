@@ -60,6 +60,7 @@ SYNCED = {
         "reader_client_id",
         "reader_client_secret",
     ),
+    "github": ("private_key",),
     "hubspot": ("service_key", "client_id", "client_secret", "refresh_token"),
     "jira": ("sync_client_id", "sync_client_secret"),
     "linear": ("api_key", "reader_api_key"),

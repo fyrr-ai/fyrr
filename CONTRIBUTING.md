@@ -207,6 +207,13 @@ indexed content stays the same. Add `--only <provider>` to repeat one check.
   `read:attachment:confluence`, set `scope.include_attachments` to `true` and
   attach a PDF containing the query to the page named by `expected.root_id`.
   Use the same word in the comment and PDF when testing both.
+- **GitHub** removes and adds a second person as a collaborator on a private
+  repository. Use a separate organization whose base permission is
+  `No permission`, and let that person join it once. Install a private app with
+  write access to Administration and read access to Contents, Issues, Pull
+  requests and Metadata. Its key in `github/private_key` does not expire. The
+  entry also needs the person's numeric `reader_id`. The check has no token for
+  them and compares the effective permission that GitHub reports.
 - **Jira** hands the project lead from the person in `reader_account_id` to the
   sync account and back. Nobody else may browse the project. The reader must be a
   person, because the connector grants nothing to service accounts, so the check
