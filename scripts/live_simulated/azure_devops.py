@@ -4,8 +4,8 @@ https://learn.microsoft.com/en-us/rest/api/azure/devops/wit/work-items/list?view
 https://learn.microsoft.com/en-us/azure/devops/integrate/concepts/rest-api-versioning?view=azure-devops
 https://learn.microsoft.com/en-us/azure/devops/organizations/security/permissions?view=azure-devops
 
-A denied area path hides its work items. Microsoft does not document the status of that
-answer. The 404 with TF401232 is the one that users of the API report.
+A denied area path hides its work items. Microsoft does not document the answer with
+errorPolicy=omit. Users of the API report a 200 with null in place of a denied item.
 """
 
 from contextlib import contextmanager
@@ -34,15 +34,11 @@ def fixture(work, marker):
             request.method != "GET"
             or query.keys() - PARAMETERS
             or query.get("api-version") != "7.1"
-            or query.get("errorPolicy", "fail").lower() != "fail"
+            or query.get("errorPolicy", "").lower() != "omit"
         ):
             return 400, {"message": "The request is invalid."}
         if query.get("ids") != "297" or not request.allowed:
-            message = (
-                f"TF401232: Work item {query.get('ids')} does not exist, "
-                "or you do not have permissions to read it."
-            )
-            return 404, {"message": message, "typeKey": "WorkItemUnauthorizedAccessException"}
+            return 200, {"count": 1, "value": [None]}
         selected = query["fields"].split(",") if "fields" in query else fields
         item = {
             "id": 297,
