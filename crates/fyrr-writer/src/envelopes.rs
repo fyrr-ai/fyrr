@@ -296,6 +296,8 @@ pub(crate) async fn status(config: &Config, sources: bool) -> Result<serde_json:
     let keys: BTreeSet<_> = walked.iter().cloned().chain(taken_chains).collect();
     // An unreadable one that no chain can hold fails `writer status`, as it
     // fails the commit.
+    // Reuse the content cursor that confirmed the history we report.
+    let mut content = BTreeMap::new();
     let (mut chains, links) = crate::commit::chains(
         config,
         &taken.chains,
@@ -303,6 +305,20 @@ pub(crate) async fn status(config: &Config, sources: bool) -> Result<serde_json:
         &keys,
         &unreadable,
         &unresolved,
+        |state| {
+            if sources
+                && state.kind == SyncKind::Content
+                && config
+                    .sources
+                    .iter()
+                    .any(|s| s.id == state.source_id && crate::batch::group_listing(s))
+            {
+                // Group reports need only the timestamp, chain and counts.
+                let mut summary = state.clone();
+                summary.cursor = None;
+                content.insert(state.source_id.clone(), summary);
+            }
+        },
     )
     .await?;
     // A source whose chain does not reach what a publication took publishes
@@ -394,7 +410,18 @@ pub(crate) async fn status(config: &Config, sources: bool) -> Result<serde_json:
     let lance_dataset = NamespaceLayout::new(storage, &config.namespace.name).dataset_uri();
     let lance_version = head.content.as_ref().map(|p| p.lance_version);
     let details = if sources {
-        Some(source_status(config, &head, &identity, &taken, &broken_content, history).await?)
+        Some(
+            source_status(
+                config,
+                &head,
+                &identity,
+                &taken,
+                &broken_content,
+                history,
+                content,
+            )
+            .await?,
+        )
     } else {
         None
     };
@@ -445,6 +472,7 @@ async fn source_status(
     taken: &crate::commit::Taken,
     broken_content: &BTreeSet<String>,
     mut history: History,
+    mut content: BTreeMap<String, fyrr_core::connector::CursorState>,
 ) -> Result<serde_json::Value> {
     use serde_json::json;
     let mut documents = BTreeMap::<String, u64>::new();
@@ -473,6 +501,8 @@ async fn source_status(
         // and the chain it confirms cannot describe the last completed read.
         let (cursor, damaged) = if broken_content.contains(id) {
             (None, true)
+        } else if let Some(state) = content.remove(id) {
+            (Some(state), false)
         } else {
             match crate::sync_lease::CursorLease::peek(config, id, kind).await {
                 Ok(state) => (state, false),
@@ -1148,6 +1178,7 @@ async fn cleanup_held_with_limit(
                 &keys,
                 &BTreeSet::new(),
                 &listed,
+                |_| {},
             )
             .await?;
             let facts = crate::commit::Facts {

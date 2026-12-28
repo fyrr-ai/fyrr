@@ -251,16 +251,16 @@ impl Preparation<'_> {
         // published for it: like one that replaces a rejection, it leaves nothing out, reads
         // from the start and ends with an envelope.
         let group_permissions = kind == SyncKind::Permissions && gitlab_group(source);
-        let mut fixed = None;
+        let mut literals = BTreeMap::new();
         let listed = if kind == SyncKind::Permissions {
             let policy = crate::io::policy(config, &head).await?;
             let listed = crate::commit::listed(config, &policy, &source.id);
-            if listed && group_permissions {
-                fixed = Some(fixed_tokens(
+            if group_permissions && (pending.confirmed_waits || replaces_rejection) {
+                literals = fixed_tokens(
                     config,
                     &source.id,
-                    &policy.fixed_grants[&source.id],
-                )?);
+                    policy.fixed_grants.get(&source.id).map(Vec::as_slice),
+                )?;
             }
             listed
         } else {
@@ -311,7 +311,8 @@ impl Preparation<'_> {
             config.clone(),
         ));
         let staged = group_permissions && pending.confirmed_waits && !replaces_rejection;
-        let verified = ((staged || (group_permissions && replaces_rejection && !listed))
+        let verified = (group_permissions
+            && (staged || !listed)
             && !recovering.as_ref().is_some_and(|r| r.awaited))
         .then(|| crate::scratch::index::Index::command(config).map(Arc::new))
         .transpose()?;
@@ -325,7 +326,8 @@ impl Preparation<'_> {
             .await?;
         let context = ReadContext {
             head: &head,
-            fixed: fixed.as_ref(),
+            fixed: listed.then_some(&literals),
+            literals: &literals,
             staged,
             verified: verified.as_deref(),
             started: run.started,
@@ -437,6 +439,7 @@ fn not_due(
 struct ReadContext<'a> {
     head: &'a ServingHead,
     fixed: Option<&'a BTreeMap<String, String>>,
+    literals: &'a BTreeMap<String, String>,
     staged: bool,
     verified: Option<&'a crate::scratch::index::Index>,
     started: tokio::time::Instant,
@@ -468,7 +471,7 @@ struct Recovering {
 fn fixed_tokens(
     config: &fyrr_core::config::Config,
     source: &str,
-    fixed: &[String],
+    fixed: Option<&[String]>,
 ) -> Result<BTreeMap<String, String>> {
     let hasher = fyrr_storage::Hasher::new(config);
     let scoped = crate::apply::SourceTokens::new(config, &hasher, source);
@@ -480,7 +483,7 @@ fn fixed_tokens(
         .chain(config.identity.api_keys.iter().flat_map(|k| &k.readers))
     {
         let literal = hasher.principal("tok", token)?;
-        if fixed.contains(&literal) {
+        if fixed.is_none_or(|readers| readers.contains(&literal)) {
             tokens.insert(scoped.token(token)?, literal.clone());
             tokens.insert(literal.clone(), literal);
         }
@@ -696,7 +699,7 @@ impl Preparation<'_> {
         let mut permissions = crate::prepare::HeldPermissions::new(limits);
         let whole = context.whole_permissions();
         let check_removals = whole && context.verified.is_some();
-        if context.verified.is_some() {
+        if self.kind == SyncKind::Permissions && gitlab_group(self.source) {
             permissions.cache = Some(pending.bodies.clone());
         }
         let pending_read = state
@@ -718,6 +721,7 @@ impl Preparation<'_> {
             Some(dataset)
                 if self.kind == SyncKind::Permissions
                     && !replaces_rejection
+                    && !(gitlab_group(self.source) && whole)
                     && pending_read.is_none()
                     && !pending.source_pending =>
             {
@@ -728,9 +732,9 @@ impl Preparation<'_> {
                         dataset.clone(),
                         // These snapshots emit only document permissions. No container
                         // grants are needed to compare their rows with the publication.
-                        recovering
-                            .map(|r| r.grants.clone())
-                            .or_else(|| self.file_access().then(Default::default)),
+                        recovering.map(|r| r.grants.clone()).or_else(|| {
+                            (self.file_access() || gitlab_group(self.source)).then(Default::default)
+                        }),
                     )
                     .await?,
                 )
@@ -781,7 +785,12 @@ impl Preparation<'_> {
                     }
                     if let Some(repeats) = &mut repeats {
                         repeats
-                            .retain_changes(self.config, &self.source.id, &mut batch)
+                            .retain_changes(
+                                self.config,
+                                &self.source.id,
+                                &mut batch,
+                                context.verified,
+                            )
                             .await?;
                     }
                     permissions.push(self.config, &self.source.id, batch, state, base)?;
@@ -878,6 +887,15 @@ impl Preparation<'_> {
                     .await?;
                     return Ok(checker.finish(&self.source.provider));
                 }
+            } else if !checker.stats.unread_parts.is_empty()
+                && let Some(last) = pending_read
+                && self
+                    .repeats_pending(context, &last, Some((&named, &permissions)))
+                    .await?
+            {
+                // A repeated refusal already has its removal on the chain.
+                *state = self.lease.state().await?;
+                return Ok(checker.finish(&self.source.provider));
             }
             crate::prepare::permission_end(
                 self.config,

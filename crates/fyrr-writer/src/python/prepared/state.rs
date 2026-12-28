@@ -256,6 +256,24 @@ impl Pending {
             {
                 Ok(part)
             }
+            None if let Some(stamp) = self.bodies.get::<String>(
+                crate::scratch::index::Evidence::PermissionStamp,
+                path.as_ref(),
+            )? =>
+            {
+                let held = fyrr_storage::Held::<PreparedEnvelope>::read(self.store.as_ref(), &path)
+                    .await?;
+                if held.value.namespace != config.namespace.name || held.value.envelope_id != id {
+                    return Err(WriterError::PublicationInvalid);
+                }
+                let envelope = held.value.clone();
+                self.bodies.put(
+                    crate::scratch::index::Evidence::Preparation,
+                    path.as_ref(),
+                    &(stamp, held),
+                )?;
+                Ok(envelope)
+            }
             None => crate::io::stored_link(self.store.as_ref(), &root, id)
                 .await?
                 .ok_or(WriterError::PublicationInvalid),
@@ -327,6 +345,7 @@ impl Preparation<'_> {
         dataset: Option<&lance::Dataset>,
     ) -> Result<()> {
         let pending = context.pending;
+        let retry = state.updated_at == chrono::DateTime::UNIX_EPOCH && context.verified.is_some();
         let last = state.last.take().ok_or(WriterError::PublicationInvalid)?;
         state.last = pending
             .published
@@ -346,6 +365,12 @@ impl Preparation<'_> {
                 || end.envelope_id != last.id
             {
                 return Err(WriterError::PublicationInvalid);
+            }
+            if retry {
+                // A skipped retry reuses these sequence numbers for the provider.
+                held.cache = Some(Arc::new(crate::scratch::index::Index::command(
+                    self.config,
+                )?));
             }
             base = end.base_head;
             state.cursor = end.cursor.start;
@@ -367,6 +392,14 @@ impl Preparation<'_> {
                 state,
             )
             .await?;
+            // A previous correction already confirmed the same decisions.
+            // Keep its chain and the verified set for any further removals.
+            if retry && !held.restricted {
+                *state = self.lease.state().await?;
+                return Ok(());
+            }
+            held.put_parts(self.config, &self.source.id, state, self.lease, &base, true)
+                .await?;
         }
         // The cursor lease excludes other reads. Serialize just the switch
         // with commit and retry if it has already published a different view.
@@ -392,6 +425,60 @@ impl Preparation<'_> {
         .await
     }
 
+    /// Match each fresh decision against the newest pending one, or the
+    /// published revision if no change to that document is pending.
+    pub(super) async fn repeats_pending(
+        &self,
+        context: ReadContext<'_>,
+        last: &str,
+        partial: Option<(&BTreeSet<String>, &HeldPermissions)>,
+    ) -> Result<bool> {
+        let Some(index) = context.verified else {
+            return Ok(false);
+        };
+        let mut prior = Decisions {
+            next: Some(last.to_owned()),
+            ..Default::default()
+        };
+        let mut sequence = self.lease.state().await?.sequence;
+        while let Some(mut doc) = prior
+            .next_document(self, context.pending, &mut sequence)
+            .await?
+        {
+            if !prior.named.insert(doc.root_id.clone()) {
+                return Ok(false);
+            }
+            if let Some((named, held)) = partial
+                && named.contains(&doc.root_id)
+            {
+                if held.decision(&doc.root_id)?.as_ref() != Some(&doc) {
+                    return Ok(false);
+                }
+            } else if !crate::prepare::already_verified(index, &mut doc, context.literals)? {
+                return Ok(false);
+            }
+        }
+        if let Some((named, held)) = partial {
+            for root in named.difference(&prior.named) {
+                if context.pending.content_count > 0 {
+                    return Ok(false);
+                }
+                let revision = index
+                    .get::<crate::apply::DocumentState>(
+                        crate::scratch::index::Evidence::PublishedState,
+                        root,
+                    )?
+                    .and_then(|state| state.permission?.revision);
+                if revision.is_none()
+                    || revision != held.decision(root)?.map(|doc| doc.permission_revision)
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// Serialize only after an ordinary read reports a failure. A commit
     /// that already took the pending grant establishes the new baseline.
     pub(super) async fn failed_pending(
@@ -401,47 +488,18 @@ impl Preparation<'_> {
         last: String,
         partial: Option<PartialRead<'_>>,
     ) -> Result<()> {
-        // A repeated failure with the same decisions needs no namespace
-        // lease or new envelopes. Only trust roots in this read's scan.
-        if let Some(index) = context.verified {
-            let mut prior = Decisions {
-                next: Some(last.clone()),
-                ..Default::default()
-            };
-            let mut sequence = self.lease.state().await?.sequence;
-            let mut matched = 0;
-            let mut changed = false;
-            while let Some(mut doc) = prior
-                .next_document(self, context.pending, &mut sequence)
-                .await?
-            {
-                if !prior.named.insert(doc.root_id.clone()) {
-                    changed = true;
-                    break;
-                }
-                if let Some((named, held, _)) = &partial
-                    && named.contains(&doc.root_id)
-                {
-                    if held.repeats(&doc)? {
-                        matched += 1;
-                        continue;
-                    }
-                } else if crate::prepare::already_verified(index, &mut doc)? {
-                    continue;
-                }
-                changed = true;
-                break;
+        if self
+            .repeats_pending(
+                context,
+                &last,
+                partial.as_ref().map(|(named, held, _)| (named, &**held)),
+            )
+            .await?
+        {
+            if let Some((_, _, state)) = partial {
+                *state = self.lease.state().await?;
             }
-            if !changed
-                && partial
-                    .as_ref()
-                    .is_none_or(|(named, _, _)| matched == named.len())
-            {
-                if let Some((_, _, state)) = partial {
-                    *state = self.lease.state().await?;
-                }
-                return Ok(());
-            }
+            return Ok(());
         }
         let mut cursor = self.lease.state().await?;
         let mut held =
@@ -647,6 +705,7 @@ impl Preparation<'_> {
                             context.base,
                         )?,
                         check,
+                        context.literals,
                     )
                     .await?;
                 crate::prepare::permission_parts(
@@ -803,9 +862,10 @@ impl Preparation<'_> {
         // A run of them is read at once, as the committer reads envelopes,
         // those this command kept from its index; each is then taken in
         // listing order.
+        let group = self.kind == SyncKind::Permissions && gitlab_group(self.source);
         let file_permissions = self.kind == SyncKind::Permissions && self.file_access();
         let pending_by_id = |path: &Path| {
-            file_permissions
+            (file_permissions || group)
                 && crate::commit::envelope_id_of(path)
                     .and_then(chain_position)
                     .is_some_and(|at| {
@@ -828,9 +888,9 @@ impl Preparation<'_> {
                 futures::future::join_all(run.iter().zip(kept).map(|(object, kept)| async move {
                     match kept {
                         Ok(Some(kept)) => Body::Kept(kept),
-                        // File permissions need the content chain and only the
-                        // presence of other pending changes. Keep checking
-                        // stamps for every body already read by this command.
+                        // Group permissions follow confirmed links on demand.
+                        // Superseded parts need no GET. Keep checking the
+                        // stamps of bodies this command already read.
                         Ok(None) if pending_by_id(&object.location) => Body::Pending,
                         Ok(None) => {
                             Body::Read(fyrr_storage::Held::read(store, &object.location).await)
@@ -846,6 +906,13 @@ impl Preparation<'_> {
                     let path = object.location.clone();
                     let (held, put_stamp) = match body {
                         Body::Pending => {
+                            if group && (object.e_tag.is_some() || object.version.is_some()) {
+                                index.replace(
+                                    crate::scratch::index::Evidence::PermissionStamp,
+                                    path.as_ref(),
+                                    &stamp,
+                                )?;
+                            }
                             source_pending = true;
                             continue;
                         }
@@ -1097,6 +1164,7 @@ mod tests {
                 head: &head,
                 staged: !copy,
                 fixed: None,
+                literals: &BTreeMap::new(),
                 verified: None,
                 started: tokio::time::Instant::now(),
                 refresh: false,

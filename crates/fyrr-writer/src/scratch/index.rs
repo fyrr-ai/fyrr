@@ -22,6 +22,7 @@ pub(crate) enum Evidence {
     PublishedState,
     RevisionPage,
     VerifiedPermission,
+    PermissionStamp,
     UnconfirmedPermission,
 }
 
@@ -167,7 +168,6 @@ impl Index {
         self.batch(|batch| batch.put(kind, key, value))
     }
 
-    #[cfg(test)]
     pub(crate) fn replace(&self, kind: Evidence, key: &str, value: &impl Serialize) -> Result<()> {
         self.batch(|batch| batch.replace(kind, key, value))
     }

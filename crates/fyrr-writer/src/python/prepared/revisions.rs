@@ -429,7 +429,7 @@ async fn published_pages(
     dataset: &lance::Dataset,
     source: &str,
     access: bool,
-    provider: &str,
+    early: bool,
     evidence: Option<Arc<Index>>,
     eager: bool,
 ) -> Result<RevisionStream> {
@@ -445,7 +445,8 @@ async fn published_pages(
     )?;
     // Every reply shares the post's revision. Read it with the first-record
     // filter so a thread costs no extra fetch on an unchanged scan.
-    if provider == "teams" || evidence.is_some() {
+    // A partial group listing also reads the first record of every root.
+    if early || evidence.is_some() {
         scan.materialization_style(lance::dataset::scanner::MaterializationStyle::AllEarly);
     }
     scan.batch_size(256);
@@ -513,8 +514,9 @@ impl Preparation<'_> {
                 &dataset,
                 &self.source.id,
                 access,
-                &self.source.provider,
-                evidence,
+                self.source.provider == "teams"
+                    || (self.kind == SyncKind::Reconcile && gitlab_group(self.source)),
+                evidence.clone(),
                 eager,
             )
             .await?
@@ -557,6 +559,7 @@ impl Preparation<'_> {
             let source = source_pending.clone();
             let dataset = dataset_pending.clone();
             let pending = effective_pending.clone();
+            let evidence = evidence.clone();
             async move {
                 let envelope = pending.body(&path).await?;
                 if envelope.source_id != source {
@@ -570,6 +573,27 @@ impl Preparation<'_> {
                     .iter()
                     .map(|d| d.root_id.clone())
                     .collect();
+                // The preceding stream already applied the pending overlay to
+                // every published root. Only new roots need this second pass.
+                if let Some(index) = evidence
+                    && index.read_batch(|batch| {
+                        for root in &roots {
+                            if batch
+                                .get::<crate::apply::DocumentState>(Evidence::PublishedState, root)?
+                                .is_none_or(|s| {
+                                    s.deleted
+                                        || s.content_purged
+                                        || s.revision.is_none_or(|r| r.is_empty())
+                                })
+                            {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    })?
+                {
+                    return Ok(Vec::new());
+                }
                 let (published, effective) =
                     revision_views(dataset.as_deref(), &pending, &roots).await?;
                 Ok(payload
@@ -622,7 +646,7 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            published_pages(&dataset, "s", false, "test", None, false)
+            published_pages(&dataset, "s", false, false, None, false)
                 .await
                 .is_err()
         );
@@ -1088,7 +1112,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let mut stream = published_pages(&dataset, "s", false, "test", None, false)
+            let mut stream = published_pages(&dataset, "s", false, false, None, false)
                 .await
                 .unwrap();
             let page = stream.next().await.unwrap();

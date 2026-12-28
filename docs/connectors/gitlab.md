@@ -71,11 +71,16 @@ If one project returns `403`, `404` or `500`, its documents stay in the index.
 Other projects still sync if the run stays within its time and request limits.
 With `sync`, a permissions read revokes access to that project's documents
 on `403` or `404`. After a `500`, existing readers keep
-access to unchanged documents unless a removal is pending. New readers wait
+access only to the same published revision, unless a removal is pending. New readers wait
 for a successful permissions read. If one reader replaces another, neither
 may have access until then. Changed documents stay hidden until GitLab
 confirms their readers. A member sync that encounters a `500` keeps the last
 complete account list.
+
+Changing from `fixed` to `sync` can change the revision even if the text
+stays the same. The published fixed list applies until a complete permissions
+read is committed. To change modes, [purge the source and add it under a new
+ID](../blocked-sources.md).
 
 A [restored copy](../backup.md#backup-and-copy) waits for a complete listing
 and a complete permissions read. If you configured a members interval, it

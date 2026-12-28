@@ -49,6 +49,7 @@ impl PermissionRepeats {
         config: &Config,
         source: &str,
         batch: &mut ConnectorBatch,
+        verified: Option<&Index>,
     ) -> Result<()> {
         let fyrr_core::connector::BatchBody::PermissionChanges {
             documents,
@@ -64,6 +65,18 @@ impl PermissionRepeats {
             .collect();
         unknown.sort();
         unknown.dedup();
+        // The group revision stream already read these rows at this head.
+        if let Some(index) = verified {
+            for root in &unknown {
+                if let Some(state) =
+                    index.get::<crate::apply::DocumentState>(Evidence::PublishedState, root)?
+                {
+                    self.revisions
+                        .insert(root.clone(), state.permission.and_then(|p| p.revision));
+                }
+            }
+            unknown.retain(|root| !self.revisions.contains_key(root));
+        }
         if !unknown.is_empty() {
             let (states, _) = crate::apply::content_state(
                 &self.dataset,
@@ -138,6 +151,7 @@ pub(crate) struct HeldPermissions {
     /// unconfirmed parts locally. Keep just the first ID and the part count.
     pub(crate) cache: Option<Arc<Index>>,
     deferred: Option<(String, usize)>,
+    pub(crate) restricted: bool,
 }
 
 pub(super) type PermissionRoots = (
@@ -184,6 +198,7 @@ impl HeldPermissions {
             parted: false,
             cache: None,
             deferred: None,
+            restricted: false,
         }
     }
 
@@ -233,20 +248,17 @@ impl HeldPermissions {
         Ok(())
     }
 
-    pub(crate) fn repeats(&self, doc: &DocumentPermission) -> Result<bool> {
-        if let Some((current, _)) = self.documents.get(&doc.root_id) {
-            return Ok(current == doc);
+    pub(crate) fn decision(&self, root: &str) -> Result<Option<DocumentPermission>> {
+        if let Some((current, _)) = self.documents.get(root) {
+            return Ok(Some(current.clone()));
         }
         let (Some(index), Some((first, _))) = (&self.cache, &self.deferred) else {
-            return Ok(false);
+            return Ok(None);
         };
-        Ok(index
-            .get::<DocumentPermission>(
-                Evidence::UnconfirmedPermission,
-                &format!("{first}/root/{}", doc.root_id),
-            )?
-            .as_ref()
-            == Some(doc))
+        index.get(
+            Evidence::UnconfirmedPermission,
+            &format!("{first}/root/{root}"),
+        )
     }
 
     pub(crate) fn take_documents(&mut self) -> Vec<DocumentPermission> {
@@ -267,6 +279,7 @@ impl HeldPermissions {
         documents: Vec<DocumentPermission>,
         largest: u64,
         check: PermissionCheck<'_>,
+        literals: &BTreeMap<String, String>,
     ) -> Result<()> {
         let mut previous = BTreeMap::new();
         if let Some(dataset) = dataset
@@ -311,15 +324,17 @@ impl HeldPermissions {
             match check {
                 PermissionCheck::Refresh(_, fresh) => {
                     if !fresh.contains(&document.root_id) {
-                        restrict(&mut document, readers, revision);
+                        restrict(&mut document, readers, revision, literals);
                     }
                 }
                 PermissionCheck::Restate { fixed, .. } => {
+                    let original = document.clone();
                     if let Some(fixed) = fixed {
                         restrict_fixed(&mut document, fixed, revision);
                     } else {
-                        restrict(&mut document, readers, revision);
+                        restrict(&mut document, readers, revision, literals);
                     }
+                    self.restricted |= document != original;
                 }
                 PermissionCheck::Remove {
                     verified,
@@ -337,12 +352,12 @@ impl HeldPermissions {
                         if let Some(fixed) = fixed {
                             restrict_fixed(&mut document, fixed, bound);
                         }
-                        restrict(&mut document, &saved.readers, bound);
+                        restrict(&mut document, &saved.readers, bound, literals);
                         saved.readers.len()
                     } else if complete {
                         continue;
                     } else {
-                        restrict(&mut document, readers, revision);
+                        restrict(&mut document, readers, revision, literals);
                         readers.len()
                     };
                     if document.readers.len() == count {
@@ -645,7 +660,11 @@ pub(super) fn permission_envelope(
 }
 
 /// A missing page cannot prove that the pending readers are still current.
-pub(crate) fn already_verified(index: &Index, doc: &mut DocumentPermission) -> Result<bool> {
+pub(crate) fn already_verified(
+    index: &Index,
+    doc: &mut DocumentPermission,
+    literals: &BTreeMap<String, String>,
+) -> Result<bool> {
     if doc.readers.is_empty() {
         return Ok(true);
     }
@@ -658,20 +677,40 @@ pub(crate) fn already_verified(index: &Index, doc: &mut DocumentPermission) -> R
     Ok(!prior.deleted
         && prior
             .permission
-            .is_some_and(|p| p.proves(revision) && !restrict(doc, &p.readers, revision)))
+            .is_some_and(|p| p.proves(revision) && !restrict(doc, &p.readers, revision, literals)))
 }
 
 /// Keep only previously verified readers of this revision. A different
 /// reader set gets its own revision so a retry can restore the full proof.
-fn restrict(grant: &mut DocumentPermission, prior: &[String], revision: Option<&str>) -> bool {
+fn restrict(
+    grant: &mut DocumentPermission,
+    prior: &[String],
+    revision: Option<&str>,
+    literals: &BTreeMap<String, String>,
+) -> bool {
     let verified = revision.filter(|r| {
         crate::apply::PermissionState::proof_revision(&grant.permission_revision) == Some(*r)
     });
-    let count = grant.readers.len();
-    grant
-        .readers
-        .retain(|reader| verified.is_some() && prior.binary_search(reader).is_ok());
-    if grant.readers.len() == count {
+    let mut changed = false;
+    grant.readers.retain_mut(|reader| {
+        if verified.is_some() {
+            if prior.binary_search(reader).is_ok() {
+                return true;
+            }
+            // A previous fixed-to-sync correction can leave a literal even
+            // after the fixed list ends. Never widen it to a scoped grant.
+            if let Some(literal) = literals.get(reader)
+                && prior.binary_search(literal).is_ok()
+            {
+                reader.clone_from(literal);
+                changed = true;
+                return true;
+            }
+        }
+        changed = true;
+        false
+    });
+    if !changed {
         return false;
     }
     retained_revision(grant, verified);
@@ -756,6 +795,7 @@ mod tests {
         };
         for (revision, pending, expected) in [
             ("first", vec!["a"], vec!["a"]),
+            ("first", vec!["scoped-a"], vec!["a"]),
             ("first", vec!["a", "b", "c"], vec!["a", "b"]),
             ("first", vec!["c"], vec![]),
             ("first", vec!["b", "c"], vec!["b"]),
@@ -772,6 +812,7 @@ mod tests {
                 &mut grant,
                 &published.permission.as_ref().unwrap().readers,
                 published.revision.as_deref(),
+                &std::collections::BTreeMap::from([("scoped-a".into(), "a".into())]),
             );
             assert_eq!(grant.readers, expected);
             assert_eq!(changed, grant.readers != old.readers);

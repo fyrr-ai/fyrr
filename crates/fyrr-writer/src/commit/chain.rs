@@ -197,8 +197,16 @@ pub(crate) async fn confirmed<L: Link>(
         .into_iter()
         .map(|e| (e.id().to_owned(), e))
         .collect();
-    let (chains, mut kept) =
-        chains(config, &taken.chains, policy, &keys, unreadable, &listed).await?;
+    let (chains, mut kept) = chains(
+        config,
+        &taken.chains,
+        policy,
+        &keys,
+        unreadable,
+        &listed,
+        |_| {},
+    )
+    .await?;
     kept.extend(listed.into_values());
     let facts = Facts {
         retired: &policy.retired_sources,
@@ -224,6 +232,7 @@ pub(crate) async fn chains<L: Link>(
     keys: &BTreeSet<(String, SyncKind)>,
     unreadable: &BTreeSet<String>,
     listed: &BTreeMap<String, L>,
+    mut observe: impl FnMut(&fyrr_core::connector::CursorState),
 ) -> Result<(BTreeMap<(String, SyncKind), Chain>, Vec<L>)> {
     let (store, root) = namespace_store(config)?;
     let retired = |source: &str| policy.retired_sources.contains_key(source);
@@ -276,7 +285,10 @@ pub(crate) async fn chains<L: Link>(
             .as_ref()
             .and_then(|state| state.lease.as_ref())
             .map_or(0, |lease| lease.epoch);
-        let last = cursor.and_then(|state| state.last).map(|last| last.id);
+        let last = cursor
+            .inspect(&mut observe)
+            .and_then(|state| state.last)
+            .map(|last| last.id);
         let walked = if lost {
             None
         } else {
