@@ -2,7 +2,8 @@
 
 > **In short**
 >
-> - **Reads** `.txt`, `.md` and [subtitle files](README.md#subtitles-needs-v030) in one
+> - **Reads** `.txt`, `.md`, [HTML](README.md#html-files-needs-v030)
+>   and [subtitle files](README.md#subtitles-needs-v030) in one
 >   folder of an SMB 3 share. You can include
 >   [subfolders or the whole share](#read-a-tree-needs-v030) and
 >   [PDF and Office files](#pdf-and-office-files).

@@ -4,7 +4,8 @@ import hashlib
 import re
 from collections.abc import Iterator
 from email.utils import formatdate
-from functools import partial
+from functools import cached_property, partial
+from http.cookiejar import DefaultCookiePolicy
 from urllib.parse import quote, unquote
 from xml.etree import ElementTree as ET
 
@@ -14,7 +15,7 @@ from .._file_scan import BlockedFile, FileScan
 from .._files import FORMATS, TEXT, require_documents
 from .._item_scan import ItemError
 from .._snapshot import File
-from .._snapshot_http import client
+from .._snapshot_http import OAuthToken, client
 from .._xml import parse
 from ..config import ConfigError
 from ..validate import MAX_URI_BYTES
@@ -23,20 +24,10 @@ from .config import Scope, Settings, safe_path
 
 @_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
 def _download(api, path, *, _retry, params=None, etag=None):
-    api.pages += 1
-    if api.pages > _http.MAX_PAGES:
-        raise ValueError("invalid_page")
     headers = {"x-ms-date": formatdate(usegmt=True)}
     if etag:
         headers["If-Match"] = etag
-    with api.session.get(
-        api.origin + path,
-        params=params,
-        headers=headers,
-        timeout=(10, 30),
-        stream=True,
-        allow_redirects=False,
-    ) as response:
+    with api.response("GET", path, _retry, params=params, headers=headers) as response:
         if etag and response.status_code == 403:
             code = response.headers.get("x-ms-error-code")
             if not code:
@@ -191,20 +182,34 @@ class AzureBlob(DelegatedFiles[Settings, Scope], FileScan[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
+    @cached_property
+    def _client(self):
+        settings = self.context.settings
+        headers = {"x-ms-version": "2023-11-03", "Accept-Encoding": "identity"}
+        if app := settings.app:
+            token = OAuthToken(
+                "azure_blob",
+                f"https://login.microsoftonline.com/{app.tenant_id}/oauth2/v2.0/token",
+                grant_type="client_credentials",
+                client_id=app.client_id,
+                client_secret=app.client_secret,
+                scope="https://storage.azure.com/.default",
+            )
+            return partial(client, settings.api_endpoint, headers, token=token)
+        assert settings.access_token
+        pasted = settings.access_token.reveal()
+        if not pasted.isascii() or not pasted.isprintable() or " " in pasted:
+            raise ConfigError("settings.access_token", "invalid Azure Storage token")
+        headers["Authorization"] = f"Bearer {pasted}"
+        return partial(client, settings.api_endpoint, headers)
+
     def documents(self) -> Iterator[File]:
         scope = self.context.scope
         if scope.include_documents:
             require_documents()
-        settings = self.context.settings
-        token = settings.access_token.reveal()
-        if not token.isascii() or not token.isprintable() or " " in token:
-            raise ConfigError("settings.access_token", "invalid Azure Storage token")
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "x-ms-version": "2023-11-03",
-            "Accept-Encoding": "identity",
-        }
-        with self._session(client(settings.api_endpoint, headers)) as api:
+        with self._session(self._client()) as api:
+            if self.context.settings.app:
+                api.session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=()))
             for name, etag, size in _files(api, scope, self._listed):
                 path = f"/{scope.container}/{quote(name, errors='surrogateescape')}"
                 uri = api.origin + path

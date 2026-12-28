@@ -1,4 +1,4 @@
-"""Opt-in binary file formats for file sources. Discovery needs only the SDK."""
+"""Text and opt-in binary formats for file sources. Discovery needs only the SDK."""
 
 import codecs
 import json
@@ -10,12 +10,14 @@ import sys
 from collections.abc import Iterator
 from importlib.util import find_spec
 
+from ._html import MAX_HTML_SECTIONS
 from ._local_probe import SUBTITLES
 from .arrow import Location, Section
 from .config import ConfigModel, setting
 from .validate import MAX_METADATA_VALUE_BYTES
 
-TEXT = (".txt", ".md", *sorted(SUBTITLES))
+HTML = (".html", ".htm")
+TEXT = (".txt", ".md", *HTML, *sorted(SUBTITLES))
 FORMATS = (".pdf", ".docx", ".xlsx", ".pptx")
 
 
@@ -35,9 +37,8 @@ def _records(
 ) -> Iterator[Section]:
     """Repeat the location in the text since search and fetch return the text alone."""
     if marker is None:
-        yield Section(text=prefix + text)
-        return
-    if isinstance(marker, int):
+        kind = label = repeat = ""
+    elif isinstance(marker, int):
         kind, label, index = "page", f"Page {marker}", marker
         repeat = f"[{label}]\n"
         prefix += repeat
@@ -61,7 +62,7 @@ def _records(
         # Locations must be unique within the document, even across continuations.
         suffix = "" if part == 1 else f" (part {part})"
         name = label.encode()[: MAX_METADATA_VALUE_BYTES - len(suffix)].decode(errors="ignore")
-        location = Location(kind=kind, label=name + suffix, index=index)
+        location = Location(kind=kind, label=name + suffix, index=index) if kind else None
         yield Section(text=prefix + body, location=location)
         remaining = remaining[used:]
         reserve = 0
@@ -105,7 +106,7 @@ def _parse(name: str, data: bytes | bytearray, limit: int) -> list[tuple[int | s
         or not (
             (part[0] is None and index == 0)
             or (suffix == "pdf" and type(part[0]) is int and 1 <= part[0] <= 0xFFFFFFFF)
-            or (suffix == "docx" and isinstance(part[0], str) and part[0])
+            or (suffix in ("docx", "html", "htm") and isinstance(part[0], str) and part[0])
         )
         for index, part in enumerate(parts)
     ):
@@ -139,15 +140,25 @@ def file_sections(
         flat = prefix + "\n\n".join(text for _, text in parts)
         if len(flat.encode()) <= limit and "\0" not in flat:
             return [Section(text=flat)]
-    sections = []
+    html = name.lower().endswith(HTML)
+    sections: list[Section] = []
     try:
         for index, (marker, text) in enumerate(parts):
             if title is None and not isinstance(marker, int) and not text.lstrip("\ufeff").strip():
                 # Keep the optional local filename reservation for the first real section.
                 continue
-            for section in _records(marker, text, index, prefix, reserve):
+            records = (
+                [Section(text=prefix + text)]
+                if marker is None and not html
+                else _records(marker, text, index, prefix, reserve)
+            )
+            for section in records:
                 limit -= len(section.text.encode())
-                if limit < 0 or "\0" in section.text:
+                if (
+                    limit < 0
+                    or "\0" in section.text
+                    or (html and len(sections) >= MAX_HTML_SECTIONS)
+                ):
                     return quarantine
                 sections.append(section)
             prefix = ""

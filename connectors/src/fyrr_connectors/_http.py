@@ -219,11 +219,13 @@ def retry(policy: RetryPolicy, transport_error, budget_error=None):
     return decorate
 
 
-def response(opened, method, url, token=None, *, timeout=(10, 30), **kwargs):
+def response(opened, method, url, token=None, *, headers=None, timeout=(10, 30), **kwargs):
+    if token is not None:
+        headers = {**(headers or {}), "Authorization": f"Bearer {token}"}
     return opened.request(
         method,
         url,
-        headers={"Authorization": f"Bearer {token}"} if token is not None else {},
+        headers=headers,
         timeout=request_timeout(timeout),
         stream=True,
         allow_redirects=False,
@@ -293,6 +295,47 @@ def decode_json(data: bytes, error: Exception):
         return json.loads(data)
     except (ValueError, UnicodeError):
         raise error from None
+
+
+def _reject_constant(value: str) -> None:
+    raise ValueError
+
+
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError
+    return data
+
+
+def strict_json(raw: bytes, invalid: ValueError):
+    try:
+        return json.loads(
+            raw.decode(), object_pairs_hook=_unique_keys, parse_constant=_reject_constant
+        )
+    except (ValueError, RecursionError):
+        raise invalid from None
+
+
+def bearer_token(raw: bytes, invalid: ValueError, *, salesforce: bool = False) -> tuple[str, float]:
+    data = strict_json(raw, invalid)
+    if (
+        not isinstance(data, dict)
+        or "error" in data
+        or not isinstance(kind := data.get("token_type", "Bearer"), str)
+        or kind.lower() != "bearer"
+        or not isinstance(token := data.get("access_token"), str)
+        or not re.fullmatch(r"[A-Za-z0-9._~+!/-]+=*", token)
+        or ("!" in token and not salesforce)
+    ):
+        raise invalid
+    # Salesforce session tokens can contain ! and omit a lifetime. Renew those on 401.
+    if salesforce and "expires_in" not in data:
+        return token, math.inf
+    seconds = data.get("expires_in")
+    if type(seconds) is not int or not 0 < seconds <= 2**31 - 1:
+        raise invalid
+    return token, seconds
 
 
 def entries(value, error: Exception, item_type=dict):

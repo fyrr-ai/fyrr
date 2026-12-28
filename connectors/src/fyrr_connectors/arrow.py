@@ -81,12 +81,12 @@ def __getattr__(name: str) -> Any:
 
 
 _METADATA_FIELDS = ("title", "author", "team", "project", "status")
+_TIMESTAMP_FIELDS = ("created_at", "updated_at")
 _METADATA_COLUMNS = (
     "source_uri",
     "source_type",
     *_METADATA_FIELDS,
-    "created_at",
-    "updated_at",
+    *_TIMESTAMP_FIELDS,
     "connector_map",
 )
 
@@ -390,6 +390,14 @@ def rfc3339(value: datetime) -> str:
 
 def rows_to_json(batch: pa.RecordBatch) -> list[dict[str, Any]]:
     """The contract (JSON) form of every row, as in the golden fixtures."""
+    import pyarrow as pa
+
+    # Both columns already store UTC microseconds. Hide the zone from to_pylist()
+    # so PyArrow never needs a timezone database to resolve "UTC".
+    for name in _TIMESTAMP_FIELDS:
+        index = batch.schema.get_field_index(name)
+        batch = batch.set_column(index, name, batch.column(index).view(pa.timestamp("us")))
+
     changes = []
     for row in batch.to_pylist():
         change: dict[str, Any] = {"op": row["op"], "root_id": row["root_id"]}
@@ -412,9 +420,9 @@ def rows_to_json(batch: pa.RecordBatch) -> list[dict[str, Any]]:
                 if row.get(field) is not None:
                     metadata[field] = row[field]
             metadata["labels"] = row["labels"]
-            for field in ("created_at", "updated_at"):
+            for field in _TIMESTAMP_FIELDS:
                 if row.get(field) is not None:
-                    metadata[field] = rfc3339(row[field])
+                    metadata[field] = rfc3339(row[field].replace(tzinfo=UTC))
             if row.get("connector_map") is not None:
                 try:
                     metadata["connector_map"] = json.loads(row["connector_map"])

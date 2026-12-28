@@ -1503,8 +1503,8 @@ async fn interrupted_admission_rebuild(deadline: bool) {
             "a count must not see rows of the retired source: {counted}"
         );
     }
-    // An open grant reads the rows of the API source alone: the namespace has
-    // none. Closed again, the caller lists its rows.
+    // Opening the API leaves the connector's grant intact. The same
+    // allowed row is listed with or without a source filter.
     for (id, open) in [(15, true), (17, false)] {
         publish_policy(&config, &mut head, |policy| {
             policy.retired_sources.clear();
@@ -1519,11 +1519,7 @@ async fn interrupted_admission_rebuild(deadline: bool) {
             wire.call(id, "search", listing.clone()).await;
             let listed = wire.reply().await;
             assert_eq!(
-                listed["result"]["structuredContent"]["hits"]
-                    .as_array()
-                    .unwrap()
-                    .is_empty(),
-                open,
+                listed["result"]["structuredContent"]["hits"][0]["source_id"], "allowed",
                 "{listed}"
             );
         }

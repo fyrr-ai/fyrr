@@ -182,8 +182,9 @@ const INHERITED_ENV: [&str; 21] = [
 
 /// The worker's own variables, which no host gets, whatever its source
 /// references.
-const WORKER_ONLY_ENV: [&str; 3] = [
+const WORKER_ONLY_ENV: [&str; 4] = [
     "FYRR_WORKER_RESULT",
+    "FYRR_WORKER_TIMEOUT_MS",
     "FYRR_WORKER_MEMORY",
     "FYRR_WRITER_EMBEDDING_CAP",
 ];
@@ -354,6 +355,8 @@ enum Message {
     Started,
     Done {
         without_text: Option<u64>,
+        too_large: Option<u64>,
+        unsupported_type: Option<u64>,
     },
     Failed {
         /// [`provider_failure`] checks the code and any line number.
@@ -513,8 +516,8 @@ impl Host {
     async fn handshake(&mut self) -> Result<(), StartError> {
         match self.read_message().await {
             Ok(Message::Ready {
-                // Protocol 4 adds an optional count to the final message.
-                protocol: 3 | PROTOCOL_VERSION,
+                // Protocols 4 and 5 add optional counts to the final message.
+                protocol: 3 | 4 | PROTOCOL_VERSION,
                 ..
             }) => {
                 self.supports_check = true;
@@ -646,6 +649,8 @@ impl Host {
             Message::Started => Ok(Run {
                 host: self,
                 without_text: None,
+                too_large: None,
+                unsupported_type: None,
             }),
             Message::Failed { code, cause } => Err(provider_failure(code, cause)),
             _ => Err(self.out_of_step()),
@@ -764,6 +769,8 @@ impl Drop for Host {
 pub(super) struct Run<'h> {
     host: &'h mut Host,
     pub(super) without_text: Option<u64>,
+    pub(super) too_large: Option<u64>,
+    pub(super) unsupported_type: Option<u64>,
 }
 
 impl Run<'_> {
@@ -828,8 +835,14 @@ impl Run<'_> {
                 return Err(host.out_of_step());
             };
             match message {
-                Message::Done { without_text } => {
+                Message::Done {
+                    without_text,
+                    too_large,
+                    unsupported_type,
+                } => {
                     self.without_text = without_text.filter(|n| *n > 0);
+                    self.too_large = too_large.filter(|n| *n > 0);
+                    self.unsupported_type = unsupported_type.filter(|n| *n > 0);
                     return Ok(None);
                 }
                 Message::Failed { code, cause } => return Err(provider_failure(code, cause)),

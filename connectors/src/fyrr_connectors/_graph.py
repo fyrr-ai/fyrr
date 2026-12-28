@@ -36,12 +36,12 @@ class Settings(ConfigModel):
         return {"Authorization": f"Bearer {self.access_token.reveal()}"}
 
 
-_GUID = r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"
+GUID = r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"
 
 
 class App(ConfigModel):
-    tenant_id: str = setting(description="Microsoft Entra tenant ID", pattern=_GUID)
-    client_id: str = setting(description="Application (client) ID", pattern=_GUID)
+    tenant_id: str = setting(description="Microsoft Entra tenant ID", pattern=GUID)
+    client_id: str = setting(description="Application (client) ID", pattern=GUID)
     client_secret: Secret = secret(description="Microsoft Entra client secret")
 
 
@@ -73,16 +73,8 @@ class AppToken:
                     status = 401 if response.status_code == 400 else response.status_code
                     raise _http.ApiError("graph_token_refused", status=status)
                 invalid = ValueError("graph_token_invalid")
-                data = _http.decode_json(_http.read_body(response, 64 << 10, invalid), invalid)
-        if (
-            not isinstance(data, dict)
-            or "error" in data
-            or not isinstance(token := data.get("access_token"), str)
-            or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token)
-            or type(seconds := data.get("expires_in")) is not int
-            or not 0 < seconds <= 2**31 - 1
-        ):
-            raise invalid
+                raw = _http.read_body(response, 64 << 10, invalid)
+        token, seconds = _http.bearer_token(raw, invalid)
         self._token = token
         self._renew_at = now + seconds - min(60, seconds / 10)
         return token
@@ -117,8 +109,8 @@ def pages(
         items = entries(data.get("value"), ValueError("graph_response_invalid"))
         count += len(items)
         # Teams can report the size of one page or the whole collection.
-        if path.startswith("/v1.0/teams/") and "@odata.count" in data:
-            reported = data["@odata.count"]
+        reported = data.get("@odata.count")
+        if path.startswith("/v1.0/teams/") and reported is not None:
             if type(reported) is not int or reported < len(items):
                 raise ValueError("graph_response_invalid")
             expected = max(expected, reported)

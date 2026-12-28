@@ -177,6 +177,8 @@ sends none. Clients see the text, so do not put a secret into it.
 | `operator_credential` | absent | `{ env = "VAR" }`: the credential for `POST /admin/refresh`. Absent, the route answers 404, and the reader still finds new versions with its version check. |
 | `user_requests_per_minute` | `120` | At least 1 request a minute for each user. See [request limits](#request-limits). |
 | `group_requests_per_minute` | absent | Optional shared allowance for each published group, at least 1 request a minute (needs v0.3.0 for the new default). |
+| `audit_log` | absent | Append [HTTP audit records](configuration.md#http-audit-log) to a file or `"stdout"` (needs v0.3.0). |
+| `audit_queries` | `false` | Include search text in that stream only (needs v0.3.0). |
 | `metrics_listen` | absent | Socket address (`IP:port`) of an extra listener for `GET /metrics`, see [metrics](operations.md#metrics). **It has no authentication:** bind it to a loopback or private address. |
 
 `operator_credential` is separate from OIDC access tokens and API keys.
@@ -330,6 +332,7 @@ a connector returns holds no more than a group.
 | `serve.committer` | `true` | `writer serve` publishes what the syncs prepared. With `false` you run [`writer commit`](cli.md#commit) yourself. The write API and SCIM need `true`. |
 | `serve.maintenance` | `true` | `writer serve` runs [maintenance](cli.md#maintain) when it is due. With `false` you run `writer maintain` yourself. Needs `serve.committer`. |
 | `serve.metrics_listen` | absent | Socket address (`IP:port`) for [`GET /metrics`](operations.md#metrics) and [`GET /healthz`](operations.md#check-source-reads-with-an-uptime-checker) (needs v0.3.0). **It has no authentication.** Bind it to a loopback or private address. |
+| `serve.notes` | absent | Enable [private notes](configuration.md#private-notes) on the writer with `max_bytes` and `max_notes` (needs v0.3.0). |
 | `serve.admin` | absent | The administration listener: `listen`, `operator_token = { env = "VAR" }` and `tls_terminated`. See [the administration listener](#the-administration-listener). |
 
 `serve.maintenance` covers the configured namespace, those written through it and, with the

@@ -639,7 +639,11 @@ mod tests {
             lease: None,
             last: None,
             last_complete_listing: None,
+            pre_index: None,
+            pre_index_in_progress: None,
             without_text: None,
+            too_large: None,
+            unsupported_type: None,
             completed_generation: 0,
         };
         (format!("cursors/{source}-{}.json", kind.as_str()), state)

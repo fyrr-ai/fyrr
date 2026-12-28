@@ -1002,6 +1002,7 @@ mod accounting_tests {
             manifest.policy.digest = head.policy.digest.clone();
             manifest.identity.digest = head.identity.digest.clone();
             manifest.settings = policy.settings.clone();
+            manifest.chains.clear();
             manifest.indexes.retain(|i| i.name == "readers_idx");
             // The empty Lance table has no metadata indexes.
             manifest.stats.empty_metadata = Some(fyrr_core::publication::EmptyMetadata {

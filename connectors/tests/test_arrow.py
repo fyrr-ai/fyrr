@@ -1,7 +1,11 @@
 """Arrow document-change batches match the published contract exactly."""
 
 import json
+import os
 import re
+import subprocess
+import sys
+import textwrap
 from datetime import datetime
 from pathlib import Path
 
@@ -73,6 +77,39 @@ def test_golden_fixture_round_trips_through_arrow() -> None:
     batch = document_changes(_from_fixture(change) for change in changes)
     assert batch.schema.equals(DOCUMENT_CHANGES_SCHEMA, check_metadata=True)
     assert rows_to_json(batch) == changes
+
+
+def test_utc_timestamps_without_timezone_data() -> None:
+    code = textwrap.dedent(
+        """
+        import sys
+        from datetime import datetime
+
+        # The SDK's development environment includes tzdata through an extra.
+        sys.modules["tzdata"] = sys.modules["pytz"] = None
+        from fyrr_connectors import Delete, Metadata, Section, Upsert, document_changes
+        from fyrr_connectors.arrow import rows_to_json
+
+        metadata = Metadata(
+            source_uri="u", source_type="t",
+            created_at=datetime.fromisoformat("1969-12-31T23:59:59.999999Z"),
+            updated_at=datetime.fromisoformat("2024-02-29T13:00:00.123456+01:00"),
+        )
+        batch = document_changes([
+            Upsert(
+                root_id="a", source_revision="1", metadata=metadata, sections=[Section(text="x")]
+            ),
+            Delete(root_id="b"),
+        ])
+        upsert, delete = rows_to_json(batch)
+        assert upsert["metadata"]["created_at"] == "1969-12-31T23:59:59.999999Z"
+        assert upsert["metadata"]["updated_at"] == "2024-02-29T12:00:00.123456Z"
+        assert "metadata" not in delete
+        """
+    )
+    subprocess.run(
+        [sys.executable, "-c", code], env=dict(os.environ, PYTHONTZPATH="", TZ="EST5"), check=True
+    )
 
 
 def test_pyarrow_defaults_are_refused_with_the_differences() -> None:

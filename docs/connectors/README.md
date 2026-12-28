@@ -165,14 +165,14 @@ supports `fixed`.
 | Connector | `type` | Reads | Rights with `sync` | Tested |
 | --- | --- | --- | --- | --- |
 | [Discord](discord.md) | `discord` | Messages in one text channel | Accounts you list | Reads daily |
-| [Gmail](gmail.md) | `gmail` | Messages with one label in one mailbox | Profiles | Simulated |
+| [Gmail](gmail.md) | `gmail` | One label in one mailbox or a Workspace group (team mail needs v0.3.0) | Profiles or mailbox owners | Simulated |
 | [Google Calendar](google-calendar.md) | `google-calendar` | Events on one calendar | Profiles | Simulated |
 | [Google Chat](google-chat.md) | `google-chat` | Text messages in one named space | Profiles | Simulated |
 | [Granola](granola.md) (needs v0.3.0) | `granola` | Meeting summaries and transcripts | Fixed readers only | Simulated |
 | [IMAP](imap.md) | `imap` | Messages in one mailbox | Profiles | Daily |
 | [Mattermost](mattermost.md) (needs v0.3.0) | `mattermost` | Threads and conversations in one public channel | Fixed readers only | Simulated |
 | [Microsoft Teams](teams.md) | `teams` | One channel or all standard channels of a team (needs v0.3.0) | Profiles for one channel | Simulated |
-| [Outlook](outlook.md) | `outlook` | Messages in one mail folder | Profiles | Simulated |
+| [Outlook](outlook.md) | `outlook` | One folder in one mailbox or an Entra group (team mail needs v0.3.0) | Profiles or mailbox owners | Simulated |
 | [Outlook Calendar](outlook-calendar.md) | `outlook-calendar` | Events in one calendar and date range | Profiles | Simulated |
 | [Slack](slack.md) | `slack` | Conversations and threads in public and private channels | Imported | Simulated |
 | [Zoom](zoom.md) | `zoom` | Transcripts of cloud recordings of one host | Profiles | Simulated |
@@ -212,9 +212,11 @@ To run SharePoint, OneDrive, Teams, Outlook or Outlook Calendar unattended, use 
 The writer gets a Graph token and renews it before it expires, even during a scan.
 App-only renewal has not been tested against a real Microsoft tenant.
 
-1. Choose `permissions = "fixed"`. Every listed reader can see everything the
+1. For [Outlook team mail](outlook.md#team-mailboxes-needs-v030), choose
+   `permissions = "sync"`. For other app sources, choose
+   `permissions = "fixed"`. Every listed reader can see everything the
    source indexes. The app does not check each person's Microsoft rights.
-   For `sync`, keep using [delegated tokens](access.md#microsoft-accounts).
+   For other sources with `sync`, keep using [delegated tokens](access.md#microsoft-accounts).
 2. Register the app in the tenant that owns the data. Grant only the application
    permission on the connector's page and obtain the required consent.
 3. Put the client secret **value** in the writer's `FYRR_GRAPH_SECRET` environment
@@ -352,6 +354,34 @@ large one it takes long and uses up requests.
 No output means that the read worked. The script knows neither where the last sync stopped
 nor what is indexed, so it cannot show a failure that depends on them.
 
+## HTML files (needs v0.3.0)
+
+To find a passage in an HTML file, look for the heading in the result. Each heading
+(`h1` through `h6`) starts a section. Long sections repeat the heading on each record.
+A short excerpt can start past it. Ask for `output: "content"` or
+[fetch the document](../mcp-tools.md#fetch) to see it.
+
+[Local files](local-files.md#html-files-needs-v030), Azure Blob Storage, Box, Dropbox,
+Google Cloud Storage, Nextcloud, OneDrive, S3, SharePoint and SMB read UTF-8 `.html`
+and `.htm` files without the `documents` extra. They leave out tags, comments, `<title>`,
+scripts, styles, `noscript`, hidden elements, navigation and footers. They do not load
+linked resources.
+
+- A file with no text left counts as **without text**. A commit removes its old text.
+- An invalid UTF-8 file, an unclosed script or a file over the size limit goes into
+  [quarantine](../architecture.md#terms). Both the file and its text, including repeated
+  headings, must fit `writer.document_max_bytes`. A file can have at most 10,000
+  sections including continuation records. Files over that limit go into quarantine.
+- A refusal or failed read keeps the last good version in the index. With
+  `permissions = "sync"`, the next [permissions run and commit](access.md#what-readers-see-when-something-changes)
+  block access until the connector can confirm the file again. If a remote source
+  has no readable files, the sync fails with `no_readable_items` and deletes nothing.
+
+The remote connectors download matching HTML files in scope on the first content sync
+after the upgrade. These files count toward the source limit of 100,000 documents.
+Each new record can cost an embedding. The configured readers still apply. With
+`permissions = "sync"`, sync permissions and commit after publishing the content.
+
 ## Subtitles (needs v0.3.0)
 
 Azure Blob Storage, Box, Dropbox, Google Cloud Storage, Nextcloud, OneDrive, S3, SharePoint
@@ -371,10 +401,10 @@ move it out of the folder.
 
 ## PDF and Office files
 
-These connectors read `.txt`, `.md` and subtitle files, and PDF, DOCX, XLSX and PPTX files when
-you ask for them: Azure Blob Storage, Box, Dropbox, Google Cloud Storage, Nextcloud,
-OneDrive, S3, SharePoint and SMB. [Local files](local-files.md) and
-[Google Drive](google-drive.md) can do it too, with settings of their own.
+Azure Blob Storage, Box, Dropbox, Google Cloud Storage, Nextcloud, OneDrive, S3,
+SharePoint and SMB can also read PDF, DOCX, XLSX and PPTX files when you turn them on.
+[Local files](local-files.md) and [Google Drive](google-drive.md) have their own
+settings for PDF and Office files.
 
 1. Install the extra `documents` next to the one of the connector:
 

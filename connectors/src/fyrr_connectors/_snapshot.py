@@ -13,7 +13,7 @@ from time import monotonic
 from typing import Protocol, overload
 from uuid import uuid4
 
-from ._files import FORMATS, TEXT, file_sections, file_text
+from ._files import FORMATS, HTML, TEXT, file_sections, file_text
 from ._local_probe import SUBTITLES
 from .arrow import Delete, Metadata, Section, Upsert, _instant, rows_to_json
 from .connector import (
@@ -188,7 +188,7 @@ class File(_Entry):
         subtitles: list[Section] | None = None
         if data is None:
             text = "\0"
-        elif name.endswith(FORMATS):
+        elif name.endswith(FORMATS + HTML):
             revision = self.revision(data, readers, limits)
             try:
                 sections = (

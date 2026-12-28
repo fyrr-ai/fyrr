@@ -152,22 +152,38 @@ fn http_reader_configuration_and_startup_keep_identity_and_credentials_private()
     let subject = sentinels.mark("http-subject");
     let operator = sentinels.mark("http-operator");
     let config = sandbox.input("http.toml", &format!("[namespace]\nname='privacy-http'\n[storage]\nuri='s3://privacy-http'\nendpoint='http://127.0.0.1:9'\nallow_http=true\n[embedding]\nendpoint='http://127.0.0.1:9/v1'\n[identity]\nstdio_user='{subject}'\nhashing_key={{env='HTTP_SENTINEL_KEY'}}\n[identity.oidc]\nissuer='http://127.0.0.1:9'\naudience='fyrr'\njwks_url='http://127.0.0.1:9/jwks'\n[reader.http]\nlisten='127.0.0.1:0'\npublic_url='http://127.0.0.1:9/mcp'\noperator_credential={{env='HTTP_SENTINEL_OPERATOR'}}\n"));
+    let input = sandbox.input("audit.jsonl", &operator);
     for args in [
         vec!["config", "show"],
         vec!["reader", "serve"],
         vec!["reader", "check"],
         vec!["reader", "prewarm"],
+        vec![
+            "writer",
+            "audit",
+            "--document",
+            &subject,
+            input.to_str().unwrap(),
+        ],
     ] {
-        let mut command = vec!["--config", config.to_str().unwrap()];
-        command.extend(args);
-        let output = sandbox.run(
-            command,
+        let output = sandbox.configured(
+            &config,
+            &args,
             &[
                 ("HTTP_SENTINEL_KEY", &operator),
                 ("HTTP_SENTINEL_OPERATOR", &operator),
             ],
         );
         assert_clean(&sentinels, &output, &sandbox, "HTTP reader diagnostics");
+        if args.contains(&"audit") {
+            if cfg!(feature = "writer") {
+                assert!(String::from_utf8_lossy(&output.stderr).contains("audit.jsonl:1"));
+            }
+            assert_eq!(
+                output.status.code(),
+                Some(if cfg!(feature = "writer") { 1 } else { 69 })
+            );
+        }
     }
 
     // API keys: the secret, the name and the hashes derived from them stay out of
@@ -319,6 +335,22 @@ fn dense_reader_and_namespace_paths_keep_identity_and_query_values_private() {
     let mut sentinels = Sentinels::new();
     let sandbox = Sandbox::new("privacy-dense");
     let missing = sentinels.mark("missing-folder");
+    let note = sandbox.run(
+        [
+            "writer",
+            "note",
+            "--url",
+            "http://127.0.0.1:9/mcp",
+            "1",
+            &missing,
+        ],
+        &[("FYRR_NOTE_KEY", &missing)],
+    );
+    assert_clean(&sentinels, &note, &sandbox, "private note");
+    assert_eq!(
+        note.status.code(),
+        Some(if cfg!(feature = "writer") { 1 } else { 69 })
+    );
     let expected_exit = if cfg!(feature = "writer") { 78 } else { 2 };
     for folder in ["/", "..", "../home", &missing] {
         let output = sandbox.run(["mcp", folder], &[]);

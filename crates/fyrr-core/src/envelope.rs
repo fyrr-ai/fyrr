@@ -16,7 +16,7 @@ use crate::limits::{
 use crate::version::{Contract, SchemaVersion};
 
 /// The envelope contract version written by this build.
-pub const ENVELOPE_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(6, 0);
+pub const ENVELOPE_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(6, 1);
 
 /// The version of the namespace table this build writes fragments in and
 /// commits to. 2.0 holds a connector map in the `connector_map` column.
@@ -196,6 +196,9 @@ pub struct FilterPatch {
 /// Replacement or delete intent for one document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct EnvelopeDocument {
+    /// Settings used to transform this document, including a refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_index: Option<String>,
     pub root_id: String,
     pub intent: DocumentIntent,
     pub source_revision: Option<String>,
@@ -467,7 +470,11 @@ impl Contract for PreparedEnvelope {
                     check_digest("quarantined[].revision_digest", &entry.revision_digest)?;
                     if !matches!(
                         entry.reason.as_str(),
-                        "document_invalid" | "document_oversized" | "embedding_text_refused"
+                        "document_invalid"
+                            | "document_oversized"
+                            | "embedding_text_refused"
+                            | "pre_index_failed"
+                            | "pre_index_skipped"
                     ) {
                         return Err("quarantine reason invalid".into());
                     }
@@ -487,6 +494,9 @@ impl Contract for PreparedEnvelope {
                 }
                 for document in &content.documents {
                     check_id("documents[].root_id", &document.root_id)?;
+                    if let Some(step) = &document.pre_index {
+                        check_digest("documents[].pre_index", step)?;
+                    }
                     match (document.intent, &document.source_revision) {
                         (DocumentIntent::Replace | DocumentIntent::Patch, None) => {
                             return Err("a replace or a patch needs source_revision".into());

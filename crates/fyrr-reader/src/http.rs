@@ -47,6 +47,7 @@ const METADATA: &str = "/.well-known/oauth-protected-resource";
 /// caches and limits. Only the public URL, audience and wire format differ.
 #[derive(Clone)]
 struct HttpState {
+    audit: Option<audit::Sender>,
     admission: Arc<admission::Admission>,
     service: crate::serve::McpService,
     namespaces: Arc<Namespaces>,
@@ -337,9 +338,14 @@ async fn boundary(
     let arrived = tokio::time::Instant::now();
     request.extensions_mut().insert(arrived);
     let mut metric = ToolMetric::new(route);
+    let mut audit = state
+        .audit
+        .as_ref()
+        .filter(|_| matches!(route, "search" | "fetch" | "mcp"))
+        .map(|_| audit::Entry::default());
     let mut response = tokio::time::timeout(
         REQUEST_TIMEOUT,
-        boundary_inner(state, request, next, &mut metric),
+        boundary_inner(&state, request, next, &mut metric, audit.as_mut()),
     )
     .await
     .unwrap_or_else(|_| error(StatusCode::GATEWAY_TIMEOUT, DeadlineExceeded));
@@ -351,6 +357,9 @@ async fn boundary(
             header::HeaderValue::from_static("no-store"),
         );
     }
+    if let Some(entry) = audit {
+        entry.finish(&state, route, &metric, response.status(), arrived.elapsed());
+    }
     metric.record(&response);
     crate::metrics::observe(
         &crate::metrics::HTTP_REQUESTS,
@@ -360,10 +369,11 @@ async fn boundary(
     response
 }
 async fn boundary_inner(
-    state: Arc<HttpState>,
+    state: &HttpState,
     mut request: Request,
     next: Next,
     metric: &mut ToolMetric,
+    mut audit: Option<&mut audit::Entry>,
 ) -> Response {
     let foreign_host = match screen(&request, state.public.authority()) {
         Ok(foreign_host) => foreign_host,
@@ -394,8 +404,8 @@ async fn boundary_inner(
     // checks again after upload and bounds any refresh by the call's deadline.
     if body && !public {
         let token = bearer(request.headers());
-        if let Err(Unauthorized) = credential(&state, token, needs.acting_in(&state), true).await {
-            return authentication_failure(&state, Unauthorized);
+        if let Err(Unauthorized) = credential(state, token, needs.acting_in(state), true).await {
+            return authentication_failure(state, Unauthorized);
         }
     }
     if request
@@ -416,24 +426,61 @@ async fn boundary_inner(
             .parts
             .extensions
             .get::<Result<crate::serve::ToolCall, Refused>>();
+        if let Some(entry) = audit.as_deref_mut() {
+            let name = needs.acting_in(state);
+            entry.namespace = is_namespace_name(name).then(|| name.to_owned());
+            if state.http().audit_queries
+                && let Some(Ok(
+                    crate::serve::ToolCall::Search(args)
+                    | crate::serve::ToolCall::ChatgptSearch(args),
+                )) = parsed
+            {
+                entry.queries = args
+                    .search
+                    .query
+                    .iter()
+                    .chain(args.search.queries.iter().flatten())
+                    .chain(
+                        args.members
+                            .sub_queries
+                            .iter()
+                            .flatten()
+                            .filter_map(|s| s.query.as_ref()),
+                    )
+                    .cloned()
+                    .collect();
+            }
+        }
         if let Some(Ok(crate::serve::ToolCall::Search(args))) = parsed
             && args.members.diagnostics == Some(true)
         {
             needs.also = &[ApiKeyRole::Admin];
         }
         request = match if public && needs.also.is_empty() {
-            admit_public(&state, call).await
+            admit_public(state, call).await
         } else {
-            admit_call(&state, call, &needs).await
+            admit_call(state, call, &needs, audit.as_deref_mut()).await
         } {
             Ok(request) => request,
-            Err(response) => return response,
+            Err(response) => {
+                // A syntactically valid API key alone proves nothing. Only a
+                // known bearer can reach a role or request limit refusal.
+                if let Some(entry) = audit
+                    && !matches!(
+                        response.status(),
+                        StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
+                    )
+                {
+                    entry.principal = None;
+                }
+                return response;
+            }
         };
     }
     if foreign_host {
         return next.run(request).await.status().into_response();
     }
-    accounted(request, next, metric).await
+    accounted(request, next, metric, audit).await
 }
 /// Refuses a request on its headers alone: too many or too large, an `Origin`,
 /// or a `Host` other than `expected` on any route but `/readyz`. Whether the
@@ -803,11 +850,19 @@ fn cancellation_of(
     }
 }
 /// Runs `request` and holds the claims of its answer until its body is gone.
-async fn accounted(mut request: Request, next: Next, metric: &mut ToolMetric) -> Response {
-    let claims = Arc::new(crate::serve::ResponseClaims::default());
+async fn accounted(
+    mut request: Request,
+    next: Next,
+    metric: &mut ToolMetric,
+    audit: Option<&mut audit::Entry>,
+) -> Response {
+    let claims = Arc::new(crate::serve::ResponseClaims::new(audit.is_some()));
     request.extensions_mut().insert(claims.clone());
     let (parts, body) = next.run(request).await.into_parts();
     metric.outcome = *crate::sync::lock(&claims.outcome);
+    if let (Some(entry), Some(docs)) = (audit, &claims.documents) {
+        entry.documents = std::mem::take(&mut *crate::sync::lock(docs));
+    }
     Response::from_parts(
         parts,
         axum::body::Body::new(AccountedBody {
@@ -832,7 +887,12 @@ async fn admit_public(state: &HttpState, call: Call) -> Result<Request, Response
 /// Refuse invalid envelopes after admitting the caller and before acting
 /// on the message.
 #[expect(clippy::result_large_err)] // Forward Axum's response without boxing it.
-async fn admit_call(state: &HttpState, call: Call, needs: &Needs<'_>) -> Result<Request, Response> {
+async fn admit_call(
+    state: &HttpState,
+    call: Call,
+    needs: &Needs<'_>,
+    audit: Option<&mut audit::Entry>,
+) -> Result<Request, Response> {
     let deadline = call.deadline;
     let token = bearer(&call.parts.headers);
     let cancellation = if let Some(cancel) = cancellation_of(&call.message) {
@@ -854,6 +914,9 @@ async fn admit_call(state: &HttpState, call: Call, needs: &Needs<'_>) -> Result<
         None
     };
     let mut subject = authenticate(state, token, needs.acting_in(state), deadline).await?;
+    if let Some(entry) = audit {
+        entry.principal = Some(subject.api_key_hash().unwrap_or(&subject.key).to_owned());
+    }
     let api_key = subject.api_key.is_some();
     let refuse = |code| refusal(state, api_key, code);
     let strong = call.parts.extensions.get::<StrongRead>().is_some();
@@ -1616,6 +1679,7 @@ pub(crate) async fn serve(
         }
     });
     let state = Arc::new(HttpState {
+        audit: h.audit_log.clone().map(audit::start),
         admission,
         service: service.clone(),
         namespaces,
@@ -1890,4 +1954,5 @@ mod limits;
 use limits::{ControlLimits, count_principal, spend};
 
 mod admission;
+mod audit;
 mod connect;

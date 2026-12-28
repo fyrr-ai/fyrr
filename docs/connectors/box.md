@@ -2,12 +2,13 @@
 
 > **In short**
 >
-> - **Reads** `.txt`, `.md` and [subtitle files](README.md#subtitles-needs-v030) in
+> - **Reads** `.txt`, `.md`, [HTML](README.md#html-files-needs-v030)
+>   and [subtitle files](README.md#subtitles-needs-v030) in
 >   one Box folder. You can include
 >   [subfolders or the whole account](#scope) and
 >   [PDF and Office files](#pdf-and-office-files).
 > - **Leaves out** web links, shortcuts, comments and other formats.
-> - **Needs** a Box access token with read access.
+> - **Needs** a Box access token or a [Box app](#renew-the-content-token) (needs v0.3.0).
 > - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
 
 ## Setup
@@ -16,8 +17,8 @@
    files. Give the app only the
    [read scope](https://developer.box.com/guides/api-calls/permissions-and-errors/scopes)
    (`root_readonly`).
-2. Put a Box access token into `FYRR_BOX_TOKEN` in the writer's environment. The
-   connector does not renew it: replace it before it expires.
+2. Put a Box access token into `FYRR_BOX_TOKEN` in the writer's environment. Replace
+   this token before it expires, or use an app for unattended syncs.
 3. Open the folder in Box. In `https://app.box.com/folder/123456789`, the number is the
    `folder_id`. To start at the account root, see [Scope](#scope).
 4. Add the source, then [try it and publish it](README.md#add-a-source).
@@ -38,6 +39,39 @@ folder_id = "123456789"
 
 The writer needs to reach `api.box.com` and the subdomains of `boxcloud.com`, where Box
 sends every download.
+
+## Renew the content token
+
+**Needs v0.3.0.** A [Client Credentials Grant (CCG) app](https://developer.box.com/guides/authentication/client-credentials)
+lets fyrr request a new token before expiry, even during a long scan. There
+is no refresh token to store or rotate. We have tested CCG with a simulated
+service only. We have not tested it against a live Box account.
+
+1. Create a [server app](https://developer.box.com/guides/authentication#client-credentials-grant)
+   with the `root_readonly` scope and have a Box admin authorize it.
+   Give the app's service account access to the folder.
+2. Put the client secret in `FYRR_BOX_CLIENT_SECRET` on the writer.
+3. Replace the content `access_token` setting with this block. Use the client
+   ID and enterprise ID from Box. Leave `api_endpoint` at its default.
+
+```toml
+[sources.settings.app]
+client_id = "yourclientid"
+client_secret = { env = "FYRR_BOX_CLIENT_SECRET" }
+subject_type = "enterprise"
+subject_id = "123456"
+```
+
+To read as a user, set `subject_type = "user"` and `subject_id` to that user's
+numeric Box ID. In the Box Developer Console, enable **Generate User Access
+Tokens**. For managed users, also select **App + Enterprise Access**. Have an
+admin reauthorize the app after changing these settings. Check that the
+selected account can list the folder and download a file.
+
+If a content read fails, run `fyrr writer status --sources` on the writer.
+For `box_token_refused`, check the app credentials, authorization and subject
+or replace the pasted token. For denied access, check the folder permissions.
+The table and `--json` both give the next step when known.
 
 ## Scope
 
@@ -106,12 +140,30 @@ text. For a scan, add a text layer with OCR, then sync and commit again.
 
 ## Synchronized access
 
-First [set up `sync`](access.md#set-it-up). Each person needs a Box access token of their own:
+First [set up `sync`](access.md#set-it-up). The app renews only the content
+token. Each reader needs a separate personal Box token. A refused token
+excludes that reader.
 
 ```toml
 [[sources.settings.profiles]]
 user_id = "alice"
 access_token = { env = "FYRR_BOX_ALICE_TOKEN" }
+```
+
+To replace Alice's token without editing her profile, add this mapping once
+and [set up encrypted credentials](../cli.md#store-a-credential).
+
+```toml
+[writer.credentials]
+FYRR_BOX_ALICE_TOKEN = "box-alice"
+```
+
+Put Alice's new token in `FYRR_BOX_ALICE_TOKEN` and run the command below.
+Repeat it with the same name before each expiry. The next permissions sync
+uses the replacement.
+
+```sh
+fyrr writer credential --name box-alice --from-env FYRR_BOX_ALICE_TOKEN
 ```
 
 [Connect](access.md#connect-accounts-to-people) `usr:profile:engineering-docs:alice` to

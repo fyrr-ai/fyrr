@@ -263,6 +263,8 @@ pub(super) async fn execute(
                         reader.current.chatgpt_place = Some(place.revision().to_owned());
                     }
                     let output = reader.fetch(args).await?;
+                    job.response_claims
+                        .returned(output.documents.iter().map(|d| (&d.source_id, &d.root_id)));
                     *crate::sync::lock(&job.response_claims.outcome) = if output.document_changed {
                         ToolOutcome::Incomplete
                     } else {
@@ -320,6 +322,8 @@ pub(super) async fn execute(
                 };
                 fit_search(output, max, sent)?;
                 if !matches!(job.reply, Reply::Json(_)) {
+                    job.response_claims
+                        .returned(output.hits.iter().map(|h| (&h.source_id, &h.root_id)));
                     *crate::sync::lock(&job.response_claims.outcome) =
                         ToolOutcome::search(output, reader.current.ranked_hits, reader_live);
                 }
@@ -368,6 +372,7 @@ pub(super) async fn execute(
                         &mut output,
                         reader.namespace.config.reader.max_response_bytes,
                     )?;
+                    claims.returned(output.hits.iter().map(|h| (&h.source_id, &h.root_id)));
                     *crate::sync::lock(&claims.outcome) =
                         ToolOutcome::search(&output, reader.current.ranked_hits, reader_live);
                     Ok(bytes)

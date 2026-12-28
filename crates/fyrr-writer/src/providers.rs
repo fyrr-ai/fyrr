@@ -31,6 +31,24 @@ fn compiled(pattern: &str) -> regex::Regex {
     regex::Regex::new(pattern).unwrap_or_else(|error| unreachable!("valid pattern: {error}"))
 }
 
+// Standard and DNS zone endpoints in the public Azure cloud.
+static AZURE_BLOB_ORIGIN: LazyLock<regex::Regex> = LazyLock::new(|| {
+    compiled(
+        r"^https://[a-z0-9]{3,24}\.(?:blob\.core\.windows|z(?:[1-9]|[1-4][0-9]|50)\.blob\.storage\.azure)\.net$",
+    )
+});
+
+// My Domain, including partitioned orgs such as sandboxes.
+static SALESFORCE_ORIGIN: LazyLock<regex::Regex> = LazyLock::new(|| {
+    compiled(
+        r"^https://[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[a-z]{1,63})?\.my\.salesforce\.com$",
+    )
+});
+
+static SERVICENOW_ORIGIN: LazyLock<regex::Regex> = LazyLock::new(|| {
+    compiled(r"^https://[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.service-now\.com$")
+});
+
 /// Distribution names shown in listings.
 static DISPLAYABLE: LazyLock<regex::Regex> =
     LazyLock::new(|| compiled(r"^[A-Za-z0-9][A-Za-z0-9._+!-]{0,99}$"));
@@ -327,10 +345,65 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
     for (index, source) in config.sources.iter().enumerate() {
         let at = |field: &str| format!("sources[{index}].{field}");
         let sync = source.permissions == PermissionsMode::Sync;
-        if matches!(
+        let graph = matches!(
             source.provider.as_str(),
             "sharepoint" | "onedrive" | "teams" | "outlook" | "outlook-calendar"
-        ) {
+        );
+        if source.provider == "s3" {
+            let settings = &source.settings;
+            let role = settings.get("role");
+            let key = settings.contains_key("access_key_id");
+            let secret = settings.contains_key("secret_access_key");
+            if role.is_some() && (key || secret || settings.contains_key("session_token"))
+                || role.is_none() && !(key && secret)
+            {
+                issues.push(Issue::error(
+                    at("settings"),
+                    "set either role or access_key_id and secret_access_key",
+                ));
+            }
+            let region = settings
+                .get("region")
+                .and_then(Value::as_str)
+                .unwrap_or("us-east-1");
+            if role.is_some()
+                && settings
+                    .get("api_endpoint")
+                    .and_then(Value::as_str)
+                    .is_some_and(|url| url != format!("https://s3.{region}.amazonaws.com"))
+            {
+                issues.push(Issue::error(
+                    at("settings.api_endpoint"),
+                    "use the default AWS endpoint with role",
+                ));
+            }
+            let profiles = settings.get("profiles").and_then(Value::as_array);
+            let mut seen = std::collections::BTreeSet::new();
+            let primary = role.and_then(Value::as_object).unwrap_or(settings);
+            if std::iter::once(primary)
+                .chain(profiles.into_iter().flatten().filter_map(Value::as_object))
+                .flat_map(Map::values)
+                .filter_map(|v| v.get("env")?.as_str())
+                .any(|name| !seen.insert(name))
+            {
+                issues.push(Issue::error(
+                    at("settings.profiles"),
+                    "use dedicated credentials for each account",
+                ));
+            }
+        }
+        if graph
+            || matches!(
+                source.provider.as_str(),
+                "azure-blob"
+                    | "azure-devops"
+                    | "box"
+                    | "dropbox"
+                    | "salesforce"
+                    | "servicenow"
+                    | "zoom"
+            )
+        {
             if source.provider == "teams" && sync && !source.scope.contains_key("channel_id") {
                 issues.push(Issue::error(
                     at("scope.channel_id"),
@@ -338,31 +411,96 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
                 ));
             }
             let app = source.settings.contains_key("app");
-            if app == source.settings.contains_key("access_token") {
+            let token = if source.provider == "azure-devops" {
+                "personal_access_token"
+            } else {
+                "access_token"
+            };
+            if app == source.settings.contains_key(token) {
                 issues.push(Issue::error(
                     at("settings"),
-                    "set exactly one of access_token or app",
+                    format!("set exactly one of {token} or app"),
                 ));
             }
-            if app && sync {
+            let team = source.provider == "outlook" && source.scope.contains_key("group_id");
+            if source.provider == "outlook" {
+                if team == source.scope.contains_key("mailbox_id") {
+                    issues.push(Issue::error(
+                        at("scope"),
+                        "set exactly one of mailbox_id or group_id",
+                    ));
+                }
+                if team {
+                    if !app {
+                        issues.push(Issue::error(at("settings.app"), "required with group_id"));
+                    }
+                    if !sync {
+                        issues.push(Issue::error(at("permissions"), "team mail requires sync"));
+                    }
+                } else if source.scope.contains_key("since_days") {
+                    issues.push(Issue::error(at("scope.since_days"), "requires group_id"));
+                }
+            }
+            if graph && app && sync && !team {
                 issues.push(Issue::error(
                     at("settings.app"),
                     "works only with permissions = \"fixed\"",
                 ));
             }
             let profiles = source.settings.get("profiles").and_then(Value::as_array);
-            if app && profiles.is_some_and(|p| !p.is_empty()) {
+            if graph && app && profiles.is_some_and(|p| !p.is_empty()) {
                 issues.push(Issue::error(
                     at("settings.profiles"),
                     "cannot be used with app",
                 ));
             }
-            let endpoint = source.settings.get("api_endpoint").and_then(Value::as_str);
-            if app && endpoint.is_some_and(|url| url != "https://graph.microsoft.com") {
+            if matches!(source.provider.as_str(), "salesforce" | "servicenow")
+                && let Some(secret) = source
+                    .settings
+                    .get("app")
+                    .and_then(|a| a.get("client_secret"))
+                && profiles.is_some_and(|p| p.iter().any(|r| r.get("access_token") == Some(secret)))
+            {
                 issues.push(Issue::error(
-                    at("settings.api_endpoint"),
-                    "use the default Graph endpoint with app",
+                    at("settings.profiles"),
+                    "use a dedicated token for each account",
                 ));
+            }
+            let origin = match source.provider.as_str() {
+                "azure-blob" => Some((&AZURE_BLOB_ORIGIN, "an Azure Blob account")),
+                "salesforce" => Some((&SALESFORCE_ORIGIN, "a Salesforce My Domain")),
+                "servicenow" => Some((&SERVICENOW_ORIGIN, "a ServiceNow instance")),
+                _ => None,
+            };
+            if app && let Some((pattern, name)) = origin {
+                let endpoint = source.settings.get("api_endpoint").and_then(Value::as_str);
+                if endpoint.is_some_and(|url| !pattern.is_match(url)) {
+                    issues.push(Issue::error(
+                        at("settings.api_endpoint"),
+                        format!("use {name} endpoint with app"),
+                    ));
+                }
+            } else if app {
+                let (default, name) = match source.provider.as_str() {
+                    "azure-devops" => ("https://dev.azure.com", "Azure DevOps"),
+                    "box" => ("https://api.box.com", "Box"),
+                    "dropbox" => ("https://api.dropboxapi.com", "Dropbox"),
+                    "zoom" => ("https://api.zoom.us", "Zoom"),
+                    _ => ("https://graph.microsoft.com", "Graph"),
+                };
+                let mut check_endpoint = |field: &str, expected: &str| {
+                    let endpoint = source.settings.get(field).and_then(Value::as_str);
+                    if endpoint.is_some_and(|url| url != expected) {
+                        issues.push(Issue::error(
+                            at(&format!("settings.{field}")),
+                            format!("use the default {name} endpoint with app"),
+                        ));
+                    }
+                };
+                check_endpoint("api_endpoint", default);
+                if source.provider == "dropbox" {
+                    check_endpoint("content_endpoint", "https://content.dropboxapi.com");
+                }
             }
         }
         if let Some(default) = google_endpoint(&source.provider) {
@@ -379,6 +517,37 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
                     at("settings.api_endpoint"),
                     "use the default API with service_account",
                 ));
+            }
+            if source.provider == "gmail" {
+                let team = source.scope.contains_key("group");
+                if team == source.scope.contains_key("account") {
+                    issues.push(Issue::error(
+                        at("scope"),
+                        "set exactly one of account or group",
+                    ));
+                }
+                if team {
+                    if !source.scope.contains_key("admin") {
+                        issues.push(Issue::error(at("scope.admin"), "required with group"));
+                    }
+                    if !sync {
+                        issues.push(Issue::error(at("permissions"), "team mail requires sync"));
+                    }
+                    let profiles = source.settings.get("profiles").and_then(Value::as_array);
+                    if !account || profiles.is_some_and(|p| !p.is_empty()) {
+                        issues.push(Issue::error(
+                            at("settings"),
+                            "team mail requires service_account without profiles",
+                        ));
+                    }
+                } else if source.scope.contains_key("admin")
+                    || source.scope.contains_key("since_days")
+                {
+                    issues.push(Issue::error(
+                        at("scope"),
+                        "admin and since_days require group",
+                    ));
+                }
             }
             if account
                 && source.provider == "google-chat"

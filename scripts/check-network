@@ -90,11 +90,63 @@ class Service(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
-        if self.path == "/token":
+        if self.path == "/mask":
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert self.headers["Authorization"] == "Bearer " + settings["MASK_KEY"]
+            assert list(body) == ["sections"]
+            [text] = body["sections"]
+            calls.append(text)
+            if text == "oldplain oversize":
+                self.reply({"sections": ["x" * 65537]})
+            elif text == "oldplain refused":
+                self.reply({"sections": ["Ž"]})
+            elif text.startswith("rollbacktext") and passthrough:
+                time.sleep(0.6)
+                self.reply({"sections": [text]})
+            elif text == "RAWSECRET99123":
+                time.sleep(0.8)
+                self.reply({"sections": ["protected"]})
+            elif text == "late":
+                time.sleep(3.5)
+                try:
+                    self.reply({"sections": [replacement]})
+                except ConnectionError:
+                    pass  # The worker may have deferred this request.
+            elif text.startswith("slow"):
+                time.sleep(0.6)
+                self.reply({"sections": ["survivor"]} if text == "slow0" else {"skip": True})
+            elif text == "omit":
+                self.reply({"skip": True})
+            elif text == "redirect":
+                self.send_response(307)
+                self.send_header("Location", "/mask")
+                self.end_headers()
+            elif text == "fail":
+                self.send_response(500)
+                self.end_headers()
+                self.wfile.write(marker.encode())
+            elif text == "malformed":
+                self.reply(b"{")
+            elif text == "oversized":
+                try:
+                    self.reply(b" " * (1024 * 1024) + b'{"sections":["bad"]}')
+                except ConnectionError:
+                    pass  # The writer can close after seeing Content-Length.
+            elif text in ("hang", "stall"):
+                time.sleep(3 if text == "hang" else 30)
+            elif text == "grant":
+                self.reply({"sections": ["bad"], "readers": ["usr:someone"]})
+            else:
+                self.reply({"sections": [replacement]})
+        elif self.path == "/token":
             self.rfile.read(int(self.headers["Content-Length"]))
             self.reply({"access_token": "fixture", "expires_in": 3600})
         elif self.path == "/v1/embeddings":
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if "Ž" in body["input"]:
+                self.send_response(413)
+                self.end_headers()
+                return
             inputs.extend(body["input"])
             self.reply(
                 {
@@ -112,7 +164,7 @@ class Service(BaseHTTPRequestHandler):
             self.send_error(404)
 
 
-def fyrr(*args, missing=None):
+def fyrr(*args, missing=None, check=True):
     env = {key: value for key, value in settings.items() if key != missing}
     result = subprocess.run(
         [ROOT / "target/debug/fyrr", *args],
@@ -122,7 +174,7 @@ def fyrr(*args, missing=None):
         text=True,
         timeout=90,
     )
-    if not missing and result.returncode:
+    if check and not missing and result.returncode:
         raise SystemExit(result.stderr + result.stdout)
     return result
 
@@ -242,6 +294,375 @@ scope.feed_path = "/feed"
         result = fyrr(*dry_run, missing=missing)
         assert result.returncode and "transport_failure" in result.stdout, result
         print(f"Without {missing}: RSS transport failed as expected")
+
+    # A real connector, TLS service, embedding provider, publication and reader.
+    notes = work / "my notes"
+    notes.mkdir()
+    original = notes / "first.txt"
+    original.write_text("beforemask")
+    files = base.split("[namespace.rerank]")[0].replace('name = "test"', 'name = "notes"') + f"""
+[[sources]]
+id = "notes"
+type = "local-files"
+permissions = "fixed"
+readers = ["usr:me"]
+scope.paths = ["{notes}"]
+"""
+    files = files.replace("reader_live = true", "reader_live = false")
+    config.write_text(files)
+    fyrr("writer", "namespace", "create")
+    sync = ("writer", "sync", "--kind", "content")
+    commit = ("writer", "commit")
+    fyrr(*sync)
+    fyrr(*commit)
+    calls = []
+    marker = "neverstorethisplaintext"
+    replacement = "žluťoučký sanitized"
+    settings["MASK_KEY"] = secrets.token_hex(32)
+    hook = files + f"""
+[sources.pre_index]
+endpoint = "{url}/mask"
+version = "one"
+timeout = "1s"
+api_key = {{env = "MASK_KEY"}}
+"""
+    for invalid in (
+        hook.replace(f"{url}/mask", f"http://{origin}/mask"),
+        hook.replace("/mask", "/mask?token=value"),
+        hook.replace('timeout = "1s"', 'timeout = "31s"'),
+        hook.replace('version = "one"', 'version = ""'),
+        hook.replace('{env = "MASK_KEY"}', '"literal"'),
+    ):
+        config.write_text(invalid)
+        assert fyrr("config", "check", check=False).returncode
+    config.write_text(hook)
+    fyrr("writer", "sync", "--dry-run", "--kind", "content")
+    assert not calls
+    fyrr(*sync)
+    assert calls == ["beforemask"], calls
+    fyrr(*commit)
+    assert "sanitized" in str(json.loads(fyrr("reader", "search", "sanitized").stdout)["hits"])
+    replacement = "příliš changedmask"
+    config.write_text(hook.replace('version = "one"', 'version = "two"'))
+    fyrr(*sync)
+    assert len(calls) == 2
+    fyrr(*commit)
+    assert "changedmask" in str(json.loads(fyrr("reader", "search", "changedmask").stdout)["hits"])
+    original.write_text("omit")
+    (notes / "large.txt").write_text("a" * (1024 * 1024))
+    (notes / "empty.txt").write_text("")
+    for name in ("fail", "redirect", "malformed", "oversized", "hang", "grant", "healthy"):
+        (notes / (name + ".txt")).write_text(marker + " č" * 10000 if name == "healthy" else name)
+    replacement = "redactedtext"
+    output = fyrr(*sync)
+    assert len(calls) == 10 and any(marker in text for text in calls)
+    assert marker not in output.stdout + output.stderr
+    assert json.loads(output.stdout)["stats"]["quarantine_entries"] == {
+        "pre_index_failed": 7, "pre_index_skipped": 1
+    }
+    fyrr(*sync)
+    assert len(calls) == 10  # Pending replacements and refusals.
+    fyrr(*commit)
+    status = fyrr("writer", "status", "--sources")
+    assert json.loads(status.stdout)["quarantine"]["pre_index_failed"] == 7
+    assert marker not in status.stdout + status.stderr
+    hits = json.loads(fyrr("reader", "search", "redactedtext").stdout)["hits"]
+    assert len(hits) == 1 and "redactedtext" in str(hits) and marker not in str(hits), hits
+    assert not json.loads(fyrr("reader", "search", "changedmask").stdout)["hits"]
+    assert not json.loads(fyrr("reader", "search", marker).stdout)["hits"]
+    assert not any(marker in text for text in inputs)
+    assert "redactedtext" in inputs
+    for path in work.rglob("*"):
+        if path.is_file() and notes not in path.parents:
+            assert marker.encode() not in path.read_bytes(), path
+    fyrr(*sync)
+    (notes / "healthy.txt").unlink()
+    fyrr(*sync)
+    assert len(calls) == 10
+    fresh = work / "fresh"
+    fresh.mkdir()
+    (fresh / "skip.txt").write_text("omit")
+    config.write_text(hook.replace('name = "notes"', 'name = "fresh"').replace(str(notes), str(fresh)))
+    fyrr("writer", "namespace", "create")
+    fyrr(*sync)
+    fyrr(*sync)  # Pending decision.
+    fyrr(*commit)
+    fyrr(*sync)  # The first publication has only a tombstone.
+    assert calls[10:] == ["omit"], calls[10:]
+
+    # The worker must still finish both rights reads after limiting a hang.
+    rights = work / "rights"
+    rights.mkdir()
+    (rights / "waiting.txt").write_text("stall")
+    config.write_text(
+        hook.replace('id = "notes"', 'id = "rights"')
+        .replace(str(notes), str(rights))
+        .replace('timeout = "1s"', 'timeout = "30s"')
+        .replace('permissions = "fixed"', 'permissions = "sync"')
+        .replace('\nreaders = ["usr:me"]', """
+intervals.permissions = "15m"
+intervals.members = "15m"
+settings.profiles = [{username = "nobody", uid = 65534}]""")
+    )
+    timed = fyrr("writer", "sync", "--timeout", "12s")
+    assert calls[11:] == ["stall"]
+    retry = json.loads(timed.stdout)
+    assert not retry["failed"] and {"permissions", "members"} <= {k["kind"] for k in retry["kinds"]}
+    assert retry["kinds"][0]["stats"]["quarantine_entries"] == {"pre_index_failed": 1}
+    # Even downstream quarantine must retire text indexed before activation.
+    blocked = work / "blocked"
+    blocked.mkdir()
+    for name in ("oversize", "refused", "invalid"):
+        (blocked / (name + ".txt")).write_text("oldplain " + name)
+    previous = files.replace('name = "notes"', 'name = "blocked"').replace(str(notes), str(blocked))
+    config.write_text(previous)
+    fyrr("writer", "namespace", "create")
+    fyrr(*sync)
+    fyrr(*commit)
+    assert len(json.loads(fyrr("reader", "search", "oldplain").stdout)["hits"]) == 3
+    (blocked / "invalid.txt").write_bytes(b"\xff")
+    config.write_text(hook.replace(files, previous) + '\n[writer]\ndocument_max_bytes = "64KiB"\n')
+    calls.clear()
+    result = json.loads(fyrr(*sync).stdout)
+    assert result["stats"]["quarantine_entries"] == {
+        "document_invalid": 1, "embedding_text_refused": 1, "document_oversized": 1
+    }, result
+    fyrr(*commit)
+    assert not json.loads(fyrr("reader", "search", "oldplain").stdout)["hits"]
+    fyrr(*sync, "--full")
+    fyrr(*commit)
+    assert not json.loads(fyrr("reader", "search", "oldplain").stdout)["hits"], calls
+    assert sorted(calls) == ["oldplain oversize", "oldplain refused"], calls
+
+    # A slow batch must publish a prefix without acknowledging the whole batch.
+    slow = work / "slow"
+    slow.mkdir()
+    gone = slow / "gone.txt"
+    gone.write_text("obsolete")
+    previous = files.replace('name = "notes"', 'name = "slow"').replace(str(notes), str(slow))
+    config.write_text(previous)
+    fyrr("writer", "namespace", "create")
+    fyrr(*sync)
+    fyrr(*commit)
+    gone.unlink()
+    names = [f"slow{i}" for i in range(12)]
+    for name in names:
+        (slow / (name + ".txt")).write_text(name)
+    batch_hook = hook.replace('timeout = "1s"', 'timeout = "2s"')
+    config.write_text(batch_hook.replace(files, previous))
+    calls.clear()
+    partial = fyrr(*sync, "--timeout", "8s", check=False)
+    assert partial.returncode and 0 < len(calls) < len(names), partial
+    assert partial.stdout and json.loads(partial.stdout)["error"] == "pre_index_timeout", partial
+    fyrr(*commit)
+    assert not json.loads(fyrr("reader", "search", "obsolete").stdout)["hits"]
+    assert json.loads(fyrr("reader", "search", "survivor").stdout)["hits"]
+    counts = json.loads(fyrr("writer", "status", "--sources").stdout)["quarantine"]
+    assert counts["pre_index_skipped"] == len(calls) - 1, (counts, calls)
+    fyrr(*sync)
+    fyrr(*commit)
+    assert sorted(calls) == sorted(names), calls
+
+    # Roll back a partial policy change, with its pages still pending or published.
+    passthrough = False
+    rollback = work / "rollback"
+    rollback.mkdir()
+    for i in range(10):
+        (rollback / f"{i}.txt").write_text(f"rollbacktext {i}")
+    masking = batch_hook.replace('name = "notes"', 'name = "rollback"').replace(
+        str(notes), str(rollback)
+    )
+    config.write_text(masking)
+    fyrr("writer", "namespace", "create")
+    fyrr(*sync)
+    fyrr(*commit)
+    for publish in (False, True):
+        config.write_text(masking.replace('version = "one"', 'version = "two"'))
+        passthrough = True
+        calls.clear()
+        partial = fyrr(*sync, "--timeout", "8s", check=False)
+        assert partial.stdout and json.loads(partial.stdout)["error"] == "pre_index_timeout", partial
+        changed = sorted(calls)
+        assert 0 < len(changed) < 10
+        if publish:
+            fyrr(*commit)
+            assert json.loads(fyrr("reader", "search", "rollbacktext").stdout)["hits"]
+        config.write_text(masking)
+        passthrough = False
+        calls.clear()
+        for flags in ((), ("--full",)):
+            fyrr(*sync, *flags)
+            fyrr(*commit)
+            assert sorted(calls) == changed, (publish, changed, calls)
+            assert not json.loads(fyrr("reader", "search", "rollbacktext").stdout)["hits"]
+
+    # Deliver the first batch after the worker window, or leave less than
+    # the configured request timeout. Neither case is a service refusal.
+    settings["PYTHONPATH"] = str(ROOT / "crates/fyrr/tests/providers")
+    fixture = work / "changes.json"
+    template = hook.replace('type = "local-files"', 'type = "incremental-test"').replace(
+        f'scope.paths = ["{notes}"]', f'scope.fixture = "{fixture}"'
+    )
+    old = {"id": "a", "revision": "old", "texts": ["old"], "readers": ["usr:me"]}
+    new = dict(old, revision="new", texts=["late"])
+    gone = {"id": "b", "delete": True}
+    first = [old, dict(old, id="b")]
+    for namespace, delay in (("late", 9), ("short", 5.8)):
+        config.write_text(
+            template.replace('name = "notes"', f'name = "{namespace}"')
+            .replace('timeout = "1s"', 'timeout = "5s"')
+        )
+        fixture.write_text(json.dumps({"content_log": [first]}))
+        replacement = "previous"
+        fyrr("writer", "namespace", "create")
+        fyrr(*sync)
+        fyrr(*commit)
+        calls.clear()
+        replacement = "recovered"
+        gate = work / "gate-go"
+        gate.unlink(missing_ok=True)
+        fixture.write_text(json.dumps({
+            "content_log": [first, [new, gone]], "gate": "content", "gate_revisions": []
+        }))
+        threading.Timer(delay, gate.touch).start()
+        timed = fyrr(*sync, "--timeout", "10s", check=False)
+        assert timed.returncode and json.loads(timed.stdout)["error"] == "pre_index_timeout", timed
+        assert calls == ([] if namespace == "late" else ["late"]), calls
+        fyrr(*commit)
+        assert len(json.loads(fyrr("reader", "search", "previous").stdout)["hits"]) == 1
+        assert not json.loads(fyrr("writer", "status", "--sources").stdout)["quarantine"]
+        fyrr(*sync)
+        fyrr(*commit)
+        assert json.loads(fyrr("reader", "search", "recovered").stdout)["hits"]
+
+    # A hanging singleton gets the whole window. Its failure must not
+    # strand a deletion in the next batch or leave a lease behind.
+    config.write_text(
+        template.replace('name = "notes"', 'name = "singleton"')
+        .replace('timeout = "1s"', 'timeout = "30s"')
+    )
+    fixture.write_text(json.dumps({"content_log": [first]}))
+    replacement = "obsolete"
+    fyrr("writer", "namespace", "create")
+    fyrr(*sync)
+    fyrr(*commit)
+    calls.clear()
+    assert len(json.loads(fyrr("reader", "search", "obsolete").stdout)["hits"]) == 2
+    fixture.write_text(json.dumps({"content_log": [first, [dict(new, texts=["stall"])], [gone]]}))
+    timed = fyrr(*sync, "--timeout", "8s")
+    assert json.loads(timed.stdout)["stats"]["quarantine_entries"] == {"pre_index_failed": 1}
+    fyrr(*sync, "--timeout", "8s")
+    fyrr(*commit)
+    assert calls == ["stall"]
+    counts = json.loads(fyrr("writer", "status", "--sources").stdout)["quarantine"]
+    assert counts == {"pre_index_failed": 1}, counts
+    assert not json.loads(fyrr("reader", "search", "obsolete").stdout)["hits"]
+
+    # Removing a policy must invalidate it before even the first unmasked
+    # page. Restore it after a row limit stops the second page.
+    unordered = template.replace("incremental-test", "incremental-unordered")
+    captured = work / "content-cursor.json"
+    for publish in (False, True):
+        masked = unordered.replace('name = "notes"', f'name = "restore{int(publish)}"')
+        config.write_text(masked)
+        fixture.write_text(json.dumps({"content_log": [[old]]}))
+        replacement = "protected"
+        fyrr("writer", "namespace", "create")
+        fyrr(*sync)
+        fyrr(*commit)
+        updates = [[old], [dict(new, texts=["rawupdate"])], [dict(old, id="b")]]
+        fixture.write_text(json.dumps({"content_log": updates, "capture_cursors": True}))
+        config.write_text(masked.split("[sources.pre_index]")[0] + "row_error = 1\n")
+        partial = fyrr(*sync, check=False)
+        assert partial.returncode and json.loads(partial.stdout)["error"] == "source_row_limit", partial
+        assert json.loads(captured.read_text()) == "1"
+        if publish:
+            fyrr(*commit)
+            assert json.loads(fyrr("reader", "search", "rawupdate").stdout)["hits"]
+        config.write_text(masked)
+        calls.clear()
+        fyrr(*sync)
+        fyrr(*commit)
+        assert not json.loads(fyrr("reader", "search", "rawupdate").stdout)["hits"], publish
+        assert "rawupdate" in calls and json.loads(captured.read_text()) is None
+        assert len(json.loads(fyrr("reader", "search", "protected").stdout)["hits"]) == 2
+
+    # An interrupted full refresh of an unordered log must resume at the
+    # last confirmed batch, even when each revision replaces the same root.
+    progress = unordered.replace('name = "notes"', 'name = "progress"')
+    names = [f"rollbacktext{i}" for i in range(12)]
+    changes = [[dict(old, revision=name, texts=[name])] for name in names]
+    changes.append([{"id": "a", "delete": True}])
+    config.write_text(progress.split("[sources.pre_index]")[0])
+    fixture.write_text(json.dumps({"content_log": changes[:1]}))
+    fyrr("writer", "namespace", "create")
+    fyrr(*sync)
+    fyrr(*commit)
+    config.write_text(progress.replace('timeout = "1s"', 'timeout = "2s"'))
+    fixture.write_text(json.dumps({"content_log": changes, "capture_cursors": True}))
+    passthrough = True
+    calls.clear()
+    for attempt in range(5):
+        before = len(calls)
+        result = fyrr(*sync, "--timeout", "8s", check=False)
+        assert json.loads(captured.read_text()) == (str(before) if before else None), calls
+        assert before < len(calls) and calls == names[:len(calls)], calls
+        fyrr(*commit)
+        if not result.returncode:
+            break
+        assert json.loads(result.stdout)["error"] == "pre_index_timeout", result
+        assert json.loads(fyrr("reader", "search", calls[-1]).stdout)["hits"]
+    assert attempt and not result.returncode and calls == names, calls
+    assert not json.loads(fyrr("reader", "search", names[-1]).stdout)["hits"]
+    assert json.loads(fyrr("writer", "status", "--sources").stdout)["sources"]["notes"]["documents"] == 0
+    config.write_text(progress.split("[sources.pre_index]")[0])
+    fyrr(*sync)
+    assert json.loads(captured.read_text()) == str(len(changes))
+    cursor = json.loads((work / "index/namespaces/progress/cursors/notes-content.json").read_text())
+    assert cursor["schema_version"] == "2.0" and not any(k.startswith("pre_index") for k in cursor)
+
+    # A rejected pre-policy batch can point beyond an interrupted refresh.
+    # Both that rewind and an explicit --full must start the pass from scratch.
+    for rewind in (True, False):
+        name = "rewind" if rewind else "restart"
+        masked = unordered.replace('name = "notes"', f'name = "{name}"')
+        config.write_text(masked.split("[sources.pre_index]")[0])
+        batches = [[dict(old, id=f"d{i}", texts=["RAWSECRET99123"])] for i in range(10)]
+        fixture.write_text(json.dumps({"content_log": batches}))
+        fyrr("writer", "namespace", "create")
+        fyrr(*sync)
+        fyrr(*commit)
+        assert len(json.loads(fyrr("reader", "search", "RAWSECRET99123").stdout)["hits"]) == 10
+        if rewind:
+            batches.extend([[old], [dict(new, texts=["updated"])]])
+            fixture.write_text(json.dumps({"content_log": batches}))
+            fyrr(*sync)
+        fixture.write_text(json.dumps({"content_log": batches, "capture_cursors": True}))
+        config.write_text(masked.replace('timeout = "1s"', 'timeout = "2s"'))
+        partial = fyrr(*sync, "--timeout", "8s", check=False)
+        assert partial.returncode and json.loads(partial.stdout)["error"] == "pre_index_timeout", partial
+        root = work / "index/namespaces" / name
+        state = json.loads((root / "cursors/notes-content.json").read_text())
+        assert state["pre_index_in_progress"] and 0 < int(state["cursor"]) < 10, state
+        fyrr(*commit)
+        if rewind:
+            rejected = [json.loads(p.read_text()) for p in (root / "rejections").glob("*.json")]
+            assert any(
+                r["reason"] == "revision_conflict" and r["start_cursor"] == "11" for r in rejected
+            ), rejected
+            fyrr(*sync)
+        else:
+            fyrr(*sync, "--full")
+        fyrr(*commit)
+        hits = json.loads(fyrr("reader", "search", "RAWSECRET99123").stdout)["hits"]
+        assert not hits, (state["cursor"], len(hits))
+        protected = json.loads(fyrr("reader", "search", "protected").stdout)["hits"]
+        assert {f"d{i}" for i in range(10)} <= {hit["root_id"] for hit in protected}
+        assert json.loads(captured.read_text()) is None, captured.read_text()
+
+    del settings["PYTHONPATH"]
+
+    print("Pre-index HTTPS, skip, quarantine, revisions, stored bytes and rights passed")
 
     check_login()
     subprocess.run(

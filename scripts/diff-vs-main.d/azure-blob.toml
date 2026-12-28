@@ -1,0 +1,82 @@
+# Count container listings and blob downloads before and after replacing a reader token.
+storage = ["local"]
+
+[fixture]
+documents = 0
+publish = false
+env = { FYRR_AZURE_TOKEN = "synthetic" }
+
+[fixture.fake]
+script = "test_azure_blob.py"
+request_log = true
+source = """
+[writer.credentials]
+FYRR_AZURE_ALICE = "azure-alice"
+
+[[sources]]
+id = "docs"
+type = "azure-blob"
+permissions = "sync"
+[sources.intervals]
+permissions = "5m"
+members = "5m"
+[sources.settings]
+api_endpoint = "{endpoint}"
+access_token = { env = "FYRR_AZURE_TOKEN" }
+[[sources.settings.profiles]]
+user_id = "alice"
+access_token = { env = "FYRR_AZURE_ALICE" }
+[sources.scope]
+container = "team-docs"
+prefix = "tým/docs/"
+"""
+
+[[step]]
+name = "store the old personal token"
+env = { FYRR_AZURE_ALICE = "expired" }
+run = ["writer", "credential", "--name", "azure-alice", "--from-env", "FYRR_AZURE_ALICE"]
+want = 0
+
+[[step]]
+name = "read a blob"
+run = ["writer", "sync", "docs", "--kind", "content"]
+want = 0
+
+[[step]]
+name = "publish the blob"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "check access with the expired personal token"
+run = ["writer", "sync", "docs", "--kind", "permissions"]
+want = 0
+
+[[step]]
+name = "publish the check without Alice"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "replace the personal token"
+env = { FYRR_AZURE_ALICE = "alice" }
+run = ["writer", "credential", "--name", "azure-alice", "--from-env", "FYRR_AZURE_ALICE"]
+want = 0
+
+[[step]]
+name = "verify access to the blob"
+run = ["writer", "sync", "docs", "--kind", "content", "--kind", "permissions"]
+want = 0
+
+[[step]]
+name = "publish access"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "reconcile unchanged blobs"
+run = ["writer", "sync", "docs", "--kind", "reconcile"]
+want = 0

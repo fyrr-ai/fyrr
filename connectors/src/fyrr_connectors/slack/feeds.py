@@ -192,11 +192,13 @@ class Cursor:
     def decode(cls, text, scope, workspace=""):
         # What a channel's documents depend on beside the channel. Cursors were once
         # marked with the whole scope.
+        legacy = asdict(scope)
+        del legacy["include_attachments"]
         fingerprint, former = (
             hashlib.sha256(
                 json.dumps([part, WINDOW_GAP_SECONDS, workspace], sort_keys=True).encode()
             ).hexdigest()
-            for part in (scope.bots, asdict(scope))
+            for part in (scope.bots, legacy)
         )
         result = cls(fingerprint)
         if text is None:

@@ -1283,6 +1283,17 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "audit_log": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Append HTTP search and fetch audit lines to a private file or \"stdout\"."
+        },
+        "audit_queries": {
+          "type": "boolean",
+          "description": "Include search text in the dedicated audit stream."
+        },
         "public_read": {
           "type": "boolean",
           "description": "Allow anonymous queries only on the configured open API namespace."
@@ -1509,6 +1520,17 @@
             }
           ]
         },
+        "notes": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NotesConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Reserve this namespace for private notes over MCP on the writer listener."
+        },
         "metrics_listen": {
           "type": [
             "string",
@@ -1540,6 +1562,27 @@
         "operator_token"
       ],
       "description": "Optional writer administration; production uses a TLS-terminating proxy."
+    },
+    "NotesConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_bytes": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 1,
+          "maximum": 16384,
+          "default": 16384
+        },
+        "max_notes": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 100
+        }
+      },
+      "description": "Slots and UTF-8 bytes per private note."
     },
     "SourceConfig": {
       "type": "object",
@@ -1597,6 +1640,16 @@
           ],
           "format": "uint32",
           "minimum": 1
+        },
+        "pre_index": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PreIndex"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "scope": {
           "type": "object",
@@ -1662,6 +1715,40 @@
         }
       },
       "description": "When each of a source's syncs is due."
+    },
+    "PreIndex": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "endpoint": {
+          "type": "string",
+          "description": "Complete HTTPS URL, without credentials, query or fragment."
+        },
+        "version": {
+          "type": "string",
+          "description": "Change this when the service changes its rules."
+        },
+        "timeout": {
+          "$ref": "#/$defs/Duration",
+          "description": "Deadline per document, from 1 ms to 30 s."
+        },
+        "api_key": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "endpoint",
+        "version",
+        "timeout"
+      ],
+      "description": "Transform or refuse the text of one document before indexing."
     }
   },
   "x-fyrr-schema-version": "6.3"

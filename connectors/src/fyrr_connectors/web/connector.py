@@ -9,7 +9,7 @@ from functools import cached_property
 from io import StringIO
 
 from .._delegated import PublicSnapshot
-from .._html import _Article
+from .._html import _VisibleArticle
 from .._snapshot import MAX_KNOWN, Document
 from ..arrow import document_changes
 from ..connector import ContentBatch
@@ -17,38 +17,13 @@ from ..validate import MAX_CURSOR_BYTES
 from .config import Scope, Settings
 from .site import Site, blocked, check_type, encoded
 
-_VOID = {
-    "area",
-    "base",
-    "br",
-    "col",
-    "embed",
-    "hr",
-    "img",
-    "input",
-    "link",
-    "meta",
-    "param",
-    "source",
-    "track",
-    "wbr",
-}
-_HIDDEN_STYLE = re.compile(
-    r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))\b", re.I
-)
 
-
-class _Page(_Article):
+class _Page(_VisibleArticle):
     def __init__(self, skip_head):
         super().__init__()
         self.title = StringIO()
         self.skip_head = skip_head
         self.in_title = self.in_head = self.blocked = False
-
-    def handle_startendtag(self, tag, attrs):
-        # A slash on an HTML start tag cannot close a hidden subtree.
-        if tag != "svg":
-            self.handle_starttag(tag, attrs)
 
     def handle_starttag(self, tag, attrs):
         # The first occurrence of an HTML attribute wins.
@@ -62,19 +37,9 @@ class _Page(_Article):
             if fields.get("http-equiv", "").strip().lower() == "content-type":
                 check_type(content)
 
-        if self.hidden:
-            # Nested elements with the same tag must not end the outer suppression.
-            if tag == self.hidden[-1]:
-                self.hidden.append(tag)
-        elif tag not in _VOID and (
-            tag == "svg"
-            or "hidden" in fields
-            or "data-nosnippet" in fields
-            or fields.get("aria-hidden", "").strip().lower() == "true"
-            or _HIDDEN_STYLE.search(fields.get("style", ""))
-        ):
-            self.hidden.append(tag)
-        elif tag == "title":
+        if self._hide(tag, fields):
+            return
+        if tag == "title":
             self.in_title = True
         elif tag in ("head", "body"):
             self.in_head = self.skip_head and tag == "head"

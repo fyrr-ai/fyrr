@@ -10,8 +10,7 @@ use lance::table::format::IndexMetadata;
 pub(crate) struct PublishOptions<'a> {
     /// The envelopes it applies; the head names those it rejects.
     pub(crate) applied: &'a [&'a PreparedEnvelope],
-    pub(crate) documents: Option<&'a DocumentLayout>,
-    pub(crate) empty_metadata: Option<&'a EmptyMetadata>,
+    pub(crate) verified: Option<&'a crate::apply::Verified>,
     pub(crate) acl_changed: bool,
     /// Whether this lease already saw document withdrawals in the policy.
     pub(crate) has_hidden: Option<bool>,
@@ -110,8 +109,7 @@ pub(crate) async fn write_manifest(
 ) -> Result<(ContentManifest, Option<crate::sidecars::Pending>)> {
     let PublishOptions {
         applied,
-        documents,
-        empty_metadata,
+        verified,
         acl_changed,
         has_hidden,
         maintenance_completed,
@@ -248,29 +246,20 @@ pub(crate) async fn write_manifest(
     // A restore or copy takes its data from the selected version. Only a
     // normal write combines new observations with the previous guarantees.
     let prior = known.or(copied_from).or(previous_manifest);
-    let mut layout = prior.map(|m| m.document_layout().into_owned());
-    if let Some(changed) = documents {
-        if let Some(current) = &mut layout {
-            current.one_record_per_document &= changed.one_record_per_document;
-            current.uri_is_root &= changed.uri_is_root;
-            if current.single_source != changed.single_source {
-                current.single_source = None;
-            }
-        } else {
-            layout = Some(changed.clone());
-        }
-    }
-    let empty_metadata =
-        empty_metadata.or_else(|| prior.and_then(|m| m.stats.empty_metadata.as_ref()));
-    if let Some(proof) = empty_metadata {
-        // Never publish an unproven omission, even on a future API extension.
-        for &(column, name, _) in INDEXES {
-            if matches!(column, "author" | "project" | "updated_at" | "attributes")
-                && !proof.proves_empty(column)
-                && !indexes.iter().any(|index| index.name == name)
-            {
-                return Err(WriterError::IndexBuildFailed);
-            }
+    let (layout, empty_metadata) = match verified {
+        Some(rows) => (rows.documents.clone(), rows.empty_metadata.as_ref()),
+        None => (
+            prior.map(|m| m.document_layout().into_owned()),
+            prior.and_then(|m| m.stats.empty_metadata.as_ref()),
+        ),
+    };
+    // A missing proof never excuses a missing metadata index.
+    for &(column, name, _) in INDEXES {
+        if matches!(column, "author" | "project" | "updated_at" | "attributes")
+            && !empty_metadata.is_some_and(|proof| proof.proves_empty(column))
+            && !indexes.iter().any(|index| index.name == name)
+        {
+            return Err(WriterError::IndexBuildFailed);
         }
     }
     let stats = PublicationStats {

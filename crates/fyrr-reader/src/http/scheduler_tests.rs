@@ -29,6 +29,7 @@ async fn readiness_refuses_failed_scheduler_on_storage() {
     let url = format!("http://{}", listener.local_addr().unwrap());
     config.reader.http.as_mut().unwrap().public_url = format!("{url}/mcp");
     let state = Arc::new(HttpState {
+        audit: None,
         namespaces: Arc::new(Namespaces::new(
             process,
             budget,

@@ -1,15 +1,19 @@
 """Azure DevOps REST through installed provider discovery, HTTP and Arrow."""
 
+import json
+import sys
+from base64 import b64encode
 from dataclasses import asdict
 from itertools import product
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fake_http import JsonHandler, Serving
+from requests.adapters import HTTPAdapter
 from snapshot_cases import SMALL_GROUP, oversized
 
-from fyrr_connectors import runtime, testkit
-from fyrr_connectors.azure_devops.config import Scope
+from fyrr_connectors import _http, _snapshot_http, host, runtime, testkit
+from fyrr_connectors.azure_devops.config import Scope, Settings
 from fyrr_connectors.config import ConfigError
 
 BASE = {"organization": "fyrr", "project": "Ops team"}
@@ -33,18 +37,27 @@ FIELDS = {
     "System.State": "Open",
     "System.Description": "<p>Déjà &amp; 東京</p>",
 }
+ITEMS = {"count": 1, "value": [{"id": 42, "fields": FIELDS}]}
+
+
+def basic(pat):
+    return "Basic " + b64encode(f":{pat}".encode()).decode()
 
 
 @pytest.fixture
-def devops(monkeypatch):
-    monkeypatch.setenv("FYRR_AZURE_DEVOPS_PAT", "pat")
-    calls = []
+def parents():
     project = {"id": "22222222-2222-4222-8222-222222222222", "name": BASE["project"]}
-    parents = {
+    return {
         PROJECT: project,
         WIKI_API: {"id": ID, "projectId": project["id"]},
         REPO_API: {"id": ID, "project": project},
     }
+
+
+@pytest.fixture
+def devops(monkeypatch, parents):
+    monkeypatch.setenv("FYRR_AZURE_DEVOPS_PAT", "pat")
+    calls = []
 
     class Handler(JsonHandler):
         def do_GET(self):
@@ -84,12 +97,213 @@ def devops(monkeypatch):
         yield run, calls, server.endpoint, parents
 
 
+@pytest.fixture
+def entra(monkeypatch, parents, caplog, capsys):
+    caplog.set_level("DEBUG")
+    secret = "marker-app+&="
+    client = "22222222-2222-4222-8222-222222222222"
+    monkeypatch.setenv("SECRET", secret)
+    monkeypatch.setenv("ALICE", "marker-alice")
+    monkeypatch.setenv("BOB", "marker-bob")
+    app = dict(tenant_id=ID, client_id=client, client_secret={"env": "SECRET"})
+    profiles = [
+        {"user_id": user, "personal_access_token": {"env": user.upper()}}
+        for user in ("alice", "bob")
+    ]
+    source = dict(
+        provider="azure-devops",
+        source_id="ops",
+        permissions="sync",
+        settings=dict(app=app, profiles=profiles),
+        scope=BASE | WORK,
+        limits=asdict(testkit.DEFAULT_LIMITS),
+    )
+    now = 0
+    issued, calls, replies, logins = [], [], [], []
+    send = HTTPAdapter.send
+    reply = None
+
+    class Handler(JsonHandler):
+        def do_POST(self):
+            self.read_body()
+            self.send_json(*reply)
+
+        def do_GET(self):
+            self.send_json(*reply)
+
+    def route(adapter, request, **kwargs):
+        nonlocal now, reply
+        auth = request.headers.get("Authorization")
+        assert "Cookie" not in request.headers
+        headers = {"Location": "https://other.example/leak", "Retry-After": "0"}
+        if request.url == f"https://login.microsoftonline.com/{ID}/oauth2/v2.0/token":
+            assert request.method == "POST" and auth is None
+            assert request.headers["Content-Type"] == "application/x-www-form-urlencoded"
+            assert parse_qs(request.body) == {
+                "grant_type": ["client_credentials"],
+                "client_id": [client],
+                "client_secret": [secret],
+                "scope": ["499b84ac-1321-427f-aa17-267ca6975798/.default"],
+            }
+            headers["Set-Cookie"] = "id=login; Path=/"
+            if logins:
+                status, body = logins.pop(0)
+            else:
+                token = f"marker-issued-{len(issued)}"
+                issued.append("Bearer " + token)
+                status, body = 200, {"access_token": token, "expires_in": 100}
+        else:
+            assert request.method == "GET" and request.url.startswith("https://dev.azure.com/")
+            assert request.headers["Accept"] == "application/json"
+            path = urlsplit(request.url).path
+            calls.append((path, auth))
+            headers["Set-Cookie"] = "id=api; Path=/"
+            if path in parents:
+                status, body = 200, parents[path]
+                if path == PROJECT:
+                    now += 95
+            else:
+                status, body = replies.pop(0)
+        # Keep the original URL for requests' cookie jar. Only the socket goes to loopback.
+        reply = status, body, headers
+        local = request.copy()
+        local.url = server.endpoint
+        return send(adapter, local, **(kwargs | {"proxies": {}}))
+
+    monkeypatch.setattr(HTTPAdapter, "send", route)
+    monkeypatch.setattr(_snapshot_http, "monotonic", lambda: now)
+    monkeypatch.setattr(_http.time, "sleep", lambda wait: None)
+    monkeypatch.setattr("requests.sessions.get_netrc_auth", lambda url: ("user", "password"))
+    with Serving(Handler) as server:
+        yield source, issued, calls, replies, logins
+    output = str([record.getMessage() for record in caplog.get_records("call")]) + "".join(
+        capsys.readouterr()
+    )
+    assert "marker-" not in output
+    assert basic("marker-alice") not in output and basic("marker-bob") not in output
+
+
+def test_app_renewal(entra):
+    source, issued, calls, replies, _ = entra
+    for scope, path, body in (
+        (WIKI, f"{WIKI_API}/pages", {"path": "/Přehled", "content": "文"}),
+        (GIT, f"{REPO_API}/items", FILE),
+        (WORK, f"{API}/wit/workitems", ITEMS),
+    ):
+        source["scope"] = BASE | scope
+        for status in (200, 401):
+            calls.clear()
+            issued.clear()
+            replies[:] = [(401, {"error": "marker-refused"}), (status, body)]
+            scan = runtime.open_connector(source)
+            if status == 401:
+                with pytest.raises(ValueError) as failure:
+                    list(scan.content(None))
+                assert host._failure(failure.value)["cause"] == "credential_refused"
+            else:
+                [batch] = scan.content(None)
+                [row] = batch.changes.to_pylist()
+                assert "marker-" not in str((row, batch.cursor))
+            assert len(issued) == (3 if scope == WIKI else 2)
+            if scope == WIKI:
+                assert calls[:2] == [(PROJECT, issued[0]), (WIKI_API, issued[1])]
+            if scope == GIT:
+                assert calls[0] == (REPO_API, issued[0])
+            assert calls[-2:] == [(path, issued[-2]), (path, issued[-1])]
+            assert not replies
+
+
+def test_app_profiles(entra, monkeypatch):
+    source, issued, calls, replies, _ = entra
+    work = f"{API}/wit/workitems"
+    replies.append((200, ITEMS))
+    [row] = next(runtime.open_connector(source).content(None)).changes.to_pylist()
+    known = {row["root_id"]: row["source_revision"]}
+    entries = iter([list(known.items())])
+    calls.clear()
+    replies[:] = [(200, ITEMS), (401, {}), (200, ITEMS)] * 2
+    scan = runtime.open_connector(
+        source, revision_view=(lambda roots: known, lambda: next(entries, []))
+    )
+    [grant] = next(scan.permissions(None)).documents
+    assert grant.readers == ("usr:profile:ops:bob",)
+    expected = [issued[-1], basic("marker-alice"), basic("marker-bob")]
+    assert calls == [(work, auth) for auth in expected] * 2
+    with monkeypatch.context() as patch:
+        patch.setenv("ALICE", "marker-app+&=")
+        with pytest.raises(ConfigError, match="dedicated token"):
+            next(runtime.open_connector(source).permissions(None))
+        patch.setitem(source["settings"]["profiles"][0]["personal_access_token"], "env", "SECRET")
+        with pytest.raises(ConfigError, match="dedicated token"):
+            runtime.open_connector(source)
+
+
+def test_app_failures(entra, subtests):
+    source, _, calls, replies, logins = entra
+    for login, api, count, cause in [
+        (307, 200, 0, "other"),
+        (400, 200, 0, "credential_refused"),
+        (401, 200, 0, "credential_refused"),
+        (403, 200, 0, "permission_missing"),
+        (429, 200, 0, "rate_limited"),
+        (500, 200, 0, "other"),
+        (503, 200, 0, "other"),
+        (200, 307, 1, "other"),
+        (200, 403, 1, "permission_missing"),
+        (200, 429, 6, "rate_limited"),
+        (200, 500, 6, "other"),
+        (200, 503, 6, "other"),
+    ]:
+        calls.clear()
+        if login != 200:
+            logins.append((login, {"error": "marker-login"}))
+        replies[:] = [(api, {"error": "marker-api"})] * count
+        with pytest.raises((_http.ApiError, ValueError)) as failure:
+            list(runtime.open_connector(source).content(None))
+        assert not logins and not replies
+        report = host._failure(failure.value)
+        assert len(calls) == count and report["cause"] == cause
+        assert (report["code"] == "azure_devops_token_refused") == (login in (400, 401))
+        assert "marker-" not in str((failure.value, report))
+    valid = {"access_token": "marker-issued", "expires_in": 100}
+    logins.append((200, valid | {"token_type": "bEaReR"}))
+    replies.append((200, ITEMS))
+    [batch] = runtime.open_connector(source).content(None)
+    assert batch.changes.num_rows == 1 and calls[-1][1] == "Bearer marker-issued"
+    calls.clear()
+    for body in (
+        b"marker-invalid",
+        b" " * (64 << 10) + json.dumps(valid).encode(),
+        [],
+        {"access_token": "marker-issued"},
+        {"expires_in": 100},
+        valid | {"error": "marker-error"},
+        valid | {"access_token": "bad token"},
+        *(valid | {"token_type": kind} for kind in ("Basic", "", None, 1, ["Bearer"])),
+        b'{"access_token":"","access_token":"synthetic","expires_in":100,"token_type":"Bearer"}',
+        b'{"access_token":"synthetic","expires_in":100,"extra":{"a":1,"a":2}}',
+        *(valid | {"expires_in": n} for n in (False, True, 0, -1, 2**31, "1", 1.5)),
+    ):
+        with subtests.test():
+            logins.append((200, body))
+            replies[:] = [(200, ITEMS)]
+            with pytest.raises(ValueError, match=r"^azure_devops_token_invalid$") as failure:
+                list(runtime.open_connector(source).content(None))
+            assert "marker-" not in str((failure.value, host._failure(failure.value)))
+    assert not calls
+    app = source["settings"]["app"]
+    for settings in ({}, {"app": app, "personal_access_token": {"env": "ALICE"}}):
+        with pytest.raises(ConfigError, match="exactly one"):
+            Settings.parse(settings)
+    with pytest.raises(ConfigError, match="api_endpoint"):
+        Settings.parse({"app": app, "api_endpoint": "https://dev.azure.com.other.test"})
+
+
 def test_project_documents(devops):
     run, calls, origin, _ = devops
     (wiki,) = run(WIKI, {"path": "/Přehled", "content": "文"})["changes"]
     (file,) = run(GIT, FILE)["changes"]
-    items = {"count": 1, "value": [{"id": 42, "fields": FIELDS}]}
-    (work,) = run(WORK, items)["changes"]
+    (work,) = run(WORK, ITEMS)["changes"]
     base = "/fyrr/Ops%20team"
     common = {"api-version": ["7.1"], "includeContent": ["true"]}
     version = {"api-version": ["7.1"]}
@@ -122,7 +336,7 @@ def test_project_documents(devops):
     for row in (wiki, file, work):
         assert row["metadata"]["project"] == "Ops team"
         assert row["readers"] == ["grp:ops"]
-    listing = run(WORK, items, "reconcile")
+    listing = run(WORK, ITEMS, "reconcile")
     assert listing["complete"] and listing["root_ids"] == ["azure-devops:fyrr:work-item:42"]
 
 
@@ -360,3 +574,29 @@ def test_profile_bindings(delegated, monkeypatch):
         with pytest.raises(ConfigError, match="dedicated token"):
             next(scan({}).permissions(None))
     assert not calls
+
+
+if __name__ == "__main__":
+    calls = []
+
+    class Handler(JsonHandler):
+        def do_POST(self):
+            if self.path == "/fake/request_log":
+                result = {"total": len(calls), "personal": calls.count(basic("alice"))}
+                calls.clear()
+                return self.send_json(200, {"result": result})
+            self.send_json(404, {})
+
+        def do_GET(self):
+            auth = self.headers.get("Authorization")
+            calls.append(auth)
+            if urlsplit(self.path).path != f"{API}/wit/workitems":
+                return self.send_json(404, {})
+            if auth in (basic("synthetic"), basic("alice")):
+                return self.send_json(200, ITEMS)
+            status = {basic("denied-marker"): 403, basic("limited-marker"): 429}
+            self.send_json(status.get(auth, 401), {"error": "response-marker"})
+
+    with Serving(Handler) as server:
+        print(json.dumps({"endpoint": server.endpoint}), flush=True)
+        sys.stdin.read()

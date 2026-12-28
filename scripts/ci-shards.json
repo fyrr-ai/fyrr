@@ -240,6 +240,10 @@
       "shard": 1,
       "seconds": 9.6
     },
+    "full:fyrr:test:integration/dense_path::write_api::documents::private_notes_on_the_writer": {
+      "shard": 3,
+      "seconds": 10.0
+    },
     "full:fyrr:test:integration/dense_path::write_api::filters_and_conditions::identity_write_api_applies_a_change_only_when_its_condition_holds_on_storage": {
       "shard": 2,
       "seconds": 9.2

@@ -51,6 +51,18 @@ host = "commit"
 run = ["writer", "commit"]
 want = 0
 
+[[step]]
+name = "withdraw a reader whose session expires on page two"
+env = { FYRR_S3_READER = "expired-marker-s3-key" }
+run = ["writer", "sync", "bucket", "--kind", "permissions"]
+want = 0
+
+[[step]]
+name = "publish the withdrawal"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
 [[expect]]
 match = '^check the indexed object for each profile \| (request GET ok cursors/bucket-content\.json: 2 -> 3|requests by kind GET cursors: 4 -> 5|(request GET ok|requests by kind GET) head\.json: 16 -> 15)$'
 why = "File permissions read the content cursor and need no container grant lookup."

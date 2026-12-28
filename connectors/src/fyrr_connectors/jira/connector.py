@@ -3,12 +3,14 @@
 import hashlib
 import json
 import threading
-from collections import Counter
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from functools import partial, wraps
+from itertools import chain
 
-from .._http import MAX_ENTRIES, time
+from .._files import require_documents
+from .._http import MAX_ENTRIES, MAX_RESPONSE, time
 from ..arrow import Delete, Metadata, Section, Upsert, document_changes
 from ..connector import (
     Connector,
@@ -88,6 +90,13 @@ class Jira(Connector[Settings, Scope]):
 
     def _open(self, cursor=None, content=False, *, defer_projects=False):
         self.settings, self.scope = self.context.settings, self.context.scope
+        self.read_files = self.scope.include_attachments
+        if self.read_files:
+            require_documents()
+        self.attached: dict[int, set[str]] = defaultdict(set)
+        self.file_skips: dict[str, str] = {}
+        self.proven: dict[int, dict[str, str]] = {}
+        self.file_limit = min(MAX_RESPONSE, self.context.limits.document_max_bytes)
         key = hashlib.sha256(
             (
                 fingerprint(self.settings, self.scope)
@@ -121,6 +130,8 @@ class Jira(Connector[Settings, Scope]):
             identity = self._id(key)
             if identity is not None:
                 self.ids[identity] = value
+            elif key.startswith(f"jira:{self.identity.cloud}:attachment:"):
+                self.attached[number(key.split(":")[3])].add(key)
         if defer_projects:
             return
         # A project lost later must not stop the others. Until a content sync has read
@@ -269,7 +280,7 @@ class Jira(Connector[Settings, Scope]):
 
         items = list(hints.items())
         for offset in range(0, len(items), READ_IDS):
-            for identity, hint, issue, comments in self.pool.map(
+            for identity, hint, issue, comments, files in self.pool.map(
                 read, items[offset : offset + READ_IDS]
             ):
                 # Rotation and policy reads can predate the search window. A missing
@@ -284,7 +295,7 @@ class Jira(Connector[Settings, Scope]):
                     observed[identity] = current["fields"]["updated"]
                 else:
                     observed.pop(identity, None)
-                yield identity, issue, comments
+                yield identity, issue, comments, files
 
     def _change(self, issue, comments):
         identity = number(issue["id"])
@@ -384,6 +395,44 @@ class Jira(Connector[Settings, Scope]):
             )
         return encoded
 
+    def _without_text(self):
+        return sum(reason == "without_text" for reason in self.file_skips.values())
+
+    def _file_changes(self, readings):
+        readers = self.context.readers if self.context.permissions == "fixed" else ()
+        limits = self.context.limits
+        for identity, (_, _, files) in readings.items():
+            previous = self.attached.get(identity, set())
+            current = set()
+            for root, file in files.items():
+                self.file_skips.pop(root, None)
+                if file.size is None:
+                    self.file_skips[root] = "unsupported_type"
+                    continue
+                if file.size > self.file_limit:
+                    self.file_skips[root] = "too_large"
+                    continue
+                # Jira's permission feed sees published issues only. Both
+                # feeds can identify an immutable upload before its first commit.
+                revision = file.stamp(readers, limits)
+                if not self.context.full and self.known.get(root) == revision:
+                    current.add(root)
+                    continue
+                change = file.render(readers, limits)
+                if change is None:
+                    self.file_skips[root] = "without_text"
+                    continue
+                current.add(root)
+                if change.sections[0].text != "\0":
+                    change = replace(change, source_revision=revision)
+                if self.context.permissions == "sync":
+                    change = replace(change, permission_revision="fyrr:require-proof:v1")
+                yield ContentBatcher.encode(change)
+            for root in sorted(previous - current):
+                yield ContentBatcher.encode(Delete(root_id=root, source_revision="out_of_scope"))
+            if current or previous:
+                self.attached[identity] = current
+
     @_pooled
     def content(self, cursor):
         self._open(cursor, content=True)
@@ -393,7 +442,8 @@ class Jira(Connector[Settings, Scope]):
         # An unfinished pass goes on behind the last issue it handed over.
         began, reached = (state.start, state.position) if state.position else (upper, 0)
         full = began if not state.full or began - state.full >= RESCAN else 0
-        lower = 0 if full else state.updated
+        # Jira does not promise a new issue timestamp for every file change.
+        lower = 0 if full or self.read_files else state.updated
         found = issues.candidates(self, lower, upper)
         if full and not reached:
             state.projects.clear()
@@ -412,6 +462,7 @@ class Jira(Connector[Settings, Scope]):
         turned = state.step or began - 900
         rotated = rotation(self.ids, state.marker, upper - turned)
         rechecked = [identity for identity in rotated if identity not in found]
+        rechecked.extend(sorted(self.attached.keys() - found.keys() - set(rechecked)))
         parts = [sorted(candidates) + rechecked]
         # Permissions fail on a restricted comment that went silently after an earlier run
         # read its issue. What a stopped run leaves of these is the rotation's.
@@ -431,10 +482,10 @@ class Jira(Connector[Settings, Scope]):
                 hints = {identity: candidates.get(identity) for identity in chunk}
                 readings = {}
                 for _ in range(3):
-                    for identity, issue, comments in self._readings(
+                    for identity, issue, comments, files in self._readings(
                         hints, lower, observed, expected
                     ):
-                        readings[identity] = (issue, comments)
+                        readings[identity] = (issue, comments, files)
                     catchup = issues.candidates(
                         self,
                         lower,
@@ -457,7 +508,7 @@ class Jira(Connector[Settings, Scope]):
                     else ContentBatcher.encode(
                         Delete(root_id=self._root(identity), source_revision="out_of_scope")
                     )
-                    for identity, (issue, comments) in readings.items()
+                    for identity, (issue, comments, _) in readings.items()
                     if issue
                     or self._root(identity) in self.known
                     or not (
@@ -465,14 +516,14 @@ class Jira(Connector[Settings, Scope]):
                         and _binding(candidates[identity])[0] in self.skipped
                     )
                 ]
-                for encoded in changes:
+                for encoded in chain(changes, self._file_changes(readings)):
                     change = encoded.change
                     if (
                         isinstance(change, Upsert)
                         and self.known.get(change.root_id) == change.source_revision
                     ):
                         continue
-                    if not batcher.fits(encoded):
+                    if batcher.full or not batcher.fits(encoded):
                         self._confirm()
                         yield ContentBatch(changes=batcher.take()[1], cursor=durable)
                     batcher.add(encoded)
@@ -481,6 +532,8 @@ class Jira(Connector[Settings, Scope]):
                         self.known.pop(change.root_id, None)
                     elif change.sections[0].text != "\0":
                         self.known[change.root_id] = change.source_revision.replace("!", ":", 1)
+                        if self.read_files and len(self.known) > MAX_ENTRIES:
+                            raise ValueError("jira_revision_view_limit")
                 due = False
                 # What changes meanwhile is left to the next pass, with a place of its own.
                 if not sweep:
@@ -492,7 +545,7 @@ class Jira(Connector[Settings, Scope]):
                         due = due or (len(parts) > 1 and chunk[-1] == last)
                         state.updated, state.start, state.position = began, 0, 0
                         state.full = full or state.full
-                    if chunk[-1] in rechecked:
+                    if chunk[-1] in rechecked and chunk[-1] in rotated:
                         turn = rotated.index(chunk[-1]) + 1
                         state.marker = chunk[-1]
                         state.step = turned + (upper - turned) * turn // len(rotated)
@@ -524,6 +577,10 @@ class Jira(Connector[Settings, Scope]):
                 if project not in self.schemes and project not in self.gone:
                     self._project(project, known=project in self.bound, browse=True)
         end = state.encode(self._skipped())
+        # A catch-up sweep may see a file twice.
+        counts = Counter(self.file_skips.values())
+        self._too_large = counts["too_large"]
+        self._unsupported_type = counts["unsupported_type"]
         if end != sent:
             yield ContentBatch(changes=document_changes([]), cursor=end)
 
@@ -591,6 +648,19 @@ class Jira(Connector[Settings, Scope]):
             before = {i: (hints[i], b) for i, b in bindings.items() if i in hints} if held else {}
         else:
             raise ValueError("jira_listing_did_not_converge")
+        if self.read_files:
+            for identity, (project, _) in bindings.items():
+                if self._root(identity) not in roots:
+                    continue
+                issue, _, files = issues.canonical(self, identity, project)
+                if not issue or _binding(issue) != bindings[identity]:
+                    raise ValueError("jira_listing_membership_unproven")
+                roots.update(
+                    root
+                    for root, file in files.items()
+                    if file.size is not None and file.size <= self.file_limit
+                )
+            self._confirm()
         self.in_scope.update(self.projects)
         self.in_scope.update(self.skipped)
         skipped = self._skipped()
@@ -663,6 +733,7 @@ class Jira(Connector[Settings, Scope]):
 
     def _access(self, cursor, members=False):
         self._open(cursor)
+        self.read_files = self.scope.include_attachments and not members
         graph = self._graph()
         descriptors = {
             identity: IssueBinding.from_revision(revision)
@@ -674,7 +745,7 @@ class Jira(Connector[Settings, Scope]):
         upper = self.client.now
         full = not self.state.full or upper - self.state.full >= RESCAN
         since = self.state.updated
-        lower = 0 if full else since
+        lower = 0 if full or self.read_files else since
         if full:
             self.state.projects.clear()
             self.state.counts.clear()
@@ -692,6 +763,9 @@ class Jira(Connector[Settings, Scope]):
             for identity, hint in found.items()
             if due(identity, hint) or _binding(hint)[0] not in projects
         }
+        if not members:
+            for identity in self.attached:
+                candidates.setdefault(identity, None)
         if self.state.refresh_moves and not full:
             # More moves than the cursor could hold. Rebind the published
             # issues once, independently of the search window.
@@ -843,11 +917,22 @@ class Jira(Connector[Settings, Scope]):
         expected: set[int] = set()
         documents = {}
         for _ in range(3):
-            for identity, issue, comments in self._readings(candidates, lower, observed, expected):
+            for identity, issue, comments, files in self._readings(
+                candidates, lower, observed, expected
+            ):
                 self.state.moves.pop(identity, None)
                 if issue:
                     if self._restrictions_changed(identity, comments):
+                        if self.read_files:
+                            documents[identity] = self._revoked(identity)
+                            continue
                         raise ValueError("jira_published_visibility_stale")
+                    if files or identity in self.proven:
+                        self.proven[identity] = {
+                            root: file.stamp((), self.context.limits)
+                            for root, file in files.items()
+                            if file.size is not None and file.size <= self.file_limit
+                        }
                     targets, dynamic, _groups = self._content_binding(issue, comments)
                     project = number(issue["fields"]["project"]["id"])
                     # Content may still name the previous project when permissions
@@ -914,6 +999,16 @@ class Jira(Connector[Settings, Scope]):
         if self.context.permissions == "fixed":
             return
         documents, grants, _, _ = self._access(cursor)
+        files = []
+        for parent in documents:
+            identity = self._id(parent.root_id)
+            proven = self.proven.get(identity, {})
+            for root in sorted(self.attached.get(identity, set()) | proven.keys()):
+                if root in proven and (parent.readers or parent.containers):
+                    proof = f"fyrr:proof:v1:{proven[root]}:{parent.permission_revision}"
+                    files.append(replace(parent, root_id=root, permission_revision=proof))
+                else:
+                    files.append(replace(self._revoked(identity), root_id=root))
         safe, end = cursor or Cursor(self.state.scope).encode(), self.end
 
         def part(entries, number, last):
@@ -927,7 +1022,9 @@ class Jira(Connector[Settings, Scope]):
         # negotiated header size, all cut before the first part is handed off.
         try:
             batches = list(
-                self.split_batches(SyncKind.PERMISSIONS, cursor, [*documents, *grants], part)
+                self.split_batches(
+                    SyncKind.PERMISSIONS, cursor, [*documents, *files, *grants], part
+                )
             )
         except ContractViolation as error:
             raise ValueError("jira_snapshot_envelope_limit") from error

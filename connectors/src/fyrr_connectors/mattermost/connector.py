@@ -1,6 +1,5 @@
 """Public channel history. A since response cannot prove a post is gone."""
 
-import json
 import re
 from collections import defaultdict
 from collections.abc import Iterator
@@ -11,7 +10,6 @@ from .._snapshot import MAX_KNOWN, Document, Snapshot
 from .._snapshot_http import client
 from ..arrow import Delete
 from ..connector import ContentBatch, ContentBatcher, ListingBatch
-from ..discord.connector import _reject_constant, _unique_keys
 from ..slack.feeds import WINDOW_GAP_SECONDS
 from ..slack.windows import UNIT
 from ..validate import MAX_URI_BYTES
@@ -39,12 +37,7 @@ def _get(api, path, *, params=None, deletion=False, _retry):
             raise error
         limit = 64 << 10 if deletion else _http.MAX_RESPONSE
         raw = _http.read_body(response, limit, ValueError("response_limit"))
-        try:
-            return json.loads(
-                raw.decode(), object_pairs_hook=_unique_keys, parse_constant=_reject_constant
-            )
-        except (ValueError, RecursionError):
-            raise error from None
+        return _http.strict_json(raw, error)
 
 
 def _channel(api, channel_id):

@@ -4,6 +4,9 @@ use super::*;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocumentState {
     pub revision: Option<String>,
+    /// Text policy used for this revision, also kept for skipped documents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_index: Option<String>,
     pub revision_order: Option<i64>,
     pub deleted: bool,
     /// Content physically absent while revision and current permission state remain authoritative.
@@ -34,6 +37,7 @@ impl DocumentState {
     /// states readers would define again.
     pub(crate) fn delete(&mut self, delete_sequence: Option<u64>, sequence: u64) {
         self.deleted = true;
+        self.pre_index = None;
         self.content_purged = false;
         self.delete_sequence = delete_sequence;
         self.publication_sequence = sequence;

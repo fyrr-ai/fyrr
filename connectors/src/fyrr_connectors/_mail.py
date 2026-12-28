@@ -12,6 +12,7 @@ from email.message import Message
 from email.utils import parsedate_to_datetime, unquote
 
 from ._html import text
+from .validate import MAX_CURSOR_BYTES
 
 # Plain text is ready to use. HTML may never be needed, even in a nested alternative.
 Body = str | Callable[[], str | Exception]
@@ -233,3 +234,33 @@ def content(body: Body, message: Message) -> str:
         return [person for piece in _split(raw) if (person := mailbox(piece))]
 
     return render(value, read)
+
+
+def full_cursor(stamp: str, pending: dict[str, str]) -> str:
+    # IDs are ASCII and contain neither delimiter. On overflow, replay just
+    # the remaining range rather than losing a mailbox or truncating an ID.
+    prefix = stamp + ":pending:"
+    entries = [f"{uid}:{pending[uid]}" for uid in sorted(pending)]
+    size = len(prefix) + sum(map(len, entries)) + len(entries) - 1
+    boundary = ""
+    while size + len(boundary) > MAX_CURSOR_BYTES:
+        entry = entries.pop()
+        size -= len(entry) + 1
+        boundary = ",*" + entry.partition(":")[0]
+    return prefix + ",".join(entries) + boundary
+
+
+def unfinished(
+    cursor: str, stamp: str, accounts: dict[str, str], pattern: str = r"[a-zA-Z0-9_-]{0,512}"
+) -> dict[str, str]:
+    prefix = stamp + ":pending:"
+    pending: dict[str, str] = {}
+    if cursor.startswith(prefix):
+        for entry in cursor[len(prefix) :].split(","):
+            if entry.startswith("*"):
+                pending.update((uid, "") for uid in accounts if uid >= entry[1:])
+                break
+            uid, sep, after = entry.partition(":")
+            if uid in accounts and sep and re.fullmatch(pattern, after):
+                pending[uid] = after
+    return pending

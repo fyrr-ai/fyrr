@@ -253,7 +253,7 @@ async fn look_in(
             read
         }
     };
-    if manifest.settings.namespace.write_api.is_none() {
+    if manifest.settings.namespace.write_api.is_none() || manifest.has_connector_sources() {
         return Ok(Look::NotDue);
     }
     // `manifest.settings` records only already-built `attribute_indexes`, while
@@ -268,6 +268,7 @@ async fn look_in(
             }
             if crate::lease::rewritten::<PolicyArtifact>(policy.schema_version).is_err()
                 || policy.settings.namespace.write_api.is_none()
+                || policy.has_connector_grants()
             {
                 return Ok(Look::NotDue);
             }

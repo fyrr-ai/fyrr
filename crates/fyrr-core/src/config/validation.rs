@@ -231,6 +231,16 @@ fn identity_urls_and_http(config: &Config, error: &mut impl FnMut(&str, String))
         }
     }
     if let Some(http) = &config.reader.http {
+        if http
+            .audit_log
+            .as_ref()
+            .is_some_and(|p| p.trim().is_empty() || p.contains('\0'))
+        {
+            error(
+                "reader.http.audit_log",
+                "requires a file path or stdout".into(),
+            );
+        }
         if secure_url(&http.public_url).is_none_or(|url| url.path() != "/mcp") {
             error(
                 "reader.http.public_url",
@@ -753,6 +763,25 @@ fn metrics(config: &Config, error: &mut impl FnMut(&str, String)) {
 
 fn administration(config: &Config, error: &mut impl FnMut(&str, String)) {
     let writer = &config.writer;
+    if let Some(notes) = &writer.serve.notes {
+        if writer.serve.admin.is_none()
+            || !writer.serve.committer
+            || config
+                .namespace
+                .settings
+                .write_api
+                .as_ref()
+                .is_none_or(|api| api.open || api.text_attribute != "text")
+        {
+            error("writer.serve.notes", "requires writer.serve.admin, a committer and a private namespace.write_api with text_attribute = 'text'".into());
+        }
+        if !(1..=16_384).contains(&notes.max_bytes) || notes.max_notes == 0 {
+            error(
+                "writer.serve.notes",
+                "max_bytes must be 1..16384 and max_notes must be positive".into(),
+            );
+        }
+    }
     if let Some(admin) = &writer.serve.admin {
         match admin.listen.parse::<std::net::SocketAddr>() {
             Ok(address) if address.ip().is_loopback() || admin.tls_terminated => {}
@@ -875,6 +904,27 @@ fn sources(config: &Config, error: &mut impl FnMut(&str, String)) {
         let at = |field: &str| format!("sources[{index}].{field}");
         if !ids.insert(source.id.as_str()) {
             error(&at("id"), "duplicate source ID".into());
+        }
+        if let Some(step) = &source.pre_index {
+            if step.endpoint.len() as u64 > URL_MAX_BYTES
+                || http_endpoint(&step.endpoint).is_none_or(|url| url.scheme() != "https")
+            {
+                error(
+                    &at("pre_index.endpoint"),
+                    "requires HTTPS without credentials, query or fragment".into(),
+                );
+            }
+            if step.version.trim().is_empty() || step.version.len() > 256 {
+                error(&at("pre_index.version"), "must contain 1–256 bytes".into());
+            }
+            if !(std::time::Duration::from_millis(1)..=std::time::Duration::from_secs(30))
+                .contains(&step.timeout.as_duration())
+            {
+                error(
+                    &at("pre_index.timeout"),
+                    "must be between 1ms and 30s".into(),
+                );
+            }
         }
         let intervals = &source.intervals;
         match source.permissions {

@@ -46,7 +46,7 @@ use crate::version::{Contract, ContractError, SchemaVersion, check_compatible};
 /// The connector contract version written by this build.
 pub const CONNECTOR_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(1, 4);
 /// The version of the cursor state, which only the writer reads and writes.
-pub const CURSOR_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(2, 0);
+pub const CURSOR_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(2, 1);
 
 /// Arrow schema metadata key naming the contract part.
 pub(crate) const ARROW_CONTRACT_KEY: &str = "fyrr.contract";
@@ -364,11 +364,23 @@ pub struct CursorState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     pub last_complete_listing: Option<DateTime<Utc>>,
+    /// Settings of the last complete pre-index pass, for content cursors only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_index: Option<String>,
+    /// Settings of the pre-index pass resuming from this content cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_index_in_progress: Option<String>,
     /// Like last_complete_listing, a monitoring hint outside the cursor contract.
     /// Blank files in the last completed content read, when nonzero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     pub without_text: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub too_large: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub unsupported_type: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<crate::publication::Lease>,
     /// The newest envelope this cursor confirmed. Only the envelopes that
@@ -582,6 +594,15 @@ impl Contract for CursorState {
     fn validate(&self) -> Result<(), String> {
         check_id("namespace", &self.namespace)?;
         check_id("source_id", &self.source_id)?;
+        if let Some(step) = &self.pre_index {
+            crate::limits::check_digest("pre_index", step)?;
+        }
+        if let Some(step) = &self.pre_index_in_progress {
+            crate::limits::check_digest("pre_index_in_progress", step)?;
+            if self.pre_index.is_some() {
+                return Err("a pre-index pass cannot be both complete and in progress".into());
+            }
+        }
         if let Some(cursor) = &self.cursor {
             check_cursor("cursor", cursor)?;
         }

@@ -1,5 +1,7 @@
 """Knowledge and incident table scans through provider discovery, HTTP and Arrow."""
 
+import json
+import sys
 from dataclasses import asdict
 from datetime import UTC, datetime
 from itertools import product
@@ -7,11 +9,12 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fake_http import JsonHandler, Serving
+from requests.adapters import HTTPAdapter
 from snapshot_cases import SMALL_GROUP, oversized
 
-from fyrr_connectors import runtime, testkit
+from fyrr_connectors import _http, _snapshot_http, host, runtime, testkit
 from fyrr_connectors.config import ConfigError
-from fyrr_connectors.servicenow.config import Scope
+from fyrr_connectors.servicenow.config import Scope, Settings
 
 BASE = "a" * 32
 ARTICLE = {
@@ -479,3 +482,256 @@ def test_profile_bindings(delegated, monkeypatch):
     views["primary"]["sys_user"] = views["bob"]["sys_user"]
     with pytest.raises(ValueError, match="servicenow_identity_invalid"):
         next(scan(known).permissions(None))
+
+
+ORIGIN = "https://example-dev.service-now.com"
+SECRET = "marker-app+&="
+TOKEN = "/oauth_token.do"
+FIRST = {"access_token": "marker-first", "token_type": "bEaReR", "expires_in": 3600}
+NEXT = {"access_token": "marker-next", "expires_in": 3600}
+USER = page([{"sys_id": "0" * 32, "active": "true"}], 1)
+ARTICLES = page([ARTICLE], 1)
+INCIDENTS = page([INCIDENT], 1)
+COMMENTS = page([COMMENT], 1)
+
+
+@pytest.fixture
+def app(monkeypatch, caplog, capsys):
+    caplog.set_level("DEBUG")
+    monkeypatch.setenv("SECRET", SECRET)
+    monkeypatch.setenv("ALICE", "marker-alice")
+    source = dict(
+        provider="servicenow",
+        source_id="support",
+        permissions="sync",
+        settings=dict(
+            api_endpoint=ORIGIN,
+            app=dict(client_id="client", client_secret={"env": "SECRET"}),
+            profiles=[{"user_id": "1" * 32, "access_token": {"env": "ALICE"}}],
+        ),
+        scope={"knowledge_base_id": BASE},
+        limits=asdict(testkit.DEFAULT_LIMITS),
+    )
+    now = 0
+    calls, logins, replies = [], [], []
+    send = HTTPAdapter.send
+    reply = None
+
+    class Handler(JsonHandler):
+        def do_POST(self):
+            self.read_body()
+            self.send_json(*reply)
+
+        def do_GET(self):
+            self.send_json(*reply)
+
+    def route(adapter, request, **kwargs):
+        nonlocal now, reply
+        assert request.url.startswith(ORIGIN + "/")
+        assert "Cookie" not in request.headers
+        auth = request.headers.get("Authorization")
+        headers = {"Location": "https://other.example/", "Set-Cookie": "sid=marker-cookie; Path=/"}
+        if request.url == ORIGIN + TOKEN:
+            assert request.method == "POST" and auth is None
+            assert request.headers["Content-Type"] == "application/x-www-form-urlencoded"
+            assert parse_qs(request.body) == {
+                "grant_type": ["client_credentials"],
+                "client_id": ["client"],
+                "client_secret": [SECRET],
+            }
+            status, body = logins.pop(0)
+        else:
+            assert request.method == "GET" and SECRET not in str((request.url, request.headers))
+            assert request.headers["Accept"] == "application/json"
+            calls.append((request.url, auth))
+            now += 95
+            item = replies.pop(0)
+            if isinstance(item, int):
+                status, body = item, {"error": "marker-api"}
+            else:
+                status, (body, extra) = 200, item
+                headers.update(extra)
+        reply = status, body, headers
+        local = request.copy()
+        local.url = server.endpoint
+        return send(adapter, local, **(kwargs | {"proxies": {}}))
+
+    monkeypatch.setattr(HTTPAdapter, "send", route)
+    monkeypatch.setattr(_snapshot_http, "monotonic", lambda: now)
+    monkeypatch.setattr("requests.sessions.get_netrc_auth", lambda url: ("user", "password"))
+    with Serving(Handler) as server:
+        yield source, calls, logins, replies
+    assert "marker-" not in str([r.getMessage() for r in caplog.get_records("call")]) + "".join(
+        capsys.readouterr()
+    )
+
+
+@pytest.mark.parametrize("table", ["sys_user", "kb_knowledge", "incident", "sys_journal_field"])
+def test_app_renewal(app, table):
+    source, calls, logins, replies = app
+    pages = {"sys_user": USER, "kb_knowledge": ARTICLES}
+    if table in ("incident", "sys_journal_field"):
+        source["scope"] = {"incident_ids": [BASE]}
+        pages = {"sys_user": USER, "incident": INCIDENTS, "sys_journal_field": COMMENTS}
+    index = list(pages).index(table)
+    for refused in (False, True):
+        calls.clear()
+        logins[:] = [(200, FIRST), (200, NEXT)]
+        replies[:] = list(pages.values())
+        replies.insert(index, 401)
+        scan = runtime.open_connector(source)
+        if refused:
+            replies[index + 1 :] = [401]
+            with pytest.raises(ValueError) as failure:
+                next(scan.permissions(None))
+            assert host._failure(failure.value)["cause"] == "credential_refused"
+        else:
+            [batch] = scan.content(None)
+            assert batch.changes.num_rows == len(pages) - 1
+            assert "marker-" not in str((batch.changes, batch.cursor))
+        url, auth = calls[index]
+        assert urlsplit(url).path == f"/api/now/table/{table}" and auth == "Bearer marker-first"
+        assert calls[index + 1] == (url, "Bearer marker-next")
+        assert not logins and not replies
+
+
+@pytest.mark.parametrize("incidents", [False, True])
+def test_app_expiry_between_pages(app, incidents, monkeypatch):
+    source, calls, logins, replies = app
+    monkeypatch.setattr("fyrr_connectors.servicenow.connector._LIMIT", 1)
+    replies.append(USER)
+    if incidents:
+        source["scope"] = {"incident_ids": [BASE, "d" * 32]}
+        replies.extend(
+            [
+                page([INCIDENT], 2),
+                page([COMMENT], 2),
+                page([dict(COMMENT, sys_id="e" * 32)], 1),
+                page([dict(INCIDENT, sys_id="d" * 32)], 1),
+                page([], 0),
+            ]
+        )
+    else:
+        replies.extend([page([FULL[0]], 2), ARTICLES])
+    count = len(replies)
+    logins.extend(
+        (200, dict(FIRST, access_token=f"marker-{i}", expires_in=100)) for i in range(count)
+    )
+    [batch] = runtime.open_connector(source).content(None)
+    assert batch.changes.num_rows == (4 if incidents else 2)
+    assert [auth for _, auth in calls] == [f"Bearer marker-{i}" for i in range(count)]
+    assert not logins and not replies
+
+
+def test_app_profiles(app, monkeypatch):
+    source, calls, logins, replies = app
+    logins.append((200, FIRST))
+    alice = page([{"sys_id": "1" * 32, "active": "true"}], 1)
+    article = ({"result": {**ARTICLE, "content": ARTICLE["text"]}}, {})
+    replies[:] = [USER, ARTICLES, alice, ARTICLES, article] * 2
+    scan = runtime.open_connector(source)
+    profile = scan.context.settings.profiles[0]
+    personal = scan._delegate(profile).context.settings
+    assert personal.app is None and personal.access_token == profile.access_token
+    [batch] = scan.permissions(None)
+    assert batch.documents[0].readers == ("usr:profile:support:" + "1" * 32,)
+    assert [auth for _, auth in calls] == (
+        ["Bearer marker-first"] * 2 + ["Bearer marker-alice"] * 3
+    ) * 2
+    replies[:] = [USER, ARTICLES, 401] * 2
+    [members] = scan.members(None)
+    assert not members.users
+    assert not logins and not replies
+    monkeypatch.setenv("ALICE", SECRET + " ")
+    with pytest.raises(ConfigError, match="dedicated token"):
+        next(runtime.open_connector(source).permissions(None))
+    source["settings"]["profiles"][0]["access_token"] = {"env": "SECRET"}
+    with pytest.raises(ConfigError, match="dedicated token"):
+        runtime.open_connector(source)
+
+
+def test_app_failures(app, subtests):
+    source, calls, logins, replies = app
+    for login, api, cause in [
+        (307, None, "other"),
+        (400, None, "credential_refused"),
+        (401, None, "credential_refused"),
+        (403, None, "permission_missing"),
+        (429, None, "rate_limited"),
+        (200, 307, "other"),
+        (200, 403, "permission_missing"),
+    ]:
+        logins.append((login, FIRST if api else {"error": "marker-login"}))
+        if api:
+            replies.append(api)
+        with pytest.raises((_http.ApiError, ValueError)) as failure:
+            list(runtime.open_connector(source).content(None))
+        report = host._failure(failure.value)
+        assert not logins and not replies and report["cause"] == cause
+        assert (report["code"] == "servicenow_token_refused") == (login in (400, 401))
+        assert "marker-" not in str((failure.value, report))
+    calls.clear()
+    for body in (
+        b"marker-invalid",
+        b" " * (64 << 10) + json.dumps(FIRST).encode(),
+        {"access_token": "marker-missing-expiry"},
+        FIRST | {"error": "marker-error"},
+        *(FIRST | {"access_token": v} for v in ("", "bad token", "bad\r\nheader", "bad!", None)),
+        *(FIRST | {"token_type": v} for v in ("Basic", "", None, 1)),
+        b'{"access_token":"","access_token":"synthetic","expires_in":60}',
+        b'{"access_token":"synthetic","expires_in":60,"extra":{"a":1,"a":2}}',
+        *(FIRST | {"expires_in": n} for n in (False, True, 0, -1, 2**31, "1", 1.5, None)),
+    ):
+        with subtests.test():
+            logins.append((200, body))
+            with pytest.raises(ValueError, match=r"^servicenow_token_invalid$") as failure:
+                list(runtime.open_connector(source).content(None))
+            assert "marker-" not in str((failure.value, host._failure(failure.value)))
+    assert not calls and not logins
+    settings = source["settings"]
+    for login in ({}, {"app": settings["app"], "access_token": {"env": "KEY"}}):
+        with pytest.raises(ConfigError, match="exactly one"):
+            Settings.parse({"api_endpoint": ORIGIN, **login})
+    for other in (
+        "http://127.0.0.1",
+        "https://service-now.com",
+        "https://-example.service-now.com",
+        "https://extra.example.service-now.com",
+        ORIGIN + ".other.test",
+        ORIGIN + ":443",
+        ORIGIN + "/",
+    ):
+        with pytest.raises(ConfigError, match="api_endpoint"):
+            Settings.parse(settings | {"api_endpoint": other})
+
+
+if __name__ == "__main__":
+    calls = []
+
+    class Handler(JsonHandler):
+        def do_GET(self):
+            token = self.headers.get("Authorization", "").removeprefix("Bearer ")
+            calls.append(token)
+            if token not in ("synthetic", "alice"):
+                status = {"denied-marker": 403, "limited-marker": 429}
+                return self.send_json(status.get(token, 401), {"error": "response-marker"})
+            path = urlsplit(self.path).path
+            if path == "/api/now/table/sys_user":
+                user = "0" if token == "synthetic" else "1"
+                return self.send_json(200, *page([{"sys_id": user * 32, "active": "true"}], 1))
+            if path == "/api/now/table/kb_knowledge":
+                return self.send_json(200, *page([ARTICLE], 1))
+            if path == f"/api/sn_km_api/knowledge/articles/{ARTICLE['sys_id']}":
+                return self.send_json(200, {"result": {**ARTICLE, "content": ARTICLE["text"]}})
+            self.send_json(404, {})
+
+        def do_POST(self):
+            if self.path != "/fake/request_log":
+                return self.send_json(404, {})
+            result = {"total": len(calls), "personal": calls.count("alice")}
+            calls.clear()
+            self.send_json(200, {"result": result})
+
+    with Serving(Handler) as server:
+        print(json.dumps({"endpoint": server.endpoint}), flush=True)
+        sys.stdin.read()

@@ -7,16 +7,17 @@ from datetime import datetime
 from hashlib import sha256
 from itertools import product
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import requests
 from documents import PAGE_ONE, pdf, word
-from fake_http import JsonHandler, Serving
+from fake_http import JsonHandler, Serving, WorldAdapter
 from file_scans import check_quarantine, only_quarantined
 from file_scans import scan as file_scan
 from jsonschema import Draft7Validator, FormatChecker, validators
 
-from fyrr_connectors import _http, runtime, testkit
+from fyrr_connectors import _http, _snapshot_http, host, runtime, testkit
 from fyrr_connectors.config import ConfigError
 from fyrr_connectors.dropbox import connector
 from fyrr_connectors.dropbox.config import Scope
@@ -71,8 +72,10 @@ def _serve():
                 }
                 calls.clear()
                 return self.send_json(200, {"result": result})
-            if self.headers.get("Authorization") not in ("Bearer synthetic", "Bearer alice"):
-                return self.send_json(401, {})
+            auth = self.headers.get("Authorization")
+            if auth not in ("Bearer synthetic", "Bearer alice"):
+                status = {"Bearer denied-marker": 403, "Bearer limited-marker": 429}
+                return self.send_json(status.get(auth, 401), {"error": "response-marker"})
             if self.path == DOWNLOAD:
                 calls.append((self.path, json.loads(self.headers["Dropbox-API-Arg"])))
                 identity = calls[-1][1]["path"]
@@ -194,6 +197,157 @@ def test_simulated_answers(dropbox, monkeypatch, tmp_path):
     with simulated.fixture(tmp_path, "東京") as (settings, scope, env, _, revoke, _):
         check(settings["api_endpoint"], env[simulated.ALICE], scope["folder_path"], revoke=revoke)
     check(dropbox[-1]["api_endpoint"], "synthetic", FOLDER)
+
+
+def test_app_renewal(monkeypatch, caplog, capsys):
+    caplog.set_level("DEBUG")
+    secret, refresh = "marker-secret+&=", "marker-refresh+&="
+    monkeypatch.setenv("SECRET", secret)
+    monkeypatch.setenv("REFRESH", refresh)
+    monkeypatch.setenv("ALICE", "marker-alice")
+    monkeypatch.setenv("BOB", "marker-bob")
+    app = dict(
+        client_id="client", client_secret={"env": "SECRET"}, refresh_token={"env": "REFRESH"}
+    )
+    settings = {"app": app}
+    entry = file("Úvod.MD", id="id:a_B-1", rev="0123456789abc", size=len(BODY))
+    calls = []
+    issued = []
+    now = 0
+    login = api = 200
+    failure_path = LIST
+    invalid = None
+    original = _http.session
+
+    def answer(request):
+        nonlocal now
+        assert request.method == "POST"
+        auth = request.headers.get("Authorization")
+        if request.url == "https://api.dropboxapi.com/oauth2/token":
+            assert auth is None and "Cookie" not in request.headers
+            assert "Dropbox-API-Arg" not in request.headers
+            assert request.headers["Content-Type"] == "application/x-www-form-urlencoded"
+            assert parse_qs(request.body) == {
+                "grant_type": ["refresh_token"],
+                "client_id": ["client"],
+                "client_secret": [secret],
+                "refresh_token": [refresh],
+            }
+            if login != 200:
+                return login, {"error": secret}, {"Location": "https://other.example/leak"}
+            if invalid is not None:
+                return 200, invalid, {}
+            token = f"marker-issued-{len(issued)}"
+            issued.append("Bearer " + token)
+            return 200, {"access_token": token, "expires_in": 100}, {}
+        url = urlsplit(request.url)
+        download = url.path == DOWNLOAD
+        assert url.netloc == ("content.dropboxapi.com" if download else "api.dropboxapi.com")
+        calls.append((url.path, auth))
+        if api != 200 and url.path == failure_path:
+            return api, {"error": auth}, {"Retry-After": "0"}
+        if auth == "Bearer marker-alice" or len(issued) == 2 or (len(issued) == 3 and download):
+            return 401, {"error": auth}, {}
+        if download:
+            assert json.loads(request.headers["Dropbox-API-Arg"]) == {"path": entry["id"]}
+            return 200, BODY, {"Dropbox-API-Result": json.dumps(metadata(entry))}
+        if url.path == LIST:
+            if len(issued) == 1:
+                now += 95
+            return 200, {"entries": [], "cursor": "abc", "has_more": True}, {}
+        assert url.path == LIST + "/continue" and json.loads(request.body) == {"cursor": "abc"}
+        return 200, {"entries": [entry], "cursor": "end", "has_more": False}, {}
+
+    def session(headers=None):
+        opened = original(headers)
+        opened.mount("https://", WorldAdapter(answer))
+        if headers is not None:
+            opened.cookies.set("api", "marker-cookie")
+        return opened
+
+    monkeypatch.setattr(_http, "session", session)
+    monkeypatch.setattr(_snapshot_http, "monotonic", lambda: now, raising=False)
+    monkeypatch.setattr(_http.time, "sleep", lambda wait: None)
+    monkeypatch.setattr("requests.sessions.get_netrc_auth", lambda url: ("user", "password"))
+    [batch] = file_scan("dropbox", settings, SCOPE, {}, readers=[]).content(None)
+    [row] = batch.changes.to_pylist()
+    first, second, third, fourth = issued
+    assert calls == [
+        (LIST, first),
+        (LIST + "/continue", second),
+        (LIST + "/continue", third),
+        (DOWNLOAD, third),
+        (DOWNLOAD, fourth),
+    ]
+    output = [row, batch.cursor]
+    calls.clear()
+    profiles = [
+        {"user_id": "alice", "access_token": {"env": "ALICE"}},
+        {"user_id": "bob", "access_token": {"env": "BOB"}},
+    ]
+    known = {row["root_id"]: row["source_revision"]}
+    source = file_scan("dropbox", settings | {"profiles": profiles}, SCOPE, known, readers=[])
+    [grant] = next(source.permissions(None)).documents
+    assert list(grant.readers) == ["usr:profile:docs:bob"]
+    assert calls.count((DOWNLOAD, "Bearer marker-bob")) == 2
+    assert calls.count((LIST, "Bearer marker-alice")) == 2
+    assert len(issued) == 5
+    monkeypatch.setenv("ALICE", refresh)
+    with pytest.raises(ConfigError, match="dedicated token"):
+        next(
+            file_scan(
+                "dropbox", settings | {"profiles": profiles}, SCOPE, known, readers=[]
+            ).permissions(None)
+        )
+
+    for login, status, path, count, cause in [
+        (307, 200, LIST, 0, "other"),
+        (400, 200, LIST, 0, "credential_refused"),
+        (401, 200, LIST, 0, "credential_refused"),
+        (403, 200, LIST, 0, "permission_missing"),
+        (429, 200, LIST, 0, "rate_limited"),
+        (500, 200, LIST, 0, "other"),
+        (503, 200, LIST, 0, "other"),
+        (200, 401, LIST, 2, "credential_refused"),
+        (200, 401, DOWNLOAD, 4, "credential_refused"),
+        (200, 403, LIST, 1, "permission_missing"),
+        (200, 429, LIST, 6, "rate_limited"),
+        (200, 500, LIST, 6, "other"),
+        (200, 503, LIST, 6, "other"),
+    ]:
+        api, failure_path = status, path
+        calls.clear()
+        with pytest.raises((_http.ApiError, ValueError)) as failure:
+            next(file_scan("dropbox", settings, SCOPE, {}).content(None))
+        report = host._failure(failure.value)
+        assert len(calls) == count and report["cause"] == cause
+        assert (report["code"] == "dropbox_token_refused") == (login in (400, 401))
+        output.extend([str(failure.value), report])
+    login = api = 200
+    valid = {"access_token": "marker-issued", "expires_in": 100}
+    for body in (
+        b"marker-invalid",
+        b" " * (64 << 10) + json.dumps(valid).encode(),
+        [],
+        {},
+        valid | {"error": secret},
+        valid | {"access_token": "bad token"},
+        *(valid | {"expires_in": n} for n in (False, True, 0, -1, 2**31, "1", 1.5)),
+    ):
+        invalid = body
+        with pytest.raises(ValueError, match=r"^dropbox_token_invalid$") as failure:
+            next(file_scan("dropbox", settings, SCOPE, {}).content(None))
+        output.extend([str(failure.value), host._failure(failure.value)])
+    for config in (
+        {},
+        settings | {"access_token": {"env": "ALICE"}},
+        settings | {"api_endpoint": "https://other.test"},
+        settings | {"content_endpoint": "https://other.test"},
+    ):
+        with pytest.raises(ConfigError):
+            file_scan("dropbox", config, SCOPE, {})
+    output.extend([caplog.text, *capsys.readouterr()])
+    assert "marker-" not in str(output)
 
 
 def test_direct_files_and_rename(dropbox):

@@ -2972,8 +2972,8 @@ fn a_principal_check_refuses_what_the_predicate_refuses() {
                 key: Option<&str>| {
         let identity = IndexedIdentity::from(identity.clone());
         (
-            PreparedReader::principal_tokens(&config, &identity, policy, key).map(|_| ()),
-            PreparedReader::predicate(&config, &identity, policy, key).map(|_| ()),
+            PreparedReader::principal_tokens(&config, &identity, policy, false, key).map(|_| ()),
+            PreparedReader::predicate(&config, &identity, policy, false, key).map(|_| ()),
         )
     };
     for open in [false, true] {
@@ -2989,8 +2989,11 @@ fn a_principal_check_refuses_what_the_predicate_refuses() {
                 identity.principals[0].tokens = held.clone();
                 let (checked, built) = both(&identity, &policy, Some(&key));
                 assert_eq!(checked, built, "open {open} fixed {fixed} tokens {held:?}");
-                // Only an open namespace skips the checks of the tokens.
-                assert_eq!(checked.is_ok(), open || held == [0]);
+                // Only the open API alone skips the checks of the tokens.
+                assert_eq!(
+                    checked.is_ok(),
+                    (open && (!fixed || held.is_empty())) || held == [0]
+                );
             }
             // Exactly as many tokens as a user may hold.
             for held in [vec![0, 0, 0], vec![0, 1, 2]] {
@@ -3024,8 +3027,8 @@ fn a_principal_check_refuses_what_the_predicate_refuses() {
     identity.principals[0].key =
         fyrr_storage::hash_principal(&config, "key", "alice@example.test").unwrap();
     let indexed = IndexedIdentity::from(identity.clone());
-    assert!(PreparedReader::principal_tokens(&config, &indexed, &policy, None).is_ok());
-    assert!(PreparedReader::predicate(&config, &indexed, &policy, None).is_ok());
+    assert!(PreparedReader::principal_tokens(&config, &indexed, &policy, false, None).is_ok());
+    assert!(PreparedReader::predicate(&config, &indexed, &policy, false, None).is_ok());
 
     let mut legacy = identity.clone();
     let legacy_key = fyrr_storage::hash_principal(&config, "key", "  Alice@Example.TEST ").unwrap();
@@ -3053,11 +3056,11 @@ fn a_principal_check_refuses_what_the_predicate_refuses() {
         legacy.directory = directory;
         let legacy_indexed = IndexedIdentity::from(legacy.clone());
         assert_eq!(
-            PreparedReader::principal_tokens(&config, &legacy_indexed, &policy, None),
+            PreparedReader::principal_tokens(&config, &legacy_indexed, &policy, false, None),
             Ok(Some(&[1][..])),
             "directory={directory}"
         );
-        assert!(PreparedReader::predicate(&config, &legacy_indexed, &policy, None).is_ok());
+        assert!(PreparedReader::predicate(&config, &legacy_indexed, &policy, false, None).is_ok());
     }
 }
 
@@ -3076,8 +3079,8 @@ fn readable(
     (0..rows.len())
         .filter(|row| {
             let (source, readers) = &rows[*row];
-            if open {
-                return source == fyrr_core::connector::API_SOURCE_ID;
+            if open && source == fyrr_core::connector::API_SOURCE_ID {
+                return true;
             }
             fixed.get(source).map_or_else(
                 || !withheld.contains(source) && any(readers),
@@ -3163,6 +3166,11 @@ async fn a_principal_reads_exactly_the_rows_one_of_its_tokens_reads() {
         "../../../../fixtures/contracts/identity-artifact/artifact.json"
     ))
     .unwrap();
+    let mut manifest: ContentManifest = serde_json::from_str(include_str!(
+        "../../../../fixtures/contracts/content-manifest/manifest.json"
+    ))
+    .unwrap();
+    manifest.chains = sources.map(|id| (id.into(), BTreeMap::new())).into();
     // The rows the principal holding `held`, as indexes of the identity's
     // tokens, selects; `None` when its predicate is refused.
     let selected = async |tokens: &[String],
@@ -3180,8 +3188,14 @@ async fn a_principal_reads_exactly_the_rows_one_of_its_tokens_reads() {
             recovery: recovery.clone(),
             ..artifact.clone()
         });
-        let predicate =
-            PreparedReader::predicate(&config, &identity, policy, Some("key:reader")).ok()?;
+        let predicate = PreparedReader::predicate(
+            &config,
+            &identity,
+            policy,
+            manifest.has_connector_sources(),
+            Some("key:reader"),
+        )
+        .ok()?;
         let mut scan = dataset.scan();
         scan.project(&["root_id"]).unwrap();
         scan.filter(&predicate).unwrap();
@@ -3879,6 +3893,96 @@ fn malformed_search_batches_return_index_rows_or_search_result_invalid() {
         .unwrap_err(),
         ReaderError::IndexRowsInvalid
     );
+}
+
+#[tokio::test]
+async fn connector_metadata_follows_the_source_of_each_hit() {
+    use fyrr_core::attributes::CONNECTOR_COLUMNS;
+    use fyrr_core::connector::API_SOURCE_ID;
+    let root = crate::test_support::TempDir::lance_pin("connector-metadata");
+    let mut manifest: ContentManifest = serde_json::from_str(include_str!(
+        "../../../../fixtures/contracts/content-manifest/manifest.json"
+    ))
+    .unwrap();
+    let metadata = serde_json::json!({
+        "_fyrr_record_revision": format!("sha256:{}", "a".repeat(64)),
+        "_fyrr_text_utf8_bytes": 4, "source_uri": "uri", "source_type": "test"
+    })
+    .to_string();
+    let mut columns = vec![
+        (
+            "metadata_json",
+            Arc::new(StringArray::from(vec![metadata; 2])) as arrow_array::ArrayRef,
+        ),
+        (
+            "title",
+            Arc::new(StringArray::from(vec!["custom", "Článek"])),
+        ),
+    ];
+    for (name, kind) in CONNECTOR_COLUMNS {
+        manifest
+            .settings
+            .namespace
+            .attributes
+            .insert(name.into(), kind);
+        if name != "title" {
+            columns.push((name, arrow_array::new_null_array(&kind.arrow_type(), 2)));
+        }
+    }
+    let batch = RecordBatch::try_from_iter(columns).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        arrow_array::RecordBatchIterator::new([Ok(batch)], schema),
+        root.to_str().unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    let settings = manifest.settings.namespace.clone();
+    let mut reader = synthetic_reader(&root, Arc::new(dataset), Arc::default(), manifest, 2).await;
+    reader.configure_publication(|c| c.namespace.settings = settings);
+    reader.admit_synthetic_rows(RowAddrMask::all_rows());
+    let hit = |row_id, source: &str| SelectedHit {
+        candidate: Candidate {
+            row_id,
+            source: source.into(),
+            root: "id".into(),
+            record: Some("r".into()),
+            score: 1.0,
+            lexical: None,
+            distance: None,
+        },
+        defer_root: false,
+        query: "test",
+        query_index: None,
+        output: OutputMode::Metadata,
+        excerpt_chars: 100,
+    };
+    let fields = serde_json::from_str(r#"{"include":["title"]}"#).unwrap();
+    let result = reader
+        .hydrate_selected(
+            vec![hit(0, API_SOURCE_ID), hit(1, "jira-eng")],
+            vec![],
+            Telemetry::default(),
+            None,
+            Some(&fields),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.hits[0].title, None);
+    assert_eq!(
+        serde_json::to_value(&result.hits[0].attributes).unwrap()["title"],
+        "custom"
+    );
+    assert_eq!(result.hits[1].title.as_deref(), Some("Článek"));
+    let manifest = Arc::make_mut(&mut reader.manifest);
+    let api = manifest.settings.namespace.write_api.take().unwrap();
+    assert_eq!(reader.connector_columns().len(), 5);
+    let manifest = Arc::make_mut(&mut reader.manifest);
+    manifest.settings.namespace.write_api = Some(api);
+    manifest.chains.clear();
+    assert!(reader.connector_columns().is_empty());
 }
 
 pub(crate) async fn synthetic_reader(

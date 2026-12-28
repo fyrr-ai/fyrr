@@ -38,7 +38,9 @@ class Settings(TokenSettings):
     access_token: Secret | None = secret(
         description="Microsoft Graph OAuth access token", required=False
     )
-    app: App | None = setting(description="Microsoft Entra app for fixed readers", default=None)
+    app: App | None = setting(
+        description="Microsoft Entra app for fixed readers or Outlook team mail", default=None
+    )
 
     def __post_init__(self):
         super().__post_init__()
@@ -51,12 +53,12 @@ class Settings(TokenSettings):
 
 
 class GraphSnapshot(DelegatedSnapshot[TokenSettings, ScopeT]):
-    def __init__(self, context: SourceContext[TokenSettings, ScopeT]):
+    def __init__(self, context: SourceContext[TokenSettings, ScopeT], *, team_mail: bool = False):
         super().__init__(context)
         settings = context.settings
         self._token = None
         if isinstance(settings, Settings) and settings.app:
-            if context.permissions != "fixed":
+            if context.permissions != "fixed" and not team_mail:
                 raise ConfigError("settings.app", 'works only with permissions = "fixed"')
             self._token = AppToken(settings.app)
 
@@ -80,5 +82,8 @@ class GraphSnapshot(DelegatedSnapshot[TokenSettings, ScopeT]):
         return delegate
 
     def _reader(self, profile: Principal) -> str:
+        return self._graph_reader(profile.user_id)
+
+    def _graph_reader(self, user_id: str) -> str:
         host = urlsplit(self.context.settings.api_endpoint).netloc.lower()
-        return f"usr:graph:{host}:{profile.user_id}"
+        return f"usr:graph:{host}:{user_id}"

@@ -7,8 +7,7 @@ through [SECURITY.md](SECURITY.md), not public issues.
 ## A first change
 
 Try the [Markdown provider](examples/markdown-provider) without building fyrr.
-On Linux, install [uv](https://docs.astral.sh/uv/getting-started/installation/)
-and your distribution's `tzdata` package (PyArrow needs it for timestamps).
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/).
 Run these commands from the repository root.
 
 ```sh
@@ -199,13 +198,18 @@ indexed content stays the same. Add `--only <provider>` to repeat one check.
   roles App admin and User access admin. To test footer comments, give its OAuth
   client the additional scope `read:comment:confluence` and keep a footer comment
   on the test page. Then set `scope.comments` to `true` and `expected.query` to
-  a unique word found only in that comment.
+  a unique word in that comment. To check attachments, grant the sync client
+  `read:attachment:confluence`, set `scope.include_attachments` to `true` and
+  attach a PDF containing the query to the page named by `expected.root_id`.
+  Use the same word in the comment and PDF when testing both.
 - **Jira** hands the project lead from the person in `reader_account_id` to the
   sync account and back. Nobody else may browse the project. The reader must be a
   person, because the connector grants nothing to service accounts, so the check
   asks Jira for that person's effective permission. It also syncs members and
   links the person in a local directory snapshot. The sync account signs in like
-  the one for Confluence.
+  the one for Confluence. To check attachments, keep `expected.root_id` set
+  to the issue, set `scope.include_attachments` to `true` and use a word found
+  only in an attached file for `expected.query`.
 - **Salesforce** deletes and creates the share of one private record for a
   read-only user. The entry also needs a `reader` object with that user's
   `user_id` and `username`. The user signs in with the OAuth JWT bearer flow.

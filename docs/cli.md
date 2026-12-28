@@ -240,6 +240,8 @@ when the files do not fit the memory of the reader. If it fails with
 | `writer mcp [--allow-explain]` | [Diagnose problems over stdio](#writer-diagnostics) on the writer host (needs v0.3.0). |
 | `writer status [--sources] [--json]` | Shows pending work, quarantine and the age of rights. Both flags need v0.3.0. [Details](#status). |
 | `writer unlinked-accounts` | Lists active source accounts without a person on the writer host. Requires a terminal. [Complete the links file](identity.md#link-source-accounts-to-people) (needs v0.3.0). |
+| `writer audit FILES… --person PERSON [--since TIME] [--until TIME]` | [Look up](#audit-lookup) a person or API key in reader audit files (needs v0.3.0). |
+| `writer audit FILES… --document ID [--source SOURCE] [--people FILE] [--since TIME] [--until TIME]` | Find who received a document (needs v0.3.0). |
 | `writer explain --person PERSON --source SOURCE --root-id ID` | [Explain access](#explain-access) to one document on the writer host (needs v0.3.0). |
 | `writer explain --person PERSON --url URL` | Look up a published document by its exact source URL (needs v0.3.0). |
 | `writer maintain` | Removes deleted data, compacts files and updates indexes. [Details](#maintain). |
@@ -254,6 +256,7 @@ when the files do not fit the memory of the reader. If it fails with
 | `writer document list` | List hidden source and root IDs (needs v0.3.0). |
 | `writer source retire SOURCE` | Stops serving a source, for good. [Details](#retire-and-purge-a-source). |
 | `writer source purge SOURCE [--confirm]` | Without `--confirm`, prints the plan. With it, retires the source and deletes its data. [Details](#retire-and-purge-a-source). |
+| `writer note --url URL SLOT [FILE] [--remove]` | [Save or remove a private note](#save-a-private-note) (needs v0.3.0). |
 | `writer keys` | Publishes the configured API keys. [Details](#publish-api-keys). |
 | `writer credential --name NAME --from-env VARIABLE` | Stores the value of a variable as an encrypted credential. [Details](#store-a-credential). |
 
@@ -335,6 +338,10 @@ with only whitespace, including PDFs without a text layer. When the count is
 positive, JSON includes `stats.without_text`. A changes-only read counts only
 files it checked. If a scan replaces a readable file, the next commit removes the
 old text. Add a text layer with OCR, then sync and commit again.
+
+[Confluence attachments](connectors/confluence.md#attachments-needs-v030)
+also report **too large** and **unsupported type** (needs v0.3.0). JSON includes
+`stats.too_large` and `stats.unsupported_type` when positive.
 
 The namespace must exist: run [`writer namespace create`](#create-freeze-and-list-namespaces)
 once before the first sync. A dry run works without it.
@@ -516,6 +523,7 @@ Under `sources`, look up the source ID from your configuration.
 - `last_failure` (needs v0.3.0) shows the latest failure of a source worker.
   It gives the error `code`, the provider's `cause` (`null` if unknown) and the
   time `at` in UTC. Where known, `next` gives the next step.
+  The terminal shows it below the failure too.
   `retry_at` is the next attempt that `writer serve` scheduled, in UTC. A one-off
   `writer sync` schedules no retry, so this field is `null`.
   A successful read of the failed kind clears the failure. A dry run or a skipped
@@ -526,8 +534,8 @@ Under `sources`, look up the source ID from your configuration.
 - `documents` counts published documents once each, even with multiple sections.
   A completed read with zero documents may be empty or still waiting for a commit.
   A person's access can narrow what they find.
-- `without_text` (needs v0.3.0) gives the nonzero count from the last completed
-  content read, even before a commit. These files stay out of quarantine.
+- `without_text`, `too_large` and `unsupported_type` (needs v0.3.0) give nonzero counts
+  from the last completed content read, even before a commit. These files stay out of quarantine.
 - For a [Slack source](connectors/slack.md#the-first-sync) above 64 channels,
   `unread_channels` counts channels whose first read has yet to finish, as of the
   last saved batch (needs v0.3.0).
@@ -594,6 +602,32 @@ The tools suggest commands for you to run. They never sync or change settings.
 Only `--allow-explain` enables `writer_explain`. It takes `person` and either
 `source` with `root_id` or `url`. **Enabling it sends the access explanation
 to the AI model provider.** It can reveal that a hidden document exists.
+
+### Audit lookup
+
+**Needs v0.3.0.** On the writer host, pass one or more
+[HTTP audit files](operations.md#http-audit-log) to `writer audit`. Select a
+canonical login or API key name with `--person`, or a root ID with `--document`.
+Use `--source` if IDs repeat across sources. RFC 3339 times include `--since`
+and exclude `--until`.
+
+The command matches the configured namespace and prints JSONL in file order
+with the time, hash, resolved name and returned document IDs. Protect this
+output. It uses the current directory bindings, hashing key and API key
+secrets. SCIM also uses the writer's encryption key. Other directory snapshots
+contain only hashes. For a document lookup, supply `--people` with a private
+UTF-8 directory export, one canonical login per line. A person lookup needs
+only that person's login.
+
+With `--person`, an unknown name or a key without a usable secret returns a
+nonzero exit. You cannot look up a departed or deactivated person once the
+directory drops their login binding. A successful empty report means the
+name resolved but no events matched.
+
+With `--document`, an unresolved name is null. Rotated keys and changed or
+reassigned logins can make current names incomplete or misleading. A malformed
+line stops the command with a nonzero exit and reports the file and line
+number. Discard partial reports and check the input.
 
 ### Explain access
 
@@ -982,6 +1016,17 @@ fyrr writer source purge asana-ops --confirm   # retire it and delete its data
 the others need a purge: see [recover a blocked
 source](blocked-sources.md#recover-a-blocked-source). Never delete, copy or restore cursor
 objects by hand.
+
+### Save a private note
+
+Set `FYRR_NOTE_KEY` to your personal write key. Use the [writer MCP address](http-api.md#private-notes)
+over HTTPS or loopback HTTP. Save a UTF-8 text file in slot 1, replacing anything there,
+or remove it. Only the text is sent, with client label `fyrr-cli`.
+
+```sh
+fyrr writer note --url http://127.0.0.1:8081/mcp 1 "meeting notes.txt"
+fyrr writer note --url http://127.0.0.1:8081/mcp 1 --remove
+```
 
 ### Publish API keys
 

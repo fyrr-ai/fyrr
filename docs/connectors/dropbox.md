@@ -2,12 +2,13 @@
 
 > **In short**
 >
-> - **Reads** `.txt`, `.md` and [subtitle files](README.md#subtitles-needs-v030) in
+> - **Reads** `.txt`, `.md`, [HTML](README.md#html-files-needs-v030)
+>   and [subtitle files](README.md#subtitles-needs-v030) in
 >   one Dropbox folder. You can include
 >   [subfolders or the whole Dropbox root](#scope) and
 >   [PDF and Office files](#pdf-and-office-files).
 > - **Leaves out** symlinks and files that need an export.
-> - **Needs** an OAuth access token of a Dropbox app.
+> - **Needs** a Dropbox access token or [offline access](#renew-the-content-token) (needs v0.3.0).
 > - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
 > - **Tested** only against an imitation of the service, so start with test data
 >   ([what this means](README.md#all-connectors)).
@@ -17,8 +18,8 @@
 1. Create a [Dropbox app](https://www.dropbox.com/developers/apps) with the permissions
    `files.metadata.read` and `files.content.read`. Choose **App Folder** access if the files
    can live in the app's own folder.
-2. Put an access token into `FYRR_DROPBOX_TOKEN` in the writer's environment. The connector
-   does not renew it: replace it before it expires.
+2. For a trial, put an access token in `FYRR_DROPBOX_TOKEN` on the writer.
+   Replace it before expiry. For unattended scans, use [offline access](#renew-the-content-token).
 3. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
@@ -36,6 +37,41 @@ folder_path = "/Docs"
 ```
 
 The writer needs to reach `api.dropboxapi.com` and `content.dropboxapi.com`.
+
+## Renew the content token
+
+**Needs v0.3.0.** The writer can renew the token for the account that reads
+the files, even during a long scan. We have tested renewal with a simulated
+service only. We have not tested it against a live Dropbox account.
+
+1. Follow the [Dropbox OAuth guide](https://docs.dropboxapi.com/dropbox-api/docs/oauth).
+   Request only `files.metadata.read` and `files.content.read`. Include
+   `response_type=code` and `token_access_type=offline` in the authorization
+   URL and sign in as the account that can read the folder.
+2. Exchange the code at [Dropbox's token endpoint](https://www.dropbox.com/developers/documentation/http/documentation#oauth2-token)
+   with `grant_type=authorization_code`. Put the returned `refresh_token`
+   in `FYRR_DROPBOX_REFRESH_TOKEN` and the app secret in
+   `FYRR_DROPBOX_CLIENT_SECRET` on the writer.
+3. Replace the `[sources.settings]` block above with this one. Use the app
+   key as `client_id`. Leave `api_endpoint` and `content_endpoint` at their defaults.
+
+```toml
+[sources.settings.app]
+client_id = "your-app-key"
+client_secret = { env = "FYRR_DROPBOX_CLIENT_SECRET" }
+refresh_token = { env = "FYRR_DROPBOX_REFRESH_TOKEN" }
+```
+
+Dropbox lets the writer reuse the same refresh token until revoked. The
+writer keeps each access token in memory and renews it before expiry. If
+Dropbox returns 401 on a listing or download, the writer renews once and
+retries that request. It never writes a replacement credential.
+
+Run `fyrr writer status --sources` after a failure. For `dropbox_token_refused`,
+check the app key and secret and repeat authorization if the refresh token
+was revoked. If you pasted an access token, replace it. For denied access,
+check the scopes and folder permissions. The table and `--json` both show
+the next step when known.
 
 ## Scope
 
@@ -123,13 +159,30 @@ text. For a scan, add a text layer with OCR, then sync and commit again.
 
 ## Synchronized access
 
-First [set up `sync`](access.md#set-it-up). Each person needs an OAuth token of their own,
-with the same paths to the shared files.
+First [set up `sync`](access.md#set-it-up). Each reader needs a separate
+access token and the same paths to shared files. The content login does
+not renew personal tokens. If Dropbox refuses a reader's token in both
+passes, the next permissions commit removes that reader's access.
 
 ```toml
 [[sources.settings.profiles]]
 user_id = "alice"
 access_token = { env = "FYRR_DROPBOX_ALICE" }
+```
+
+To replace Alice's token without changing the profile, [set up encrypted
+credentials](../cli.md#store-a-credential) and add this mapping once.
+
+```toml
+[writer.credentials]
+FYRR_DROPBOX_ALICE = "dropbox-alice"
+```
+
+Put Alice's new access token in `FYRR_DROPBOX_ALICE` and run this command.
+Repeat before each expiry. The next permissions sync uses the new token.
+
+```sh
+fyrr writer credential --name dropbox-alice --from-env FYRR_DROPBOX_ALICE
 ```
 
 [Connect](access.md#connect-accounts-to-people) `usr:profile:team-docs:alice` to Alice. Groups

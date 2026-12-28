@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
+from .attachments import files
 from .client import ApiError, number
 from .comments import Comment
 from .feeds import stamp
@@ -18,7 +19,7 @@ def fetch(connector: Jira, identity, queued_project=None):
     try:
         issue = connector.client.call(f"/issue/{identity}")
     except ApiError as error:
-        if not error.gone or identity not in connector.ids:
+        if not error.gone or (identity not in connector.ids and identity not in connector.attached):
             raise
         return None
     if (
@@ -66,20 +67,24 @@ def fetch(connector: Jira, identity, queued_project=None):
 
 
 def canonical(connector: Jira, identity, queued_project=None):
-    before = fetch(connector, identity, queued_project)
+    if queued_project is None and identity in connector.attached:
+        before = connector._unlisted(identity)
+    else:
+        before = fetch(connector, identity, queued_project)
     if before is None:
-        return None, ()
+        return None, (), {}
     # Several issues are read at once: one of the readers reads their project.
     project = number(before["fields"]["project"]["id"])
     with connector.lock:
         connector.in_scope.add(project)
         if connector._project(project, known=identity in connector.ids, browse=True) is None:
-            return None, ()
-    comments = Comment.read(connector.client, identity, connector.scope.skip_comment_authors)
+            return None, (), {}
+    comments = Comment.read(connector.client, identity, connector.scope)
     after = fetch(connector, identity, project)
     if after != before:
         raise ValueError("jira_issue_changed_during_read")
-    return after, comments
+    attached = files(connector, after, comments) if connector.read_files else {}
+    return after, tuple(c for c in comments if not c.omitted), attached
 
 
 def _since(lower):

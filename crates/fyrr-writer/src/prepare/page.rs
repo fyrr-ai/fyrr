@@ -1,4 +1,5 @@
 use super::*;
+use fyrr_core::connector::API_SOURCE_ID;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn content_page(
@@ -408,23 +409,33 @@ impl PageRows {
             }
             _ => None,
         };
+        // The policy covers the entire upsert. Even invalid input or a
+        // downstream refusal must retire text published under older rules.
+        let pre_index = page
+            .source
+            .pre_index
+            .as_ref()
+            .filter(|_| change.op == ChangeOp::Upsert);
         let count = if let Some(reason) = verdict {
             self.quarantined.push(QuarantineEntry {
                 root_digest: digest(change.root_id.as_bytes()),
                 revision_digest: digest(change.source_revision.as_deref().unwrap_or("").as_bytes()),
                 reason: reason.into(),
             });
-            let Some(revision) = retire else {
-                return Ok(());
-            };
+            if pre_index.is_none() {
+                let Some(revision) = retire else {
+                    return Ok(());
+                };
+                change.source_revision = Some(revision.into());
+            }
             change.op = ChangeOp::Delete;
-            change.source_revision = Some(revision.into());
             0
         } else {
             let rows = DocumentRows::new(page, &change)?;
             self.columns.append(page, &rows, embedded)?
         };
         self.documents.push(EnvelopeDocument {
+            pre_index: pre_index.map(|step| step.fingerprint()),
             root_id: change.root_id,
             intent: if change.op == ChangeOp::Delete {
                 DocumentIntent::Delete
@@ -463,21 +474,33 @@ impl<'a> DocumentRows<'a> {
             }
         }
         let mut typed = serde_json::Map::new();
-        if page.config.namespace.settings.write_api.is_none()
+        if source.id != API_SOURCE_ID
             && let Some(metadata) = &mut common
         {
-            typed.insert("title".into(), metadata.title.take().into());
-            typed.insert("team".into(), metadata.team.take().into());
-            typed.insert("status".into(), metadata.status.take().into());
-            typed.insert("labels".into(), std::mem::take(&mut metadata.labels).into());
-            typed.insert(
-                "created_at".into(),
-                metadata
-                    .created_at
-                    .take()
-                    .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
-                    .into(),
-            );
+            // Leave fields without a typed column in the document metadata.
+            let schema = &page.config.namespace.settings.attributes;
+            for (name, value) in [
+                ("title", &mut metadata.title),
+                ("team", &mut metadata.team),
+                ("status", &mut metadata.status),
+            ] {
+                if schema.contains_key(name) {
+                    typed.insert(name.into(), value.take().into());
+                }
+            }
+            if schema.contains_key("labels") {
+                typed.insert("labels".into(), std::mem::take(&mut metadata.labels).into());
+            }
+            if schema.contains_key("created_at") {
+                typed.insert(
+                    "created_at".into(),
+                    metadata
+                        .created_at
+                        .take()
+                        .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
+                        .into(),
+                );
+            }
         }
         let map = map
             .map(|map| serde_json::to_vec(&map))
@@ -542,6 +565,11 @@ impl<'a> DocumentRows<'a> {
             content_purged: false,
             delete_sequence: None,
             delete_version: None,
+            pre_index: page
+                .source
+                .pre_index
+                .as_ref()
+                .map(|step| step.fingerprint()),
             publication_sequence: page
                 .base_head
                 .as_ref()
@@ -737,9 +765,8 @@ impl RowColumns {
                 self.updated
                     .push(common.updated_at.map(|t| t.timestamp_micros()));
                 self.attributes.push(rows.attributes.clone());
-                if config.namespace.settings.write_api.is_none() {
-                    // Connector namespaces never change their schema: the table's
-                    // columns are in name order.
+                if source.id != API_SOURCE_ID {
+                    // Connector fragments use the declared columns in name order.
                     self.typed
                         .get_or_insert_with(|| {
                             let schema = &config.namespace.settings.attributes;
@@ -939,6 +966,75 @@ mod tests {
             staged.sort();
             assert_eq!(staged, later);
         }
+    }
+
+    #[tokio::test]
+    async fn typed_columns_follow_the_source_on_first_publication() {
+        use crate::apply::{strings, tokens};
+        use arrow_array::cast::AsArray;
+        let (mut config, _) = crate::lease::tests::local_config("typed");
+        config.embedding.omitted = true;
+        config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
+        config.namespace.settings.write_api = Some(serde_json::from_str("{}").unwrap());
+        config.namespace.settings.attributes.remove("team");
+        let mut source: fyrr_core::config::SourceConfig =
+            serde_json::from_str(r#"{"id":"docs","type":"test","permissions":"sync"}"#).unwrap();
+        let change: DocumentChange = serde_json::from_value(serde_json::json!({
+            "op": "upsert", "root_id": "doc", "source_revision": "r1",
+            "readers": ["usr:inside"],
+            "metadata": {"source_uri": "u", "source_type": "t", "title": "Článek",
+                         "team": "red", "status": "open", "labels": ["a", "b"],
+                         "created_at": "1970-01-01T00:00:01.123456Z"},
+            "sections": [{"text": "東京", "readers": ["usr:outside"]}]
+        }))
+        .unwrap();
+        let staged = async |config: &Config,
+                            source: &fyrr_core::config::SourceConfig,
+                            attributes: &[(String, ArrayRef)]| {
+            let mut cache = WriterEmbedding::open(config, &source.id).await.unwrap();
+            let change = ContentChange::Write(Judged::new(config, source, change.clone()), None);
+            stage(
+                config,
+                source,
+                vec![change],
+                &None,
+                &mut cache,
+                false,
+                attributes,
+            )
+            .await
+            .unwrap()
+            .1
+            .unwrap()
+        };
+        let row = staged(&config, &source, &[]).await;
+        assert_eq!(strings(&row, "title").unwrap().value(0), "Článek");
+        assert_eq!(strings(&row, "status").unwrap().value(0), "open");
+        assert_eq!(
+            row.column_by_name("labels")
+                .unwrap()
+                .as_list::<i32>()
+                .value_length(0),
+            2
+        );
+        assert_eq!(
+            row.column_by_name("created_at")
+                .unwrap()
+                .as_primitive::<arrow_array::types::TimestampMicrosecondType>()
+                .value(0),
+            1_123_456
+        );
+        assert!(row.column_by_name("team").is_none());
+        let metadata: serde_json::Value =
+            serde_json::from_str(strings(&row, "metadata_json").unwrap().value(0)).unwrap();
+        assert_eq!(metadata["team"], "red");
+        assert!(tokens(&row, 0).unwrap().is_empty());
+
+        config.namespace.settings.write_api = None;
+        source.id = API_SOURCE_ID.into();
+        let explicit = Arc::new(StringArray::from(vec!["explicit"])) as ArrayRef;
+        let row = staged(&config, &source, &[("title".into(), explicit)]).await;
+        assert_eq!(strings(&row, "title").unwrap().value(0), "explicit");
     }
 
     #[tokio::test]
@@ -1222,6 +1318,11 @@ mod tests {
                 content_purged: false,
                 delete_sequence: None,
                 delete_version: None,
+                pre_index: page
+                    .source
+                    .pre_index
+                    .as_ref()
+                    .map(|step| step.fingerprint()),
                 publication_sequence: page
                     .base_head
                     .as_ref()

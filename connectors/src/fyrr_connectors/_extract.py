@@ -11,6 +11,12 @@ _WORD = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 def _parts(kind: str, data: bytes, limit: int) -> Iterator[tuple[int | str | None, str]]:
     """Page number or heading at a section boundary, then the original text."""
+    if kind in ("html", "htm"):
+        from ._html import file_parts
+
+        yield from file_parts(data)
+        return
+
     if kind == "pdf":
         from pypdf import PdfReader
 

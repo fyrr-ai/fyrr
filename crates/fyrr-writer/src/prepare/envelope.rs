@@ -88,7 +88,12 @@ pub(super) fn build_envelope(
         .ok_or(WriterError::CursorSequenceOverflow)?;
     let (lease_generation, previous) = link(state);
     Ok(PreparedEnvelope {
-        schema_version: ENVELOPE_CONTRACT_VERSION,
+        schema_version: if matches!(&payload, EnvelopePayload::Content(p) if p.documents.iter().any(|d| d.pre_index.is_some()))
+        {
+            ENVELOPE_CONTRACT_VERSION
+        } else {
+            fyrr_core::SchemaVersion::new(6, 0)
+        },
         envelope_id: next_id(config, state, kind, source)?,
         namespace: config.namespace.name.clone(),
         source_id: source.into(),

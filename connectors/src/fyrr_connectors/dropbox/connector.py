@@ -6,7 +6,7 @@ from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
-from functools import partial
+from functools import cached_property, partial
 from typing import Self
 from unicodedata import ucd_3_2_0
 from uuid import uuid4
@@ -19,11 +19,11 @@ from .._http import MAX_RESPONSE, entries
 from .._item_scan import ItemError
 from .._profiles import Principal
 from .._snapshot import File
-from .._snapshot_http import client
+from .._snapshot_http import OAuthToken, client
 from ..arrow import document_changes
 from ..config import ConfigError
 from ..connector import ContentBatch, ContentBatcher
-from .config import API, Scope, Settings
+from .config import API, CONTENT, Scope, Settings
 
 MAX_DEPTH = 100
 
@@ -104,16 +104,12 @@ def _items(api, folder: str, scope: Scope, listed) -> Iterator[dict]:
 
 @_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
 def _download(api, identity, *, _retry):
-    api.pages += 1
-    if api.pages > _http.MAX_PAGES:
-        raise ValueError("invalid_page")
-    origin = "https://content.dropboxapi.com" if api.origin == API else api.origin
-    with api.session.post(
-        origin + "/2/files/download",
+    with api.response(
+        "POST",
+        "/2/files/download",
+        _retry,
+        download=True,
         headers={"Dropbox-API-Arg": json.dumps({"path": identity})},
-        stream=True,
-        allow_redirects=False,
-        timeout=(10, 30),
     ) as response:
         if response.status_code != 200:
             error = ItemError if response.status_code in FileScan._item_statuses else ValueError
@@ -418,19 +414,37 @@ class Dropbox(CheckpointedFiles[Settings, Scope], FileScan[Settings, Scope]):
                     traverse_only = not (child.readable and primary.readable)
                 pending.append((f"{folder}/{item['name']}", depth + 1, traverse_only))
 
-    def documents(self) -> Iterator[File]:
-        scope = self.context.scope
+    @cached_property
+    def _client(self):
         settings = self.context.settings
-        if scope.include_documents:
-            require_documents()
+        content = settings.content_endpoint or (
+            CONTENT if settings.api_endpoint == API else settings.api_endpoint
+        )
+        connect = partial(client, settings.api_endpoint, content_origin=content)
+        if app := settings.app:
+            renew = OAuthToken(
+                "dropbox",
+                API + "/oauth2/token",
+                grant_type="refresh_token",
+                client_id=app.client_id,
+                client_secret=app.client_secret,
+                refresh_token=app.refresh_token,
+            )
+            return partial(connect, {}, token=renew)
+        assert settings.access_token
         token = settings.access_token.reveal()
         if not token.isascii() or not token.isprintable() or " " in token:
             raise ConfigError("settings.access_token", "invalid Dropbox token")
         headers = {"Authorization": f"Bearer {token}"}
+        return partial(connect, headers)
+
+    def documents(self) -> Iterator[File]:
+        if self.context.scope.include_documents:
+            require_documents()
         read = _content_read if self._reading_content else _read
         if self._personal is not None:
             read = _personal_read
-        with self._session(client(settings.api_endpoint, headers)) as api:
+        with self._session(self._client()) as api:
             for folder, item in self._files(api):
                 doc = _document(api, folder, item, read)
                 if self._on_file and not self._accepted:

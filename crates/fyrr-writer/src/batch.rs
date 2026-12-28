@@ -110,6 +110,10 @@ pub(crate) struct KindStats {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub without_text: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub too_large: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported_type: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding_text_refused: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped_projects: Option<SkippedProjects>,
@@ -136,7 +140,13 @@ impl KindStats {
             .quarantine_entries
             .iter()
             .try_fold(0_u64, |sum, (code, &n)| match code.as_str() {
-                "document_invalid" | "document_oversized" | "embedding_text_refused" if n > 0 => {
+                "document_invalid"
+                | "document_oversized"
+                | "embedding_text_refused"
+                | "pre_index_failed"
+                | "pre_index_skipped"
+                    if n > 0 =>
+                {
                     sum.checked_add(n)
                 }
                 _ => None,

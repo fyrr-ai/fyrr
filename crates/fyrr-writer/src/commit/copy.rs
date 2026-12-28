@@ -677,15 +677,11 @@ fn is_pure_api_namespace(
     identity: &IdentityArtifact,
 ) -> bool {
     policy.settings.namespace.write_api.is_some()
-        && policy.retired_sources.is_empty()
-        && policy.fixed_grants.is_empty()
+        && !policy.has_connector_grants()
         && source.sources.is_empty()
         && destination.sources.is_empty()
         && cursors.is_empty()
-        && manifest
-            .chains
-            .keys()
-            .all(|source_id| source_id == fyrr_core::connector::API_SOURCE_ID)
+        && !manifest.has_connector_sources()
         && carried
             .iter()
             .all(|input| input.kind == IdentityInputKind::Directory)
@@ -1061,9 +1057,9 @@ async fn read_cursors(store: &dyn ObjectStore, root: &Path) -> Result<Vec<(Strin
     locations.sort();
     let mut cursors = crate::io::bounded(locations, |location| async move {
         let bytes = store.get(&location).await?.bytes().await?;
-        let mut state: CursorState =
+        let state: CursorState =
             fyrr_core::parse_contract(&bytes).map_err(|_| WriterError::CursorInvalid)?;
-        state.schema_version = rewritten::<CursorState>(state.schema_version)?;
+        rewritten::<CursorState>(state.schema_version)?;
         Ok((fyrr_storage::relative_path(&location, root), state))
     })
     .await?;
@@ -1104,6 +1100,8 @@ async fn write_cursors(
         state.updated_at = chrono::DateTime::UNIX_EPOCH;
         state.last_complete_listing = None;
         state.without_text = None;
+        state.too_large = None;
+        state.unsupported_type = None;
         // No members are applied in the copy: its first read replaces none.
         if state.kind == SyncKind::Members {
             state.completed_generation = state.rejection_generation;
@@ -1484,7 +1482,11 @@ mod tests {
             }),
             last: None,
             last_complete_listing: None,
+            pre_index: None,
+            pre_index_in_progress: None,
             without_text: None,
+            too_large: None,
+            unsupported_type: None,
             completed_generation: 5,
         };
         let specs = [

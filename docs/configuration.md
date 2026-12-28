@@ -67,6 +67,29 @@ example of the format and leaves out keys that a running deployment may need, su
 | `[namespace]` | Name, language, accents, attributes, vectors, ranking | [Namespace settings](tuning.md) |
 | `[reader]`, `[writer]` | HTTP, cache, limits, schedules, maintenance | [Reader and writer settings](reader-writer.md), and for search depth and memory [Search performance and memory](performance.md) |
 
+### Private notes
+
+To let a person save text from an agent or a local file (needs v0.3.0), start with a
+fresh [write API deployment](http-write.md). Use a dedicated namespace, no connector
+sources and the default `[namespace.write_api]` settings. Keep the administration
+listener and committer enabled. Add this table to every writer serving that storage.
+
+```toml
+[writer.serve.notes]
+max_bytes = 16384
+max_notes = 100
+```
+
+The table enables [writer MCP](http-api.md#private-notes) and reserves `namespace.name`.
+Without it the endpoint is off. The defaults above allow 100 numbered slots per person,
+each holding one UTF-8 text. Set `max_notes` from 1 to 65535 and `max_bytes`
+from 1 to 16384. Clear higher slots before lowering the limit. Changing a limit never
+deletes stored notes.
+
+Issue each person a [key](identity.md#identityapi_keys) with `roles = ["read", "write"]`,
+one unique `usr:` token in `readers` and access to `_api`. Publish the keys and restart
+the services. Review [the risks](security.md#private-notes) before connecting an agent.
+
 ### How fyrr reads the file
 
 - **Where it looks:** `fyrr.toml` in the working directory, `--config PATH`, or the path in
@@ -87,6 +110,22 @@ example of the format and leaves out keys that a running deployment may need, su
   `[namespace]`. The namespace then keeps them, whatever a file says
   ([what is fixed](tuning.md#what-is-fixed)). `writer status` names the ones that differ.
 - **For your editor**, `schemas/config.schema.json` is the JSON Schema of the file.
+
+## HTTP audit log
+
+**Needs v0.3.0.** To record which documents the HTTP reader returned, first
+[agree on access and retention](security.md#search-privacy). Add these settings
+to the existing `[reader.http]` table and restart each reader.
+
+```toml
+audit_log = "/var/log/fyrr/audit.jsonl"
+audit_queries = false
+```
+
+Omit `audit_log` to leave auditing off. Create the private parent directory first,
+or use `audit_log = "stdout"` with a dedicated collector. Only `audit_queries = true`
+adds query text. It has no effect without a destination. Monitor
+[dropped lines](operations.md#http-audit-log) from the first request.
 
 ## Secrets
 
@@ -338,6 +377,7 @@ branch = "main"
 | `intervals.reconcile` | `1d` | How often to list all documents to find deletions and, from v0.3.0, [expired documents](#how-retention_days-works). |
 | `row_error` | absent | The most rows that the source may have. A long document takes several. A sync that would exceed it fails with `source_row_limit`. |
 | `retention_days` | absent | At least 1. Skip documents last changed more than this many days ago. [Removing unchanged documents](#how-retention_days-works) needs v0.3.0. |
+| `pre_index` | absent | [Mask or skip document text](#mask-text-before-indexing-needs-v030) before indexing with `endpoint`, `version`, `timeout` and optional `api_key` (needs v0.3.0). |
 | `settings` | `{}` | How to connect. The page of the connector lists the keys. |
 | `scope` | `{}` | What to read. The page of the connector lists the keys. |
 
@@ -348,6 +388,62 @@ branch = "main"
   every reader on the list sees every document.
 - **Every bundled connector supports both modes.** A connector of your own may support only
   one, and then it refuses the other.
+
+### Mask text before indexing (needs v0.3.0)
+
+To remove sensitive text before it reaches search or an embedding provider,
+add this table to the source. Use a service you trust with the original text.
+The service receives only section text. Titles, heading labels and other
+metadata stay outside the request and remain unmasked.
+
+```toml
+[sources.pre_index]
+endpoint = "https://mask.example.org/document"
+version = "1"
+timeout = "2s"
+api_key = { env = "FYRR_MASK_KEY" }  # optional bearer token
+```
+
+The writer POSTs JSON such as `{"sections":["First paragraph","Second paragraph"]}`.
+Reply with a 2xx status and either `{"sections":["First paragraph","[removed]"]}`
+(one nonempty string per section in the same order) or `{"skip":true}` for the
+whole document. Extra fields fail the request. The endpoint must use HTTPS
+without credentials, query or fragment. Each JSON body may take up to 1 MiB.
+The timeout is 1 ms to 30 s per document. Requests run one at a time per source.
+Their time adds up within the [worker timeout](security.md#revocation).
+Permissions and members bypass the service. After a worker timeout the
+supervisor still runs any outstanding rights reads.
+
+When a batch runs short of worker time, the writer saves completed decisions
+and deletes without advancing the source cursor. On `pre_index_timeout`,
+commit the saved work and run the sync again. The writer reuses those
+decisions. A late batch or a request cut short by earlier work is deferred
+for retry. Its previous version stays searchable. Increase `--timeout` if
+the source takes too long to respond or there is too little time to save a page.
+
+A service timeout counts as a failure if the request had its configured
+timeout. The same applies if that timeout exceeds the entire time available
+for the step and the request used almost all of it.
+
+A skip (`pre_index_skipped`) or failure (`pre_index_failed`, including a redirect
+or invalid response) removes any earlier version at commit. Other
+documents continue. With this setting, the same removal applies to invalid
+input, oversized output and text refused by the embedding service.
+Check `fyrr writer status --sources` for quarantine counts.
+The writer remembers the decision for that source revision, including failures.
+After fixing the service, change `version` to retry. A full scan alone reuses
+the same decisions. Removing the table allows unmasked text into the index
+again. A full content sync can then restore skipped documents. Existing
+masked rows stay masked until their source revision changes.
+
+Enabling the table or changing its settings starts a full read at the next
+content sync. Budget for downloading the source again, one call per document,
+new embeddings and storage. After an interruption, a source with an incremental
+cursor resumes at its last confirmed batch. Switching back to a previous
+version starts a new pass, including after an interrupted removal of the step.
+Change `version` when the service changes its rules.
+Rotating the value of the environment variable alone does not trigger a scan.
+A dry run makes no calls to the step and estimates embedding costs conservatively.
 
 ### How `retention_days` works
 

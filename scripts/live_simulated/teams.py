@@ -16,9 +16,19 @@ CHANNEL = "19:4a95f7d8db4c4e7fae857bcebe0623e6@thread.tacv2"
 TENANT = "2432b57b-0abd-43db-aa7b-16eadd115d34"
 
 
+def _typed(kind, **fields):
+    return {"@odata.type": f"#microsoft.graph.{kind}", **fields}
+
+
 def _message(identity, text, parent=None):
-    user = {"id": IDS[INDEXER], "displayName": "Indexer", "userIdentityType": "aadUser"}
+    user = _typed(
+        "teamworkUserIdentity",
+        id=IDS[INDEXER],
+        displayName="Indexer",
+        userIdentityType="aadUser",
+    )
     return {
+        "@odata.type": "#microsoft.graph.chatMessage",
         "id": identity,
         "replyToId": parent,
         "etag": identity,
@@ -37,9 +47,9 @@ def _message(identity, text, parent=None):
         f"&parentMessageId={parent or identity}",
         "policyViolation": None,
         "eventDetail": None,
-        "from": {"application": None, "device": None, "user": user},
-        "body": {"contentType": "html", "content": f"<div>{text}</div>"},
-        "channelIdentity": {"teamId": TEAM, "channelId": CHANNEL},
+        "from": _typed("chatMessageFromIdentitySet", application=None, device=None, user=user),
+        "body": _typed("itemBody", contentType="html", content=f"<div>{text}</div>"),
+        "channelIdentity": _typed("channelIdentity", teamId=TEAM, channelId=CHANNEL),
         "attachments": [],
         "mentions": [],
         "reactions": [],
@@ -50,7 +60,7 @@ def _message(identity, text, parent=None):
 def fixture(work, marker):
     base = f"/v1.0/teams/{TEAM}/channels/{CHANNEL}"
     post, reply = "1772359200395", "1772359260004"
-    channel = {"id": CHANNEL, "tenantId": TENANT, "membershipType": "standard"}
+    channel = _typed("channel", id=CHANNEL, tenantId=TENANT, membershipType="standard")
     # The example of July 2025 has the role "Member", today's has no role for a member.
     member = {
         "@odata.type": "#microsoft.graph.aadUserConversationMember",

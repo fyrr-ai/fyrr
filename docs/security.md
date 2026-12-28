@@ -34,6 +34,19 @@
 | The reranker (`[namespace.rerank]`) | It gets the query, and the text of candidates that the caller may read | The same |
 | Names of people and groups | The published files hold them only as keyed hashes (HMAC-SHA256 with `identity.hashing_key`). This hides who they are. It does not protect the text of documents | Keep the key secret |
 
+## Private notes
+
+A document can contain instructions that trick an agent into saving, replacing or
+deleting a note. Keep the reader read-only. Enable [private notes](configuration.md#private-notes)
+only on a separate writer address and require confirmation for each change. Expose
+only its MCP route to agents. Use an isolated storage root so another writer cannot
+accept general writes to this namespace. Revoke write keys before disabling notes.
+
+Each `usr:` token must identify one person. Every credential granted that token can
+read the same notes. Never share or reassign it. The writer derives ownership from
+the key configuration. Treat the client label as self-reported. Deletion removes the
+note from the current publication. Retained versions can still contain it.
+
 ## Who may read what
 
 **Who is asking:**
@@ -79,6 +92,28 @@ A personal or unverified address links nobody. A person who is inactive in the d
 refused over stdio and after signing in. An API key that they hold works until you
 [revoke it](http-users.md#revoke-a-key).
 
+## Masking document text (needs v0.3.0)
+
+A [pre-index service](configuration.md#mask-text-before-indexing-needs-v030)
+receives the original text of every section over HTTPS. Trust it with all
+sections, including restricted ones. It must keep each section in place.
+fyrr keeps the connector's readers and grants, discards supplied vectors and
+splits, embeds and stores only the returned text. This does not cover files,
+metadata such as titles and heading labels, or writes through the HTTP API.
+
+**[Upgrade all writers together](upgrades.md#go-back-to-an-older-release)
+before enabling masking.** An older committer can silently leave the original
+text searchable when a new writer submits a masked copy of the same revision.
+Configure every writer alike.
+
+Enabling the step or changing its version costs a full source read and may
+repeat embedding charges. Until publication, readers can still see the
+previous text. A failure or refusal removes that document at commit, even if
+the connector supplies invalid text or the embedding service rejects the
+replacement. Reindexing cannot erase earlier publications, mirrors, backups
+or copies sent to a provider. Start with a new namespace if the original
+text must never enter storage.
+
 ## Revocation
 
 A right that ends at the source passes three steps before readers know:
@@ -88,6 +123,15 @@ A right that ends at the source passes three steps before readers know:
 | 1. Read | The next permissions or members read of the source, or the next read of the directory, finds the change | Up to its interval. **There is no upper limit** while the source, the connector or the writer is down |
 | 2. Publish | The next commit publishes it | Up to `writer.commit.coalescing_timer` with `fyrr writer serve`, and the time of the commit |
 | 3. Notice | Each running reader sees it at its next version check | Up to `reader.version_check_interval`, at most 30 s. At the latest two intervals after the publication, 60 s by default |
+
+Pre-index calls add up during a content read and can delay later batches,
+deletes and rights reads in the same worker. Deletes, unchanged revisions
+under the same rules, permissions and members never call the service.
+The writer limits every request to leave time to save completed decisions.
+[Deferred documents](configuration.md#mask-text-before-indexing-needs-v030)
+keep their previous visibility until processed and committed. The worker
+timeout still ends the entire read, including any outstanding request.
+The supervisor runs unread rights separately after a worker timeout.
 
 A change that you make in fyrr yourself, such as a retired source or a removed key, starts at
 step 2.
@@ -287,7 +331,7 @@ directory takes no key.
 - **The configuration holds no secrets**, only `{ env = "VAR" }`
   [references](configuration.md#secrets). fyrr refuses a secret in the file without repeating
   it, and `fyrr config show` hides secret fields.
-- **Output holds no private data.** Errors, logs, cursors, telemetry and status never carry the
+- **Diagnostics stay private.** Errors, ordinary logs, metrics, cursors, telemetry and status never carry the
   text or title of a document, a person, an e-mail address, a query or a secret.
 - **Encrypted in storage**, with AES-256-GCM under `identity.encryption_key`: directory
   snapshots, membership lists, the SCIM state and stored credentials. Published documents are
@@ -297,6 +341,21 @@ directory takes no key.
   for a connector is decrypted only in the connector's worker. One for the directory or
   for the administration of the writer is decrypted by the writer. Readers never load
   them.
+
+## Search privacy
+
+**Needs v0.3.0.** The optional [HTTP audit log](configuration.md#http-audit-log)
+records the documents the reader returned. It cannot prove delivery or that
+anyone read them. A shared key identifies only the key. Local and stdio readers
+with their own bucket access bypass this log.
+
+Before enabling it, tell people what you collect, why, who can see it and when
+you will delete it. Treat linkable hashes, document IDs and
+[reports with names](cli.md#audit-lookup) as personal data. Restrict access to
+investigators, protect copies in transit and at rest, and delete them on a short
+schedule, for example after 30 days. Include backups and exports. Leave query
+text off unless you have a separate reason and have informed users. People can
+type sensitive data into searches.
 
 ## Worker isolation
 

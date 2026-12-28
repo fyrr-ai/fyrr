@@ -20,6 +20,7 @@ to the source. The [connector table](#connector-destinations) lists source hosts
 | S3 credential client | `sts.<region>.amazonaws.com` or `AWS_ENDPOINT_URL_STS` | Web identity token, role ARN and session name | `AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN` |
 | S3 credential client | ECS at `169.254.170.2` or [EKS Pod Identity](https://docs.aws.amazon.com/eks/latest/userguide/pod-identities.html#pod-id-considerations) at `169.254.170.23` or `[fd00:ec2::23]` | Credential path and, for EKS, authorization token | `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, `AWS_CONTAINER_CREDENTIALS_FULL_URI`, `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` |
 | S3 credential client | EC2 metadata at `169.254.169.254` or `AWS_METADATA_ENDPOINT` | Session token request and role lookup | [Credential order](configuration.md#s3-credentials). Set `AWS_EC2_METADATA_DISABLED=true` outside EC2. |
+| Writer | [Pre-index service](configuration.md#mask-text-before-indexing-needs-v030) (needs v0.3.0) | Original document sections and optional bearer token. No redirects. | `sources.pre_index.endpoint`, `api_key` |
 | Writer | Embedding service | **Document chunks and string attributes** used to fill missing vectors, including writes through the API (`from` selects the attribute). Model catalog requests or a short verification input. | [`embedding.endpoint`](configuration.md#embedding), `model`, `roles.document`, `api_key` |
 | Reader | Embedding service | **Each query text** that needs a vector. Both clients send the model, optional prefix, input type, dimensions and bearer key. | `embedding.endpoint`, `reader_live = true`, `roles.query`. Supply vectors to avoid embedding those inputs. |
 | Reader | Reranker | **Query and text of authorized candidates**, even when the response only returns metadata. A request may substitute `rerank.query` or a string `rerank.attribute`. Also model and optional bearer key. | [`namespace.rerank.endpoint`](tuning.md#namespacererank), `candidates`, `text_chars` (whole record by default). Omit the table at creation or use `rerank.enabled = false` on a search to skip the call. |
@@ -42,20 +43,33 @@ Only allow the hosts of the sources you configure.
 
 | Worker | Destination | Request data in addition to authentication | Setting |
 | --- | --- | --- | --- |
-| GitHub, GitLab, Bitbucket, Azure DevOps, Gitea, Forgejo | `api.github.com`, `gitlab.com`, `api.bitbucket.org`, `dev.azure.com`, `gitea.com`, `codeberg.org` | Installation token exchange for GitHub, repositories, projects, refs, paths, issue and review IDs | `api_endpoint` |
+| GitHub, GitLab, Bitbucket, Gitea, Forgejo | `api.github.com`, `gitlab.com`, `api.bitbucket.org`, `gitea.com`, `codeberg.org` | Installation token exchange for GitHub, repositories, projects, refs, paths, issue and review IDs | `api_endpoint` |
+| Azure DevOps | `dev.azure.com` | Organization, project, work item IDs, wiki and repository IDs and paths | `api_endpoint` with a PAT |
+| [Azure DevOps app](connectors/azure-devops.md#renew-the-content-token) (needs v0.3.0) | `https://login.microsoftonline.com/<tenant_id>/oauth2/v2.0/token` | Tenant ID, client ID, client secret and Azure DevOps scope | `app`, default API origin only |
 | Jira Cloud, Confluence Cloud | `api.atlassian.com`, also the Jira site for site requests | Cloud, project, issue, space, page and user IDs | `api_endpoint`, `cloud_id`, `site_url` |
+| [Jira attachments](connectors/jira.md#attachments-needs-v030) (needs v0.3.0) | `api.atlassian.com`, then `api.media.atlassian.com` | Attachment ID, then a signed URL without the API token | `scope.include_attachments` |
+| [Confluence attachments](connectors/confluence.md#attachments-needs-v030) (needs v0.3.0) | `api.atlassian.com`, then `api.media.atlassian.com` | Page and attachment IDs and version, then a signed URL without the API token | `scope.include_attachments` |
 | Asana, ClickUp, Linear, monday.com, Trello | `app.asana.com`, `api.clickup.com`, `api.linear.app`, `api.monday.com`, `api.trello.com` | Project, list, team and board queries | `api_endpoint` |
 | Airtable, Coda, GitBook, Guru, Miro, Notion | `api.airtable.com`, `coda.io`, `api.gitbook.com`, `api.getguru.com`, `api.miro.com`, `api.notion.com` | Table, document, space, collection, board and page IDs | `api_endpoint` |
+| [Slack attachments](connectors/slack.md#attachments-needs-v030) (needs v0.3.0) | `slack.com`, `files.slack.com`, `files.slack-edge.com` | Channel and file IDs, then a signed redirect without the user token | `scope.include_attachments` |
 | Discord, Slack, HubSpot, Intercom | `discord.com`, `slack.com`, `api.hubapi.com`, `api.intercom.io` | Channels, message ranges, account, CRM property and collection queries | `api_endpoint` |
 | Google Drive and Directory | `www.googleapis.com` and the service account's `token_uri` (normally `oauth2.googleapis.com`) | Signed delegation assertion, scopes, subject, file and directory queries | `api_endpoint` and `service_account` |
 | Gmail, Google Calendar, Google Chat, GCS | `gmail.googleapis.com`, `www.googleapis.com`, `chat.googleapis.com`, `storage.googleapis.com` | Label, message, calendar, space and object requests | `api_endpoint` with a pasted token |
 | Google service account for those four sources (needs v0.3.0) | `oauth2.googleapis.com` | Signed assertion, scopes and delegated user if any | `service_account`, default API origin only |
 | OneDrive, SharePoint, OneNote, Outlook, Outlook Calendar, Teams | `graph.microsoft.com` | Drive, site, section, mailbox, calendar and channel requests | `api_endpoint` |
 | Granola | `public-api.granola.ai` | Space, folder and note IDs, update timestamps and page cursors | `api_endpoint` |
-| Box, Dropbox, Zoom | `api.box.com`, `api.dropboxapi.com` and `content.dropboxapi.com`, `api.zoom.us` and `zoom.us` or regional recording hosts | File paths, folder, meeting and transcript IDs | `api_endpoint` |
+| Box, Dropbox, Zoom | `api.box.com`, `api.dropboxapi.com` and `content.dropboxapi.com`, `api.zoom.us` and `zoom.us` or regional recording hosts | File paths, folder, meeting and transcript IDs | `api_endpoint`, Dropbox downloads can use `content_endpoint` (needs v0.3.0) |
+| Zoom Server-to-Server OAuth (needs v0.3.0) | `https://zoom.us/oauth/token` | Account ID, client ID and client secret | `app`, default API origin only |
+| Dropbox offline access (needs v0.3.0) | `api.dropboxapi.com/oauth2/token` | App key, app secret and refresh token | `app`, default API and download origins only |
+| Box app (needs v0.3.0) | `api.box.com/oauth2/token` | Client ID, client secret, subject type and enterprise or user ID | `app`, default API origin only |
 | Box, OneDrive, SharePoint, Zoom downloads | `*.boxcloud.com`, `*.sharepoint.com`, `*.files.1drv.com`, `my.microsoftpersonalcontent.com`, `*.zoom.us` | Download URL, which can carry its own authorization | File or transcript in scope and API redirect |
 | S3 source | `s3.<region>.amazonaws.com` | Signed list and file requests | `region` or `api_endpoint`, independent of index storage |
-| Azure Blob, Nextcloud, BookStack, Outline, Jira and Confluence Data Center, YouTrack, Zulip | Your server | File paths, book, collection, project, space and channel IDs | `api_endpoint` |
+| S3 source role (needs v0.3.0) | `POST https://sts.<region>.amazonaws.com/` | Signed AssumeRole request with caller key ID, role ARN, session name and optional external ID | [`role`](connectors/s3.md#renew-the-content-credentials) and `region`, no custom endpoint |
+| Azure Blob | Your account's Blob service | Container, prefix and blob names | `api_endpoint`, [Azure account origins only](connectors/azure-blob.md#renew-the-content-token) with `app` |
+| Azure Blob app (needs v0.3.0) | `https://login.microsoftonline.com/<tenant_id>/oauth2/v2.0/token` | Tenant ID, client ID, client secret and Azure Storage scope | `app` |
+| Nextcloud, BookStack, Outline, Jira and Confluence Data Center, YouTrack, Zulip | Your server | File paths, book, collection, project, space and channel IDs | `api_endpoint` |
+| [Salesforce app](connectors/salesforce.md#renew-the-content-token) (needs v0.3.0) | `POST /services/oauth2/token` on your Salesforce My Domain | Client ID and client secret | `app`, HTTPS My Domain `api_endpoint` only |
+| [ServiceNow app](connectors/servicenow.md#renew-the-content-token) (needs v0.3.0) | `POST /oauth_token.do` on your ServiceNow instance | Client ID and client secret | `app`, HTTPS `<instance>.service-now.com` `api_endpoint` only |
 | Dynamics 365, Salesforce, ServiceNow, Zendesk, Snowflake | Your instance | Record filters, fields, knowledge base and ticket IDs or SQL for the selected view | `api_endpoint` |
 | Discourse, MediaWiki, RSS, Web | Your site | Public topic, page or feed paths | `api_endpoint` |
 | IMAP, PostgreSQL, SMB | Your mail, database or file server | Mailbox and message IDs, read-only SQL or share and file paths | `settings.host` and `settings.port` |
@@ -70,7 +84,7 @@ variables to a service. Add them to its `environment` and recreate it.
 
 | Client | CA trust on Linux | Proxy |
 | --- | --- | --- |
-| Rust S3 storage, embedding, reranking, OIDC and directory | `SSL_CERT_FILE` or `SSL_CERT_DIR` | `HTTPS_PROXY` for HTTPS, `HTTP_PROXY` for HTTP, `ALL_PROXY` as fallback. `NO_PROXY` bypasses them. |
+| Rust S3 storage, pre-indexing, embedding, reranking, OIDC and directory | `SSL_CERT_FILE` or `SSL_CERT_DIR` | `HTTPS_PROXY` for HTTPS, `HTTP_PROXY` for HTTP, `ALL_PROXY` as fallback. `NO_PROXY` bypasses them. |
 | Python HTTP connectors including Google Drive and the S3 source | `REQUESTS_CA_BUNDLE`, falling back to `CURL_CA_BUNDLE` | Same proxy variables. The [worker inherits them](security.md#worker-isolation), including lowercase spellings. |
 | Web | Requests' default trust bundle. Environment overrides are disabled. | Intentionally ignores proxies and goes directly to the configured site. |
 | IMAP, PostgreSQL, SMB | IMAP uses system TLS trust including `SSL_CERT_FILE`. [PostgreSQL](connectors/postgresql.md) reads `$HOME/.postgresql/root.crt`. SMB uses SMB encryption. | Direct connections only |

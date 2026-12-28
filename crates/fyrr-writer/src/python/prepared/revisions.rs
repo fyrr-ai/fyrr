@@ -17,7 +17,12 @@ use crate::scratch::index::{Evidence, Index};
 /// and records of the newest that does more than keep a published document
 /// present. Unsigned sequences are stored as JSON, never narrowed to a signed
 /// SQL integer.
-type Summary = (u64, Option<String>, Option<(u64, u64)>);
+type Summary = (
+    u64,
+    Option<String>,
+    Option<(String, String)>,
+    Option<(u64, u64)>,
+);
 
 /// Whether `doc` is a same-revision zero-record intent: only presence, as the
 /// committer preserves its published records.
@@ -129,7 +134,12 @@ impl PendingRevisions {
                                 doc.source_revision.clone()
                             };
                             let rows = old.as_ref().and_then(|(.., rows)| *rows);
-                            new = Some((sequence, revision, rows));
+                            let processed = doc.pre_index.as_ref().and_then(|step| {
+                                doc.source_revision
+                                    .as_ref()
+                                    .map(|revision| (step.clone(), revision.clone()))
+                            });
+                            new = Some((sequence, revision, processed, rows));
                         }
                         if !presence_only(doc)
                             && let Some((.., rows)) = &mut new
@@ -150,6 +160,48 @@ impl PendingRevisions {
             })?;
         }
         Ok(index)
+    }
+
+    /// Include decisions that left only a tombstone. They are never exposed
+    /// as live revisions to the connector or to permission scans.
+    pub(super) async fn processed(
+        &self,
+        dataset: Option<&lance::Dataset>,
+        roots: &[String],
+        step: &str,
+    ) -> Result<BTreeMap<String, String>> {
+        let mut result = BTreeMap::new();
+        if let Some(dataset) = dataset {
+            let (states, _) =
+                crate::apply::content_state(dataset, &self.source, roots, &Default::default())
+                    .await?;
+            for (root, state) in states {
+                if !state.content_purged
+                    && state.pre_index.as_deref() == Some(step)
+                    && let Some(revision) = state.revision
+                {
+                    result.insert(root, revision);
+                }
+            }
+        }
+        if !self.paths.is_empty() {
+            self.summary().await?.read_batch(|batch| {
+                for root in roots {
+                    if let Some((_, _, processed, _)) =
+                        batch.get::<Summary>(Evidence::PendingRevision, root)?
+                    {
+                        result.remove(root);
+                        if let Some((policy, revision)) = processed
+                            && policy == step
+                        {
+                            result.insert(root.clone(), revision);
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(result)
     }
 
     /// The rows the pending envelopes give each root, in root order: those of
@@ -330,7 +382,7 @@ async fn overlay_revisions(
     if !roots.is_empty() {
         index.read_batch(|batch| {
             for root in roots {
-                if let Some((sequence, revision, _)) =
+                if let Some((sequence, revision, ..)) =
                     batch.get::<Summary>(Evidence::PendingRevision, root)?
                 {
                     if let Some(revision) = revision {

@@ -44,6 +44,7 @@ use tokio::task::JoinSet;
 
 mod body;
 mod execute;
+pub(crate) mod notes;
 mod order;
 mod parse;
 mod retry;
@@ -479,6 +480,22 @@ pub(crate) async fn handle(api: &WriteApi, config: &Config, request: Request) ->
     }
 }
 
+fn json_headers(headers: &axum::http::HeaderMap) -> Result<(), ApiError> {
+    if !headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(';')
+                .next()
+                .is_some_and(|t| t.trim() == "application/json")
+        })
+        || headers.contains_key(header::CONTENT_ENCODING)
+    {
+        return Err(ApiError::UNSUPPORTED_MEDIA_TYPE);
+    }
+    Ok(())
+}
+
 async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Response, ApiError> {
     let issue = request.uri().path().ends_with("/write-key");
     let namespace = request
@@ -505,31 +522,16 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
             Some(namespace),
         )
         .await?;
-    let admin = grant.roles.contains(&ApiKeyRole::Admin);
-    let permit = || {
-        api.capacity
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| ApiError::BUSY)
-    };
+    if config.writer.serve.notes.is_some() && namespace == config.namespace.name {
+        return Err(ApiError::FORBIDDEN);
+    }
     let config = &config.named(namespace);
     if issue {
-        let _permit = permit()?;
+        let _permit = api.capacity.try_acquire().map_err(|_| ApiError::BUSY)?;
         return retry::issue(config, &grant.subject).await;
     }
     let headers = request.headers();
-    if !headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.split(';')
-                .next()
-                .is_some_and(|t| t.trim() == "application/json")
-        })
-        || headers.contains_key(header::CONTENT_ENCODING)
-    {
-        return Err(ApiError::UNSUPPORTED_MEDIA_TYPE);
-    }
+    json_headers(headers)?;
     let max = config.writer.envelope_max_bytes().as_u64();
     let length = headers
         .get(header::CONTENT_LENGTH)
@@ -538,10 +540,25 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
     if length.is_some_and(|length| length > max) {
         return Err(ApiError::BODY_TOO_LARGE);
     }
+    let done = submit(api, config, request.into_body(), grant).await?;
+    Ok(Json(done).into_response())
+}
+
+async fn submit(
+    api: &WriteApi,
+    config: &Config,
+    body: Body,
+    grant: fyrr_core::identity::ApiKeyGrant,
+) -> Result<WriteResponse, ApiError> {
+    let admin = grant.roles.contains(&ApiKeyRole::Admin);
     let upload = api.uploads.try_acquire().map_err(|_| ApiError::BUSY)?;
     let turn = api.order.upload(&config.namespace.name);
-    let (bytes, received) = api.upload_bytes.empty().read(request.into_body()).await?;
-    let permit = permit()?;
+    let (bytes, received) = api.upload_bytes.empty().read(body).await?;
+    let permit = api
+        .capacity
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::BUSY)?;
     drop(upload);
     // Take a turn and preparation space in the same order. Keep the upload
     // charged until preparation takes over, even while waiting for space.
@@ -583,13 +600,12 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
         spent: api.spent.clone(),
         turn,
     };
-    let done = tokio::spawn(async move {
+    tokio::spawn(async move {
         let _permit = permit;
         execute(&config, &queue, &removals, body, held).await
     })
     .await
-    .map_err(|_| ApiError::UNAVAILABLE)??;
-    Ok(Json(done).into_response())
+    .map_err(|_| ApiError::UNAVAILABLE)?
 }
 
 /// The body as the route reads it, of at most [`MAX_ROWS`] rows: upserts,

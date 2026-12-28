@@ -9,7 +9,7 @@ use arrow_array::Array;
 use futures::TryStreamExt;
 use fyrr_core::config::Config;
 use fyrr_core::envelope::{DocumentIntent, EnvelopeDocument, EnvelopePayload, PreparedEnvelope};
-use fyrr_core::publication::{DocumentLayout, EmptyMetadata};
+use fyrr_core::publication::{ContentManifest, DocumentLayout, EmptyMetadata};
 use fyrr_reader::embedding::digest;
 use lance::Dataset;
 use std::collections::{BTreeMap, BTreeSet};
@@ -87,6 +87,38 @@ pub(crate) struct Verified {
     pub empty_metadata: Option<EmptyMetadata>,
 }
 
+impl Verified {
+    /// Combine changed live rows with the guarantees for unchanged rows before
+    /// deciding which indexes to build and publishing the same guarantees.
+    pub(crate) fn include_previous(&mut self, previous: Option<&ContentManifest>) {
+        let Some(previous) = previous else { return };
+        let mut layout = previous.document_layout().into_owned();
+        if let Some(changed) = &self.documents {
+            layout.one_record_per_document &= changed.one_record_per_document;
+            layout.uri_is_root &= changed.uri_is_root;
+            if layout.single_source != changed.single_source {
+                layout.single_source = None;
+            }
+            self.empty_metadata = self
+                .empty_metadata
+                .take()
+                .zip(previous.stats.empty_metadata.as_ref())
+                .map(|(mut proof, prior)| {
+                    proof.author &= prior.author;
+                    proof.project &= prior.project;
+                    proof.updated_at &= prior.updated_at;
+                    proof.attributes &= prior.attributes;
+                    proof
+                });
+        } else {
+            // A deletion or policy update introduces no live values.
+            self.empty_metadata
+                .clone_from(&previous.stats.empty_metadata);
+        }
+        self.documents = Some(layout);
+    }
+}
+
 /// Before visibility, independently reread declared changed roots and check logical keys/state.
 /// Returns what it applied of each envelope that has patches or conditions: one that
 /// a later envelope of this publication replaced or deleted is not counted.
@@ -99,6 +131,8 @@ pub(crate) async fn verify_publication(
     written: &Written,
 ) -> Result<Verified> {
     let mut verified = Verified::default();
+    // An omission proof must cover all live rows in this publication.
+    let check_metadata = envelopes.iter().any(super::api_content);
     // What the envelopes say of each root, by source: its rows are read once, however
     // many of them name it, and in one scan with those of a document of every other
     // envelope of a group.
@@ -155,7 +189,7 @@ pub(crate) async fn verify_publication(
                 let sources = strings(&batch, "source_id")?;
                 let texts = strings(&batch, "searchable_text")?;
                 let revisions = strings(&batch, "source_revision")?;
-                let metadata = if config.namespace.settings.write_api.is_some() {
+                let metadata = if check_metadata {
                     let column = |name| {
                         batch
                             .column_by_name(name)

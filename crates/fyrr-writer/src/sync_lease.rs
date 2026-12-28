@@ -194,7 +194,8 @@ impl CursorLease {
         mode: PutMode,
         ttl: Duration,
     ) -> Result<HeldLease<CursorState>> {
-        state.schema_version = rewritten::<CursorState>(state.schema_version)?;
+        // Keep 2.0 writable by older workers until this source opts in.
+        rewritten::<CursorState>(state.schema_version)?;
         let now = fyrr_core::clock::now();
         if state.lease.as_ref().is_some_and(|l| l.expires_at > now) {
             return Err(WriterError::SyncBusy);
@@ -501,7 +502,7 @@ impl CursorLease {
 
 pub fn initial_cursor(config: &Config, source: &str, kind: SyncKind) -> CursorState {
     CursorState {
-        schema_version: fyrr_core::connector::CURSOR_CONTRACT_VERSION,
+        schema_version: fyrr_core::SchemaVersion::new(2, 0),
         namespace: config.namespace.name.clone(),
         source_id: source.into(),
         kind,
@@ -513,7 +514,11 @@ pub fn initial_cursor(config: &Config, source: &str, kind: SyncKind) -> CursorSt
         lease: None,
         last: None,
         last_complete_listing: None,
+        pre_index: None,
+        pre_index_in_progress: None,
         without_text: None,
+        too_large: None,
+        unsupported_type: None,
         completed_generation: 0,
     }
 }

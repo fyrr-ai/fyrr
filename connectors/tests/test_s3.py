@@ -3,6 +3,7 @@
 import hashlib
 import sys
 from dataclasses import asdict
+from datetime import UTC, datetime
 from http.client import HTTPMessage
 from itertools import product
 from urllib.parse import parse_qs, urlsplit
@@ -47,6 +48,11 @@ LAST = (
 
 def _serve(calls):
     replies: dict[str | tuple[str, str], Answer] = {
+        ("expired-marker-s3-key", NEXT): (
+            400,
+            b"<Error><Code>ExpiredToken</Code><Message>response-marker</Message></Error>",
+            {},
+        ),
         LIST: (200, FIRST.encode(), {}),
         NEXT: (200, LAST.encode(), {}),
         GET: (200, BODY, {"ETag": '"abc-2"'}),
@@ -251,7 +257,183 @@ def test_quarantine(s3):
     assert [path for path, _ in calls] == [LIST, NEXT]
 
 
+ROLE = {
+    "role_arn": "arn:aws:iam::123456789012:role/team/read",
+    "access_key_id": SETTINGS["access_key_id"],
+    "secret_access_key": SETTINGS["secret_access_key"],
+    "external_id": {"env": "FYRR_TEST_S3_TOKEN"},
+}
+LOGIN = {"role": ROLE, "region": "eu-central-1"}
+STS = """<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+<AssumeRoleResult><Credentials><AccessKeyId>issued-{n}</AccessKeyId>
+<SecretAccessKey>marker-secret</SecretAccessKey><SessionToken>marker-{n}</SessionToken>
+<Expiration>{expires}</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>"""
+
+
+@pytest.fixture
+def aws(s3, monkeypatch):
+    _, replies, _, _ = s3
+    calls = []
+    issued = []
+    clock = {"now": 1_900_000_000, "advance": 0}
+    monkeypatch.setattr("time.time", lambda: clock["now"])
+    monkeypatch.setattr("requests.sessions.get_netrc_auth", lambda url: pytest.fail(".netrc"))
+    session = _http.session
+
+    def answer(request):
+        auth = request.headers["Authorization"]
+        assert "Cookie" not in request.headers and "synthetic-SECRET" not in auth
+        if request.method == "POST":
+            assert request.url == "https://sts.eu-central-1.amazonaws.com/"
+            assert auth.startswith("AWS4-HMAC-SHA256 Credential=synthetic-KEY/")
+            assert "/eu-central-1/sts/aws4_request" in auth
+            assert request.headers["Content-Type"] == "application/x-www-form-urlencoded"
+            assert "X-Amz-Security-Token" not in request.headers
+            assert parse_qs(request.body) == {
+                "Action": ["AssumeRole"],
+                "Version": ["2011-06-15"],
+                "RoleArn": [ROLE["role_arn"]],
+                "RoleSessionName": ["fyrr-s3"],
+                "ExternalId": ["synthetic-TOKEN"],
+            }
+            issued.append(len(calls))
+            expires = (
+                datetime.fromtimestamp(clock["now"] + 100, UTC).isoformat().replace("+00:00", "Z")
+            )
+            reply = STS.format(n=len(issued), expires=expires).encode()
+            return replies.get("sts", (200, reply, {"Set-Cookie": "session=marker"}))
+        assert request.url.startswith("https://s3.eu-central-1.amazonaws.com/")
+        path = request.path_url
+        key = auth.split("Credential=")[1].split("/")[0]
+        if key.startswith("issued-"):
+            assert key == f"issued-{len(issued)}"
+            assert request.headers["X-Amz-Security-Token"] == f"marker-{len(issued)}"
+        else:
+            assert "X-Amz-Security-Token" not in request.headers
+        if path == GET:
+            assert request.headers["If-Match"] == '"abc-2"' and "if-match" in auth
+        clock["now"] += clock["advance"]
+        calls.append((key, path))
+        return replies.get((key, path), replies[path])
+
+    def opened(headers=None):
+        client = session(headers)
+        client.mount("https://", WorldAdapter(answer))
+        return client
+
+    monkeypatch.setattr(_http, "session", opened)
+    return replies, calls, issued, clock
+
+
+def test_assume_role(aws):
+    replies, calls, issued, clock = aws
+    expired = b"<Error><Code>ExpiredToken</Code></Error>"
+    replies["issued-1", NEXT] = (400, expired, {})
+    replies["issued-2", GET] = (403, expired, {})
+    [batch] = _fixed(LOGIN, {}).content(None)
+    assert issued == [0, 2, 4]
+    assert [path for _, path in calls] == [LIST, NEXT, NEXT, GET, GET]
+    assert "marker" not in repr((batch.cursor, batch.changes.to_pylist()))
+    calls.clear()
+    issued.clear()
+    del replies["issued-1", NEXT], replies["issued-2", GET]
+    clock["advance"] = 91  # Enter the renewal window with nine seconds left.
+    [batch] = _fixed(LOGIN, {}).content(None)
+    assert issued == [0, 1, 2] and len(calls) == 3
+    clock["advance"] = 0
+    for path, code in (
+        (NEXT, "ExpiredToken"),
+        (GET, "TokenRefreshRequired"),
+        (GET, "InvalidToken"),
+    ):
+        calls.clear()
+        issued.clear()
+        good = replies[path]
+        replies[path] = (403, f"<Error><Code>{code}</Code></Error>".encode(), {})
+        with pytest.raises(ValueError, match=r"^s3_credentials_refused$"):
+            list(_fixed(LOGIN, {}).content(None))
+        assert issued == [0, len(calls) - 1] and [p for _, p in calls[-2:]] == [path, path]
+        replies[path] = good
+
+
+def test_role_profiles(aws, monkeypatch):
+    replies, calls, issued, _ = aws
+    profiles = []
+    for user in ("alice", "bob"):
+        key, secret = user.upper(), user.upper() + "_SECRET"
+        monkeypatch.setenv(key, user)
+        monkeypatch.setenv(secret, user + "-secret")
+        profiles.append(
+            dict(user_id=user, access_key_id={"env": key}, secret_access_key={"env": secret})
+        )
+
+    def access():
+        settings = dict(LOGIN, profiles=profiles)
+        result = testkit.run_sync(
+            "s3", "permissions", settings=settings, scope=SCOPE, permissions="sync"
+        )
+        return result.documents[0]["body"]["documents"]
+
+    for code in ("ExpiredToken", "SignatureDoesNotMatch", "InvalidAccessKeyId"):
+        replies["alice", GET] = (403, f"<Error><Code>{code}</Code></Error>".encode(), {})
+        [grant] = access()
+        assert grant["readers"] == ["usr:profile:testkit-source:bob"]
+        assert len(issued) == 1 and ("alice", GET) in calls and ("bob", GET) in calls
+        issued.clear()
+    monkeypatch.setenv("ALICE", "synthetic-TOKEN")
+    with pytest.raises(ConfigError, match="dedicated"):
+        access()
+    assert not issued
+
+
+def test_sts_failure(aws):
+    replies, calls, issued, _ = aws
+    valid = STS.format(n=1, expires="2030-03-17T17:48:20Z")
+    for body in (
+        "",
+        "<!DOCTYPE x>" + valid,
+        valid + " " * 65536,
+        valid.replace("issued-1", ""),
+        valid.replace("marker-secret", " "),
+        valid.replace("marker-1", ""),
+        valid.replace("<Expiration>", "<SessionToken>x</SessionToken><Expiration>"),
+        valid.replace("Expiration", "Missing"),
+        valid.replace("Z", "+01:00"),
+        valid.replace("2030", "2000"),
+        valid.replace("2030", "9999"),
+        valid.replace("03-17", "02-31"),
+        valid.replace("<Credentials>", "<Credentials/><Credentials>"),
+    ):
+        replies["sts"] = (200, body.encode(), {})
+        with pytest.raises(ValueError, match=r"^s3_credentials_invalid$"):
+            list(_fixed(LOGIN, {}).content(None))
+    for status in (400, 403, 307):
+        issued.clear()
+        replies["sts"] = (status, b"marker-secret", {"Location": "https://other.example/"})
+        code = "http_failure" if status == 307 else "s3_credentials_refused"
+        with pytest.raises(ValueError, match=f"^{code}$"):
+            list(_fixed(LOGIN, {}).content(None))
+        assert issued == [0]
+    assert not calls
+
+
 def test_scope_and_origin():
+    profile = dict(
+        user_id="a", access_key_id=ROLE["external_id"], secret_access_key={"env": "OTHER"}
+    )
+    for invalid in (
+        {},
+        dict(SETTINGS, role=ROLE),
+        dict(LOGIN, session_token=SETTINGS["session_token"]),
+        dict(LOGIN, api_endpoint="https://other.example"),
+        dict(role=dict(ROLE, role_arn="arn:aws:iam::123456789012:user/read")),
+        dict(role=dict(ROLE, session_name="bad name")),
+        dict(LOGIN, profiles=[profile]),
+    ):
+        with pytest.raises(ConfigError):
+            Settings.parse(invalid)
+    role = Settings.parse(LOGIN).role
+    assert role and role.session_name == "fyrr-s3"
     assert Settings.parse(SETTINGS).api_endpoint == "https://s3.eu-central-1.amazonaws.com"
     for prefix in ("", "/", "/team/", "team//", "team/../", ".", " ", "team\\"):
         with pytest.raises(ConfigError, match="prefix"):
@@ -266,7 +448,7 @@ def test_scope_and_origin():
             Settings.parse({**SETTINGS, "api_endpoint": origin})
 
 
-def test_mixed_files(s3):
+def test_mixed_files(s3, monkeypatch):
     run, replies, calls, settings = s3
     before, after = ("/example/Team%20%2B/" + name for name in ("a.txt", "z.txt"))
     replies[before] = replies[after] = replies[GET]
@@ -317,8 +499,23 @@ def test_mixed_files(s3):
     calls.clear()
     run()
     assert [path for path, _ in calls] == [LIST, GET, after]
-    for body in (b"", b"<Error><Code>InvalidAccessKeyId</Code></Error>"):
-        replies[GET] = (403, body, {})
+    for path, code in (
+        (GET, ""),
+        (LIST, "AccessDenied"),
+        (GET, "InvalidAccessKeyId"),
+        (LIST, "ExpiredToken"),
+        (LIST, "InvalidClientTokenId"),
+        (GET, "ExpiredTokenException"),
+    ):
+        good = replies[path]
+        replies[path] = (403, f"<Error><Code>{code}</Code></Error>".encode() if code else b"", {})
+        failure = "http_failure" if code in ("", "AccessDenied") else "s3_credentials_refused"
+        with pytest.raises(ValueError, match=failure):
+            run()
+        replies[path] = good
+    monkeypatch.setattr(_http.time, "sleep", lambda wait: None)
+    for status in (429, 500, 503):
+        replies[GET] = (status, b"<Error><Code>ExpiredToken</Code></Error>", {})
         with pytest.raises(ValueError, match="http_failure"):
             run()
 

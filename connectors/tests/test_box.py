@@ -12,7 +12,7 @@ from documents import pdf, word
 from fake_http import JsonHandler, Serving, WorldAdapter
 from file_scans import scan
 
-from fyrr_connectors import _http, runtime, testkit
+from fyrr_connectors import _http, _snapshot_http, host, runtime, testkit
 from fyrr_connectors.box import connector
 from fyrr_connectors.box.config import Scope
 from fyrr_connectors.config import ConfigError
@@ -59,7 +59,8 @@ def box_server():
             query = parse_qs(url.query, keep_blank_values=True)
             auth = self.headers.get("Authorization")
             if auth not in views:
-                return self.send_json(401, {})
+                status = {"Bearer denied-marker": 403, "Bearer limited-marker": 429}
+                return self.send_json(status.get(auth, 401), {"error": "response-marker"})
             start, end, files = views[auth]
             identity, action = url.path.split("/")[-2:]
             calls.append(action)
@@ -121,6 +122,144 @@ def box(monkeypatch, box_api):
         return testkit.run_sync("box", kind, settings=settings, scope=scope)
 
     return run, last, bodies, views, settings, scope
+
+
+def test_app_renewal(monkeypatch, caplog, capsys):
+    caplog.set_level("DEBUG")
+    secret = "marker-secret+&="
+    monkeypatch.setenv("FYRR_SECRET", secret)
+    monkeypatch.setenv("FYRR_PERSONAL", "marker-personal")
+    monkeypatch.setenv("FYRR_BOB", "marker-bob")
+    app = dict(
+        client_id="client",
+        client_secret={"env": "FYRR_SECRET"},
+        subject_type="enterprise",
+        subject_id="42",
+    )
+    settings = {"app": app}
+    personal = {"access_token": {"env": "FYRR_PERSONAL"}}
+    scope = {"folder_id": "42"}
+    calls = []
+    issued = []
+    now = 0
+    login = api = 200
+    invalid = None
+    original = _http.session
+
+    def answer(request):
+        nonlocal now
+        auth = request.headers.get("Authorization")
+        if request.method == "POST":
+            assert request.url == "https://api.box.com/oauth2/token"
+            assert auth is None and "Cookie" not in request.headers
+            assert request.headers["Content-Type"] == "application/x-www-form-urlencoded"
+            assert parse_qs(request.body) == {
+                "grant_type": ["client_credentials"],
+                "client_id": ["client"],
+                "client_secret": [secret],
+                "box_subject_type": [app["subject_type"]],
+                "box_subject_id": ["42"],
+            }
+            if login != 200:
+                return login, {"error": secret}, {}
+            if invalid is not None:
+                return 200, invalid, {}
+            token = f"marker-issued-{len(issued)}"
+            issued.append("Bearer " + token)
+            return 200, {"access_token": token, "expires_in": 100}, {}
+        url = urlsplit(request.url)
+        assert url.netloc == "api.box.com"
+        calls.append(auth)
+        if api != 200 or auth == "Bearer marker-personal":
+            return (401 if api == 200 else api), {"error": auth}, {"Retry-After": "0"}
+        if url.path == "/2.0/folders/42/items":
+            if "marker" not in parse_qs(url.query):
+                if auth != "Bearer marker-bob":
+                    now += 95
+                return 200, {"entries": [], "next_marker": NEXT}, {}
+            return 200, {"entries": [FILE], "next_marker": None}, {}
+        assert url.path == "/2.0/files/7/content"
+        if len(issued) == 2:
+            return 401, {"error": auth}, {}
+        return 200, BODY, {}
+
+    def session(headers=None):
+        opened = original(headers)
+        opened.mount("https://", WorldAdapter(answer))
+        return opened
+
+    monkeypatch.setattr(_http, "session", session)
+    monkeypatch.setattr(_snapshot_http, "monotonic", lambda: now, raising=False)
+    monkeypatch.setattr(_http.time, "sleep", lambda wait: None)
+    monkeypatch.setattr("requests.sessions.get_netrc_auth", lambda url: ("user", "password"))
+    [batch] = scan("box", settings, scope, {}, readers=[]).content(None)
+    [row] = batch.changes.to_pylist()
+    first, second, third = issued
+    assert calls == [first, second, second, third]
+    assert row["root_id"] == "box:42:7"
+    output = [row, batch.cursor]
+    calls.clear()
+    app["subject_type"] = "user"
+    profiles = [
+        {"user_id": "alice", **personal},
+        {"user_id": "bob", "access_token": {"env": "FYRR_BOB"}},
+    ]
+    known = {row["root_id"]: row["source_revision"]}
+    source = scan("box", settings | {"profiles": profiles}, scope, known, readers=[])
+    [grant] = next(source.permissions(None)).documents
+    assert list(grant.readers) == ["usr:profile:docs:bob"]
+    assert calls.count("Bearer marker-bob") == 6
+    assert calls.count("Bearer marker-personal") == 2
+    assert len(issued) == 6
+    monkeypatch.setenv("FYRR_PERSONAL", secret)
+    with pytest.raises(ConfigError, match="dedicated token"):
+        next(
+            scan("box", settings | {"profiles": profiles}, scope, known, readers=[]).permissions(
+                None
+            )
+        )
+
+    for login, status, count, cause in [
+        (400, 200, 0, "credential_refused"),
+        (401, 200, 0, "credential_refused"),
+        (403, 200, 0, "permission_missing"),
+        (429, 200, 0, "rate_limited"),
+        (500, 200, 0, "other"),
+        (503, 200, 0, "other"),
+        (200, 401, 2, "credential_refused"),
+        (200, 403, 1, "permission_missing"),
+        (200, 429, 6, "rate_limited"),
+        (200, 500, 6, "other"),
+        (200, 503, 6, "other"),
+    ]:
+        api = status
+        calls.clear()
+        with pytest.raises((_http.ApiError, ValueError)) as failure:
+            next(scan("box", settings, scope, {}).content(None))
+        report = host._failure(failure.value)
+        assert len(calls) == count and report["cause"] == cause
+        assert (report["code"] == "box_token_refused") == (login in (400, 401))
+        output.extend([str(failure.value), report])
+    login = api = 200
+    valid = {"access_token": "marker-issued", "expires_in": 100}
+    for body in (
+        b"marker-invalid",
+        b" " * (64 << 10) + json.dumps(valid).encode(),
+        [],
+        {},
+        valid | {"error": secret},
+        valid | {"access_token": "bad token"},
+        *(valid | {"expires_in": n} for n in (False, True, 0, -1, 2**31, "1", 1.5)),
+    ):
+        invalid = body
+        with pytest.raises(ValueError, match=r"^box_token_invalid$") as failure:
+            next(scan("box", settings, scope, {}).content(None))
+        output.extend([str(failure.value), host._failure(failure.value)])
+    for config in ({}, settings | personal, settings | {"api_endpoint": "https://other.test"}):
+        with pytest.raises(ConfigError):
+            scan("box", config, scope, {})
+    output.extend([caplog.text, *capsys.readouterr()])
+    assert "marker-" not in str(output)
 
 
 def test_direct_versioned_files(box):

@@ -818,6 +818,88 @@ scope.team_id = "c5016ea0-d0a7-42db-aa67-463aea143149"
         let fixed = "permissions = \"fixed\"\nreaders = [\"grp:x\"]";
         let account = "service_account = {env='KEY'}";
         let token = "access_token = {env='TOKEN'}";
+        let group = "group='team@example.org'";
+        let team = "group='team@example.org'\nadmin='admin@example.org'";
+        let single = "account='ops@example.org'";
+        let profiles = "profiles=[{user_id='reader',access_token={env='READER'}}]";
+        for (mode, login, scope, valid) in [
+            (sync, account, "", false),
+            (sync, account, group, false),
+            (sync, account, &format!("{single}\nsince_days=7"), false),
+            (
+                sync,
+                account,
+                &format!("{single}\nadmin='admin@example.org'"),
+                false,
+            ),
+            (sync, account, &format!("{team}\n{single}"), false),
+            (fixed, account, team, false),
+            (sync, token, team, false),
+            (sync, &format!("{account}\n{profiles}"), team, false),
+            (sync, account, team, true),
+            (sync, &format!("{account}\n{profiles}"), single, true),
+            (fixed, token, single, true),
+        ] {
+            let path = sandbox.input(
+                "fyrr.toml",
+                &config_with(&format!(
+                    "\n[[sources]]\nid='mail'\ntype='gmail'\n{mode}\n[sources.scope]\nlabel_id='INBOX'\n{scope}\n[sources.settings]\n{login}\n"
+                )),
+            );
+            let config = config_arg(&path);
+            let output = fyrr(&["--config", &config, "config", "check", "--no-env"], false);
+            let (_, stderr) = text(&output);
+            assert_eq!(
+                output.status.code(),
+                Some(if valid { 0 } else { EXIT_CONFIG }),
+                "{mode} {login} {scope}: {stderr}"
+            );
+        }
+        let id = "11111111-1111-4111-8111-111111111111";
+        let app = format!("app={{tenant_id='{id}',client_id='{id}',client_secret={{env='KEY'}}}}");
+        let mailbox = format!("mailbox_id='{id}'");
+        let team = format!("group_id='{id}'");
+        let profiles = format!("profiles=[{{user_id='{id}',access_token={{env='READER'}}}}]");
+        for (mode, login, scope, valid) in [
+            (sync, app.as_str(), team.as_str(), true),
+            (sync, &app, &format!("{team}\nsince_days=365"), true),
+            (sync, &app, &format!("{team}\nsince_days=366"), false),
+            (sync, &app, "group_id='invalid'", false),
+            (sync, &app, &format!("{team}\n{mailbox}"), false),
+            (fixed, &app, "", false),
+            (fixed, &app, &team, false),
+            (sync, token, &team, false),
+            (sync, &format!("{app}\n{profiles}"), &team, false),
+            (
+                sync,
+                &format!("{app}\napi_endpoint='https://other.example'"),
+                &team,
+                false,
+            ),
+            (sync, &app, &mailbox, false),
+            (fixed, &app, &mailbox, true),
+            (fixed, &app, &format!("{mailbox}\nsince_days=7"), false),
+        ] {
+            let path = sandbox.input("fyrr.toml", &config_with(&format!(
+                "\n[[sources]]\nid='mail'\ntype='outlook'\n{mode}\n[sources.scope]\nfolder_id='inbox'\n{scope}\n[sources.settings]\n{login}\n"
+            )));
+            let output = fyrr(
+                &[
+                    "--config",
+                    &config_arg(&path),
+                    "config",
+                    "check",
+                    "--no-env",
+                ],
+                false,
+            );
+            assert_eq!(
+                output.status.code(),
+                Some(if valid { 0 } else { EXIT_CONFIG }),
+                "{mode} {login} {scope}: {}",
+                text(&output).1
+            );
+        }
         let choice = "settings: set exactly one of access_token or service_account";
         let endpoint = "settings.api_endpoint: use the default API with service_account";
         let subject = "settings.subject: required with service_account";
@@ -860,6 +942,269 @@ scope.team_id = "c5016ea0-d0a7-42db-aa67-463aea143149"
                     );
                 }
             }
+        }
+        let check_app = |provider: &str, scope: &str, login: &str, error: &str| {
+            let user = match provider {
+                "salesforce" => "005000000000001AAA",
+                "servicenow" => "11111111111111111111111111111111",
+                _ => "alice",
+            };
+            let field = if provider == "s3" {
+                "secret_access_key={env='PERSONAL'},access_key_id"
+            } else if provider == "azure-devops" {
+                "personal_access_token"
+            } else {
+                "access_token"
+            };
+            let path = sandbox.input(
+                "fyrr.toml",
+                &config_with(&format!(
+                    "\n[[sources]]\nid='{provider}'\ntype='{provider}'\n{sync}\nscope.{scope}\n[sources.settings]\n{login}\nprofiles=[{{user_id='{user}',{field}={{env='ALICE'}}}}]\n"
+                )),
+            );
+            let config = config_arg(&path);
+            let output = fyrr(&["--config", &config, "config", "check", "--no-env"], false);
+            let (_, stderr) = text(&output);
+            if error.is_empty() {
+                assert!(output.status.success(), "{stderr}");
+            } else {
+                assert_eq!(output.status.code(), Some(EXIT_CONFIG), "{stderr}");
+                assert!(stderr.contains(&format!("sources[0].{error}")), "{stderr}");
+            }
+        };
+        let role = "role={role_arn='arn:aws:iam::123456789012:role/path/read',access_key_id={env='KEY'},secret_access_key={env='SECRET'},external_id={env='ID'}}";
+        let keys = "access_key_id={env='KEY'}\nsecret_access_key={env='SECRET'}";
+        let choice = "settings: set either role or access_key_id and secret_access_key";
+        for (login, error) in [
+            ("", choice),
+            ("access_key_id={env='KEY'}", choice),
+            (&format!("{role}\n{keys}"), choice),
+            (&format!("{role}\nsession_token={{env='TOKEN'}}"), choice),
+            (
+                &format!("{role}\napi_endpoint='https://other.example'"),
+                "settings.api_endpoint: use the default AWS endpoint",
+            ),
+            (
+                &role.replace("123456789012", "123"),
+                "settings.role.role_arn",
+            ),
+            (
+                &role.replace("'ID'", "'ALICE'"),
+                "settings.profiles: use dedicated credentials",
+            ),
+            (
+                &role.replace("'KEY'", "'PERSONAL'"),
+                "settings.profiles: use dedicated credentials",
+            ),
+            (role, ""),
+            (&format!("{keys}\nsession_token={{env='TOKEN'}}"), ""),
+        ] {
+            check_app("s3", "bucket='example'\nscope.prefix='team/'", login, error);
+        }
+        let app = "app = {client_id='client', client_secret={env='KEY'}, subject_type='enterprise', subject_id='42'}";
+        let dropbox =
+            "app = {client_id='client', client_secret={env='KEY'}, refresh_token={env='REFRESH'}}";
+        let choice = "settings: set exactly one of access_token or app";
+        for (login, error) in [
+            ("", choice),
+            (&format!("{app}\n{token}"), choice),
+            (
+                &format!("{app}\napi_endpoint='https://other.example'"),
+                "settings.api_endpoint: use the default Box endpoint with app",
+            ),
+            (
+                &app.replace("enterprise", "group"),
+                "settings.app.subject_type",
+            ),
+            (&app.replace("42", "0"), "settings.app.subject_id"),
+            (app, ""),
+            (token, ""),
+        ] {
+            check_app("box", "folder_id='42'", login, error);
+        }
+        for (login, error) in [
+            ("", choice),
+            (&format!("{dropbox}\n{token}"), choice),
+            (
+                &format!("{dropbox}\napi_endpoint='https://other.example'"),
+                "settings.api_endpoint: use the default Dropbox endpoint with app",
+            ),
+            (
+                &format!("{dropbox}\ncontent_endpoint='https://other.example'"),
+                "settings.content_endpoint: use the default Dropbox endpoint with app",
+            ),
+            (
+                &dropbox.replace("'client'", "'bad id'"),
+                "settings.app.client_id",
+            ),
+            (
+                &dropbox.replace("{env='REFRESH'}", "'inline'"),
+                "settings.app.refresh_token",
+            ),
+            (dropbox, ""),
+            (token, ""),
+        ] {
+            check_app("dropbox", "folder_path='/Docs'", login, error);
+        }
+        let zoom = "app = {account_id='account', client_id='client', client_secret={env='KEY'}}";
+        for (login, error) in [
+            ("", choice),
+            (&format!("{zoom}\n{token}"), choice),
+            (
+                &format!("{zoom}\napi_endpoint='https://other.example'"),
+                "settings.api_endpoint: use the default Zoom endpoint with app",
+            ),
+            (&zoom.replace("account_id='account', ", ""), "settings.app"),
+            (
+                &zoom.replace("'account'", "'bad id'"),
+                "settings.app.account_id",
+            ),
+            (
+                &zoom.replace("'client'", "'bad:id'"),
+                "settings.app.client_id",
+            ),
+            (
+                &zoom.replace("{env='KEY'}", "'inline'"),
+                "settings.app.client_secret",
+            ),
+            (zoom, ""),
+            (token, ""),
+        ] {
+            check_app(
+                "zoom",
+                "host_id='host1'\nscope.from_date='2026-03-01'\nscope.to_date='2026-03-10'",
+                login,
+                error,
+            );
+        }
+        let azure = "app = {tenant_id='11111111-1111-4111-8111-111111111111', client_id='22222222-2222-4222-8222-222222222222', client_secret={env='KEY'}}";
+        let account = "https://example.blob.core.windows.net";
+        let custom = "https://example.blob.core.windows.net.other.test";
+        for (origin, login, error) in [
+            (account, "", choice),
+            (account, &format!("{azure}\n{token}"), choice),
+            (
+                custom,
+                azure,
+                "settings.api_endpoint: use an Azure Blob account endpoint with app",
+            ),
+            (
+                account,
+                &azure.replace("11111111-", ""),
+                "settings.app.tenant_id",
+            ),
+            (
+                account,
+                &azure.replace("22222222-", ""),
+                "settings.app.client_id",
+            ),
+            (
+                account,
+                &azure.replace("{env='KEY'}", "'inline'"),
+                "settings.app.client_secret",
+            ),
+            (
+                account,
+                &azure.replace(", client_secret={env='KEY'}", ""),
+                "settings.app",
+            ),
+            (account, azure, ""),
+            ("https://example.z50.blob.storage.azure.net", azure, ""),
+            (custom, token, ""),
+        ] {
+            check_app(
+                "azure-blob",
+                "container='docs'\nscope.prefix='team/'",
+                &format!("api_endpoint='{origin}'\n{login}"),
+                error,
+            );
+        }
+        let app = "app = {client_id='client', client_secret={env='KEY'}}";
+        for (provider, scope, domain, alternate, wrong_host, wrong) in [
+            (
+                "salesforce",
+                "object_name='Account'\nscope.record_ids=['001000000000000AAA']\nscope.fields=['Name']",
+                "https://example.my.salesforce.com",
+                "https://example--dev.sandbox.my.salesforce.com",
+                "https://login.salesforce.com",
+                "settings.api_endpoint: use a Salesforce My Domain endpoint with app",
+            ),
+            (
+                "servicenow",
+                "knowledge_base_id='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",
+                "https://example.service-now.com",
+                "https://example-dev.service-now.com",
+                "https://extra.example.service-now.com",
+                "settings.api_endpoint: use a ServiceNow instance endpoint with app",
+            ),
+        ] {
+            for (origin, login, error) in [
+                (domain, "", choice),
+                (domain, &format!("{app}\n{token}"), choice),
+                (custom, app, wrong),
+                (&format!("{domain}.other.test"), app, wrong),
+                (&format!("{domain}:443"), app, wrong),
+                (wrong_host, app, wrong),
+                (
+                    domain,
+                    &app.replace("'client'", "'bad id'"),
+                    "settings.app.client_id",
+                ),
+                (
+                    domain,
+                    &app.replace("{env='KEY'}", "'inline'"),
+                    "settings.app.client_secret",
+                ),
+                (
+                    domain,
+                    &app.replace(", client_secret={env='KEY'}", ""),
+                    "settings.app",
+                ),
+                (
+                    domain,
+                    &app.replace("KEY", "ALICE"),
+                    "settings.profiles: use a dedicated token",
+                ),
+                (domain, app, ""),
+                (alternate, app, ""),
+                (custom, token, ""),
+            ] {
+                check_app(
+                    provider,
+                    scope,
+                    &format!("api_endpoint='{origin}'\n{login}"),
+                    error,
+                );
+            }
+        }
+        let pat = "personal_access_token={env='PAT'}";
+        let choice = "settings: set exactly one of personal_access_token or app";
+        for (login, error) in [
+            ("", choice),
+            (&format!("{azure}\n{pat}"), choice),
+            (
+                &format!("{azure}\napi_endpoint='{custom}'"),
+                "settings.api_endpoint: use the default Azure DevOps endpoint with app",
+            ),
+            (&azure.replace("11111111-", ""), "settings.app.tenant_id"),
+            (&azure.replace("22222222-", ""), "settings.app.client_id"),
+            (
+                &azure.replace("{env='KEY'}", "'inline'"),
+                "settings.app.client_secret",
+            ),
+            (
+                &azure.replace(", client_secret={env='KEY'}", ""),
+                "settings.app",
+            ),
+            (azure, ""),
+            (&format!("{pat}\napi_endpoint='{custom}'"), ""),
+        ] {
+            check_app(
+                "azure-devops",
+                "organization='fyrr'\nscope.project='Ops team'\nscope.work_item_ids=[42]",
+                login,
+                error,
+            );
         }
         let graph = r#"type = "onedrive"
 [sources.settings.app]

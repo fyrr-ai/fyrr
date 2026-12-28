@@ -752,6 +752,12 @@ impl fmt::Debug for OidcConfig {
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HttpConfig {
+    /// Append HTTP search and fetch audit lines to a private file or "stdout".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_log: Option<String>,
+    /// Include search text in the dedicated audit stream.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub audit_queries: bool,
     /// Allow anonymous queries only on the configured open API namespace.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub public_read: bool,
@@ -796,6 +802,8 @@ impl fmt::Debug for HttpConfig {
         let Self {
             listen,
             public_url,
+            audit_log,
+            audit_queries,
             connect_page,
             oauth_client_id,
             public_read,
@@ -807,6 +815,8 @@ impl fmt::Debug for HttpConfig {
         f.debug_struct("HttpConfig")
             .field("listen", listen)
             .field("public_url", &redacted_url(public_url))
+            .field("audit_log", &audit_log.is_some())
+            .field("audit_queries", audit_queries)
             .field("connect_page", connect_page)
             .field("oauth_client_id", oauth_client_id)
             .field("public_read", public_read)
@@ -1077,11 +1087,24 @@ pub struct WriterServeConfig {
     pub maintenance: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin: Option<WriterAdminConfig>,
+    /// Reserve this namespace for private notes over MCP on the writer listener.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<NotesConfig>,
     /// Address of an extra listener that serves `GET /metrics` in the
     /// Prometheus text format; absent, there is none. It has no authentication
     /// and carries no namespace name, identity, query or document text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics_listen: Option<String>,
+}
+
+/// Slots and UTF-8 bytes per private note.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotesConfig {
+    #[schemars(range(min = 1, max = 16384))]
+    pub max_bytes: u16,
+    #[schemars(range(min = 1))]
+    pub max_notes: u16,
 }
 
 /// Optional writer administration; production uses a TLS-terminating proxy.
@@ -1093,6 +1116,32 @@ pub struct WriterAdminConfig {
     /// Required for non-loopback listeners, which must sit behind a TLS proxy.
     #[serde(default)]
     pub tls_terminated: bool,
+}
+
+/// Transform or refuse the text of one document before indexing.
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PreIndex {
+    /// Complete HTTPS URL, without credentials, query or fragment.
+    pub endpoint: String,
+    /// Change this when the service changes its rules.
+    pub version: String,
+    /// Deadline per document, from 1 ms to 30 s.
+    pub timeout: ConfigDuration,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<SecretRef>,
+}
+
+impl fmt::Debug for PreIndex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PreIndex(<redacted>)")
+    }
+}
+
+impl PreIndex {
+    pub fn fingerprint(&self) -> String {
+        crate::limits::digest_json(self, crate::limits::Json::Compact)
+    }
 }
 
 /// One connector source (`[[sources]]`).
@@ -1123,6 +1172,8 @@ pub struct SourceConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     pub retention_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_index: Option<PreIndex>,
     /// Sync scope; validated by the provider's schema.
     #[serde(default, deserialize_with = "deserialize_opaque_table")]
     pub scope: Map<String, Value>,
@@ -1141,6 +1192,7 @@ impl fmt::Debug for SourceConfig {
             .field("intervals", &self.intervals)
             .field("row_error", &self.row_error)
             .field("retention_days", &self.retention_days)
+            .field("pre_index", &self.pre_index.is_some())
             .field("scope", &"<redacted>")
             .field("settings", &"<redacted>")
             .finish()

@@ -11,7 +11,6 @@ from .._snapshot import MAX_KNOWN, Snapshot
 from .._snapshot_http import client
 from ..arrow import Delete, Metadata, Section, Upsert
 from ..connector import ContentBatch, ContentBatcher, ListingBatch, plain_address
-from ..discord.connector import _reject_constant, _unique_keys
 from ..local_files import _fit
 from .config import Scope, Settings
 
@@ -24,12 +23,7 @@ def _get(api, path, *, _retry, **params):
         if response.status_code != 200:
             return _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE, quota=True)
         raw = _http.read_body(response, _http.MAX_RESPONSE, ValueError("response_limit"))
-        try:
-            data = json.loads(
-                raw.decode(), object_pairs_hook=_unique_keys, parse_constant=_reject_constant
-            )
-        except (ValueError, RecursionError):
-            raise ValueError("response_invalid") from None
+        data = _http.strict_json(raw, ValueError("response_invalid"))
         if not isinstance(data, dict) or data.keys() & {"error", "errors", "partial", "truncated"}:
             raise ValueError("response_invalid")
         return data

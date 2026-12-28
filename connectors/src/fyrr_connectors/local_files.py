@@ -20,7 +20,7 @@ from pathlib import Path
 from urllib.parse import unquote_to_bytes, urlsplit
 
 from . import _local_probe
-from ._files import FORMATS, FileScope, file_sections, file_text, require_documents
+from ._files import FORMATS, HTML, FileScope, file_sections, file_text, require_documents
 from ._local_probe import SUBTITLES, named_revision
 from ._snapshot import MAX_ENTRIES, Grant, SyncedSnapshot
 from .arrow import Delete, Location, Metadata, Section, Upsert, rows_to_json
@@ -700,7 +700,10 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
             return ContentBatch(changes=rows, cursor=fingerprint.hexdigest())
 
         def hand(
-            change: Upsert | Delete, name: str | None = None, known: dict[str, str] | None = None
+            change: Upsert | Delete,
+            name: str | None = None,
+            known: dict[str, str] | None = None,
+            html_proof: tuple[str, bytearray] | None = None,
         ) -> Iterator[ContentBatch]:
             candidate = (
                 _prepend_name(change, name, limit)
@@ -717,6 +720,16 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                 if known and known.get(change.root_id) == change.source_revision:
                     return
                 encoded = batcher.encode(change)
+                if (
+                    html_proof is not None
+                    and isinstance(change, Upsert)
+                    and batcher.oversized(encoded)
+                ):
+                    # Only the rendered row could have fit. Replay it before denying a reader.
+                    reserve = len(name.encode()) + 2 if name else 0
+                    rendered = file_sections(*html_proof, limit, reserve=reserve)
+                    if rendered:
+                        encoded = batcher.encode(replace(change, sections=rendered))
             if batcher.oversized(encoded) and isinstance(change, Upsert):
                 # Its own row is over a batch: quarantined, as a file over the text limit is.
                 change = replace(change, sections=[Section(text="\0")])
@@ -755,7 +768,10 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
             )
             for root, path in page:
                 source_uri = path.absolute().as_uri()
-                extract = self.context.scope.include_documents and path.suffix.lower() in FORMATS
+                suffix = path.suffix.lower()
+                extract = self.context.scope.include_documents and suffix in FORMATS
+                # HTML was ordinary UTF-8. Keep its digest and prove the original bytes.
+                html = suffix in HTML
                 try:
                     revision, data, updated_at = _local_probe.read(
                         path,
@@ -774,6 +790,10 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                         continue
                     raise
                 found.add(root)
+                # Even an unnamed HTML revision may contain markup only. Keep
+                # that layout until an edit, including on full reads.
+                if html and known.get(root) == revision:
+                    continue
                 # Reconsider a v1 file on each scan: the name may now fit.
                 unchanged = known.get(root) == (
                     named_revision(revision) if settings.metadata else revision
@@ -795,7 +815,7 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                     # Check the original text budget. An unchanged published revision
                     # may predate the repeated page and heading labels.
                     text = file_text(path.name, data, limit)
-                elif extract:
+                elif extract or (html and not prove_published):
                     # Leave room for the optional name that hand() adds after checking budgets.
                     reserve = len(title.encode()) + 2 if title else 0
                     parsed = file_sections(path.name, data, limit, reserve=reserve)
@@ -846,6 +866,9 @@ class LocalFiles(SyncedSnapshot[LocalFilesSettings, LocalFilesScope]):
                     ),
                     name,
                     known,
+                    html_proof=(path.name, data)
+                    if html and prove_published and data is not None
+                    else None,
                 )
         try:
             for root in self._gone(found, empty):

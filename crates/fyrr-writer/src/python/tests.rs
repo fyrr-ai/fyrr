@@ -145,7 +145,7 @@ async fn the_handshake_refuses_another_protocol_and_names_the_sdk_as_a_closed_co
     assert_eq!(error.code(), "protocol_mismatch");
     let message = error.to_string();
     assert!(
-        message.contains("9.9.9") && message.contains("provider-host protocol 4"),
+        message.contains("9.9.9") && message.contains("provider-host protocol 5"),
         "{message}"
     );
     // A version that does not look like one is never printed.
@@ -561,6 +561,7 @@ fn prepared_callback_origin_keeps_host_codes_closed() {
     }
     for (text, expected) in [
         ("sync_lease_lost", WriterError::BatchRejected),
+        ("pre_index_timeout", WriterError::BatchRejected),
         ("storage_unavailable", WriterError::StorageUnavailable),
         ("private-exception", WriterError::BatchRejected),
         ("host_callback_failed", WriterError::BatchRejected),
@@ -570,6 +571,10 @@ fn prepared_callback_origin_keeps_host_codes_closed() {
     assert_eq!(
         WriterError::parse("sync_lease_lost"),
         Some(WriterError::SyncLeaseLost)
+    );
+    assert_eq!(
+        WriterError::parse("pre_index_timeout"),
+        Some(WriterError::PreIndexTimeout)
     );
     assert!(WriterError::parse("private-exception").is_none());
 }

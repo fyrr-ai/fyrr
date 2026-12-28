@@ -22,7 +22,7 @@ def graph(scope, resources, denied=(403, "accessDenied")):
     def error(status, code):
         return status, {"error": {"code": code, "message": ""}}
 
-    typed = scope.keys() & {"drive_id", "mailbox_id", "section_id", "site_id"}
+    typed = scope.keys() & {"drive_id", "mailbox_id", "section_id", "site_id", "team_id"}
 
     def answer(request):
         if request.path == "/v1.0/me":

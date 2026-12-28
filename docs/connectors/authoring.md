@@ -13,8 +13,8 @@
 ## Start with the Markdown provider
 
 The example turns two Markdown files into searchable documents. Install
-[uv](https://docs.astral.sh/uv/getting-started/installation/) and the system
-`tzdata` package on Linux. Start in the repository root.
+[uv](https://docs.astral.sh/uv/getting-started/installation/).
+Start in the repository root.
 
 ```sh
 cd examples/markdown-provider

@@ -3,9 +3,8 @@
 > **In short**
 >
 > - **Reads** messages and threads in the public and private channels you select, in one
->   workspace.
-> - **Leaves out** direct messages, files, canvases, link previews, and messages of bots
->   unless you ask for them.
+>   workspace. You can also search [attached files](#attachments-needs-v030).
+> - **Leaves out** direct messages, canvases, link previews and, by default, bot messages.
 > - **Needs** a user token of a Slack app that you create for your workspace.
 > - **Rights with `sync`** come from Slack: the members of the workspace and of each
 >   channel.
@@ -21,9 +20,9 @@ It can read the entire source. Neither command writes to the index.
 
 1. Create a Slack account for fyrr. Add it to every private channel that you want to
    index.
-2. Create an internal Slack app and give it exactly these **user** scopes:
+2. Create an internal Slack app and give it these **user** scopes:
    `channels:read`, `groups:read`, `channels:history`, `groups:history`, `users:read` and
-   `users:read.email`.
+   `users:read.email`. Add `files:read` only for attachments.
 3. Install the app as the account from step 1. Put its user token, which starts with
    `xoxp-`, into `FYRR_SLACK_TOKEN` in the writer's environment. A bot token does not work,
    because it cannot read replies.
@@ -58,6 +57,7 @@ bots = false
 | `scope.include`, `scope.exclude` | IDs of channels or patterns for their names. `exclude` wins. Up to 64 patterns or IDs in each list |
 | `scope.channel_types` | `public_channel`, `private_channel` or both |
 | `scope.bots` | Read messages of bots too. Off by default |
+| `scope.include_attachments` | Search [attached files](#attachments-needs-v030). Off by default |
 | `scope.include_shared` | Read channels that you share with other workspaces. Only for `fixed`, off by default |
 | `settings.corporate_domains` | The e-mail domains whose accounts [connect by themselves](#permissions). By default `identity.directory.verified_domains` |
 
@@ -113,6 +113,37 @@ a message too long to index, it shows the IDs of people and `#channel` instead.
 | `author` | The person, if all the messages are theirs |
 | `status` | `active`, or `archived` for an archived channel |
 | `created_at`, `updated_at` | The first message, and the last message or edit |
+
+### Attachments (needs v0.3.0)
+
+To search files shared in messages and replies, set `include_attachments = true`
+under `[sources.scope]`. Install the `documents` extra of `fyrr-connectors` and
+reinstall the Slack app with the [`files:read` user scope](https://docs.slack.dev/reference/scopes/files.read/).
+Leaving the option off adds no requests.
+
+Each `slack-attachment` hit names the channel and file and opens the message
+or file. With `sync`, each channel has its own copy with that channel's readers.
+A new or changed file waits for a permissions sync that confirms its revision.
+With `fixed`, the configured readers see every copy. The same channel, bot
+and retention filters apply. External files and deleted uploads are left out.
+
+Content, permissions and reconciliation check [`files.list`](https://docs.slack.dev/reference/methods/files.list/)
+by channel, up to 100 files per request. If the total changes during a listing,
+fyrr starts it over once. For channels with uploads, allow for
+a full history read and the replies in each thread to check who shared each
+file. A file without a matching message can cost one user lookup. Reconciliation
+checks twice. Each new or changed file takes one download and possibly one
+redirect. Incremental sync skips matching revisions even if the message changes.
+A full sync downloads the files again.
+
+fyrr reads UTF-8 text, Markdown, CSV, HTML, PDF, DOCX, XLSX and PPTX,
+including text files Slack stores as snippets.
+`writer sync` and [`writer status --sources`](../cli.md#status) count files over
+`writer.document_max_bytes` or 16 MiB as `too_large`, unnamed files and unknown formats as
+`unsupported_type` and files without extractable text as `without_text`.
+A commit removes their previous text. If Slack refuses a download, the file is
+missing or its size differs from the listing, fyrr quarantines that file and
+retries it on the next content read.
 
 ### When changes arrive
 
@@ -232,8 +263,8 @@ connector still needs `users:read` for the names.
 
 ## Limits
 
-- One channel may have up to 100,000 messages, and one source up to 100,000 conversations
-  and threads. Above that, the run fails.
+- One channel may have up to 100,000 messages, and one source up to 100,000 conversations,
+  threads and attached files in total. Above that, the run fails.
 - With `sync`, a workspace may have up to 16,384 full members. All its accounts and the
   members of each channel, added up over the channels, may be at most 100,000. Above that,
   permissions and members runs fail.

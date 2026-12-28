@@ -7,23 +7,211 @@ use super::*;
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 
+fn writer_terminal(config: &Path, args: &[&str]) -> Vec<String> {
+    let output = Command::new("python3")
+        .args([
+            "-c",
+            "import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))",
+        ])
+        .env("FYRR_TEST_CONFLUENCE", "synthetic")
+        .arg(common::binary())
+        .arg("--config")
+        .arg(config)
+        .arg("writer")
+        .args(args)
+        .env("VIRTUAL_ENV", common::repo().join("connectors/.venv"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", report(&output));
+    // The pseudo-terminal also captures the fixed-permissions warnings.
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.starts_with("warning: "))
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+}
+
 #[test]
 #[ignore = "real writer executable on local storage; scripts/ci"]
-fn google_login_failures_in_writer_status_on_storage() {
+fn login_failures_in_writer_status_on_storage() {
     let chat = synthetic::Server::start("test_google_chat.py");
-    let (config, _root) = setup_sized(Backend::selected(), 0);
+    let box_api = synthetic::Server::start("test_box.py");
+    let dropbox = synthetic::Server::start("test_dropbox.py");
+    let azure = synthetic::Server::start("test_azure_blob.py");
+    let devops = synthetic::Server::start("test_azure_devops.py");
+    let miro = synthetic::Server::start("test_miro.py");
+    let salesforce = synthetic::Server::start("test_salesforce.py");
+    let servicenow = synthetic::Server::start("test_servicenow.py");
+    let zoom = synthetic::Server::start("test_zoom.py");
+    let (config, root) = setup_sized(Backend::selected(), 0);
+    embed(
+        &root,
+        &[
+            "Přístup\n\ndéjà & 東京\n🦊",
+            "Name: 東京 🦊",
+            "Sticky note\n\nTým & 東京 🦊",
+            "Výpadek\n\nDéjà & 東京",
+            "Úvod #1?.MD\n\nPříručka 🦊",
+            "Standup\n\nEva: Příliš\nžlutý\nYuki: 東京",
+        ],
+    );
     let source = format!(
         "[[sources]]\nid='chat'\ntype='google-chat'\n{}\nscope.space_id='AAAA'\n\
-         settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_CHAT'}}",
+         settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_ACCESS'}}\n\
+         [[sources]]\nid='box'\ntype='box'\n{}\nscope.folder_id='42'\n\
+         settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_ACCESS'}}\n\
+         [[sources]]\nid='dropbox'\ntype='dropbox'\n{}\nscope.folder_path='/Docs'\n\
+         settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_ACCESS'}}\n\
+         [[sources]]\nid='azure'\ntype='azure-blob'\n{}\nscope.container='team-docs'\nscope.prefix='tým/docs/'\n\
+         settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_ACCESS'}}\n\
+         [[sources]]\nid='devops'\ntype='azure-devops'\n{}\nscope.organization='fyrr'\nscope.project='Ops team'\nscope.work_item_ids=[42]\n\
+         settings.api_endpoint='{}'\nsettings.personal_access_token={{env='FYRR_TEST_ACCESS'}}\n\
+         [[sources]]\nid='miro'\ntype='miro'\n{}\nscope.board_id='abc='\n\
+         settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_ACCESS'}}\n\
+         [[sources]]\nid='sales'\ntype='salesforce'\n{}\nscope.object_name='Account'\nscope.record_ids=['001000000000000AAA']\nscope.fields=['Name']\n\
+         settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_ACCESS'}}\n\
+         [[sources]]\nid='support'\ntype='servicenow'\n{}\nscope.knowledge_base_id='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\n\
+         settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_ACCESS'}}\n\
+         [[sources]]\nid='zoom'\ntype='zoom'\n{}\nscope.host_id='host1'\n\
+         scope.from_date='2026-03-01'\nscope.to_date='2026-03-10'\n\
+         settings.api_endpoint='{}'\nsettings.access_token={{env='FYRR_TEST_ACCESS'}}",
         synthetic::FIXED,
-        chat.endpoint
+        chat.endpoint,
+        synthetic::FIXED,
+        box_api.endpoint,
+        synthetic::FIXED,
+        dropbox.endpoint,
+        synthetic::FIXED,
+        azure.endpoint,
+        synthetic::FIXED,
+        devops.endpoint,
+        synthetic::FIXED,
+        miro.endpoint,
+        synthetic::FIXED,
+        salesforce.endpoint,
+        synthetic::FIXED,
+        servicenow.endpoint,
+        synthetic::FIXED,
+        zoom.endpoint
     );
     let base = std::fs::read_to_string(&config).unwrap();
     std::fs::write(&config, format!("{base}\n{source}\n")).unwrap();
     hosts::command(&config, &["writer", "namespace", "create"]);
-    for (token, cause, hint) in [
-        ("expired", "google_token_refused", "refused authentication"),
+    for (id, token, cause, hint) in [
         (
+            "box",
+            "expired-marker",
+            "box_token_refused",
+            "refused authentication",
+        ),
+        (
+            "dropbox",
+            "expired-marker",
+            "dropbox_token_refused",
+            "refresh token",
+        ),
+        ("dropbox", "denied-marker", "http_failure", "denied access"),
+        (
+            "dropbox",
+            "limited-marker",
+            "rate_header_invalid",
+            "rate limit",
+        ),
+        ("azure", "denied-marker", "http_failure", "denied access"),
+        (
+            "azure",
+            "limited-marker",
+            "rate_header_invalid",
+            "rate limit",
+        ),
+        (
+            "azure",
+            "expired-marker",
+            "azure_blob_token_refused",
+            "Storage Blob Data Reader",
+        ),
+        (
+            "devops",
+            "bad token",
+            "azure_devops_token_invalid",
+            "settings.personal_access_token",
+        ),
+        ("devops", "denied-marker", "http_failure", "denied access"),
+        (
+            "devops",
+            "limited-marker",
+            "rate_header_invalid",
+            "rate limit",
+        ),
+        (
+            "devops",
+            "expired-marker",
+            "azure_devops_token_refused",
+            "service principal",
+        ),
+        (
+            "miro",
+            "bad token",
+            "miro_token_invalid",
+            "settings.access_token",
+        ),
+        ("miro", "denied-marker", "http_failure", "denied access"),
+        (
+            "miro",
+            "expired-marker",
+            "miro_token_refused",
+            "writer credential",
+        ),
+        ("sales", "denied-marker", "http_failure", "denied access"),
+        (
+            "sales",
+            "limited-marker",
+            "rate_header_invalid",
+            "rate limit",
+        ),
+        (
+            "sales",
+            "expired-marker",
+            "salesforce_token_refused",
+            "Run As",
+        ),
+        ("support", "denied-marker", "http_failure", "denied access"),
+        (
+            "support",
+            "limited-marker",
+            "rate_header_invalid",
+            "rate limit",
+        ),
+        (
+            "support",
+            "expired-marker",
+            "servicenow_token_refused",
+            "OAuth Application User",
+        ),
+        ("zoom", "denied-marker", "http_failure", "denied access"),
+        (
+            "zoom",
+            "limited-marker",
+            "rate_header_invalid",
+            "rate limit",
+        ),
+        (
+            "zoom",
+            "expired-marker",
+            "zoom_token_refused",
+            "account ID, client ID, secret and required app scopes",
+        ),
+        ("box", "denied-marker", "http_failure", "denied access"),
+        ("box", "limited-marker", "rate_header_invalid", "rate limit"),
+        (
+            "chat",
+            "expired",
+            "google_token_refused",
+            "refused authentication",
+        ),
+        (
+            "chat",
             "bad token",
             "google_chat_token_invalid",
             "settings.access_token",
@@ -31,19 +219,204 @@ fn google_login_failures_in_writer_status_on_storage() {
     ] {
         let output = synthetic::sync(
             &config,
-            "chat",
-            ("FYRR_TEST_CHAT", token),
+            id,
+            ("FYRR_TEST_ACCESS", token),
             &["--kind", "content"],
         );
         assert_eq!(output.status.code(), Some(1), "{}", report(&output));
         let status = hosts::command(&config, &["writer", "status", "--sources", "--json"]);
-        let failure = &status["sources"]["chat"]["last_failure"];
+        let failure = &status["sources"][id]["last_failure"];
         assert_eq!(failure["cause"], cause, "{failure}");
         assert!(
             failure["next"].as_str().unwrap().contains(hint),
             "{failure}"
         );
+        if id != "chat" {
+            let table = writer_terminal(&config, &["status", "--sources"]).join("\n");
+            assert!(table.contains(cause) && table.contains(hint), "{table}");
+            for text in [table, status.to_string(), report(&output)] {
+                assert!(!text.contains(token) && !text.contains("response-marker"));
+            }
+        }
     }
+    for id in ["zoom", "azure", "devops", "miro", "sales", "support"] {
+        synthetic::synced(&synthetic::sync(
+            &config,
+            id,
+            ("FYRR_TEST_ACCESS", "synthetic"),
+            &["--kind", "content"],
+        ));
+        let status = hosts::command(&config, &["writer", "status", "--sources", "--json"]);
+        assert!(status["sources"][id]["last_failure"].is_null());
+    }
+}
+
+#[test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+fn s3_stored_credentials_on_storage() {
+    let s3 = synthetic::Server::start("test_s3.py");
+    let (config, root) = setup_sized(Backend::selected(), 0);
+    embed(&root, &["Úvod #?%.MD\n\nŽluťoučký 🦊"]);
+    let base = std::fs::read_to_string(&config).unwrap();
+    let source = format!(
+        r#"
+[writer.credentials]
+FYRR_S3_ACCESS_KEY_ID = "s3-key"
+FYRR_S3_SECRET_ACCESS_KEY = "s3-secret"
+FYRR_S3_SESSION_TOKEN = "s3-session"
+[[sources]]
+id = "bucket"
+type = "s3"
+{}
+scope.bucket = "example"
+scope.prefix = "Team +/"
+settings.api_endpoint = "{}"
+settings.access_key_id = {{ env = "FYRR_S3_ACCESS_KEY_ID" }}
+settings.secret_access_key = {{ env = "FYRR_S3_SECRET_ACCESS_KEY" }}
+settings.session_token = {{ env = "FYRR_S3_SESSION_TOKEN" }}
+"#,
+        synthetic::FIXED,
+        s3.endpoint
+    );
+    std::fs::write(&config, format!("{base}\n{source}")).unwrap();
+    hosts::command(&config, &["writer", "namespace", "create"]);
+    for version in ["expired-marker", "fresh-marker"] {
+        for (name, variable) in [
+            ("s3-key", "FYRR_S3_ACCESS_KEY_ID"),
+            ("s3-secret", "FYRR_S3_SECRET_ACCESS_KEY"),
+            ("s3-session", "FYRR_S3_SESSION_TOKEN"),
+        ] {
+            let output = hosts::host_command(&config)
+                .args([
+                    "writer",
+                    "credential",
+                    "--name",
+                    name,
+                    "--from-env",
+                    variable,
+                ])
+                .env(variable, format!("{version}-{name}"))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", report(&output));
+        }
+        let output = hosts::worker_command(&config)
+            .args(["writer", "sync", "bucket", "--kind", "content"])
+            .output()
+            .unwrap();
+        let status = hosts::command(&config, &["writer", "status", "--sources", "--json"]);
+        let failure = &status["sources"]["bucket"]["last_failure"];
+        if version == "expired-marker" {
+            assert_eq!(output.status.code(), Some(1), "{}", report(&output));
+            assert_eq!(failure["cause"], "s3_credentials_refused");
+            assert!(failure["next"].as_str().unwrap().contains("AssumeRole"));
+            let table = writer_terminal(&config, &["status", "--sources"]).join("\n");
+            assert!(table.contains("s3_credentials_refused") && table.contains("AssumeRole"));
+            for text in [table, status.to_string(), report(&output)] {
+                assert!(!text.contains(version) && !text.contains("response-marker"));
+            }
+        } else {
+            synthetic::synced(&output);
+            assert!(failure.is_null());
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn miro_stored_tokens_and_published_access_on_storage() {
+    use super::incremental_source::{publish, row_readers, source_rows};
+    let miro = synthetic::Server::start("test_miro.py");
+    let (config, root) = setup_sized(Backend::selected(), 0);
+    embed(&root, &["Sticky note\n\nTým & 東京 🦊"]);
+    let base = std::fs::read_to_string(&config).unwrap();
+    let source = format!(
+        r#"
+[writer.credentials]
+FYRR_MIRO_TOKEN = "miro-content"
+FYRR_MIRO_ALICE_TOKEN = "miro-alice"
+[[sources]]
+id = "miro-planning"
+type = "miro"
+{}
+scope.board_id = "abc="
+settings.api_endpoint = "{}"
+settings.access_token = {{ env = "FYRR_MIRO_TOKEN" }}
+[[sources.settings.profiles]]
+user_id = "alice"
+access_token = {{ env = "FYRR_MIRO_ALICE_TOKEN" }}
+[[sources.settings.profiles]]
+user_id = "bob"
+access_token = {{ env = "FYRR_TEST_BOB" }}
+"#,
+        synthetic::SYNC,
+        miro.endpoint
+    );
+    std::fs::write(&config, format!("{base}\n{source}")).unwrap();
+    hosts::command(&config, &["writer", "namespace", "create"]);
+    let store = |name: &str, variable: &str, token: &str| {
+        let output = hosts::host_command(&config)
+            .args([
+                "writer",
+                "credential",
+                "--name",
+                name,
+                "--from-env",
+                variable,
+            ])
+            .env(variable, token)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", report(&output));
+    };
+    let id = "miro-planning";
+    let sync =
+        |kind: &str| synthetic::sync(&config, id, ("FYRR_TEST_BOB", "bob"), &["--kind", kind]);
+    let failure = || {
+        let status = hosts::command(&config, &["writer", "status", "--sources", "--json"]);
+        status["sources"][id]["last_failure"].clone()
+    };
+    let loaded = fyrr_core::config::load(&config).unwrap();
+    let hasher = fyrr_storage::Hasher::new(&loaded.config);
+    let tokens = fyrr_writer::apply::SourceTokens::new(&loaded.config, &hasher, id);
+    let readers = async || {
+        publish(&config);
+        row_readers(&source_rows(&config, id).await, "miro:abc=:123")
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+    };
+    let alice = tokens.token("usr:profile:miro-planning:alice").unwrap();
+    let bob = tokens.token("usr:profile:miro-planning:bob").unwrap();
+    let both = BTreeSet::from([alice, bob.clone()]);
+    store("miro-content", "FYRR_MIRO_TOKEN", "synthetic");
+    store("miro-alice", "FYRR_MIRO_ALICE_TOKEN", "alice");
+    synthetic::synced(&sync("content"));
+    publish(&config);
+    synthetic::synced(&sync("permissions"));
+    assert_eq!(readers().await, both);
+
+    store("miro-alice", "FYRR_MIRO_ALICE_TOKEN", "expires");
+    synthetic::synced(&sync("permissions"));
+    assert!(failure().is_null());
+    let only_bob = BTreeSet::from([bob]);
+    assert_eq!(readers().await, only_bob);
+
+    // Replacing Alice's token cannot grant access on an incomplete primary scan.
+    store("miro-alice", "FYRR_MIRO_ALICE_TOKEN", "alice");
+    // The first page now contains a new note instead of the published one.
+    store("miro-content", "FYRR_MIRO_TOKEN", "expires-primary");
+    for kind in ["content", "permissions", "reconcile"] {
+        let output = sync(kind);
+        assert_eq!(output.status.code(), Some(1), "{}", report(&output));
+        assert_eq!(failure()["cause"], "miro_token_refused");
+        assert_eq!(readers().await, only_bob);
+        assert!(row_readers(&source_rows(&config, id).await, "miro:abc=:456").is_empty());
+    }
+    store("miro-content", "FYRR_MIRO_TOKEN", "synthetic");
+    synthetic::synced(&sync("reconcile"));
+    assert!(failure().is_null());
+    synthetic::synced(&sync("permissions"));
+    assert_eq!(readers().await, both);
 }
 
 #[test]
@@ -2642,32 +3015,10 @@ Path(sys.argv[2]).write_bytes(pdf())
         "[sources.scope]",
         "[sources.scope]\ninclude_documents = true",
     );
-    std::fs::write(&config, text).unwrap();
+    std::fs::write(&config, &text).unwrap();
     success(&config, &["writer", "namespace", "create"]);
 
-    let terminal = |args: &[&str]| {
-        let output = Command::new("python3")
-            .args([
-                "-c",
-                "import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))",
-            ])
-            .arg(common::binary())
-            .arg("--config")
-            .arg(&config)
-            .arg("writer")
-            .args(args)
-            .env("VIRTUAL_ENV", common::repo().join("connectors/.venv"))
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", report(&output));
-        // The pseudo-terminal also captures the fixed-permissions warnings.
-        String::from_utf8(output.stdout)
-            .unwrap()
-            .lines()
-            .filter(|line| !line.starts_with("warning: "))
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    };
+    let terminal = |args: &[&str]| writer_terminal(&config, args);
     let mut lines = terminal(&["sync"]);
     lines.sort();
     assert_eq!(
@@ -2727,6 +3078,35 @@ Path(sys.argv[2]).write_bytes(pdf())
         assert!(!forced[0].contains(marker));
         assert!(!published.to_string().contains(marker));
         assert!(!table.contains(marker));
+    }
+    let wiki = synthetic::Server::start("test_confluence.py");
+    let source = format!(
+        "{text}\n[[sources]]\nid='wiki'\ntype='confluence'\n{}\n\
+         settings.api_endpoint='{}'\nsettings.site_url='https://example.atlassian.net'\n\
+         settings.cloud_id='11111111-1111-4111-8111-111111111111'\n\
+         settings.api_token={{env='FYRR_TEST_CONFLUENCE'}}\n\
+         scope.spaces=[42]\nscope.include_attachments=true",
+        synthetic::FIXED,
+        wiki.endpoint
+    );
+    std::fs::write(&config, source).unwrap();
+    assert_eq!(
+        terminal(&["sync", "wiki", "--kind", "content"]),
+        ["wiki: 1 new or updated, 1 without text, 1 too large, 1 unsupported type, 0 quarantined."]
+    );
+    let [line] = &terminal(&["sync", "wiki", "--kind", "content", "--json"])[..] else {
+        panic!("one JSON report expected")
+    };
+    let report: Value = serde_json::from_str(line).unwrap();
+    let published = status();
+    let table = terminal(&["status", "--sources"]).join("\n");
+    for key in ["without_text", "too_large", "unsupported_type"] {
+        assert_eq!(report["stats"][key], 1);
+        assert_eq!(published["sources"]["wiki"][key], 1);
+        assert!(
+            table.contains(&format!("wiki content: 1 {}", key.replace('_', " "))),
+            "{table}"
+        );
     }
 }
 

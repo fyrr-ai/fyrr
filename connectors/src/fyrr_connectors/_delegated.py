@@ -14,7 +14,7 @@ from . import _snapshot
 from ._profiles import Principal
 from ._snapshot import MAX_KNOWN, Document, File, Grant, SyncedSnapshot
 from .arrow import Delete, Upsert, document_changes
-from .config import ConfigError, Secret
+from .config import ConfigError, ConfigModel, Secret
 from .connector import ContentBatch, ContentBatcher, ScopeT, SettingsT, _scan_batches
 from .validate import MAX_CURSOR_BYTES
 
@@ -65,7 +65,7 @@ class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
         data = {
             key: value
             for key, value in vars(primary).items()
-            if key != "profiles" and not isinstance(value, Secret)
+            if key not in ("profiles", "app", "role") and not isinstance(value, Secret)
         }
         data.update(vars(profile))
         del data["user_id"]
@@ -112,11 +112,11 @@ class DelegatedSnapshot(SyncedSnapshot[SettingsT, ScopeT]):
             return {}
         # Distinct environment references can still hold the same credential.
         # HTTP recipients can ignore whitespace at the edges of a bearer token.
-        seen = {
-            value.reveal().strip()
-            for value in vars(self.context.settings).values()
-            if isinstance(value, Secret)
-        }
+        primary = vars(self.context.settings)
+        values = list(primary.values())
+        if isinstance(login := primary.get("app") or primary.get("role"), ConfigModel):
+            values.extend(vars(login).values())
+        seen = {value.reveal().strip() for value in values if isinstance(value, Secret)}
         configured = []
         for profile in profiles:
             try:

@@ -103,6 +103,26 @@ post searchable. Deleted and policy-blocked messages disappear. Removing the
 post removes the thread. If a replacement goes into quarantine, the previous
 thread leaves search too.
 
+### Incomplete messages (needs v0.3.0)
+
+Microsoft Graph may leave out details of a message. The other threads keep syncing:
+
+| Missing | Result |
+| --- | --- |
+| Subject, text, author or card | The message is indexed without it. |
+| One of the two times | The other one takes its place. |
+| Text format | The text is read as HTML. |
+| Link, team, channel, both times or the post a reply belongs to | The thread goes into [quarantine](../architecture.md#terms) and leaves search. |
+| Message type, or whether it was deleted or blocked by a policy | The thread goes into quarantine and leaves search. |
+
+A message without an ID stops the scan. It also stops if there are posts but not one is
+complete, or not one has a text and its format, because then the whole answer is wrong.
+The same goes for replies. The indexed threads stay, but with `sync` the next permissions
+run withdraws every thread that it can't confirm.
+
+When reading a whole team, a channel whose type is missing stays out, because it could be
+private. Its indexed threads are removed like those of a deleted channel.
+
 ## Limits
 
 In v0.3.0 [one request](https://learn.microsoft.com/en-us/graph/api/channel-list-messages)

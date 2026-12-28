@@ -8,9 +8,12 @@ from itertools import product
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+import requests as http
+from documents import pdf, word
 from fake_http import JsonHandler, Serving
 
 from fyrr_connectors import _http, runtime, testkit
+from fyrr_connectors.arrow import rows_to_json
 from fyrr_connectors.config import ConfigError
 from fyrr_connectors.confluence.config import Scope, Settings
 from fyrr_connectors.confluence.connector import PermissionCheckLimit
@@ -41,6 +44,21 @@ def page(number, space=42):
     }
 
 
+ATTACHMENTS = "/wiki/api/v2/pages/1/attachments"
+
+
+def attachment(number, title="notes.txt", size=3, media="text/plain", version=1):
+    return dict(
+        id=f"att{number}",
+        pageId="1",
+        status="current",
+        title=title,
+        version={"number": version},
+        fileSize=size,
+        mediaType=media,
+    )
+
+
 @contextmanager
 def server_fixture():
     requests = []
@@ -65,9 +83,24 @@ def server_fixture():
         def do_GET(self):
             url = urlsplit(self.path)
             requests.append((url.path, parse_qs(url.query), self.headers.get("Authorization")))
+            if __name__ == "__main__" and url.path == GATEWAY + ATTACHMENTS:
+                files = [
+                    attachment(1, size=1 << 25),
+                    attachment(2, "image.bmp"),
+                    attachment(3, size=0),
+                ]
+                return self.send_json(200, {"results": files, "_links": {"base": BASE}})
             if not replies:
                 return self.send_json(400, {})
             result = replies.pop(0)
+            if isinstance(result, int):
+                return self.send_json(result, {})
+            if isinstance(result, bytes):
+                return self.send_json(200, result)
+            if isinstance(result, str):
+                return self.send_json(
+                    302, b"", {"Location": result, "Set-Cookie": "secret=test; Path=/"}
+                )
             if isinstance(result, dict):
                 return self.send_json(200, result)
             results, links, headers = result
@@ -486,3 +519,209 @@ def test_footer_pagination_and_visibility(sync):
     replies.extend([*start, ([], {"next": footer + "?cursor=a"}, {})])
     with pytest.raises(ValueError, match="confluence_cursor_repeated"):
         read()
+
+
+@pytest.mark.parametrize("mode", ["fixed", "sync"])
+def test_attachments_follow_the_page_without_a_page_edit(sync, mode):
+    settings, replies, requests, checks = sync
+    known = {}
+    listing = ([page(1)], {}, {})
+    cursor = None
+    readers = ["grp:testkit"] if mode == "fixed" else []
+    scope = dict(
+        spaces=[42],
+        space_names=[dict(id=42, name="Tým")],
+        include_attachments=True,
+        account_ids=["account:123"],
+    )
+
+    def source():
+        pages = iter([list(known.items())])
+        return runtime.open_connector(
+            dict(
+                source_id="docs",
+                provider="confluence",
+                settings=settings,
+                scope=scope,
+                permissions=mode,
+                readers=readers,
+                limits=asdict(testkit.DEFAULT_LIMITS),
+            ),
+            revision_view=(
+                lambda ids: {k: known[k] for k in ids if k in known},
+                lambda: next(pages, []),
+            ),
+        )
+
+    def content(*responses, skipped=(0, 0, 0)):
+        nonlocal cursor
+        replies.extend(responses)
+        rows = []
+        scan = source()
+        for batch in scan.content(cursor):
+            cursor = batch.cursor
+            rows.extend(rows_to_json(batch.changes))
+        assert (scan._too_large, scan._unsupported_type, scan._without_text()) == skipped
+        for row in rows:
+            if row["op"] == "delete":
+                del known[row["root_id"]]
+            elif not row["source_revision"].startswith("invalid:"):
+                known[row["root_id"]] = row["source_revision"]
+        assert not replies
+        return rows
+
+    [parent] = content(listing, ([], {}, {}))
+    data = pdf()
+    doc = word("Příloha 🦊")
+    files = [
+        attachment(1),
+        attachment(2, "text.pdf", len(data), "application/pdf"),
+        attachment(
+            3,
+            "plán.docx",
+            len(doc),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ),
+    ]
+    link = ATTACHMENTS + "?cursor=next"
+    rows = content(listing, (files[:1], {"next": link}, {}), b"abc", (files[1:], {}, {}), data, doc)
+    assert requests[1] == (
+        GATEWAY + ATTACHMENTS,
+        {"status": ["current"], "limit": ["25"]},
+        "Bearer synthetic",
+    )
+    assert requests[4] == (
+        GATEWAY + "/wiki/rest/api/content/1/child/attachment/att1/download",
+        {"version": ["1"]},
+        "Bearer synthetic",
+    )
+    assert requests[5][1]["cursor"] == ["next"]
+    for row, item, body in zip(
+        rows, files, ["abc", "Document number 42", "Příloha 🦊"], strict=True
+    ):
+        assert row["root_id"] == f"confluence:{CLOUD}:attachment:{item['id']}"
+        assert row.get("readers", []) == readers
+        meta = row["metadata"]
+        assert meta["source_type"] == "confluence-attachment" and meta["project"] == "Tým"
+        assert item["title"] in meta["title"] and "Návod" in meta["title"]
+        assert meta["source_uri"] == parent["metadata"]["source_uri"]
+        assert body in row["sections"][0]["text"]
+    assert content(listing, (files, {}, {})) == []
+
+    def grants(allowed):
+        replies.extend([listing, (files, {}, {})] * 2)
+        checks.extend([(200, {"hasPermission": allowed})] * 2)
+        result = {
+            g.root_id: g.readers for batch in source().permissions(None) for g in batch.documents
+        }
+        assert not checks and not replies
+        return result
+
+    first = rows[0]["root_id"]
+    if mode == "sync":
+        assert set(grants(True).values()) == {(f"usr:atlassian.net:{CLOUD}:account:123",)}
+        assert set(grants(False).values()) == {()}
+    files[0] = attachment(1, version=2)
+    if mode == "sync":
+        assert grants(True)[first] == ()
+    gone = f"confluence:{CLOUD}:page:2"
+    known[gone] = "old"
+    for status in (403, 404):
+        with pytest.raises(ValueError, match="http_failure"):
+            content(listing, status)
+    [blocked, deleted] = content(listing, (files, {}, {}), 404, listing, (files, {}, {}))
+    assert blocked["root_id"] == first and blocked["source_revision"].startswith("invalid:")
+    assert deleted["op"] == "delete" and deleted["root_id"] == gone
+    if mode == "sync":
+        rights = grants(True)
+        assert [root for root, readers in rights.items() if not readers] == [first]
+    [changed] = content(listing, (files, {}, {}), b"xyz")
+    assert changed["root_id"] == first and changed["sections"][0]["text"].endswith("xyz")
+    if mode == "sync":
+        assert grants(True)[first]
+    files.pop(0)
+    if mode == "sync":
+        rights = grants(True)
+        assert not rights[first] and rights[parent["root_id"]]
+    [deleted] = content(*([listing, (files, {}, {})] * 2))
+    assert deleted["root_id"] == first and deleted["op"] == "delete"
+    scan = pdf(scan=True)
+    files[:] = [
+        attachment(2, "text.pdf", len(scan), "application/pdf", 2),
+        attachment(3, size=(8 << 20) + 1),
+        attachment(4, "image.png"),
+        attachment(5),
+    ]
+    if mode == "sync":
+        assert [k for k, v in grants(True).items() if v] == [parent["root_id"]]
+    changes = content(
+        listing, (files, {}, {}), scan, b"yes", listing, (files, {}, {}), scan, skipped=(1, 1, 1)
+    )
+    assert {r["root_id"] for r in changes if r["op"] == "delete"} == {
+        r["root_id"] for r in rows[1:]
+    }
+    assert len(known) == 2
+    moved = files[-1] | {"pageId": "2"}
+    [new_page, moved_file] = content(
+        ([page(1), page(2)], {}, {}), ([], {}, {}), ([moved], {}, {}), b"yes"
+    )
+    assert moved_file["root_id"] == changes[0]["root_id"]
+    assert moved_file["metadata"]["source_uri"] == new_page["metadata"]["source_uri"]
+    assert len(content(*[([], {}, {})] * 2)) == 3 and not known
+
+
+def test_attachment_download_and_listing_boundaries(sync, monkeypatch):
+    settings, replies, _, _ = sync
+
+    def read(items, *responses, pages=(1,)):
+        replies.extend([([page(i) for i in pages], {}, {}), (items, {}, {}), *responses])
+        return testkit.run_sync(
+            "confluence",
+            "content",
+            settings=settings,
+            scope={"spaces": [42], "include_attachments": True},
+        )
+
+    for bad in [
+        dict(id="att1/.."),
+        dict(pageId="2"),
+        dict(status=None),
+        dict(title=" "),
+        dict(mediaType=""),
+        dict(fileSize=-1),
+        dict(version={"number": True}),
+    ]:
+        with pytest.raises(ValueError, match="confluence_attachment_invalid"):
+            read([attachment(1) | bad])
+    with pytest.raises(ValueError, match="invalid_snapshot"):
+        read([attachment(1), attachment(1)], b"abc")
+    with pytest.raises(ValueError, match="confluence_attachment_invalid"):
+        read([attachment(1)], b"no")
+    for url in [
+        "https://api.media.atlassian.com.evil.invalid/x",
+        "http://api.media.atlassian.com/x",
+        "https://api.media.atlassian.com@evil.invalid/x",
+    ]:
+        with pytest.raises(ValueError, match=r"^invalid_download_redirect$"):
+            read([attachment(1)], url)
+    signed = "https://api.media.atlassian.com/file/123/binary?token=test"
+    send = http.Session.send
+
+    def proxy(session, request, **kwargs):
+        if request.url == signed:
+            assert "Authorization" not in request.headers and "Cookie" not in request.headers
+            request.url = settings["api_endpoint"] + "/signed"
+            kwargs["proxies"] = {}
+        return send(session, request, **kwargs)
+
+    monkeypatch.setattr(http.Session, "send", proxy)
+    result = read([attachment(1), attachment(2) | dict(status="trashed")], signed, b"abc")
+    assert len(result.documents[0]["body"]["changes"]) == 2
+    for status, redirect in product((403, 404, 410), ((), (signed,))):
+        result = read(
+            [attachment(1), attachment(2)], *redirect, status, b"abc", ([], {}, {}), pages=(1, 2)
+        )
+        _, blocked, healthy, following = result.documents[0]["body"]["changes"]
+        assert blocked["sections"][0]["text"] == "\0"
+        assert healthy["sections"][0]["text"].endswith("abc")
+        assert following["root_id"] == f"confluence:{CLOUD}:page:2"

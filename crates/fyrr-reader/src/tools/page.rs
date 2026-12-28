@@ -596,7 +596,7 @@ impl PreparedReader {
             let common: Option<DocumentMetadata> =
                 serde_json::from_str(metadata).map_err(|_| StorageUnavailable)?;
             let mut common = common.ok_or(StorageUnavailable)?;
-            connectors.apply(row, &mut common)?;
+            connectors.apply(source, row, &mut common)?;
             let connector_map = if maps.is_null(row) {
                 None
             } else {

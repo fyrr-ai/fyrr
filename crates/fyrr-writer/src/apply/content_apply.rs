@@ -230,15 +230,23 @@ fn revision(
     }
     let live = !old.deleted && !old.content_purged;
     let orders = document.revision_order.zip(old.revision_order);
-    if (replace && live && document.source_revision == old.revision)
+    let prior = if live { old.revision.as_ref() } else { None };
+    // A policy change can replace the same source revision. Never override
+    // a newer order, an unrelated revision, or a stale expected predecessor.
+    let refresh = (document.pre_index.is_some() || (replace && old.deleted))
+        && document.pre_index != old.pre_index
+        && (live || old.pre_index.is_some())
+        && document.source_revision == old.revision
+        && document.expected_prior_revision.as_ref() == prior
+        && (document.records > 0 || document.intent == DocumentIntent::Delete);
+    if (replace && live && document.source_revision == old.revision && !refresh)
         || orders.is_some_and(|(incoming, applied)| {
-            incoming < applied || (incoming == applied && !old.content_purged)
+            incoming < applied || (incoming == applied && !old.content_purged && !refresh)
         })
     {
         return Revision::Replay;
     }
     // A rowless replacement can only confirm the revision already served.
-    let prior = if live { old.revision.as_ref() } else { None };
     if (replace && document.records == 0)
         || (orders.is_none() && document.expected_prior_revision.as_ref() != prior)
     {
@@ -466,6 +474,7 @@ pub(crate) async fn content(
         if document.intent == DocumentIntent::Delete {
             acl_changed = true;
             next.delete(Some(envelope.sequence), sequence);
+            next.pre_index.clone_from(&document.pre_index);
             if api {
                 next.delete_version = recorded_delete(config, document, old, now);
             }
@@ -476,6 +485,7 @@ pub(crate) async fn content(
             output.push(marker(&document.root_id, &next)?);
             continue;
         }
+        next.pre_index.clone_from(&document.pre_index);
         next.revision.clone_from(&document.source_revision);
         if let Some(patch) = &document.patch {
             // The stored records are rewritten with the patch's values; their
@@ -792,6 +802,9 @@ async fn with_filter_writes<'a>(
     let Some(writes) = &payload.filter_writes else {
         return Ok(Ok(std::borrow::Cow::Borrowed(&payload.documents)));
     };
+    if envelope.source_id != fyrr_core::connector::API_SOURCE_ID {
+        return Ok(Err(WriterError::EnvelopeInvalid));
+    }
     // A change of the envelope whose condition is not met writes nothing, and
     // leaves the filters to write on their own. One that is met needs no test
     // again.
@@ -833,6 +846,7 @@ async fn with_filter_writes<'a>(
         .map(|(position, d)| (d.root_id.clone(), position))
         .collect();
     let document = |root_id: &String, intent, patch| EnvelopeDocument {
+        pre_index: None,
         root_id: root_id.clone(),
         intent,
         source_revision: Some(writes.source_revision.clone()),
@@ -1278,6 +1292,7 @@ mod tests {
             let document = payload.documents.pop().unwrap();
             payload.documents = (0..roots)
                 .map(|root| EnvelopeDocument {
+                    pre_index: None,
                     root_id: format!("r{root}"),
                     intent,
                     records,
@@ -1344,6 +1359,7 @@ mod tests {
             .unwrap()
         };
         let change = |root: &str, intent, condition| EnvelopeDocument {
+            pre_index: None,
             root_id: root.into(),
             intent,
             source_revision: Some("r".into()),
@@ -1446,6 +1462,7 @@ mod tests {
         .await
         .unwrap();
         let change = |op: &str, value: &str| EnvelopeDocument {
+            pre_index: None,
             root_id: "first".into(),
             intent: DocumentIntent::Replace,
             source_revision: Some("r".into()),
@@ -1747,6 +1764,34 @@ mod tests {
         );
         let allowed = matching(&config, &dataset, &below(BOUND)).await.unwrap();
         assert_eq!(allowed.unwrap().len(), BOUND);
+
+        // A connector cannot use an API filter to select its roots.
+        let mut envelope = crate::commit::direct::tests::envelope(&config);
+        envelope.source_id = "docs".into();
+        let EnvelopePayload::Content(payload) = &mut envelope.payload else {
+            unreachable!()
+        };
+        payload.documents.clear();
+        payload.filter_writes = Some(Box::new(FilterWrites {
+            source_revision: "rev".into(),
+            revision_order: 1,
+            delete: Some(below(1)),
+            patch: None,
+        }));
+        let EnvelopePayload::Content(payload) = &envelope.payload else {
+            unreachable!()
+        };
+        let expanded = with_filter_writes(
+            &config,
+            &dataset,
+            &envelope,
+            payload,
+            &mut Written::default(),
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(expanded, Err(WriterError::EnvelopeInvalid));
         std::fs::remove_dir_all(storage).ok();
     }
 

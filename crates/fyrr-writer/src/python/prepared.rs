@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 mod callbacks;
 mod content;
+mod pre_index;
 mod revisions;
 mod state;
 pub(super) use state::CommandCache;
@@ -42,6 +43,7 @@ struct Preparation<'a> {
 /// provider may state a revision order.
 #[derive(Clone, Copy)]
 pub(super) struct KindRun {
+    pub(super) started: tokio::time::Instant,
     pub(super) kind: SyncKind,
     pub(super) full: bool,
     pub(super) due: bool,
@@ -207,6 +209,19 @@ impl Preparation<'_> {
             return Ok(not_due(kind, &state, state::next_due(source, kind, &state)));
         }
         preparation.backpressure(&pending, full)?;
+        let fingerprint = source.pre_index.as_ref().map(|step| step.fingerprint());
+        let transition = kind == SyncKind::Content
+            && state
+                .pre_index_in_progress
+                .as_ref()
+                .or(state.pre_index.as_ref())
+                != fingerprint.as_ref();
+        let refresh =
+            kind == SyncKind::Content && fingerprint.is_some() && state.pre_index != fingerprint;
+        // A retry still needs the refresh revision view, but replaying the
+        // beginning of an incremental log could replace newer revisions.
+        let full =
+            full || (refresh && (transition || state.cursor.is_none() || file_access(source)));
         // A killed worker may have announced a binding without confirming it.
         // Our new lease fences it, so restore its last confirmed position.
         if source.provider == "linear"
@@ -222,6 +237,15 @@ impl Preparation<'_> {
         // earlier retries until the walk reaches their files.
         if full && !(kind == SyncKind::Content && file_access(source)) {
             state.cursor = None;
+        }
+        if transition {
+            // Persist the reset and its policy together before the first page.
+            // Removing the step must invalidate the old completion too, while
+            // keeping the source position for ordinary incremental reads.
+            state.schema_version = fyrr_core::connector::CURSOR_CONTRACT_VERSION;
+            state.pre_index = None;
+            state.pre_index_in_progress = fingerprint.clone();
+            lease.write(state.clone()).await?;
         }
         // The first permissions read of a source that was `fixed` ends the reader list
         // published for it: like one that replaces a rejection, it leaves nothing out, reads
@@ -281,6 +305,8 @@ impl Preparation<'_> {
             .read(
                 &mut state,
                 ReadContext {
+                    started: run.started,
+                    refresh,
                     full,
                     base: &base,
                     pending: &pending,
@@ -302,6 +328,13 @@ impl Preparation<'_> {
         state.updated_at = fyrr_core::clock::now();
         if kind == SyncKind::Content {
             state.without_text = stats.without_text;
+            state.too_large = stats.too_large;
+            state.unsupported_type = stats.unsupported_type;
+            state.pre_index = fingerprint;
+            state.pre_index_in_progress = None;
+            if state.pre_index.is_none() {
+                state.schema_version = fyrr_core::SchemaVersion::new(2, 0);
+            }
         }
         if kind == SyncKind::Reconcile && stats.listing_complete {
             state.last_complete_listing = Some(state.updated_at);
@@ -359,6 +392,8 @@ fn not_due(
 /// recovery gate.
 #[derive(Clone, Copy)]
 struct ReadContext<'a> {
+    started: tokio::time::Instant,
+    refresh: bool,
     full: bool,
     base: &'a Option<BaseHead>,
     pending: &'a state::Pending,
@@ -532,6 +567,12 @@ impl Preparation<'_> {
             cache.start().await?;
             let budget = self.row_budget(dataset, &view.pending).await?;
             Some(content::ContentStage {
+                step: self
+                    .source
+                    .pre_index
+                    .as_ref()
+                    .map(|config| pre_index::Step::new(config, context.started))
+                    .transpose()?,
                 dataset,
                 revisions: &revisions,
                 cache,
@@ -547,7 +588,7 @@ impl Preparation<'_> {
         } else {
             (RowPolicy::Forbidden, ErrMap::NON_CONTENT)
         };
-        let mut callbacks = RevisionCallbacks::new(view);
+        let mut callbacks = RevisionCallbacks::new(view, context.refresh);
         let mut host = kind_host(spare, self.credentials).await.map_err(|error| {
             WriterError::ProviderFailureCause(Some(error.code()), crate::ProviderReason::Other)
         })?;

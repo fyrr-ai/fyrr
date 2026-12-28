@@ -37,6 +37,9 @@ class Scope(ConfigModel):
         description="Names for selected spaces", default_factory=list, max_items=256
     )
     comments: bool = setting(description="Include footer comments and replies", default=False)
+    include_attachments: bool = setting(
+        default=False, description="Extract text from page attachments with the documents extra"
+    )
 
     account_ids: list[str] = setting(
         description="Atlassian accounts whose page read permissions to check in sync mode",

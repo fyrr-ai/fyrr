@@ -4,12 +4,15 @@ storage = ["local"]
 [fixture]
 documents = 0
 publish = false
-env = { FYRR_TEST_DROPBOX = "synthetic", FYRR_TEST_ALICE = "alice" }
+env = { FYRR_TEST_DROPBOX = "synthetic" }
 
 [fixture.fake]
 script = "test_dropbox.py"
 request_log = true
 source = """
+[writer.credentials]
+FYRR_DROPBOX_ALICE = "dropbox-alice"
+
 [[sources]]
 id = "docs"
 type = "dropbox"
@@ -22,10 +25,16 @@ api_endpoint = "{endpoint}"
 access_token = { env = "FYRR_TEST_DROPBOX" }
 [[sources.settings.profiles]]
 user_id = "alice"
-access_token = { env = "FYRR_TEST_ALICE" }
+access_token = { env = "FYRR_DROPBOX_ALICE" }
 [sources.scope]
 folder_path = "/Team/Příručky"
 """
+
+[[step]]
+name = "store the old personal token"
+env = { FYRR_DROPBOX_ALICE = "expired" }
+run = ["writer", "credential", "--name", "dropbox-alice", "--from-env", "FYRR_DROPBOX_ALICE"]
+want = 0
 
 [[step]]
 name = "reconcile before indexing any files"
@@ -41,6 +50,23 @@ want = 0
 name = "publish the file"
 host = "commit"
 run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "check access with the expired personal token"
+run = ["writer", "sync", "docs", "--kind", "permissions"]
+want = 0
+
+[[step]]
+name = "publish the check without Alice"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "replace the personal token"
+env = { FYRR_DROPBOX_ALICE = "alice" }
+run = ["writer", "credential", "--name", "dropbox-alice", "--from-env", "FYRR_DROPBOX_ALICE"]
 want = 0
 
 [[step]]

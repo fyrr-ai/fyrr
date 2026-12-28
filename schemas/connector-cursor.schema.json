@@ -36,6 +36,20 @@
       "type": "string",
       "format": "date-time"
     },
+    "pre_index": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Settings of the last complete pre-index pass, for content cursors only."
+    },
+    "pre_index_in_progress": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Settings of the pre-index pass resuming from this content cursor."
+    },
     "lease": {
       "anyOf": [
         {
@@ -137,5 +151,5 @@
     }
   },
   "x-fyrr-contract": "connector-cursor",
-  "x-fyrr-schema-version": "2.0"
+  "x-fyrr-schema-version": "2.1"
 }

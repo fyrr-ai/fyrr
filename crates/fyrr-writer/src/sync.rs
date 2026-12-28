@@ -273,6 +273,12 @@ impl PreparedReport {
                         if let Some(count) = stats.without_text {
                             parts.push(format!("{count} without text"));
                         }
+                        if let Some(count) = stats.too_large {
+                            parts.push(format!("{count} too large"));
+                        }
+                        if let Some(count) = stats.unsupported_type {
+                            parts.push(format!("{count} unsupported type"));
+                        }
                         if stats.quarantined == 0 {
                             parts.push("0 quarantined".to_owned());
                         } else {
@@ -850,6 +856,45 @@ pub(crate) fn provider_hint(
             (false, _) if code == Some("file_source_empty") => Some(
                 "The service lists nothing at all in the folder or prefix of the scope, so its documents stay in the index. Check the scope, and that the server has its disk mounted. If you emptied it on purpose, put any file in it and sync again.",
             ),
+            (false, _) if code == Some("azure_blob_token_refused") => Some(
+                "Azure Blob Storage refused authentication. Check the tenant ID, client ID, client secret and Storage Blob Data Reader role or replace the pasted access token.",
+            ),
+            (false, _) if code == Some("azure_devops_token_refused") => Some(
+                "Azure DevOps refused authentication. Check the Entra tenant ID, client ID and client secret. Add the service principal to the Azure DevOps organization and grant read access to the project, or replace the personal access token.",
+            ),
+            (false, _) if code == Some("azure_devops_token_invalid") => Some(
+                "Check the Entra token response or supply settings.personal_access_token without whitespace.",
+            ),
+            (false, _) if code == Some("box_token_refused") => Some(
+                "Box refused authentication. Check the app credentials, authorization and subject or replace the pasted access token.",
+            ),
+            (false, _) if code == Some("dropbox_token_refused") => Some(
+                "Dropbox refused authentication. Check the app key, secret and refresh token or replace the pasted access token.",
+            ),
+            (false, _) if code == Some("miro_token_refused") => Some(
+                "Miro refused authentication. Replace the content access token with one that has boards:read. For a stored token, run fyrr writer credential again.",
+            ),
+            (false, _) if code == Some("miro_token_invalid") => Some(
+                "Supply only the Miro OAuth access token in settings.access_token, without whitespace or the Bearer prefix.",
+            ),
+            (false, _) if code == Some("s3_credentials_refused") => Some(
+                "S3 or STS refused authentication. Check the caller keys, AssumeRole trust policy and external ID, or replace the direct keys and session token with fyrr writer credential.",
+            ),
+            (false, _) if code == Some("s3_credentials_invalid") => Some(
+                "Check the writer clock and that STS AssumeRole returns a key pair, session token and future UTC expiration.",
+            ),
+            (false, _) if code == Some("salesforce_token_refused") => Some(
+                "Salesforce refused authentication. Check My Domain, the consumer key, consumer secret and Run As user or replace the pasted access token.",
+            ),
+            (false, _) if code == Some("servicenow_token_refused") => Some(
+                "ServiceNow refused authentication. Check the instance, client ID, client secret and OAuth Application User or replace the pasted access token.",
+            ),
+            (false, _) if code == Some("servicenow_token_invalid") => Some(
+                "Check that /oauth_token.do on the ServiceNow instance returns a bearer token and a positive integer expires_in in seconds.",
+            ),
+            (false, _) if code == Some("zoom_token_refused") => Some(
+                "Zoom refused authentication. Check the account ID, client ID, secret and required app scopes or replace the pasted access token.",
+            ),
             (false, _) if code == Some("google_chat_token_invalid") => Some(
                 "Check settings.access_token and supply the Google Chat access token without whitespace.",
             ),
@@ -935,6 +980,12 @@ fn print_report(plan: &Plan<'_>, report: &SourceReport) {
         );
         if let Some(count) = stats.without_text {
             println!("  without_text={count}");
+        }
+        if let Some(count) = stats.too_large {
+            println!("  too_large={count}");
+        }
+        if let Some(count) = stats.unsupported_type {
+            println!("  unsupported_type={count}");
         }
         if let Some(skipped) = &stats.skipped_projects {
             println!("  {skipped}");

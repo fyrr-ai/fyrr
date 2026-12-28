@@ -3,62 +3,49 @@
 
 use fyrr_core::limits::{Json, json_len};
 use fyrr_core::mcp::FetchOutput;
-use fyrr_core::mcp::chatgpt::{Document, unknown_id};
+use fyrr_core::mcp::chatgpt::Document;
 use rmcp::model::CallToolResult;
 use serde_json::Value;
 use std::ops::Range;
 
-use super::mcp::tool_error;
 use crate::error::{ReaderError, Result};
 
-/// The result of the tool `tool` for the structured answer `answer`. A
-/// `fetch` that found no document is refused as a malformed id is; one whose
-/// result exceeds `max_bytes` loses context before the matching record.
+/// Format the structured answer. An empty fetch is refused like a malformed ID.
+/// An oversized fetch loses context before the matching record.
 pub(super) fn tool_result(
     tool: &str,
-    answer: Result<Value>,
+    value: Value,
     id: Option<String>,
     max_bytes: Option<usize>,
-) -> CallToolResult {
-    let value = match answer {
-        Ok(value) => value,
-        Err(ReaderError::InvalidArgument) if tool == "fetch" => {
-            return tool_error(ReaderError::InvalidArgument, unknown_id().member.as_ref());
-        }
-        Err(code) => return tool_error(code, None),
-    };
-    let result = match tool {
-        "search" => Some(CallToolResult::structured(value)),
-        "fetch" => match serde_json::from_value::<FetchOutput>(value) {
-            Ok(mut output) => {
-                // A matched span locates the record within the page. It does
-                // not by itself mean that the page omits any document text.
-                let mut hit = 0..0;
-                if let Some(window) = output.window.take()
-                    && let Some(page) = output.documents.first()
-                {
-                    let mut start = 0;
-                    for record in &page.records {
-                        if record.record_id == window.record_id {
-                            hit = start..start + record.text.len();
-                            break;
-                        }
-                        start += record.text.len();
+) -> Result<CallToolResult> {
+    match tool {
+        "search" => Ok(CallToolResult::structured(value)),
+        "fetch" => {
+            let mut output = serde_json::from_value::<FetchOutput>(value)
+                .map_err(|_| ReaderError::StorageUnavailable)?;
+            // A matched span locates the record within the page. It does
+            // not by itself mean that the page omits any document text.
+            let mut hit = 0..0;
+            if let Some(window) = output.window.take()
+                && let Some(page) = output.documents.first()
+            {
+                let mut start = 0;
+                for record in &page.records {
+                    if record.record_id == window.record_id {
+                        hit = start..start + record.text.len();
+                        break;
                     }
+                    start += record.text.len();
                 }
-                let Some(mut document) = Document::of(output) else {
-                    return tool_error(ReaderError::InvalidArgument, unknown_id().member.as_ref());
-                };
-                if let Some(id) = id {
-                    document.id = id;
-                }
-                fitted(document, hit, max_bytes)
             }
-            Err(_) => None,
-        },
-        _ => None,
-    };
-    result.unwrap_or_else(|| tool_error(ReaderError::StorageUnavailable, None))
+            let mut document = Document::of(output).ok_or(ReaderError::InvalidArgument)?;
+            if let Some(id) = id {
+                document.id = id;
+            }
+            fitted(document, hit, max_bytes)
+        }
+        _ => Err(ReaderError::StorageUnavailable),
+    }
 }
 
 /// The result of `document`, its text cut until the result as sent takes at
@@ -68,22 +55,24 @@ fn fitted(
     mut document: Document,
     mut hit: Range<usize>,
     max_bytes: Option<usize>,
-) -> Option<CallToolResult> {
-    let sent = |document: &Document| -> Option<(CallToolResult, usize)> {
-        let mut result = CallToolResult::structured(serde_json::to_value(document).ok()?);
+) -> Result<CallToolResult> {
+    let sent = |document: &Document| -> Result<(CallToolResult, usize)> {
+        let mut result = CallToolResult::structured(
+            serde_json::to_value(document).map_err(|_| ReaderError::StorageUnavailable)?,
+        );
         result.result_type = None;
         let len = json_len(&result, Json::Compact);
-        Some((result, len))
+        Ok((result, len))
     };
     let (mut result, mut len) = sent(&document)?;
     let Some(max) = max_bytes.filter(|max| len > *max) else {
-        return Some(result);
+        return Ok(result);
     };
     let text = std::mem::take(&mut document.text);
     document.metadata.truncated = true;
     let (_, fixed) = sent(&document)?;
     if fixed > max || text.is_empty() {
-        return Some(tool_error(ReaderError::Busy, None));
+        return Err(ReaderError::Busy);
     }
     document.text = text;
     while len > max {
@@ -109,10 +98,10 @@ fn fitted(
         document.clip(keep.max(first));
         (result, len) = sent(&document)?;
         if len > max && document.text.len() == first {
-            return Some(tool_error(ReaderError::Busy, None));
+            return Err(ReaderError::Busy);
         }
     }
-    Some(result)
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -145,14 +134,14 @@ mod tests {
     #[test]
     fn fetch_text_is_cut_at_a_character_to_the_byte_budget() {
         let text = "Přílohy ž 😀 \"quoted\"\n".repeat(400);
-        let whole = tool_result("fetch", Ok(fetched(&text)), None, None);
+        let whole = tool_result("fetch", fetched(&text), None, None).unwrap();
         let document = whole.structured_content.as_ref().unwrap();
         assert_eq!(document["text"], text);
         assert_eq!(document["metadata"]["truncated"], false);
         assert_eq!(document["id"], document_id("notes", "a.md"));
         assert_eq!(document["title"], "a.md");
         for max in [4096, 5000, 6001, 20_000] {
-            let mut cut = tool_result("fetch", Ok(fetched(&text)), None, Some(max));
+            let mut cut = tool_result("fetch", fetched(&text), None, Some(max)).unwrap();
             cut.result_type = None;
             let len = json_len(&cut, Json::Compact);
             assert!(len <= max && len + 200 > max, "{max}: {len}");
@@ -163,11 +152,9 @@ mod tests {
         }
         let mut none = fetched("");
         none["documents"] = json!([]);
-        let empty = tool_result("fetch", Ok(none), None, None);
-        assert_eq!(empty.is_error, Some(true));
         assert_eq!(
-            empty,
-            tool_error(ReaderError::InvalidArgument, unknown_id().member.as_ref())
+            tool_result("fetch", none, None, None),
+            Err(ReaderError::InvalidArgument)
         );
     }
 }

@@ -332,13 +332,14 @@ pub(crate) async fn content(
     base_head: Option<BaseHead>,
     cache: &mut WriterEmbedding,
     permission_stream: bool,
+    complete_batch: bool,
     mut check_page: impl FnMut(&ContentPayload) -> Result<()>,
 ) -> Result<u64> {
     let pages = pages(config, source, changes)?;
     let count = pages.len();
     let mut quarantined = 0;
     for (index, page) in pages.into_iter().enumerate() {
-        let last = index + 1 == count;
+        let last = complete_batch && index + 1 == count;
         let mut part = batch.clone();
         part.cursor.start = state.cursor.clone();
         if !last {
@@ -375,6 +376,20 @@ pub(crate) fn embedding_calls(
         || config.embedding.spend.is_none()
     {
         return 0;
+    }
+    if source.pre_index.is_some() {
+        // A dry run neither calls the service nor splits unprocessed text.
+        // Each nonempty section needs a record and subsequent splits consume
+        // at least half the chunk limit. Allow a separate call for every record.
+        return changes
+            .iter()
+            .filter(|c| c.op == ChangeOp::Upsert)
+            .map(|c| {
+                c.sections.len() as u64
+                    + config.writer.document_max_bytes.as_u64()
+                        / (crate::chunk::MAX_BYTES as u64 / 2)
+            })
+            .sum();
     }
     let batch_size = u64::from(config.embedding.batch_size.max(1));
     let judged = changes

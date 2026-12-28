@@ -341,20 +341,21 @@ impl ServerHandler for McpService {
                         folder,
                         |tx| Reply::Mcp(tx, id_bytes, max),
                     )
-                    .await
-                    .inspect_err(failed);
+                    .await;
                 if format == fyrr_core::config::McpFormat::Chatgpt {
-                    let result = chatgpt::tool_result(tool, answer, id, max);
-                    // ChatGPT refuses an empty fetch as an unknown id.
-                    if tool == "fetch" && result.is_error == Some(true) {
-                        let mut outcome = crate::sync::lock(&admitted.claims.outcome);
-                        if matches!(*outcome, crate::metrics::ToolOutcome::Complete(0)) {
-                            *outcome = crate::metrics::ToolOutcome::Refused;
-                        }
+                    // Formatting may still refuse an unknown ID or an oversized result.
+                    let result =
+                        answer.and_then(|value| chatgpt::tool_result(tool, value, id, max));
+                    match result.inspect_err(failed) {
+                        Ok(result) => result,
+                        Err(InvalidArgument) if tool == "fetch" => tool_error(
+                            InvalidArgument,
+                            fyrr_core::mcp::chatgpt::unknown_id().member.as_ref(),
+                        ),
+                        Err(code) => tool_error(code, None),
                     }
-                    result
                 } else {
-                    tool_result(answer)
+                    tool_result(answer.inspect_err(failed))
                 }
             }
             fyrr_core::config::McpFormat::Compact => {

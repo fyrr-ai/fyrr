@@ -16,6 +16,7 @@ fn api_source() -> SourceConfig {
         intervals: SourceIntervals::default(),
         row_error: None,
         retention_days: None,
+        pre_index: None,
         scope: Map::new(),
         settings: Map::new(),
     }
@@ -93,6 +94,7 @@ fn changes(
     changes.extend(patches.into_iter().map(|(root_id, patch)| {
         let condition = conditions.remove(&root_id);
         ContentChange::Present(EnvelopeDocument {
+            pre_index: None,
             root_id,
             intent: DocumentIntent::Patch,
             // The only unchanged observations of this source are its patches.

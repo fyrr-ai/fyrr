@@ -81,7 +81,7 @@ def test_a_file_that_keeps_an_older_time_is_sent(root: Path, monkeypatch) -> Non
         return [
             (row["op"], row["root_id"], batch.cursor)
             for batch in connector.content(cursor)
-            for row in batch.changes.to_pylist()
+            for row in batch.changes.select(["op", "root_id"]).to_pylist()
         ]
 
     assert sent() == []

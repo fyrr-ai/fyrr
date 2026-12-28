@@ -16,6 +16,13 @@ pub(crate) const FIRST_RECORD: &str =
 /// Content with this permission revision requires a grant for the same source revision.
 pub(crate) const REQUIRE_PROOF: &str = "fyrr:require-proof:v1";
 
+/// A first publication with API writes uses the same apply and verification
+/// paths as a later one, even when its first group contains only connectors.
+pub(crate) fn api_content(envelope: &PreparedEnvelope) -> bool {
+    envelope.source_id == fyrr_core::connector::API_SOURCE_ID
+        && matches!(envelope.payload, EnvelopePayload::Content(_))
+}
+
 /// What the content of a publication wrote.
 #[derive(Debug, Default)]
 pub(crate) struct Written {
@@ -108,7 +115,7 @@ pub(crate) async fn reject(
     }
     let (store, root) = namespace_store(config)?;
     let marker = RejectionMarker {
-        schema_version: ENVELOPE_CONTRACT_VERSION,
+        schema_version: envelope.schema_version,
         envelope_id: envelope.envelope_id.clone(),
         source_id: envelope.source_id.clone(),
         kind: envelope.kind,
@@ -161,6 +168,7 @@ pub(crate) async fn initial_deletes(
                 ..DocumentState::default()
             };
             state.delete(Some(envelope.sequence), sequence);
+            state.pre_index.clone_from(&d.pre_index);
             marker_row(
                 config.embedding.vector_dimensions(),
                 config.namespace.settings.dense_element,
@@ -264,6 +272,7 @@ mod tests {
             panic!("a content envelope");
         };
         let document = |intent, records| EnvelopeDocument {
+            pre_index: None,
             intent,
             records,
             ..payload.documents[0].clone()

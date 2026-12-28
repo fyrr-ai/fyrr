@@ -13,7 +13,7 @@ from uuid import uuid4
 from .. import _http
 from .._delegated import _PREFIX, CheckpointedFiles
 from .._file_scan import BlockedFile, FileScan
-from .._files import FORMATS, TEXT, require_documents
+from .._files import FORMATS, HTML, TEXT, require_documents
 from .._graph import pages
 from .._graph_access import GraphSnapshot, TokenSettings
 from .._item_scan import ItemError
@@ -353,7 +353,7 @@ class GraphFiles(
             if stamp:
                 self._failed[stamp] = None
             extract = (
-                doc.title.lower().endswith(FORMATS)
+                doc.title.lower().endswith(FORMATS + HTML)
                 and isinstance(doc, File)
                 and doc.size is not None
                 and doc.size <= min(_http.MAX_RESPONSE, self.context.limits.document_max_bytes)

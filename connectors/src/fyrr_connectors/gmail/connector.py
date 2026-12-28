@@ -19,6 +19,7 @@ from .._mail_attachments import AttachmentSnapshot, MailDocument
 from .._profiles import Principal
 from .._snapshot import MAX_KNOWN, Document
 from ..arrow import Upsert, document_changes
+from ..config import ConfigError
 from ..connector import ContentBatch, ContentBatcher, _scan_batches
 from ..validate import MAX_ID_BYTES, check_text
 from .attachments import MAX_FILES, attach, decoded
@@ -150,11 +151,21 @@ def _valid(value) -> bool:
     return isinstance(value, dict) and not value.keys() & {"error", "errors", "partial"}
 
 
-def _ids(api, label: str, account: str) -> Iterator[str]:
+def _verify(api, account: str, label: str) -> None:
+    profile = api.get(f"{_USER}/profile", params={})
+    address = profile.get("emailAddress") if _valid(profile) else None
+    if not isinstance(address, str) or not address.isascii() or address.lower() != account:
+        raise ValueError("gmail_account_mismatch")
+    info = api.get(f"{_USER}/labels/{label}", params={})
+    if not _valid(info) or info.get("id") != label:
+        raise ValueError("gmail_label_mismatch")
+
+
+def _ids(api, label: str, account: str, query: str = "-in:drafts") -> Iterator[str]:
     params = {
         "labelIds": label,
         "includeSpamTrash": "false",
-        "q": "-in:drafts",
+        "q": query,
         "maxResults": "500",
     }
     seen: set[str] = set()
@@ -193,7 +204,7 @@ def _ids(api, label: str, account: str) -> Iterator[str]:
 
 
 def _read(
-    api, identity: str, account: str, label: str, attachments: bool = False
+    api, identity: str, account: str, label: str, attachments: bool = False, *, incomplete=None
 ) -> Document | None:
     try:
         item = api.get(f"{_USER}/messages/{identity}", params={"format": "full"})
@@ -209,7 +220,12 @@ def _read(
         return None
     doc = _message(item, account, attachments)
     if attachments:
-        return replace(doc, attach=partial(attach, api, f"{_USER}/messages/{identity}", item))
+        return replace(
+            doc,
+            attach=partial(
+                attach, api, f"{_USER}/messages/{identity}", item, incomplete=incomplete
+            ),
+        )
     return doc
 
 
@@ -240,6 +256,34 @@ class Gmail(AttachmentSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
+    def __init__(self, context):
+        super().__init__(context)
+        if context.scope.group:
+            if context.permissions != "sync":
+                raise ConfigError("permissions", "team mail requires sync")
+            if not context.settings.service_account or context.settings.profiles:
+                raise ConfigError("settings", "team mail requires service_account without profiles")
+
+    def _team(self):
+        from .team import Team
+
+        return Team(self)
+
+    def _confirmed_access(self):
+        if not self.context.scope.group:
+            return super()._confirmed_access()
+        self._known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
+        return self._team().access(self._known)
+
+    def listing(self, cursor):
+        if not self.context.scope.group:
+            yield from super().listing(cursor)
+            return
+        known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
+        team = self._team()
+        roots = team.roots(known) | team.roots(known)
+        yield from self.listing_batches(cursor, sorted(roots), lambda: True)
+
     @cached_property
     def _client(self):
         return self.context.settings.sessions(
@@ -253,13 +297,7 @@ class Gmail(AttachmentSnapshot[Settings, Scope]):
         if self.context.scope.include_attachments:
             require_documents()
         with self._client() as api:
-            profile = api.get(f"{_USER}/profile", params={})
-            address = profile.get("emailAddress") if _valid(profile) else None
-            if not isinstance(address, str) or not address.isascii() or address.lower() != account:
-                raise ValueError("gmail_account_mismatch")
-            info = api.get(f"{_USER}/labels/{label}", params={})
-            if not _valid(info) or info.get("id") != label:
-                raise ValueError("gmail_label_mismatch")
+            _verify(api, account, label)
             yield api, account, label
 
     def _delegate(self, profile: Principal) -> Self:
@@ -320,6 +358,9 @@ class Gmail(AttachmentSnapshot[Settings, Scope]):
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
         known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
         scope = self.context.scope
+        if scope.group:
+            yield from self._team().content(known, cursor)
+            return
         # Bump when rendering changes. Outside drafts only Gmail labels can
         # change. A fresh filtered list proves membership, never reader access.
         binding = (

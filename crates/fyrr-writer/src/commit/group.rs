@@ -244,7 +244,7 @@ pub(crate) async fn commit_as(
         None => None,
     };
     stage(stage_timings, "verify", verify_start);
-    let (Some(mut dataset), Some(counted)) = (dataset, verified) else {
+    let (Some(mut dataset), Some(mut counted)) = (dataset, verified) else {
         let publication_start = std::time::Instant::now();
         publish_rejections(
             config, lease, head, unchanged, &envelopes, &judged, rejected,
@@ -253,7 +253,7 @@ pub(crate) async fn commit_as(
         stage(stage_timings, "publication", publication_start);
         return Ok(0);
     };
-    *outcome_applied = counted.applied;
+    *outcome_applied = std::mem::take(&mut counted.applied);
     // Later writes can replace a match before verification sees the final rows.
     for (id, matches) in written.matches {
         outcome_applied.entry(id).or_default().matches = matches;
@@ -275,27 +275,14 @@ pub(crate) async fn commit_as(
         stage(stage_timings, "listings", listings_start);
     }
     rejected.sort();
-    // Only Write API namespaces have a fixed empty connector vocabulary.
-    // Connector publications retain their indexes for the first populated row.
-    let empty_metadata = match &previous_manifest {
-        None => counted.empty_metadata,
-        Some(previous) => previous.stats.empty_metadata.clone().map(|mut proof| {
-            if let Some(changed) = counted.empty_metadata {
-                proof.author &= changed.author;
-                proof.project &= changed.project;
-                proof.updated_at &= changed.updated_at;
-                proof.attributes &= changed.attributes;
-            }
-            proof
-        }),
-    };
+    counted.include_previous(previous_manifest.as_ref());
     if needs_index_build(content_changed, previous_manifest.as_ref(), config) {
         build_indexes(
             config,
             lease,
             &mut dataset,
             &mut lineage,
-            empty_metadata.as_ref(),
+            (&counted, &envelopes),
             previous_manifest.as_ref(),
             stage_timings,
         )
@@ -342,8 +329,7 @@ pub(crate) async fn commit_as(
         PublishOptions {
             has_hidden: Some(!current_policy.hidden_documents.is_empty()),
             applied: &applied,
-            documents: counted.documents.as_ref(),
-            empty_metadata: empty_metadata.as_ref(),
+            verified: Some(&counted),
             acl_changed,
             checked: read_by.as_ref().zip(previous_manifest.as_ref()),
             ..PublishOptions::default()
@@ -975,6 +961,261 @@ mod tests {
             lease.head().await.unwrap().content.unwrap().sequence,
             after_mixed.sequence + 1
         );
+        lease.release().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Publish below the admission guard so the second source can invalidate
+    /// both the API's metadata proof and its root-only lookup.
+    #[tokio::test]
+    async fn a_connector_after_api_rows_builds_the_omitted_indexes() {
+        let (mut config, root) = crate::lease::tests::local_config("metadata-transition");
+        config.namespace.settings = serde_json::from_str(r#"{"write_api":{"open":true}}"#).unwrap();
+        config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
+        crate::commit::create(&config).await.unwrap();
+        let lease = LeaseGuard::acquire(&config).await.unwrap();
+        let mut previous = None;
+        for (sequence, source) in [(1, fyrr_core::connector::API_SOURCE_ID), (2, "docs")] {
+            let head = lease.head().await.unwrap();
+            let mut work = native::ContentWork::open(&config, &lease, &head, false)
+                .await
+                .unwrap();
+            let row = staged_row(&config, source, "a", "text");
+            let mut columns = row.columns().to_vec();
+            let (name, value) = if sequence == 1 {
+                ("source_uri", "a")
+            } else {
+                ("author", "Ann")
+            };
+            columns[row.schema().index_of(name).unwrap()] =
+                Arc::new(arrow_array::StringArray::from(vec![value]));
+            let row = RecordBatch::try_new(row.schema(), columns).unwrap();
+            let (envelope, _) = staged_envelope(&config, row).await;
+            let mut rejected = Vec::new();
+            work.apply_groups(&[], &[&envelope], sequence, &mut rejected, None)
+                .await
+                .unwrap();
+            assert!(rejected.is_empty());
+            let dataset = work.dataset.as_mut().unwrap();
+            let envelopes = [envelope];
+            let mut verified = crate::apply::verify_publication(
+                &config,
+                dataset,
+                &envelopes,
+                sequence,
+                &[],
+                &work.written,
+            )
+            .await
+            .unwrap();
+            verified.include_previous(previous.as_ref());
+            build_indexes(
+                &config,
+                &lease,
+                dataset,
+                &mut work.lineage,
+                (&verified, &envelopes),
+                previous.as_ref(),
+                false,
+            )
+            .await
+            .unwrap();
+            let (_, manifest) = publish(
+                &config,
+                &lease,
+                dataset,
+                head,
+                work.lineage,
+                PublishOptions {
+                    verified: Some(&verified),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let has = |name| manifest.indexes.iter().any(|i| i.name == name);
+            let proof = manifest.stats.empty_metadata.as_ref();
+            assert_eq!(proof.is_some_and(|p| p.author), sequence == 1);
+            for name in [
+                "author_idx",
+                "project_idx",
+                "updated_at_idx",
+                "record_id_idx",
+                "source_uri_idx",
+            ] {
+                assert_eq!(has(name), sequence == 2, "{name}");
+            }
+            fyrr_reader::search::verify_indices(dataset, &manifest, &config.namespace.settings)
+                .await
+                .unwrap();
+            previous = Some(manifest);
+        }
+        lease.release().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Exercise the writer below the namespace admission guard. Both sources
+    /// name the same two roots, even their record IDs coincide.
+    #[tokio::test]
+    async fn a_step_keeps_conditions_rows_and_grants_with_their_source() {
+        use crate::apply::{PermissionState, strings, tokens, with_state};
+        use fyrr_core::connector::API_SOURCE_ID as API;
+        let (mut config, root) = crate::lease::tests::created("source-step").await;
+        config.namespace.settings.attributes.clear();
+        let lease = LeaseGuard::acquire(&config).await.unwrap();
+        let head = lease.head().await.unwrap();
+        let mut work = native::ContentWork::open(&config, &lease, &head, false)
+            .await
+            .unwrap();
+        let mut rejected = Vec::new();
+        let mut seed = Vec::new();
+        for source in ["docs", API] {
+            for id in ["a", "b"] {
+                let row = staged_row(&config, source, id, source);
+                let mut state = crate::apply::state(&row, 0).unwrap();
+                let readers = vec![format!("reader-{source}")];
+                state.permission = Some(PermissionState {
+                    readers: readers.clone(),
+                    ..Default::default()
+                });
+                let row = with_state(&row, &state, &readers).unwrap();
+                let (mut envelope, _) = staged_envelope(&config, row).await;
+                envelope.envelope_id = format!("env-{:032}", seed.len());
+                let EnvelopePayload::Content(p) = &mut envelope.payload else {
+                    unreachable!()
+                };
+                p.documents[0].revision_order = Some(1);
+                seed.push(envelope);
+            }
+        }
+        let run: Vec<_> = seed.iter().collect();
+        work.apply_groups(&[], &run, 1, &mut rejected, None)
+            .await
+            .unwrap();
+        let dataset = work.dataset.as_ref().unwrap();
+        let verified = verify_content(
+            &config,
+            dataset,
+            &head,
+            &seed,
+            &mut rejected,
+            1,
+            &work.written,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(verified.empty_metadata.is_some());
+        assert_eq!(verified.documents.unwrap().single_source, None);
+        let mut enabled = config.clone();
+        enabled.namespace.settings.write_api = Some(serde_json::from_str("{}").unwrap());
+        let connector = crate::apply::verify_publication(
+            &enabled,
+            dataset,
+            &seed[..2],
+            1,
+            &rejected,
+            &work.written,
+        )
+        .await
+        .unwrap();
+        assert!(connector.empty_metadata.is_none());
+
+        // Both deletes of a fail their conditions. Only the API may patch b.
+        let condition = |source: &str| {
+            serde_json::from_value(serde_json::json!({
+                "field": "source_id", "op": "eq", "value": source
+            }))
+            .unwrap()
+        };
+        let change = |source: &str, id: &str, order: i64, matches: Option<&str>, patch: bool| {
+            let mut envelope = crate::commit::direct::tests::envelope(&config);
+            envelope.source_id = source.into();
+            envelope.envelope_id = format!("env-{order:032}");
+            let EnvelopePayload::Content(p) = &mut envelope.payload else {
+                unreachable!()
+            };
+            let doc = &mut p.documents[0];
+            doc.root_id = id.into();
+            doc.source_revision = Some(format!("rev-{order}"));
+            doc.revision_order = Some(order);
+            doc.condition = matches.map(condition);
+            if patch {
+                doc.intent = DocumentIntent::Patch;
+                doc.patch = Some(Box::new(DocumentPatch {
+                    readers: Some(vec!["new".into()]),
+                    attributes: Default::default(),
+                    text: None,
+                    vector: None,
+                }));
+            }
+            envelope
+        };
+        let step = [
+            change(API, "a", 4, Some("docs"), false),
+            change("docs", "a", 5, Some(API), false),
+            change(API, "b", 6, Some(API), true),
+            change("docs", "b", 7, Some(API), true),
+        ];
+        let run: Vec<_> = step.iter().collect();
+        work.apply_groups(&[], &run, 2, &mut rejected, None)
+            .await
+            .unwrap();
+        let dataset = work.dataset.as_ref().unwrap();
+        let verified =
+            crate::apply::verify_publication(&config, dataset, &step, 2, &rejected, &work.written)
+                .await
+                .unwrap();
+        assert_eq!(verified.applied.len(), 1);
+        assert_eq!(verified.applied[&step[2].envelope_id].patched, 1);
+        let check = async |dataset: &Dataset, source: &str, id: &str, reader: &str| {
+            let rows = dataset
+                .scan()
+                .filter(&crate::apply::rows_filter(source, &[id.into()]))
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap();
+            assert_eq!(rows.num_rows(), 1);
+            assert_eq!(strings(&rows, "searchable_text").unwrap().value(0), source);
+            assert_eq!(tokens(&rows, 0).unwrap(), [reader]);
+        };
+        check(dataset, API, "a", "reader-_api").await;
+        check(dataset, "docs", "a", "reader-docs").await;
+        check(dataset, API, "b", "new").await;
+        check(dataset, "docs", "b", "reader-docs").await;
+
+        // A later API upsert can replace its own grant in full. Replay the
+        // original row over the patch, without changing the connector's grant.
+        let mut replace = seed[3].clone();
+        replace.envelope_id = format!("env-{:032}", 8);
+        let EnvelopePayload::Content(p) = &mut replace.payload else {
+            unreachable!()
+        };
+        p.documents[0].revision_order = Some(8);
+        p.documents[0].condition = Some(condition(API));
+        work.apply_groups(&[], &[&replace], 3, &mut rejected, None)
+            .await
+            .unwrap();
+        let dataset = work.dataset.as_ref().unwrap();
+        check(dataset, API, "b", "reader-_api").await;
+        check(dataset, "docs", "b", "reader-docs").await;
+
+        let deletes = [
+            change(API, "a", 9, None, false),
+            change("docs", "b", 10, None, false),
+        ];
+        work.apply_groups(&[], &[&deletes[0], &deletes[1]], 4, &mut rejected, None)
+            .await
+            .unwrap();
+        let dataset = work.dataset.as_ref().unwrap();
+        crate::apply::verify_publication(&config, dataset, &deletes, 4, &rejected, &work.written)
+            .await
+            .unwrap();
+        assert!(rejected.is_empty());
+        check(dataset, "docs", "a", "reader-docs").await;
+        check(dataset, API, "b", "reader-_api").await;
+        drop(work);
         lease.release().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }

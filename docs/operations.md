@@ -205,6 +205,39 @@ most often sees `storage_unavailable`. The real reason can be the embedding serv
 reranker, a damaged publication, the configuration, or a memory or mirror limit. Many of these
 do not go away when the client tries again.
 
+## HTTP audit log
+
+**Needs v0.3.0.** [Enable auditing](configuration.md#http-audit-log) on each
+HTTP reader. Each JSONL line describes one JSON query or fetch, including a
+batch, or one MCP search or fetch. The fixed `client` value identifies the
+interface (`json`, `mcp`, `chatgpt`). The reader never copies client headers.
+A refusal before reading an MCP body has `tool: "unknown"`.
+
+- `time` is UTC at response creation. `duration_ms` includes admission and queuing.
+  `status` is the HTTP code. Check `result` too, since MCP errors can return 200.
+- `principal` is the published login or API key hash, null for anonymous or
+  unrecognized callers. Use [writer audit](cli.md#audit-lookup) for names.
+- `hits` counts returned hits or fetched documents. `documents` lists their
+  `source_id` and `root_id` pairs in order. `sources` lists distinct returned
+  sources. Empty and refused results carry no IDs. Only the optional `queries`
+  array carries search text. The reader never copies document text or credentials.
+
+The reader queues up to 32 lines in memory. A separate thread opens the file
+for each append, creating it with mode `0600`. Use a regular file owned by the reader
+without links or group or other permissions. Rotate by renaming it. The next
+append creates a new file. Give the reader exclusive use of the destination.
+Keep stdout separate from ordinary logs. The audit worker warns once at startup
+if it cannot open or validate the file. It tries again on every line.
+
+Alert on any increase in `fyrr_reader_audit_dropped_total`. A full or disconnected
+queue drops the incoming line. An open or write failure loses that line without
+retry. Neither delays or fails the search. Bursts of refused requests (401 or
+403) share the same queue and can cause drops. Check permissions, free space
+and the collector. After a failed append the worker tries to truncate the file
+to its previous size. Failed recovery or a partial stdout write can leave a
+broken line. Process exit can lose queued lines without a count. The audit
+stream makes no object-store requests.
+
 ## Metrics
 
 fyrr serves Prometheus metrics at `GET /metrics` on an extra listener. It is off until you
@@ -219,7 +252,7 @@ a namespace name, an identity, a query or document text, and every label has a f
 values.
 
 - Histogram buckets are 5 ms to 120 s.
-- Counters start again at zero when the process restarts. Except for tool calls,
+- Counters start again at zero when the process restarts. Except for tool calls and enabled auditing,
   counters appear on their first update. A fresh process does not serve
   `fyrr_reader_mirror_evictions_total` or `fyrr_writer_rejected_envelopes_total`.
 - The writer metrics cover only the `fyrr writer serve` process. Separate sync workers and
@@ -258,6 +291,7 @@ writer log to find the source. A successful read can still be waiting for public
 | Metric | Meaning |
 | --- | --- |
 | `fyrr_reader_http_request_duration_seconds{route,code}` | Histogram of HTTP requests by [route](#labels-of-the-reader-metrics) and status code. Its `_count` is the number of requests |
+| `fyrr_reader_audit_dropped_total` | [Audit lines lost](#http-audit-log) while auditing is enabled (needs v0.3.0) |
 | `fyrr_reader_tool_calls_total{tool,outcome}` | [Tool calls by outcome](#how-often-do-searches-find-nothing) over MCP and the HTTP API (needs v0.3.0) |
 | `fyrr_reader_queue_wait_seconds` | Histogram of the time from the arrival of a request to its start |
 | `fyrr_reader_open_namespaces` | Open namespaces: the configured one and those opened by request path |

@@ -21,14 +21,18 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 ### Added
 
 - [Compare alternatives](docs/alternatives.md) covers permissions, hosting, prices and a side-by-side trial.
+- [HTTP reader auditing](docs/configuration.md#http-audit-log) optionally records returned document IDs. Look up people and API keys with `writer audit` (needs v0.3.0).
 - [API keys](docs/http-users.md#api-keys) can expire at a set time and read only selected sources (needs v0.3.0).
 - [Open WebUI](docs/team-chat.md) adds browser chat to the team server with a shared key or each person's Keycloak login.
+- The [Slack bot example](examples/slack-bot/README.md) searches with each person’s own token and replies privately.
 - [MCP `list_filters`](docs/mcp-tools.md#source-freshness-needs-v030) with `include_sources` shows when fyrr last read each source you can search and when it published the index (needs v0.3.0).
 - The reader accepts [MCP `2026-07-28`](docs/mcp-tools.md#transport) over HTTP and stdio without a handshake (needs v0.3.0).
 - [Test your own questions](docs/team-server.md#test-your-own-questions) on the team server to check search rankings and verify that a second person cannot find or fetch a restricted page.
+- A source can [mask or skip document text](docs/configuration.md#mask-text-before-indexing-needs-v030) through HTTPS before indexing or embedding it (needs v0.3.0).
 - The writer can index local files on Apple silicon Macs. See [worker limits on macOS](docs/security.md#worker-limits-on-apple-silicon-needs-v030) (needs v0.3.0).
 - The [offline setup](docs/network.md#run-offline) indexes and searches local notes with preloaded images and a model file.
 - [`fyrr search`](docs/cli.md#fyrr-search), in short `fyrr s`, searches from the command line. Without a query it [searches as you type](docs/cli.md#search-as-you-type) and shows the time of each search (needs v0.3.0).
+- [Private notes](docs/configuration.md#private-notes) let you save, replace and remove text over opt-in writer MCP or from a local file with `fyrr writer note` (needs v0.3.0).
 - [`writer mcp`](docs/cli.md#writer-diagnostics) lets a trusted MCP client check configuration, inspect source failures and test credentials over stdio. Access explanations require `--allow-explain` (needs v0.3.0).
 - [`writer explain`](docs/cli.md#explain-access) shows why a person cannot see a document and what to check next on the writer host (needs v0.3.0).
 - [`writer sync --dry-run`](docs/connectors/README.md#add-a-source) ends on a terminal with how many documents and how much text it read, an upper price for paid embedding services (including model checks), and a warning when a source exceeds its share of the spending limit (needs v0.3.0).
@@ -38,8 +42,17 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - One HTTP reader can serve [Claude and ChatGPT](docs/connect.md#chatgpt) on `/mcp` and `/mcp/chatgpt` with shared permissions and limits (needs v0.3.0).
 - HTTP readers can show a public [setup page](docs/connect.md#the-team-setup-page) with the server address, Claude connector links and instructions for each assistant (needs v0.3.0).
 - The [team server](docs/team-login.md) can import a Keycloak realm for Google Workspace, Microsoft Entra ID or [LDAP and Active Directory](docs/team-login.md#ldap-or-active-directory) sign-in.
+- [S3](docs/connectors/s3.md#renew-the-content-credentials) can renew temporary keys during a scan with AWS STS AssumeRole. `writer status` explains refused or invalid credentials (needs v0.3.0).
+- [Azure Blob Storage](docs/connectors/azure-blob.md#renew-the-content-token) can renew its content token during a scan with a Microsoft Entra app (needs v0.3.0).
+- [Azure DevOps](docs/connectors/azure-devops.md#renew-the-content-token) can renew its content token during a scan with a Microsoft Entra service principal (needs v0.3.0).
+- `writer status` distinguishes a [Miro content token](docs/connectors/miro.md#if-the-content-token-fails) that Miro refused from a malformed token and explains how to replace it (needs v0.3.0).
+- [Salesforce](docs/connectors/salesforce.md#renew-the-content-token) can renew its content token during a scan with OAuth client credentials (needs v0.3.0).
+- [ServiceNow](docs/connectors/servicenow.md#renew-the-content-token) can renew its content token during a scan with OAuth client credentials (needs v0.3.0).
+- [Zoom](docs/connectors/zoom.md#renew-the-content-token) can renew its content token during a scan with a Server-to-Server OAuth app (needs v0.3.0).
+- [Dropbox](docs/connectors/dropbox.md#renew-the-content-token) can renew its content token during a scan with an offline refresh token (needs v0.3.0).
 - [Dropbox](docs/connectors/dropbox.md#scope) can index a folder tree or the whole token root with `include_subfolders = true` (needs v0.3.0).
 - [OneDrive](docs/connectors/onedrive.md#read-a-tree-needs-v030) and [SharePoint](docs/connectors/sharepoint.md#add-a-library-folder) can index a folder tree or a whole drive or library with `include_subfolders = true` (needs v0.3.0).
+- [Box](docs/connectors/box.md#renew-the-content-token) can renew its content token during a scan with a Client Credentials Grant app (needs v0.3.0).
 - [Box](docs/connectors/box.md#scope) can index a folder tree or the whole account with `include_subfolders = true` (needs v0.3.0).
 - [Nextcloud](docs/connectors/nextcloud.md#read-a-tree-needs-v030) can index a tree starting at a folder or the account's files root with `include_subfolders = true` (needs v0.3.0).
 - [SMB](docs/connectors/smb.md#read-a-tree-needs-v030) can index a folder tree or a whole share with `include_subfolders = true` (needs v0.3.0).
@@ -48,12 +61,17 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [Gmail](docs/connectors/gmail.md), [Google Calendar](docs/connectors/google-calendar.md), [Google Chat](docs/connectors/google-chat.md) and [GCS](docs/connectors/gcs.md) can renew content access tokens during a scan with a service account (needs v0.3.0).
 - [Microsoft 365 sources](docs/connectors/README.md#microsoft-365-app-registration-needs-v030) with fixed readers can renew Graph tokens during a scan using an app registration, except for OneNote.
 - [Outlook](docs/connectors/outlook.md#search-attachments-needs-v030) can search text in attachments with the message’s permissions when you set `include_attachments = true` (needs v0.3.0).
+- [Outlook](docs/connectors/outlook.md#team-mailboxes-needs-v030) can index an Entra group with one app. Only the mailbox owner can search each copy (needs v0.3.0).
+- [Gmail](docs/connectors/gmail.md#team-mailboxes-needs-v030) can index one Workspace group with a single service account. Only each mailbox owner can search their copy (needs v0.3.0).
 - [Gmail](docs/connectors/gmail.md#search-attachments-needs-v030) can search attachment text with the message’s permissions when you set `include_attachments = true` (needs v0.3.0).
 - The [JSON Lines connector](docs/connectors/jsonl.md) imports exported documents from one file with fixed readers and links hits to the original pages.
 - [IMAP](docs/connectors/imap.md#search-attachments-needs-v030) can search text in attachments with the message’s permissions when you set `include_attachments = true` (needs v0.3.0).
 - [Google Calendar](docs/connectors/google-calendar.md#documents) results open the event and show how it repeats. [Outlook Calendar](docs/connectors/outlook-calendar.md#documents) shows the location and marks all-day events. The first content sync after upgrading to v0.3.0 republishes every event once. With `permissions = "sync"`, run `fyrr writer sync && fyrr writer commit` to publish the events and their rights together.
 - The [web connector](docs/connectors/web.md#follow-a-sitemap) can find new pages from a sitemap and respects `robots.txt` for both sitemaps and explicit paths.
 - [GitLab issues and merge requests](docs/connectors/gitlab.md#issues-and-merge-requests) can include searchable comments and replies with links back to GitLab when you set `comments = true`.
+- [Slack](docs/connectors/slack.md#attachments-needs-v030) can search attached files with the readers of each channel where they are shared.
+- [Jira Cloud](docs/connectors/jira.md#attachments-needs-v030) can search attached files with the issue's readers and omit files mentioned only in restricted comments.
+- [Confluence Cloud](docs/connectors/confluence.md#attachments-needs-v030) can index attached files with their page's readers and report why it skipped a file.
 - [Confluence Cloud](docs/connectors/confluence.md#footer-comments-needs-v030) can index footer comments and replies with their page.
 - Search [GitHub commit history](docs/connectors/github.md#commit-history-needs-v030) by 12-character SHA, message or changed path, including removed and renamed files (needs v0.3.0). For a full 40-character SHA, use `max_token_length >= 41` or fetch by commit permalink.
 - The [GitHub connector](docs/connectors/github.md#choose-repositories-needs-v030) can follow names, patterns or a whole installation with exclusions and use each repository’s default branch.
@@ -79,6 +97,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - HTTP search can show the [matching field and spelling](docs/http-search.md#matching-field) with `fields.snippet`, including fuzzy matches and array positions (needs v0.3.0).
 - [Search hits](docs/mcp-tools.md) show `excerpt.head_only` when no query word matches and the record continues beyond the opening passage, so assistants know to call `fetch` (needs v0.3.0).
 - One [Slack source](docs/connectors/slack.md) can read 300 channels. `writer status --sources` shows how many still need their first read.
+- [File connectors](docs/connectors/README.md#html-files-needs-v030) read HTML as text split at headings, without tags, scripts or styles. The upgrade alone keeps the text of already indexed local files (needs v0.3.0).
 - [File connectors](docs/connectors/README.md#pdf-and-office-files) show the PDF page number or Word heading in newly indexed records (needs v0.3.0).
 - [Local files](docs/connectors/local-files.md#subtitles-needs-v030) sources read `.vtt` and `.srt` subtitles in parts of about half a minute, and a result says the time (needs v0.3.0). The first content sync after the upgrade publishes the subtitle files already in the index once more; UTF-8 files that are not valid subtitles were searchable as plain text and now go to quarantine. With `permissions = "sync"`, run a permissions sync and commit as well.
 - Azure Blob Storage, Box, Dropbox, Google Cloud Storage, Nextcloud, OneDrive, S3, SharePoint and SMB read [`.vtt` and `.srt` subtitles](docs/connectors/README.md#subtitles-needs-v030) too (needs v0.3.0). The first content sync after the upgrade adds those that are already in the folder; files that cannot be read as subtitles go to quarantine, and a source without any other readable file then fails with `no_readable_items` and deletes nothing. The files count towards the limit of 100,000 documents of a source. With `permissions = "sync"`, run a permissions sync and commit as well.
@@ -117,6 +136,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- Connectors can sync documents with creation or modification times on Linux without `tzdata` (needs v0.3.0).
 - [ChatGPT connectors](docs/mcp-tools.md#chatgpt-connectors) can read matches beyond the first 64 KiB of a document (needs v0.3.0).
 - [Search as you type](docs/cli.md#search-as-you-type) keeps telemetry off the terminal, including after Esc. Redirect stderr to collect it (needs v0.3.0).
 - A [text the embedding service refuses](docs/architecture.md#when-a-model-refuses-a-text-needs-v030) is tried in smaller pieces. If it still fails, the writer quarantines the document and syncs the rest.
@@ -134,6 +154,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - Web and OneNote quarantine unreadable pages, sync the rest and retry those pages on the next run (needs v0.3.0).
 - [OneNote](docs/connectors/onenote.md#limits) indexes pages without a title or modification time and quarantines pages without a section instead of stopping the scan (needs v0.3.0).
 - SharePoint indexes published pages without a title or modification time and quarantines pages with missing site or publication data, links or incomplete text web parts (needs v0.3.0).
+- [Teams](docs/connectors/teams.md#incomplete-messages-needs-v030) indexes messages without a subject, text or author, quarantines threads without a link or with a message that may be deleted or blocked by a policy, and leaves out channels of an unknown type instead of stopping the scan (needs v0.3.0).
 - [Outlook](docs/connectors/outlook.md#incomplete-messages-needs-v030) indexes messages without a text by their subject and headers, quarantines messages without a link, version, received date or text format and leaves out messages that may be private, hidden or drafts instead of stopping the scan (needs v0.3.0).
 - [Outlook Calendar](docs/connectors/outlook-calendar.md#incomplete-events-needs-v030) indexes events without a subject, body or location, quarantines events without a link, version or times and leaves out events that may be private, cancelled or drafts (needs v0.3.0).
 - Permissions and members syncs recheck files awaiting a download retry after a full content sync, even when the listed version is unchanged (needs v0.3.0).

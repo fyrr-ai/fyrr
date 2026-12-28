@@ -16,6 +16,8 @@ azure_blob_metadata_invalid
 azure_blob_page_invalid
 azure_blob_partial_response
 azure_blob_path_invalid
+azure_blob_token_invalid
+azure_blob_token_refused
 azure_blob_xml_invalid
 azure_blob_xml_limit
 azure_devops_content_invalid
@@ -23,6 +25,7 @@ azure_devops_file_invalid
 azure_devops_project_mismatch
 azure_devops_response_invalid
 azure_devops_token_invalid
+azure_devops_token_refused
 azure_devops_work_item_invalid
 bitbucket_draft_invalid
 bitbucket_pagination_invalid
@@ -41,6 +44,8 @@ box_item_invalid
 box_marker_invalid
 box_page_invalid
 box_size_mismatch
+box_token_invalid
+box_token_refused
 box_tree_limit
 clickup_page_invalid
 clickup_scope_mismatch
@@ -52,6 +57,7 @@ coda_page_invalid
 coda_pagination_invalid
 coda_scope_mismatch
 coda_timestamp_invalid
+confluence_attachment_invalid
 confluence_comment_invalid
 confluence_cursor_repeated
 confluence_dc_page_invalid
@@ -91,6 +97,8 @@ dropbox_file_changed
 dropbox_file_invalid
 dropbox_folder_unreadable
 dropbox_page_invalid
+dropbox_token_invalid
+dropbox_token_refused
 dropbox_tree_limit
 dynamics_365_account_invalid
 dynamics_365_identity_invalid
@@ -209,6 +217,8 @@ gitlab_tree_invalid
 gitlab_visibility_invalid
 gmail_account_mismatch
 gmail_body_invalid
+gmail_group_changed
+gmail_group_invalid
 gmail_header_invalid
 gmail_id_invalid
 gmail_label_mismatch
@@ -217,6 +227,7 @@ gmail_message_invalid
 gmail_message_mismatch
 gmail_page_invalid
 gmail_part_invalid
+gmail_team_limit
 gmail_timestamp_invalid
 gmail_token_invalid
 google_calendar_event_invalid
@@ -379,6 +390,7 @@ mediawiki_revision_invalid
 miro_item_invalid
 miro_page_invalid
 miro_token_invalid
+miro_token_refused
 monday_board_invalid
 monday_columns_invalid
 monday_graphql_invalid
@@ -456,7 +468,10 @@ outlook_calendar_visibility_invalid
 outlook_draft_invalid
 outlook_folder_invalid
 outlook_folder_mismatch
+outlook_group_changed
+outlook_group_invalid
 outlook_message_invalid
+outlook_team_limit
 outlook_timestamp_invalid
 outlook_visibility_invalid
 paperless_deletion_unverified
@@ -478,6 +493,8 @@ rss_feed_invalid
 rss_item_invalid
 rss_xml_invalid
 rss_xml_limit
+s3_credentials_invalid
+s3_credentials_refused
 s3_doctype
 s3_object_changed
 s3_object_invalid
@@ -490,6 +507,8 @@ salesforce_field_invalid
 salesforce_identity_invalid
 salesforce_profile_invalid
 salesforce_record_invalid
+salesforce_token_invalid
+salesforce_token_refused
 servicenow_article_invalid
 servicenow_comment_invalid
 servicenow_identity_invalid
@@ -498,6 +517,8 @@ servicenow_knowledge_invalid
 servicenow_pagination_invalid
 servicenow_sys_journal_field_invalid
 servicenow_sys_user_invalid
+servicenow_token_invalid
+servicenow_token_refused
 servicenow_visibility_invalid
 sharepoint_canvas_invalid
 sharepoint_file_invalid
@@ -627,6 +648,8 @@ zoom_file_invalid
 zoom_meeting_invalid
 zoom_page_invalid
 zoom_size_mismatch
+zoom_token_invalid
+zoom_token_refused
 zoom_vtt_invalid
 zulip_channel_invalid
 zulip_members_invalid
