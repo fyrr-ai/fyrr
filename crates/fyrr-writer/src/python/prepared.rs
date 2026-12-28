@@ -250,12 +250,22 @@ impl Preparation<'_> {
         // The first permissions read of a source that was `fixed` ends the reader list
         // published for it: like one that replaces a rejection, it leaves nothing out, reads
         // from the start and ends with an envelope.
-        let listed = kind == SyncKind::Permissions
-            && crate::commit::listed(
-                config,
-                &*crate::io::policy(config, &head).await?,
-                &source.id,
-            );
+        let group_permissions = kind == SyncKind::Permissions && gitlab_group(source);
+        let mut fixed = None;
+        let listed = if kind == SyncKind::Permissions {
+            let policy = crate::io::policy(config, &head).await?;
+            let listed = crate::commit::listed(config, &policy, &source.id);
+            if listed && group_permissions {
+                fixed = Some(fixed_tokens(
+                    config,
+                    &source.id,
+                    &policy.fixed_grants[&source.id],
+                )?);
+            }
+            listed
+        } else {
+            false
+        };
         if listed {
             state.cursor = None;
         }
@@ -300,9 +310,24 @@ impl Preparation<'_> {
             pending.listed.clone(),
             config.clone(),
         ));
-        let revision_batches = preparation.revision_stream(&dataset, &revisions).await?;
-        let group_permissions = kind == SyncKind::Permissions && gitlab_group(source);
+        let staged = group_permissions && pending.confirmed_waits && !replaces_rejection;
+        let verified = ((staged || (group_permissions && replaces_rejection && !listed))
+            && !recovering.as_ref().is_some_and(|r| r.awaited))
+        .then(|| crate::scratch::index::Index::command(config).map(Arc::new))
+        .transpose()?;
+        let revision_batches = preparation
+            .revision_stream(
+                &dataset,
+                &revisions,
+                verified.clone(),
+                staged && (listed || pending.replacing(&source.id)),
+            )
+            .await?;
         let context = ReadContext {
+            head: &head,
+            fixed: fixed.as_ref(),
+            staged,
+            verified: verified.as_deref(),
             started: run.started,
             refresh,
             full,
@@ -323,10 +348,8 @@ impl Preparation<'_> {
             && pending.confirmed_waits
             && !replaces_rejection
         {
-            // A fixed list has no per-document permissions to carry forward.
-            let prior = if listed { None } else { dataset.as_deref() };
             preparation
-                .begin_whole_read(&head, &mut state, context, prior)
+                .begin_whole_read(&head, &mut state, context, dataset.as_deref())
                 .await?;
         }
         let stats = preparation
@@ -412,6 +435,10 @@ fn not_due(
 /// recovery gate.
 #[derive(Clone, Copy)]
 struct ReadContext<'a> {
+    head: &'a ServingHead,
+    fixed: Option<&'a BTreeMap<String, String>>,
+    staged: bool,
+    verified: Option<&'a crate::scratch::index::Index>,
     started: tokio::time::Instant,
     refresh: bool,
     full: bool,
@@ -434,6 +461,31 @@ impl ReadContext<'_> {
 struct Recovering {
     awaited: bool,
     grants: std::collections::BTreeMap<String, fyrr_core::connector::ContainerGrant>,
+}
+
+/// Match literal operator grants in the two token domains without
+/// extending a fixed list to linked source accounts.
+fn fixed_tokens(
+    config: &fyrr_core::config::Config,
+    source: &str,
+    fixed: &[String],
+) -> Result<BTreeMap<String, String>> {
+    let hasher = fyrr_storage::Hasher::new(config);
+    let scoped = crate::apply::SourceTokens::new(config, &hasher, source);
+    let mut tokens = BTreeMap::new();
+    for token in config
+        .identity
+        .stdio_readers
+        .iter()
+        .chain(config.identity.api_keys.iter().flat_map(|k| &k.readers))
+    {
+        let literal = hasher.principal("tok", token)?;
+        if fixed.contains(&literal) {
+            tokens.insert(scoped.token(token)?, literal.clone());
+            tokens.insert(literal.clone(), literal);
+        }
+    }
+    Ok(tokens)
 }
 
 fn gitlab_group(source: &fyrr_core::config::SourceConfig) -> bool {
@@ -643,6 +695,10 @@ impl Preparation<'_> {
         // parts, and the envelope that ends the read confirms them all.
         let mut permissions = crate::prepare::HeldPermissions::new(limits);
         let whole = context.whole_permissions();
+        let check_removals = whole && context.verified.is_some();
+        if context.verified.is_some() {
+            permissions.cache = Some(pending.bodies.clone());
+        }
         let pending_read = state
             .last
             .as_ref()
@@ -765,7 +821,13 @@ impl Preparation<'_> {
         if let Some(code) = callbacks.failure() {
             return Err(code);
         }
-        driven?;
+        if let Err(error) = driven {
+            if let Some(last) = pending_read {
+                self.failed_pending(context, dataset.as_deref(), last, None)
+                    .await?;
+            }
+            return Err(error);
+        }
         if context.recovering_listing {
             for batch in &mut held {
                 if !checker.covers_all_parts()
@@ -796,6 +858,10 @@ impl Preparation<'_> {
         if self.kind == SyncKind::Permissions {
             if !checker.covers_all_parts() {
                 if whole {
+                    if check_removals {
+                        self.keep_removals(context, dataset.as_deref(), state, &mut permissions)
+                            .await?;
+                    }
                     let failure = provider_failure(
                         Some("transient_failure".into()),
                         crate::ProviderReason::Other,
@@ -803,15 +869,14 @@ impl Preparation<'_> {
                     return Err(ErrMap::NON_CONTENT.of(failure));
                 }
                 if let Some(last) = pending_read {
-                    self.retain_pending(
+                    self.failed_pending(
                         context,
                         dataset.as_deref(),
                         last,
-                        named,
-                        &mut permissions,
-                        state,
+                        Some((named, &mut permissions, state)),
                     )
                     .await?;
+                    return Ok(checker.finish(&self.source.provider));
                 }
             }
             crate::prepare::permission_end(

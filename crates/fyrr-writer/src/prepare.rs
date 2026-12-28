@@ -30,10 +30,10 @@ pub(crate) use objects::{
 };
 use page::content_page;
 pub(crate) use page::{section_texts, texts_to_embed};
-pub(crate) use permissions::PermissionRepeats;
-pub(crate) use permissions::{HeldPermissions, permission_end, permission_parts};
+pub(crate) use permissions::{HeldPermissions, PermissionCheck, permission_end, permission_parts};
 #[cfg(test)]
-use permissions::{LIST_OPEN, item_bytes, permission_envelope};
+use permissions::{LIST_OPEN, permission_envelope};
+pub(crate) use permissions::{PermissionRepeats, already_verified, item_bytes};
 pub(crate) use table::{
     AttributeColumns, named_vector_column, named_vector_type, nullable_vector_column, string_lists,
     vector_column,

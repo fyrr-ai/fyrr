@@ -143,7 +143,7 @@ pub(super) fn next_id(
 
 /// Records in `state` that `envelope` is put: it is the newest link that the
 /// cursor write confirms.
-fn record(state: &mut CursorState, envelope: &PreparedEnvelope) {
+pub(super) fn record(state: &mut CursorState, envelope: &PreparedEnvelope) {
     state.sequence = envelope.sequence;
     if envelope.advances_cursor {
         state.cursor = Some(envelope.cursor.end.clone());

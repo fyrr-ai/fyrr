@@ -430,26 +430,45 @@ async fn published_pages(
     source: &str,
     access: bool,
     provider: &str,
+    evidence: Option<Arc<Index>>,
+    eager: bool,
 ) -> Result<RevisionStream> {
     let mut scan = root_scan(
         dataset,
         source,
-        &["root_id", "source_revision"],
+        if evidence.is_some() {
+            &["root_id", "source_revision", "metadata_json"]
+        } else {
+            &["root_id", "source_revision"]
+        },
         RootSelection::PublishedFirst { access },
     )?;
     // Every reply shares the post's revision. Read it with the first-record
     // filter so a thread costs no extra fetch on an unchanged scan.
-    if provider == "teams" {
+    if provider == "teams" || evidence.is_some() {
         scan.materialization_style(lance::dataset::scanner::MaterializationStyle::AllEarly);
     }
     scan.batch_size(256);
-    Ok(scan
+    let saved = evidence.clone();
+    let mut pages: RevisionStream = scan
         .try_into_stream()
         .await?
-        .map(|batch| {
+        .map(move |batch| {
             let batch = batch?;
             let roots = strings(&batch, "root_id")?;
             let rev = strings(&batch, "source_revision")?;
+            if let Some(index) = &saved {
+                index.batch(|tx| {
+                    for row in 0..batch.num_rows() {
+                        tx.put(
+                            Evidence::PublishedState,
+                            roots.value(row),
+                            &crate::apply::state(&batch, row)?,
+                        )?;
+                    }
+                    Ok(())
+                })?;
+            }
             (0..batch.num_rows())
                 .map(|i| {
                     if roots.is_null(i) || rev.is_null(i) {
@@ -459,6 +478,23 @@ async fn published_pages(
                 })
                 .collect()
         })
+        .boxed();
+    // A waiting whole read needs the published proofs before provider I/O.
+    // Read them with the revisions and replay the same bounded pages in order.
+    let Some(index) = evidence.filter(|_| eager) else {
+        return Ok(pages);
+    };
+    let mut count = 0usize;
+    while let Some(page) = pages.next().await {
+        index.put(Evidence::RevisionPage, &count.to_string(), &page?)?;
+        count += 1;
+    }
+    Ok(futures::stream::iter(0..count)
+        .map(move |i| {
+            index
+                .get(Evidence::RevisionPage, &i.to_string())?
+                .ok_or(WriterError::PublicationInvalid)
+        })
         .boxed())
 }
 
@@ -467,11 +503,21 @@ impl Preparation<'_> {
         &self,
         dataset: &Option<Arc<lance::Dataset>>,
         pending: &Arc<PendingRevisions>,
+        evidence: Option<Arc<Index>>,
+        eager: bool,
     ) -> Result<RevisionStream> {
         let revision_paths = &pending.paths;
         let mut revision_batches: RevisionStream = if let Some(dataset) = dataset.clone() {
             let access = matches!(self.kind, SyncKind::Permissions | SyncKind::Members);
-            published_pages(&dataset, &self.source.id, access, &self.source.provider).await?
+            published_pages(
+                &dataset,
+                &self.source.id,
+                access,
+                &self.source.provider,
+                evidence,
+                eager,
+            )
+            .await?
         } else {
             futures::stream::empty().boxed()
         };
@@ -575,7 +621,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(published_pages(&dataset, "s", false, "test").await.is_err());
+        assert!(
+            published_pages(&dataset, "s", false, "test", None, false)
+                .await
+                .is_err()
+        );
         drop(dataset);
         let _ = std::fs::remove_dir_all(directory);
     }
@@ -1038,7 +1088,9 @@ mod tests {
             )
             .await
             .unwrap();
-            let mut stream = published_pages(&dataset, "s", false, "test").await.unwrap();
+            let mut stream = published_pages(&dataset, "s", false, "test", None, false)
+                .await
+                .unwrap();
             let page = stream.next().await.unwrap();
             assert_eq!(
                 page.err(),
