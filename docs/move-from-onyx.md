@@ -33,9 +33,9 @@ and credential pair (for example, `42` in `/admin/connector/42`). Choose
 mismatch, personal access and inherited rights before contacting the source.
 **Give each private connector its own group of readers.**
 
-Set `FYRR` to the absolute path of this checkout. Run this in the Onyx
-Compose directory. It copies the finished files to a new private directory
-on the host.
+Export `FYRR` as the absolute path of this checkout. Run the following as a
+shell script in the Onyx Compose directory. It copies the finished files
+to a new private directory on the host.
 
 ```sh
 set -eu
@@ -55,8 +55,11 @@ picture sections and documents without text. It keeps the title, date and
 first usable web link when available. It splits the [JSON Lines](connectors/jsonl.md)
 files at 100,000 documents or one gibibyte, whichever comes first.
 
-A failed read, duplicate ID, invalid row or export with no text stops the
-run without publishing the directory. Check the connector in Onyx and the
+The script puts each table in its document as CSV text. Allow temporary
+space for the tables beside the export. A missing file, an incomplete
+table, a failed read, an invalid row or an export with no text stops the
+run without publishing the directory. IDs must be unique even for
+documents without text. Check the connector in Onyx and the
 space available. If an internal function is missing, check the Onyx version.
 Keep the previous files until you have checked a complete replacement.
 
@@ -162,7 +165,7 @@ pick up changes and deletions.
 | Bitbucket | [`bitbucket`](connectors/bitbucket.md) | Profiles | Bitbucket Cloud pull requests and comments in one repository. |
 | BookStack | [`bookstack`](connectors/bookstack.md) | Profiles | Select books. Only published pages come along. |
 | Box | [`box`](connectors/box.md) | Profiles | Choose a folder or tree. Turn on PDF and Office files separately. |
-| Braintrust | `jsonl` | Fixed only | Export prompts, datasets and experiments. |
+| Braintrust | `jsonl` | Fixed only | Export prompts, datasets and experiment summaries. Onyx includes experiment rows for the last 30 days by default. The script refuses tables that Onyx marks as truncated at 10,000 rows. |
 | Canvas | `jsonl` | Fixed only | Keep course content in Onyx if it syncs Canvas permissions. |
 | ClickUp | [`clickup`](connectors/clickup.md) | Profiles | Tasks and subtasks in one List, without comments. |
 | Cloudflare R2 | [`s3`](connectors/s3.md#compatible-services) | Profiles | Use the R2 endpoint and region `auto`. |

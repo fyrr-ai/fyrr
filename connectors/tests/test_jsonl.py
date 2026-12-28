@@ -3,6 +3,7 @@
 import runpy
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -40,6 +41,7 @@ def test_onyx_export(tmp_path, monkeypatch):
     def case(key, *sections):
         return SimpleNamespace(
             id=key,
+            file_id=None,
             title="Platby",
             doc_updated_at=datetime(2024, 1, 1, tzinfo=UTC),
             sections=sections,
@@ -50,11 +52,11 @@ def test_onyx_export(tmp_path, monkeypatch):
     cases = [case("1", picture, text), case("2", text), case("3", picture)]
     counts = export["Counts"]()
     # Only the last newline takes the two UTF-8 lines over the limit.
-    line = export["encode"](cases[1], counts)
+    line = export["encode"](cases[1], counts, None)
     assert line.endswith(b"\n")
     monkeypatch.setitem(snapshot.__globals__, "MAX_BYTES", 2 * len(line) - 1)
     directory = tmp_path / "Nové případy"
-    snapshot(directory, "private-42", cases, counts)
+    snapshot(directory, "private-42", lambda _: cases, counts)
     assert counts == export["Counts"](written=2, pictures=2, empty=1, parts=2)
     for part in (1, 2):
         path = directory / f"private-42-{part}.jsonl"
@@ -75,9 +77,44 @@ def test_onyx_export(tmp_path, monkeypatch):
     failed = tmp_path / "failed"
     counts = export["Counts"]()
     with pytest.raises(export["Refused"]):
-        snapshot(failed, "private-42", [*cases, None, cases[0]], counts)
+        snapshot(failed, "private-42", lambda _: [*cases, None, cases[0]], counts)
     assert counts.failed == 2
     assert not failed.exists()
+    for skipped in (case("1"), case("1", picture)):
+        for pair in ([skipped, cases[0]], [cases[0], skipped]):
+            counts = export["Counts"]()
+            with pytest.raises(export["Refused"]):
+                snapshot(failed, "private-42", lambda _, pair=pair: pair, counts)
+            assert counts.failed == counts.empty == 1
+            assert not failed.exists()
+
+    def dataset(stage):
+        key = stage(BytesIO("jméno,částka\nŽofie,42\n".encode()), "text/csv")
+        table = SimpleNamespace(type="tabular", csv_file_id=key, link="")
+        yield case("4", text, table)
+
+    snapshot(tmp_path / "tables", "private-61", dataset, export["Counts"]())
+    result = testkit.run_sync(
+        "jsonl", "content", scope={"path": str(tmp_path / "tables/private-61-1.jsonl")}
+    )
+    (row,) = result.documents[0]["body"]["changes"]
+    assert row["sections"][0]["text"].endswith("jméno,částka\nŽofie,42\n")
+
+    def unmatched(stage):
+        stage(BytesIO(b"a,b"), "text/csv")
+        yield cases[0]
+
+    def swallowed(stage):
+        closed = BytesIO()
+        closed.close()
+        with pytest.raises(export["TableError"]):
+            stage(closed, "text/csv")
+        yield cases[0]
+
+    for load in (unmatched, swallowed):
+        with pytest.raises(export["TableError"]):
+            snapshot(failed, "private-42", load, export["Counts"]())
+        assert not failed.exists()
     assert path.read_bytes() == line
 
 

@@ -9,7 +9,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from ipaddress import ip_address
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from shutil import copyfileobj
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.parse import urlsplit
 
 MAX_ROWS = 100_000
@@ -21,7 +22,43 @@ class Refused(Exception):
     """Only fixed messages from this script may reach the console."""
 
 
-def documents(pair_id, access):
+class TableError(Exception):
+    """The export cannot account for all table data."""
+
+
+class Tables:
+    def __init__(self, directory):
+        self.directory = directory
+        self.pending = {}
+        self.failed = False
+
+    def stage(self, content, content_type):
+        # Onyx may catch a callback error and skip the file. Remember it here.
+        try:
+            with NamedTemporaryFile(dir=self.directory, delete=False) as file:
+                copyfileobj(content, file)
+            path = Path(file.name)
+            self.pending[path.name] = path
+            return path.name
+        except Exception as exc:
+            self.failed = True
+            raise TableError from exc
+
+    def read(self, key):
+        try:
+            path = self.pending.pop(key)
+            if path.stat().st_size > MAX_LINE:
+                raise TableError
+            text = path.read_bytes().decode()
+            path.unlink()
+            if not text.strip():
+                raise TableError
+            return text
+        except (KeyError, OSError, UnicodeError) as exc:
+            raise TableError from exc
+
+
+def documents(pair_id, access, stage):
     from onyx.configs.constants import DocumentSource
     from onyx.connectors.connector_runner import ConnectorRunner
     from onyx.connectors.factory import instantiate_connector
@@ -65,8 +102,11 @@ def documents(pair_id, access):
             connector_specific_config=source.connector_specific_config,
             credential=pair.credential,
             cc_pair_id=pair_id,
+            raw_file_callback=stage,
         )
         connector.set_allow_images(False)
+        # File can skip a failed extraction before it calls stage.
+        files = set(connector.file_locations) if source.source == DocumentSource.FILE else set()
         runner = ConnectorRunner(
             connector=connector,
             batch_size=100,
@@ -79,11 +119,28 @@ def documents(pair_id, access):
             for batch, _, failure, next_checkpoint in runner.run(current):
                 if failure is not None:
                     yield None
-                yield from batch or ()
+                for document in batch or ():
+                    files.discard(document.file_id)
+                    if source.source == DocumentSource.BRAINTRUST:
+                        kind = document.metadata.get("object_type")
+                        if kind == "dataset" and not any(
+                            section.type == "tabular" for section in document.sections
+                        ):
+                            raise TableError
+                        # Onyx 6.0.1 marks a table at its row limit in the summary.
+                        if kind in {"dataset", "experiment"} and any(
+                            "Table truncated to the " in (section.text or "")
+                            for section in document.sections
+                        ):
+                            raise TableError
+                    yield document
                 if next_checkpoint is not None:
                     checkpoint = next_checkpoint
             if checkpoint is None:
                 raise Refused("Onyx did not finish the scan.")
+
+        if files:
+            raise TableError
 
     # A long run may outlast the access setting it started with.
     with get_session_with_current_tenant() as session:
@@ -124,7 +181,7 @@ class Counts:
     parts: int = 0
 
 
-def encode(document, counts):
+def encode(document, counts, tables):
     if document.external_access is not None or document.from_ingestion_api:
         raise Refused("Unexpected document permissions or API document.")
     texts = []
@@ -133,11 +190,21 @@ def encode(document, counts):
         if section.type == "image":
             counts.pictures += 1
             continue
-        text = section.materialize_text()
+        if section.type == "tabular":
+            text = tables.read(section.csv_file_id)
+        else:
+            text = section.materialize_text()
+            if text == "<content-skipped>":
+                raise TableError
         if text.strip():
             texts.append(text)
         if "url" not in row and usable_link(section.link):
             row["url"] = section.link
+    # Some connectors also stage the original file alongside its CSV sections.
+    if any(section.type == "tabular" for section in document.sections):
+        original = tables.pending.pop(document.file_id, None)
+        if original:
+            original.unlink()
     if not texts:
         counts.empty += 1
         return None
@@ -162,28 +229,31 @@ def encode(document, counts):
     return line
 
 
-def snapshot(destination, prefix, items, counts):
+def snapshot(destination, prefix, load, counts):
     if destination.exists():
         raise Refused("Choose a new output directory.")
     seen = set()
     with TemporaryDirectory(prefix=".onyx-", dir=destination.parent) as temp:
-        with ExitStack() as files:
+        with TemporaryDirectory(dir=temp) as staging, ExitStack() as files:
+            tables = Tables(staging)
             rows = 0
             output = None
-            for document in items:
+            for document in load(tables.stage):
+                if tables.failed:
+                    raise TableError
                 if document is None:
                     counts.failed += 1
                     continue
                 try:
-                    line = encode(document, counts)
-                    if line is None:
-                        continue
+                    line = encode(document, counts, tables)
                     if document.id in seen:
                         raise ValueError
+                    seen.add(document.id)
+                    if line is None:
+                        continue
                 except ValueError:
                     counts.failed += 1
                     continue
-                seen.add(document.id)
                 if output is None or rows == MAX_ROWS or output.tell() + len(line) > MAX_BYTES:
                     files.close()
                     counts.parts += 1
@@ -193,6 +263,8 @@ def snapshot(destination, prefix, items, counts):
                 output.write(line)
                 rows += 1
                 counts.written += 1
+            if tables.failed or tables.pending:
+                raise TableError
         if counts.failed or not counts.written:
             raise Refused("Failed items or no text. No snapshot published.")
         for part in range(1, counts.parts + 1):
@@ -216,11 +288,16 @@ def main(args, report):
     if access == "private":
         print("Private connector: give these files their own group of readers.", file=report)
     try:
-        snapshot(Path(directory), prefix, documents(int(number), access), counts)
+        snapshot(
+            Path(directory), prefix, lambda stage: documents(int(number), access, stage), counts
+        )
+    except TableError:
+        counts.failed += 1
+        status = "Incomplete file or table data. No snapshot published."
     except Refused as exc:
         status = str(exc)
     except (ImportError, AttributeError, TypeError):
-        status = "Check the Onyx connector interfaces. Tested with Onyx 6.0.1."
+        status = "Check the connector and its Onyx interfaces. Tested with Onyx 6.0.1."
     except Exception:
         status = "Connector or file operation failed. No snapshot published."
     print(
