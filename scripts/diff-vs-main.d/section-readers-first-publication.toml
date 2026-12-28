@@ -129,3 +129,11 @@ snapshot = false
 name = "stop reader 2"
 stop = "reader"
 snapshot = false
+
+[[expect]]
+match = '^commit 2 \| request GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx: (?:3 -> 4|4 -> 3)$'
+why = "The same main binary reads the auxiliary index three or four times on append (#1098)."
+
+[[expect]]
+match = '^commit 2 \| requests by kind GET dataset\.lance: (?:72 -> 73|73 -> 72)$'
+why = "The append total includes the single variable auxiliary index read (#1098)."

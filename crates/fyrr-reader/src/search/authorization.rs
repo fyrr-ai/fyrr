@@ -128,13 +128,7 @@ impl PreparedReader {
                 .is_none_or(|p| p.publication_id != self.manifest.publication_id)
             || self.policy.namespace != head.namespace
             || self.policy.generation != head.policy.generation
-            || !self
-                .policy
-                .settings
-                .namespace
-                .write_api
-                .as_ref()
-                .is_some_and(|api| api.open)
+            || !self.policy.api_open()
             || !self
                 .manifest
                 .settings
@@ -142,17 +136,12 @@ impl PreparedReader {
                 .write_api
                 .as_ref()
                 .is_some_and(|api| api.open)
-            || !self.policy.fixed_grants.is_empty()
-            || !self.policy.retired_sources.is_empty()
+            || self.policy.has_connector_grants()
             || self
                 .policy
                 .row_acl_sequence
                 .is_some_and(|seq| self.manifest.sequence < seq)
-            || self
-                .manifest
-                .chains
-                .keys()
-                .any(|id| id != fyrr_core::connector::API_SOURCE_ID)
+            || self.manifest.has_connector_sources()
         {
             return Err(AuthorizationUnavailable);
         }
@@ -1107,7 +1096,13 @@ impl PreparedReader {
         policy: &PolicyArtifact,
     ) -> Result<(String, String)> {
         let (key, _) = Self::resolve_stdio_principal(config, identity)?;
-        let predicate = Self::predicate(config, identity, policy, Some(&key))?;
+        let predicate = Self::predicate(
+            config,
+            identity,
+            policy,
+            !config.sources.is_empty(),
+            Some(&key),
+        )?;
         Ok((key, predicate))
     }
 
@@ -1327,6 +1322,7 @@ impl PreparedReader {
             &self.namespace.config,
             &self.identity,
             &self.policy,
+            self.manifest.has_connector_sources(),
             self.scope.principal(),
         )
         .map(|_| ())
@@ -1345,6 +1341,7 @@ impl PreparedReader {
             &self.namespace.config,
             &self.identity,
             &self.policy,
+            self.manifest.has_connector_sources(),
             self.scope.principal(),
         )
     }
@@ -1393,12 +1390,13 @@ impl PreparedReader {
     }
 
     /// The token indexes of the principal a predicate is built for, checked
-    /// as [`Self::predicate`] needs them; none in a namespace written open.
+    /// as [`Self::predicate`] needs them; none for the open API alone.
     /// A check of a grant needs no more: it builds no predicate.
     pub(super) fn principal_tokens<'a>(
         config: &Config,
         identity: &'a IndexedIdentity,
         policy: &PolicyArtifact,
+        has_connectors: bool,
         principal_key: Option<&str>,
     ) -> Result<Option<&'a [u32]>> {
         let principal = if let Some(key) = principal_key {
@@ -1406,14 +1404,10 @@ impl PreparedReader {
         } else {
             Self::resolve_stdio_principal(config, identity)?.1
         };
-        // A namespace written open lets every admitted subject read every row of
-        // the API's source; the principal and its checks above stay.
-        if policy
-            .settings
-            .namespace
-            .write_api
-            .as_ref()
-            .is_some_and(|api| api.open)
+        // A pure open API needs no token scan. In a mixed publication an
+        // admitted principal without any tokens can still read the API alone.
+        if policy.api_open()
+            && ((!has_connectors && !policy.has_connector_grants()) || principal.tokens.is_empty())
         {
             return Ok(None);
         }
@@ -1437,11 +1431,23 @@ impl PreparedReader {
         config: &Config,
         identity: &IndexedIdentity,
         policy: &PolicyArtifact,
+        has_connectors: bool,
         principal_key: Option<&str>,
     ) -> Result<String> {
-        let Some(ids) = Self::principal_tokens(config, identity, policy, principal_key)? else {
+        let Some(ids) =
+            Self::principal_tokens(config, identity, policy, has_connectors, principal_key)?
+        else {
             return Ok(Self::api_predicate());
         };
+        let grants = Self::token_predicate(identity, policy, ids);
+        if policy.api_open() {
+            Ok(format!("({} OR ({grants}))", Self::api_predicate()))
+        } else {
+            Ok(grants)
+        }
+    }
+
+    fn token_predicate(identity: &IndexedIdentity, policy: &PolicyArtifact, ids: &[u32]) -> String {
         let tokens = ids.iter().map(|&id| identity.tokens[id as usize].as_str());
         let row_acl = if ids.is_empty() {
             "false".to_owned()
@@ -1454,7 +1460,7 @@ impl PreparedReader {
         // source's rows admit no one: they are the rights the copy carried.
         let withheld = identity.closed().map_or_default(|r| r.withheld());
         if fixed.is_empty() && withheld.is_empty() {
-            return Ok(row_acl);
+            return row_acl;
         }
         let sources = fixed
             .keys()
@@ -1480,9 +1486,7 @@ impl PreparedReader {
         } else {
             format!("source_id IN ({})", allowed.join(","))
         };
-        Ok(format!(
-            "((({row_acl}) AND source_id NOT IN ({sources})) OR ({source_grants}))"
-        ))
+        format!("((({row_acl}) AND source_id NOT IN ({sources})) OR ({source_grants}))")
     }
 
     pub(crate) async fn interrupted(&mut self) -> Result<bool> {

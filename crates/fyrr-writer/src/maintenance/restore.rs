@@ -167,7 +167,11 @@ pub(super) async fn restore_missing_held(
     follows.stats.documents = None;
     // The Write API cannot populate connector metadata, including in the
     // missing version. A connector can, so its earlier evidence is unusable.
-    if config.namespace.settings.write_api.is_none() {
+    if config.namespace.settings.write_api.is_none()
+        || !config.sources.is_empty()
+        || chosen.has_connector_sources()
+    {
+        follows.stats.documents = Some(Default::default());
         follows.stats.empty_metadata = None;
     }
     let incarnation = after.incarnation.clone();
@@ -321,11 +325,14 @@ pub(super) async fn newest_whole(
         .ok_or(WriterError::HeadUnrecoverable)
 }
 
-/// The namespace kind is fixed at creation, so the policy of `head` tells a
-/// write API namespace whatever the configuration lists.
+/// Refuse connector inputs before taking the lease. Check the chains in the
+/// retained manifests when restore reads them under the lease.
 pub(super) async fn restorable(config: &Config, head: &ServingHead) -> Result<()> {
     let policy = crate::io::policy(config, head).await?;
-    if policy.settings.namespace.write_api.is_none() || !policy.retired_sources.is_empty() {
+    if policy.settings.namespace.write_api.is_none()
+        || !config.sources.is_empty()
+        || policy.has_connector_grants()
+    {
         return Err(WriterError::RestoreUnsupported);
     }
     Ok(())
@@ -341,6 +348,9 @@ pub(super) async fn restore_held(
     let head = lease.head().await?;
     let config = &effective_config(config, &head).await?;
     let retained = retained(config, &head, None).await?;
+    if retained.iter().any(ContentManifest::has_connector_sources) {
+        return Err(WriterError::RestoreUnsupported);
+    }
     let target = retained
         .iter()
         .find(|m| m.publication_id == publication)
@@ -477,6 +487,7 @@ mod tests {
             chrono::Duration::from_std(config.writer.purge_window.as_duration()).unwrap();
         manifest.namespace = config.namespace.name.clone();
         manifest.incarnation = head.incarnation.clone();
+        let chains = std::mem::take(&mut manifest.chains);
         manifest.previous_publication_id = None;
         manifest.sequence = 1;
         manifest.publication_id = format!("pub-{}", "1".repeat(32));
@@ -510,7 +521,7 @@ mod tests {
             publication_id: future_id.clone(),
             sequence: future.sequence,
             lance_version: future.lance_version,
-            manifest: future_path,
+            manifest: future_path.clone(),
             committed_at: future.committed_at,
         });
         lease.publish(head).await.unwrap();
@@ -529,6 +540,19 @@ mod tests {
             err,
             WriterError::StorageUnavailable,
             "future-skewed publication must pass the horizon check and hit missing dataset"
+        );
+
+        future.chains = chains;
+        store
+            .put(
+                &Path::from(format!("{ns}/{future_path}")),
+                fyrr_core::write_contract(&future).into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            restore_held(&config, &lease, &future_id).await,
+            Err(WriterError::RestoreUnsupported)
         );
         lease.release().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
@@ -580,6 +604,12 @@ mod tests {
             .unwrap()
             .unwrap();
         let pub1_id = pub1_head.content.as_ref().unwrap().publication_id.clone();
+        let mut mixed = api_config.clone();
+        mixed.sources = serde_json::from_str(r#"[{"id":"docs","type":"test"}]"#).unwrap();
+        assert_eq!(
+            restorable(&mixed, &pub1_head).await,
+            Err(WriterError::RestoreUnsupported)
+        );
 
         // Change schema via the API path: add attribute `category` with full_text enabled (pub 2).
         crate::commit::change_schema(&api_config, |_, current| {

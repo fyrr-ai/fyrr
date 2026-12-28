@@ -9,7 +9,7 @@ use arrow_array::Array;
 use futures::TryStreamExt;
 use fyrr_core::config::Config;
 use fyrr_core::envelope::{DocumentIntent, EnvelopeDocument, EnvelopePayload, PreparedEnvelope};
-use fyrr_core::publication::{DocumentLayout, EmptyMetadata};
+use fyrr_core::publication::{ContentManifest, DocumentLayout, EmptyMetadata};
 use fyrr_reader::embedding::digest;
 use lance::Dataset;
 use std::collections::{BTreeMap, BTreeSet};
@@ -85,6 +85,38 @@ pub(crate) struct Verified {
     /// None when no live record was seen, including a delete-only change.
     pub documents: Option<DocumentLayout>,
     pub empty_metadata: Option<EmptyMetadata>,
+}
+
+impl Verified {
+    /// Combine changed live rows with the guarantees for unchanged rows before
+    /// deciding which indexes to build and publishing the same guarantees.
+    pub(crate) fn include_previous(&mut self, previous: Option<&ContentManifest>) {
+        let Some(previous) = previous else { return };
+        let mut layout = previous.document_layout().into_owned();
+        if let Some(changed) = &self.documents {
+            layout.one_record_per_document &= changed.one_record_per_document;
+            layout.uri_is_root &= changed.uri_is_root;
+            if layout.single_source != changed.single_source {
+                layout.single_source = None;
+            }
+            self.empty_metadata = self
+                .empty_metadata
+                .take()
+                .zip(previous.stats.empty_metadata.as_ref())
+                .map(|(mut proof, prior)| {
+                    proof.author &= prior.author;
+                    proof.project &= prior.project;
+                    proof.updated_at &= prior.updated_at;
+                    proof.attributes &= prior.attributes;
+                    proof
+                });
+        } else {
+            // A deletion or policy update introduces no live values.
+            self.empty_metadata
+                .clone_from(&previous.stats.empty_metadata);
+        }
+        self.documents = Some(layout);
+    }
 }
 
 /// Before visibility, independently reread declared changed roots and check logical keys/state.

@@ -677,15 +677,11 @@ fn is_pure_api_namespace(
     identity: &IdentityArtifact,
 ) -> bool {
     policy.settings.namespace.write_api.is_some()
-        && policy.retired_sources.is_empty()
-        && policy.fixed_grants.is_empty()
+        && !policy.has_connector_grants()
         && source.sources.is_empty()
         && destination.sources.is_empty()
         && cursors.is_empty()
-        && manifest
-            .chains
-            .keys()
-            .all(|source_id| source_id == fyrr_core::connector::API_SOURCE_ID)
+        && !manifest.has_connector_sources()
         && carried
             .iter()
             .all(|input| input.kind == IdentityInputKind::Directory)

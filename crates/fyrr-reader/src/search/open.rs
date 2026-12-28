@@ -189,7 +189,13 @@ impl PreparedReader {
         .await
         .map_err(|_| StorageUnavailable)?;
         if config.reader.http.is_none() {
-            Self::principal_tokens(config, &identity, &policy, None)?;
+            Self::principal_tokens(
+                config,
+                &identity,
+                &policy,
+                manifest.has_connector_sources(),
+                None,
+            )?;
         }
         // A namespace replaced under the open changes its files under the
         // names the open reads: the mirror refuses them, and the open is

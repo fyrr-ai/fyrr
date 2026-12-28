@@ -51,7 +51,10 @@ pub(super) async fn build_indexes(
     lease: &LeaseGuard,
     dataset: &mut Dataset,
     lineage: &mut CommitLineage,
-    empty_metadata: Option<&fyrr_core::publication::EmptyMetadata>,
+    (verified, envelopes): (
+        &crate::apply::Verified,
+        &[fyrr_core::envelope::PreparedEnvelope],
+    ),
     previous_manifest: Option<&ContentManifest>,
     stage_timings: bool,
 ) -> Result<()> {
@@ -88,25 +91,41 @@ pub(super) async fn build_indexes(
     let before = dataset.version().version;
     let mut built = Vec::new();
     let mut expected = std::collections::BTreeMap::new();
+    // A first publication can contain only API delete markers. With no
+    // live records the API lookup guarantees hold vacuously.
+    let api = fyrr_core::connector::API_SOURCE_ID;
+    let root_only = verified.documents.as_ref().is_none_or(|layout| {
+        layout.one_record_per_document
+            && layout.uri_is_root
+            && layout.single_source.as_deref() == Some(api)
+    }) && envelopes.iter().all(|e| e.source_id == api)
+        && previous_manifest.is_none_or(|m| !m.has_connector_sources());
     for &(column, name, kind) in INDEXES {
         if column == "vector" && config.embedding.omitted {
             continue;
         }
-        if (name == "fts_idx" && !fts_changed) || (name != "fts_idx" && !first) {
-            continue;
-        }
-        if first && empty_metadata.is_some_and(|proof| proof.proves_empty(column)) {
-            continue;
-        }
-        // A write API document is one record and its URI is its root ID.
-        // Existing publications keep their indexes through append and restore.
-        if config.namespace.settings.write_api.is_some()
-            && matches!(column, "record_id" | "source_uri")
-        {
-            continue;
-        }
         if name == "fts_idx" {
-            text = Some((column, name, kind));
+            if fts_changed {
+                text = Some((column, name, kind));
+            }
+            continue;
+        }
+        // Append already extended every existing index. Build an omitted
+        // scalar index as soon as its proof no longer holds.
+        let locator = matches!(column, "record_id" | "source_uri");
+        if previous_manifest.is_some_and(|m| {
+            let omitted = locator
+                || m.stats
+                    .empty_metadata
+                    .as_ref()
+                    .is_some_and(|p| p.proves_empty(column));
+            !omitted || m.indexes.iter().any(|i| i.name == name)
+        }) || verified
+            .empty_metadata
+            .as_ref()
+            .is_some_and(|proof| proof.proves_empty(column))
+            || (root_only && locator)
+        {
             continue;
         }
         let params: &dyn lance_index::IndexParams = match name {
@@ -140,8 +159,7 @@ pub(super) async fn build_indexes(
         built.push(index);
         stage(stage_timings, name, start);
     }
-    // An overwrite has no segments to replace. Build the vector and
-    // scalar indexes against the same fragments and commit them together.
+    // Commit the new indexes together against the same fragments.
     if !built.is_empty() {
         let start = std::time::Instant::now();
         let operation = Operation::CreateIndex {
@@ -162,6 +180,9 @@ pub(super) async fn build_indexes(
         }
         let committed = dataset.load_indices().await?;
         for index in committed.iter() {
+            if !first && !expected.contains_key(index.name.as_str()) {
+                continue;
+            }
             if expected.remove(index.name.as_str()) != Some(index.uuid)
                 || index.fragment_bitmap.as_ref() != Some(dataset.fragment_bitmap().as_ref())
             {

@@ -79,49 +79,59 @@ struct StoredRow {
     updated_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-/// The typed connector columns of a batch, looked up once: none in a namespace
-/// written through the API.
-pub(crate) struct ConnectorColumns<'a>(Option<ConnectorArrays<'a>>);
-struct ConnectorArrays<'a> {
-    title: &'a StringArray,
-    team: &'a StringArray,
-    status: &'a StringArray,
-    labels: &'a ListArray,
-    created_at: &'a TimestampMicrosecondArray,
+/// The typed columns available to connector rows of a batch.
+#[derive(Default)]
+pub(crate) struct ConnectorColumns<'a> {
+    title: Option<&'a StringArray>,
+    team: Option<&'a StringArray>,
+    status: Option<&'a StringArray>,
+    labels: Option<&'a ListArray>,
+    created_at: Option<&'a TimestampMicrosecondArray>,
 }
 impl ConnectorColumns<'_> {
-    /// Sets the fields of `metadata` that its namespace stores as columns to
-    /// their values in `row`; a missing value is none.
     pub(crate) fn apply(
         &self,
+        source: &str,
         row: usize,
         metadata: &mut fyrr_core::connector::DocumentMetadata,
     ) -> Result<()> {
-        let Some(columns) = &self.0 else {
+        if source == fyrr_core::connector::API_SOURCE_ID {
             return Ok(());
-        };
+        }
         let text = |array: &StringArray| (!array.is_null(row)).then(|| array.value(row).to_owned());
-        metadata.title = text(columns.title);
-        metadata.team = text(columns.team);
-        metadata.status = text(columns.status);
-        metadata.labels = if columns.labels.is_null(row) {
-            Vec::new()
-        } else {
-            let items = columns.labels.value(row);
-            let items = items
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or(PublicationRowsInvalid)?;
-            (0..items.len())
-                .map(|item| items.value(item).to_owned())
-                .collect()
-        };
-        metadata.created_at = if columns.created_at.is_null(row) {
-            None
-        } else {
-            let micros = columns.created_at.value(row);
-            Some(chrono::DateTime::from_timestamp_micros(micros).ok_or(PublicationRowsInvalid)?)
-        };
+        if let Some(title) = self.title {
+            metadata.title = text(title);
+        }
+        if let Some(team) = self.team {
+            metadata.team = text(team);
+        }
+        if let Some(status) = self.status {
+            metadata.status = text(status);
+        }
+        if let Some(labels) = self.labels {
+            metadata.labels = if labels.is_null(row) {
+                Vec::new()
+            } else {
+                let items = labels.value(row);
+                let items = items
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or(PublicationRowsInvalid)?;
+                (0..items.len())
+                    .map(|item| items.value(item).to_owned())
+                    .collect()
+            };
+        }
+        if let Some(created) = self.created_at {
+            metadata.created_at = if created.is_null(row) {
+                None
+            } else {
+                Some(
+                    chrono::DateTime::from_timestamp_micros(created.value(row))
+                        .ok_or(PublicationRowsInvalid)?,
+                )
+            };
+        }
         Ok(())
     }
 }
@@ -207,30 +217,36 @@ impl PreparedReader {
         }
     }
 
-    /// The columns that hold the metadata fields of a connector document: none
-    /// in a namespace written through the API.
+    /// API attributes can share the names and types of connector metadata.
     pub(crate) fn connector_columns(&self) -> Vec<&'static str> {
-        if self.published().settings().write_api.is_some() {
+        if !self.manifest.has_connector_sources() {
             return Vec::new();
         }
-        CONNECTOR_COLUMNS.iter().map(|(name, _)| *name).collect()
+        let attributes = &self.manifest.settings.namespace.attributes;
+        CONNECTOR_COLUMNS
+            .into_iter()
+            .filter_map(|(name, kind)| (attributes.get(name) == Some(&kind)).then_some(name))
+            .collect()
     }
 
-    /// The typed connector columns of `batch`, which holds [`Self::connector_columns`].
     pub(crate) fn connector_arrays<'a>(
         &self,
         batch: &'a RecordBatch,
     ) -> Result<ConnectorColumns<'a>> {
-        if self.connector_columns().is_empty() {
-            return Ok(ConnectorColumns(None));
+        let mut columns = ConnectorColumns::default();
+        for name in self.connector_columns() {
+            match name {
+                "title" => columns.title = Some(strings(batch, name)?),
+                "team" => columns.team = Some(strings(batch, name)?),
+                "status" => columns.status = Some(strings(batch, name)?),
+                "labels" => columns.labels = Some(column(batch, name, PublicationRowsInvalid)?),
+                "created_at" => {
+                    columns.created_at = Some(column(batch, name, PublicationRowsInvalid)?);
+                }
+                _ => return Err(PublicationRowsInvalid),
+            }
         }
-        Ok(ConnectorColumns(Some(ConnectorArrays {
-            title: strings(batch, "title")?,
-            team: strings(batch, "team")?,
-            status: strings(batch, "status")?,
-            labels: column(batch, "labels", PublicationRowsInvalid)?,
-            created_at: column(batch, "created_at", PublicationRowsInvalid)?,
-        })))
+        Ok(columns)
     }
 
     /// One row's values of the returned columns; a missing value is `null`.
@@ -533,8 +549,12 @@ impl PreparedReader {
         let connector = self.connector_arrays(&batch)?;
         // A row that several sub-queries select is read once: what is read here
         // depends on the row alone, and the excerpts stay per hit.
-        for row_id in &row_ids {
-            let row = *rows.get(row_id).ok_or(StorageUnavailable)?;
+        for hit in &selected {
+            let row_id = hit.candidate.row_id;
+            let std::collections::btree_map::Entry::Vacant(slot) = metadata.entry(row_id) else {
+                continue;
+            };
+            let row = *rows.get(&row_id).ok_or(StorageUnavailable)?;
             let stored: StoredRow =
                 serde_json::from_str(texts.value(row)).map_err(|_| PublicationRowsInvalid)?;
             fyrr_core::limits::check_digest("record_revision", &stored.revision)
@@ -552,23 +572,20 @@ impl PreparedReader {
                 updated_at: stored.updated_at,
                 connector_map: None,
             };
-            connector.apply(row, &mut common)?;
-            metadata.insert(
-                *row_id,
-                RowMetadata {
-                    common,
-                    record_uri: stored.record_uri,
-                    revision: if self.current.chatgpt_search {
-                        crate::tools::match_revision(texts.value(row))?
-                    } else {
-                        stored.revision
-                    },
-                    bytes: stored.bytes,
-                    attributes: (!returned.is_empty())
-                        .then(|| self.row_attributes(&batch, row, returned))
-                        .transpose()?,
+            connector.apply(&hit.candidate.source, row, &mut common)?;
+            slot.insert(RowMetadata {
+                common,
+                record_uri: stored.record_uri,
+                revision: if self.current.chatgpt_search {
+                    crate::tools::match_revision(texts.value(row))?
+                } else {
+                    stored.revision
                 },
-            );
+                bytes: stored.bytes,
+                attributes: (!returned.is_empty())
+                    .then(|| self.row_attributes(&batch, row, returned))
+                    .transpose()?,
+            });
         }
         if let Some((count, output)) = recency_text {
             selected.sort_by(|a, b| {

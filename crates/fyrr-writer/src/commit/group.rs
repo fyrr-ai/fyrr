@@ -244,7 +244,7 @@ pub(crate) async fn commit_as(
         None => None,
     };
     stage(stage_timings, "verify", verify_start);
-    let (Some(mut dataset), Some(counted)) = (dataset, verified) else {
+    let (Some(mut dataset), Some(mut counted)) = (dataset, verified) else {
         let publication_start = std::time::Instant::now();
         publish_rejections(
             config, lease, head, unchanged, &envelopes, &judged, rejected,
@@ -253,7 +253,7 @@ pub(crate) async fn commit_as(
         stage(stage_timings, "publication", publication_start);
         return Ok(0);
     };
-    *outcome_applied = counted.applied;
+    *outcome_applied = std::mem::take(&mut counted.applied);
     // Later writes can replace a match before verification sees the final rows.
     for (id, matches) in written.matches {
         outcome_applied.entry(id).or_default().matches = matches;
@@ -275,27 +275,14 @@ pub(crate) async fn commit_as(
         stage(stage_timings, "listings", listings_start);
     }
     rejected.sort();
-    // Only Write API namespaces have a fixed empty connector vocabulary.
-    // Connector publications retain their indexes for the first populated row.
-    let empty_metadata = match &previous_manifest {
-        None => counted.empty_metadata,
-        Some(previous) => previous.stats.empty_metadata.clone().map(|mut proof| {
-            if let Some(changed) = counted.empty_metadata {
-                proof.author &= changed.author;
-                proof.project &= changed.project;
-                proof.updated_at &= changed.updated_at;
-                proof.attributes &= changed.attributes;
-            }
-            proof
-        }),
-    };
+    counted.include_previous(previous_manifest.as_ref());
     if needs_index_build(content_changed, previous_manifest.as_ref(), config) {
         build_indexes(
             config,
             lease,
             &mut dataset,
             &mut lineage,
-            empty_metadata.as_ref(),
+            (&counted, &envelopes),
             previous_manifest.as_ref(),
             stage_timings,
         )
@@ -342,8 +329,7 @@ pub(crate) async fn commit_as(
         PublishOptions {
             has_hidden: Some(!current_policy.hidden_documents.is_empty()),
             applied: &applied,
-            documents: counted.documents.as_ref(),
-            empty_metadata: empty_metadata.as_ref(),
+            verified: Some(&counted),
             acl_changed,
             checked: read_by.as_ref().zip(previous_manifest.as_ref()),
             ..PublishOptions::default()
@@ -975,6 +961,95 @@ mod tests {
             lease.head().await.unwrap().content.unwrap().sequence,
             after_mixed.sequence + 1
         );
+        lease.release().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Publish below the admission guard so the second source can invalidate
+    /// both the API's metadata proof and its root-only lookup.
+    #[tokio::test]
+    async fn a_connector_after_api_rows_builds_the_omitted_indexes() {
+        let (mut config, root) = crate::lease::tests::local_config("metadata-transition");
+        config.namespace.settings = serde_json::from_str(r#"{"write_api":{"open":true}}"#).unwrap();
+        config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
+        crate::commit::create(&config).await.unwrap();
+        let lease = LeaseGuard::acquire(&config).await.unwrap();
+        let mut previous = None;
+        for (sequence, source) in [(1, fyrr_core::connector::API_SOURCE_ID), (2, "docs")] {
+            let head = lease.head().await.unwrap();
+            let mut work = native::ContentWork::open(&config, &lease, &head, false)
+                .await
+                .unwrap();
+            let row = staged_row(&config, source, "a", "text");
+            let mut columns = row.columns().to_vec();
+            let (name, value) = if sequence == 1 {
+                ("source_uri", "a")
+            } else {
+                ("author", "Ann")
+            };
+            columns[row.schema().index_of(name).unwrap()] =
+                Arc::new(arrow_array::StringArray::from(vec![value]));
+            let row = RecordBatch::try_new(row.schema(), columns).unwrap();
+            let (envelope, _) = staged_envelope(&config, row).await;
+            let mut rejected = Vec::new();
+            work.apply_groups(&[], &[&envelope], sequence, &mut rejected, None)
+                .await
+                .unwrap();
+            assert!(rejected.is_empty());
+            let dataset = work.dataset.as_mut().unwrap();
+            let envelopes = [envelope];
+            let mut verified = crate::apply::verify_publication(
+                &config,
+                dataset,
+                &envelopes,
+                sequence,
+                &[],
+                &work.written,
+            )
+            .await
+            .unwrap();
+            verified.include_previous(previous.as_ref());
+            build_indexes(
+                &config,
+                &lease,
+                dataset,
+                &mut work.lineage,
+                (&verified, &envelopes),
+                previous.as_ref(),
+                false,
+            )
+            .await
+            .unwrap();
+            let (_, manifest) = publish(
+                &config,
+                &lease,
+                dataset,
+                head,
+                work.lineage,
+                PublishOptions {
+                    verified: Some(&verified),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let has = |name| manifest.indexes.iter().any(|i| i.name == name);
+            let proof = manifest.stats.empty_metadata.as_ref();
+            assert_eq!(proof.is_some_and(|p| p.author), sequence == 1);
+            for name in [
+                "author_idx",
+                "project_idx",
+                "updated_at_idx",
+                "record_id_idx",
+                "source_uri_idx",
+            ] {
+                assert_eq!(has(name), sequence == 2, "{name}");
+            }
+            fyrr_reader::search::verify_indices(dataset, &manifest, &config.namespace.settings)
+                .await
+                .unwrap();
+            previous = Some(manifest);
+        }
         lease.release().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -324,6 +324,18 @@ impl HiddenRows {
 }
 
 impl PolicyArtifact {
+    pub fn api_open(&self) -> bool {
+        self.settings
+            .namespace
+            .write_api
+            .as_ref()
+            .is_some_and(|api| api.open)
+    }
+
+    pub fn has_connector_grants(&self) -> bool {
+        !self.fixed_grants.is_empty() || !self.retired_sources.is_empty()
+    }
+
     pub fn hidden_at(&self, version: u64) -> Option<&[[u64; 2]]> {
         self.hidden_rows
             .as_ref()
@@ -484,17 +496,31 @@ pub struct DocumentLayout {
 }
 
 impl ContentManifest {
+    /// A copy can have document rows without the original sync chains.
+    pub fn has_connector_sources(&self) -> bool {
+        self.chains
+            .keys()
+            .any(|id| id != crate::connector::API_SOURCE_ID)
+            || self.stats.documents.as_ref().is_some_and(|layout| {
+                layout.single_source.as_deref() != Some(crate::connector::API_SOURCE_ID)
+            })
+    }
+
     /// Publications before layout tracking guaranteed one record with the
     /// root as its URI only for the dedicated API source.
     pub fn document_layout(&self) -> std::borrow::Cow<'_, DocumentLayout> {
         use std::borrow::Cow;
         match &self.stats.documents {
             Some(layout) => Cow::Borrowed(layout),
-            None if self.settings.namespace.write_api.is_some() => Cow::Owned(DocumentLayout {
-                one_record_per_document: true,
-                uri_is_root: true,
-                single_source: Some(crate::connector::API_SOURCE_ID.into()),
-            }),
+            None if self.settings.namespace.write_api.is_some()
+                && !self.has_connector_sources() =>
+            {
+                Cow::Owned(DocumentLayout {
+                    one_record_per_document: true,
+                    uri_is_root: true,
+                    single_source: Some(crate::connector::API_SOURCE_ID.into()),
+                })
+            }
             None => Cow::Owned(DocumentLayout::default()),
         }
     }

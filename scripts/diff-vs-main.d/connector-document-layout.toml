@@ -187,17 +187,5 @@ match = '^(?:commit 2 \| requests by kind GET dataset\.lance: (?:103 -> 104|104 
 why = "The append total includes the single variable auxiliary index read (#1098)."
 
 [[expect]]
-match = '^(?:count [123]|project filter [123]|search [12]|fetch [12]|old URI 2) \| answer\.metadata\.schema_version: "4\.2" -> "4\.3"$'
-why = "The response version includes connector attribute counts in list_filters."
-
-[[expect]]
-match = '^list readable filters \| answer\.result\.structuredContent\.metadata\.schema_version: "4\.2" -> "4\.3"$'
-why = "list_filters publishes MCP 4.3."
-
-[[expect]]
-match = '^list readable filters \| answer\.result\.structuredContent\.attributes\.test\.label\.(status: - -> "values"|values: - -> \[\{"count": 1, "value": "A"\}, \{"count": 1, "value": "B"\}\])$'
-why = "Each readable document contributes its label once, including the two-record document."
-
-[[expect]]
 match = '^(?:list readable filters|check source freshness) \| answer\.result\.content: (.*\\"queue_wait_ms\\":)\d+,\\"stage_us\\":\{[^}]*\}(.*) -> \1\d+,\\"stage_us\\":\{[^}]*\}\2$'
 why = "The MCP text repeats the per-run timings. Everything around them must match, including source freshness and request counts."
