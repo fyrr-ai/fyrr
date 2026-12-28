@@ -151,7 +151,7 @@ class Team:
             try:
                 fid, ids = self._list(path)
             except (ValueError, _http.ApiError) as error:
-                if str(error) in ("request_limit", "document_limit"):
+                if str(error) == "request_limit":
                     raise
                 fid, ids = "", None
             if ids is not None:

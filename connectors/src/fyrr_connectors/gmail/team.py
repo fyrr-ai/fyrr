@@ -108,7 +108,7 @@ class Team:
                     _verify(api, account, label)
                     ids = list(_ids(api, label, uid, self.query))
                 except (ValueError, _http.ApiError) as error:
-                    if str(error) in ("request_limit", "document_limit"):
+                    if str(error) == "request_limit":
                         raise
                     # An unreadable mailbox proves neither a deletion nor a grant.
                     ids = None

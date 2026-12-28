@@ -639,13 +639,6 @@ def team(monkeypatch):
 
 
 def test_team_mailboxes(team, monkeypatch):
-    with monkeypatch.context() as patch:
-        patch.setattr("fyrr_connectors._http.MAX_ENTRIES", 4)
-        with pytest.raises(ValueError, match="document_limit"):
-            team.listed()
-        patch.setitem(team.messages, "a", ["a", "b", "c", "d", "e"])
-        with pytest.raises(ValueError, match="document_limit"):
-            team.listed()
     team.members.extend(graph_object(kind) for kind in ("device", "servicePrincipal", "group"))
     team.members.extend(
         [team.members[0] | {"userType": "Guest"}, graph_object("user", id=_user("d"))]
@@ -670,6 +663,20 @@ def test_team_mailboxes(team, monkeypatch):
     assert len(rows) == 6 and team.listed() == rows.keys()
     assert team.grants() == {r: (f"usr:graph:graph.microsoft.com:{r.split(':')[1]}",) for r in rows}
     assert not team.sync() and not any("/messages/" in p for _, p in team.calls)
+    with monkeypatch.context() as patch:
+        patch.setattr(team, "members", team.members[:3])
+        patch.setattr("fyrr_connectors._http.MAX_ENTRIES", 4)
+        with pytest.raises(ValueError, match="document_limit"):
+            team.listed()
+        patch.setitem(team.messages, "a", ["a", "b", "c", "d", "e"])
+        patch.setitem(team.messages, "b", ["shared", "new"])
+        old, new = f"outlook:{_user('b')}:private", f"outlook:{_user('b')}:new"
+        assert team.listed() == (rows.keys() - {old}) | {new}
+        assert {r for r, g in team.grants().items() if g} == {
+            r for r in rows if _user("a") not in r and r != old
+        }
+        changes = [r for b in team.source().content(None) for r in b.changes.to_pylist()]
+        assert {(r["op"], r["root_id"]) for r in changes} == {("delete", old), ("upsert", new)}
     # One sighting prevents deletion. Both walks must agree to grant access.
     team.listings = iter([(1, 1), (2, 2)])
     assert team.listed() == rows.keys()
