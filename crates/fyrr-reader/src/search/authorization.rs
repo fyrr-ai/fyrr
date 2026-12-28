@@ -1094,15 +1094,10 @@ impl PreparedReader {
         config: &Config,
         identity: &IndexedIdentity,
         policy: &PolicyArtifact,
+        has_connectors: bool,
     ) -> Result<(String, String)> {
         let (key, _) = Self::resolve_stdio_principal(config, identity)?;
-        let predicate = Self::predicate(
-            config,
-            identity,
-            policy,
-            !config.sources.is_empty(),
-            Some(&key),
-        )?;
+        let predicate = Self::predicate(config, identity, policy, has_connectors, Some(&key))?;
         Ok((key, predicate))
     }
 

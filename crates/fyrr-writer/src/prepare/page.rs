@@ -10,6 +10,7 @@ pub(super) async fn content_page(
     state: &mut CursorState,
     lease: &crate::sync_lease::CursorLease,
     base_head: Option<BaseHead>,
+    dataset: Option<&lance::Dataset>,
     cache: &mut WriterEmbedding,
     advances_cursor: bool,
     permission_stream: bool,
@@ -37,7 +38,7 @@ pub(super) async fn content_page(
     if let Some(rows) = rows {
         payload
             .fragments
-            .push(write_fragment(config, rows, Arc::default()).await?);
+            .push(write_fragment(config, rows, Arc::default(), dataset).await?);
     }
     let quarantined_count = payload.quarantined.len() as u64;
     fyrr_storage::persist_native_files(
@@ -837,6 +838,7 @@ pub(super) async fn write_fragment(
     config: &Config,
     rows: RecordBatch,
     staged: Arc<Staged>,
+    dataset: Option<&lance::Dataset>,
 ) -> Result<PreparedFragment> {
     let (store, root) = namespace_store(config)?;
     let schema = rows.schema();
@@ -847,8 +849,20 @@ pub(super) async fn write_fragment(
     };
     let uri = dataset_uri(config);
     // One fragment: only then is the file named before it is written.
-    let fragment = FragmentCreateBuilder::new(&uri)
-        .write_params(&params)
+    let mut builder = FragmentCreateBuilder::new(&uri).write_params(&params);
+    // API writes can append attributes out of name order. Keep the table's
+    // field IDs when staging a connector batch in name order.
+    let projected;
+    if let Some(dataset) = dataset.filter(|_| config.namespace.settings.write_api.is_some()) {
+        let names = schema
+            .fields()
+            .iter()
+            .map(|field| field.name())
+            .collect::<Vec<_>>();
+        projected = dataset.schema().project(&names)?;
+        builder = builder.schema(&projected);
+    }
+    let fragment = builder
         .write(RecordBatchIterator::new(vec![Ok(rows)], schema), None)
         .await
         .map_err(|_| WriterError::FragmentWriteFailed)?;
@@ -1224,6 +1238,7 @@ mod tests {
             &mut state,
             &lease,
             None,
+            None,
             &mut cache,
             true,
             false,
@@ -1245,6 +1260,7 @@ mod tests {
             )],
             &mut state,
             &lease,
+            None,
             None,
             &mut cache,
             true,

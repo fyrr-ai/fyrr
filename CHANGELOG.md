@@ -32,6 +32,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - The writer can index local files on Apple silicon Macs. See [worker limits on macOS](docs/security.md#worker-limits-on-apple-silicon-needs-v030) (needs v0.3.0).
 - The [offline setup](docs/network.md#run-offline) indexes and searches local notes with preloaded images and a model file.
 - [`fyrr search`](docs/cli.md#fyrr-search), in short `fyrr s`, searches from the command line. Without a query it [searches as you type](docs/cli.md#search-as-you-type) and shows the time of each search (needs v0.3.0).
+- [Search connector and HTTP documents together](docs/tuning.md#namespacewrite_api) in one namespace, with separate access rules for each source (needs v0.3.0).
 - [Private notes](docs/configuration.md#private-notes) let you save, replace and remove text over opt-in writer MCP or from a local file with `fyrr writer note` (needs v0.3.0).
 - [`writer mcp`](docs/cli.md#writer-diagnostics) lets a trusted MCP client check configuration, inspect source failures and test credentials over stdio. Access explanations require `--allow-explain` (needs v0.3.0).
 - [`writer explain`](docs/cli.md#explain-access) shows why a person cannot see a document and what to check next on the writer host (needs v0.3.0).

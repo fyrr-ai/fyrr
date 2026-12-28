@@ -10,6 +10,7 @@ use fyrr_core::publication::ContentManifest;
 fn main() {
     let fixture = include_bytes!("../../../fixtures/contracts/content-manifest/manifest.json");
     let mut manifest = parse_contract::<ContentManifest>(fixture).expect("valid manifest fixture");
+    manifest.chains.clear();
     for count in [2, 64, 128] {
         let attributes = &mut manifest.settings.namespace.attributes;
         while attributes.len() < count {

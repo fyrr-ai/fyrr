@@ -76,12 +76,21 @@ pub(crate) async fn run(config: &Config, args: &Explain) -> Result<serde_json::V
         (None, None, Some(url)) => format!("source_uri={}", sql(url)),
         _ => return Err(WriterError::ConfigurationInvalid),
     };
-    let answer = if head.content.is_some() {
+    let answer = if let Some(pointer) = &head.content {
+        // Only an open API can skip the token scan. Consult the same
+        // publication as the reader when the policy alone cannot decide.
+        let has_connectors = policy.api_open()
+            && !policy.has_connector_grants()
+            && policy.settings.namespace.has_connector_columns()
+            && fyrr_storage::read_manifest(store, &root, &pointer.manifest)
+                .await?
+                .has_connector_sources();
         published(
             &config,
             &head,
             &identity,
             &policy,
+            has_connectors,
             directory.as_deref(),
             &lookup,
         )
@@ -108,10 +117,12 @@ async fn published(
     head: &ServingHead,
     identity: &IndexedIdentity,
     policy: &PolicyArtifact,
+    has_connectors: bool,
     directory: Option<&DirectorySnapshot>,
     lookup: &str,
 ) -> Result<Option<Answer>> {
-    let access = fyrr_reader::search::PreparedReader::stdio_access(config, identity, policy);
+    let access =
+        fyrr_reader::search::PreparedReader::stdio_access(config, identity, policy, has_connectors);
     let allowed = access
         .as_ref()
         .map_or("false", |(_, predicate)| predicate.as_str());

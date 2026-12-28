@@ -224,6 +224,10 @@
       "shard": 1,
       "seconds": 5.5
     },
+    "full:fyrr:test:integration/dense_path::write_api::documents::identity_write_api_mixed_inputs_on_storage": {
+      "shard": 2,
+      "seconds": 30.0
+    },
     "full:fyrr:test:integration/dense_path::write_api::documents::identity_write_api_refuses_whole_and_keeps_connector_namespaces_apart_on_storage": {
       "shard": 2,
       "seconds": 4.0

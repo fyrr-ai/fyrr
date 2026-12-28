@@ -118,7 +118,11 @@ class DocsConnector(Connector):
         data = _fixture(self)
         yield PermissionBatch(
             documents=[
-                DocumentPermission(root_id=d["id"], permission_revision="p1", readers=d["readers"])
+                DocumentPermission(
+                    root_id=d["id"],
+                    permission_revision=d.get("permission_revision", "p1"),
+                    readers=d["readers"],
+                )
                 for d in data["documents"]
             ],
             cursor=data["cursor"],

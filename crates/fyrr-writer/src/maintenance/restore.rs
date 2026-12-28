@@ -165,11 +165,16 @@ pub(super) async fn restore_missing_held(
     follows.longest_lists.clear();
     // The missing version could have added sources, records or distinct URIs.
     follows.stats.documents = None;
-    // The Write API cannot populate connector metadata, including in the
-    // missing version. A connector can, so its earlier evidence is unusable.
+    // The first connector publication builds the locator indexes. The file
+    // may name a source that has never synced, or omit one that has.
     if config.namespace.settings.write_api.is_none()
-        || !config.sources.is_empty()
         || chosen.has_connector_sources()
+        || (config.namespace.settings.has_connector_columns()
+            && dataset
+                .load_indices()
+                .await?
+                .iter()
+                .any(|i| i.name == "source_uri_idx"))
     {
         follows.stats.documents = Some(Default::default());
         follows.stats.empty_metadata = None;

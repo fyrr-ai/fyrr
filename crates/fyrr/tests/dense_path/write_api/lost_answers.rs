@@ -2,7 +2,7 @@
 //! anywhere: what the publication holds, once.
 use super::*;
 
-async fn write_key(writer: &Writer) -> Value {
+pub(super) async fn write_key(writer: &Writer) -> Value {
     let response = writer
         .client
         .post(format!(

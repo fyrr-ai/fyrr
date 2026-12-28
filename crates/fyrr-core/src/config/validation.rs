@@ -16,6 +16,7 @@ impl LoadedConfig {
         namespace_settings(
             &config.namespace.settings,
             config.embedding.dimensions,
+            !config.sources.is_empty(),
             &mut error,
         );
         embedding(config, &mut error);
@@ -32,12 +33,6 @@ impl LoadedConfig {
         directory(config, &mut error);
         writer_credentials(config, &mut error);
         sources(config, &mut error);
-        if config.namespace.settings.write_api.is_some() && !config.sources.is_empty() {
-            error(
-                "namespace.write_api",
-                "a namespace written through the API takes no [[sources]]".into(),
-            );
-        }
         for (index, source) in config.sources.iter().enumerate() {
             if source.permissions == PermissionsMode::Fixed {
                 issues.push(Issue::warning(
@@ -317,6 +312,7 @@ fn patterns(config: &Config, namespace_valid: bool, error: &mut impl FnMut(&str,
 pub(crate) fn namespace_settings(
     namespace: &PersistedSettings,
     embedding_dimensions: u32,
+    has_sources: bool,
     error: &mut impl FnMut(&str, String),
 ) {
     dense_weight(namespace, error);
@@ -354,7 +350,7 @@ pub(crate) fn namespace_settings(
             error("namespace.vectors", code.to_string());
         }
     }
-    if namespace.write_api.is_none() {
+    if namespace.write_api.is_none() || has_sources {
         for name in crate::attributes::missing_connector_columns(&namespace.attributes) {
             error(
                 "namespace.attributes",
@@ -764,7 +760,8 @@ fn metrics(config: &Config, error: &mut impl FnMut(&str, String)) {
 fn administration(config: &Config, error: &mut impl FnMut(&str, String)) {
     let writer = &config.writer;
     if let Some(notes) = &writer.serve.notes {
-        if writer.serve.admin.is_none()
+        if !config.sources.is_empty()
+            || writer.serve.admin.is_none()
             || !writer.serve.committer
             || config
                 .namespace
@@ -773,7 +770,7 @@ fn administration(config: &Config, error: &mut impl FnMut(&str, String)) {
                 .as_ref()
                 .is_none_or(|api| api.open || api.text_attribute != "text")
         {
-            error("writer.serve.notes", "requires writer.serve.admin, a committer and a private namespace.write_api with text_attribute = 'text'".into());
+            error("writer.serve.notes", "requires no [[sources]], writer.serve.admin, a committer and a private namespace.write_api with text_attribute = 'text'".into());
         }
         if !(1..=16_384).contains(&notes.max_bytes) || notes.max_notes == 0 {
             error(

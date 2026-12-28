@@ -340,6 +340,7 @@ impl Preparation<'_> {
             state,
             lease,
             base.clone(),
+            dataset.as_deref(),
             cache,
             permission_stream,
             complete,

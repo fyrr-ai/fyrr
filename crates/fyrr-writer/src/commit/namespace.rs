@@ -121,6 +121,7 @@ async fn create_new(
     if !u64::from(settings.vector_dimensions())
         .is_multiple_of(fyrr_core::config::DIMENSIONS_MULTIPLE)
         || takes_row_key(&settings)
+        || (!config.sources.is_empty() && !settings.namespace.has_connector_columns())
     {
         return Err(WriterError::SettingsInvalid);
     }

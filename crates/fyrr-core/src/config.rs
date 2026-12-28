@@ -163,6 +163,13 @@ pub struct PersistedSettings {
 }
 
 impl PersistedSettings {
+    /// Connector documents require all five typed metadata columns.
+    pub fn has_connector_columns(&self) -> bool {
+        crate::attributes::missing_connector_columns(&self.attributes)
+            .next()
+            .is_none()
+    }
+
     /// Files and API patches may spell out the default. Keep unknown names
     /// for validation, even if they only ask for the default.
     pub fn normalize_indexes(&mut self) {

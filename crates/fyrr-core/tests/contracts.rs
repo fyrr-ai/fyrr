@@ -201,10 +201,15 @@ fn vectorless_publications_require_explicit_null_and_their_own_major() {
 
 #[test]
 fn manifest_comparison_ignores_only_the_built_indexes() {
-    let manifest = parse::<ContentManifest>(&common::read_json(
+    let mut manifest = parse::<ContentManifest>(&common::read_json(
         "fixtures/contracts/content-manifest/manifest.json",
     ))
     .unwrap();
+    assert!(
+        !manifest.built_with(&manifest.settings),
+        "connector chains need columns"
+    );
+    manifest.chains.clear();
     let mut policy = manifest.settings.clone();
     policy
         .namespace
@@ -463,8 +468,14 @@ fn a_stored_document_names_every_setting() {
 #[test]
 fn a_connector_namespace_needs_its_columns() {
     let mut policy = common::read_json("fixtures/contracts/policy-artifact/valid.json");
-    // A namespace written through the API declares what it likes.
+    // A pure API namespace declares what it likes.
     assert!(parse::<PolicyArtifact>(&policy).is_ok());
+    policy["fixed_grants"] = json!({"docs":[]});
+    assert!(
+        parse::<PolicyArtifact>(&policy).is_err(),
+        "connector grants"
+    );
+    policy["fixed_grants"] = json!({});
     policy["settings"]
         .as_object_mut()
         .unwrap()

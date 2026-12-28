@@ -241,7 +241,7 @@ pub(super) async fn refusal(
     markers: &RejectionFences,
     envelope: &PreparedEnvelope,
 ) -> Result<Option<&'static str>> {
-    if let Some(reason) = header_refusal(current_policy, markers, envelope) {
+    if let Some(reason) = header_refusal(config, current_policy, markers, envelope) {
         return Ok(Some(reason));
     }
     if let Some(reason) = body_refusal(config, head.content.is_some(), envelope)? {
@@ -268,25 +268,31 @@ pub(super) async fn refusal(
 
 /// What [`refusal`] judges first, without the body.
 fn header_refusal(
+    config: &Config,
     current_policy: &PolicyArtifact,
     markers: &RejectionFences,
     envelope: &impl Waiting,
 ) -> Option<&'static str> {
-    let write_api = current_policy.settings.namespace.write_api.is_some();
+    let namespace = &current_policy.settings.namespace;
+    let api = envelope.source_id() == fyrr_core::connector::API_SOURCE_ID;
     // A retired source's commits are fenced.
     if current_policy
         .retired_sources
         .contains_key(envelope.source_id())
     {
         Some(WriterError::SourceRetired.as_str())
-    } else if write_api != (envelope.source_id() == fyrr_core::connector::API_SOURCE_ID) {
-        // A namespace takes documents from its connectors or from the API,
-        // as it was created; the policy under the lease decides.
-        Some(if write_api {
-            "namespace_takes_api"
-        } else {
-            "namespace_takes_connectors"
-        })
+    } else if api && namespace.write_api.is_none() {
+        Some("namespace_takes_connectors")
+    } else if !api && !namespace.has_connector_columns() {
+        Some("namespace_takes_api")
+    } else if !api
+        && namespace.write_api.is_some()
+        && !config
+            .sources
+            .iter()
+            .any(|source| source.id == envelope.source_id())
+    {
+        Some(WriterError::SourceInvalid.as_str())
     } else if let Some(reason) = markers.refusal(envelope) {
         Some(reason)
     } else {
@@ -618,7 +624,7 @@ async fn waits<const FIRST: bool>(
         .iter()
         .filter(|e| e.kind() != SyncKind::Content || !blocked.contains(e.source_id()))
     {
-        if header_refusal(policy, &fences, envelope).is_some() || envelope.body?.is_some() {
+        if header_refusal(config, policy, &fences, envelope).is_some() || envelope.body?.is_some() {
             return Ok(false);
         }
     }
@@ -633,6 +639,38 @@ mod tests {
     use fyrr_core::envelope::leased_envelope_id;
     use fyrr_core::write_contract;
     use object_store::ObjectStoreExt;
+
+    #[test]
+    fn the_published_columns_decide_which_sources_can_commit() {
+        let config = fyrr_core::config::parse(
+            "[namespace]\nname='acme'\n[storage]\nuri='file:///unused'\n[namespace.write_api]\n\
+             [[sources]]\nid='docs'\ntype='test'\npermissions='sync'",
+        )
+        .unwrap()
+        .config;
+        let mut policy: PolicyArtifact = fyrr_core::parse_contract(include_bytes!(
+            "../../../../../fixtures/contracts/policy-artifact/valid.json"
+        ))
+        .unwrap();
+        let mut envelope = crate::commit::direct::tests::envelope(&config);
+        let fences = RejectionFences::new(&[]);
+        let check = |policy: &PolicyArtifact, envelope: &PreparedEnvelope| {
+            header_refusal(&config, policy, &fences, envelope)
+        };
+        policy.settings.namespace.write_api = None;
+        assert_eq!(
+            check(&policy, &envelope),
+            Some("namespace_takes_connectors")
+        );
+        policy.settings = config.namespace_settings();
+        assert_eq!(check(&policy, &envelope), None);
+        envelope.source_id = "docs".into();
+        assert_eq!(check(&policy, &envelope), None);
+        envelope.source_id = "other".into();
+        assert_eq!(check(&policy, &envelope), Some("source_invalid"));
+        policy.settings.namespace.attributes.clear();
+        assert_eq!(check(&policy, &envelope), Some("namespace_takes_api"));
+    }
 
     /// A stored `PermissionsPayload` with duplicate `root_id` entries is
     /// rejected with `envelope_invalid` during `commit_until_stopped` (writing

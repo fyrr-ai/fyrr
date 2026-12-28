@@ -123,7 +123,7 @@ async fn kind_config(
             .ok_or(WriterError::ConfigurationInvalid)?,
         None => loaded.config.clone(),
     };
-    if config.namespace.settings.write_api.is_some() {
+    if !config.namespace.settings.has_connector_columns() {
         return Err(WriterError::ApiNamespaceHasSources);
     }
     let source = config
