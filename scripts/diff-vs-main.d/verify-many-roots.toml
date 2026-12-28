@@ -7,6 +7,22 @@
 [fixture]
 documents = 2
 
+# Leave two root index segments. The first large page misses both, and
+# the next must find the records in the segment the first read added.
+[[step]]
+name = "add a second segment"
+files = { "sources/1.txt" = "fixture document changed" }
+run = ["writer", "sync", "allowed"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "commit the second segment"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+snapshot = false
+
 [[step]]
 name = "first read"
 input = { epoch = 1, content = [

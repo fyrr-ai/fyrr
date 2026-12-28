@@ -68,6 +68,71 @@ pub(super) fn verified_pages<'a>(
     })
 }
 
+/// A large IN list is compiled once per B-tree segment. Probe disjoint
+/// segments with Lance's batched lookup, leaving data pages to the scan.
+/// Verify the publication's unindexed rows independently as before.
+///
+/// An overlay can change a key after indexing. Leave its replay to the scanner.
+pub(super) async fn root_fragments(
+    dataset: &Dataset,
+    roots: &[String],
+) -> lance::Result<Option<Vec<lance::table::format::Fragment>>> {
+    use lance::index::scalar::{load_named_scalar_segments, open_scalar_index};
+    use lance_index::metrics::NoOpMetricsCollector;
+
+    let fragments = &dataset.manifest().fragments;
+    if roots.len() < PAGE_MIN_ROOTS || fragments.iter().any(|f| !f.overlays.is_empty()) {
+        return Ok(None);
+    }
+    let segments = load_named_scalar_segments(dataset, "root_id", "root_id_idx").await?;
+    let Some(field) = dataset.schema().field("root_id") else {
+        return Ok(None);
+    };
+    if segments.len() < 2 || segments.iter().any(|segment| segment.fields != [field.id]) {
+        return Ok(None);
+    }
+    let keys = std::sync::Arc::new(arrow_array::StringArray::from_iter_values(roots));
+    let mut probes = segments.iter().map(|segment| async {
+        let index = open_scalar_index(dataset, "root_id", segment, &NoOpMetricsCollector).await?;
+        if index.index_type() != lance_index::IndexType::BTree {
+            return Ok::<_, lance::Error>(false);
+        }
+        // Statistics are a hint only. Leave overlapping pages to the scan
+        // instead of reading them twice when they exceed the index cache.
+        let stats = index.statistics()?;
+        let (Some(min), Some(max)) = (stats["min"].as_str(), stats["max"].as_str()) else {
+            return Ok(false);
+        };
+        if roots.iter().any(|key| (min..=max).contains(&key.as_str())) {
+            return Ok(false);
+        }
+        let mut matches = index.lookup(keys.clone(), &NoOpMetricsCollector)?;
+        Ok(matches.try_next().await?.is_none())
+    });
+    // If even the first segment overlaps, leave the rest in the scanner's
+    // hands. Opening every directory twice can evict other indexes.
+    let Some(first) = probes.next() else {
+        return Ok(None);
+    };
+    if !first.await? {
+        return Ok(None);
+    }
+    let rest = futures::future::try_join_all(probes).await?;
+    let misses = 1 + rest.into_iter().take_while(|absent| *absent).count();
+    // Keep any fragment shared with the matching or an unchecked segment.
+    let (absent, possible) = segments.split_at(misses);
+    let mut covered = fyrr_storage::coverage(absent, "root_id_idx");
+    for id in fyrr_storage::coverage(possible, "root_id_idx") {
+        covered.remove(&id);
+    }
+    let remaining = fragments
+        .iter()
+        .filter(|f| !covered.contains(&crate::narrow_u32(f.id)))
+        .cloned()
+        .collect();
+    Ok(Some(remaining))
+}
+
 /// What a scan of [`verify_publication`] found of a root.
 #[derive(Default)]
 struct Found {
@@ -177,6 +242,9 @@ pub(crate) async fn verify_publication(
                 lance::Error::NotFound { .. } => WriterError::ChangedRowsInvalid,
                 _ => WriterError::StorageUnavailable,
             };
+            if let Some(fragments) = root_fragments(dataset, page).await.map_err(unread)? {
+                scan.with_fragments(fragments);
+            }
             let mut stream = in_steps(&mut scan)
                 .try_into_stream()
                 .await

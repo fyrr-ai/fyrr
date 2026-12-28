@@ -471,7 +471,7 @@ mod tests {
             .canonicalize()
             .unwrap()
             .join(format!("apply-joins-{}", std::process::id()));
-        let roots: Vec<_> = (0..32).map(|n| format!("root-{n}")).collect();
+        let roots: Vec<_> = (0..32).map(|n| format!("root-{n:02}")).collect();
         // Of the fragments, all, half or none are indexed, as in a later publication and
         // in the first.
         for indexed in [32, 16, 0] {
@@ -489,7 +489,7 @@ mod tests {
                 let mut written = Dataset::write(rows, directory.to_str().unwrap(), Some(params))
                     .await
                     .unwrap();
-                if n + 1 == indexed {
+                if n + 1 == indexed / 2 {
                     use lance_index::IndexType::{BTree, Bitmap};
                     for (column, index) in [("root_id", BTree), ("source_id", Bitmap)] {
                         let params = lance_index::scalar::ScalarIndexParams::default();
@@ -498,9 +498,44 @@ mod tests {
                             .await
                             .unwrap();
                     }
+                } else if n + 1 == indexed {
+                    written
+                        .optimize_indices(&lance_index::optimize::OptimizeOptions::append())
+                        .await
+                        .unwrap();
                 }
             }
             let dataset = Dataset::open(directory.to_str().unwrap()).await.unwrap();
+            // The B-tree can rule out both segments, never the unindexed tail.
+            let mut page: Vec<_> = (0..verify::PAGE_MIN_ROOTS)
+                .map(|n| format!("příliš '{n}'"))
+                .collect();
+            let scope = verify::root_fragments(&dataset, &page).await.unwrap();
+            if indexed == 0 {
+                assert!(scope.is_none());
+            } else {
+                let ids: Vec<_> = scope.unwrap().into_iter().map(|f| f.id).collect();
+                assert_eq!(ids, (indexed as u64..32).collect::<Vec<_>>());
+                // A missing key inside the first segment's range would require
+                // a data page. Leave that segment to the normal scan.
+                page[0] = format!("{}!", roots[0]);
+                let scope = verify::root_fragments(&dataset, &page).await.unwrap();
+                assert!(scope.is_none());
+                // A late match keeps its own segment and the tail. The scan
+                // need not repeat the lookup in the first segment.
+                page[0].clone_from(&roots[indexed - 1]);
+                let scope = verify::root_fragments(&dataset, &page).await.unwrap();
+                let ids: Vec<_> = scope.unwrap().into_iter().map(|f| f.id).collect();
+                assert_eq!(ids, ((indexed / 2) as u64..32).collect::<Vec<_>>());
+            }
+            // A marker in either segment or in the tail is still an existing root.
+            for at in [0, 15, 31] {
+                page[0].clone_from(&roots[at]);
+                let (found, _) = content_state(&dataset, "one", &page, &BTreeSet::new())
+                    .await
+                    .unwrap();
+                assert_eq!(found.keys().collect::<Vec<_>>(), [&roots[at]]);
+            }
             let mut step = dataset.scan();
             step.filter(&keys_filter("one", &roots)).unwrap();
             let in_step = if indexed > 0 { 4 } else { STEP_ROWS };
