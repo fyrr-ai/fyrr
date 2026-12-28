@@ -21,15 +21,14 @@ _MEDIA = re.compile(r"https://api\.media\.atlassian\.com/file/([\w-]+)")
 
 
 def _normalized(value):
-    return re.sub(
-        r"[\u00a0\u2000-\u200a\u202f\u205f\u3000]", " ", unicodedata.normalize("NFC", value)
-    ).casefold()
+    return re.sub(r"[^\S\n]+", " ", unicodedata.normalize("NFC", value)).casefold()
 
 
 def _attachment_link(node):
     attrs = node.get("attrs", {})
     return node.get("type") == "link" and any(
-        isinstance(url, str) and _LINK.search(unquote(url).casefold())
+        isinstance(url, str)
+        and (_MEDIA.match(target := unquote(url).casefold()) or _LINK.search(target))
         for url in (attrs.get("href"), attrs.get("url"))
     )
 
@@ -74,7 +73,8 @@ def _references(values, origins=()):
                 elif attrs.get("id"):
                     key = str(attrs["id"])
                     (ids if key.isdecimal() else media).add(key)
-                stack.extend([attrs.get("alt"), attrs.get("fileName"), attrs.get("filename")])
+                if not origins or not (attrs.get("attachmentId") or attrs.get("id")):
+                    stack.extend([attrs.get("alt"), attrs.get("fileName"), attrs.get("filename")])
             for key in ("href", "url"):
                 if isinstance(url := attrs.get(key), str):
                     targets.append(url)

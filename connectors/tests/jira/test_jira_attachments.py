@@ -156,6 +156,10 @@ def test_jira_files_only_in_restricted_comments(jira, jira_index):
         ("příloha.txt", unicodedata.normalize("NFD", "PŘÍLOHA.txt")),
         (unicodedata.normalize("NFD", "příloha.txt"), "PŘÍLOHA.txt"),
         ("my plan.txt", "my\u00a0plan.txt"),
+        ("my plan.txt", "my  plan.txt"),
+        ("my  plan.txt", "my plan.txt"),
+        ("my plan.txt", "my \u00a0plan.txt"),
+        ("my plan.txt", "my\tplan.txt"),
         ("plan.txt", "№plan.txt"),
         ("secret.txt", "_secret.txt_"),
         ("secret.txt", "-secret.txt-"),
@@ -224,11 +228,15 @@ def test_jira_restricted_file_references(jira, jira_index, name, reference):
         ("最新 報告.txt", "報告.txt", "adjacent", "添付最新 報告.txt"),
         ("report.txt Q3.txt", "report.txt", "adjacent", "report.txt Q3.txtを参照"),
         ("Q3 report.txt", "report.txt", "comment", "See Q3\u00a0report.txt"),
+        ("Q3 report.txt", "report.txt", "comment", "See Q3  report.txt"),
+        ("Q3 report.txt", "report.txt", "comment", "See Q3 \u00a0report.txt"),
         ("Q3 report.txt", "report.txt", "link", "Q3\u00a0report.txt"),
         ("Výkaz report.txt", "report.txt", "comment", "See Vy\u0301kaz report.txt"),
         ("Výkaz report.txt", "report.txt", "link", "Vy\u0301kaz report.txt"),
         ("Q3 report.txt", "report.txt", "link", "report.txt"),
         ("Q3 report.txt", "report.txt", "node", "report.txt"),
+        ("Q3 report.txt", "report.txt", "media-link", "report.txt"),
+        ("Q3 report.txt", "report.txt", "media", "report.txt"),
     ],
 )
 def test_jira_distinguishes_similar_attachment_names(
@@ -237,8 +245,9 @@ def test_jira_distinguishes_similar_attachment_names(
     jira_index.mode = "sync"
     jira_index.scope["include_attachments"] = True
     fields = jira.issue(101)["fields"]
-    jira.attachment(101, 17, visible, "shared")
-    jira.attachment(101, 18, hidden, "private")
+    media = "11111111-1111-4111-8111-111111111117"
+    jira.attachment(101, 17, visible, "shared", mediaId=media)
+    jira.attachment(101, 18, hidden, "private", mediaId="other")
     private = f"{hidden} /rest/api/3/attachment/content/18"
     if public and public != "adjacent":
         private += " " + visible
@@ -246,13 +255,18 @@ def test_jira_distinguishes_similar_attachment_names(
         fields["description"] = adf(visible)
     elif public:
         body = jira.comment(101, 201, label or visible)["body"]
-        if public in ("link", "node"):
-            link = {"type": "link", "attrs": {"href": "/rest/api/3/attachment/content/17"}}
+        if public in ("link", "node", "media-link"):
+            href = "/rest/api/3/attachment/content/17"
+            if public == "media-link":
+                href = f"https://api.media.atlassian.com/file/{media}/binary"
+            link = {"type": "link", "attrs": {"href": href}}
             children = body["content"][0]["content"]
-            if public == "link":
-                children[0]["marks"] = [link]
-            else:
+            if public == "node":
                 body["content"][0]["content"] = [dict(link, content=children)]
+            else:
+                children[0]["marks"] = [link]
+        elif public == "media":
+            body["content"] = [{"type": "media", "attrs": {"id": media, "alt": label}}]
         elif public == "card":
             url = jira.site + "/secure/attachment/17/" + visible
             body["content"] = [{"type": "inlineCard", "attrs": {"url": url}}]
