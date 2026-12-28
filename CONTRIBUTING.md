@@ -243,8 +243,11 @@ indexed content stays the same. Add `--only <provider>` to repeat one check.
 
 Run `connectors/.venv/bin/python scripts/live-connectors --isolated` as an
 unprivileged Linux user with Docker and OpenSSL. This step uses no hosted
-credentials. It creates private data, revokes access, runs only a permissions
-sync and commit, then verifies that restoring access returns the document.
+credentials. For synced readers it creates private data, revokes access, runs
+only a permissions sync and commit, then verifies that restoring access
+returns the document. For fixed readers, `--isolated gitea-forgejo` checks
+that a reader finds both an issue comment and a Markdown file in a private
+repository and an outsider finds neither.
 The PostgreSQL test uses TLS and row-level security. Nextcloud changes
 a folder share and Samba changes folder permissions. The S3 test needs
 `curl` with SigV4 support and uses the repository's RustFS fixture. It
