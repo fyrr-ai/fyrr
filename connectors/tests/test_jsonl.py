@@ -1,6 +1,10 @@
 """One complete export per source, including failures after a batch boundary."""
 
+import runpy
 from dataclasses import asdict, replace
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -23,6 +27,58 @@ def source(path, published):
             lambda: next(pages, []),
         ),
     )
+
+
+def test_onyx_export(tmp_path, monkeypatch):
+    script = Path(__file__).parents[2] / "examples/move-from-onyx/export.py"
+    export = runpy.run_path(str(script))
+    snapshot = export["snapshot"]
+    link = "https://tests.example.com/cases/view/42"
+    text = SimpleNamespace(type="text", link=link, materialize_text=lambda: "Příliš 🦊")
+    picture = SimpleNamespace(type="image")
+
+    def case(key, *sections):
+        return SimpleNamespace(
+            id=key,
+            title="Platby",
+            doc_updated_at=datetime(2024, 1, 1, tzinfo=UTC),
+            sections=sections,
+            external_access=None,
+            from_ingestion_api=False,
+        )
+
+    cases = [case("1", picture, text), case("2", text), case("3", picture)]
+    counts = export["Counts"]()
+    # Only the last newline takes the two UTF-8 lines over the limit.
+    line = export["encode"](cases[1], counts)
+    assert line.endswith(b"\n")
+    monkeypatch.setitem(snapshot.__globals__, "MAX_BYTES", 2 * len(line) - 1)
+    directory = tmp_path / "Nové případy"
+    snapshot(directory, "private-42", cases, counts)
+    assert counts == export["Counts"](written=2, pictures=2, empty=1, parts=2)
+    for part in (1, 2):
+        path = directory / f"private-42-{part}.jsonl"
+        result = testkit.run_sync(
+            "jsonl",
+            "content",
+            source_id=f"cases-{part}",
+            readers=["grp:finance"],
+            scope={"path": str(path)},
+        )
+        (row,) = result.documents[0]["body"]["changes"]
+        assert row["root_id"] == str(part)
+        assert row["readers"] == ["grp:finance"]
+        assert row["sections"][0]["text"] == "Platby\n\nPříliš 🦊"
+        assert row["metadata"]["source_uri"] == link
+        assert row["metadata"]["updated_at"] == "2024-01-01T00:00:00Z"
+
+    failed = tmp_path / "failed"
+    counts = export["Counts"]()
+    with pytest.raises(export["Refused"]):
+        snapshot(failed, "private-42", [*cases, None, cases[0]], counts)
+    assert counts.failed == 2
+    assert not failed.exists()
+    assert path.read_bytes() == line
 
 
 def test_export(tmp_path):
