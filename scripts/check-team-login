@@ -12,7 +12,19 @@ if [[ $mode == ldap ]]; then
 else
   prepare_login localhost
 fi
+check_writer_env() {
+  # Compare names only. The writer needs just three variables from .env.
+  cut -d= -f1 .env | docker compose exec -T writer python3 -c '
+import os
+import sys
+
+allowed = {"FYRR_IDENTITY_KEY", "FYRR_ENCRYPTION_KEY", "FYRR_DIRECTORY_CLIENT_SECRET"}
+if (set(sys.stdin.read().splitlines()) - allowed) & os.environ.keys():
+    sys.exit("Unexpected .env variable in writer")
+'
+}
 docker compose up --wait
+check_writer_env
 docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt ./root.crt
 
 umask 077
@@ -86,8 +98,41 @@ until [[ $(query "$grace") == 200 ]]; do
   (( SECONDS < 120 ))
   sleep 1
 done
-check_documents "$grace" "$(jq -c '. + ["payroll/salaries.md"]' <<< "$handbook")"
+finance=$(jq -c '. + ["payroll/salaries.md"]' <<< "$handbook")
+check_documents "$grace" "$finance"
 (( SECONDS < 120 ))
+
+# Enable API keys on the reader and give only the handbook to a nightly job.
+nightly="fyrr_key_$(openssl rand -hex 32)"
+echo "NIGHTLY_KEY=$nightly" > .env.keys
+cat >> fyrr.toml <<'TOML'
+
+# BEGIN nightly
+[[identity.api_keys]]
+name = "nightly"
+key = { env = "NIGHTLY_KEY" }
+readers = ["grp:keycloak:19249955-246b-4acd-9747-9cdf802dfb3c"]
+# END nightly
+TOML
+docker compose up --wait --force-recreate --no-deps writer reader
+check_writer_env
+SECONDS=0
+until check_documents "$nightly" "$handbook" >/dev/null; do
+  (( SECONDS < 60 )) || { echo "Nightly search failed (HTTP $(query "$nightly"))" >&2; exit 1; }
+  sleep 1
+done
+check_documents "$grace" "$finance"
+
+# Keep the reader running so only publishing an empty set can revoke the key.
+sed -i '/^# BEGIN nightly$/,/^# END nightly$/d' fyrr.toml
+sed -i '/^NIGHTLY_KEY=/d' .env.keys
+docker compose up --wait --force-recreate --no-deps writer
+SECONDS=0
+until [[ $(query "$nightly") == 401 ]]; do
+  (( SECONDS < 15 ))
+  sleep 1
+done
+check_documents "$grace" "$finance"
 
 if [[ $mode == ldap ]]; then
   check_ldap "$ada" "$grace" "$handbook"

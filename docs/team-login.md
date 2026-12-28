@@ -156,6 +156,49 @@ without it.
 This changes discovery for the whole realm. When Keycloak advertises
 `offline_access`, Claude Code, Codex and OpenCode request it and get `invalid_scope`.
 
+## Add a key for a script
+
+A nightly job can search alongside people who sign in. Its API key has
+only the rights in its own `readers`. It inherits no person's group
+memberships. This example grants access to the sample handbook only.
+For other sources, copy the appropriate group ID from their `readers`.
+
+Keep API keys in a private `.env.keys` file and back it up with `.env`.
+The writer reads every variable in `.env.keys`, so keep Keycloak and
+provider credentials in `.env`. Run this once in the server directory.
+
+```bash
+(umask 077; echo "NIGHTLY_KEY=fyrr_key_$(openssl rand -hex 32)" >> .env.keys)
+cat >> fyrr.toml <<'TOML'
+
+# BEGIN nightly
+[[identity.api_keys]]
+name = "nightly"
+key = { env = "NIGHTLY_KEY" }
+readers = ["grp:keycloak:19249955-246b-4acd-9747-9cdf802dfb3c"]
+# END nightly
+TOML
+docker compose up --wait --force-recreate --no-deps writer reader
+```
+
+Recreate the reader for the first key so it starts checking published
+keys. For later additions, recreate just the writer. It publishes the
+complete key list at startup and the grants at its next commit. Give the
+job only `NIGHTLY_KEY` through a secret manager and use it as a
+[bearer token](http-users.md#api-keys).
+
+To revoke the key, remove both entries and recreate just the writer,
+even for the last key. The reader should return `401` for the old key
+within two five-second checks after successful publication. If publication
+fails, the old key can still work. See [revocation](security.md#api-keys).
+
+```bash
+sed -i '/^# BEGIN nightly$/,/^# END nightly$/d' fyrr.toml
+sed -i '/^NIGHTLY_KEY=/d' .env.keys
+docker compose up --wait --force-recreate --no-deps writer
+docker compose logs writer
+```
+
 ## Try Claude Code first
 
 With a v0.3.0 reader, send colleagues the [setup page](connect.md#the-team-setup-page)
