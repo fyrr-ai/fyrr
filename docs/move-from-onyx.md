@@ -14,25 +14,26 @@ and only Grace should find payroll.
 
 ## 2. Bring your documents and compare the results
 
-Start with one small source. **JSON Lines carries no access rights.** Give a
-private source its own file and group of readers. If Onyx copies each person's
-rights from the source, skip the export and go straight to step 3.
+Start with one small source. **JSON Lines carries no access rights.** If
+Onyx inherits each person's rights from the source, do not export it. Go
+straight to step 3. Otherwise, use a separate file for each group of readers
+and check that everyone in the group may read every document in the file.
 
 We tried an export with **Onyx 6.0.1**. A script inside the Onyx container
 ran the connector with its saved credentials and wrote one JSON Lines file.
 The trial covered two test cases from a simulated TestRail server. Search
-found both with their titles, links and dates. The script uses internal
-Onyx functions that can change between versions.
+found both with their titles, links and dates. The trial script used internal
+Onyx functions that can change between versions. It is not included here.
 
-Without `examples/move-from-onyx/export.py`, prepare a [JSON Lines
-file](connectors/jsonl.md) from your source's own export. Write one line
-per document with a stable `id` and its `text`. Keep `url`, `title` and
-`updated_at` when you have them. Try a test case that only the finance
-group may read on the sample server.
+Prepare a [JSON Lines file](connectors/jsonl.md) from your source's own
+export. Write one line per document with a stable `id` and its `text`.
+Keep `url`, `title` and `updated_at` when you have them. Try a test case
+that only the finance group may read on the sample server.
 
 1. Put `cases.jsonl` in an `exports` directory beside `compose.yaml`. Add
-   `- ./exports:/exports:ro` to the writer's `volumes` and give the writer
-   [read access](team-server.md#start-on-one-linux-host).
+   `- ./exports:/exports:ro` to the writer's `volumes`. The writer's
+   [mapped UID](team-server.md#start-on-one-linux-host) needs execute
+   permission to traverse `exports` and read permission on `exports/cases.jsonl`.
 2. Add this to `fyrr.toml` and run `docker compose up --wait --force-recreate`.
    The writer syncs the file and commits it.
 
@@ -58,7 +59,8 @@ group may read on the sample server.
 
    Run [check-questions](../examples/team-server/check-questions) against
    fyrr. Expect Grace to find the link in the first five hits and Ada to
-   get `hidden` for the same document. Compare both results with Onyx.
+   get `hidden` for the same document. If Grace gets `missing` at startup,
+   retry after the writer's first commit. Compare both results with Onyx.
 
 ## 3. Replace one source at a time
 
@@ -81,9 +83,15 @@ and repeat the questions. Removing its configuration alone leaves the old
 copy searchable.
 
 Of the [61 sources in Onyx 6.0.1](https://github.com/onyx-dot-app/onyx/blob/v6.0.1/backend/onyx/connectors/registry.py),
-43 have a matching fyrr connector. The other 18 have no dedicated connector.
-Use `jsonl` with `fixed` readers for those snapshots. To pick up changes and deletions,
-[replace the complete file](connectors/jsonl.md#write-the-export).
+43 have a matching connector in **fyrr v0.3.0**. The other 18 have no
+dedicated connector.
+
+**Never export a source with inherited rights.** If no fyrr connector can
+preserve those rights, leave the source in Onyx. This includes Canvas,
+DealCloud and Egnyte with permission sync enabled. Use a `jsonl` snapshot
+only when every reader may read every document in it. Check this again
+before you [replace the file](connectors/jsonl.md#write-the-export) to
+pick up changes and deletions.
 
 | Onyx source | fyrr `type` | Rights with `sync` | What changes |
 | --- | --- | --- | --- |
@@ -95,18 +103,18 @@ Use `jsonl` with `fixed` readers for those snapshots. To pick up changes and del
 | BookStack | [`bookstack`](connectors/bookstack.md) | Profiles | Select books. Only published pages come along. |
 | Box | [`box`](connectors/box.md) | Profiles | Choose a folder or tree. Turn on PDF and Office files separately. |
 | Braintrust | `jsonl` | Fixed only | Export prompts, datasets and experiments. |
-| Canvas | `jsonl` | Fixed only | Export course pages, assignments and announcements. |
+| Canvas | `jsonl` | Fixed only | Keep course content in Onyx if it syncs Canvas permissions. |
 | ClickUp | [`clickup`](connectors/clickup.md) | Profiles | Tasks and subtasks in one List, without comments. |
 | Cloudflare R2 | [`s3`](connectors/s3.md#compatible-services) | Profiles | Use the R2 endpoint and region `auto`. |
 | Coda | [`coda`](connectors/coda.md) | Profiles | Visible pages of one document. Tables stay out. |
 | Confluence | [`confluence`](connectors/confluence.md) or [`confluence-dc`](connectors/confluence-dc.md) | Listed accounts on Cloud, profiles on Data Center | Cloud can include footer comments and attachments. Data Center reads pages in one space. |
-| DealCloud | `jsonl` | Fixed only | Export entries such as deals and companies. |
+| DealCloud | `jsonl` | Fixed only | Keep entries in Onyx if it syncs DealCloud permissions. |
 | Discord | [`discord`](connectors/discord.md) | Listed accounts | One text channel with inline replies, without threads. |
 | Discourse | [`discourse`](connectors/discourse.md) | Public | List the public topics to read. |
 | Document360 | `jsonl` | Fixed only | Export HTML articles from the workspace. |
 | Dropbox | [`dropbox`](connectors/dropbox.md) | Profiles | Choose a folder or tree. Files that need conversion in Dropbox stay out. |
 | Drupal Wiki | `jsonl` | Fixed only | Export wiki pages. |
-| Egnyte | `jsonl` | Fixed only | Export the text of files. |
+| Egnyte | `jsonl` | Fixed only | Keep files in Onyx if it syncs Egnyte folder permissions. |
 | File | [`local-files`](connectors/local-files.md) | Listed local accounts | Mount the original directories on the writer. |
 | Fireflies | `jsonl` | Fixed only | Export meeting transcripts. |
 | Freshdesk | `jsonl` | Fixed only | Export ticket descriptions. |
@@ -144,7 +152,7 @@ Use `jsonl` with `fixed` readers for those snapshots. To pick up changes and del
 | Web | [`web`](connectors/web.md) | Public | Without a sitemap, list the pages in `paths`. fyrr never follows links. |
 | Wikipedia | [`mediawiki`](connectors/mediawiki.md) | Public | List pages in one language per source. |
 | XenForo | `jsonl` | Fixed only | Export forum threads. |
-| YouTrack | [`youtrack`](connectors/youtrack.md) | Profiles | One project. Restricted issues and comments stay out. |
+| YouTrack | [`youtrack`](connectors/youtrack.md) | Profiles | One project. fyrr skips restricted issues and all comments. |
 | Zendesk | [`zendesk`](connectors/zendesk.md) | Public articles, profiles for tickets | Use separate sources for Help Center articles and tickets with public replies. |
 | Zoom | [`zoom`](connectors/zoom.md) | Profiles | Cloud recording transcripts for one host within one month. |
 | Zulip | [`zulip`](connectors/zulip.md) | Imported | One channel per source. Subscribe the bot to it. |
@@ -155,6 +163,8 @@ fyrr has no chat and will not get one. People can [connect the assistant
 they already use](connect.md), such as Claude Code or Cursor, or your company
 can run [Open WebUI](team-chat.md) for browser chat.
 Onyx itself can also ask fyrr if you [add fyrr as an MCP server](https://docs.onyx.app/admins/plugins/mcp).
+Everyone using the same API key over MCP has the same access. For individual rights,
+have each person [sign in separately](connect.md#a-reader-over-http).
 
 ## 5. What stays behind
 
