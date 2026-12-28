@@ -236,7 +236,7 @@ impl From<WireError> for Failure {
 }
 
 /// Keep only a listed connector code and, for JSON Lines, a bounded line number.
-fn provider_failure(code: Option<String>, cause: ProviderReason) -> Failure {
+pub(super) fn provider_failure(code: Option<String>, cause: ProviderReason) -> Failure {
     if let Some(line @ 1..=100_001) = code
         .as_deref()
         .and_then(|code| code.strip_prefix("jsonl_invalid_line_"))

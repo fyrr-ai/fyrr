@@ -1,6 +1,6 @@
 //! Source preparation under the cursor lease.
 use super::driver::{ErrMap, Request, RowPolicy, drive_provider};
-use super::host::Host;
+use super::host::{Host, provider_failure};
 use super::*;
 use crate::batch::KindStats;
 use crate::embedding::WriterEmbedding;
@@ -772,10 +772,11 @@ impl Preparation<'_> {
         if self.kind == SyncKind::Permissions {
             if !checker.covers_all_parts() {
                 if whole {
-                    return Err(WriterError::ProviderFailureCause(
-                        Some("transient_failure"),
+                    let failure = provider_failure(
+                        Some("transient_failure".into()),
                         crate::ProviderReason::Other,
-                    ));
+                    );
+                    return Err(ErrMap::NON_CONTENT.of(failure));
                 }
                 if let Some(last) = pending_read {
                     self.retain_pending(

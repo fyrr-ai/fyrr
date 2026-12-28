@@ -21,7 +21,7 @@ pub(super) struct ErrMap<E> {
 }
 
 impl<E: Copy> ErrMap<E> {
-    fn of(&self, failure: Failure) -> E {
+    pub(super) fn of(&self, failure: Failure) -> E {
         match failure {
             Failure::Provider(code, reason) => (self.provider)(code, reason),
             Failure::Tuple => self.tuple,
