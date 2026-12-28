@@ -89,16 +89,16 @@ Missing one? [Write it in Python](docs/connectors/authoring.md).
 
 ![Logos of 23 apps, among them Slack, Gmail, Notion, Confluence, Jira, GitHub, Salesforce and PostgreSQL, and 34 more.](docs/assets/connectors.png)
 
-In fyrr 0.2.1, 30 are tested [daily](.github/workflows/live-connectors.yml) against the real app,
-6 more only for reading, 21 against simulated APIs. [Add a source](docs/connectors/README.md#add-a-source).
+In fyrr 0.2.1, 31 are tested [daily](.github/workflows/live-connectors.yml) against the real app,
+5 more only for reading, 21 against simulated APIs. [Add a source](docs/connectors/README.md#add-a-source).
 
 <details>
 <summary>All 57 and how each one is tested</summary>
 
 | Tested | Sources |
 | --- | --- |
-| Daily on the real service, including withdrawn access (30) | Box, Local files, Nextcloud, SMB, BookStack, Coda, Confluence Cloud, Confluence Data Center, MediaWiki and Wikipedia, Notion, Outline, Asana, Bitbucket Cloud, ClickUp, GitHub, GitLab, Jira Cloud, Jira Data Center, Linear, monday.com, Trello, YouTrack, IMAP, Zulip, HubSpot, Salesforce, PostgreSQL, Discourse, RSS and Atom, Web |
-| Daily reads from a real service or compatible server only (6) | S3 (compatible server), GitBook, Discord, ServiceNow, Zendesk (public articles only), Airtable |
+| Daily on the real service, including withdrawn access (31) | Box, Local files, Nextcloud, SMB, BookStack, Coda, Confluence Cloud, Confluence Data Center, MediaWiki and Wikipedia, Notion, Outline, Asana, Bitbucket Cloud, ClickUp, GitHub, GitLab, Jira Cloud, Jira Data Center, Linear, monday.com, Trello, YouTrack, Discord, IMAP, Zulip, HubSpot, Salesforce, PostgreSQL, Discourse, RSS and Atom, Web |
+| Daily reads from a real service or compatible server only (5) | S3 (compatible server), GitBook, ServiceNow, Zendesk (public articles only), Airtable |
 | Tested only against an imitation (21) | Azure Blob Storage, Dropbox, Google Cloud Storage, Google Drive, OneDrive, SharePoint, Guru, Miro, OneNote, Azure DevOps, Gmail, Google Calendar, Google Chat, Microsoft Teams, Outlook, Outlook Calendar, Slack, Zoom, Dynamics 365, Intercom, Snowflake |
 
 </details>

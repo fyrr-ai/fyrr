@@ -40,7 +40,6 @@ PUBLIC = {
 # Map SDK secret fields to the dedicated test account credentials.
 FIELDS = {
     "airtable": "token",
-    "discord": "bot_token",
     "gitbook": "access_token",
     "servicenow": "access_token",
     "youtrack": "token",
@@ -60,6 +59,7 @@ SYNCED = {
         "reader_client_id",
         "reader_client_secret",
     ),
+    "discord": ("token",),
     "github": ("private_key",),
     "hubspot": ("service_key", "client_id", "client_secret", "refresh_token"),
     "jira": ("sync_client_id", "sync_client_secret"),

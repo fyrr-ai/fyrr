@@ -166,9 +166,7 @@ Keep the scopes secret on one line so secret masking does not suppress JSON
 job outputs that share a single line of punctuation with the secret.
 
 The CLI builds a temporary index and searches as both an allowed and an
-excluded reader. Fixed grants exercise local filtering. Discord also removes
-and restores the account in the disposable source's reader list. This does not
-change remote membership.
+excluded reader. Fixed grants exercise local filtering.
 
 Connectors listed in `SYNCED` have a module in `scripts/live_accounts`. It
 removes one reader's access at the provider and restores it on exit. The
@@ -207,6 +205,10 @@ indexed content stays the same. Add `--only <provider>` to repeat one check.
   `read:attachment:confluence`, set `scope.include_attachments` to `true` and
   attach a PDF containing the query to the page named by `expected.root_id`.
   Use the same word in the comment and PDF when testing both.
+- **Discord** deletes and sets the permission overwrite of a second member on a
+  private channel. That member has no roles and does not own the server. A bot
+  cannot read as a member, so the check compares the roles and overwrites from
+  which Discord derives access. The bot needs Manage Permissions in the channel.
 - **GitHub** removes and adds a second person as a collaborator on a private
   repository. Use a separate organization whose base permission is
   `No permission`, and let that person join it once. Install a private app with
@@ -337,8 +339,7 @@ The workflow summary lists every connector from the package entry points.
 The count requires a successful CLI search, outsider denial, revocation
 and restoration against an isolated service or a managed test account.
 Fixed-reader checks with permanent or automatically renewed credentials
-are reported separately. Other probes remain provisional. Changing a
-reader list in the test index does not prove upstream revocation.
+are reported separately. Other probes remain provisional.
 Only connector names and result codes pass from the tests to the report.
 A retry that fails during setup reports missing results for that group.
 The CLI artifact expires after one day. After expiry, rerun all jobs to
