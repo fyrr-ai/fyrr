@@ -192,6 +192,47 @@ def test_jira_restricted_file_references(jira, jira_index, name, reference):
     assert jira_index.sync()[root]["op"] == "delete"
 
 
+@pytest.mark.parametrize(
+    ("visible", "hidden", "public"),
+    [
+        ("výkaz%20leden.txt", "výkaz leden.txt", "link"),
+        ("výkaz%20leden.txt", "výkaz leden.txt", "card"),
+        ("výkaz%20leden.txt", "výkaz leden.txt", "description"),
+        ("výkaz%20leden.txt", "výkaz leden.txt", "comment"),
+        ("plan.txt", "myplan.txt", None),
+        ("a.txt", "data.txt", None),
+        ("report.pdf.md", "final-report.pdf.md", None),
+        ("plan.txt", "plan.txt.md", None),
+    ],
+)
+def test_jira_distinguishes_similar_attachment_names(jira, jira_index, visible, hidden, public):
+    jira_index.mode = "sync"
+    jira_index.scope["include_attachments"] = True
+    fields = jira.issue(101)["fields"]
+    jira.attachment(101, 17, visible, "shared")
+    jira.attachment(101, 18, hidden, "private")
+    private = f"{hidden} /rest/api/3/attachment/content/18"
+    if public in ("description", "comment", "card"):
+        private += " " + visible
+    if public == "description":
+        fields["description"] = adf(visible)
+    elif public:
+        body = jira.comment(101, 201, visible)["body"]
+        if public == "link":
+            body["content"][0]["content"][0]["marks"] = [
+                {"type": "link", "attrs": {"href": "/rest/api/3/attachment/content/17"}}
+            ]
+        elif public == "card":
+            url = jira.site + "/secure/attachment/17/" + visible
+            body["content"] = [{"type": "inlineCard", "attrs": {"url": url}}]
+    jira.comment(101, 202, private, visibility={"type": "group", "identifier": "g1"})
+    jira_index.sync()
+    expected = {f"jira:{jira.cloud}:issue:101", f"jira:{jira.cloud}:attachment:101:17"}
+    assert downloads(jira) == ["/attachment/content/17"]
+    assert jira_index.published.keys() == jira_index.listing() == expected
+    assert {d.root_id for b in jira_index.run("permissions") for d in b.documents} == expected
+
+
 def test_jira_skips_replace_indexed_files(jira, jira_index):
     jira_index.scope["include_attachments"] = True
     fields = jira.issue(101)["fields"]

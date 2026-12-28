@@ -17,6 +17,7 @@ from .feeds import stamp
 _LINK = re.compile(
     r"/(?:secure/attachment|attachment(?:/(?:content|thumbnail))?)/(\d+)(?!\d)|[?&]attachmentid=(\d+)"
 )
+_MEDIA = re.compile(r"https://api\.media\.atlassian\.com/file/([\w-]+)")
 
 
 def _strings(data):
@@ -37,6 +38,7 @@ def _references(values, origins=()):
     ids: set[str] = set()
     media: set[str] = set()
     text = []
+    targets: list[str] = []
     stack = list(values)
     while stack:
         node = stack.pop()
@@ -51,7 +53,9 @@ def _references(values, origins=()):
                     key = str(attrs["id"])
                     (ids if key.isdecimal() else media).add(key)
                 stack.extend([attrs.get("alt"), attrs.get("fileName"), attrs.get("filename")])
-            stack.extend([attrs.get("href"), attrs.get("url")])
+            for key in ("href", "url"):
+                if isinstance(url := attrs.get(key), str):
+                    targets.append(url)
             if not origins:
                 stack.append(attrs.get("title"))
                 if "data" in attrs:
@@ -62,18 +66,33 @@ def _references(values, origins=()):
                 text.append("".join(c.get("text", "\n") for c in children))
             stack.extend(children)
             stack.extend(node.get("marks", []))
-    raw = "\n".join(text)
-    body = unquote(raw)
-    if not origins:
+    if origins:
+
+        def public_target(url):
+            if match := _MEDIA.match(url):
+                media.add(match[1])
+                return "\n"
+            if url.startswith(("https://", "http://", "//")) and not url.startswith(origins):
+                return "\n"
+            # A Jira URL identifies one file, even if its path also contains a filename.
+            if match := _LINK.search(url):
+                ids.add(match[1] or match[2])
+                return "\n"
+            return url
+
+        # Preserve literal percent signs in display text. Decode only ADF link targets.
+        body = re.sub(
+            r"https?://\S+|/\S+", lambda m: public_target(m[0]), "\n".join(text).casefold()
+        )
+        body += "\n" + "\n".join(public_target(unquote(url).casefold()) for url in targets)
+    else:
         # A restricted mention may be a literal filename or a URL-encoded one.
+        raw = "\n".join([*text, *targets])
+        body = unquote(raw)
         if raw != body:
             body = raw + "\n" + body
-        body = unicodedata.normalize("NFKC", body)
-    body = body.casefold()
-    media.update(re.findall(r"https://api\.media\.atlassian\.com/file/([\w-]+)", body))
-    if origins:
-        # A link to the same numeric ID on another site proves nothing.
-        body = re.sub(r"https?://[^\s]+", lambda m: m[0] if m[0].startswith(origins) else "", body)
+        body = unicodedata.normalize("NFKC", body).casefold()
+        media.update(_MEDIA.findall(body))
     ids.update(a or b for a, b in _LINK.findall(body))
     return ids, media, body
 
@@ -98,9 +117,15 @@ def _hidden(connector, fields, comments, rows):
         pattern = rf"(?<![\w.-]){re.escape(name)}(?![\w-]|\.\w)"
         content = unquote(row.get("content", "")).casefold()
         url_pattern = re.escape(content) + r"(?![\w-])"
-        # A restricted filename need not have word boundaries in the surrounding language.
+        # Keep adjacent CJK text and underscores as delimiters, but distinguish
+        # separate files such as plan.txt and final-plan.txt.
         private_name = unicodedata.normalize("NFKC", row["filename"]).casefold()
-        if private_name in secret or (content and re.search(url_pattern, secret)):
+        private_pattern = re.escape(private_name)
+        if re.match("[a-z0-9]", private_name):
+            private_pattern = r"(?<![a-z0-9.-])" + private_pattern
+        if re.search("[a-z0-9]$", private_name):
+            private_pattern += r"(?![a-z0-9-]|\.[a-z0-9])"
+        if re.search(private_pattern, secret) or (content and re.search(url_pattern, secret)):
             hidden.add(identity)
         # An ambiguous public filename cannot release either copy.
         if (names[name] == 1 and re.search(pattern, visible)) or (
