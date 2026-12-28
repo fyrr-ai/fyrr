@@ -31,7 +31,7 @@ class FakeSlack:
         self.clock = 1767225600_000000
         self.channels, self.messages, self.users, self.members = {}, {}, {}, {}
         self.requests, self.sleeps, self.hooks, self.faults = [], [], [], []
-        self.files, self.data = {}, {}
+        self.files, self.data, self.download_headers = {}, {}, {}
         self.page_size = 2
         self.user("U001")
         self.channel("C001", "platform")
@@ -177,6 +177,8 @@ class FakeSlack:
                 status, body, headers = fault[3], {"ok": False, "error": fault[1]}, fault[4]
             else:
                 status, body, headers = 200, self._answer(method, params), {}
+            if method.startswith("/download/") and not fault:
+                headers = self.download_headers
             body = copy.deepcopy(body)
             hook = next((item for item in self.hooks if item[0](method, params)), None)
             if hook:

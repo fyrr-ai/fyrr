@@ -15,18 +15,29 @@ from .render import date
 from .windows import Message
 
 
+class _SizeMismatch(Exception):
+    """The download no longer matches the listed version."""
+
+
 @_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
 def _download(client, url, size, html, *, _retry):
     def read(response):
-        error = ValueError("slack_response_invalid")
-        data = body(response, _retry, size, error)
+        try:
+            data = body(response, _retry, size, _SizeMismatch())
+        except _SizeMismatch:
+            return None
         if isinstance(data, bytes):
-            # A login page is not a successful download, even for an HTML upload.
-            kind = response.headers.get("Content-Type", "").lower()
+            # Login pages can arrive with status 200. Markup examples inside a file are fine.
+            kind = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
             disposition = response.headers.get("Content-Disposition", "").partition(";")[0]
-            web_page = "html" in kind or re.search(rb"<(?:!doctype html|html|form)\b", data, re.I)
-            if web_page and not (html and disposition.strip().lower() == "attachment"):
-                raise error
+            attached = disposition.strip().lower() == "attachment"
+            if kind in ("text/html", "application/xhtml+xml"):
+                if not (attached and html):
+                    raise ValueError("slack_response_invalid")
+            elif not attached and re.match(
+                rb"(?:\xef\xbb\xbf)?\s*<(?:!doctype\s+html|html|form)\b", data, re.I
+            ):
+                raise ValueError("slack_response_invalid")
         return data
 
     with _http.response(client.session, "GET", url, client.token, auth=lambda r: r) as response:
@@ -83,7 +94,7 @@ def files(source, channel, messages=None):
     client, identity = source.client, source.identity
     for row in client.files(channel.id):
         key, url = row["id"], row.get("url_private_download")
-        if row.get("mode") != "hosted" or row.get("is_external") or not url:
+        if row.get("mode") not in ("hosted", "snippet") or row.get("is_external") or not url:
             continue
         if not re.fullmatch(r"F[A-Z0-9]{2,31}", key):
             raise ValueError("slack_response_invalid")
@@ -114,6 +125,11 @@ def files(source, channel, messages=None):
                 continue
             uri = f"{identity.url}/files/{user}/{key}"
         size, name = row.get("size"), row.get("name")
+        if name is None:
+            name = ""
+        kind = row.get("mimetype")
+        if kind is None:
+            kind = ""
         created = row.get("created", row.get("timestamp"))
         if (
             type(size) is not int
@@ -121,7 +137,7 @@ def files(source, channel, messages=None):
             or type(created) is not int
             or not 0 <= created < 10**11
             or not isinstance(name, str)
-            or not name.strip()
+            or not isinstance(kind, str)
             or "\0" in name
         ):
             raise ValueError("slack_response_invalid")
@@ -133,7 +149,7 @@ def files(source, channel, messages=None):
         )
         if not isinstance(url, str) or not re.fullmatch(re.escape(origin) + r"/[^#\\\s]+", url):
             raise ValueError("invalid_download_redirect")
-        kind = row.get("mimetype", "application/octet-stream").partition(";")[0].lower()
+        kind = kind.partition(";")[0].strip().lower() or "application/octet-stream"
         version = [
             row.get(k)
             for k in ("created", "timestamp", "updated", "edit_timestamp", "version", "title")

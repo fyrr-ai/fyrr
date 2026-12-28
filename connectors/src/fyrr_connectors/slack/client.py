@@ -111,8 +111,16 @@ class Client:
             return body
 
     def files(self, channel):
+        # Do not publish rows from a walk that a concurrent upload invalidates.
+        for _ in range(2):
+            rows = self._file_listing(channel)
+            if rows is not None:
+                return rows
+        raise ApiError("paging_invalid")
+
+    def _file_listing(self, channel):
         expected = None
-        seen: set[str] = set()
+        files: dict[str, dict] = {}
         for page in range(1, _http.MAX_PAGES + 1):
             body = self.get("files.list", channel=channel, page=page, count=100)
             paging = body.get("paging")
@@ -125,22 +133,24 @@ class Client:
                 expected = total, pages
             if (
                 paging["page"] != page
-                or expected != (total, pages)
                 or not 0 <= total <= _http.MAX_ENTRIES
                 or pages < int(total > 0)
                 or body.get("is_limited")
             ):
                 raise ApiError("paging_invalid")
+            if total != expected[0]:
+                return None
+            if pages != expected[1]:
+                raise ApiError("paging_invalid")
             for row in _http.entries(body.get("files"), ApiError("response_invalid")):
                 key = row.get("id")
-                if not isinstance(key, str) or key in seen or len(seen) >= total:
+                if not isinstance(key, str) or key in files or len(files) >= total:
                     raise ApiError("response_invalid")
-                seen.add(key)
-                yield row
+                files[key] = row
             if page == (pages or 1):
-                if len(seen) != total or body.get("has_more"):
+                if len(files) != total or body.get("has_more"):
                     raise ApiError("paging_incomplete")
-                return
+                return files.values()
         raise ApiError("paging_limit")
 
     def pages(self, method, key, **params):

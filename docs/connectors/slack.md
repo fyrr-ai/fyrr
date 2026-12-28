@@ -128,19 +128,22 @@ With `fixed`, the configured readers see every copy. The same channel, bot
 and retention filters apply. External files and deleted uploads are left out.
 
 Content, permissions and reconciliation check [`files.list`](https://docs.slack.dev/reference/methods/files.list/)
-by channel, up to 100 files per request. For channels with uploads, allow for
+by channel, up to 100 files per request. If the total changes during a listing,
+fyrr starts it over once. For channels with uploads, allow for
 a full history read and the replies in each thread to check who shared each
 file. A file without a matching message can cost one user lookup. Reconciliation
 checks twice. Each new or changed file takes one download and possibly one
 redirect. Incremental sync skips matching revisions even if the message changes.
 A full sync downloads the files again.
 
-fyrr reads UTF-8 text, Markdown, CSV, HTML, PDF, DOCX, XLSX and PPTX.
+fyrr reads UTF-8 text, Markdown, CSV, HTML, PDF, DOCX, XLSX and PPTX,
+including text files Slack stores as snippets.
 `writer sync` and [`writer status --sources`](../cli.md#status) count files over
-`writer.document_max_bytes` or 16 MiB as `too_large`, unknown formats as
+`writer.document_max_bytes` or 16 MiB as `too_large`, unnamed files and unknown formats as
 `unsupported_type` and files without extractable text as `without_text`.
-A commit removes their previous text. A refused or missing download goes
-into quarantine and the next content read retries it.
+A commit removes their previous text. If Slack refuses a download, the file is
+missing or its size differs from the listing, fyrr quarantines that file and
+retries it on the next content read.
 
 ### When changes arrive
 
