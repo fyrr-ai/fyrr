@@ -1,6 +1,12 @@
 """One complete export per source, including failures after a batch boundary."""
 
+import logging
+import runpy
 from dataclasses import asdict, replace
+from datetime import UTC, datetime
+from io import BytesIO
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -23,6 +29,142 @@ def source(path, published):
             lambda: next(pages, []),
         ),
     )
+
+
+def test_onyx_export(tmp_path, monkeypatch, caplog):
+    script = Path(__file__).parents[2] / "examples/move-from-onyx/export.py"
+    export = runpy.run_path(str(script))
+    snapshot = export["snapshot"]
+    link = "https://tests.example.com/cases/view/42"
+    text = SimpleNamespace(type="text", link=link, materialize_text=lambda: "Příliš 🦊")
+    picture = SimpleNamespace(type="image")
+
+    def case(key, *sections):
+        return SimpleNamespace(
+            id=key,
+            file_id=None,
+            title="Platby",
+            doc_updated_at=datetime(2024, 1, 1, tzinfo=UTC),
+            sections=sections,
+            external_access=None,
+            from_ingestion_api=False,
+        )
+
+    cases = [case("1", picture, text), case("2", text), case("3", picture)]
+    counts = export["Counts"]()
+    # Only the last newline takes the two UTF-8 lines over the limit.
+    line = export["encode"](cases[1], counts, None)
+    assert line.endswith(b"\n")
+    monkeypatch.setitem(snapshot.__globals__, "MAX_BYTES", 2 * len(line) - 1)
+    directory = tmp_path / "Nové případy"
+    snapshot(directory, "private-42", lambda _: cases, counts)
+    assert counts == export["Counts"](written=2, pictures=2, empty=1, parts=2)
+    for part in (1, 2):
+        path = directory / f"private-42-{part}.jsonl"
+        result = testkit.run_sync(
+            "jsonl",
+            "content",
+            source_id=f"cases-{part}",
+            readers=["grp:finance"],
+            scope={"path": str(path)},
+        )
+        (row,) = result.documents[0]["body"]["changes"]
+        assert row["root_id"] == str(part)
+        assert row["readers"] == ["grp:finance"]
+        assert row["sections"][0]["text"] == "Platby\n\nPříliš 🦊"
+        assert row["metadata"]["source_uri"] == link
+        assert row["metadata"]["updated_at"] == "2024-01-01T00:00:00Z"
+
+    failed = tmp_path / "failed"
+    counts = export["Counts"]()
+    with pytest.raises(export["Refused"]):
+        snapshot(failed, "private-42", lambda _: [*cases, None, cases[0]], counts)
+    assert counts.failed == 2
+    assert not failed.exists()
+    for skipped in (case("1"), case("1", picture)):
+        for pair in ([skipped, cases[0]], [cases[0], skipped]):
+            counts = export["Counts"]()
+            with pytest.raises(export["Refused"]):
+                snapshot(failed, "private-42", lambda _, pair=pair: pair, counts)
+            assert counts.failed == counts.empty == 1
+            assert not failed.exists()
+
+    def dataset(stage):
+        key = stage(BytesIO("jméno,částka\nŽofie,42\n".encode()), "text/csv")
+        table = SimpleNamespace(type="tabular", csv_file_id=key, link="")
+        yield case("4", text, table)
+
+    snapshot(tmp_path / "tables", "private-61", dataset, export["Counts"]())
+    result = testkit.run_sync(
+        "jsonl", "content", scope={"path": str(tmp_path / "tables/private-61-1.jsonl")}
+    )
+    (row,) = result.documents[0]["body"]["changes"]
+    assert row["sections"][0]["text"].endswith("jméno,částka\nŽofie,42\n")
+
+    def unmatched(stage):
+        stage(BytesIO(b"a,b"), "text/csv")
+        yield cases[0]
+
+    def swallowed(stage):
+        closed = BytesIO()
+        closed.close()
+        with pytest.raises(export["TableError"]):
+            stage(closed, "text/csv")
+        yield cases[0]
+
+    for load in (unmatched, swallowed):
+        with pytest.raises(export["TableError"]):
+            snapshot(failed, "private-42", load, export["Counts"]())
+        assert not failed.exists()
+    logger = logging.getLogger("onyx.utils.logger")
+
+    def partial(_):
+        yield cases[0]
+        try:
+            raise OSError
+        except OSError as exc:
+            logger.warning("Failed to fetch attachments for page %s: %s", 1, exc)
+
+    attachment = "Error processing attachment %s: %s"
+    confluence = "Attachment %s encountered error: %s"
+
+    def reported(_, warning):
+        yield cases[0]
+        logger.warning(*warning)
+
+    for warning in (
+        ("Failed to fetch message email_id=%r; skipping", "2"),
+        ("Skipping TestRail case because case id is missing or invalid: %s", None),
+        ("Item without ID found, skipping",),
+        ("Item %s details not found, skipping", "2"),
+        (attachment, "a.csv", "Failed to download attachment: 500"),
+        (attachment, {"unexpected": True}),
+        (confluence, "a.txt", "Failed to process attachment: 404"),
+        ("Jira bulk fetch returned %s of %s requested issues; skipped ids: %s", 1, 2, ["2"]),
+        ("Zoom transcript for session %s occurrence %s has no download URL; skipping", "1", "2"),
+    ):
+        counts = export["Counts"]()
+        with pytest.raises(export["Refused"]):
+            snapshot(failed, "private-42", lambda _, w=warning: reported(_, w), counts)
+        assert counts.failed == 1
+        assert not failed.exists()
+    with pytest.raises(export["Refused"]):
+        snapshot(failed, "private-42", partial, export["Counts"]())
+
+    def _process_page(_):
+        yield cases[0]
+        logger.warning(attachment, "a.zip", "Unsupported file type: a.zip")
+        logger.warning(attachment, "b.txt", "No text extracted for b.txt")
+        logger.warning(confluence, "b.txt", "No extractable text")
+        logger.warning(
+            "Skipping retrieval of %s because because page data is missing", "ri:blog-post"
+        )
+
+    counts = export["Counts"]()
+    snapshot(tmp_path / "healthy", "private-42", _process_page, counts)
+    assert counts.written == 1 and not counts.failed
+    assert not any(record.name == logger.name for record in caplog.records)
+    assert path.read_bytes() == line
 
 
 def test_export(tmp_path):

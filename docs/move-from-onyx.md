@@ -19,18 +19,62 @@ Onyx inherits each person's rights from the source, do not export it. Go
 straight to step 3. Otherwise, use a separate file for each group of readers
 and check that everyone in the group may read every document in the file.
 
-We tried an export with **Onyx 6.0.1**. A script inside the Onyx container
-ran the connector with its saved credentials and wrote one JSON Lines file.
-The trial covered two test cases from a simulated TestRail server. Search
-found both with their titles, links and dates. The trial script used internal
-Onyx functions that can change between versions. It is not included here.
+### Export one connector
 
-Prepare a [JSON Lines file](connectors/jsonl.md) from your source's own
-export. Write one line per document with a stable `id` and its `text`.
-Keep `url`, `title` and `updated_at` when you have them. Try a test case
-that only the finance group may read on the sample server.
+[export.py](../examples/move-from-onyx/export.py) runs the connector again
+with the login saved in Onyx. Onyx may renew and save its login token.
+The script uses internal functions of **Onyx 6.0.1**. We tried it with a
+simulated TestRail server and up to 100,001 test cases. Test again after
+an Onyx upgrade.
 
-1. Put `cases.jsonl` in an `exports` directory beside `compose.yaml`. Add
+Open the connector in Onyx as an administrator. Use the ID of the connector
+and credential pair (for example, `42` in `/admin/connector/42`). Choose
+`private` or `public` to match its access in Onyx. The script refuses a
+mismatch, personal access and inherited rights before contacting the source.
+**Give each private connector its own group of readers.**
+
+Export `FYRR` as the absolute path of this checkout. Run the following as a
+shell script in the Onyx Compose directory. It copies the finished files
+to a new private directory on the host.
+
+```sh
+set -eu
+stage=$(mktemp -d)
+work=$(docker compose exec -T api_server mktemp -d)
+docker compose exec -T api_server python - 42 private "$work/snapshot" \
+  < "$FYRR/examples/move-from-onyx/export.py"
+docker compose cp "api_server:$work/snapshot/." "$stage/"
+docker compose exec -T api_server rm -r -- "$work"
+echo "$stage"
+ls -l "$stage"
+```
+
+Look for `complete` and check the number of documents written against the
+source. The counts cover what the connector returned. The script skips
+picture sections and documents without text. It keeps the title, date and
+first usable web link when available. It splits the [JSON Lines](connectors/jsonl.md)
+files at 100,000 documents or one gibibyte, whichever comes first.
+
+The script puts each table in its document as CSV text. Allow temporary
+space for the tables beside the export. The File connector needs any
+metadata file you configured. It can supply document IDs, titles and links.
+IDs must be unique even for documents without text.
+
+The script publishes nothing if it detects a failed read, incomplete table,
+invalid row or export without text. It checks for errors that Onyx only
+logs. In that case `failed` counts at least one failure because the log
+may omit the number of affected documents. Check the connector in Onyx,
+the space available and the Onyx version. Even when the export succeeds,
+Onyx can skip or truncate documents at a source's size limit. A provider
+can also omit data silently. Check both contents and counts before
+replacing files.
+
+### Try one file on the sample server
+
+Suppose only the finance group may read these test cases.
+
+1. Copy `$stage/private-42-1.jsonl` to `exports/cases.jsonl` beside the team
+   server's `compose.yaml`. Add
    `- ./exports:/exports:ro` to the writer's `volumes`. The writer's
    [mapped UID](team-server.md#start-on-one-linux-host) needs execute
    permission to traverse `exports` and read permission on `exports/cases.jsonl`.
@@ -60,7 +104,32 @@ that only the finance group may read on the sample server.
    Run [check-questions](../examples/team-server/check-questions) against
    fyrr. Expect Grace to find the link in the first five hits and Ada to
    get `hidden` for the same document. If Grace gets `missing` at startup,
-   retry after the writer's first commit. Compare both results with Onyx.
+   wait for the writer's first commit and the reader's next version check,
+   then retry. Compare both results with Onyx.
+
+### Repeat every night
+
+Until a direct connector takes over, schedule the export above once a
+night with cron or a timer. Run one job at a time. Use only connectors
+that return a complete list each time. Check the exit status, counts and
+audience before replacing anything. A connector may silently limit how
+many pages it reads. Investigate unexpected drops. If access changes,
+the old copy stays searchable until you restrict or retire it in fyrr.
+Remove old exports from the staging directory once you have checked the
+import.
+
+- For each part, keep a separate source ID and path with the same readers.
+  Copy each file to a temporary name next to its live file. Check that
+  all parts arrived intact and the writer can read them before you rename
+  any of them over the live files. Never append or truncate. After sync
+  and commit, changed lines replace old documents and missing lines
+  remove them.
+- Parts can change independently and documents can move between them.
+  Add sources for extra parts and restart the writer. Check all new parts
+  before you [retire](blocked-sources.md#retiring-and-purging-sources)
+  any that disappeared. Retirement is permanent. Use a fresh source ID
+  if a part returns. For an empty export, confirm the deletion at the
+  source before retiring all parts.
 
 ## 3. Replace one source at a time
 
@@ -102,7 +171,7 @@ pick up changes and deletions.
 | Bitbucket | [`bitbucket`](connectors/bitbucket.md) | Profiles | Bitbucket Cloud pull requests and comments in one repository. |
 | BookStack | [`bookstack`](connectors/bookstack.md) | Profiles | Select books. Only published pages come along. |
 | Box | [`box`](connectors/box.md) | Profiles | Choose a folder or tree. Turn on PDF and Office files separately. |
-| Braintrust | `jsonl` | Fixed only | Export prompts, datasets and experiments. |
+| Braintrust | `jsonl` | Fixed only | Export prompts, datasets and experiment summaries. Onyx includes experiment rows for the last 30 days by default. The script refuses tables that Onyx marks as truncated at 10,000 rows. |
 | Canvas | `jsonl` | Fixed only | Keep course content in Onyx if it syncs Canvas permissions. |
 | ClickUp | [`clickup`](connectors/clickup.md) | Profiles | Tasks and subtasks in one List, without comments. |
 | Cloudflare R2 | [`s3`](connectors/s3.md#compatible-services) | Profiles | Use the R2 endpoint and region `auto`. |

@@ -69,6 +69,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [Gmail](docs/connectors/gmail.md#team-mailboxes-needs-v030) can index one Workspace group with a single service account. Only each mailbox owner can search their copy (needs v0.3.0).
 - [Gmail](docs/connectors/gmail.md#search-attachments-needs-v030) can search attachment text with the message’s permissions when you set `include_attachments = true` (needs v0.3.0).
 - The [JSON Lines connector](docs/connectors/jsonl.md) imports exported documents from one file with fixed readers and links hits to the original pages.
+- Teams [moving from Onyx](docs/move-from-onyx.md) can export one public or private connector at a time with the login saved in Onyx.
 - [IMAP](docs/connectors/imap.md#search-attachments-needs-v030) can search text in attachments with the message’s permissions when you set `include_attachments = true` (needs v0.3.0).
 - [Google Calendar](docs/connectors/google-calendar.md#documents) results open the event and show how it repeats. [Outlook Calendar](docs/connectors/outlook-calendar.md#documents) shows the location and marks all-day events. The first content sync after upgrading to v0.3.0 republishes every event once. With `permissions = "sync"`, run `fyrr writer sync && fyrr writer commit` to publish the events and their rights together.
 - The [web connector](docs/connectors/web.md#follow-a-sitemap) can find new pages from a sitemap and respects `robots.txt` for both sitemaps and explicit paths.
