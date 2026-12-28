@@ -871,6 +871,12 @@ pub(crate) fn provider_hint(
             (false, _) if code == Some("miro_token_invalid") => Some(
                 "Supply only the Miro OAuth access token in settings.access_token, without whitespace or the Bearer prefix.",
             ),
+            (false, _) if code == Some("s3_credentials_refused") => Some(
+                "S3 or STS refused authentication. Check the caller keys, AssumeRole trust policy and external ID, or replace the direct keys and session token with fyrr writer credential.",
+            ),
+            (false, _) if code == Some("s3_credentials_invalid") => Some(
+                "Check the writer clock and that STS AssumeRole returns a key pair, session token and future UTC expiration.",
+            ),
             (false, _) if code == Some("salesforce_token_refused") => Some(
                 "Salesforce refused authentication. Check My Domain, the consumer key, consumer secret and Run As user or replace the pasted access token.",
             ),

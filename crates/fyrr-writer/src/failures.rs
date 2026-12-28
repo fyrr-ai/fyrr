@@ -134,6 +134,7 @@ pub(crate) fn status(config: &Config, source: &SourceConfig) -> Option<serde_jso
             "box" => Some("box_token_refused"),
             "dropbox" => Some("dropbox_token_refused"),
             "miro" => Some("miro_token_refused"),
+            "s3" => Some("s3_credentials_refused"),
             "salesforce" => Some("salesforce_token_refused"),
             "servicenow" => Some("servicenow_token_refused"),
             "zoom" => Some("zoom_token_refused"),

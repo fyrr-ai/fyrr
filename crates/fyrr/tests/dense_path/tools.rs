@@ -250,6 +250,77 @@ fn login_failures_in_writer_status_on_storage() {
     }
 }
 
+#[test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+fn s3_stored_credentials_on_storage() {
+    let s3 = synthetic::Server::start("test_s3.py");
+    let (config, root) = setup_sized(Backend::selected(), 0);
+    embed(&root, &["Úvod #?%.MD\n\nŽluťoučký 🦊"]);
+    let base = std::fs::read_to_string(&config).unwrap();
+    let source = format!(
+        r#"
+[writer.credentials]
+FYRR_S3_ACCESS_KEY_ID = "s3-key"
+FYRR_S3_SECRET_ACCESS_KEY = "s3-secret"
+FYRR_S3_SESSION_TOKEN = "s3-session"
+[[sources]]
+id = "bucket"
+type = "s3"
+{}
+scope.bucket = "example"
+scope.prefix = "Team +/"
+settings.api_endpoint = "{}"
+settings.access_key_id = {{ env = "FYRR_S3_ACCESS_KEY_ID" }}
+settings.secret_access_key = {{ env = "FYRR_S3_SECRET_ACCESS_KEY" }}
+settings.session_token = {{ env = "FYRR_S3_SESSION_TOKEN" }}
+"#,
+        synthetic::FIXED,
+        s3.endpoint
+    );
+    std::fs::write(&config, format!("{base}\n{source}")).unwrap();
+    hosts::command(&config, &["writer", "namespace", "create"]);
+    for version in ["expired-marker", "fresh-marker"] {
+        for (name, variable) in [
+            ("s3-key", "FYRR_S3_ACCESS_KEY_ID"),
+            ("s3-secret", "FYRR_S3_SECRET_ACCESS_KEY"),
+            ("s3-session", "FYRR_S3_SESSION_TOKEN"),
+        ] {
+            let output = hosts::host_command(&config)
+                .args([
+                    "writer",
+                    "credential",
+                    "--name",
+                    name,
+                    "--from-env",
+                    variable,
+                ])
+                .env(variable, format!("{version}-{name}"))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", report(&output));
+        }
+        let output = hosts::worker_command(&config)
+            .args(["writer", "sync", "bucket", "--kind", "content"])
+            .output()
+            .unwrap();
+        let status = hosts::command(&config, &["writer", "status", "--sources", "--json"]);
+        let failure = &status["sources"]["bucket"]["last_failure"];
+        if version == "expired-marker" {
+            assert_eq!(output.status.code(), Some(1), "{}", report(&output));
+            assert_eq!(failure["cause"], "s3_credentials_refused");
+            assert!(failure["next"].as_str().unwrap().contains("AssumeRole"));
+            let table = writer_terminal(&config, &["status", "--sources"]).join("\n");
+            assert!(table.contains("s3_credentials_refused") && table.contains("AssumeRole"));
+            for text in [table, status.to_string(), report(&output)] {
+                assert!(!text.contains(version) && !text.contains("response-marker"));
+            }
+        } else {
+            synthetic::synced(&output);
+            assert!(failure.is_null());
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn miro_stored_tokens_and_published_access_on_storage() {

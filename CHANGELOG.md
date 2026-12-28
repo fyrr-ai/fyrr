@@ -42,6 +42,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - One HTTP reader can serve [Claude and ChatGPT](docs/connect.md#chatgpt) on `/mcp` and `/mcp/chatgpt` with shared permissions and limits (needs v0.3.0).
 - HTTP readers can show a public [setup page](docs/connect.md#the-team-setup-page) with the server address, Claude connector links and instructions for each assistant (needs v0.3.0).
 - The [team server](docs/team-login.md) can import a Keycloak realm for Google Workspace, Microsoft Entra ID or [LDAP and Active Directory](docs/team-login.md#ldap-or-active-directory) sign-in.
+- [S3](docs/connectors/s3.md#renew-the-content-credentials) can renew temporary keys during a scan with AWS STS AssumeRole. `writer status` explains refused or invalid credentials (needs v0.3.0).
 - [Azure Blob Storage](docs/connectors/azure-blob.md#renew-the-content-token) can renew its content token during a scan with a Microsoft Entra app (needs v0.3.0).
 - [Azure DevOps](docs/connectors/azure-devops.md#renew-the-content-token) can renew its content token during a scan with a Microsoft Entra service principal (needs v0.3.0).
 - `writer status` distinguishes a [Miro content token](docs/connectors/miro.md#if-the-content-token-fails) that Miro refused from a malformed token and explains how to replace it (needs v0.3.0).

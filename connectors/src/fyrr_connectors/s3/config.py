@@ -16,10 +16,33 @@ class Profile(Principal):
     session_token: Secret | None = secret(description="Temporary session token", required=False)
 
 
+class Role(ConfigModel):
+    role_arn: str = setting(
+        description="IAM role to assume",
+        pattern=(
+            r"^arn:aws(?:-cn|-us-gov)?:iam::[0-9]{12}:role/"
+            r"(?:[A-Za-z0-9_+=,.@-]+/)*[A-Za-z0-9_+=,.@-]{1,64}$"
+        ),
+    )
+    access_key_id: Secret = secret(description="IAM caller access key ID")
+    secret_access_key: Secret = secret(description="IAM caller secret access key")
+    external_id: Secret | None = secret(description="STS external ID", required=False)
+    session_name: str = setting(
+        description="STS role session name",
+        default="fyrr-s3",
+        pattern=r"^[A-Za-z0-9_+=,.@-]{2,64}$",
+    )
+
+    def __post_init__(self):
+        if self.session_name.endswith("\n") or self.role_arn.endswith("\n"):
+            raise ConfigError("settings.role", "unexpected newline")
+
+
 class Settings(ConfigModel):
     profiles: list[Profile] = profiles()
-    access_key_id: Secret = secret(description="S3 access key ID")
-    secret_access_key: Secret = secret(description="S3 secret access key")
+    role: Role | None = setting(description="AWS STS AssumeRole login", default=None)
+    access_key_id: Secret | None = secret(description="S3 access key ID", required=False)
+    secret_access_key: Secret | None = secret(description="S3 secret access key", required=False)
     session_token: Secret | None = secret(description="Temporary session token", required=False)
     region: str = setting(description="Signing region", default="us-east-1", pattern=_REGION)
     api_endpoint: str | None = setting(
@@ -31,19 +54,23 @@ class Settings(ConfigModel):
     def __post_init__(self):
         if not re.fullmatch(_REGION, self.region):
             raise ConfigError("settings.region", "invalid signing region")
+        default = f"https://s3.{self.region}.amazonaws.com"
+        if self.role and self.api_endpoint not in (None, default):
+            raise ConfigError("settings.api_endpoint", "use the default AWS endpoint with role")
+        if (self.role and (self.access_key_id or self.secret_access_key or self.session_token)) or (
+            not self.role and not (self.access_key_id and self.secret_access_key)
+        ):
+            raise ConfigError("settings", "set either role or access_key_id and secret_access_key")
         if len({p.user_id for p in self.profiles}) != len(self.profiles):
             raise ConfigError("settings.profiles", "duplicate user ID")
-        accounts: list[Settings | Profile] = [self, *self.profiles]
+        accounts = [self.role or self, *self.profiles]
         keys = [
-            key
-            for account in accounts
-            for key in (account.access_key_id, account.secret_access_key, account.session_token)
-            if key
+            key for account in accounts for key in vars(account).values() if isinstance(key, Secret)
         ]
         if len(set(keys)) != len(keys):
             raise ConfigError("settings.profiles", "use dedicated credentials for each account")
         if self.api_endpoint is None:
-            object.__setattr__(self, "api_endpoint", f"https://s3.{self.region}.amazonaws.com")
+            object.__setattr__(self, "api_endpoint", default)
         elif self.api_endpoint != self.api_endpoint.strip():
             raise ConfigError("settings.api_endpoint", "unexpected whitespace")
 

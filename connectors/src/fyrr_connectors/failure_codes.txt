@@ -472,6 +472,8 @@ rss_feed_invalid
 rss_item_invalid
 rss_xml_invalid
 rss_xml_limit
+s3_credentials_invalid
+s3_credentials_refused
 s3_doctype
 s3_object_changed
 s3_object_invalid

@@ -947,7 +947,9 @@ scope.team_id = "c5016ea0-d0a7-42db-aa67-463aea143149"
                 "servicenow" => "11111111111111111111111111111111",
                 _ => "alice",
             };
-            let field = if provider == "azure-devops" {
+            let field = if provider == "s3" {
+                "secret_access_key={env='PERSONAL'},access_key_id"
+            } else if provider == "azure-devops" {
                 "personal_access_token"
             } else {
                 "access_token"
@@ -968,6 +970,35 @@ scope.team_id = "c5016ea0-d0a7-42db-aa67-463aea143149"
                 assert!(stderr.contains(&format!("sources[0].{error}")), "{stderr}");
             }
         };
+        let role = "role={role_arn='arn:aws:iam::123456789012:role/path/read',access_key_id={env='KEY'},secret_access_key={env='SECRET'},external_id={env='ID'}}";
+        let keys = "access_key_id={env='KEY'}\nsecret_access_key={env='SECRET'}";
+        let choice = "settings: set either role or access_key_id and secret_access_key";
+        for (login, error) in [
+            ("", choice),
+            ("access_key_id={env='KEY'}", choice),
+            (&format!("{role}\n{keys}"), choice),
+            (&format!("{role}\nsession_token={{env='TOKEN'}}"), choice),
+            (
+                &format!("{role}\napi_endpoint='https://other.example'"),
+                "settings.api_endpoint: use the default AWS endpoint",
+            ),
+            (
+                &role.replace("123456789012", "123"),
+                "settings.role.role_arn",
+            ),
+            (
+                &role.replace("'ID'", "'ALICE'"),
+                "settings.profiles: use dedicated credentials",
+            ),
+            (
+                &role.replace("'KEY'", "'PERSONAL'"),
+                "settings.profiles: use dedicated credentials",
+            ),
+            (role, ""),
+            (&format!("{keys}\nsession_token={{env='TOKEN'}}"), ""),
+        ] {
+            check_app("s3", "bucket='example'\nscope.prefix='team/'", login, error);
+        }
         let app = "app = {client_id='client', client_secret={env='KEY'}, subject_type='enterprise', subject_id='42'}";
         let dropbox =
             "app = {client_id='client', client_secret={env='KEY'}, refresh_token={env='REFRESH'}}";

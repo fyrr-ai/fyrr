@@ -349,6 +349,49 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
             source.provider.as_str(),
             "sharepoint" | "onedrive" | "teams" | "outlook" | "outlook-calendar"
         );
+        if source.provider == "s3" {
+            let settings = &source.settings;
+            let role = settings.get("role");
+            let key = settings.contains_key("access_key_id");
+            let secret = settings.contains_key("secret_access_key");
+            if role.is_some() && (key || secret || settings.contains_key("session_token"))
+                || role.is_none() && !(key && secret)
+            {
+                issues.push(Issue::error(
+                    at("settings"),
+                    "set either role or access_key_id and secret_access_key",
+                ));
+            }
+            let region = settings
+                .get("region")
+                .and_then(Value::as_str)
+                .unwrap_or("us-east-1");
+            if role.is_some()
+                && settings
+                    .get("api_endpoint")
+                    .and_then(Value::as_str)
+                    .is_some_and(|url| url != format!("https://s3.{region}.amazonaws.com"))
+            {
+                issues.push(Issue::error(
+                    at("settings.api_endpoint"),
+                    "use the default AWS endpoint with role",
+                ));
+            }
+            let profiles = settings.get("profiles").and_then(Value::as_array);
+            let mut seen = std::collections::BTreeSet::new();
+            let primary = role.and_then(Value::as_object).unwrap_or(settings);
+            if std::iter::once(primary)
+                .chain(profiles.into_iter().flatten().filter_map(Value::as_object))
+                .flat_map(Map::values)
+                .filter_map(|v| v.get("env")?.as_str())
+                .any(|name| !seen.insert(name))
+            {
+                issues.push(Issue::error(
+                    at("settings.profiles"),
+                    "use dedicated credentials for each account",
+                ));
+            }
+        }
         if graph
             || matches!(
                 source.provider.as_str(),

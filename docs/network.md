@@ -61,6 +61,7 @@ Only allow the hosts of the sources you configure.
 | Box app (needs v0.3.0) | `api.box.com/oauth2/token` | Client ID, client secret, subject type and enterprise or user ID | `app`, default API origin only |
 | Box, OneDrive, SharePoint, Zoom downloads | `*.boxcloud.com`, `*.sharepoint.com`, `*.files.1drv.com`, `my.microsoftpersonalcontent.com`, `*.zoom.us` | Download URL, which can carry its own authorization | File or transcript in scope and API redirect |
 | S3 source | `s3.<region>.amazonaws.com` | Signed list and file requests | `region` or `api_endpoint`, independent of index storage |
+| S3 source role (needs v0.3.0) | `POST https://sts.<region>.amazonaws.com/` | Signed AssumeRole request with caller key ID, role ARN, session name and optional external ID | [`role`](connectors/s3.md#renew-the-content-credentials) and `region`, no custom endpoint |
 | Azure Blob | Your account's Blob service | Container, prefix and blob names | `api_endpoint`, [Azure account origins only](connectors/azure-blob.md#renew-the-content-token) with `app` |
 | Azure Blob app (needs v0.3.0) | `https://login.microsoftonline.com/<tenant_id>/oauth2/v2.0/token` | Tenant ID, client ID, client secret and Azure Storage scope | `app` |
 | Nextcloud, BookStack, Outline, Jira and Confluence Data Center, YouTrack, Zulip | Your server | File paths, book, collection, project, space and channel IDs | `api_endpoint` |
