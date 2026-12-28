@@ -4,8 +4,8 @@
 
 **Needs v0.3.0.** To search a team's folder without domain-wide delegation,
 use a dedicated service account and choose who can search its files in fyrr.
-The connector has only been tested against an imitation of Google Drive.
-Start with test data ([what this means](README.md#all-connectors)).
+A daily test reads a Google Doc from Google Drive this way
+([what this means](README.md#all-connectors)).
 
 1. Enable the Google Drive API in your Google Cloud project. [Create a service
    account and a JSON key](https://developers.google.com/workspace/guides/create-credentials).
@@ -46,6 +46,8 @@ the administrator. You do not store personal access tokens.
 
 To follow each person's Drive permissions, use `permissions = "sync"`.
 This needs domain-wide delegation so fyrr can read the Workspace directory.
+This mode has only been tested against an imitation of Google Drive, so start
+with test data.
 
 1. Create a service account and set the key as above. Enable the Drive API
    and the Admin SDK API.

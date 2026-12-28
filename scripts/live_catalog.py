@@ -41,6 +41,7 @@ PUBLIC = {
 FIELDS = {
     "airtable": "token",
     "gitbook": "access_token",
+    "google-drive": "service_account",
     "servicenow": "access_token",
     "youtrack": "token",
     "zulip": "api_key",
