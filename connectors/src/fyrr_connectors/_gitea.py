@@ -421,7 +421,6 @@ class ForgeSnapshot(Snapshot[ConfigModel, ConfigModel]):
                 status = state
             if (
                 not isinstance(title, str)
-                or not title.strip()
                 or ("body" in item and not isinstance(body, str | None))
                 or not isinstance(status, str)
                 or not status
@@ -450,7 +449,7 @@ class ForgeSnapshot(Snapshot[ConfigModel, ConfigModel]):
                 f"{prefix}:repo:{repo_id}:{kind}:{item_id}",
                 f"{prefix}-{kind}",
                 html_url,
-                title,
+                title.strip() or f"#{number}",
                 body or "",
                 project=project,
                 status=status,

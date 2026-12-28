@@ -1028,7 +1028,7 @@ def test_openapi_optional_and_nullable_fields(env_token, provider):
         minimal_issue = {
             "id": 101,
             "number": 1,
-            "title": "Minimal issue",
+            "title": "",
             "state": "open",
             "html_url": f"{fx['origin']}/acme/docs/issues/1",
             "updated_at": "2026-03-01T10:00:00Z",
@@ -1036,7 +1036,7 @@ def test_openapi_optional_and_nullable_fields(env_token, provider):
         minimal_pr = {
             "id": 202,
             "number": 2,
-            "title": "Minimal PR",
+            "title": "",
             "body": None,
             "state": "open",
             "html_url": f"{fx['origin']}/acme/docs/pulls/2",
@@ -1099,7 +1099,6 @@ def test_openapi_optional_and_nullable_fields(env_token, provider):
             readers=["grp:eng"],
         )
         rows = [row for part in res.documents for row in part["body"]["changes"]]
-        assert len(rows) == 3
+        assert [row["metadata"]["title"] for row in rows] == ["#1", "#2", "README.md"]
         assert "unknown (2026-03-01):" in rows[0]["sections"][0]["text"]
         assert rows[1]["metadata"]["status"] == "open"
-        assert rows[2]["metadata"]["title"] == "README.md"
