@@ -56,12 +56,16 @@ first usable web link when available. It splits the [JSON Lines](connectors/json
 files at 100,000 documents or one gibibyte, whichever comes first.
 
 The script puts each table in its document as CSV text. Allow temporary
-space for the tables beside the export. A missing file, an incomplete
-table, a failed read, an invalid row or an export with no text stops the
-run without publishing the directory. IDs must be unique even for
-documents without text. Check the connector in Onyx and the
-space available. If an internal function is missing, check the Onyx version.
-Keep the previous files until you have checked a complete replacement.
+space for the tables beside the export. The File connector needs any
+metadata file you configured. It can supply document IDs, titles and links.
+IDs must be unique even for documents without text.
+
+The script publishes nothing if it detects a failed read, incomplete table,
+invalid row or export without text. It checks for errors that Onyx only
+logs. In that case `failed` counts at least one failure because the log
+may omit the number of affected documents. Check the connector in Onyx,
+the space available and the Onyx version. A provider can still omit data
+silently. Check the contents as well as the counts before replacing files.
 
 ### Try one file on the sample server
 

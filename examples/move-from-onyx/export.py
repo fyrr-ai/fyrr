@@ -1,10 +1,11 @@
 """Run inside the Onyx 6.0.1 API container. See docs/move-from-onyx.md."""
 
 import json
+import logging
 import os
 import re
 import sys
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from ipaddress import ip_address
@@ -58,6 +59,52 @@ class Tables:
             raise TableError from exc
 
 
+@contextmanager
+def check_reads(counts):
+    # Onyx 6.0.1 uses this shared logger even in connector worker threads.
+    # Some reads only log a failure and continue. Never forward or format a record.
+    logger = logging.getLogger("onyx.utils.logger")
+    failed = False
+
+    def inspect_read(record):
+        nonlocal failed
+        # Optional bucket discovery and parser fallbacks can still succeed.
+        if record.funcName == "_detect_bucket_region" or record.msg in (
+            "PDFium text extraction failed (%s); falling back to pypdf",
+            "Failed to process with Unstructured: %s. Falling back to normal processing.",
+        ):
+            return False
+        # Drupal Wiki reports attachment errors after leaving the except block.
+        if record.levelno >= logging.ERROR or (
+            record.levelno >= logging.WARNING
+            and (
+                sys.exception() is not None
+                or record.exc_info
+                or record.funcName == "_process_page"
+                or record.msg == "Item %s details not found, skipping"
+            )
+        ):
+            failed = True
+        return False
+
+    previous = logger.level
+    handler = logging.NullHandler()
+    logger.addHandler(handler)
+    logger.addFilter(inspect_read)
+    logger.setLevel(logging.WARNING)
+    try:
+        yield
+    finally:
+        logger.setLevel(previous)
+        logger.removeFilter(inspect_read)
+        logger.removeHandler(handler)
+        if failed:
+            # A single failed read can produce several records.
+            counts.failed = max(1, counts.failed)
+    if failed:
+        raise Refused("Onyx reported a read or extraction failure. No snapshot published.")
+
+
 def documents(pair_id, access, stage):
     from onyx.configs.constants import DocumentSource
     from onyx.connectors.connector_runner import ConnectorRunner
@@ -106,7 +153,12 @@ def documents(pair_id, access, stage):
         )
         connector.set_allow_images(False)
         # File can skip a failed extraction before it calls stage.
-        files = set(connector.file_locations) if source.source == DocumentSource.FILE else set()
+        files = set()
+        if source.source == DocumentSource.FILE:
+            files.update(connector.file_locations)
+            # Metadata supplies stable IDs. Require it on the actual read.
+            read_metadata = connector._load_zip_metadata
+            connector._load_zip_metadata = lambda *, strict: read_metadata(strict=True)
         runner = ConnectorRunner(
             connector=connector,
             batch_size=100,
@@ -234,7 +286,7 @@ def snapshot(destination, prefix, load, counts):
         raise Refused("Choose a new output directory.")
     seen = set()
     with TemporaryDirectory(prefix=".onyx-", dir=destination.parent) as temp:
-        with TemporaryDirectory(dir=temp) as staging, ExitStack() as files:
+        with TemporaryDirectory(dir=temp) as staging, check_reads(counts), ExitStack() as files:
             tables = Tables(staging)
             rows = 0
             output = None
@@ -292,7 +344,7 @@ def main(args, report):
             Path(directory), prefix, lambda stage: documents(int(number), access, stage), counts
         )
     except TableError:
-        counts.failed += 1
+        counts.failed = max(1, counts.failed)
         status = "Incomplete file or table data. No snapshot published."
     except Refused as exc:
         status = str(exc)

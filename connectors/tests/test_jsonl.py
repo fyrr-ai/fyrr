@@ -1,5 +1,6 @@
 """One complete export per source, including failures after a batch boundary."""
 
+import logging
 import runpy
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
@@ -30,7 +31,7 @@ def source(path, published):
     )
 
 
-def test_onyx_export(tmp_path, monkeypatch):
+def test_onyx_export(tmp_path, monkeypatch, caplog):
     script = Path(__file__).parents[2] / "examples/move-from-onyx/export.py"
     export = runpy.run_path(str(script))
     snapshot = export["snapshot"]
@@ -115,6 +116,26 @@ def test_onyx_export(tmp_path, monkeypatch):
         with pytest.raises(export["TableError"]):
             snapshot(failed, "private-42", load, export["Counts"]())
         assert not failed.exists()
+    logger = logging.getLogger("onyx.utils.logger")
+
+    def partial(_):
+        yield cases[0]
+        try:
+            raise OSError
+        except OSError:
+            logger.warning("failed to read the next document")
+
+    def _process_page(_):
+        yield cases[0]
+        logger.warning("Error processing attachment %s: %s", "a.csv", "failed")
+
+    for load in (partial, _process_page):
+        counts = export["Counts"]()
+        with pytest.raises(export["Refused"]):
+            snapshot(failed, "private-42", load, counts)
+        assert counts.failed == 1
+        assert not failed.exists()
+    assert not any(record.name == logger.name for record in caplog.records)
     assert path.read_bytes() == line
 
 
