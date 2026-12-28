@@ -663,6 +663,8 @@ class GoogleDrive(Connector[Settings, Scope]):
                                 feed.drive_id
                                 and document.permission_revision == acl.UNREAD
                                 and not drives[feed.drive_id].withheld
+                                # A membership retry alone says nothing about the editor.
+                                and (self._refused or not drives[feed.drive_id].retry)
                             ):
                                 refused = True
                                 members_known = bool(drives[feed.drive_id].ids)

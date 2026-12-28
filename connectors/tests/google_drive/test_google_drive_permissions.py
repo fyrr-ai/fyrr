@@ -377,6 +377,26 @@ def test_a_limited_access_folder_never_inherits_the_drive(drive: FakeDrive, inde
     drive.leave("drive-eng", f"p-{team}")
     documents, _ = index.permissions()
     assert _state(documents)["doc-secret"] == ([], [])
+    assert documents["doc-secret"].permission_revision == revision([])
+
+    # The same group is on the drive and the folder across two snapshots.
+    drive.group(team, (BOB, "USER"))
+    drive.drives["drive-eng"]["restrictions"]["domainUsersOnly"] = True
+    drive.join("drive-eng", type="group", emailAddress=team)
+    drive.page_size = 100
+    index.permissions()
+    drive.touch("doc-secret")
+    drive.after(
+        lambda path, _: path.endswith("/drive-eng/permissions"),
+        lambda: drive.leave("drive-eng", f"p-{team}"),
+    )
+    documents, _ = index.permissions()
+    assert _state(documents)["doc-secret"] == ([], [])
+    assert documents["doc-secret"].permission_revision == UNREAD
+    drive.join("drive-eng", type="group", emailAddress=team)
+    documents, _ = index.permissions()
+    assert _state(documents)["doc-secret"] == ([f"grp:{team}"], [])
+    assert index.permissions() == ({}, {})
 
 
 def test_explicit_grants_to_every_member_are_not_drive_inheritance(

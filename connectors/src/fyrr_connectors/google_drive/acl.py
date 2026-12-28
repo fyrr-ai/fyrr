@@ -132,6 +132,8 @@ class Drive:
         self.ids = frozenset(member["id"] for member in listed)
         self.original_ids = self.ids
         self.members = member_tokens(listed) if rules.members_only else None
+        self.original_members = self.members
+        self.retry = False
         self.local: Domain | None = None
         self.withheld = self.uses_groups = False
         if rules.domain_only:
@@ -177,6 +179,10 @@ class Drive:
 
     def stamp(self) -> str:
         """A drive follows group changes once any file or the drive uses them."""
+        # A partial membership decision must be revisited even if the
+        # next snapshot matches the first one exactly.
+        if self.retry:
+            return "g:" if self.uses_groups else "r:"
         if self.uses_groups and self.local:
             return "g:" + revision([self.fingerprint], [self.local.group_revision])
         return self.fingerprint
@@ -245,6 +251,7 @@ def document_permission(
             for origin in member_drives(listed)
         ):
             return DocumentPermission(root_id=file["id"], permission_revision=UNREAD, readers=())
+    lost_share = lost_inheritance = False
     with connector._drives_lock:
         drive = drives.get(feed.drive_id or "")
         tokens, inherits = readers(
@@ -259,17 +266,23 @@ def document_permission(
                 drive.members = {
                     key: token for key, token in drive.members.items() if current.get(key) == token
                 }
+                if drive.members != drive.original_members or not drive.original_ids <= drive.ids:
+                    drive.retry = True
             tokens, inherits = readers(listed, drive.ids, feed.drive_id, drive.members)
         if drive:
             tokens = drive.filter(tokens)
-            if drive.withheld or (
-                drive.members is not None and not drive.original_ids <= drive.ids
-            ):
-                # A refreshed list cannot extend the grant already handed over.
+            if drive.withheld:
                 inherits = False
+            elif drive.retry and not tokens:
+                original, _ = readers(
+                    listed, drive.original_ids, feed.drive_id, drive.original_members
+                )
+                lost_share = bool(drive.filter(original))
+            lost_inheritance = drive.members is not None and not drive.original_ids <= drive.ids
     # The list states the inheritance; a folder above may still cut it.
     inherits = inherits and not connector._folders.limited(feed, file)
-    containers = [feed.drive_id] if inherits and feed.drive_id else []
+    # A refreshed list cannot extend the grant already handed over.
+    containers = [feed.drive_id] if inherits and feed.drive_id and not lost_inheritance else []
     if containers and drive and drive.members is not None:
         tokens = []
     # While the drive's members are unknown, so is that nobody may read the file.
@@ -278,7 +291,9 @@ def document_permission(
         and not tokens
         and not containers
         and (
-            not drive.ids
+            lost_share
+            or (inherits and lost_inheritance)
+            or not drive.ids
             or drive.withheld
             or (drive.uses_groups and drive.local and drive.local.groups_unavailable)
         )
