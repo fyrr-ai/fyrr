@@ -7,6 +7,7 @@ from bisect import bisect_left
 from collections import defaultdict
 from typing import TYPE_CHECKING
 
+from . import attachments
 from .client import ApiError
 from .feeds import catalog, history
 
@@ -34,7 +35,11 @@ def listing_channel(connector: Slack, channel, published):
             return between(stamp, stamp) or stamp in answered
         return end is None or between(stamp, end)
 
-    return {key for key, *root in published if live(*root)}
+    roots = {key for key, *root in published if live(*root)}
+    for file in attachments.files(connector, channel, payloads):
+        if file.root_id in connector.known:
+            roots.add(file.root_id)
+    return roots
 
 
 def check_channels(connector: Slack):

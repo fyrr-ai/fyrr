@@ -26,7 +26,8 @@ class ApiError(_http.ApiError):
 
 
 class Client:
-    def __init__(self, origin, token):
+    def __init__(self, origin, token, *, attachments=False):
+        self.attachments = attachments
         self.origin = origin.rstrip("/")
         self.token = token
         self.session = session()
@@ -42,6 +43,7 @@ class Client:
             "conversations.members",
             "users.list",
             "users.info",
+            "files.list",
         }:
             raise ValueError("slack_method_invalid")
 
@@ -104,7 +106,42 @@ class Client:
                     for scope in SCOPES:
                         if scope not in scopes:
                             raise _http.MissingPermission(scope)
+                    if self.attachments and "files:read" not in scopes:
+                        raise _http.MissingPermission(None)
             return body
+
+    def files(self, channel):
+        expected = None
+        seen: set[str] = set()
+        for page in range(1, _http.MAX_PAGES + 1):
+            body = self.get("files.list", channel=channel, page=page, count=100)
+            paging = body.get("paging")
+            if not isinstance(paging, dict) or any(
+                type(paging.get(k)) is not int for k in ("total", "page", "pages")
+            ):
+                raise ApiError("paging_invalid")
+            total, pages = paging["total"], paging["pages"]
+            if expected is None:
+                expected = total, pages
+            if (
+                paging["page"] != page
+                or expected != (total, pages)
+                or not 0 <= total <= _http.MAX_ENTRIES
+                or pages < int(total > 0)
+                or body.get("is_limited")
+            ):
+                raise ApiError("paging_invalid")
+            for row in _http.entries(body.get("files"), ApiError("response_invalid")):
+                key = row.get("id")
+                if not isinstance(key, str) or key in seen or len(seen) >= total:
+                    raise ApiError("response_invalid")
+                seen.add(key)
+                yield row
+            if page == (pages or 1):
+                if len(seen) != total or body.get("has_more"):
+                    raise ApiError("paging_incomplete")
+                return
+        raise ApiError("paging_limit")
 
     def pages(self, method, key, **params):
         cursor, seen, count = "", set(), 0

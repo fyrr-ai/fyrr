@@ -7,7 +7,7 @@ from functools import partial
 from urllib.parse import unquote
 
 from .. import _http
-from .._atlassian_attachments import MEDIA_TYPE, supported
+from .._attachments import MEDIA_TYPE, supported
 from .._snapshot import File
 from ..local_files import _fit
 from ..validate import MAX_METADATA_VALUE_BYTES

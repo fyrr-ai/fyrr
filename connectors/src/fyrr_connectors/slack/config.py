@@ -47,6 +47,10 @@ class Scope(ConfigModel):
         max_items=2,
     )
     bots: bool = setting(description="Include bot text, including within threads", default=False)
+    include_attachments: bool = setting(
+        description="Index files shared in selected channels with the documents extra",
+        default=False,
+    )
     include_shared: bool = setting(
         description="Opt into shared channels under fixed readers only", default=False
     )

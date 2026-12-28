@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 
 from .. import _http
-from .._atlassian_attachments import download, location
+from .._attachments import download, location
 from .._http import session as session
 from .._http import time as time
 

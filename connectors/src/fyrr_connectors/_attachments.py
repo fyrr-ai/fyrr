@@ -1,4 +1,4 @@
-"""File formats and the signed media boundary shared by Atlassian Cloud sources."""
+"""Attachment formats, bounded downloads and the Atlassian signed media boundary."""
 
 import re
 
@@ -17,7 +17,7 @@ _TYPES = {
 }
 
 
-def _body(response, retry, size, error):
+def body(response, retry, size, error):
     if response.status_code in (403, 404, 410):
         return None
     if response.status_code != 200:
@@ -37,13 +37,13 @@ def location(response):
 
 def download(response, retry, size, error, *, redirects=(302,)):
     if response.status_code not in redirects:
-        return _body(response, retry, size, error)
+        return body(response, retry, size, error)
     url = location(response)
     # Keep gateway credentials, cookies and .netrc out of the signed request.
     with _http.session() as anonymous:
         anonymous.auth = lambda request: request
         with _http.response(anonymous, "GET", url) as response:
-            return _body(response, retry, size, error)
+            return body(response, retry, size, error)
 
 
 def supported(title, kind):

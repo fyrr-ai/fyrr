@@ -10,6 +10,7 @@ from dataclasses import replace
 from functools import partial
 from heapq import merge, nlargest
 
+from .._files import require_documents
 from .._filters import accounts
 from .._http import MAX_ENTRIES
 from ..arrow import (
@@ -33,7 +34,7 @@ from ..connector import (
     SyncKind,
     _scan_batches,
 )
-from . import render, threads
+from . import attachments, render, threads
 from .auth import Identity
 from .client import ApiError, Client
 from .config import Scope, Settings
@@ -120,7 +121,11 @@ class Slack(Connector[Settings, Scope]):
         settings, scope = self.context.settings, self.context.scope
         if scope.include_shared and self.context.permissions != "fixed":
             raise ValueError("slack_shared_requires_fixed")
-        client = Client(settings.api_endpoint, settings.token.reveal())
+        if scope.include_attachments:
+            require_documents()
+        client = Client(
+            settings.api_endpoint, settings.token.reveal(), attachments=scope.include_attachments
+        )
         Identity.read(client, settings)
         yield 0
         named = _named(scope)
@@ -153,6 +158,10 @@ class Slack(Connector[Settings, Scope]):
         assert isinstance(self.settings, Settings) and isinstance(self.scope, Scope)
         if self.scope.include_shared and self.context.permissions != "fixed":
             raise ValueError("slack_shared_requires_fixed")
+        if self.scope.include_attachments:
+            require_documents()
+        self.attached: set[str] = set()
+        self.blanks = 0
         self.state = Cursor.decode(cursor, self.scope, self.settings.workspace_id)
         self.known: dict[str, str] = {}
         if self.context.next_revisions:
@@ -179,8 +188,14 @@ class Slack(Connector[Settings, Scope]):
                         span = int(match[2]), int(match[3])
                         self.origins[channel, stamp] = span
                         runs[channel].add(span)
+            elif re.fullmatch(
+                rf"slack:{self.settings.workspace_id}:[CG][A-Z0-9]{{2,31}}:file:F[A-Z0-9]{{2,31}}",
+                key,
+            ):
+                self.attached.add(key)
         self.split_runs = {key: merged(spans) for key, spans in runs.items()}
-        self.known_ids = live | set(self.state.channels)
+        self.file_channels = {k.split(":")[2] for k in self.attached}
+        self.known_ids = live | set(self.state.channels) | self.file_channels
         self.client = Client(self.settings.api_endpoint, self.settings.token.reveal())
         self.identity = Identity.read(self.client, self.settings)
         remembered = (token or "").split(":", 2)[2:] or [self.state.seen]
@@ -771,6 +786,9 @@ class Slack(Connector[Settings, Scope]):
         longest = min(behind, default=(0, None))[1]
         return [item for item in channels if item.id == longest or item.id in self.blank]
 
+    def _without_text(self):
+        return self.blanks
+
     def content(self, cursor):
         self._open(cursor)
         self.split: set[str] = set()
@@ -894,7 +912,9 @@ class Slack(Connector[Settings, Scope]):
             if pending and over():
                 yield flush()
             identity = change.root_id.split(":")[2]
-            if identity not in self.channels:
+            if identity not in self.channels and not (
+                isinstance(change, Delete) and change.root_id in self.attached
+            ):
                 return
             pending[change.root_id] = change
             weights[change.root_id] = weight
@@ -994,6 +1014,10 @@ class Slack(Connector[Settings, Scope]):
                                 if key.split(":")[2] in self.unchecked:
                                     del pending[key]
                         lose(channel.id, error)
+            if self.scope.include_attachments or self.attached:
+                for change in attachments.changes(self):
+                    yield from take(change)
+                    yield from checkpoint()
             yield flush()
 
         yield from _scan_batches(scan(), partial, kept)
@@ -1012,8 +1036,14 @@ class Slack(Connector[Settings, Scope]):
         next run may find deleted."""
         return ":" + self.note if self.note else ""
 
-    def _access(self, cursor):
+    def _access(self, cursor, *, permissions=False):
         self._open(token=cursor)
+        self.proven = set()
+        if permissions:
+            for key in sorted(self.file_channels & self.channels.keys()):
+                for file in attachments.files(self, self.channels[key]):
+                    if file.matches(self.known.get(file.root_id, ""), (), self.context.limits):
+                        self.proven.add(file.root_id)
         snapshot = AccessSnapshot.read(
             self.client, self.channels, self.scope, self.settings, self.known_ids
         )
@@ -1023,7 +1053,7 @@ class Slack(Connector[Settings, Scope]):
     def permissions(self, cursor):
         if self.context.permissions == "fixed":
             return
-        access = self._access(cursor)
+        access = self._access(cursor, permissions=True)
         check_channels(self)
         grants = {
             container(self.identity.workspace, key): values if key in self.channels else ()
@@ -1041,14 +1071,17 @@ class Slack(Connector[Settings, Scope]):
                 if len(pieces) == 5 and pieces[0] == "slack"
                 else None
             )
+            if ":file:" in key and (key not in self.proven or pieces[2] not in self.channels):
+                binding = None
             if binding:
                 grants.setdefault(binding, ())
+            revision = hashlib.sha256(("bind:" + str(binding)).encode()).hexdigest()
+            if key in self.proven and binding:
+                revision = f"fyrr:proof:v1:{self.known[key]}:{revision}"
             documents.append(
                 DocumentPermission(
                     root_id=key,
-                    permission_revision=hashlib.sha256(
-                        ("bind:" + str(binding)).encode()
-                    ).hexdigest(),
+                    permission_revision=revision,
                     readers=(),
                     containers=(binding,) if binding else (),
                 )

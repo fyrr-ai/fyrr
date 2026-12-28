@@ -31,6 +31,7 @@ class FakeSlack:
         self.clock = 1767225600_000000
         self.channels, self.messages, self.users, self.members = {}, {}, {}, {}
         self.requests, self.sleeps, self.hooks, self.faults = [], [], [], []
+        self.files, self.data = {}, {}
         self.page_size = 2
         self.user("U001")
         self.channel("C001", "platform")
@@ -104,6 +105,24 @@ class FakeSlack:
         self.messages[channel].append(body)
         return body
 
+    def upload(self, number, name="notes.txt", data=b"abc", channel="C001", **values):
+        key = f"F{number:03}"
+        self.data[key] = data
+        row = dict(
+            id=key,
+            name=name,
+            size=len(data),
+            mimetype="application/octet-stream",
+            mode="hosted",
+            user="U001",
+            created=self.clock // 1_000_000,
+            channels=[channel],
+            url_private_download=f"https://files.slack.com/download/{key}",
+        )
+        row.update(values)
+        self.files.setdefault(channel, {})[key] = row
+        return row
+
     def edit(self, channel, ts, text):
         self.clock += 1_000_000
         body = next(item for item in self.messages[channel] if item["ts"] == ts)
@@ -120,6 +139,7 @@ class FakeSlack:
 
     def attach(self, transport):
         transport.mount(self.origin, WorldAdapter(self.answer_request))
+        transport.mount("https://files.slack.com", WorldAdapter(self.answer_request))
         return transport
 
     def answer_request(self, request):
@@ -166,6 +186,8 @@ class FakeSlack:
             return status, body, {"Date": format_datetime(date, usegmt=True), **headers}
 
     def _answer(self, method, params):
+        if method.startswith("/download/"):
+            return self.data[method.split("/")[-1]]
         if method == "auth.test":
             return {
                 "ok": True,
@@ -187,6 +209,19 @@ class FakeSlack:
         channel = params.get("channel")
         if channel not in self.channels:
             return {"ok": False, "error": "channel_not_found"}
+        if method == "files.list":
+            files = list(self.files.get(channel, {}).values())
+            page, count = int(params["page"]), min(int(params["count"]), self.page_size)
+            return dict(
+                ok=True,
+                files=files[(page - 1) * count : page * count],
+                paging=dict(
+                    count=count,
+                    total=len(files),
+                    page=page,
+                    pages=(len(files) + count - 1) // count,
+                ),
+            )
         if method == "conversations.info":
             return {"ok": True, "channel": self.channels[channel]}
         if method == "conversations.members":
