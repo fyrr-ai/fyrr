@@ -271,8 +271,10 @@ def _walk_tree(api: _Client, repo_path: str, commit: str, prefix: str) -> list[d
         if not isinstance(body, dict) or not isinstance(body.get("truncated"), bool):
             raise ValueError(f"{prefix}_tree_invalid")
         page_total = body.get("total_count")
-        if type(page_total) is not int or not 0 <= page_total <= _http.MAX_ENTRIES:
+        if type(page_total) is not int or page_total < 0:
             raise ValueError(f"{prefix}_tree_invalid")
+        if page_total > _http.MAX_ENTRIES:
+            raise ValueError("document_limit")
         raw_tree = body.get("tree")
         rows = (
             []

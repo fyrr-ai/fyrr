@@ -326,7 +326,7 @@ def test_tree_membership_and_bounds(graph, monkeypatch):
         patch.setattr(_http, "MAX_ENTRIES", 1)
         with pytest.raises(ValueError, match="onedrive_tree_limit"):
             run(scope=scope)
-        with pytest.raises(ValueError, match="graph_response_invalid"):
+        with pytest.raises(ValueError, match="document_limit"):
             run()
     child["folder"]["childCount"] = 2
     for fresh in (

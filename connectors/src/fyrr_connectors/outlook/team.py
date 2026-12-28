@@ -35,7 +35,8 @@ def _counted_pages(api, path: str, params: dict, invalid: ValueError) -> Iterato
 
     # Count the whole collection before filtering out drafts or non-users.
     total = 0
-    for item in pages(api, path, params=params, get_page=get_page):
+    limit = ValueError("document_limit") if path.endswith("/messages") else None
+    for item in pages(api, path, params=params, get_page=get_page, entry_limit_error=limit):
         total += 1
         yield item
     if expected is not None and total != expected:
@@ -150,7 +151,7 @@ class Team:
             try:
                 fid, ids = self._list(path)
             except (ValueError, _http.ApiError) as error:
-                if str(error) == "request_limit":
+                if str(error) in ("request_limit", "document_limit"):
                     raise
                 fid, ids = "", None
             if ids is not None:

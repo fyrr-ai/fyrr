@@ -447,12 +447,12 @@ class GraphFiles(
         return delegate
 
     def _children(self, api, base: str, scope: Scope, folder: str) -> Iterator[tuple[dict, str]]:
-        limit = ValueError("onedrive_tree_limit") if scope.include_subfolders else None
+        limit = ValueError("onedrive_tree_limit" if scope.include_subfolders else "document_limit")
         for item in pages(
             api, f"{base}/{folder}/children", params=_FIELDS, entry_limit_error=limit
         ):
             self._listed(1)
-            if limit and (self._entries or 0) > _http.MAX_ENTRIES:
+            if scope.include_subfolders and (self._entries or 0) > _http.MAX_ENTRIES:
                 raise limit
             identity = _identity(item, scope, folder)
             if identity is not None:

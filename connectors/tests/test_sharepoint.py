@@ -293,7 +293,7 @@ if __name__ == "__main__":
         sys.stdin.read()
 
 
-def test_site_library_and_pages(graph):
+def test_site_library_and_pages(graph, monkeypatch):
     responses = graph.responses
     responses.update(library_files())
     file = responses[ITEM]
@@ -319,6 +319,11 @@ def test_site_library_and_pages(graph):
     assert same == page and blocked["root_id"] == item["root_id"]
     assert blocked["sections"] == [{"text": "\0"}]
     assert graph.calls[-1][0] == CHILDREN
+
+    monkeypatch.setattr("fyrr_connectors._http.MAX_ENTRIES", 2)
+    responses[CHILDREN]["value"] = [dict(file, id=f"item{i}") for i in range(3)]
+    with pytest.raises(ValueError, match="document_limit"):
+        graph.run("reconcile", LIBRARY)
 
 
 @pytest.mark.parametrize("provider", ["onedrive", "sharepoint"])

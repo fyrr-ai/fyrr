@@ -1042,6 +1042,10 @@ def test_team_mailboxes(team, monkeypatch):
         patch.setattr("fyrr_connectors._http.MAX_ENTRIES", 4)
         with pytest.raises(ValueError, match="document_limit"):
             team.listed()
+        patch.setitem(team.messages, "a@example.com", ["a", "b", "c", "d", "e"])
+        with pytest.raises(ValueError, match="document_limit"):
+            team.listed()
+    team.windows.clear()
     known, calls, windows = team.known, team.calls, team.windows
     source, grants, listed = team.source, team.grants, team.listed
     members = team.members
