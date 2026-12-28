@@ -126,6 +126,7 @@ def test_onyx_export(tmp_path, monkeypatch, caplog):
             logger.warning("Failed to fetch attachments for page %s: %s", 1, exc)
 
     attachment = "Error processing attachment %s: %s"
+    confluence = "Attachment %s encountered error: %s"
 
     def reported(_, warning):
         yield cases[0]
@@ -138,6 +139,9 @@ def test_onyx_export(tmp_path, monkeypatch, caplog):
         ("Item %s details not found, skipping", "2"),
         (attachment, "a.csv", "Failed to download attachment: 500"),
         (attachment, {"unexpected": True}),
+        (confluence, "a.txt", "Failed to process attachment: 404"),
+        ("Jira bulk fetch returned %s of %s requested issues; skipped ids: %s", 1, 2, ["2"]),
+        ("Zoom transcript for session %s occurrence %s has no download URL; skipping", "1", "2"),
     ):
         counts = export["Counts"]()
         with pytest.raises(export["Refused"]):
@@ -151,6 +155,10 @@ def test_onyx_export(tmp_path, monkeypatch, caplog):
         yield cases[0]
         logger.warning(attachment, "a.zip", "Unsupported file type: a.zip")
         logger.warning(attachment, "b.txt", "No text extracted for b.txt")
+        logger.warning(confluence, "b.txt", "No extractable text")
+        logger.warning(
+            "Skipping retrieval of %s because because page data is missing", "ri:blog-post"
+        )
 
     counts = export["Counts"]()
     snapshot(tmp_path / "healthy", "private-42", _process_page, counts)

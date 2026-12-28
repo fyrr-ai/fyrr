@@ -67,21 +67,28 @@ def check_reads(counts):
     failed = False
 
     def skipped_read(record):
-        # Drupal Wiki uses one template for failures, unsupported types and empty files.
-        if record.msg == "Error processing attachment %s: %s":
+        # Drupal Wiki and Confluence also use these warnings for empty or unsupported files.
+        if record.msg in (
+            "Error processing attachment %s: %s",
+            "Attachment %s encountered error: %s",
+        ):
             match record.args:
                 case (_, str() as reason):
                     return reason.startswith("Failed to ")
                 case _:
                     return True
         # Inspect only the template. Some connectors report a skip outside an except block.
+        if record.msg in (
+            "Jira bulk fetch returned %s of %s requested issues; skipped ids: %s",
+            "Zoom transcript for session %s occurrence %s has no download URL; skipping",
+        ):
+            return True
         message = record.msg.casefold() if isinstance(record.msg, str) else ""
         return "skipping" in message and any(
             term in message
             for term in (
                 "failed",
                 "invalid",
-                "missing",
                 "unreadable",
                 "without id",
                 "not found",
