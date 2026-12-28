@@ -1,8 +1,9 @@
 # Contributing
 
 Thank you for helping. This guide covers the build host, the one
-verification command and the rules every change follows. Security issues go
-through [SECURITY.md](SECURITY.md), not public issues.
+verification command and the rules every change follows. Ask questions in
+[Discussions](https://github.com/fyrr-ai/fyrr/discussions/categories/q-a).
+Security issues go through [SECURITY.md](SECURITY.md), not public issues.
 
 ## A first change
 
@@ -23,7 +24,11 @@ with an empty cache. The test took 0.99 s and printed `1 passed`.
 After an edit, repeat only the last command (0.26 s here). To select another
 test, give pytest its file path and function name separated by `::`.
 The [connector guide](docs/connectors/authoring.md) walks through this test.
-For changes to fyrr itself, start with the build host below.
+
+Then take a [good first issue](https://github.com/fyrr-ai/fyrr/labels/good%20first%20issue).
+Each names the files, the expected result and the command that checks it. None
+needs a paid account. A change to a bundled connector needs only uv. For
+changes to fyrr itself, start with the build host below.
 
 ## Build host
 

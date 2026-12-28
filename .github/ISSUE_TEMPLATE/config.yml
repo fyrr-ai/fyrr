@@ -3,3 +3,9 @@ contact_links:
   - name: Report a vulnerability privately
     url: https://github.com/fyrr-ai/fyrr/security/advisories/new
     about: Follow SECURITY.md. Do not disclose vulnerabilities, including authorization bypasses, in public issues.
+  - name: Ask a question
+    url: https://github.com/fyrr-ai/fyrr/discussions/new?category=q-a
+    about: Get help with the setup, a connector or your search results. Remove secrets, tokens and document content.
+  - name: Show how you use fyrr
+    url: https://github.com/fyrr-ai/fyrr/discussions/new?category=show-and-tell
+    about: Tell others what you search and which client you use.
