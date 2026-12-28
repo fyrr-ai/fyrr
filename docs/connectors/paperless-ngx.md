@@ -64,6 +64,10 @@ retries). A failed or incomplete read leaves old documents visible.
 
 ## Check locally
 
+The daily Docker check uploads a text file and waits for Paperless-ngx
+to process it. A fixed reader finds the text and an outsider cannot.
+This check does not exercise OCR on images.
+
 1. Follow the [Docker Compose setup](https://docs.paperless-ngx.com/setup/)
    in a disposable directory with port mapping `127.0.0.1:8000:8000`. Open
    `http://127.0.0.1:8000`, create the admin and test account, and use that

@@ -267,6 +267,11 @@ def exercise(
                 and {hit["source_type"] for hit in found} == {f"{name}-issue", f"{name}-file"}
                 and all(query in (hit["content"] or "") for hit in found)
             )
+        elif name == "mattermost":
+            ok = {hit["source_type"] for hit in found if query in (hit["content"] or "")} == {
+                "mattermost-thread",
+                "mattermost-window",
+            }
         elif name == "linear":
             ok = any(hit["root_id"] == root_id and query in (hit["content"] or "") for hit in found)
         elif name == "jira" and scope.get("include_attachments"):
@@ -448,6 +453,7 @@ def main():
         text=True,
     )
     try:
+        assert server.stdout is not None
         endpoint = server.stdout.readline().strip().split()[-1]
         if not re.fullmatch(r"http://127\.0\.0\.1:[0-9]+/v1", endpoint):
             sys.exit("Embedding server unavailable")

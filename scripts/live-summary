@@ -105,7 +105,8 @@ def main():
         print(
             f"## Repeatable access and revocation checks: {total}/{len(names)}",
             f"[Run evidence]({run}). {fixed} additional fixed-reader checks passed on isolated "
-            "servers or with managed credentials. These prove local filtering only. "
+            "servers or with managed credentials. A fixed reader finds the document "
+            "and an outsider cannot. "
             "Public observations, reader list edits and RustFS compatibility do not count "
             "as upstream revocation. "
             f"{simulated} connectors passed against local stand-ins. SIMULATED proves what Fyrr "

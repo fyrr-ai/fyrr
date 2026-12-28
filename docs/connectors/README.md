@@ -139,7 +139,7 @@ supports `fixed`.
 | [Notion](notion.md) | `notion` | Pages and database rows under the pages you select | Profiles | Daily |
 | [OneNote](onenote.md) | `onenote` | Pages in one section | Profiles | Simulated |
 | [Outline](outline.md) | `outline` | Published documents in one collection | Imported | Daily |
-| [Paperless-ngx](paperless-ngx.md) (needs v0.3.0) | `paperless-ngx` | Current OCR text and metadata of visible documents | Fixed readers only | Simulated |
+| [Paperless-ngx](paperless-ngx.md) (needs v0.3.0) | `paperless-ngx` | Current OCR text and metadata of visible documents | Fixed readers only | Reads daily |
 
 ### Issues and code
 
@@ -171,7 +171,7 @@ supports `fixed`.
 | [Google Chat](google-chat.md) | `google-chat` | Text messages in one named space | Profiles | Simulated |
 | [Granola](granola.md) (needs v0.3.0) | `granola` | Meeting summaries and transcripts | Fixed readers only | Simulated |
 | [IMAP](imap.md) | `imap` | Messages in one mailbox | Profiles | Daily |
-| [Mattermost](mattermost.md) (needs v0.3.0) | `mattermost` | Threads and conversations in one public channel | Fixed readers only | Simulated |
+| [Mattermost](mattermost.md) (needs v0.3.0) | `mattermost` | Threads and conversations in one public channel | Fixed readers only | Reads daily |
 | [Microsoft Teams](teams.md) | `teams` | One channel or all standard channels of a team (needs v0.3.0) | Profiles for one channel | Simulated |
 | [Outlook](outlook.md) | `outlook` | One folder in one mailbox or an Entra group (team mail needs v0.3.0) | Profiles or mailbox owners | Simulated |
 | [Outlook Calendar](outlook-calendar.md) | `outlook-calendar` | Events in one calendar and date range | Profiles | Simulated |
