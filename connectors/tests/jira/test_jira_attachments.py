@@ -158,6 +158,12 @@ def test_jira_files_only_in_restricted_comments(jira, jira_index):
         (unicodedata.normalize("NFD", "příloha.txt"), "PŘÍLOHA.txt"),
         ("my plan.txt", "my\u00a0plan.txt"),
         ("secret.txt", "_secret.txt_"),
+        ("secret.txt", "-secret.txt-"),
+        ("secret.txt", "secret.txt.Nesdílet"),
+        ("secret.txt", "①secret.txt"),
+        ("secret.txt", "viz…secret.txt"),
+        ("secret.txt", "secret.txt\N{FULLWIDTH HYPHEN-MINUS}社外秘"),
+        ("secret.txt", "secret.txt™"),
         ("notes.txt", {"type": "expand", "attrs": {"title": "notes.txt"}}),
         ("notes.txt", {"type": "nestedExpand", "attrs": {"title": "notes.txt"}}),
         (
@@ -203,6 +209,12 @@ def test_jira_restricted_file_references(jira, jira_index, name, reference):
         ("a.txt", "data.txt", None),
         ("report.pdf.md", "final-report.pdf.md", None),
         ("plan.txt", "plan.txt.md", None),
+        ("plan.txt", "my_plan.txt", None),
+        ("plan.txt", "nášplan.txt", None),
+        ("plan.txt", "2026 plan.txt", None),
+        ("plán.txt", "výročníplán.txt", None),
+        ("Q3 report.txt", "report.txt", "comment"),
+        ("Q3 report.txt", "report.txt", "link"),
     ],
 )
 def test_jira_distinguishes_similar_attachment_names(jira, jira_index, visible, hidden, public):

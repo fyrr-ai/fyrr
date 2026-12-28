@@ -20,6 +20,14 @@ _LINK = re.compile(
 _MEDIA = re.compile(r"https://api\.media\.atlassian\.com/file/([\w-]+)")
 
 
+def _normalized(value):
+    return unicodedata.normalize("NFKC", value).casefold()
+
+
+def _longest(names):
+    return "|".join(map(re.escape, sorted(names, key=len, reverse=True)))
+
+
 def _strings(data):
     """Card data can nest link targets in arbitrary JSON objects and arrays."""
     stack = [data]
@@ -91,13 +99,15 @@ def _references(values, origins=()):
         body = unquote(raw)
         if raw != body:
             body = raw + "\n" + body
-        body = unicodedata.normalize("NFKC", body).casefold()
+        body = _normalized(body)
         media.update(_MEDIA.findall(body))
     ids.update(a or b for a, b in _LINK.findall(body))
     return ids, media, body
 
 
 def _hidden(connector, fields, comments, rows):
+    if not rows or connector.context.permissions != "sync":
+        return set()
     public = [fields.get("summary"), fields.get("description")]
     for key in connector.scope.fields:
         value = fields.get(key)
@@ -111,24 +121,20 @@ def _hidden(connector, fields, comments, rows):
     hidden, secret_media, secret = _references(private)
     origins = (connector.identity.site.casefold() + "/", connector.client.origin.casefold() + "/")
     shown, open_media, visible = _references(public, origins)
+    # Match each span once so "Q3 report.txt" cannot also name "report.txt".
     names = Counter(row["filename"].casefold() for row in rows)
+    secret_names = set(re.findall(_longest({_normalized(row["filename"]) for row in rows}), secret))
+    public_names = set(re.findall(rf"(?<![\w.-])(?:{_longest(names)})(?![\w-]|\.\w)", visible))
     for row in rows:
         identity, name = str(row["id"]), row["filename"].casefold()
-        pattern = rf"(?<![\w.-]){re.escape(name)}(?![\w-]|\.\w)"
         content = unquote(row.get("content", "")).casefold()
         url_pattern = re.escape(content) + r"(?![\w-])"
-        # Keep adjacent CJK text and underscores as delimiters, but distinguish
-        # separate files such as plan.txt and final-plan.txt.
-        private_name = unicodedata.normalize("NFKC", row["filename"]).casefold()
-        private_pattern = re.escape(private_name)
-        if re.match("[a-z0-9]", private_name):
-            private_pattern = r"(?<![a-z0-9.-])" + private_pattern
-        if re.search("[a-z0-9]$", private_name):
-            private_pattern += r"(?![a-z0-9-]|\.[a-z0-9])"
-        if re.search(private_pattern, secret) or (content and re.search(url_pattern, secret)):
+        if _normalized(row["filename"]) in secret_names or (
+            content and re.search(url_pattern, secret)
+        ):
             hidden.add(identity)
         # An ambiguous public filename cannot release either copy.
-        if (names[name] == 1 and re.search(pattern, visible)) or (
+        if (names[name] == 1 and name in public_names) or (
             content and re.search(url_pattern, visible)
         ):
             shown.add(identity)
@@ -170,11 +176,7 @@ def files(connector, issue, comments):
         ):
             raise error
         seen.add(identity)
-    hidden = (
-        _hidden(connector, fields, comments, rows)
-        if rows and connector.context.permissions == "sync"
-        else set()
-    )
+    hidden = _hidden(connector, fields, comments, rows)
     project = connector.projects[number(fields["project"]["id"])]
     parent = _fit(f"{issue['key']} {fields.get('summary') or ''}", MAX_METADATA_VALUE_BYTES // 2)
     result = {}
