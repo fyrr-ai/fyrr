@@ -48,8 +48,12 @@ def stamp(value):
 
 
 def fingerprint(settings, scope):
-    # An unset `fields` is left out, so cursors written before the key existed stay valid.
-    described = {key: value for key, value in asdict(scope).items() if value or key != "fields"}
+    # Leave out new defaults so older cursors stay valid.
+    described = {
+        key: value
+        for key, value in asdict(scope).items()
+        if value or key not in ("fields", "include_attachments")
+    }
     return hashlib.sha256(
         json.dumps(["jira-1", settings.cloud_id, described], sort_keys=True).encode()
     ).hexdigest()

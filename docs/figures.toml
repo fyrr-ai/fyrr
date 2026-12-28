@@ -128,7 +128,7 @@ texts = ["16 MiB, the connector retries the same offset with half as many pages"
 
 [[limit]]
 doc = "docs/connectors/jira.md"
-texts = ["the 16 KiB cursor limit"]
+texts = ["the 16 KiB cursor limit", "`writer.document_max_bytes` or 16 MiB"]
 
 [[limit]]
 doc = "docs/connectors/linear.md"

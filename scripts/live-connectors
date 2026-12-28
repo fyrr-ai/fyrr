@@ -264,6 +264,14 @@ def exercise(
             raise AssertionError("expected only the Reporter's issue comment and file")
         if name == "linear":
             ok = any(hit["root_id"] == root_id and query in (hit["content"] or "") for hit in found)
+        elif name == "jira" and scope.get("include_attachments"):
+            prefix = root_id.replace(":issue:", ":attachment:") + ":"
+            ok = any(
+                hit["source_type"] == "jira-attachment"
+                and hit["root_id"].startswith(prefix)
+                and query in (hit["content"] or "")
+                for hit in found
+            )
         elif name == "confluence" and scope.get("include_attachments"):
             ok = any(
                 hit["source_type"] == "confluence-attachment"

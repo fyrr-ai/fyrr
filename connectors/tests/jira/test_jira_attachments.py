@@ -1,0 +1,223 @@
+"""Attached files through Jira's content, reconciliation and permission feeds."""
+
+from dataclasses import asdict, replace
+
+import pytest
+from fake_jira import WorldAdapter, adf
+
+from fyrr_connectors import _http, runtime
+from fyrr_connectors.arrow import rows_to_json
+
+
+def downloads(jira):
+    return [path for method, path, _ in jira.requests if method == "GET" and "/attachment/" in path]
+
+
+def test_jira_files_change_without_an_issue_edit(jira, jira_index):
+    from documents import pdf, word
+
+    jira.issue(100, attachment=[])
+    fields = jira.issue(101, summary="Návod")["fields"]
+    for i, (name, data) in enumerate(
+        [
+            ("read me.txt", "Příliš"),
+            ("spec.pdf", pdf()),
+            ("plán.docx", word("文書")),
+            ("notes.md", "# Steps"),
+            ("page.html", "<p>Example</p>"),
+        ],
+        1,
+    ):
+        jira.attachment(101, i, name, data)
+    jira.clock += 600
+    assert len(jira_index.sync()) == 2 and not downloads(jira)
+    jira_index.scope["include_attachments"] = True
+    jira_index.limits = replace(jira_index.limits, max_rows=2)
+    rows = jira_index.sync()
+    assert len(rows) == 5
+    for row, item, text in zip(
+        rows.values(),
+        fields["attachment"],
+        ["Příliš", "Document number 42", "文書", "# Steps", "Example"],
+        strict=True,
+    ):
+        meta = row["metadata"]
+        assert meta["source_type"] == "jira-attachment" and meta["project"] == "P1"
+        assert meta["source_uri"] == jira.site + "/browse/P1-101"
+        assert item["filename"] in meta["title"] and "P1-101 Návod" in meta["title"]
+        assert text in row["sections"][0]["text"] and row["readers"] == ["grp:staff"]
+    jira.requests.clear()
+    assert not jira_index.sync() and jira_index.listing() == jira_index.published.keys()
+    assert not downloads(jira)
+    fields["attachment"].pop()
+    fields["attachment"][0]["size"] = 3
+    jira.files["1"] = b"new"
+    jira.attachment(101, 6, "added.txt", "added")
+    changes = jira_index.sync()
+    assert sorted(c["op"] for c in changes.values()) == ["delete", "upsert", "upsert"]
+    assert downloads(jira) == ["/attachment/content/1", "/attachment/content/6"]
+    fields["attachment"].pop()
+    assert not any(root.endswith(":6") for root in jira_index.listing())
+    del fields["attachment"]
+    with pytest.raises(ValueError, match="jira_response_invalid"):
+        jira_index.listing()
+    jira_index.scope["include_attachments"] = False
+    assert len(jira_index.sync()) == 5 and len(jira_index.published) == 2
+
+
+def test_jira_files_only_in_restricted_comments(jira, jira_index):
+    jira_index.mode = "sync"
+    jira_index.scope.update(
+        include_attachments=True, skip_comment_authors=["bot"], fields=["customfield_1"]
+    )
+    jira.issue(101, description=adf("Also DOC.txt"), customfield_1="[^field.txt]")
+    for i, name in enumerate(
+        ["doc", "open", "field", "direct", "same", "same", "secret", "媒体"], 1
+    ):
+        jira.attachment(101, i, name + ".txt", str(i))
+    comment = jira.comment(
+        101,
+        201,
+        "doc.txt open.txt field.txt !same.txt! 媒",
+        visibility={"type": "group", "identifier": "g1"},
+        author={"accountId": "bot"},
+    )
+    comment["body"]["content"][0]["content"].append({"type": "text", "text": "体.TXT"})
+    public = jira.comment(101, 202, "open.txt")["body"]
+    public["content"][0]["content"][0]["marks"] = [
+        {"type": "link", "attrs": {"href": jira.site + "/secure/attachment/5/same.txt"}}
+    ]
+    jira.comment(101, 203, "secret.txt", jsdPublic=False)
+    jira.comment(101, 205, "https://other.invalid/rest/api/3/attachment/content/7")
+    initial = {d.root_id: d for b in jira_index.run("permissions") for d in b.documents}
+    jira_index.sync()
+    parent = f"jira:{jira.cloud}:issue:101"
+
+    def files():
+        return {int(root.split(":")[-1]) for root in jira_index.published if root != parent}
+
+    def grants():
+        return {d.root_id: d for b in jira_index.run("permissions") for d in b.documents}
+
+    assert files() == {1, 2, 3, 4, 5}
+    records = grants()
+    assert initial == records
+    assert records.keys() == jira_index.published.keys() == jira_index.listing()
+    for root in records.keys() - {parent}:
+        assert records[root].containers == records[parent].containers
+        assert records[root].permission_revision.startswith(
+            "fyrr:proof:v1:" + jira_index.revisions[root] + ":"
+        )
+    comment["body"]["content"].append(
+        {"type": "mediaGroup", "content": [{"type": "mediaInline", "attrs": {"id": "opaque"}}]}
+    )
+    for i in range(1, 9):
+        media = "opaque" if i == 4 else "other"
+        jira.fail(
+            f"/attachment/content/{i}",
+            303,
+            times=3,
+            headers={"Location": f"https://api.media.atlassian.com/file/{media}/binary"},
+        )
+    assert not grants()[f"jira:{jira.cloud}:attachment:101:4"].containers
+    jira_index.sync()
+    assert files() == {1, 2, 3, 5}
+    jira.faults.clear()
+    public["content"].append(
+        {"type": "mediaSingle", "content": [{"type": "media", "attrs": {"id": "4"}}]}
+    )
+    jira_index.sync()
+    assert 4 in files()
+    public["content"].pop()
+    comment["body"] = adf("See " + jira.site + "/rest/api/3/attachment/content/4")
+    jira.comment(101, 204, "private", visibility={"type": "group", "identifier": "g1"})
+    assert all(not d.readers and not d.containers for d in grants().values())
+    jira_index.sync()
+    assert 4 not in files()
+    jira.levels[1][20] = [{"type": "group", "value": "g1"}]
+    jira.edit(101, security={"id": "20"})
+    records = grants()
+    assert records[parent].readers and not records[parent].containers
+    assert all(d.readers == records[parent].readers for d in records.values())
+    jira.delete(101)
+    assert all(not g.readers and not g.containers for g in grants().values())
+    assert len(jira_index.sync()) == len(records) and not jira_index.published
+
+
+def test_jira_skips_replace_indexed_files(jira, jira_index):
+    jira_index.scope["include_attachments"] = True
+    fields = jira.issue(101)["fields"]
+    for i in range(1, 4):
+        jira.attachment(101, i, "old.txt", "old")
+    jira_index.sync()
+    fields["attachment"] = []
+    jira.attachment(101, 1, "big.txt", "", size=65537)
+    jira.attachment(101, 2, "image.bmp", "bytes")
+    jira.attachment(101, 3, "blank.txt", " ")
+    source = dict(
+        provider="jira",
+        source_id="jira",
+        settings=jira_index.settings,
+        scope=jira_index.scope,
+        permissions="fixed",
+        readers=jira_index.readers,
+        limits=asdict(jira_index.limits),
+    )
+    pages = iter([list(jira_index.revisions.items())])
+    skipped = {}
+    run = runtime.run(
+        source, "content", jira_index.cursor, (None, lambda: next(pages, [])), skipped=skipped
+    )
+    changes = []
+    with pytest.raises(StopIteration) as done:
+        while True:
+            changes.extend(rows_to_json(next(run)[1]))
+    assert [row["op"] for row in changes] == ["delete"] * 3
+    assert done.value.value == 1 and skipped == {"too_large": 1, "unsupported_type": 1}
+
+
+def test_jira_download_isolation_and_redirects(jira, jira_index, monkeypatch):
+    jira_index.scope["include_attachments"] = True
+    jira.issue(100, attachment=[])
+    jira.issue(101, attachment=[])
+    jira_index.sync()
+    jira.delete(100)
+    for i, status in enumerate((403, 404, 410), 1):
+        jira.attachment(101, i, "lost.txt", "bad")
+        jira.fail(f"/attachment/content/{i}", status)
+    jira.attachment(101, 4, "ok.txt", "yes")
+
+    def media(request):
+        assert "Authorization" not in request.headers and "Cookie" not in request.headers
+        return 200, b"yes", {}
+
+    original = _http.session
+
+    def anonymous():
+        session = original()
+        session.mount("https://", WorldAdapter(media))
+        return session
+
+    monkeypatch.setattr(_http, "session", anonymous)
+    monkeypatch.setattr(
+        "requests.sessions.get_netrc_auth",
+        lambda url: ("user", "secret") if "api.media." in url else None,
+    )
+    jira.fail(
+        "/attachment/content/4",
+        303,
+        headers={"Location": "https://api.media.atlassian.com/file/ok/binary"},
+    )
+    changes = jira_index.sync()
+    assert sum(c["op"] == "delete" for c in changes.values()) == 1
+    assert (
+        sum(c["sections"][0]["text"] == "\0" for c in changes.values() if c["op"] == "upsert") == 3
+    )
+    assert len(jira_index.published) == 2
+    jira.fail(
+        "/attachment/content/1",
+        303,
+        headers={"Location": "https://api.media.atlassian.com.example/secret"},
+    )
+    with pytest.raises(ValueError, match="invalid_download_redirect"):
+        jira_index.sync()

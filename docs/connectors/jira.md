@@ -3,7 +3,8 @@
 > **In short**
 >
 > - **Reads** issues and their comments in the Jira Cloud projects you select.
-> - **Leaves out** attachments, work logs, and the content of linked issues.
+>   You can also search [attached files](#attachments-needs-v030).
+> - **Leaves out** work logs and the content of linked issues.
 > - **Needs** the scoped API token of a service account.
 > - **Rights with `sync`** come from Jira: who may browse the project, the security level of
 >   the issue, and the restriction of each comment. This works for company-managed
@@ -60,6 +61,7 @@ fields = ["customfield_10042"]
 | `scope.issue_types` | IDs of issue types. Empty means all |
 | `scope.labels` | Read only issues with at least one of these labels, at most 64 |
 | `scope.skip_comment_authors` | IDs of accounts whose comments are left out |
+| `scope.include_attachments` | Search [attached files](#attachments-needs-v030). Off by default |
 | `scope.fields` | Up to 16 [custom fields](#custom-fields) to index |
 | `settings.corporate_domains` | The e-mail domains whose accounts [connect by themselves](#connect-people). By default `identity.directory.verified_domains` |
 
@@ -118,6 +120,41 @@ Only readers of the comment get its link. For issue fields, use `source_uri`, wh
 always opens the issue.
 
 Older records keep the issue link until the writer publishes a change to the issue.
+
+### Attachments (needs v0.3.0)
+
+Set `include_attachments = true` under `[sources.scope]` and install the
+`documents` extra of `fyrr-connectors`. The [Jira attachment API](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issue-attachments/)
+uses the existing `read:jira-work` scope (granular scope `read:attachment:jira`).
+Allow the writer to reach `api.media.atlassian.com`. Leaving the option off
+adds no requests.
+
+Each `jira-attachment` hit names the issue key, summary and filename, opens
+the issue and uses the project key for `project`. With `fixed`, the configured
+readers see every file the service account can download.
+
+With `sync`, files inherit the issue's readers. Give the service account access
+to all restricted comments so it can check their references, including those
+by skipped authors. Jira can expose a file [mentioned in a restricted comment](https://jira.atlassian.com/browse/JRACLOUD-3893)
+to other issue readers. fyrr leaves it out unless the issue text or an
+unrestricted comment also mentions it. A public filename shared by several
+files is insufficient to identify one. Files attached directly without a
+comment are included. If comment restrictions change, the permissions pass
+withholds access to the affected issue and files until content catches up.
+
+Content and permissions recheck all issues and comments on every pass.
+Reconciliation also checks the files and comments on each issue. An
+unresolved media ID can cost one extra `HEAD` request per file. If the ID
+cannot be matched safely, fyrr leaves out the possible restricted files.
+Each new or changed file takes one download and usually one redirect.
+Incremental reads skip matching indexed files. A full read downloads them again.
+
+fyrr reads UTF-8 text, Markdown, CSV, HTML, PDF, DOCX, XLSX and PPTX.
+`writer sync` and [`writer status --sources`](../cli.md#status) count files over
+`writer.document_max_bytes` or 16 MiB as `too_large`, unknown formats as
+`unsupported_type` and files without extractable text as `without_text`.
+A commit removes their previous text. A refused or missing download goes
+into quarantine and the next content read retries it.
 
 ### Find an issue by its key
 
@@ -203,7 +240,7 @@ If a complete read skips every project, it reports `configuration_error: true`.
 skipped project, put it in a separate source with `fixed` and choose its readers.
 
 **When the restrictions of comments change,** the text in the index no longer fits them.
-Permissions runs then fail until the new text is committed. If the new text cannot be
+By default, permissions runs then fail until the new text is committed. If the new text cannot be
 indexed because it is in [quarantine](../architecture.md#terms), the issue is deleted from
 the index. It comes back with the first version that can be.
 

@@ -207,7 +207,9 @@ indexed content stays the same. Add `--only <provider>` to repeat one check.
   person, because the connector grants nothing to service accounts, so the check
   asks Jira for that person's effective permission. It also syncs members and
   links the person in a local directory snapshot. The sync account signs in like
-  the one for Confluence.
+  the one for Confluence. To check attachments, keep `expected.root_id` set
+  to the issue, set `scope.include_attachments` to `true` and use a word found
+  only in an attached file for `expected.query`.
 - **Salesforce** deletes and creates the share of one private record for a
   read-only user. The entry also needs a `reader` object with that user's
   `user_id` and `username`. The user signs in with the OAuth JWT bearer flow.

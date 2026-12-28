@@ -39,6 +39,7 @@ class FakeJira:
         self.faults = []
         self.projects = {}
         self.issues = {}
+        self.files = {}
         self.archived = set()
         self.comments = {}
         self.users = {}
@@ -124,6 +125,23 @@ class FakeJira:
         }
         self.comments.setdefault(identity, [])
         return self.issues[identity]
+
+    def attachment(self, issue, identity, filename, data, **attrs):
+        data = data.encode() if isinstance(data, str) else data
+        self.files[str(identity)] = data
+        item = (
+            dict(
+                id=str(identity),
+                filename=filename,
+                size=len(data),
+                created=self.date(),
+                mimeType="application/octet-stream",
+                content=f"{self.site}/rest/api/3/attachment/content/{identity}",
+            )
+            | attrs
+        )
+        self.issues[issue]["fields"].setdefault("attachment", []).append(item)
+        return item
 
     def comment(self, issue, identity, body="Comment.", **attrs):
         self.clock += 1
@@ -272,6 +290,8 @@ class FakeJira:
         if path == "/search/jql":
             return self.search(body)
         parts = path.strip("/").split("/")
+        if parts[:2] == ["attachment", "content"]:
+            return self.files[parts[2]]
         if parts[0] == "project":
             identity = int(parts[1])
             project = self.projects.get(identity)

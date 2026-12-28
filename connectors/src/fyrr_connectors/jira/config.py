@@ -85,6 +85,9 @@ class Scope(ConfigModel):
     labels: list[str] = setting(
         description="Any-of exact labels", default_factory=list, max_items=64
     )
+    include_attachments: bool = setting(
+        default=False, description="Extract text from issue attachments with the documents extra"
+    )
     skip_comment_authors: list[str] = setting(
         description="Opaque account IDs to omit", default_factory=list, max_items=256
     )

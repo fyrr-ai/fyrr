@@ -12,9 +12,10 @@ from .client import number
 class Comment:
     id: int
     body: dict
+    omitted: bool = False
 
     @classmethod
-    def read(cls, client, issue, skip):
+    def read(cls, client, issue, scope):
         result = {}
         for body in client.snapshot(f"/issue/{issue}/comment", "comments", order="created"):
             if not isinstance(body, dict):
@@ -26,8 +27,11 @@ class Comment:
                 raise ValueError("jira_comment_parent_mismatch")
             author = body.get("author")
             account = author.get("accountId") if isinstance(author, dict) else None
-            if account not in skip:
-                result[identity] = cls(identity, body)
+            if scope.include_attachments and body.get("jsdPublic") is False:
+                body = dict(body, visibility={"type": "internal"})
+            omitted = account in scope.skip_comment_authors
+            if scope.include_attachments or not omitted:
+                result[identity] = cls(identity, body, omitted)
         return tuple(result[key] for key in sorted(result))
 
     @property

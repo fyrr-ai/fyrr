@@ -47,6 +47,7 @@ Only allow the hosts of the sources you configure.
 | Azure DevOps | `dev.azure.com` | Organization, project, work item IDs, wiki and repository IDs and paths | `api_endpoint` with a PAT |
 | [Azure DevOps app](connectors/azure-devops.md#renew-the-content-token) (needs v0.3.0) | `https://login.microsoftonline.com/<tenant_id>/oauth2/v2.0/token` | Tenant ID, client ID, client secret and Azure DevOps scope | `app`, default API origin only |
 | Jira Cloud, Confluence Cloud | `api.atlassian.com`, also the Jira site for site requests | Cloud, project, issue, space, page and user IDs | `api_endpoint`, `cloud_id`, `site_url` |
+| [Jira attachments](connectors/jira.md#attachments-needs-v030) (needs v0.3.0) | `api.atlassian.com`, then `api.media.atlassian.com` | Attachment ID, then a signed URL without the API token | `scope.include_attachments` |
 | [Confluence attachments](connectors/confluence.md#attachments-needs-v030) (needs v0.3.0) | `api.atlassian.com`, then `api.media.atlassian.com` | Page and attachment IDs and version, then a signed URL without the API token | `scope.include_attachments` |
 | Asana, ClickUp, Linear, monday.com, Trello | `app.asana.com`, `api.clickup.com`, `api.linear.app`, `api.monday.com`, `api.trello.com` | Project, list, team and board queries | `api_endpoint` |
 | Airtable, Coda, GitBook, Guru, Miro, Notion | `api.airtable.com`, `coda.io`, `api.gitbook.com`, `api.getguru.com`, `api.miro.com`, `api.notion.com` | Table, document, space, collection, board and page IDs | `api_endpoint` |

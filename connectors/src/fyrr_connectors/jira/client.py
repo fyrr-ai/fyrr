@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 
 from .. import _http
+from .._atlassian_attachments import download, location
 from .._http import session as session
 from .._http import time as time
 
@@ -79,7 +80,7 @@ class Client:
                 self.flying -= 1
                 self.gate.notify_all()
 
-    def call(self, path, *, method="GET", params=None, body=None, public=False):
+    def call(self, path, *, method="GET", params=None, body=None, public=False, size=None):
         if not path.startswith("/") or ".." in path or "?" in path or "#" in path:
             raise ValueError("jira_path_invalid")
         url = (
@@ -90,12 +91,12 @@ class Client:
         while True:
             with self._turn() as alone:
                 try:
-                    return self._call(method, url, params, body, public, alone)
+                    return self._call(method, url, params, body, public, alone, size)
                 except Limited:
                     pass
 
     @_http.retry(RETRY, lambda: ApiError("transport_failure"), lambda: ApiError("rate_wait_budget"))
-    def _call(self, method, url, params, body, public, alone, *, _retry):
+    def _call(self, method, url, params, body, public, alone, size, *, _retry):
         if not alone and time.monotonic() < self.alone:
             raise Limited
         if not hasattr(self.sessions, "opened"):
@@ -104,6 +105,19 @@ class Client:
         with _http.response(
             self.sessions.opened, method, url, token, params=params, json=body
         ) as response:
+            if method == "HEAD":
+                if response.status_code in (302, 303):
+                    return location(response)
+                if response.status_code in (200, 403, 404, 405, 410):
+                    return None
+            if size is not None:
+                return download(
+                    response,
+                    _retry,
+                    size,
+                    ValueError("jira_response_invalid"),
+                    redirects=(302, 303),
+                )
             body = _http.json_response(
                 response,
                 _retry,
