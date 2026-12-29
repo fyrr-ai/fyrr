@@ -11,7 +11,8 @@ uv run --locked pytest tests/test_factory_code_memory.py
 ```
 
 Expect one passing test. It creates local Git commits and uses a real writer,
-reader and two workers. Compiler identities and spans are fixture labels.
+reader and two workers. The fixture supplies compiler identities, resolved
+references and spans.
 
 1. Keep one `Memory` in the trusted owner process per [published source](../code_publication/).
    Serialize updates and reads. Map authenticated identities to private
@@ -19,7 +20,11 @@ reader and two workers. Compiler identities and spans are fixture labels.
    [review store](../decisions/) or let a worker select its identity.
 2. After publication call `update` with the branch, complete original bytes
    and a trusted build for that commit. Supply [qualified definitions](../code_symbols/)
-   with UTF-8 byte ranges and signatures. Keep an identity across moves
+   with UTF-8 byte ranges and signatures. Set `references_digest` to a
+   digest of the compiler-resolved targets for each definition or file.
+   Include import bindings so redirecting an alias changes the digest.
+   Hash the empty set when there are no references. Missing resolution
+   gives `unknown`. Keep an identity across moves
    only with independently verified continuity. Give a replacement a fresh
    identity, even with identical text. A file uses empty name and signature
    and its entire byte range. Pass `None` for incomplete compiler coverage
@@ -36,5 +41,10 @@ reader and two workers. Compiler identities and spans are fixture labels.
    missing evidence for `unknown`. Only the owner can `inspect` prior reviews
    while authorized. Discard each response after use.
 
-The example keeps links in memory. Rebuild them by replaying the pinned
-inputs and approved topics in order. Never fall back to cached advice.
+Links live in memory. After a restart, create a new `Memory` and call
+`replay(branch, files, build)` for each trusted historical snapshot in
+order. Use the original bytes and matching build from your archive.
+Call `bind` for the reviews approved at each snapshot. This checks current
+permissions without republishing old code. Finish with `update` on the
+current publication. Until that succeeds, reads return no results.
+Never fall back to cached advice.

@@ -5,6 +5,7 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
@@ -99,26 +100,44 @@ def test_code_memory(deployment: Deployment, tmp_path: Path) -> None:
 
         git("init", "-q", "-b", "main")
         path, moved, name = "čaj a.py", "další.py", "Pokladna.pošli"
-        dep, check, other = "verify.py", "test.py", "other.md"
-        baseline = {dep: "valid = True", check: "assert valid", other: "č" * 8000}
+        dep, check, other = "verify.py", "test.py", name  # file and symbol share a name
+        baseline = {
+            dep: "def ok_check(): return True\ndef noop(): return False",
+            check: "assert valid()",
+            other: "č" * 8000,
+        }
+        pins: list[tuple[dict[str, bytes], Build]] = []
         event = 0
+
+        def publish_tree(revision: str, data: dict[str, bytes]) -> None:
+            nonlocal event
+            event += 1
+            blobs = {p: blob_sha(v) for p, v in data.items()}
+            files = {p: File(blobs[p], (v.decode(),)) for p, v in data.items()}
+            source.publish(owner, event, revision, blobs, files)
+            assert memory.lookup(team[1], (path, name)) is None
 
         def publish(
             expected: int,
             targets: tuple[tuple[str, str, str], ...],
             *,
-            body: str = "return valid",
-            params: str = "self",
+            body: str = "return valid()",
+            params: str = "self, pošli_hned",
+            imported: str = "ok_check",
+            resolved: bool = True,
             edit: dict[str, str] | None = None,
             branch: str | None = "main",
             compiler: bool = True,
         ) -> str:
-            nonlocal event
-            event += 1
             files = {**baseline, **(edit or {})}
-            facts = [Definition("file", other, "", "", 0, len(files[other].encode()))]
+            facts = [
+                Definition(
+                    "file", other, "", "", 0, len(files[other].encode()), sha256(b"").hexdigest()
+                )
+            ]
+            references = sha256(f"verify.{imported}".encode()).hexdigest() if resolved else None
             for identity, file, qualified in targets:
-                prefix = "# 📦\nclass Pokladna:\n    "
+                prefix = f"from verify import {imported} as valid\n# 📦\nclass Pokladna:\n    "
                 signature = f"def {qualified.split('.')[-1]}({params}):"
                 files[file] = f"{prefix}{signature} {body}"
                 facts.append(
@@ -129,6 +148,7 @@ def test_code_memory(deployment: Deployment, tmp_path: Path) -> None:
                         signature,
                         len(prefix.encode()),
                         len(files[file].encode()),
+                        references,
                     )
                 )
             for item in repo.glob("*"):
@@ -140,11 +160,10 @@ def test_code_memory(deployment: Deployment, tmp_path: Path) -> None:
             git("commit", "--allow-empty", "-qm", str(event))
             revision = git("rev-parse", "HEAD")
             data = {p: v.encode() for p, v in files.items()}
-            blobs = {p: blob_sha(v) for p, v in data.items()}
-            source.publish(
-                owner, event, revision, blobs, {p: File(blobs[p], (v,)) for p, v in files.items()}
-            )
+            publish_tree(revision, data)
             build = Build(revision, tuple(facts)) if compiler else None
+            if build:
+                pins.append((data, build))
             with patch.object(memory, "_evaluate", wraps=memory._evaluate) as count:
                 assert memory.update(branch, data, build) == count.call_count == expected
             return revision
@@ -166,7 +185,8 @@ def test_code_memory(deployment: Deployment, tmp_path: Path) -> None:
             memory.bind(key, topic, review)
 
         bind("payment", "pay", lesson)
-        bind("other", "other", replace(lesson, scope=Scope("main", first, [other], [], [])))
+        file_review = replace(lesson, scope=Scope("main", first, [other], [], []))
+        bind("other", "other", file_review)
 
         def verify(state: str, revision: str, target: tuple[str, str] = (path, name)) -> None:
             for reader in team[1:]:
@@ -181,6 +201,8 @@ def test_code_memory(deployment: Deployment, tmp_path: Path) -> None:
                 assert hint.reviewed_revision == first and hint.observed_revision == revision
                 assert hint.actionable == (state in ("current", "moved"))
                 assert bool(hint.correction) == (state in ("changed", "removed"))
+                if state in ("unknown", "ambiguous", "removed"):
+                    assert hint.observed is None
                 if hint.actionable:
                     assert hint.advice.review == lesson and hint.advice.passages == [text]
                     assert hint.observed.target == target
@@ -190,11 +212,39 @@ def test_code_memory(deployment: Deployment, tmp_path: Path) -> None:
             assert not memory.inspect(team[1], "payment")
 
         verify("current", first)
+        publish_tree(first, pins[0][0])  # A new event can carry the same revision.
+        memory.update("main", *pins[0])
         with pytest.raises(ValueError, match="Unpublished"):
             memory.update("main", {}, None)
-        assert not memory.recall(team[1])
+        assert not memory.recall(team[1]) and memory.lookup(team[1], (path, name)) is None
         verify("current", publish(0, (original,)))
-        verify("moved", publish(1, (("send", moved, name),)), (moved, name))
+        verify("changed", publish(1, (original,), imported="noop"))
+        swap = memory.recall(team[1])[0]
+        assert swap.observed.body == swap.original.body
+        assert swap.observed.references_digest != swap.original.references_digest
+        verify("current", publish(1, (original,)))
+        verify("unknown", publish(1, (original,), resolved=False))
+        location = ("send", moved, name)
+        second = publish(1, (location,))
+        verify("moved", second, location[1:])
+
+        memory = Memory(source, book)
+        memory.replay("main", *pins[0])
+        memory.bind("payment", "pay", lesson)
+        memory.bind("other", "other", file_review)
+        assert not memory.recall(team[1]) and not memory.inspect(team[0], "payment")
+        assert memory.lookup(team[1], location[1:]) is None
+        memory.replay("main", *pins[-1])
+        assert not memory.recall(team[1]) and memory.lookup(team[1], location[1:]) is None
+        memory.update("main", *pins[-1])
+        verify("moved", second, location[1:])
+        copy = ("other-send", "copy.py", name)
+        verify("unknown", publish(2, (location,), compiler=False), location[1:])
+        candidate = ("send", "candidate.py", name)
+        ambiguous = publish(2, (candidate, copy))
+        verify("ambiguous", ambiguous, candidate[1:])
+        assert memory.lookup(team[1], location[1:])[1] == memory.recall(team[1])[:1]
+        verify("removed", publish(1, ()), location[1:])
         renamed = ("send", moved, "Pokladna.zaplať")
         verify("moved", publish(1, (renamed,)), renamed[1:])
         verify("changed", publish(1, (original,), body="return False"))
@@ -204,7 +254,6 @@ def test_code_memory(deployment: Deployment, tmp_path: Path) -> None:
             hint = memory.recall(team[1])[0]
             assert hint.original.body == hint.observed.body
             assert hint.original.files != hint.observed.files
-        copy = ("other-send", "copy.py", name)
         verify("ambiguous", publish(1, (original, copy)))
         verify("ambiguous", publish(1, (("new", path, name),)))
         verify("removed", publish(1, ()))
