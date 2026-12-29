@@ -476,11 +476,22 @@ def held_out(ev):
     }
 
 
+def reader_override():
+    path = os.environ.get("FYRR_READER_BIN")
+    if not path:
+        return None
+    if not Path(path).is_file():
+        raise SystemExit(f"FYRR_READER_BIN is not a file: {path}")
+    return Path(path).resolve()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "target/release/fyrr")
     args = parser.parse_args()
+    override = reader_override()
     rows = corpus()
+    (ROOT / "target").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as tmp:
         reader, keys = publish(args.binary.resolve(), Path(tmp).resolve(), rows)
         with reader as server:
@@ -493,8 +504,8 @@ def main():
     env = dict(os.environ, FYRR_EVAL_BINARY=str(args.binary.resolve()))
     factory = ROOT / "examples/software-factory"
     subprocess.run([sys.executable, factory / "eval/test_replay.py"], env=env, check=True)
-    if "FYRR_READER_BIN" in env:
-        env["FYRR_READER_BIN"] = str(Path(env["FYRR_READER_BIN"]).resolve())
+    if override:
+        env["FYRR_READER_BIN"] = str(override)
     subprocess.run([sys.executable, "-m", "code_impact.replay"], cwd=factory, env=env, check=True)
     report = {"rows": len(rows), "relevance": results, "held_out": vectors}
     print(json.dumps(report, indent=2))

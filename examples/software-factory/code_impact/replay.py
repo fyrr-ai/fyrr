@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import runpy
 import subprocess
 import sys
@@ -13,7 +14,7 @@ from typing import Any
 from code_scip.graph import Site, Syntax
 
 from . import File, Link, Record, Report, impact
-from .test_impact import BRIDGE, HELPER, STAMP, TEST, Build, paths
+from .test_impact import BRIDGE, HELPER, STAMP, TEST, Build, fields, paths
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -188,6 +189,8 @@ def evaluate(full: Path, binary: Path, work: Path) -> None:
             assert hidden["pre_edit"] == result["pre_edit"][:1]
             assert "access_limited" in hidden["gaps"] and not hidden["post_edit"]["tests"]
             output = json.dumps(hidden, ensure_ascii=False)
+            for ref in re.findall(r'"(v1\.[A-Za-z0-9_-]+)"', output):
+                output += json.dumps(fields(ref), ensure_ascii=False)
             for private in ("bridge", "forward", NOTES, CONSTRAINT, DECISION):
                 assert private not in output
             bridge, shop, _ = result["post_edit"]["affected"]
@@ -206,8 +209,11 @@ if __name__ == "__main__":
     full = Path(os.environ["FYRR_EVAL_BINARY"])
     sibling = full.parent.parent / "reader/fyrr"
     binaries = [full]
-    if "FYRR_READER_BIN" in os.environ or sibling.is_file():
-        binaries.append(Path(os.environ.get("FYRR_READER_BIN", sibling)))
+    if override := ev["reader_override"]():
+        binaries.append(override)
+    elif sibling.is_file():
+        binaries.append(sibling)
+    (ROOT / "target").mkdir(exist_ok=True)
     for binary in binaries:
         with tempfile.TemporaryDirectory(dir=ROOT / "target") as tmp:
             evaluate(full, binary, Path(tmp))
