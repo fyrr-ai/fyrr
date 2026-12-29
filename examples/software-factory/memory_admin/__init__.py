@@ -4,11 +4,13 @@ import json
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 from typing import Any
 
 import httpx
+from memory_proofs import Runner
+from memory_review import Journal
 from task_memory import Job, TaskMemory, _valid
 
 STORES = (
@@ -21,6 +23,8 @@ STORES = (
     "feedback",
     "extraction_queues",
     "derived_knowledge",
+    "review_promotions",
+    "review_history",
     "publications",
     "backups",
 )
@@ -36,17 +40,54 @@ class Store:
     external: bool = False
 
 
+def review_history(journal: Journal, chains: dict[str, list[tuple[str, str, int]]]) -> Store:
+    """Check all owner receipts, including closed or now invisible findings."""
+
+    def count(key: str, purge: bool) -> int | None:
+        if key not in chains:
+            return None
+        revisions = 0
+        for topic, finding, version in chains[key]:
+            receipt = journal.inspect(topic, finding, journal.book.owner_id)
+            if receipt.version != version:
+                return None
+            revisions += receipt.version
+        return revisions
+
+    return Store(count)
+
+
 def _tag(kind: str, value: str) -> bytes:
     return sha256(f"{kind}:{value}".encode()).digest()
 
 
-@dataclass
 class Admin:
-    memory: TaskMemory
-    project: tuple[str, str]
-    authenticate: Callable[[str], str | None]
-    approved: Callable[[str], bool]
-    stores: dict[str, Store]
+    def __init__(
+        self,
+        memory: TaskMemory | Runner,
+        project: tuple[str, str],
+        authenticate: Callable[[str], str | None],
+        approved: Callable[[str], bool],
+        stores: dict[str, Store],
+    ) -> None:
+        if isinstance(memory, TaskMemory):
+
+            def confirm(job: Job, actor: str, refs: tuple[str, ...]) -> bool:
+                return memory.current(job) is True and all(
+                    memory.can_read(job, actor, ref) is True for ref in refs
+                )
+
+            self.runner = Runner(memory, capture=True, confirm=confirm)
+        else:
+            self.runner = memory
+        self.project = project
+        self.authenticate = authenticate
+        self.approved = approved
+        self.stores = stores
+
+    @property
+    def memory(self) -> TaskMemory:
+        return self.runner.memory
 
     def setup(self) -> None:
         self.memory.setup()
@@ -98,10 +139,29 @@ class Admin:
                 ).fetchone()
             ):
                 if request["op"] == "inspect":
-                    self.memory.run(job, actor, request)  # Retire on closure without disclosure.
+                    self.runner.run(job, actor, request)  # Retire on closure without disclosure.
                 return DENIED.copy()
-            record = self.memory.run(job, actor, request)
-            if "error" in record or op == "withdraw":
+            if op == "withdraw":
+                # Only an exact retry can recover a lost acknowledgement after retirement.
+                receipt = _tag(
+                    "withdraw", json.dumps([actor, asdict(job), request], sort_keys=True)
+                )
+                db.execute("CREATE TABLE IF NOT EXISTS withdrawals(receipt BLOB PRIMARY KEY)")
+                if db.execute("SELECT 1 FROM withdrawals WHERE receipt=?", (receipt,)).fetchone():
+                    return {"status": "withdrawn", "id": key}
+                # A rolled-back document must not make an obsolete request valid again.
+                latest = db.execute(
+                    "SELECT max(version) FROM history WHERE id=?", (key,)
+                ).fetchone()[0]
+                if latest is not None and request["version"] < latest:
+                    # Preserve the runner's ownership checks with a version outside int64.
+                    return self.runner.run(job, actor, request | {"version": 2**63})
+                result = self.runner.run(job, actor, request)
+                if result.get("status") == "withdrawn":
+                    db.execute("INSERT INTO withdrawals VALUES (?)", (receipt,))
+                return result
+            record = self.runner.run(job, actor, request)
+            if "error" in record:
                 return record
             chain = [
                 json.loads(body)
@@ -187,7 +247,7 @@ class Admin:
             for key, action in db.execute("SELECT id,action FROM requests").fetchall():
                 checks = {}
                 for name, store in stores.items():
-                    retained = name in ("publications", "backups")
+                    retained = name in ("review_history", "publications", "backups")
                     copies = None
                     try:
                         count = store.check(key, retry and not retained)
