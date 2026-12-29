@@ -24,6 +24,27 @@ def _digest(value: object) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
+def _valid_citations(review: Review) -> bool:
+    # SQLite JSON can round-trip lone surrogates that cannot go on the HTTP wire.
+    for ref in review.evidence_refs:
+        window = ref.get("window")
+        if not window or type(window.get("start")) is not int or type(window.get("end")) is not int:
+            return False
+        for value in (
+            ref.get("source_id"),
+            ref.get("root_id"),
+            window.get("record_id"),
+            window.get("revision"),
+        ):
+            if not isinstance(value, str) or not value:
+                return False
+            try:
+                value.encode()
+            except UnicodeEncodeError:
+                return False
+    return True
+
+
 @dataclass
 class _Submission:
     author: str
@@ -191,7 +212,8 @@ class Journal:
         """Runner-only receipt. A contribution can never edit a promotion."""
         refs = review.evidence_refs
         if (
-            len({(ref["source_id"], ref["root_id"]) for ref in refs}) != len(refs)
+            not _valid_citations(review)
+            or len({(ref["source_id"], ref["root_id"]) for ref in refs}) != len(refs)
             or any(ref["window"] and ref["window"].get("context") is not None for ref in refs)
             or not all(s.strip() for s in (topic, author, retry))
             or valid_from >= valid_until
@@ -228,6 +250,8 @@ class Journal:
             return key, state.version
 
     def _promote(self, name: str, review: Review, current: Scope, audience: list[str]) -> bool:
+        if not _valid_citations(review):
+            return False
         sources = {(ref["source_id"], ref["root_id"]) for ref in review.evidence_refs}
         if not sources <= self.book.authoritative:
             return False
@@ -342,7 +366,7 @@ class Journal:
     ) -> Iterator[tuple[Support, bool]]:
         for item in state.submissions.values():
             start, end = item.valid_from, item.valid_until
-            if not start <= at < end:
+            if not start <= at < end or not _valid_citations(item.review):
                 continue
             if reader is not None and (
                 reader not in item.audience
