@@ -303,7 +303,9 @@ cases_start() {
   fi
   if [[ -z "$CASE_ROW" ]] && ((CASE_SHARD_COUNT > 1)); then
     local -a sharded_rows=()
-    mapfile -t sharded_rows < <("$ROOT/scripts/ci-cases" shard-rows "$CASE_SHARD_INDEX" "$CASE_SHARD_COUNT" "${selected_rows[@]}") || return 1
+    # A failed inventory must not look like a shard with no assigned rows.
+    "$ROOT/scripts/ci-cases" shard-rows "$CASE_SHARD_INDEX" "$CASE_SHARD_COUNT" "${selected_rows[@]}" > "$LOGS/shard-rows" || return 1
+    mapfile -t sharded_rows < "$LOGS/shard-rows"
     local -A kept_rows=()
     for row in "${sharded_rows[@]}"; do kept_rows["$row"]=1; done
     for row in "${selected_rows[@]}"; do
@@ -357,9 +359,9 @@ python_checks() {
     unset PYTHONPATH &&
     uv sync --locked --all-extras &&
     uv run --locked --all-extras mypy &&
-    uv run --locked --all-extras ruff check . ../crates/fyrr/tests/providers ../scripts/ci-cases ../scripts/ci-rows-for-paths ../scripts/check-docs ../scripts/diff-vs-main \
+    uv run --locked --all-extras ruff check . ../crates/fyrr/tests/providers ../scripts/ci-cases ../scripts/ci-rows-build ../scripts/ci-rows-for-paths ../scripts/check-docs ../scripts/diff-vs-main \
       ../scripts/bench-query ../scripts/benchlib.py ../scripts/live-connectors &&
-    uv run --locked --all-extras ruff format --check . ../crates/fyrr/tests/providers ../scripts/ci-cases ../scripts/ci-rows-for-paths ../scripts/check-docs ../scripts/diff-vs-main \
+    uv run --locked --all-extras ruff format --check . ../crates/fyrr/tests/providers ../scripts/ci-cases ../scripts/ci-rows-build ../scripts/ci-rows-for-paths ../scripts/check-docs ../scripts/diff-vs-main \
       ../scripts/bench-query ../scripts/benchlib.py ../scripts/live-connectors &&
     python3 ../scripts/diff-vs-main --self-test &&
     "$ROOT/scripts/ci-cases" run python-sdk)

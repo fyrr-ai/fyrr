@@ -31,9 +31,10 @@ jobs="$(gh api "$repo/actions/runs/$run/attempts/1/jobs?per_page=100")"
 merge="$(jq -er --argjson rows "$rows" '
   select(.total_count == (.jobs | length))
   | [.jobs[] | select(.conclusion == "success") | .name] as $passed
-  | ["select full-tier rows", "build test executables", "lint, clippy and python",
+  | ["select full-tier rows", "build test executables", "lint and clippy",
+     "python connector SDK", "prebuilt client and examples",
      "scripts/ci", "full-tier rows for changed paths",
-     "quick tests (1/3)", "quick tests (2/3)", "quick tests (3/3)",
+     (range(1;5) | "quick tests (\(.)/4)"),
      ($rows[] | "full-tier row (\(.))")] as $required
   | select(($passed | sort) == ($required | sort))
   | [.jobs[] | select(.name == "select full-tier rows")

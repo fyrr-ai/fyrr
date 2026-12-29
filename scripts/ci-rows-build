@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Identify and validate the exact prebuilt test archive used by hosted CI."""
+
+import hashlib
+import json
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+# All workspace packages, including build scripts, tests and in-crate assets.
+# Keep external include_str! and include_bytes! inputs here too.
+INPUTS = [
+    "crates",
+    "Cargo.toml",
+    "Cargo.lock",
+    ".cargo",
+    ".gitattributes",
+    "rust-toolchain.toml",
+    "mise.toml",
+    "fixtures",
+    "schemas",
+    "config/fyrr.example.toml",
+    "docs/http-write.md",
+    "connectors/src/fyrr_connectors/failure_codes.txt",
+    "scripts/cargo",
+    "scripts/lib.sh",
+    "scripts/pins.env",
+    "scripts/doctor",
+    "scripts/ci",
+    "scripts/ci-cases",
+    "scripts/ci-cases.json",
+    "scripts/ci-shards.json",
+    "scripts/check-reader-only",
+    "scripts/ci-rows-build",
+    ".github/actions/setup-forge",
+    ".github/workflows/ci.yml",
+]
+
+
+def verify():
+    # Read the manifest and check the whole tar stream without unpacking a
+    # second copy of the test executables on the build runner.
+    manifest = None
+    executables = set()
+    with tarfile.open(fileobj=sys.stdin.buffer, mode="r|", bufsize=1024 * 1024) as archive:
+        for item in archive:
+            path = Path(item.name)
+            if (
+                not item.isfile()
+                or not item.size
+                or ".." in path.parts
+                or not path.is_relative_to("target")
+            ):
+                sys.exit(f"Invalid archive member: {item.name}")
+            if item.name == "target/ci-build/manifest.json" and manifest is None:
+                manifest = json.load(archive.extractfile(item))
+            elif item.mode & 0o100 and item.name not in executables:
+                executables.add(item.name)
+            else:
+                sys.exit(f"Unexpected archive member: {item.name}")
+    # Drain tar padding so zstd can finish checking its frame under pipefail.
+    while sys.stdin.buffer.read(65536):
+        pass
+    if not manifest or manifest["root"] != str(Path.cwd()) or not manifest["tests"]:
+        sys.exit("Missing or incompatible build manifest")
+    binaries = {variant: f"target/ci-build/{variant}/fyrr" for variant in ("full", "reader")}
+    expected = set(binaries.values()) | {test["path"] for test in manifest["tests"].values()}
+    if manifest["binaries"] != binaries or executables != expected:
+        sys.exit("Archive does not match the build manifest")
+
+
+if sys.argv[1:] == ["key"]:
+    tree = subprocess.check_output(["git", "ls-tree", "-rz", "HEAD", "--", *INPUTS])
+    print(hashlib.sha256(tree).hexdigest())
+elif sys.argv[1:] == ["verify"]:
+    verify()
+else:
+    sys.exit("usage: scripts/ci-rows-build key | verify < rows-build.tar")

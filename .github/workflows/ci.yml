@@ -172,11 +172,8 @@ jobs:
             echo "No verified match. Running queue checks."
           fi
 
-  # Build all test executables and binaries once per pull request, merge_group,
-  # or push to main. `quick-tests` and `rows` both execute this single archive
-  # with FYRR_CI_PREBUILT=1 instead of compiling the workspace twice. On push to
-  # main, the merge queue already verified the exact commit, so this job only
-  # refreshes the Forge dependency cache and the quickstart binary cache.
+  # PRs and queue entries share a verified archive with identical build inputs.
+  # Main always rebuilds to warm Forge, the archive and the quickstart binary.
   build:
     name: build test executables
     env:
@@ -191,14 +188,41 @@ jobs:
         ))
       ) }}
     runs-on: ubuntu-24.04
-    # Allow for a cold dependency cache when main also seeds quick-checks.
+    # Allow for a cold dependency cache when main also seeds quick-lint.
     timeout-minutes: ${{ github.event_name == 'push' && 100 || 60 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - name: Identify the build inputs
+        id: inputs
+        run: |
+          digest="$(scripts/ci-rows-build key)"
+          echo "key=fyrr-rows-build-v1-${{ runner.os }}-${{ runner.arch }}-$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the test executables
+        id: cache
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.inputs.outputs.key }}
+          path: ${{ runner.temp }}/rows-build.tar.zst
+
+      - name: Verify the cached archive
+        id: archive
+        if: steps.cache.outputs.cache-hit == 'true'
+        shell: bash
+        run: |
+          archive="$RUNNER_TEMP/rows-build.tar.zst"
+          if [[ -s "$archive" ]] && zstd -dq -c "$archive" | scripts/ci-rows-build verify; then
+            echo "valid=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Invalid cached test executables, rebuilding"
+          fi
+
       - name: Add swap
+        if: steps.archive.outputs.valid != 'true'
         run: |
           sudo fallocate -l 12G /fyrr-swapfile
           sudo chmod 600 /fyrr-swapfile
@@ -206,32 +230,38 @@ jobs:
           sudo swapon /fyrr-swapfile
 
       - name: Install the pinned Rust toolchain
+        if: steps.archive.outputs.valid != 'true'
         run: |
           channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
           rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
           rustup default "$channel"
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: steps.archive.outputs.valid != 'true'
 
       - uses: ./.github/actions/setup-forge
+        if: steps.archive.outputs.valid != 'true'
 
       - name: Build the test executables
-        # `bash` adds `-o pipefail`: a failing tar fails the step.
+        if: steps.archive.outputs.valid != 'true'
         shell: bash
         run: |
-          # doctor --local prepares the uv-managed Python without pulling Docker images.
           scripts/doctor --local
           scripts/ci-cases build
-          if [[ "${{ github.event_name }}" == pull_request || "${{ github.event_name }}" == merge_group ]]; then
-            # Runs here because scripts/check-reader-only inspects both `cargo tree`
-            # and the freshly built binaries; prebuilt test runners install no Rust.
-            FYRR_CI_PREBUILT=1 scripts/check-reader-only
-            { echo target/ci-build/manifest.json
-              jq -r '.tests[].path, .binaries[]' target/ci-build/manifest.json
-            } > "$RUNNER_TEMP/files"
-            tar -cf - -T "$RUNNER_TEMP/files" | zstd -T0 -3 -q -o "$RUNNER_TEMP/rows-build.tar.zst"
-            du -h "$RUNNER_TEMP/rows-build.tar.zst"
-          fi
+          # Check both cargo tree and the binaries before caching this build.
+          FYRR_CI_PREBUILT=1 scripts/check-reader-only
+          { echo target/ci-build/manifest.json
+            jq -r '.tests[].path, .binaries[]' target/ci-build/manifest.json
+          } > "$RUNNER_TEMP/files"
+          tar -cf - -T "$RUNNER_TEMP/files" | zstd -T0 -3 -q -f -o "$RUNNER_TEMP/rows-build.tar.zst"
+          du -h "$RUNNER_TEMP/rows-build.tar.zst"
+
+      - name: Cache the verified test executables
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.inputs.outputs.key }}
+          path: ${{ runner.temp }}/rows-build.tar.zst
 
       - name: Upload the test executables
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
@@ -268,14 +298,12 @@ jobs:
           key: fyrr-quickstart-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
           path: target/ci-build/full/fyrr
 
-  # Compiler lints, formal verification, cargo-deny, Helm and Python checks run
-  # beside `build`, off the critical path of the quick Rust test shards.
-  quick-checks:
-    name: lint, clippy and python
+  quick-lint:
+    name: lint and clippy
     env:
       FYRR_CI_FORGE: "1"
     needs: select
-    if: >-
+    if: &run-quick >-
       ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
           !needs.select.outputs.reused && needs.select.outputs.quick == 'true' }}
     runs-on: ubuntu-24.04
@@ -302,7 +330,7 @@ jobs:
 
       - uses: ./.github/actions/setup-forge
 
-      - name: scripts/ci (lint, clippy and python)
+      - name: scripts/ci (lint and clippy)
         env:
           FYRR_CI_REVISION: ${{ github.sha }}
           CI_PRIVATE: ${{ github.event.repository.private }}
@@ -318,9 +346,44 @@ jobs:
             "--step=reader-only binary (normal features)"
             "--step=licenses and advisories"
             "--step=Helm chart"
-            "--step=python connector SDK"
-            "--step=example provider (test kit)"
           )
+          if [[ "$CI_PRIVATE" == true ]]; then args+=(--debug-only); fi
+          scripts/ci "${args[@]}"
+
+      - name: Show the summary
+        if: ${{ !cancelled() && hashFiles('target/ci-logs/*/summary.txt') != '' }}
+        run: cat target/ci-logs/*/summary.txt
+
+      - name: Upload the logs
+        if: ${{ !cancelled() && hashFiles('target/ci-logs/*/ci.log') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-quick-lint-logs-${{ github.sha }}
+          path: target/ci-logs/
+          if-no-files-found: error
+          retention-days: 7
+
+  # This job ID enables parallel SDK batches in scripts/ci-cases.
+  quick-checks:
+    name: python connector SDK
+    needs: select
+    if: *run-quick
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: scripts/ci (python)
+        env:
+          FYRR_CI_REVISION: ${{ github.sha }}
+          CI_PRIVATE: ${{ github.event.repository.private }}
+        shell: bash
+        run: |
+          args=(--quick --prebuilt --step=doctor "--step=python connector SDK" "--step=example provider (test kit)")
           if [[ "$CI_PRIVATE" == true ]]; then args+=(--debug-only); fi
           scripts/ci "${args[@]}"
 
@@ -337,21 +400,12 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Split the quick Rust case pool across 3 prebuilt runners; shard 1 also runs
-  # the prebuilt binary checks (ownership, reference docs, link check, client,
-  # wheels, quickstart and guides).
-  quick-tests:
-    name: quick tests (${{ matrix.shard }}/3)
+  quick-client:
+    name: prebuilt client and examples
     needs: [select, build]
-    if: >-
-      ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
-          !needs.select.outputs.reused && needs.select.outputs.quick == 'true' }}
+    if: *run-quick
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
     steps:
       # The reference docs check that each results commit is in the history.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -359,6 +413,75 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
           filter: blob:none
+
+      - name: Add swap
+        run: |
+          sudo fallocate -l 12G /fyrr-swapfile
+          sudo chmod 600 /fyrr-swapfile
+          sudo mkswap /fyrr-swapfile >/dev/null
+          sudo swapon /fyrr-swapfile
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Download the test executables
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rows-build
+          path: ${{ runner.temp }}
+
+      - name: Unpack the test executables
+        shell: bash
+        run: |
+          zstd -d -q -c "$RUNNER_TEMP/rows-build.tar.zst" | tar -xf -
+          rm "$RUNNER_TEMP/rows-build.tar.zst"
+
+      - name: scripts/ci (client, docs and examples)
+        env:
+          FYRR_CI_REVISION: ${{ github.sha }}
+          CI_PRIVATE: ${{ github.event.repository.private }}
+          # One list selects these checks here and excludes them from the Rust pool.
+          CLIENT_STEPS: &client-steps |-
+            test-case ownership guard
+            reference docs
+            retrieval evaluation
+            python client
+            example wheels without rebuild
+            quickstart example (local storage)
+            guides (local storage)
+        shell: bash
+        run: |
+          args=(--quick --prebuilt --step=doctor)
+          while IFS= read -r step; do args+=("--step=$step"); done <<< "$CLIENT_STEPS"
+          if [[ "$CI_PRIVATE" == true ]]; then args+=(--debug-only); fi
+          scripts/ci "${args[@]}"
+
+      - name: Show the summary
+        if: ${{ !cancelled() && hashFiles('target/ci-logs/*/summary.txt') != '' }}
+        run: cat target/ci-logs/*/summary.txt
+
+      - name: Upload the logs
+        if: ${{ !cancelled() && hashFiles('target/ci-logs/*/ci.log') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-quick-client-logs-${{ github.sha }}
+          path: target/ci-logs/
+          if-no-files-found: error
+          retention-days: 7
+
+  quick-tests:
+    name: quick tests (${{ matrix.shard }}/4)
+    needs: [select, build]
+    if: *run-quick
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Add swap
         run: |
@@ -392,16 +515,18 @@ jobs:
           zstd -d -q -c "$RUNNER_TEMP/rows-build.tar.zst" | tar -xf -
           rm "$RUNNER_TEMP/rows-build.tar.zst"
 
-      - name: scripts/ci (quick shard ${{ matrix.shard }}/3)
+      - name: scripts/ci (quick shard ${{ matrix.shard }}/4)
         env:
           FYRR_CI_REVISION: ${{ github.sha }}
           FYRR_CI_PREBUILT: "1"
           CI_PRIVATE: ${{ github.event.repository.private }}
           SELECTED_ROWS: ${{ needs.select.outputs.rows }}
+          CLIENT_STEPS: *client-steps
           SHARD: ${{ matrix.shard }}
         shell: bash
         run: |
-          args=(--quick --prebuilt "--case-shard=${SHARD}/3")
+          args=(--quick --prebuilt "--case-shard=${SHARD}/4")
+          while IFS= read -r step; do args+=("--skip-step=$step"); done <<< "$CLIENT_STEPS"
           # A row (or shard) that `rows` runs whole in this run, its quick
           # cases included, needs no second run here; `full-tier rows for
           # changed paths` fails unless that leg passed.
@@ -427,39 +552,50 @@ jobs:
           retention-days: 7
 
   # Required check `scripts/ci`. On pull requests and the merge queue, this gate
-  # verifies `build`, `quick-checks` and `quick-tests`; on push to main, it
+  # verifies the build and every quick job. On push to main, it
   # verifies `build` (cache refresh); on workflow_call (release.yml), tags and
   # workflow_dispatch, it runs the full standalone `scripts/ci`.
   ci:
     name: scripts/ci
-    needs: [select, build, quick-checks, quick-tests]
+    needs: [select, build, quick-lint, quick-checks, quick-client, quick-tests]
     if: >-
       ${{ always() && !cancelled() && (
         ((github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
-          (needs.select.result != 'success' || needs.select.outputs.quick == 'true')) ||
+          (needs.select.result != 'success' || needs.select.outputs.quick != 'false')) ||
         (github.event_name != 'pull_request' && github.event_name != 'merge_group')
       ) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    permissions:
+      contents: read
+      actions: read
     steps:
       - name: Verify parallel quick CI jobs
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         env:
+          GH_TOKEN: ${{ github.token }}
           REUSED: ${{ needs.select.outputs.reused }}
           SELECT_RESULT: ${{ needs.select.result }}
-          BUILD_RESULT: ${{ needs.build.result }}
-          CHECKS_RESULT: ${{ needs.quick-checks.result }}
-          TESTS_RESULT: ${{ needs.quick-tests.result }}
+          NEEDS: ${{ toJSON(needs) }}
+        shell: bash
         run: |
           if [[ "$SELECT_RESULT" == success && "$REUSED" =~ ^[0-9]+$ ]]; then
             echo "Quick checks passed in PR run $REUSED"
             exit 0
           fi
-          echo "select=$SELECT_RESULT build=$BUILD_RESULT quick-checks=$CHECKS_RESULT quick-tests=$TESTS_RESULT"
-          if [[ "$SELECT_RESULT" != success || "$BUILD_RESULT" != success || "$CHECKS_RESULT" != success || "$TESTS_RESULT" != success ]]; then
-            echo "::error::scripts/ci failed (select=$SELECT_RESULT build=$BUILD_RESULT quick-checks=$CHECKS_RESULT quick-tests=$TESTS_RESULT)"
+          results="$(jq -c 'map_values(.result)' <<< "$NEEDS")"
+          echo "$results"
+          if ! jq -e 'length == 6 and all(.[]; . == "success")' <<< "$results"; then
+            echo "::error::scripts/ci failed ($results)"
             exit 1
           fi
+          # As with rows-result, a matrix result alone can hide a cancelled leg.
+          gh api --paginate --jq '.jobs[]' \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" |
+            jq -se 'map(select(.name | startswith("quick tests ("))) |
+              if (map(.name) | sort) == [range(1;5) | "quick tests (\(.)/4)"]
+                 and all(.[]; .conclusion == "success")
+              then true else error("Expected four successful quick shards: \(map({name, conclusion}))") end'
 
       - name: Verify main cache refresh
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'

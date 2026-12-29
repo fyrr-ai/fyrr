@@ -2,7 +2,7 @@
 
 Run `scripts/ci --step="formal verification"` to check all nine TLA+ models.
 Quick and full CI run this step. On pull requests and merge groups it runs
-in `quick-checks`, once outside the prebuilt test shards. The runner downloads
+in `quick-lint`, once outside the prebuilt test shards. The runner downloads
 [Everystate](https://github.com/mattzcarey/everystate) into `target/tools/`
 and verifies its SHA-256 against [the pins](../scripts/pins.env).
 
