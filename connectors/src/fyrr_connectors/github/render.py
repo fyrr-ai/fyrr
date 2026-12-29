@@ -17,6 +17,7 @@ from .._filters import name as field_name
 from ..arrow import Location, Metadata, Section
 from ..local_files import _FRONTMATTER_TITLE, _frontmatter, _strip_inline_comment
 from ..validate import MAX_ATTRIBUTES, MAX_LABELS, MAX_METADATA_VALUE_BYTES
+from . import code_extract
 from .client import instant
 from .feeds import ConversationRef, Repository
 from .tree import FileRef
@@ -297,13 +298,27 @@ def file_sections(path: str, source: str, limit: int) -> list[Section]:
 
 
 def file(
-    repo: Repository, ref: FileRef, data: bytes, commit: dict[str, Any] | None, limit: int
+    repo: Repository, ref: FileRef, data: bytes | None, commit: dict[str, Any] | None, limit: int
 ) -> Rendered:
-    try:
-        source = text(data.decode("utf-8"), limit)
-    except UnicodeError:
-        raise InvalidDocument from None
-    sections = file_sections(ref.path, source, limit)
+    fields: dict[str, Any] = {
+        "repository_id": repo.id,
+        "branch": ref.branch,
+        "path": ref.path,
+        "blob_sha": ref.blob,
+        "commit_sha": ref.commit,
+    }
+    if ref.language is not None:
+        fields.update(
+            tenant=f"github.com:{repo.owner_id}", repo=repo.id, ref=ref.branch, revision=ref.commit
+        )
+        sections = code_extract.extract(ref.path, data, ref.language, fields)
+    else:
+        assert data is not None
+        try:
+            source = text(data.decode("utf-8"), limit)
+        except UnicodeError:
+            raise InvalidDocument from None
+        sections = file_sections(ref.path, source, limit)
     facts = commit.get("commit") if isinstance(commit, dict) else None
     author = facts.get("author") if isinstance(facts, dict) else None
     committer = facts.get("committer") if isinstance(facts, dict) else None
@@ -314,13 +329,7 @@ def file(
         project=repo.name,
         author=fit(text(author.get("name"), 320)) if isinstance(author, dict) else None,
         updated_at=instant(committer.get("date")) if isinstance(committer, dict) else None,
-        connector_map={
-            "repository_id": repo.id,
-            "branch": ref.branch,
-            "path": ref.path,
-            "blob_sha": ref.blob,
-            "commit_sha": ref.commit,
-        },
+        connector_map=fields,
     )
     return replace(
         finish(metadata, sections, ref.blob, limit),

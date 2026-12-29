@@ -35,7 +35,7 @@ from ..connector import (
     SyncKind,
 )
 from ..validate import ContractViolation
-from . import conversation, render
+from . import code_extract, conversation, render
 from .auth import AppAuth
 from .client import ApiError, Client, ResponseLimit, number, object_id
 from .config import Scope, SelectedRepository, Settings
@@ -185,6 +185,9 @@ class GitHub(Connector[Settings, Scope]):
                     rule.pattern is not None,
                     rule.branch is None,
                     rule.history_depth,
+                    rule.code_paths if rule.code else (),
+                    rule.code_exclude,
+                    rule.language_overrides,
                 )
                 self.repos[repo_id] = repo
         self.known: dict[str, str] = {}
@@ -422,7 +425,8 @@ class GitHub(Connector[Settings, Scope]):
                         yield from read(repo, hint)
                     place.walk = (start, *after)
                 # The next walk lists what changed since this one began, in whichever run.
-                place.since = datetime.fromtimestamp(start, UTC).isoformat()
+                if place.since is None or item.issues or item.pull_requests or not item.code_paths:
+                    place.since = datetime.fromtimestamp(start, UTC).isoformat()
                 place.walk = ()
             commit, asked[item.id] = None, clock()
             file_prefix = f"github:repo:{item.id}:file:"
@@ -468,6 +472,8 @@ class GitHub(Connector[Settings, Scope]):
                     for following, file in part:
                         # Without the commit: a push reads again only the files it changes.
                         stamp = f"{file.blob}:{repository_revision}"
+                        if file.language is not None:
+                            stamp += f":{code_extract.version()}:{file.language}"
                         known = self._lookup(file.root)
                         if known and _stamped(known, stamp):
                             continue
@@ -476,12 +482,14 @@ class GitHub(Connector[Settings, Scope]):
                         if not acquired:
                             # Without a change the time until the next hand-over is for files.
                             yield from pause(False)
+                        reading_blob = True
                         try:
                             if file.size is not None and file.size > limits.document_max_bytes:
                                 raise render.InvalidDocument
                             body = self.tree.blob(repo, file)
                             if len(body) > limits.document_max_bytes:
                                 raise render.InvalidDocument
+                            reading_blob = False
                             # Only the latest commit of the file is read.
                             commits = self.client.pages(
                                 repo.path + "/commits",
@@ -515,7 +523,16 @@ class GitHub(Connector[Settings, Scope]):
                                     else None
                                 )
                         except (render.InvalidDocument, ResponseLimit):
-                            change = self._bad(file.root, repo, "github-file", file.blob)
+                            if file.language is None or not reading_blob:
+                                change = self._bad(file.root, repo, "github-file", file.blob)
+                            else:
+                                marker = render.file(
+                                    repo, file, None, None, limits.document_max_bytes
+                                )
+                                change = replace(
+                                    self._upsert(file.root, marker),
+                                    source_revision=marker.revision + ":" + stamp,
+                                )
                         except Exception:
                             # Files wait in groups of eight for a repository check.
                             # Keep the existing checkpoint separate: it may carry
@@ -599,6 +616,8 @@ class GitHub(Connector[Settings, Scope]):
             """What the rotation reads of a repository in this run, and since when each is due.
             Asking for the next one says that this one is read."""
             repo, place = self.repos[item.id], state.repos[item.id]
+            if item.code_paths and not (item.issues or item.pull_requests):
+                return
             refresh = sorted(
                 (
                     ref
@@ -673,7 +692,9 @@ class GitHub(Connector[Settings, Scope]):
             if pending or state.encode() != kept:
                 yield flush()
             raise
-        yield flush()
+        # No envelope for an idle source with only the selected tree to check.
+        if pending or state.encode() != cursor or not any(item.code_paths for item in order):
+            yield flush()
 
     def _listing_ids(self, observed: set[int] | None = None) -> set[str]:
         self._missing_roots(observed or set())

@@ -1,0 +1,138 @@
+# Index selected GitHub source files (needs v0.3.0)
+
+Fetch a permitted file and find where a definition starts in its original
+Git blob. The GitHub connector can publish syntax for Rust, Python and
+TypeScript, including TSX. Install the `github` and `code` extras together.
+Add these fields to the existing repository entry.
+
+```toml
+code = true
+code_paths = ["src/*", "scripts/*", "Dockerfile"]
+code_exclude = ["src/generated/*", "src/vendor/*"]
+language_overrides = [{ path = "scripts/build", language = "python" }]
+```
+
+With no paths, `code = true` keeps the legacy suffix list and renderer.
+A nonempty list replaces that list. Globs match the whole case-sensitive
+repository path, including slashes and dotfiles. Limit them to approved
+trees. The exclusions also remove matching prose. Set `prose = false` for
+a code-only tree. Issues and pull requests have separate switches.
+Rules are operator settings. Git content cannot set them. Symlinks and
+submodules are skipped. Only changed, selected blobs within the size
+limit need reading when the tree advertises sizes.
+
+## Read the result
+
+Use the GitHub source and file root ID with `fetch`. Within the namespace,
+the stable root identifies the numeric repository, branch and path. In
+`connector_map`, the file version is the tuple
+`(tenant, repo, ref, path, blob_sha, revision, language, extractor_version)`.
+Here `tenant` is the verified installation owner's `github.com:<id>`,
+`repo` is the numeric repository ID and `revision` is the immutable commit
+used in the file URI when this blob was rendered. An unrelated push leaves
+that URI alone. Check current branch membership separately before edits.
+
+Read `sections` in order alongside the fetched records. For example, the
+second section of the replay's Python file has this map entry.
+
+```json
+{
+  "source_span": {"start_byte":7,"end_byte":52,"start_line":2,"end_line":3},
+  "code_symbol": {
+    "qualified_name":"refill",
+    "kind":"function",
+    "signature":"def refill():",
+    "enclosing_symbol":null,
+    "source_span":{"start_byte":7,"end_byte":51,"start_line":2,"end_line":3}
+  }
+}
+```
+
+Offsets are zero-based UTF-8 bytes, end exclusive. Lines start at one
+and include both endpoints. LF advances the line. The final newline
+belongs to the section above. A definition can span multiple sections,
+including nested definitions. Only its first section has its symbol.
+Names use dots for lexical nesting. Overloads can share a name.
+Use the file version and symbol range to disambiguate them.
+
+- `parsed` means the pinned grammar accepted the file and the supported
+  captures fit. Syntax cannot prove a reference's target.
+- `partial` with `incomplete_parse` or `symbol_limit` keeps text without
+  symbols. With `metadata_limit`, only a prefix of section records fits
+  the 16 KiB connector map. The remaining text is still searchable.
+- `text_fallback` with `unsupported_grammar`, `missing_extra` or
+  `parse_limit` keeps UTF-8 text without symbols. The parser accepts up
+  to 256 KiB and 512 captures with a 250 ms cooperative deadline.
+  With `binary`, `invalid_utf8` or `size_limit`, only the reason is
+  published. There are no source coordinates for that marker.
+
+Each source section is at most 4,096 bytes. Imports, comments and long
+bodies stay in order. Change a trusted override to correct detection.
+Bump `EXTRACTOR_VERSION` when changing detection, grammar pins or queries.
+The connector rechecks unchanged blobs when that stamp changes.
+
+## Reproduce the decision
+
+Run from the checkout root with `FYRR_BIN` set to the full executable.
+The first command needs the locked connector packages. The second adds
+two comparison packages to a disposable environment. Both run locally
+without embeddings, a GitHub account or an external database.
+
+```sh
+uv run --project connectors --locked --all-extras python examples/software-factory/code_index/replay.py "$FYRR_BIN"
+uv run --project connectors --locked --all-extras --with cocoindex==1.4.1 --with semantic-text-splitter==0.33.6 python examples/software-factory/code_index/compare.py "$FYRR_BIN"
+```
+
+The first command drives a synthetic GitHub server through real
+`writer sync`, `writer commit` and HTTP reads with two independent keys.
+It stops after staging the edit, checks the old publication, restarts
+sync and checks the new one after commit. It also compares all remaining
+file texts with a clean import. One local run gave these counts.
+
+| Step | GitHub requests | Blob reads | Upserts | Deletes |
+| --- | ---: | ---: | ---: | ---: |
+| Load | 56 | 11 | 11 | 0 |
+| Idle | 9 | 0 | 0 | 0 |
+| Edit and restart | 21 | 1 | 1 | 0 |
+| Rename | 27 | 1 | 1 | 1 |
+| Delete | 9 | 0 | 0 | 1 |
+| Change access | 15 | 0 | 0 | 0 |
+| Clean import | 54 | 10 | 10 | 0 |
+
+The second command holds selection fixed. It uses three synthetic files,
+one file each from locked Requests and PyJWT wheels, plus calls to the
+five tested names and one absent definition. All arms use the same
+closed HTTP writer, three hits and 400 characters per excerpt. A hit
+counts if the excerpt contains the expected declaration. Every arm
+also returned the call-only file for every name and the absent definition.
+These are false positives for a definition lookup.
+
+| Splitter | Size / overlap | Initial rows | Text bytes | Declarations / 5 | Median update ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Legacy | 16384 / 0 | 6 | 8509 | 4 | 73.8 |
+| Tree-sitter | 4096 / 0 | 42 | 8436 | 3 | 80.6 |
+| Rust text-splitter | 500 / 0 | 28 | 8353 | 4 | 76.0 |
+| Rust text-splitter | 1000 / 150 | 17 | 8840 | 5 | 80.8 |
+| CocoIndex splitter alone | 1000 / 150 | 15 | 8871 | 5 | 84.7 |
+| CocoIndex SDK target | 1000 / 150 | 15 | 8871 | 5 | 81.6 |
+
+Each arm runs in a fresh process. The script prints stage times, Python
+process CPU and peak RSS, splitter CPU and written rows and bytes.
+Tree-sitter limits bytes. The other splitters size by characters.
+The median covers edit, rename, delete and access change in one run.
+The HTTP comparison rewrites the remaining rows for access changes.
+Only the first replay exercises the production permission feed.
+The direct comparison arms keep an in-memory change list. The SDK
+reopens its checkpoint. Their recovery guarantees differ.
+
+**Keep the existing GitHub publisher and optional Tree-sitter map.**
+The strongest keyword excerpts here came from the other splitters.
+None excluded calls. Keep exact syntax separate from ranking. The SDK
+target showed the same recall as its splitter alone and missed the
+20% cost reduction threshold. This small Python replay cannot establish
+native Rust performance or full-repository recall. Before changing the
+runtime, repeat on larger held-out trees with equal recovery guarantees.
+Require a demonstrated correctness or recall gain, or at least 20% lower
+median update cost. Superseded retries and revision-wide publication
+still need a freshness guarantee. Cross-file bindings need separate
+resolution evidence.

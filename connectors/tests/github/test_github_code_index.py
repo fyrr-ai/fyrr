@@ -1,0 +1,149 @@
+"""Code selection, exact Git byte coordinates and incremental publication."""
+
+from fyrr_connectors.github import render
+
+
+def test_selected_code(github, index, monkeypatch):
+    files = {
+        "src/lib.rs": ("rust", "struct Café;\nimpl Café { fn brew(&self) {} }\n", "Café.brew"),
+        "src/app.py": (
+            "python",
+            "# 🍵\r\nclass Čaj:\r\n    def brew(self):\r\n        pass\r\n",
+            "Čaj.brew",
+        ),
+        "src/ui.ts": ("typescript", "export class Čaj { brew() { return '茶' } }", "Čaj.brew"),
+        "src/App.kt": ("kotlin", "class Čaj", None),
+        "src/Program.cs": ("csharp", "class Čaj {}", None),
+        "src/index.php": ("php", "<?php echo '茶';", None),
+        "src/App.vue": (
+            "vue",
+            "<script lang='ts'>let čaj = 1</script><template>茶</template>",
+            None,
+        ),
+        "src/run": ("python", "#!/usr/bin/env python3\ndef brew(): pass", "brew"),
+        "Dockerfile": ("dockerfile", "FROM scratch\n# čaj", None),
+        "src/x.dialect": ("unknown", "žluťoučký 🫖", None),
+        "src/x.h": ("cpp", "namespace čaj {}", None),
+        "src/broken.py": ("python", "def unfinished(:\n", None),
+        "src/long.rs": ("rust", "// " + "茶" * 2500 + "\nfn brew() {}", "brew"),
+    }
+    inputs = {path: text for path, (_, text, _) in files.items()}
+    inputs.update(
+        {
+            "outside.rs": "fn hidden() {}",
+            "src/generated/x.py": "secret",
+            "src/binary": b"x\0y",
+            "src/bad.py": b"\xff",
+            "src/big.py": b"x" * 65537,
+        }
+    )
+    inputs["src/link.py"] = "target"
+    inputs["src/many.py"] = "def brew(): pass\n" * 200
+    original = github.handle
+
+    def respond(method, path, params, headers):
+        status, body, extra = original(method, path, params, headers)
+        if "/git/trees/" in path:
+            next(entry for entry in body["tree"] if entry["path"] == "src/link.py")["mode"] = (
+                "120000"
+            )
+        return status, body, extra
+
+    monkeypatch.setattr(github, "handle", respond)
+    head = github.branch(1, inputs)
+    rule = index.scope["repositories"][0]
+    rule.update(code_paths=["src/*"])
+    assert not index.sync()
+    rule.update(code=True, code_paths=[])
+    assert "src/App.kt" not in {d["metadata"].get("title") for d in index.sync().values()}
+    rule.update(code_paths=["src/*", "Dockerfile"], code_exclude=["src/generated/*"])
+    github.requests.clear()
+    index.sync()
+    docs = {d["metadata"]["title"]: d for d in index.published.values()}
+    assert set(docs) == {*files, "src/binary", "src/bad.py", "src/big.py", "src/many.py"}
+    many = docs["src/many.py"]
+    assert many["metadata"]["connector_map"]["reason"] == "metadata_limit"
+    assert "".join(section["text"] for section in many["sections"]) == inputs["src/many.py"]
+    assert index.listing() == set(index.published)
+    for path in ["outside.rs", "src/generated/x.py", "src/big.py", "src/link.py"]:
+        assert not any(url.endswith(github.commits[head][path]) for _, url, _ in github.requests)
+    for path, reason in [
+        ("src/binary", "binary"),
+        ("src/bad.py", "invalid_utf8"),
+        ("src/big.py", "size_limit"),
+    ]:
+        assert docs[path]["metadata"]["connector_map"]["reason"] == reason
+        assert docs[path]["sections"][0]["location"]["kind"] == "code_status"
+    for path, (language, text, name) in files.items():
+        doc = docs[path]
+        meta = doc["metadata"]["connector_map"]
+        assert meta["language"] == language
+        assert meta["tenant"] == "github.com:30" and meta["repo"] == 1 and meta["ref"] == "main"
+        assert meta["revision"] == head and meta["blob_sha"] == github.commits[head][path]
+        assert meta["extraction_status"] == (
+            "parsed" if name else "partial" if path.endswith("broken.py") else "text_fallback"
+        )
+        data = text.encode()
+        assert "".join(s["text"] for s in doc["sections"]) == text
+        symbols = {}
+        for section, record in zip(doc["sections"], meta["sections"], strict=True):
+            span = record["source_span"]
+            assert data[span["start_byte"] : span["end_byte"]].decode() == section["text"]
+            assert len(section["text"].encode()) <= 4096
+            if symbol := record.get("code_symbol"):
+                symbols[symbol["qualified_name"]] = symbol
+            for coords in [span] + ([symbol["source_span"]] if symbol else []):
+                assert coords["start_line"] == 1 + data[: coords["start_byte"]].count(b"\n")
+                assert coords["end_line"] == 1 + data[: coords["end_byte"] - 1].count(b"\n")
+        if name:
+            symbol = symbols[name]
+            assert "brew" in symbol["signature"]
+            span = symbol["source_span"]
+            assert "brew" in data[span["start_byte"] : span["end_byte"]].decode()
+            if "." in name:
+                assert (
+                    symbol["kind"] == "method" and symbol["enclosing_symbol"] == name.split(".")[0]
+                )
+        else:
+            assert not symbols and meta["reason"]
+    github.requests.clear()
+    assert index.sync() == {}
+    assert not any("/git/blobs/" in url for _, url, _ in github.requests)
+    monkeypatch.setattr(render.code_extract, "EXTRACTOR_VERSION", "next")
+    monkeypatch.setattr(render.code_extract, "PARSE_BYTES", 10)
+    assert set(index.sync()) == set(index.published)
+    assert index.sync() == {}
+    changed = next(d for d in index.published.values() if d["metadata"]["title"] == "src/app.py")
+    fallback = changed["metadata"]["connector_map"]
+    assert fallback["reason"] == "parse_limit"
+    assert not any("code_symbol" in s for s in fallback["sections"])
+    assert "".join(s["text"] for s in changed["sections"]) == inputs["src/app.py"]
+
+
+def test_language_change_and_revocation(github, index):
+    rule = index.scope["repositories"][0]
+    rule.update(code=True, code_paths=["src/*"], issues=False, pull_requests=False)
+    index.mode = "sync"
+    github.collaborator(1, 7)
+    body = "def brew(): pass"
+    github.branch(1, {"src/a.py": body, "src/b.py": body})
+    assert len(index.sync()) == 2
+    github.branch(1, {"src/a.kt": body, "src/b.py": body})
+    changes = index.sync()
+    assert sorted(d["op"] for d in changes.values()) == ["delete", "upsert"]
+    rule.update(language_overrides=[{"path": "src/a.kt", "language": "python"}])
+    [changed] = index.sync().values()
+    assert changed["metadata"]["connector_map"]["language"] == "python"
+    assert not changed["readers"]
+    assert (
+        changed["metadata"]["connector_map"]["sections"][0]["code_symbol"]["qualified_name"]
+        == "brew"
+    )
+    github._tick += 1
+    assert list(index.run(cursor=index.cursor)) == []
+    github.acls[1].clear()
+    github.requests.clear()
+    assert not index.sync()
+    [grant] = [g for batch in index.run("permissions") for g in batch.container_grants]
+    assert not grant.readers
+    assert not any("/git/blobs/" in url for _, url, _ in github.requests)

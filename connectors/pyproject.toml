@@ -19,6 +19,13 @@ documents = ["pypdf>=6.8,<8", "openpyxl>=3.1,<4", "defusedxml>=0.7,<1"]
 google-drive = ["google-auth>=2.40,<3", "requests>=2.32,<3", "openpyxl>=3.1,<4"]
 # Notion uses REST only; requests is already locked for Google Drive.
 notion = ["requests>=2.32,<3"]
+# Optional syntax extraction. Bump EXTRACTOR_VERSION when any pin changes.
+code = [
+    "tree-sitter==0.27.0",
+    "tree-sitter-rust==0.24.2",
+    "tree-sitter-python==0.25.0",
+    "tree-sitter-typescript==0.23.2",
+]
 # App installation signing and REST; cryptography is already present for Drive.
 github = ["requests>=2.32,<3", "PyJWT[crypto]>=2.10,<3"]
 slack = ["requests>=2.32,<3"]
@@ -154,7 +161,7 @@ dev = [
     "pytest==9.2.0",
     "ruff==0.17.6",
     "jsonschema>=4.23,<5",
-    "fyrr-connectors[documents,google-drive,github,postgresql,s3,smb]",
+    "fyrr-connectors[code,documents,google-drive,github,postgresql,s3,smb]",
     "mypy==2.4.1",
     "types-openpyxl>=3.1,<4",
     "types-jsonschema>=4.23,<5",
