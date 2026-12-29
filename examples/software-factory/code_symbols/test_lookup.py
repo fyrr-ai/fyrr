@@ -19,8 +19,7 @@ ev = runpy.run_path(str(ROOT / "scripts/eval-retrieval"))
 from benchlib import Diagnostics, free_address  # noqa: E402
 
 
-@contextmanager
-def deployment(work, sections, files, revision, vectors=False):
+def configure(work, readers=("ann", "ben"), source=""):
     work.mkdir()
     writer, reader = free_address(), free_address()
     env = dict(
@@ -55,18 +54,25 @@ public_url = "http://{reader}/mcp"
 user_requests_per_minute = 10000
 group_requests_per_minute = 10000
 """
-    for name in ("writer", "ann", "ben"):
+    for name, principal in zip(("writer", "ann", "ben"), ("", *readers), strict=True):
         var = "EVAL_" + name.upper()
         env[var] = "fyrr_key_" + secrets.token_hex(32)
         config_text += f'[[identity.api_keys]]\nname = "{name}"\nkey = {{ env = "{var}" }}\n'
         config_text += (
             'roles = ["write"]\n'
             if name == "writer"
-            else f'roles = ["read"]\nreaders = ["usr:{name}"]\n'
+            else f'roles = ["read"]\nreaders = ["usr:{principal}"]\n'
         )
-    config.write_text(config_text)
+    config.write_text(config_text + source)
     base = [os.environ["FYRR_BIN"], "--config", str(config)]
     subprocess.run([*base, "writer", "keys"], env=env, check=True, stdout=subprocess.DEVNULL)
+
+    return base, env, writer, reader
+
+
+@contextmanager
+def deployment(work, sections, files, revision, vectors=False):
+    base, env, writer, reader = configure(work)
 
     def serve(role, addr):
         log = work / role
