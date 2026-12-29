@@ -73,6 +73,18 @@ class Advice:
     def evidence_ids(self) -> tuple[str, ...]:
         return tuple(key for key, _ in self.evidence)
 
+    def live_fix(self) -> str | None:
+        if not self.evidence:
+            return None
+        try:
+            note = json.loads(self.evidence[0][1])
+        except (TypeError, ValueError, RecursionError):
+            return None
+        if not isinstance(note, dict) or note.get("revision") != self.context.revision:
+            return None
+        fix = note.get("fix")
+        return fix if isinstance(fix, str) and fix.strip() else None
+
 
 @dataclass(frozen=True)
 class Signal:
@@ -122,7 +134,7 @@ class Live:
         ):
             return False
         record = self.admin.run(self.token, job, {"op": "recall", "id": pin.id})
-        if record.get("version") != pin.version:
+        if record.get("version") != pin.version or advice.live_fix() != record["text"]:
             return False
         root, text = advice.evidence[0]
         batch = self.approved.get(root.partition(".")[0])
@@ -131,15 +143,11 @@ class Live:
         ):
             return False
         lesson = self.runner.recall(job.author, "symbol:MAX_BATCH")
-        if not lesson or lesson.fingerprint != pin.fingerprint:
+        if not lesson or lesson.fingerprint != pin.fingerprint or lesson.decision != record["text"]:
             return False
-        note = json.loads(text)
-        required = {job.task, lesson.retry_ref, lesson.failed_approach.source_ref}
-        return (
-            required <= set(advice.evidence_ids) <= set(record["evidence_refs"])
-            and note["revision"] == job.revision
-            and note["fix"] == record["text"] == lesson.decision
-        )
+        # Later verdicts have their own published grants and are checked in _current.
+        required = {root, job.task, lesson.retry_ref, lesson.failed_approach.source_ref}
+        return required <= set(advice.evidence_ids) and required <= set(record["evidence_refs"])
 
 
 @dataclass(frozen=True)
@@ -179,8 +187,7 @@ class Replay:
             or not hint
             or not advice.finding
             or not retry_key
-            or not advice.evidence
-            or hint["fix"] != json.loads(advice.evidence[0][1])["fix"]
+            or hint["fix"] != advice.live_fix()
             or hint["evidence_ref"] != advice.finding.evidence_ref
         ):
             return

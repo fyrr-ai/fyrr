@@ -9,10 +9,10 @@ uv sync --locked
 uv run --locked pytest -qs tests/test_factory_recall_quality.py
 ```
 
-Expect five passes. Set `FYRR_READER_BIN` to the absolute path of a reader-only
-binary to repeat all five with that reader. The tests also find the CI reader
-in `target/ci-build/reader/fyrr`. Both runs use the full local writer and check
-that the reader makes no storage writes.
+Expect five passes per reader. Set `FYRR_READER_BIN` to the reader-only file
+to repeat all five with that reader. If unset or empty, the tests look for
+`reader/fyrr` beside the `full/` directory on PATH. Both runs use the full
+local writer and check that the reader makes no storage writes.
 On `publication changed` or `incomplete fetch`, retry the whole call with the
 same keys. If reads keep failing, stop the trial and check the deployment.
 Never serve a saved result.
@@ -65,9 +65,13 @@ hide the decision too. Both keep a local veto by ID until the replay ends.
 
 Follow `test_live_outcome` for one author's [error hint](../error_recall/)
 and [private lesson](../auto_learning/). Save the decision through
-[Admin](../memory_admin/) with the hint, failure, retry, source and verdict
-IDs as evidence. After separate review, pin the finding ID and version,
+[Admin](../memory_admin/) with the hint, failure, retry, source and any
+initial verdict IDs as evidence. After separate review, pin the finding ID and version,
 lesson fingerprint and hint reference in `Advice.finding`.
+
+Admin source controls cover the IDs saved with the finding. Append a later
+verdict to the signal's evidence without editing the finding. Its published
+reader grants and exact text govern its use. Revoke those grants to hide it.
 
 Pass `Live(admin, token, runner, approved)` to `Replay`. Register
 `admin.stores["feedback"] = Store(replay.feedback)`. Give `Replay.outcome`

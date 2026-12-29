@@ -3,7 +3,6 @@
 import importlib
 import inspect
 import json
-import os
 import runpy
 import time
 import uuid
@@ -23,17 +22,16 @@ from .conftest import ROOT, WRITE_TIMEOUT, Deployment
 from .test_factory_auto_learning import export
 from .test_factory_error_recall import PATH, recall, refs, run
 from .test_factory_learning import learning
+from .test_factory_memory_review import reader_binaries
 from .test_factory_recovery import JOB, check_event
 
 Factory = tuple[ModuleType, Client, Client, Client, str]
 FACTORY = ROOT / "examples/software-factory"
-READER = ROOT / "target/ci-build/reader/fyrr"
-BINARIES = ["fyrr"]
-if "FYRR_READER_BIN" in os.environ or READER.is_file():
-    BINARIES.append(os.environ.get("FYRR_READER_BIN", str(READER)))
 
 
-@pytest.fixture(scope="module", params=BINARIES, ids=["full", "reader-only"][: len(BINARIES)])
+@pytest.fixture(
+    scope="module", params=reader_binaries(), ids=lambda b: "reader-only" if b else "full"
+)
 def deployment(
     request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
 ) -> Iterator[Deployment]:
@@ -50,7 +48,7 @@ grep -Fxq 'serve.maintenance = false' "$FYRR_CONFIG" || { fyrr_stop; return 1; }
     )
     objects = tmp_path_factory.mktemp("reader") / "requests"
     with pytest.MonkeyPatch.context() as patch:
-        patch.setenv("BIN", request.param)
+        patch.setenv("BIN", str(request.param or "fyrr"))
         patch.setenv("OBJECTS", str(objects))
         patch.setattr(
             conftest,
@@ -442,8 +440,26 @@ def test_live_outcome(factory: Factory, deployment: Deployment, tmp_path: Path) 
     replay.outcome(hint, advice, "try", changed_action=True, verified_fix=verified)
     assert not rank().suggestions[0].tasks
     replay.outcome(None, advice, "miss", changed_action=True, verified_fix=True, enabled=True)
+    for field in ("fix", "evidence_ref"):
+        wrong_hint = hint | {field: "wrong"}
+        replay.outcome(
+            wrong_hint, advice, field, changed_action=True, verified_fix=True, enabled=True
+        )
     assert not rank().suggestions[0].tasks
+    for text in ("invalid", "[]", "{}", json.dumps({"revision": job.revision})):
+        malformed = replace(advice, evidence=((root, text.ljust(len(note))), *rows.items()))
+        assert not replay.live.permits(malformed, ann, namespace)
+        replay.outcome(hint, malformed, "bad", changed_action=True, verified_fix=True, enabled=True)
+    stale = refs.Location.decode(token)._replace(revision="stale").encode()
+    for wrong in (replace(pin, fingerprint="wrong"), replace(pin, evidence_ref=stale)):
+        approved[root] = batch._replace(tokens=(wrong.evidence_ref,))
+        candidate = replace(advice, finding=wrong)
+        assert replay.rank(context, [candidate], "later", 20, enabled=True) == q.Ranking(q.FEEDBACK)
+    approved[root] = batch
     replay.outcome(hint, advice, "pass", changed_action=False, verified_fix=True, enabled=True)
+    replay.outcome(
+        hint, advice, "unverified", changed_action=True, verified_fix=False, enabled=True
+    )
     assert rank().suggestions[0].tasks == {"offered": 1}
     changed = choice != sample.batch
     trigger.outcome(changed_action=changed, verified_fix=verified)
@@ -453,8 +469,6 @@ def test_live_outcome(factory: Factory, deployment: Deployment, tmp_path: Path) 
             hint, advice, "try", changed_action=changed, verified_fix=verified, enabled=True
         )
     assert rank().suggestions[0].tasks == {"offered": 1, "independently_confirmed": 1}
-    backup = list(replay._events.values())
-    assert len(backup) == 3
     approved.clear()
     hidden()
     approved[root] = batch
@@ -466,9 +480,21 @@ def test_live_outcome(factory: Factory, deployment: Deployment, tmp_path: Path) 
     replay.record([q.Signal(advice, "paused", "vote", q.Kind.HELPFUL)], enabled=True)
     assert admin.control(operator, "resume", "project")["confirmed"]
     assert rank().suggestions[0].tasks == {"offered": 1, "independently_confirmed": 1}
+
+    verdict = f"audit contradicted {root}"
+    writer.write(namespace, {"upserts": [{"id": "audit", "text": verdict, "readers": ["usr:ann"]}]})
+    late = replace(advice, evidence=(*advice.evidence, ("audit", verdict)))
+    replay.record([q.Signal(late, "audit", "audit", q.Kind.CONTRADICTED)], enabled=True)
+    conflict = rank()
+    assert not conflict.suggestions and conflict.withheld[0].reason == "review conflict"
+    assert "audit" in conflict.withheld[0].evidence_ids
+    writer.write(namespace, {"patches": [{"id": "audit", "readers": ["usr:bob"]}]})
+    assert rank().suggestions[0].tasks == {"offered": 1, "independently_confirmed": 1}
+    backup = list(replay._events.values())
+    assert len(backup) == 5
     assert admin.control(operator, "delete", "record", "fix")["confirmed"]
     hidden()
-    assert admin.audit(operator)["fix"]["stores"]["feedback"]["copies"] == 3
+    assert admin.audit(operator)["fix"]["stores"]["feedback"]["copies"] == len(backup)
     stores = admin.audit(operator, retry=True)["fix"]["stores"]
     assert stores["active"]["copies"] == stores["feedback"]["copies"] == 0
     assert not replay._events
