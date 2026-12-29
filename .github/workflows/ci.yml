@@ -17,6 +17,7 @@ on:
       - "examples/quickstart/**"
       - "examples/guides/**"
       - "docs/guides/**"
+      - "docs/software-factory.md"
   # Every pull request starts `select`, which decides from the whole git diff
   # what runs: a `paths` filter sees only the first 3,000 files, and a run it
   # skips cancels no older one.
@@ -142,7 +143,8 @@ jobs:
           quick=false
           if changed . ':(exclude,glob)docs/**' ':(exclude,glob)site/**' ':(exclude,glob)**/*.md' \
                ':(exclude,glob).github/ISSUE_TEMPLATE/**' ||
-             changed ':(glob)examples/quickstart/**' ':(glob)examples/guides/**' ':(glob)docs/guides/**'; then
+             changed ':(glob)examples/quickstart/**' ':(glob)examples/guides/**' ':(glob)docs/guides/**' \
+               docs/software-factory.md; then
             quick=true
           fi
           # A rename lists its source path too. A row that scripts/ci-shards.json

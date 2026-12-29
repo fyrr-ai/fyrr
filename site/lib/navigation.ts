@@ -150,7 +150,7 @@ export const navigation = [
       [
         "software-factory.md",
         "Software factories",
-        "Give a fleet of unattended coding agents the context behind each ticket."
+        "Find the review behind a payment retry and verify a failed check after the worker stops."
       ]
     ]
   ],
