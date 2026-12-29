@@ -5,20 +5,23 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
-from importlib import import_module
+from io import StringIO
 from pathlib import Path
 from typing import Any
 
 import httpx
+from cross_client_recovery import Recovery
+from handoff import Handoff
+from recovery import check_event
+from refs.factory_refs import EvidenceRef
 
 from fyrr_client import Client, FyrrError
 from fyrr_client.models import FetchDocument, FetchWindow
 
-check_event = import_module("recovery.check_event")
 FIELDS = {
     "goal",
     "known_changes",
@@ -67,6 +70,7 @@ class Branch:
     owner: str
     attempt: int
     deadline: int
+    sources: Mapping[str, EvidenceRef] = field(default_factory=dict)
 
     @property
     def key(self) -> str:
@@ -105,8 +109,8 @@ class Branch:
                 raise PermissionError("wrong branch assignment")
             yield db, data
 
-    def _check(self) -> Data | None:
-        event: Data | None = check_event.latest(
+    def _check(self) -> check_event.CheckEvent | None:
+        event = check_event.latest(
             self.store,
             principal=self.owner,
             tenant=self.tenant,
@@ -124,18 +128,27 @@ class Branch:
         assignment = self.assignment(principal)
         docs: list[FetchDocument] = [{"source_id": "_api", "root_id": assignment}]
         for ref, (record, revision, _) in data["pins"].items():
+            # Recovery IDs bind an assignment and a window, not just an _api root.
+            if source := self.sources.get(ref):
+                if (record, revision) != (source.record, source.revision):
+                    raise PermissionError("wrong source")
+                docs.append(source.document())
+                continue
             window = FetchWindow(record_id=record, revision=revision, start=0, end=1)
             docs.append({"source_id": "_api", "root_id": ref, "window": window})
         page = reader.fetch(self.tenant, {"documents": docs, "consistency": "strong"})
-        visible = {d["root_id"] for d in page["documents"] if d["records"]}
+        visible = {(d["source_id"], d["root_id"]) for d in page["documents"] if d["records"]}
         if (
             page["metadata"]["stale_version"]
             or page["next_cursor"]
-            or assignment not in visible
+            or page["metadata"]["degraded"]
+            or ("_api", assignment) not in visible
             or time.time() >= min(self.deadline, data["expires"])
         ):
             raise PermissionError("unavailable")
-        return not page["document_changed"] and visible == {d["root_id"] for d in docs}
+        return not page["document_changed"] and visible == {
+            (d["source_id"], d["root_id"]) for d in docs
+        }
 
     def _current(self, data: Data) -> Data:
         """Join a later runner acknowledgement only to evidence just checked by the reader."""
@@ -179,9 +192,9 @@ class Branch:
             current = type(version) is int and version == brief["version"]
             if not current or event_seq <= data.get("seq", 0):
                 raise ValueError("stale_version")
-            for field, entry in changes.items():
-                _validate(field, entry)
-                brief[field] = entry
+            for name, entry in changes.items():
+                _validate(name, entry)
+                brief[name] = entry
             check = self._check()
             brief.update(version=version + 1, verified_outcomes=check)
             refs = {ref for k in FIELDS & brief.keys() for ref in brief[k]["evidence_refs"]}
@@ -257,3 +270,61 @@ class Branch:
         except (OSError, sqlite3.Error, ValueError, FyrrError, httpx.HTTPError):
             return None
         return None
+
+    def pickup(
+        self,
+        plan: Recovery,
+        delivery: Handoff,
+        readers: Mapping[str, Client],
+        actor: str,
+        *,
+        current_patch: str | None,
+        message: tuple[str, int, int] | None = None,
+    ) -> Data | None:
+        """Return the approved check, optionally enriched by this exact delivery."""
+        job = plan.job
+        if (
+            (job.tenant, job.task, job.branch) != (self.tenant, self.task, self.branch)
+            or (job.author, plan.run, plan.attempt) != (self.owner, self.run, self.attempt)
+            or plan.namespace != self.tenant
+        ):
+            return None
+        check = plan.resume(
+            self.store, delivery.memory, readers, actor, current_patch=current_patch
+        )
+        if not check:
+            return None
+        version = None
+        if actor != self.owner:
+            if not message:
+                return check
+            key, edit, version = message
+            receipt = delivery.run(job, actor, key, ["recall"], StringIO())
+            if (
+                receipt.get("version") != edit
+                or receipt.get("text") != f"{self.key}/{version}"
+                or receipt.get("status") != "received"
+            ):
+                return check
+        brief = self.resume(readers[actor], actor, version)
+        if not brief or not (event := brief["verified_outcomes"]):
+            return check
+        expected = plan.check()
+        expected["event_seq"] += int(check["status"] != "started")
+        if (
+            event["status"] != check["status"]
+            or event.get("patch_id") != plan.patch_id
+            or any(event.get(k) != v for k, v in expected.items())
+            or tuple(self.sources.get(r) for r in expected["evidence_refs"]) != plan.sources
+        ):
+            return check
+        # Keep runner IDs private. Only the recovery policy chooses the action.
+        for name in FIELDS & brief.keys():
+            refs = brief[name]["evidence_refs"]
+            if not all(r in self.sources for r in refs):
+                return check
+            brief[name]["evidence_refs"] = [
+                self.sources[r].location(self.tenant).encode() for r in refs
+            ]
+        del brief["verified_outcomes"]
+        return check | {"brief": brief} if len(_encode(brief)) <= 8192 else check
