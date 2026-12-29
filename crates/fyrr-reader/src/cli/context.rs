@@ -1,4 +1,5 @@
-//! A single read against a trusted HTTP reader. Never open local storage.
+//! Read only through the trusted HTTP reader. Never open local storage.
+mod read;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use fyrr_core::config::{is_api_key_secret, is_namespace_name, secure_url};
 use fyrr_core::exit;
@@ -16,10 +17,19 @@ const MAX_INPUT: u64 = 64 * 1024;
 
 /// Search a shared reader with one JSON object on stdin.
 #[derive(Debug, clap::Args)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct ContextArgs {
+    #[command(subcommand)]
+    command: Option<Command>,
     /// Ask for 10 hits and 5 excerpts of 1200 characters per query. Still at most 8 KiB.
     #[arg(long)]
     expand: bool,
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum Command {
+    /// Read evidence from stdin JSON with evidence_ref, evidence_refs, uri or cursor.
+    Read,
 }
 
 #[derive(Deserialize)]
@@ -29,7 +39,7 @@ enum Input {
     Ticket { title: String, excerpt: String },
 }
 
-fn request(expand: bool) -> Option<QueryRequest> {
+fn input<T: serde::de::DeserializeOwned>() -> Option<T> {
     let mut bytes = Vec::new();
     std::io::stdin()
         .take(MAX_INPUT + 1)
@@ -39,7 +49,11 @@ fn request(expand: bool) -> Option<QueryRequest> {
         return None;
     }
     let Object(input) = serde_json::from_slice(&bytes).ok()?;
-    let (query, queries) = match input {
+    Some(input)
+}
+
+fn request(expand: bool) -> Option<QueryRequest> {
+    let (query, queries) = match input()? {
         Input::Question { question } => (Some(question), None),
         Input::Ticket { title, excerpt } => (None, Some(vec![title, excerpt])),
     };
@@ -62,51 +76,92 @@ pub fn run(args: &ContextArgs) -> ExitCode {
         eprintln!("{{\"error\":\"{message}\"}}");
         ExitCode::from(code)
     };
-    let Some(request) = request(args.expand) else {
-        return fail(exit::USAGE, "invalid_input");
+    match execute(args) {
+        Ok(bytes) if std::io::stdout().write_all(&bytes).is_ok() => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::from(exit::FAILURE),
+        Err(Error::Invalid) => fail(exit::USAGE, "invalid_input"),
+        Err(Error::Config) => fail(exit::CONFIG, "configuration_invalid"),
+        Err(Error::Reader | Error::Stale) => fail(exit::FAILURE, "reader_unavailable"),
+    }
+}
+
+enum Error {
+    Invalid,
+    Config,
+    Reader,
+    Stale,
+}
+
+fn execute(args: &ContextArgs) -> Result<Vec<u8>, Error> {
+    let search = if args.command.is_none() {
+        Some(request(args.expand).ok_or(Error::Invalid)?)
+    } else {
+        None
     };
     let env = |name| std::env::var(name).unwrap_or_default();
     let namespace = env("FYRR_NAMESPACE");
     let key = env("FYRR_API_KEY");
-    let Some(mut url) = secure_url(&env("FYRR_READER")).filter(|url| {
-        url.path() == "/" && is_namespace_name(&namespace) && is_api_key_secret(&key)
-    }) else {
-        return fail(exit::CONFIG, "configuration_invalid");
-    };
-    url.set_path(&format!("/v1/namespaces/{namespace}/query"));
-    let reply = tokio::runtime::Builder::new_current_thread()
+    let mut url = secure_url(&env("FYRR_READER"))
+        .filter(|url| url.path() == "/" && is_namespace_name(&namespace) && is_api_key_secret(&key))
+        .ok_or(Error::Config)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .ok()
-        .and_then(|runtime| runtime.block_on(query(url, &key, &request)))
-        .and_then(|output| answer(&namespace, output));
-    let Some(bytes) = reply else {
-        return fail(exit::FAILURE, "reader_unavailable");
+        .map_err(|_| Error::Reader)?;
+    let mut bytes = if let Some(request) = search {
+        url.set_path(&format!("/v1/namespaces/{namespace}/query"));
+        let output = runtime
+            .block_on(post(url, &key, &request))
+            .map_err(|_| Error::Reader)?;
+        answer(&namespace, output).ok_or(Error::Reader)?
+    } else {
+        url.set_path(&format!("/v1/namespaces/{namespace}/fetch"));
+        let reply = runtime.block_on(read::run(
+            input().ok_or(Error::Invalid)?,
+            &namespace,
+            url,
+            &key,
+        ))?;
+        serde_json::to_vec(&reply).map_err(|_| Error::Reader)?
     };
-    if std::io::stdout().write_all(&bytes).is_err() {
-        return ExitCode::from(exit::FAILURE);
-    }
-    ExitCode::SUCCESS
+    bytes.push(b'\n');
+    (bytes.len() <= MAX_REPLY)
+        .then_some(bytes)
+        .ok_or(Error::Reader)
 }
 
-async fn query(url: url::Url, key: &str, request: &QueryRequest) -> Option<SearchOutput> {
+async fn post<T: serde::de::DeserializeOwned>(
+    url: url::Url,
+    key: &str,
+    request: &impl Serialize,
+) -> Result<T, Error> {
     let response = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .timeout(Duration::from_secs(15))
         .build()
-        .ok()?
+        .map_err(|_| Error::Reader)?
         .post(url)
         .bearer_auth(key)
         .json(request)
         .send()
         .await
-        .ok()?;
-    if response.status() != reqwest::StatusCode::OK {
-        return None;
+        .map_err(|_| Error::Reader)?;
+    let status = response.status();
+    let bytes = crate::bounded_body(response, 16 * 1024 * 1024)
+        .await
+        .map_err(|_| Error::Reader)?;
+    match status {
+        reqwest::StatusCode::OK => serde_json::from_slice(&bytes).map_err(|_| Error::Reader),
+        reqwest::StatusCode::CONFLICT => Err(Error::Stale),
+        reqwest::StatusCode::BAD_REQUEST
+            if serde_json::from_slice::<fyrr_core::http_api::ErrorBody>(&bytes)
+                .is_ok_and(|e| e.error == "invalid_argument") =>
+        {
+            Err(Error::Invalid)
+        }
+        _ => Err(Error::Reader),
     }
-    let bytes = crate::bounded_body(response, 16 * 1024 * 1024).await.ok()?;
-    serde_json::from_slice(&bytes).ok()
 }
 
 #[derive(Serialize)]
@@ -135,6 +190,16 @@ struct Citation {
     head_only: bool,
 }
 
+fn link<'a>(record: Option<&'a str>, source: &'a str) -> Option<&'a str> {
+    record.into_iter().chain([source]).find(|value| {
+        url::Url::parse(value).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.username().is_empty()
+                && url.password().is_none()
+        })
+    })
+}
+
 fn citation(namespace: &str, hit: SearchHit) -> Option<Citation> {
     let start = hit.excerpt.as_ref().map_or(0, |e| e.start);
     // A location, never authority. A read must check namespace and permissions again.
@@ -150,17 +215,7 @@ fn citation(namespace: &str, hit: SearchHit) -> Option<Citation> {
         "v1.{}",
         URL_SAFE_NO_PAD.encode(serde_json::to_vec(&fields).ok()?)
     );
-    let uri = hit
-        .record_uri
-        .into_iter()
-        .chain([hit.source_uri])
-        .find(|value| {
-            url::Url::parse(value).is_ok_and(|url| {
-                matches!(url.scheme(), "http" | "https")
-                    && url.username().is_empty()
-                    && url.password().is_none()
-            })
-        });
+    let uri = link(hit.record_uri.as_deref(), &hit.source_uri).map(str::to_owned);
     Some(Citation {
         query_index: hit.query_index,
         source_id: hit.source_id,
@@ -192,18 +247,22 @@ fn answer(namespace: &str, output: SearchOutput) -> Option<Vec<u8>> {
         answer.truncated = true;
         let mut excess = (json_len(&answer, Json::Compact) + 1).saturating_sub(MAX_REPLY);
         if let Some(text) = &mut answer.hits.last_mut()?.excerpt {
-            while excess > 0
-                && let Some(ch) = text.pop()
-            {
-                excess = excess.saturating_sub(json_len(&ch, Json::Compact) - 2);
-            }
+            excess = trim(text, excess);
         }
         if excess > 0 {
             answer.hits.pop();
         }
         break;
     }
-    let mut bytes = serde_json::to_vec(&answer).ok()?;
-    bytes.push(b'\n');
-    (bytes.len() <= MAX_REPLY).then_some(bytes)
+    serde_json::to_vec(&answer).ok()
+}
+
+// JSON escapes and multibyte characters can cost more than one byte.
+fn trim(text: &mut String, mut excess: usize) -> usize {
+    while excess > 0
+        && let Some(ch) = text.pop()
+    {
+        excess = excess.saturating_sub(json_len(&ch, Json::Compact) - 2);
+    }
+    excess
 }

@@ -603,24 +603,29 @@ fn query_like_input_is_never_echoed() {
     let query = format!("what did {} say", sentinels.mark("query"));
     let bare = sentinels.mark("query-token");
     let secret = format!("fyrr_key_{}-{}", sentinels.mark("key"), "x".repeat(43));
-    let input = sandbox.input(
-        "question.json",
-        &serde_json::json!({"question":query}).to_string(),
-    );
-    let mut command = common::fyrr();
-    command.stdin(std::fs::File::open(input).unwrap());
-    let output = sandbox.run_command(
-        command,
-        ["context"],
-        &[
-            ("FYRR_API_KEY", &secret),
-            ("FYRR_NAMESPACE", "notes"),
-            ("FYRR_READER", "http://127.0.0.1:9"),
-        ],
-    );
-    assert_clean(&sentinels, &output, &sandbox, "context");
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(output.stderr, b"{\"error\":\"reader_unavailable\"}\n");
+    for (args, body) in [
+        (vec!["context"], serde_json::json!({"question":query})),
+        (
+            vec!["context", "read"],
+            serde_json::json!({"uri":format!("test://{query}")}),
+        ),
+    ] {
+        let input = sandbox.input("question.json", &body.to_string());
+        let mut command = common::fyrr();
+        command.stdin(std::fs::File::open(input).unwrap());
+        let output = sandbox.run_command(
+            command,
+            args,
+            &[
+                ("FYRR_API_KEY", &secret),
+                ("FYRR_NAMESPACE", "notes"),
+                ("FYRR_READER", "http://127.0.0.1:9"),
+            ],
+        );
+        assert_clean(&sentinels, &output, &sandbox, "context");
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stderr, b"{\"error\":\"reader_unavailable\"}\n");
+    }
     let config = common::example_config();
     let config = config.to_str().expect("path");
     for args in [

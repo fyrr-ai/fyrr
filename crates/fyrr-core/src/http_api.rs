@@ -76,7 +76,7 @@ impl From<SearchInput> for QueryRequest {
 
 /// The body of `POST /v1/namespaces/{namespace}/fetch`: the arguments of the
 /// `fetch` tool and `consistency`, which is no tool argument.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FetchRequest {
     #[serde(flatten)]

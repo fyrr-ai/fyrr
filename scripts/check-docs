@@ -191,7 +191,8 @@ def check_cli(full, reader):
     leaves = {}
     for build, tree in trees.items():
         for path, (commands, options, positionals) in tree.items():
-            if path and not set(commands) - hidden:
+            # context also runs a search without a subcommand.
+            if path and (path == ("context",) or not set(commands) - hidden):
                 leaves.setdefault(path, {})[build] = (options, positionals)
     reader_top = set(trees["reader-only"][()][0]) - hidden
     if reader_top != {"search", "context", "reader", "config", "writer"}:

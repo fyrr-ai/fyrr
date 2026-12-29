@@ -1,0 +1,327 @@
+//! Reauthorize every page. A CLI page can end well before the reader's page.
+use super::{Error, MAX_REPLY, link, post};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use fyrr_core::http_api::{Consistency, FetchRequest};
+use fyrr_core::limits::{Json, json_len, mcp::FETCH_MAX_DOCUMENTS};
+use fyrr_core::mcp::{
+    FetchDocument, FetchInput, FetchOutput, FetchWindow, FetchedDocument, FetchedRecord,
+};
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, crypto};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+// Five windows, both sides, four bytes per character, stay below /fetch's 64 KiB.
+const RADIUS: u32 = 1500;
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum Input {
+    Reference { evidence_ref: String },
+    Batch { evidence_refs: Vec<String> },
+    Source { uri: String },
+    Continue { cursor: String },
+}
+
+fn document(namespace: &str, token: &str) -> Option<FetchDocument> {
+    type Location = (String, String, String, String, String, u32);
+    let bytes = URL_SAFE_NO_PAD.decode(token.strip_prefix("v1.")?).ok()?;
+    let (name, source_id, root_id, record_id, revision, start): Location =
+        serde_json::from_slice(&bytes).ok()?;
+    (name == namespace).then_some(FetchDocument {
+        source_id,
+        root_id,
+        window: Some(FetchWindow {
+            record_id,
+            revision,
+            start,
+            end: None,
+            context: Some(RADIUS),
+        }),
+    })
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Page {
+    fetch: FetchInput,
+    publication: String,
+    expires: i64,
+    remaining: u8,
+    // A URI page can contain several records. Resume by revision, never by
+    // array index: intervening permission changes can remove earlier records.
+    revision: Option<String>,
+    skip: usize,
+}
+
+fn signed(url: &url::Url, payload: &str) -> String {
+    format!("fyrr-context-read-1:{url}:{payload}")
+}
+
+impl Page {
+    fn token(&self, url: &url::Url, key: &str) -> Option<String> {
+        let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(self).ok()?);
+        let mac = crypto::sign(
+            signed(url, &payload).as_bytes(),
+            &EncodingKey::from_secret(key.as_bytes()).ok()?,
+            Algorithm::HS256,
+        )
+        .ok()?;
+        Some(format!("{payload}.{mac}"))
+    }
+}
+
+fn start(input: Input, namespace: &str, url: &url::Url, key: &str) -> Result<Page, Error> {
+    let now = fyrr_core::clock::now().timestamp();
+    let mut page = Page {
+        fetch: FetchInput {
+            documents: None,
+            uri: None,
+            source_id: None,
+            root_id: None,
+            window: None,
+            cursor: None,
+            deadline_ms: None,
+        },
+        publication: String::new(),
+        expires: now + 900,
+        remaining: 64,
+        revision: None,
+        skip: 0,
+    };
+    match input {
+        Input::Continue { cursor } => {
+            let (payload, mac) = cursor
+                .split_once('.')
+                .filter(|_| cursor.len() <= MAX_REPLY)
+                .ok_or(Error::Invalid)?;
+            if !crypto::verify(
+                mac,
+                signed(url, payload).as_bytes(),
+                &DecodingKey::from_secret(key.as_bytes()).map_err(|_| Error::Config)?,
+                Algorithm::HS256,
+            )
+            .map_err(|_| Error::Invalid)?
+            {
+                return Err(Error::Stale);
+            }
+            page = serde_json::from_slice(
+                &URL_SAFE_NO_PAD
+                    .decode(payload)
+                    .map_err(|_| Error::Invalid)?,
+            )
+            .map_err(|_| Error::Invalid)?;
+            if page.expires <= now || !(1..64).contains(&page.remaining) {
+                return Err(Error::Stale);
+            }
+        }
+        Input::Source { uri } => page.fetch.uri = Some(uri),
+        Input::Reference { evidence_ref } => {
+            page.fetch.documents = Some(vec![
+                document(namespace, &evidence_ref).ok_or(Error::Invalid)?,
+            ]);
+        }
+        Input::Batch { evidence_refs } => {
+            page.fetch.documents = Some(
+                evidence_refs
+                    .iter()
+                    .map(|s| document(namespace, s))
+                    .collect::<Option<_>>()
+                    .ok_or(Error::Invalid)?,
+            );
+        }
+    }
+    Ok(page)
+}
+
+pub(super) async fn run(
+    input: Input,
+    namespace: &str,
+    url: url::Url,
+    key: &str,
+) -> Result<Value, Error> {
+    let stale = || json!({"items":[{"status":"stale_cursor"}]});
+    let mut page = match start(input, namespace, &url, key) {
+        Err(Error::Stale) => return Ok(stale()),
+        other => other?,
+    };
+    // /fetch accepts each document once. Keep distinct windows of the same
+    // document in separate requests, and join the replies in input order.
+    let docs = page.fetch.documents.take();
+    let count = docs.as_ref().map_or(1, Vec::len);
+    if !(1..=FETCH_MAX_DOCUMENTS as usize).contains(&count) {
+        return Err(Error::Invalid);
+    }
+    let request = FetchRequest {
+        fetch: page.fetch.clone(),
+        consistency: Some(Consistency::Strong),
+    };
+    let mut requests = vec![request.clone()];
+    let mut slots = vec![0; count];
+    if let Some(docs) = &docs {
+        for (index, target) in docs.iter().enumerate() {
+            if docs[..index].contains(target) {
+                return Err(Error::Invalid);
+            }
+            let slot = docs[..index]
+                .iter()
+                .filter(|d| d.source_id == target.source_id && d.root_id == target.root_id)
+                .count();
+            if slot == requests.len() {
+                requests.push(request.clone());
+            }
+            requests[slot]
+                .fetch
+                .documents
+                .get_or_insert_default()
+                .push(target.clone());
+            slots[index] = slot;
+        }
+    }
+    for request in &requests {
+        request.fetch.validate().map_err(|_| Error::Invalid)?;
+    }
+    let outputs: Vec<FetchOutput> = match futures::future::try_join_all(
+        requests
+            .iter()
+            .map(|request| post(url.clone(), key, request)),
+    )
+    .await
+    {
+        Err(Error::Stale) => return Ok(stale()),
+        other => other?,
+    };
+    page.remaining -= 1;
+    let mut items = Vec::new();
+    for (index, slot) in slots.into_iter().enumerate() {
+        let output = &outputs[slot];
+        if !page.publication.is_empty() && page.publication != output.metadata.publication_id {
+            return Ok(stale());
+        }
+        let mut next = page.clone();
+        next.publication.clone_from(&output.metadata.publication_id);
+        let mut records = output
+            .documents
+            .iter()
+            .flat_map(|d| d.records.iter().map(move |r| (d, r)));
+        let selected = if let Some(docs) = &docs {
+            let target = &docs[index];
+            next.fetch.documents = Some(vec![target.clone()]);
+            let doc = output
+                .documents
+                .iter()
+                .find(|d| d.source_id == target.source_id && d.root_id == target.root_id);
+            if doc.is_some_and(|d| d.document_changed == Some(true)) {
+                items.push(json!({"status":"changed"}));
+                continue;
+            }
+            doc.and_then(|d| Some((d, d.records.first()?)))
+        } else {
+            records.find(|(_, r)| page.revision.as_ref().is_none_or(|rev| *rev == r.revision))
+        };
+        let Some((doc, record)) = selected else {
+            items.push(json!({"status":"unavailable"}));
+            continue;
+        };
+        let following = if docs.is_none() {
+            records.next().map(|(_, r)| r.revision.clone())
+        } else {
+            None
+        };
+        // Divide the remaining bytes fairly, counting the comma and newline.
+        let used = json_len(&items, Json::Compact) + b"{\"items\":}".len() + 2;
+        let budget = (MAX_REPLY - used) / (count - index);
+        items.push(
+            next.item((&url, key), output, (doc, record), following, budget)
+                .ok_or(Error::Reader)?,
+        );
+    }
+    Ok(json!({"items":items}))
+}
+
+impl Page {
+    fn item(
+        self,
+        (url, key): (&url::Url, &str),
+        output: &FetchOutput,
+        (doc, record): (&FetchedDocument, &FetchedRecord),
+        following: Option<String>,
+        budget: usize,
+    ) -> Option<Value> {
+        let window = self
+            .fetch
+            .documents
+            .as_ref()
+            .and_then(|docs| docs.first()?.window.as_ref());
+        let mut more = false;
+        let skip = if let Some(window) = window {
+            let served = doc.window.as_ref()?;
+            if record.record_id != window.record_id || record.revision != window.revision {
+                return None;
+            }
+            // /fetch clips a symmetric context at EOF. Drop the left side and
+            // keep one character of lookahead to avoid an empty final page.
+            more = served.end == window.start.checked_add(RADIUS)?;
+            usize::try_from(window.start.checked_sub(served.start)?).ok()?
+        } else {
+            self.skip
+        };
+        let mut text: String = record.text.chars().skip(skip).collect();
+        if more {
+            text.pop();
+        }
+        let mut item = json!({
+            "status":"ok", "committed_at":output.metadata.committed_at,
+            "record_id":record.record_id, "revision":record.revision,
+        });
+        if let Some(date) = doc.updated_at {
+            item["updated_at"] = json!(date);
+        }
+        if let Some(uri) = link(record.record_uri.as_deref(), &doc.source_uri) {
+            item["uri"] = json!(uri);
+        }
+        let mut cut = more;
+        loop {
+            let mut next = self.clone();
+            let count = text.chars().count();
+            let continued = if cut {
+                if let Some(docs) = &mut next.fetch.documents {
+                    let window = docs.first_mut()?.window.as_mut()?;
+                    window.start = window.start.checked_add(u32::try_from(count).ok()?)?;
+                } else {
+                    next.revision = Some(record.revision.clone());
+                    next.skip += count;
+                }
+                true
+            } else if let Some(rev) = &following {
+                next.revision = Some(rev.clone());
+                next.skip = 0;
+                true
+            } else if let Some(cursor) = &output.next_cursor {
+                next.fetch.uri = None;
+                next.fetch.cursor = Some(cursor.clone());
+                next.revision = None;
+                next.skip = 0;
+                true
+            } else {
+                false
+            };
+            item["truncated"] = json!(continued);
+            if continued {
+                if self.remaining == 0 {
+                    item["status"] = json!("incomplete");
+                } else {
+                    item["next_cursor"] = json!(next.token(url, key)?);
+                }
+            }
+            item["text"] = json!(text);
+            let excess = json_len(&item, Json::Compact).saturating_sub(budget);
+            if excess == 0 {
+                return Some(item);
+            }
+            cut = true;
+            super::trim(&mut text, excess);
+            if text.is_empty() {
+                return Some(json!({"status":"incomplete","truncated":true}));
+            }
+        }
+    }
+}
