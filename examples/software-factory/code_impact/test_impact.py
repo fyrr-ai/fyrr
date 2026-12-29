@@ -6,7 +6,6 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
-import pytest
 from code_scip.graph import Index, Project, Site, Stamp, Syntax
 from code_scip.wire import Occurrence, decode
 
@@ -27,7 +26,8 @@ def fields(token: str) -> list[Any]:
 
 
 class Build:
-    def __init__(self) -> None:
+    def __init__(self, stamp: Stamp = STAMP) -> None:
+        self.stamp = stamp
         self.indexes: dict[Project, Index] = {}
         self.records: dict[File, Record] = {}
         self.imports = {IMPORT}
@@ -45,10 +45,12 @@ class Build:
             )
             self.records[project, path] = Record("code", "_api", path, path, "r", data)
             self.indexes[project] = Index(
-                STAMP, dict.fromkeys(pins, STAMP), {path: Syntax({}, calls)}, producer, docs
+                stamp, dict.fromkeys(pins, stamp), {path: Syntax({}, calls)}, producer, docs
             )
         self.add("shop", "service", SYMBOL)
-        self.add("unrelated", "local", "rust-analyzer cargo unrelated . local/retry().")
+        self.unrelated = self.add(
+            "unrelated", "local", "rust-analyzer cargo unrelated . local/retry()."
+        )
 
     def add(self, name: str, dependency: str, symbol: str, *, is_import: bool = False) -> Site:
         project, path = (name, "main"), name + ".rs"
@@ -71,8 +73,8 @@ class Build:
         if is_import:
             self.imports.add((project, path, span))
         self.indexes[project] = Index(
-            STAMP,
-            {(dependency, "main"): STAMP} if dependency != "local" else {},
+            self.stamp,
+            {(dependency, "main"): self.stamp} if dependency != "local" else {},
             {path: Syntax({}, {} if is_import else {span: True})},
             None,
             {path: ("rust", occurrences)},
@@ -84,7 +86,7 @@ class Build:
     ) -> Report:
         return impact(
             self.indexes,
-            dict.fromkeys(self.indexes, STAMP),
+            dict.fromkeys(self.indexes, self.stamp),
             lambda p, path: p not in self.denied,
             self.records,
             change,
@@ -105,6 +107,8 @@ def paths(report: Report) -> list[list[str]]:
 
 
 def test_change() -> None:
+    import pytest
+
     build = Build()
     result = build.run(Symbol(SERVICE, SYMBOL))
     assert result == build.run()

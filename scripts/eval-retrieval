@@ -158,7 +158,7 @@ def serve(base, env, role, address):
             child.terminate()
 
 
-def publish(binary, work, rows, *, diagnostics=None):
+def configure(binary, work, diagnostics=None):
     writer, reader = free_address(), free_address()
     env = dict(
         os.environ,
@@ -206,6 +206,11 @@ group_requests_per_minute = 10000
     config.write_text(settings)
     base = [str(binary), "--config", str(config)]
     subprocess.run([*base, "writer", "keys"], env=env, check=True, stdout=subprocess.DEVNULL)
+    return base, env, writer, reader
+
+
+def publish(binary, work, rows, *, diagnostics=None):
+    base, env, writer, reader = configure(binary, work, diagnostics)
     with serve(base, env, "writer", writer) as server:
         result = post(
             server,
@@ -471,11 +476,22 @@ def held_out(ev):
     }
 
 
+def reader_override():
+    path = os.environ.get("FYRR_READER_BIN")
+    if not path:
+        return None
+    if not Path(path).is_file():
+        raise SystemExit(f"FYRR_READER_BIN is not a file: {path}")
+    return Path(path).resolve()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "target/release/fyrr")
     args = parser.parse_args()
+    override = reader_override()
     rows = corpus()
+    (ROOT / "target").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as tmp:
         reader, keys = publish(args.binary.resolve(), Path(tmp).resolve(), rows)
         with reader as server:
@@ -485,11 +501,12 @@ def main():
                 raise RuntimeError("ben fetched a denied document")
             results = {mode: relevance(ev, mode) for mode in MODES}
             vectors = held_out(ev)
-    subprocess.run(
-        [sys.executable, ROOT / "examples/software-factory/eval/test_replay.py"],
-        env=dict(os.environ, FYRR_EVAL_BINARY=str(args.binary.resolve())),
-        check=True,
-    )
+    env = dict(os.environ, FYRR_EVAL_BINARY=str(args.binary.resolve()))
+    factory = ROOT / "examples/software-factory"
+    subprocess.run([sys.executable, factory / "eval/test_replay.py"], env=env, check=True)
+    if override:
+        env["FYRR_READER_BIN"] = str(override)
+    subprocess.run([sys.executable, "-m", "code_impact.replay"], cwd=factory, env=env, check=True)
     report = {"rows": len(rows), "relevance": results, "held_out": vectors}
     print(json.dumps(report, indent=2))
     if vectors["errors"] or vectors["short"] or vectors["zero_overlap"]:
