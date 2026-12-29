@@ -30,6 +30,8 @@ class Recovery:
         """Bind each opaque runner ID to its assignment and original source window."""
         if not 1 <= len(self.sources) <= 5:
             raise ValueError("expected one to five evidence references")
+        if len({(ref.source, ref.root) for ref in self.sources}) != len(self.sources):
+            raise ValueError("duplicate document in recovery evidence")
         refs = []
         for ref in self.sources:
             key = [self.job.assignment, self.namespace, ref, self.dirty]
@@ -141,8 +143,9 @@ class Recovery:
             return None
 
         lost = event["status"] in ("started", "unknown")
-        missing = (self.dirty or self.patch_id is not None) and current_patch is None
-        if missing:
+        # A replacement patch cannot identify the original unsaved changes.
+        missing = self.dirty if self.patch_id is None else current_patch is None
+        if missing and current_patch is None:
             action = "restore_patch_then_rerun"
         elif current_patch != self.patch_id:
             action = "rerun_amended_patch"
@@ -166,5 +169,6 @@ class Recovery:
             "lost_result": lost,
             "missing_patch": missing,
             "source": {"namespace": self.namespace, "document": source},
+            "evidence_refs": [ref.location(self.namespace).encode() for ref in self.sources],
             "next_action": action,
         }

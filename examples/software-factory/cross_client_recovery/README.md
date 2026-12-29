@@ -6,7 +6,9 @@ request. It cannot recover an unsaved diff or an unconfirmed exit code.
 
 ## Run the crash fixture
 
-From the repository root with uv and the full `fyrr` on PATH, run
+Start at the repository root with uv and the full `fyrr` on PATH.
+To exercise both builds, use the CI layout with `full/` on PATH and
+`reader/fyrr` in the sibling directory.
 
 ```sh
 cd clients/python
@@ -16,8 +18,10 @@ uv run --locked pytest -qs tests/test_factory_cross_client_recovery.py
 
 Expect three passes. The [fixture](../../../clients/python/tests/test_factory_cross_client_recovery.py)
 uses fresh Python processes and directories, a local reader and writer, and two
-reader identities. These are synthetic client labels (fixture version v1).
-No vendor CLI, account or model is used.
+reader identities. The client labels are synthetic (fixture version v1).
+No vendor CLI, account or model is used. The runner executes the local
+`fyrr context read` binaries with the replacement's reader key. Each
+successful replay prints the build and `2 ok` for the test and its dependency.
 
 | Sender | Replacement | Killed before result | Killed after failure |
 | --- | --- | --- | --- |
@@ -25,8 +29,10 @@ No vendor CLI, account or model is used.
 | Codex | Gemini CLI | Restore patch and rerun cart | Retry cart |
 | Gemini CLI | Claude Code | Restore patch and rerun cart | Retry cart |
 
-All pairs also rerun cart on an amended patch or a changed dependency.
-A revoked grant, unavailable source or reader, or absent approval yields no state.
+All pairs also retry a failed check after a normal exit and rerun cart on
+an amended patch or a changed dependency. A revoked grant, unavailable
+source or reader, or absent approval yields no state. The fixture simulates
+a timeout in the grant provider and replays both references after it recovers.
 
 ## Connect a trusted scheduler
 
@@ -36,8 +42,10 @@ on the Python path. Serialize checks and restarts per attempt.
 1. Construct [Recovery](__init__.py) from the scheduler's [Job](../task_memory/README.md),
    run, attempt, starting sequence, check ID and one tenant-owned namespace.
    Retain one to five original [EvidenceRef](../refs/README.md) windows in
-   `sources`, with the source job or test first. Supply the original patch ID
-   when known. Set `dirty=True` for uncommitted changes without an ID.
+   `sources`, with the source job or test first. Use each `(source, root)`
+   only once, since the batch fetch accepts one window per document. Supply
+   the original patch ID when known. Set `dirty=True` for uncommitted changes
+   without an ID.
 2. Map the opaque IDs in `plan.check()["evidence_refs"]` to those windows in
    order. Configure TaskMemory in a dedicated closed namespace. Its `current`
    callback must verify the live assignment, run, attempt, branch and revision.
@@ -60,5 +68,15 @@ Only pass the returned dictionary to the worker. Use `source.namespace` and
 `source.document` for a strong fetch under that worker's identity. Treat
 `check_id` as a scheduler identifier. A failure says nothing about its cause.
 `missing_patch` and `lost_result` mark gaps even if the other field is false.
+An unrecorded dirty checkout keeps `missing_patch` true even if the next
+worker supplies a patch. `rerun_amended_patch` checks that new patch.
 For `None`, withhold everything and request a fresh assignment or retry once
 the source is available. Never substitute a different search hit.
+
+The returned `evidence_refs` are ordered `v1.` locations. Keep these
+reversible references private. For [CLI replay](../refs/README.md#replay-a-cli-citation),
+the runner sends `{"evidence_refs": state["evidence_refs"]}` as JSON on
+standard input to `fyrr context read` in `source.namespace` under the
+replacement's identity. The CLI can read past the approved end. Use the
+saved windows when releasing excerpts. The opaque IDs in `plan.check()`
+stay in the runner and cannot be used for CLI replay.
