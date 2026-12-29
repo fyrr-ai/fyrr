@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the guides in docs/guides from the repository root and checks them.
+# Checks docs/guides and the exercise in docs/software-factory.md from the repository root.
 #
 # Every ```sh block of a guide runs, in order, in one bash session per guide,
 # with `fyrr` on PATH. The guides start their own fyrr on local storage with
@@ -12,7 +12,7 @@
 source "$(dirname "${BASH_SOURCE[0]}")/../../scripts/lib.sh"
 cd "$ROOT"
 
-GUIDES=(testing vector-search full-text-search hybrid-search permissions bulk-loading)
+GUIDES=(testing vector-search full-text-search hybrid-search permissions bulk-loading ../software-factory)
 ((!$#)) || GUIDES=("$@")
 WORK="$(mktemp -d)"
 DRIVER_PID=

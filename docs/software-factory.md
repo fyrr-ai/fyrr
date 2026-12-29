@@ -104,8 +104,10 @@ privileged reader.
 
 The [runner example](../examples/software-factory/recovery/README.md)
 saves the latest event privately. Opt in for this job for one hour.
-If it expires, clean up and start over. The revision and runner evidence
-ID here are placeholders, separate from CLI references.
+To repeat the check or recover from expiry, clean up and restart the
+exercise in a fresh shell. The runner rejects a repeated event sequence.
+The revision and runner evidence ID here are placeholders, separate
+from CLI references.
 The fake gateway counts distinct keys as charges. Exit 7 means it saw two.
 
 ```sh
@@ -220,7 +222,9 @@ trap - EXIT
 ```
 
 Close the shell to discard its variables. The fixture removes its store,
-event, logs and mirror. A production delete has a separate
+event, logs and mirror. The test vectors remain in the writer's
+[embedding cache](configuration.md#the-vector-cache), by default in
+`~/.cache/fyrr/writer-embeddings`. A production delete has a separate
 [retention policy](backup.md) for old publications and backups.
 
 ## Connect a runner
