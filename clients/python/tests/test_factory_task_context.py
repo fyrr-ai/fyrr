@@ -266,6 +266,15 @@ def test_payment_retry(deployment: Deployment, monkeypatch: pytest.MonkeyPatch) 
         counts.clear()
         assert read(quiet, manual)["status"] == "unavailable" and counts["requests"] == 1
         offline = False
+        review["topic"] = incident["topic"] = "ž" * 250
+        incident.update(stance="one", text="Stop after one.")
+        writer.write(namespace, {"upserts": [review, incident]})
+        disputed = run(first, {"current": ("review", "incident", "code"), "compiler": None})
+        for limit in (616, 512):
+            packed = read(disputed, manual, limit)
+            assert packed["items"] == [initial["items"][0]]
+            assert packed["gaps"] == ["compiler"] and packed["disagreements"] == ["omitted"]
+            assert packed["more"] and packed["status"] == "partial"
         large = '💳"\nč' * 1500
         code["text"] = large
         writer.write(namespace, {"upserts": [code]})

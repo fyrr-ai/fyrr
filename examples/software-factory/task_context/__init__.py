@@ -181,12 +181,13 @@ class Run:
             disagreements=list(conflicts),
             more=True,
         )
-        omitted = len(_encode(reply)) > limit
+        # Reserve space for code before packing labels and keep named gaps when they fit.
+        omitted = bool(conflicts) and len(_encode(reply)) > limit // 4
         if omitted:
-            # Keep space for evidence even when a topic label alone exceeds the budget.
-            reply.update(
-                gaps=["sources"] if gaps else [], disagreements=["omitted"] if conflicts else []
-            )
+            reply["disagreements"] = ["omitted"]
+        if len(_encode(reply)) > limit:
+            omitted = True
+            reply["gaps"] = ["sources"]
         for item, version in pending:
             output.append(item)
             clipped = len(_encode(reply)) > limit
