@@ -5,6 +5,7 @@ The replay uses temporary local storage and loopback HTTP. It needs no
 provider account. Allow about 20 seconds.
 
 ```sh
+mkdir -p target
 python3 examples/software-factory/load/replay.py > target/factory-load.json
 ```
 
@@ -28,9 +29,10 @@ for the same key in that wave share a lookup, at most six in flight.
 3. Move the decision and revoke the first key's private group. Restart the
    writer with the new grants and publish the edit. The reader stays live.
    Every wave waits for publication and uses strong reads. During this update
-   one worker's CI check gets HTTP 429 with `Retry-After: 2`. It retries once.
-   Check `content_updates.progress` for the other workers who finished during
-   backoff and `human_during_backoff` for the human.
+   one worker's CI check gets HTTP 429 with `Retry-After: 2`. The replay holds
+   its single retry until at least two seconds have passed and all other
+   callers have finished. Check `content_updates.progress` for workers who
+   verified evidence before the retry and `human_during_backoff` for the human.
 
 All arms have 40 REST requests and the same CI trace. Each poll costs one
 permission check and one content page. The export and fyrr use bulk pages.

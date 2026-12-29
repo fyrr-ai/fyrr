@@ -29,7 +29,6 @@ class Source:
     def __init__(self) -> None:
         self.rest: Counter[str] = Counter()
         self.ci: Counter[str] = Counter()
-        self.resume = 0.0
         self.grants = {i: ["all", f"team{i}"] for i in range(HUMAN + 1)}
         self.rows = {f"team{i}": f"Verdict option {i}" for i in self.grants}
         self.rows["all"] = "Verdict pondělí"
@@ -48,17 +47,19 @@ class Source:
             return {k: self.rows[k] for k in self.grants[scope]}
         return self.rows.copy() if phase == "cold_import" else {"all": self.rows["all"]}
 
-    async def confirm(self) -> None:
+    async def confirm(self, peers_done: asyncio.Event) -> float:
         # Only the release task needs this independently metered check.
-        for status, headers in [(429, {"Retry-After": "2"}), (200, {})]:
-            if monotonic() < self.resume:
-                raise RuntimeError("early CI retry")
-            self.ci["checks" if not self.resume else "retries"] += 1
+        started = monotonic()
+        responses = [("checks", 429, {"Retry-After": "2"}), ("retries", 200, {})]
+        for kind, status, headers in responses:
+            self.ci[kind] += 1
             if status == 200:
-                return
+                return monotonic() - started
             delay = int(headers["Retry-After"])
-            self.resume = monotonic() + delay
             await asyncio.sleep(delay)
+            if monotonic() - started < delay:
+                raise RuntimeError("early CI retry")
+            await peers_done.wait()
         raise RuntimeError("CI retry budget exhausted")
 
 
@@ -112,6 +113,7 @@ class Run:
         started = monotonic()
         batch: Report = dict(accepted=0, misses=0, forbidden=0, invalid=0, progress=0)
         pending: dict[int, asyncio.Task[Rows]] = {}
+        peers_done = asyncio.Event()
 
         async def work(index: int, scope: int) -> None:
             await publication
@@ -120,7 +122,7 @@ class Run:
                 pending[scope] = group.create_task(self.lookup(scope))
             hits = await pending[scope]
             if index == 0 and confirmation:
-                await confirmation
+                batch["retry_wait_s"] = await confirmation
             expected = {"all": "Verdict úterý" if moved else "Verdict pondělí"}
             if not (moved and scope == 0):
                 expected[f"team{scope}"] = f"Verdict option {scope}"
@@ -129,22 +131,27 @@ class Run:
                 raise RuntimeError("forbidden evidence")
             verified = len(hits.items() & expected.items())
             batch["invalid"] += len(expected) - verified
-            now = monotonic()
-            elapsed = (now - started) * 1000
+            elapsed = (monotonic() - started) * 1000
+            during_backoff = (
+                confirmation is not None and not confirmation.done() and hits == expected
+            )
             if scope == HUMAN:
                 batch["human_ms"] = elapsed
-                batch["human_during_backoff"] = now < self.source.resume and hits == expected
+                batch["human_during_backoff"] = during_backoff
             else:
-                batch["progress"] += int(now < self.source.resume and hits == expected)
+                batch["progress"] += int(during_backoff)
                 batch["accepted"] += verified
                 batch["misses"] += 2 - verified
                 self.samples.extend([elapsed] * verified)
 
         async with asyncio.timeout(30), asyncio.TaskGroup() as group:
-            confirmation = group.create_task(self.source.confirm()) if moved else None
+            confirmation = group.create_task(self.source.confirm(peers_done)) if moved else None
             publication = group.create_task(self.refresh(phase))
-            for i, scope in enumerate(self.scopes):
-                group.create_task(work(i, scope))
+            group.create_task(work(0, self.scopes[0]))
+            async with asyncio.TaskGroup() as peers:
+                for i, scope in enumerate(self.scopes[1:], 1):
+                    peers.create_task(work(i, scope))
+            peers_done.set()
         if self.local:
             self.costs["object_store_requests"] += sum(self.local.log.take().values())
         batch["source_requests"] = self.source.rest.total() + self.source.ci.total() - prior

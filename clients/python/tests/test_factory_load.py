@@ -38,6 +38,7 @@ def test_factory_load() -> None:
                 assert run["correct_per_minute"] > 0 and 0 < run["p50_ms"] <= run["p95_ms"]
                 changed = run["phases"]["content_updates"]
                 assert changed["forbidden"] == 0 and changed["misses"] == revoked
+                assert changed["retry_wait_s"] >= 2
                 assert changed["human_during_backoff"] and changed["progress"] == n - 1
                 assert run["http_reader_calls"] == (3 * (groups + 1) if arm == "fyrr" else 0)
                 if arm == "fyrr":
