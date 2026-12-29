@@ -6,6 +6,7 @@ import shutil
 import socket
 import sys
 from pathlib import Path
+from time import monotonic
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlsplit
@@ -306,8 +307,9 @@ def test_payment_history(deployment: Deployment, monkeypatch: pytest.MonkeyPatch
         assert full_bin
         binaries = [Path(full_bin)]
         sibling = Path(full_bin).parent.parent / "reader/fyrr"
-        if os.getenv("FYRR_READER_BIN") or sibling.is_file():
-            binaries.append(Path(os.environ.get("FYRR_READER_BIN", sibling)))
+        reader_bin = os.getenv("FYRR_READER_BIN")
+        if reader_bin or sibling.is_file():
+            binaries.append(Path(reader_bin or sibling))
 
         def reopen(binary: Path, key: str, *roots: str) -> list[dict[str, str]]:
             return context(
@@ -331,8 +333,9 @@ def test_payment_history(deployment: Deployment, monkeypatch: pytest.MonkeyPatch
                 else:
                     assert private["text"] == incident["text"]
                     assert json.loads(check["text"])["text"] == "Double charge"
-            # Maintenance can publish between pages. Restart once with the same revision.
-            for _ in range(2):
+            # Maintenance can publish several times between pages. Restart at the same revision.
+            deadline = monotonic() + 5
+            while True:
                 (page,) = reopen(binary, deployment.read_key, "retry")
                 raw = ""
                 while page["status"] == "ok":
@@ -346,7 +349,7 @@ def test_payment_history(deployment: Deployment, monkeypatch: pytest.MonkeyPatch
                         deployment.read_key,
                         cursor=page["next_cursor"],
                     )
-                if page["status"] != "stale_cursor":
+                if page["status"] != "stale_cursor" or monotonic() >= deadline:
                     break
             assert page["status"] == "ok" and json.loads(raw)["text"] == retry
 
