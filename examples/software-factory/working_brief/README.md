@@ -10,10 +10,11 @@ cd clients/python
 uv run --locked pytest -qs tests/test_factory_working_brief.py
 ```
 
-The replay starts a local writer and reader, kills a runner after a checkpoint
-and reports pickup time including serialization, UTF-8 prompt bytes and how
-many of five expected items survived. Client switches and the compacted native
-session are fixtures. No model or vendor CLI runs.
+The replay starts a local writer and reader, kills a runner during a check
+and immediately after a failure, and reports pickup time including
+serialization, UTF-8 prompt bytes and how many of five expected items
+survived. Client switches and the compacted native session are fixtures.
+No model or vendor CLI runs.
 
 ## Runner contract
 
@@ -26,7 +27,7 @@ the sandbox. Never accept job metadata, grants, pins or raw text from a worker.
 - Publish a small `_api` row at `branch.assignment(principal)` readable only by
   that assigned identity. Only the scheduler may write these rows. Use a
   separate reader client with each caller's own key.
-- Call `checkpoint` on approved changes and check acknowledgements. Start at
+- Call `checkpoint` on approved changes before launching a check. Start at
   version zero. Supply a unique event ID and increasing sequence. Each changed
   section replaces its previous value. Label it `reported` or `inferred` and
   cite its evidence. Only `check_event.latest` supplies verified stages.
@@ -39,7 +40,12 @@ the sandbox. Never accept job metadata, grants, pins or raw text from a worker.
   can call `handoff(reader, version, recipient, until)` to allow one named
   recipient to resume that exact version. Every pickup checks assignment
   and up to four pinned records in one strong fetch. This covers published
-  changes only. A changed check, missing grant, expired dependency or reader
-  failure yields `None`. Continue from the job without the brief.
+  changes only.
+- If the runner dies during or just after `run_check`, pickup includes the
+  latest confirmed stage without a post-check `checkpoint`. The version stays
+  the same and the check can shorten its lifetime. While the latest check
+  cites unpinned evidence, pickup returns `None` and preserves the checkpoint.
+  A missing grant, expired dependency or reader failure also yields `None`.
+  Continue from the job without the brief.
 - Treat next steps as proposals subject to the runner's action policy.
   Keep no downstream copy. Remove the database and receipts with the job.

@@ -128,14 +128,33 @@ class Branch:
             docs.append({"source_id": "_api", "root_id": ref, "window": window})
         page = reader.fetch(self.tenant, {"documents": docs, "consistency": "strong"})
         visible = {d["root_id"] for d in page["documents"] if d["records"]}
-        if page["metadata"]["stale_version"] or page["next_cursor"] or assignment not in visible:
+        if (
+            page["metadata"]["stale_version"]
+            or page["next_cursor"]
+            or assignment not in visible
+            or time.time() >= min(self.deadline, data["expires"])
+        ):
             raise PermissionError("unavailable")
-        return (
-            not page["document_changed"]
-            and visible == {d["root_id"] for d in docs}
-            and self._check() == data["brief"]["verified_outcomes"]
-            and time.time() < min(self.deadline, data["expires"])
-        )
+        return not page["document_changed"] and visible == {d["root_id"] for d in docs}
+
+    def _current(self, data: Data) -> Data:
+        """Join a later runner acknowledgement only to evidence just checked by the reader."""
+        brief: Data = data["brief"]
+        previous = brief["verified_outcomes"]
+        check = self._check()
+        if check == previous:
+            return brief
+        if (
+            not check
+            or (previous and check["event_seq"] <= previous["event_seq"])
+            or not set(check["evidence_refs"]) <= data["pins"].keys()
+        ):
+            raise PermissionError("incompatible check")
+        current = brief | {"verified_outcomes": check}
+        if len(_encode(current)) > 8192:
+            raise PermissionError("brief too large")
+        data["expires"] = min(data["expires"], check["expires_at"])
+        return current
 
     def checkpoint(
         self,
@@ -185,7 +204,7 @@ class Branch:
             )
             if len(_encode(data)) > 8192:
                 raise ValueError("brief too large")
-            if not self._live(reader, self.owner, data):
+            if not self._live(reader, self.owner, data) or self._check() != check:
                 raise PermissionError("unavailable")
             db.execute("INSERT INTO seen VALUES (?,?,?)", (event_id, digest, version + 1))
             db.execute("REPLACE INTO head VALUES (1,?)", (_encode(data),))
@@ -197,6 +216,7 @@ class Branch:
                 raise ValueError("stale_version")
             if not self._live(reader, self.owner, data):
                 raise PermissionError("unavailable")
+            self._current(data)
             if not (
                 check_event._identifier(recipient)
                 and check_event._positive(until)
@@ -223,7 +243,12 @@ class Branch:
                 if time.time() >= until:
                     return None
                 if self._live(reader, principal, data):
-                    return brief if time.time() < until else None
+                    expires = data["expires"]
+                    current = self._current(data)
+                    if data["expires"] < expires:
+                        # Remember the shorter lifetime even after latest() stops returning it.
+                        db.execute("REPLACE INTO head VALUES (1,?)", (_encode(data),))
+                    return current if time.time() < min(until, data["expires"]) else None
                 # A published revocation invalidates delivery even if access returns later.
                 data["link"] = None
                 if principal == self.owner:

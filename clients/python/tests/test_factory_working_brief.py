@@ -28,8 +28,9 @@ def entry(text: str, ref: str = TEST, **extra: str) -> dict[str, Any]:
     return {"text": text, "state": "reported", "evidence_refs": [ref], **extra}
 
 
+@pytest.mark.parametrize("status", ["started", "failed"])
 def test_switch_clients(
-    deployment: Deployment, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    deployment: Deployment, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str
 ) -> None:
     monkeypatch.syspath_prepend(str(FACTORY))
     brief = import_module("working_brief")
@@ -77,7 +78,6 @@ def test_switch_clients(
 
         original = {TEST: pin(TEST), OLD: pin(OLD)}
 
-        # Claude starts a check. Hold it open until Codex sees the start acknowledgement.
         scope = dict(tenant=ns, task="cart", run="run", attempt=1)
         job = dict(
             scope,
@@ -90,6 +90,7 @@ def test_switch_clients(
         )
         sandbox = tmp_path / "sandbox"
         sandbox.mkdir()
+        # Claude's runner dies during the check or just after its exit, before any new checkpoint.
         check = """
 import time
 from pathlib import Path
@@ -99,18 +100,17 @@ for _ in range(500):
         raise SystemExit(1)
     time.sleep(.02)
 """
+        if status == "started":
+            check = "import os, signal; os.kill(os.getppid(), signal.SIGKILL)"
+        window = 120 if status == "started" else 600
         runner = f"""
 import os, signal, sys
 from pathlib import Path
 sys.path.insert(0, {str(FACTORY)!r})
-from working_brief import Branch, check_event
-from fyrr_client import Client
-branch = Branch(Path({str(store)!r}), {ns!r}, "cart", "run", "fix/košík", "ann", 1, {now + 600})
-assert check_event.run_check([sys.executable, "-c", {check!r}], store=branch.store,
-    principal="ann", job={job!r}, retry_seconds=600) == 1
-with Client({deployment.reader_url!r}, api_key=sys.stdin.readline().strip()) as reader:
-    branch.checkpoint(reader, 1, "exit", 2, {{}}, {original!r})
-    os.kill(os.getpid(), signal.SIGKILL)
+from recovery import check_event
+check_event.run_check([sys.executable, "-c", {check!r}], store=Path({str(store)!r}),
+                      principal="ann", job={job!r}, retry_seconds={window})
+os.kill(os.getpid(), signal.SIGKILL)
 """
         initial = {
             "goal": entry("Fix cart rounding"),
@@ -122,31 +122,63 @@ with Client({deployment.reader_url!r}, api_key=sys.stdin.readline().strip()) as 
             "open_questions": entry("Tax included?", state="inferred"),
             "next_steps": entry("Ship floats", OLD),
         }
-        with subprocess.Popen(
-            [sys.executable, "-I", "-B", "-c", runner], cwd=sandbox, stdin=subprocess.PIPE
-        ) as p:
-            try:
-                for _ in range(250):
-                    if (sandbox / "running").exists() or p.poll() is not None:
-                        break
-                    time.sleep(0.02)
-                with ThreadPoolExecutor(2) as pool:
-                    first = pool.submit(branch.checkpoint, ann, 0, "start", 1, initial, original)
-                    alternate = {"goal": entry("Other branch")}
-                    second = pool.submit(
-                        other.checkpoint, ann, 0, "start", 1, alternate, {TEST: original[TEST]}
-                    )
-                    assert first.result() == second.result() == 1
-                codex = branch.resume(ann, "ann")
-                assert codex["verified_outcomes"]["status"] == "started"
-            finally:
-                (sandbox / "release").touch()
-                p.communicate(input=deployment.read_key.encode(), timeout=15)
-        assert p.returncode == -signal.SIGKILL
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(branch.checkpoint, ann, 0, "start", 1, initial, original)
+            alternate = {"goal": entry("Other branch")}
+            second = pool.submit(
+                other.checkpoint, ann, 0, "start", 1, alternate, {TEST: original[TEST]}
+            )
+            assert first.result() == second.result() == 1
+
+        with subprocess.Popen([sys.executable, "-I", "-B", "-c", runner], cwd=sandbox) as p:
+            if status == "failed":
+                try:
+                    for _ in range(250):
+                        if (sandbox / "running").exists() or p.poll() is not None:
+                            break
+                        time.sleep(0.02)
+                    pending = branch.resume(ann, "ann")
+                finally:
+                    (sandbox / "release").touch()
+            assert p.wait(timeout=15) == -signal.SIGKILL
         assert all(path.stat().st_mode & 0o777 == 0o600 for path in store.iterdir())
-        failed = branch.resume(ann, "ann")
-        assert failed["verified_outcomes"]["status"] == "failed"
-        assert failed["uncommitted_patch_retained"] is False
+        event = brief.check_event.latest(store, principal="ann", **scope)
+        assert event["status"] == status
+        codex = initial | {
+            "version": 1,
+            "verified_outcomes": event,
+            "uncommitted_patch_retained": False,
+        }
+        assert branch.resume(ann, "ann") == codex
+        branch.handoff(ann, 1, "bob", now + 240)
+        assert branch.resume(bob, "bob", 1) == codex
+        if status == "started":
+            with monkeypatch.context() as clock:
+                clock.setattr(time, "time", lambda: event["expires_at"])
+                assert branch.resume(ann, "ann") is None
+                assert branch.resume(bob, "bob", 1) is None
+        else:
+            assert pending["verified_outcomes"]["status"] == "started"
+        assert branch.checkpoint(ann, 1, "pickup", 2, {}, original) == 2
+        if status == "started":
+            # An unpinned result withholds the brief without destroying it.
+            def finish(seq: int, ref: str) -> None:
+                brief.check_event.run_check(
+                    [sys.executable, "-c", "pass"],
+                    store=store,
+                    principal="ann",
+                    job=dict(job, event_seq=seq, evidence_refs=[ref]),
+                    retry_seconds=600,
+                )
+
+            finish(3, NOTE)
+            assert branch.resume(ann, "ann") is None
+            with pytest.raises(PermissionError):
+                branch.handoff(ann, 2, "bob", now + 60)
+            finish(5, TEST)
+            resumed = branch.resume(ann, "ann")
+            assert resumed["version"] == 2 and resumed["verified_outcomes"]["status"] == "finished"
+            return
         assert other.resume(ann, "ann")["goal"] == entry("Other branch")
         assert branch.resume(bob, "ann") is None
         assert branch.resume(bob, "bob", 2) is None
