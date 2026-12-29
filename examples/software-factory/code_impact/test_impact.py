@@ -123,6 +123,11 @@ def test_change() -> None:
     assert by_path == build.run(revision, diff={revision: {"service.rs"}}.__getitem__)
     assert ["service.rs", "shop.rs"] in paths(by_path)
     assert build.run(set())["post_edit"] == {"affected": [], "tests": []}
+    for change in (TEST, {TEST[:2]}):
+        edited = build.run(change)
+        (test,) = edited["post_edit"]["tests"]
+        assert test["target"] == "app::start" and len(test["path"]) == 1
+        assert test["path"][0]["evidence_ref"] in {d["evidence_ref"] for d in edited["pre_edit"]}
     with pytest.raises(ValueError):
         build.run(revision._replace(head="old"), diff=lambda r: set())
     build.denied.add(BRIDGE)
@@ -164,6 +169,11 @@ def test_reports() -> None:
         ]
         assert result["gaps"] == ([] if current else ["stale_coverage", "unknown_coverage"])
         build.links.pop()
+    build.links.append(Link("coverage", TEST, "rev", "job"))
+    build.indexes[BRIDGE].syntax["bridge.rs"].calls[28, 33] = False
+    unresolved = build.run()
+    assert unresolved["gaps"] == ["unresolved_calls"]
+    assert ["service.rs", "bridge.rs"] not in paths(unresolved)
     build.denied.add(BRIDGE)
     assert len(build.run()["pre_edit"]) == 1
 
@@ -178,3 +188,20 @@ def test_limits() -> None:
         build.add(f"pkg{i}", "service", SYMBOL)
     limited = build.run(fanout=3, depth=1)
     assert len(paths(limited)) == 3 and {"fanout_limit", "truncated"} <= set(limited["gaps"])
+
+    # A called function follows more than a page of locals and fields.
+    build = Build()
+    record = build.records[HELPER[:2]]
+    prefix = b"x y " * 120
+    build.records[HELPER[:2]] = record._replace(data=prefix + record.data)
+    definitions = [
+        Occurrence((i, i + 1), f"local {i}" if i % 4 == 0 else f"field{i}", True, None, False)
+        for i in range(0, len(prefix), 2)
+    ]
+    start = len(prefix) + HELPER[2][0]
+    definitions.append(Occurrence((start, start + 5), SYMBOL, True, None, True))
+    build.indexes[SERVICE].documents["service.rs"] = "rust", definitions
+    result = build.run({HELPER[:2]})
+    assert ["service.rs", "shop.rs"] in paths(result)
+    assert "truncated" in result["gaps"]
+    assert {d["excerpt"] for d in result["pre_edit"]} == {"retry", "y"}

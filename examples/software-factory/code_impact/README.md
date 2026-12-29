@@ -21,6 +21,9 @@ reader records for the exact indexed bytes. Choose a project and SCIP symbol,
 a definition site, approved files or a revision range with a trusted diff.
 Each request visits up to 100 roots and follows up to 100 edges and links
 in total, at most eight hops deep. Inspect `gaps` before relying on either view.
+For changed files, callable definitions come first and local bindings are skipped.
+`unresolved_calls` means some visible calls have no confirmed target, so the
+caller list may be incomplete.
 
 - `pre_edit` cites definitions and runner-linked constraints and decisions.
 - `post_edit` explains incoming uses and lists test targets with excerpts.

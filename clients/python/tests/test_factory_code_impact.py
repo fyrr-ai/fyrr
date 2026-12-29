@@ -12,6 +12,12 @@ from fyrr_client import Client
 from .conftest import ROOT, WRITE_TIMEOUT, Deployment
 
 
+@pytest.mark.parametrize("case", ["test_change", "test_reports", "test_limits"])
+def test_offline_impact(case: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(ROOT / "examples/software-factory"))
+    getattr(importlib.import_module("code_impact.test_impact"), case)()
+
+
 def test_impact(deployment: Deployment, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.syspath_prepend(str(ROOT / "examples/software-factory"))
     fixture = importlib.import_module("code_impact.test_impact")

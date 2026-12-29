@@ -97,7 +97,11 @@ def impact(
             raise ValueError("expected an approved diff at the current revision")
         change = {(change.project, path) for path in diff(change)}
     if isinstance(change, set):
-        roots = [s for s in view.definitions if s[:2] in change]
+        roots = [
+            s
+            for s, o in view.definitions.items()
+            if s[:2] in change and not o.symbol.startswith("local ")
+        ]
         if change - {s[:2] for s in roots}:
             gaps.add("unavailable")
     elif isinstance(change, Symbol):
@@ -112,7 +116,9 @@ def impact(
 
     incoming: dict[Site, list[Edge]] = defaultdict(list)
     for edge in view.edges:
-        if edge.target is not None and len(incoming[edge.target]) <= fanout:
+        if edge.target is None:
+            gaps.add("unresolved_calls")
+        elif len(incoming[edge.target]) <= fanout:
             incoming[edge.target].append(edge)
 
     pre: list[Citation] = []
@@ -142,8 +148,9 @@ def impact(
         if kind not in test["reasons"]:
             test["reasons"].append(kind)
 
+    roots.sort(key=lambda s: (not view.definitions[s].function, s))
     pending: deque[tuple[tuple[Site, ...], list[Citation]]] = deque(
-        ((root,), [cite(root)]) for root in sorted(roots)[:100]
+        ((root,), [cite(root)]) for root in roots[:100]
     )
     if len(roots) > 100:
         gaps.add("truncated")
@@ -154,9 +161,9 @@ def impact(
         root, node = trail[0], trail[-1]
         if len(trail) == 1:
             pre.append({"kind": "definition", **path[0]})
-        elif node in tests:
+        if node in tests:
             associate(root, node, "static_association", path)
-        else:
+        elif node != root:
             code.append({"path": path})
 
         edges = incoming[node]
