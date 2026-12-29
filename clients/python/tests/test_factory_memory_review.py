@@ -1,0 +1,214 @@
+"""Replay a review group through a closed namespace and two real reader identities."""
+
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from fyrr_client import Client
+from fyrr_client.models import FetchDocument
+
+from .conftest import ROOT, WRITE_TIMEOUT, Deployment
+
+sys.path.insert(0, str(ROOT / "examples/software-factory"))
+from decisions.reviewed import Decisions, Review, Scope  # type: ignore[import-not-found]
+from memory_review import Journal  # type: ignore[import-not-found]
+
+sys.path.pop(0)
+
+
+def test_memory_review(deployment: Deployment, tmp_path: Path) -> None:
+    namespace = "memory-" + uuid4().hex[:12]
+    with (
+        Client(
+            deployment.reader_url,
+            deployment.writer_url,
+            api_key=deployment.admin_key,
+            timeout=WRITE_TIMEOUT,
+        ) as owner,
+        Client(deployment.reader_url, api_key=deployment.read_key) as ann,
+        Client(deployment.reader_url, api_key=deployment.bob_key) as bob,
+    ):
+        team = ["usr:admin", "usr:ann", "usr:bob"]
+        owner.write(
+            namespace,
+            {
+                "settings": {"write_api": {"open": False}},
+                "upserts": [
+                    {"id": "guide", "text": "Opakuj s klíčem 📦", "readers": team},
+                    {"id": "check", "text": "Retry only with a key", "readers": team},
+                    {"id": "branch", "text": "Klíč nestačí", "readers": team[:2]},
+                ],
+            },
+        )
+
+        def cite(root: str) -> FetchDocument:
+            page = owner.fetch(
+                namespace, {"source_id": "_api", "root_id": root, "consistency": "strong"}
+            )
+            row = page["documents"][0]["records"][0]
+            return {
+                "source_id": "_api",
+                "root_id": root,
+                "window": {
+                    "record_id": row["record_id"],
+                    "revision": row["revision"],
+                    "start": 0,
+                    "end": len(row["text"]),
+                },
+            }
+
+        guide, check, branch = map(cite, ("guide", "check", "branch"))
+        book = Decisions(
+            namespace,
+            "main",
+            team[0],
+            owner,
+            {"ann": ann, "bob": bob},
+            {("_api", name) for name in ("guide", "check", "branch")},
+        )
+        now = 100
+        journal = Journal(book, tmp_path / "soukromý přehled.sqlite", lambda: now)
+        topic = "retry"
+        window = (["ann", "bob"], 90, 300)
+        main = Scope("main", "abc", ["košík.py"], [], ["retry"])
+        rule = Review(
+            main,
+            "constraint",
+            "confirmed_outcome",
+            "2026-12-24",
+            [guide],
+            "Opakuj s klíčem",
+            "When deduplication changes",
+        )
+        with pytest.raises(ValueError, match="invalid_request"):
+            journal.submit(topic, "", "save", rule, *window)
+        for i in range(50):
+            source = replace(rule, evidence_refs=[guide if i % 2 == 0 else check])
+            key, version = journal.submit(topic, str(i), "save", source, *window)
+        now += 1
+        for token in ("save", "repeat"):
+            assert journal.submit(topic, "0", token, rule, *window) == (key, 50)
+        with pytest.raises(ValueError, match="stale_edit"):
+            journal.submit(topic, "0", "save", source, *window)
+        assert not journal.view(topic, "ann", current=main)
+        version = journal.review(topic, key, version, "confirm", current=main)
+        facts = journal.view(topic, "ann", current=main, query="KLÍČ")
+        assert list(facts) == [key]
+        supports = facts[key].supports
+        assert len(supports) == 50 and {s.author for s in supports} == set(map(str, range(50)))
+        assert all((s.recorded_at, s.valid_from, s.valid_until) == (100, 90, 300) for s in supports)
+        assert [s.evidence.review.evidence_refs for s in supports] == [[guide], [check]] * 25
+
+        narrow = replace(main, symbols=["send"])
+        exception = replace(
+            rule,
+            scope=narrow,
+            kind="counterexample",
+            reason="Never retry send",
+            evidence_refs=[guide, check],
+        )
+        edge = journal.submit(
+            topic, "owner", "exception", exception, *window, relation="narrower_scope", target=key
+        )
+        journal.review(topic, *edge, "confirm", current=narrow)
+        now += 1
+        model = replace(exception, claim="inference", reason="Always retry send")
+        for i in range(3):
+            suggestion = journal.submit(
+                topic, f"model{i}", "suggest", model, *window, relation="refinement", target=edge[0]
+            )
+        group = journal.view(topic, "ann")
+        assert group[edge[0]].related == {key: "narrower_scope"}
+        assert group[suggestion[0]].related == {edge[0]: "refinement"}
+        assert journal.view(topic, "ann", current=narrow) == {edge[0]: group[edge[0]]}
+        assert group[edge[0]].summary == exception.reason
+
+        before = journal.view(topic, "bob")
+        other = replace(
+            rule,
+            scope=replace(main, branch="oprava/žluť", revision="def"),
+            reason="No retries",
+            evidence_refs=[branch],
+        )
+        conflict = journal.submit(
+            topic, "worker", "report", other, *window, relation="contradiction", target=key
+        )
+        both = journal.view(topic, "ann")
+        assert both[conflict[0]].related == {key: "contradiction"}
+        assert both[conflict[0]].uncertain and both[key].uncertain
+        assert both[conflict[0]].supports[0].evidence.passages == ["Klíč nestačí"]
+        assert not journal.view(topic, "ann", current=main, query="klíč")
+        assert journal.view(topic, "bob") == before
+        assert journal.view(topic, "bob", current=main) == {key: before[key]}
+        journal.review(topic, *conflict, "reject")
+        assert conflict[0] not in journal.view(topic, "ann")
+
+        def pin() -> int | str:
+            try:
+                result: int = journal.review(topic, key, version, "pin")
+                return result
+            except ValueError as error:
+                return str(error)
+
+        with ThreadPoolExecutor(2) as pool:
+            outcomes = list(pool.map(lambda _: pin(), range(2)))
+        assert set(outcomes) == {version + 1, "stale_edit"}
+        pinned = now
+        now += 1
+        version = journal.review(topic, key, version + 1, "unpin")
+        assert not journal.view(topic, "ann")[key].pinned
+        version = journal.review(
+            topic, key, version, "amend", current=main, amendment="Reuse the key"
+        )
+        assert journal.view(topic, "ann", current=main)[key].summary == "Reuse the key"
+        assert not journal.view(topic, "ann", current=main, query="klíč")
+
+        updated = replace(main, revision="xyz")
+        successor = replace(rule, scope=updated, evidence_refs=[check])
+        new, v = journal.submit(
+            topic, "0", "new", successor, *window, relation="replacement", target=key
+        )
+        with pytest.raises(ValueError, match="default branch"):
+            journal.review(topic, new, v, "confirm", current=main)
+        v = journal.review(topic, new, v, "confirm", current=updated)
+        assert journal.view(topic, "ann")[new].related == {key: "replacement"}
+        owner.write(namespace, {"patches": [{"id": "guide", "readers": team[:1]}]})
+        assert not journal.view(topic, "ann", current=narrow)
+        assert len(journal.view(topic, "ann", current=main)[key].supports) == 25
+        journal.review(topic, key, version, "supersede")
+        assert not journal.view(topic, "ann", current=main)
+        assert journal.view(topic, "ann", current=updated)[new].summary == rule.reason
+        past = journal.view(topic, "ann", as_of=pinned)
+        assert edge[0] not in past and past[key].pinned and past[key].summary == rule.reason
+        assert len(past[key].supports) == 25
+        for support in past[key].supports:
+            assert support.evidence.review.scope == main
+            assert support.evidence.review.evidence_refs == [check]
+            assert support.evidence.passages == ["Retry only with a key"]
+        journal.review(topic, new, v, "withdraw")
+        journal = replace(journal)
+        with pytest.raises(ValueError, match="stale_edit"):
+            journal.submit(
+                topic, "0", "late", successor, *window, relation="replacement", target=key
+            )
+        assert not journal.view(topic, "ann", current=updated)
+        retry = replace(rule, scope=replace(main, revision="valid"), evidence_refs=[check])
+        valid, _ = journal.submit(topic, "0", "late", retry, *window)
+        assert valid in journal.view(topic, "ann")
+        changed = {"id": "check", "text": "Retry policy changed", "readers": team}
+        owner.write(namespace, {"upserts": [changed]})
+        assert not journal.view(topic, "ann", as_of=pinned)
+        revised = replace(retry, evidence_refs=[cite("check")])
+        assert journal.submit(topic, "0", "changed", revised, *window) == (valid, 2)
+        journal.review(topic, valid, 2, "confirm", current=retry.scope)
+        assert len(journal.view(topic, "ann", current=retry.scope)[valid].supports) == 1
+        now = 300
+        assert not journal.view(topic, "ann")
+        large = replace(rule, reason="📦" * 4100)
+        receipt = journal.submit(topic, "0", "large", large, ["ann"], 300, 400)
+        with pytest.raises(ValueError, match="Shorten"):
+            journal.review(topic, *receipt, "confirm", current=main)
