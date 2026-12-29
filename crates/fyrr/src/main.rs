@@ -1,4 +1,4 @@
-//! The `fyrr` binary: `search`, `reader`, `writer` and `config` subcommands.
+//! The `fyrr` binary: `context`, `search`, `reader`, `writer` and `config` subcommands.
 //!
 //! Built twice: the full build (default feature `writer`) for the `fyrr`
 //! image, and the reader-only build (`--no-default-features`) for the
@@ -83,6 +83,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Get cited excerpts from a shared reader.
+    ///
+    /// Set FYRR_READER, FYRR_NAMESPACE and FYRR_API_KEY in the trusted environment.
+    /// Send {"question":"..."} or {"title":"...","excerpt":"..."} on stdin.
+    Context(fyrr_reader::cli::context::ContextArgs),
     /// Search as `identity.stdio_user`, the same as `fyrr reader search`.
     /// On a terminal, leave out the query to search as you type.
     #[command(visible_alias = "s")]
@@ -139,6 +144,7 @@ fn main() -> ExitCode {
         Err(error) => return usage_error(&error),
     };
     match &cli.command {
+        Command::Context(args) => fyrr_reader::cli::context::run(args),
         Command::Search(args) => {
             apply_reader_environment();
             fyrr_reader::cli::run(&ReaderCommand::Search(args.clone()), &cli.config)

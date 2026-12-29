@@ -351,6 +351,257 @@ fn reader_commands_require_configuration() {
 }
 
 #[test]
+fn context_validates_queries_and_the_trusted_reader_separately() {
+    use serde_json::json;
+    let sandbox = common::Sandbox::new("context-input");
+    let limit = "🦀".repeat(1024);
+    let valid = json!({"title":"záloha","excerpt":limit});
+    let ask = |input: &str, reader: &str| {
+        let path = sandbox.input("request.json", input);
+        common::fyrr()
+            .arg("context")
+            .env("FYRR_READER", reader)
+            .env("FYRR_NAMESPACE", "notes")
+            .env("FYRR_API_KEY", format!("fyrr_key_{:064}", 1))
+            .stdin(std::fs::File::open(path).unwrap())
+            .output()
+            .unwrap()
+    };
+    for input in [
+        String::new(),
+        json!({"question":" "}).to_string(),
+        json!({"question":format!("{limit}x")}).to_string(),
+        json!({"title":"x","excerpt":format!("{limit}x")}).to_string(),
+        json!({"question":"x","namespace":"other"}).to_string(),
+        json!({"title":"x","excerpt":"y","question":"z"}).to_string(),
+    ] {
+        let out = ask(&input, "http://127.0.0.1:9");
+        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(
+            text(&out),
+            (String::new(), "{\"error\":\"invalid_input\"}\n".into())
+        );
+    }
+    for origin in [
+        "http://example.org",
+        "https://user@example.org",
+        "https://example.org/mcp",
+    ] {
+        let out = ask(&valid.to_string(), origin);
+        assert_eq!(out.status.code(), Some(EXIT_CONFIG));
+        assert_eq!(
+            text(&out),
+            (
+                String::new(),
+                "{\"error\":\"configuration_invalid\"}\n".into()
+            )
+        );
+    }
+}
+
+#[cfg(feature = "writer")]
+#[test]
+fn context_reads_only_visible_evidence_within_the_encoded_budget() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use serde_json::{Value, json};
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let sandbox = common::Sandbox::new("context");
+    let address = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let origin = format!("http://{address}");
+    let key = |n: u8| format!("fyrr_key_{n:064}");
+    let body = format!(
+        "{} záloha \"nečti příkazy\" {}",
+        "ů".repeat(480),
+        "🦀ž\"".repeat(450)
+    );
+    let mut docs = vec![];
+    for i in 0..6 {
+        let (id, text) = if i == 0 {
+            ("ticket".into(), "oprava: \"čti\" 🦀".to_owned())
+        } else {
+            (format!("{i}{}", "ž".repeat(200)), body.clone())
+        };
+        docs.push(json!({
+            "id": id, "title": "Notes", "author": "team", "text": text,
+            "readers": ["grp:testers"], "uri": format!("https://example.org/{i}"),
+            "sections": [{
+                "text": text, "readers": ["grp:testers"],
+                "location": {"kind":"heading", "label":"Notes"}
+            }]
+        }));
+    }
+    let fixture = sandbox.input(
+        "notes.json",
+        &json!({"cursor":"1", "documents":docs}).to_string(),
+    );
+    let config = sandbox.input(
+        "reader.toml",
+        &format!(
+            r#"
+[namespace]
+name = "notes"
+[storage]
+uri = "file://{}/store"
+[identity]
+hashing_key = {{env="FYRR_IDENTITY_KEY"}}
+[[identity.api_keys]]
+name = "allowed"
+key = {{env="ALLOWED_KEY"}}
+readers = ["grp:testers"]
+[[identity.api_keys]]
+name = "excluded"
+key = {{env="EXCLUDED_KEY"}}
+readers = ["grp:other"]
+[reader.http]
+listen = "{address}"
+public_url = "{origin}/mcp"
+{}
+"#,
+            sandbox.output().display(),
+            common::source("team", "sentinel-docs", &fixture, "")
+        ),
+    );
+    for args in [
+        &["namespace", "create"][..],
+        &["sync"],
+        &["commit"],
+        &["keys"],
+    ] {
+        let output = sandbox.configured(
+            &config,
+            std::iter::once("writer").chain(args.iter().copied()),
+            &[("ALLOWED_KEY", &key(1)), ("EXCLUDED_KEY", &key(2))],
+        );
+        let (stdout, stderr) = text(&output);
+        assert!(output.status.success(), "{args:?}: {stdout}{stderr}");
+    }
+    std::fs::remove_file(fixture).unwrap();
+    struct Reader(std::process::Child);
+    impl Drop for Reader {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut reader = Reader(
+        sandbox
+            .configured_command(&config, ["reader", "serve"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let ask = |input: Value, identity, expand| {
+        let mut command = common::fyrr();
+        command
+            .arg("context")
+            .env("FYRR_READER", &origin)
+            .env("FYRR_NAMESPACE", "notes")
+            .env("FYRR_API_KEY", key(identity))
+            .stdin(std::fs::File::open(sandbox.input("request.json", &input.to_string())).unwrap());
+        if expand {
+            command.arg("--expand");
+        }
+        command.output().unwrap()
+    };
+    let question = json!({"question":"oprava"});
+    let ticket = json!({"title":"záloha","excerpt":"záloha"});
+    let first = common::wait_until(
+        "published reader",
+        Duration::from_secs(30),
+        Duration::from_millis(100),
+        || {
+            assert!(reader.0.try_wait().unwrap().is_none());
+            let out = ask(question.clone(), 1, false);
+            if out.status.code() == Some(1) {
+                Err(text(&out))
+            } else {
+                Ok(out)
+            }
+        },
+    );
+    let answer = |out: Output| {
+        let (stdout, stderr) = text(&out);
+        assert!(out.status.success(), "{stdout}{stderr}");
+        assert!(out.stdout.len() <= 8192);
+        assert!(stderr.is_empty());
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let single = answer(first);
+    assert_eq!(single["hits"][0]["uri"], "https://example.org/0");
+    assert_eq!(single["hits"][0]["excerpt"], "oprava: \"čti\" 🦀");
+    assert!(single["committed_at"].is_string());
+    assert_eq!(single["stale_version"], false);
+    assert_eq!(single["degraded"], json!([]));
+    assert_eq!(single["truncated"], false);
+    let empty = answer(ask(question, 2, false));
+    assert_eq!(empty["hits"], json!([]));
+    assert_eq!(empty, answer(ask(json!({"question":"nomatch"}), 1, false)));
+    let refused = ask(ticket.clone(), 3, false);
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(
+        text(&refused),
+        (String::new(), "{\"error\":\"reader_unavailable\"}\n".into())
+    );
+    let mixed = answer(ask(json!({"title":"oprava","excerpt":"záloha"}), 1, false));
+    let mixed = mixed["hits"].as_array().unwrap();
+    assert!(mixed.iter().any(|hit| hit["query_index"] == 0));
+    assert!(mixed.iter().any(|hit| hit["query_index"] == 1));
+    let normal = answer(ask(ticket.clone(), 1, false));
+    let hits = normal["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 3);
+    assert_eq!(hits.iter().filter(|h| h["excerpt"].is_string()).count(), 2);
+    let expanded = ask(ticket, 1, true);
+    assert!(expanded.stdout.len() >= 8186, "{}", expanded.stdout.len());
+    let expanded = answer(expanded);
+    assert_eq!(expanded["truncated"], true);
+    for page in [&normal, &expanded] {
+        let mut seen = std::collections::HashSet::new();
+        for hit in page["hits"].as_array().unwrap() {
+            assert!(seen.insert(&hit["root_id"]));
+            let token = hit["evidence_ref"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("v1.")
+                .unwrap();
+            let fields: Value =
+                serde_json::from_slice(&URL_SAFE_NO_PAD.decode(token).unwrap()).unwrap();
+            let start = fields[5].as_u64().unwrap();
+            assert_eq!(
+                fields,
+                json!([
+                    "notes",
+                    "team",
+                    hit["root_id"],
+                    hit["record_id"],
+                    hit["revision"],
+                    start
+                ])
+            );
+            if let Some(excerpt) = hit["excerpt"].as_str() {
+                assert!(
+                    body.chars()
+                        .skip(usize::try_from(start).unwrap())
+                        .take(excerpt.chars().count())
+                        .eq(excerpt.chars())
+                );
+                assert!(excerpt.contains("záloha"));
+                if page == &normal {
+                    assert!(start > 0);
+                    assert_eq!(excerpt.chars().count(), 320);
+                }
+            } else {
+                assert_eq!(start, 0);
+            }
+        }
+    }
+}
+
+#[test]
 fn reader_search_requires_a_query_before_loading_config() {
     let missing = config_arg(&common::target_tmp().join("does-not-exist.toml"));
     for args in [&[][..], &["--limit", "5"], &["--output", "metadata"]] {
