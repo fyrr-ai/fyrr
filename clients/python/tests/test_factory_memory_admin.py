@@ -73,7 +73,6 @@ def test_memory_admin(
 ) -> None:
     monkeypatch.syspath_prepend(str(ROOT / "examples/software-factory"))
     module = importlib.import_module("memory_admin")
-    proofs = importlib.import_module("memory_proofs")
     database = tmp_path / "private ledger"
     job = module.Job("team", "repo", "fix", "abc", "retry", "a1", "ann", 200, ("bob", "operator"))
     namespace = "task-memory-demo"
@@ -135,11 +134,9 @@ def test_memory_admin(
             },
         )
 
-        def confirm(context: object, actor: str, refs: tuple[str, ...]) -> bool:
-            return granted({"ann": ann, "bob": bob, "operator": writer}[actor], sources, refs)
-
         def can_read(context: object, actor: str, ref: str) -> bool:
-            return confirm(context, actor, (ref,))
+            client = {"ann": ann, "bob": bob, "operator": writer}[actor]
+            return bool(client.fetch(sources, {**lookup, "root_id": ref})["documents"])
 
         def restart(client: Client) -> Any:
             memory = module.TaskMemory(
@@ -150,11 +147,7 @@ def test_memory_admin(
                 for name in copies
             }
             return module.Admin(
-                proofs.Runner(memory, True, confirm),
-                ("team", "repo"),
-                credentials.get,
-                lambda subject: subject == "ann",
-                stores,
+                memory, ("team", "repo"), credentials.get, lambda subject: subject == "ann", stores
             )
 
         def connect() -> Client:
@@ -179,6 +172,10 @@ def test_memory_admin(
                 job,
                 {"op": "correct", "id": "f1", "version": 1, "text": "fixed", "reason": "retested"},
             )
+            obsolete = {"op": "withdraw", "id": "f1", "version": 1}
+            assert admin.run(owner, job, obsolete) == {"error": "stale_edit"}
+            assert admin.run(denied, job, obsolete) == withheld
+            assert admin.run(owner, replace(job, assignment="other"), obsolete) == withheld
             trace = admin.run(operator, replace(job, expires_at=150), inspect)
             assert trace == dict(
                 second,
@@ -577,7 +574,7 @@ readers = ["usr:ann"]
             assert admin.run(owner, job, dict(withdraw, version=1)) == withheld
             request = dict(withdraw, id="pending")
             assert admin.run(owner, job, request) == {"error": "stale_edit"}
-            assert admin.run(owner, job, dict(request, version=1)) == withheld
+            assert admin.run(owner, job, dict(request, version=1)) == {"error": "stale_edit"}
             assert admin.memory.run(job, "ann", dict(edit, id="pending")) == pending
             assert restart().run(owner, job, request) == {"status": "withdrawn", "id": "pending"}
             assert admin.audit(operator)["f1"]["stores"]["review_promotions"]["copies"] == 5

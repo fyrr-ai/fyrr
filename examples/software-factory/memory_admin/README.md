@@ -20,7 +20,15 @@ outside the project namespace, key scope and removal inventory. Import `Admin` a
   Construct `Admin(runner, (tenant, repo), authenticate, approved, stores)`
   and call `admin.setup()` once. Keep its private SQLite
   database current across restarts and restores. Block service if it is lost.
-  Route all operations through this runner, including derivative delivery.
+  Passing `TaskMemory` directly enables capture and rechecks `current` and
+  `can_read` before disclosing a finding. Use that form only when those
+  callbacks share a consistent authority snapshot for the whole request.
+- Route **every task request and derivative delivery through `Admin.run`**.
+  Before delivery, recall each contributing finding and match its version.
+  Never use `admin.runner.run`, `save_page` or `brief` directly. They bypass
+  project controls such as `pause` and `opt_out` and the admin removal index.
+  Use `admin.runner` only for the offline restore calls `begin_restore`,
+  `correct_restore` and `purge_restored`.
 - `authenticate(token)` returns a current project identity or None. Reserve
   `operator` for the project removal and audit grant. To read content even
   this identity needs the original and current audience and every live grant.
@@ -28,6 +36,7 @@ outside the project namespace, key scope and removal inventory. Import `Admin` a
   `{"op":"inspect","id":"f1"}` or `export` to see the authorized revision
   history, sources, audience, reasons and effective deadline. Task findings
   are unreviewed. Only the author can correct or withdraw a version.
+  On `stale_edit`, inspect the live finding again before choosing a version.
 - `control(token, "delete", "record", "f1")` confirms durable denial.
   Use `"subject", author` with runner approval via `approved(author)`, or
   `"project"` for all findings. On source deletion pass `"source", ref` to
@@ -39,9 +48,8 @@ outside the project namespace, key scope and removal inventory. Import `Admin` a
 ## Check every copy
 
 Register each name in `STORES` with `Store(check, deadline, external)`.
-Index every derivative by all contributing IDs. Before reuse, recall each
-finding and match its version. `check(id, purge)` removes all revisions when
-asked, then counts remaining copies or returns None on uncertainty. Use Unix
+Index every derivative by all contributing IDs. `check(id, purge)` removes all
+revisions when asked, then counts remaining copies or returns None on uncertainty. Use Unix
 deadlines or None. Publications, backups and review history are read-only
 during an audit.
 
