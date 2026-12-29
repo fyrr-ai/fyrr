@@ -129,7 +129,8 @@ def test_lifetime(
     namespace, writer, readers = factory
     job = learning.JOBS[0]
     item = export(auto, job, "Codex")
-    private = "private-canary-čaj"
+    marker = "private-canary-"  # Stays literal even when JSON escapes the Unicode suffix.
+    private = marker + "čaj"
     monkeypatch.setenv("PRIVATE_TEST_MARKER", private)
     item.fields.update(dict.fromkeys(("env", "hidden_reasoning", "command", "stdout"), private))
     calls: list[str] = []
@@ -163,7 +164,7 @@ def test_lifetime(
     outage = replace(runner, database=tmp_path / "outage")
     assert not outage.capture(unavailable)
     assert outage.audit["unavailable"] == outage.audit["error:FyrrError"] == 1
-    assert private not in repr(outage.audit)
+    assert marker not in repr(outage.audit)
     runner.allow = tuple(auto.FIELDS)
     for changed in (
         replace(item, approved=1),
@@ -183,7 +184,7 @@ def test_lifetime(
         runner.capture(interrupt, price=2)
     runner = replace(runner)
     assert runner.capture(interrupt, price=2) and runner.capture(interrupt, price=2)
-    assert len(calls) == 1 and private not in calls[0]
+    assert len(calls) == 1 and marker not in calls[0]
     other = export(auto, learning.JOBS[1], "Codex")
     assert not replace(runner, job=other.job, current=lambda _: other).capture(interrupt, price=1)
     lesson = runner.recall("ann", "startup")
@@ -225,9 +226,9 @@ def test_lifetime(
     setup(monkeypatch, factory)
     assert not replace(runner).capture() and not runner.recall("ann", "startup")
     assert not runner.recall("bob", "startup", DURABLE)
-    assert private not in repr(lesson) + repr(runner.audit) + caplog.text
-    assert private.encode() not in database.read_bytes()
+    assert marker not in repr(lesson) + repr(runner.audit) + caplog.text
+    assert marker.encode() not in database.read_bytes()
     for reader in (*readers.values(), writer):
         for doc in reader.iter_documents(namespace, consistency="strong"):
             _, rows = learning._read(reader, namespace, doc["root_id"])
-            assert rows and private not in repr(rows)
+            assert rows and marker not in repr(rows)
