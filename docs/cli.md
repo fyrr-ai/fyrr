@@ -147,11 +147,12 @@ credential exists.
 
 **Needs v0.3.0.** Give a worker a few cited passages without giving it
 access to the tracker or storage. Both builds take one JSON object on
-standard input. Send only an approved question or ticket title and excerpt.
+standard input. Search with an approved question or ticket title and excerpt.
 
 | Command | Effect |
 | --- | --- |
 | `context [--expand]` | Searches once for up to 3 hits per query, with 2 excerpts of up to 320 characters. `--expand` requests 10 hits and 5 excerpts of up to 1200 characters per query. |
+| `context read` | Read a cited record or continue a document through the same reader. |
 
 Set `FYRR_READER` to the trusted HTTPS origin without `/mcp`, or use HTTP
 with a numeric loopback address for local testing. Set `FYRR_NAMESPACE`
@@ -198,6 +199,40 @@ For `invalid_input` (exit 2), check the fields and byte limits.
 For `configuration_invalid` (78), check the three environment variables.
 For `reader_unavailable` (1), check the reader and key before retrying.
 A refused request has the same result as an unreachable reader.
+
+### Read the evidence
+
+**Needs v0.3.0.** To check a quotation, send one reference unchanged.
+To look for later corrections in other comments, read the canonical source
+URI through the reader. A comment link may differ from the source URI.
+The CLI sends both kinds of lookup to `/fetch` with strong consistency.
+It never opens the link.
+
+```sh
+printf '%s\n' '{"question":"approved"}' | fyrr context | jq -ce '{evidence_ref: .hits[0].evidence_ref}' | fyrr context read
+printf '%s\n' '{"uri":"https://example.org/review"}' | fyrr context read
+```
+
+For a batch, send `{"evidence_refs":["…","…"]}` with up to five distinct
+references in the configured namespace. The `items` array follows input
+order. Each `ok` item gives literal `text`, the record ID and revision,
+and a safe link when available. `updated_at` dates the source document,
+when known. `committed_at` dates its publication in fyrr.
+
+- `changed` means the quotation has a different revision. Search again.
+- `unavailable` means the record is missing or inaccessible.
+- With `truncated: true`, send that item's `next_cursor` as `{"cursor":"…"}`
+  to continue. Append text in order. A reference starts at its Unicode
+  offset and stops at the end of that record. A URI starts at the beginning
+  and continues across visible records. Keep cursors private like references.
+- `stale_cursor` means the publication, reader, namespace or key changed,
+  the cursor expired after 15 minutes or its signature was invalid.
+  Start over. Each page checks permissions again.
+- `incomplete` means 64 pages ran out or an item could not fit with its
+  continuation in the 8192-byte reply. Retry a large batch item alone.
+
+These statuses exit 0. Check each item before quoting. Input limits and
+error exits are the same as for search. The URI byte limit is 4096.
 
 ## `fyrr search`
 

@@ -356,10 +356,11 @@ fn context_validates_queries_and_the_trusted_reader_separately() {
     let sandbox = common::Sandbox::new("context-input");
     let limit = "🦀".repeat(1024);
     let valid = json!({"title":"záloha","excerpt":limit});
-    let ask = |input: &str, reader: &str| {
+    let ask = |input: &str, reader: &str, read: bool| {
         let path = sandbox.input("request.json", input);
         common::fyrr()
             .arg("context")
+            .args(read.then_some("read"))
             .env("FYRR_READER", reader)
             .env("FYRR_NAMESPACE", "notes")
             .env("FYRR_API_KEY", format!("fyrr_key_{:064}", 1))
@@ -375,19 +376,33 @@ fn context_validates_queries_and_the_trusted_reader_separately() {
         json!({"question":"x","namespace":"other"}).to_string(),
         json!({"title":"x","excerpt":"y","question":"z"}).to_string(),
     ] {
-        let out = ask(&input, "http://127.0.0.1:9");
+        let out = ask(&input, "http://127.0.0.1:9", false);
         assert_eq!(out.status.code(), Some(2));
         assert_eq!(
             text(&out),
             (String::new(), "{\"error\":\"invalid_input\"}\n".into())
         );
     }
+    for input in [
+        json!({"evidence_refs":[]}),
+        json!({"evidence_ref":"v1.bad"}),
+        json!({"uri":"x","cursor":"x"}),
+        json!({"cursor":"broken"}),
+        json!({"uri":"x","limit":0}),
+        json!({"uri":" "}),
+    ] {
+        let out = ask(&input.to_string(), "http://127.0.0.1:9", true);
+        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(out.stderr, b"{\"error\":\"invalid_input\"}\n");
+    }
     for origin in [
         "http://example.org",
         "https://user@example.org",
         "https://example.org/mcp",
     ] {
-        let out = ask(&valid.to_string(), origin);
+        let read = ask(r#"{"uri":"test://doc"}"#, origin, true);
+        assert_eq!(read.status.code(), Some(EXIT_CONFIG));
+        let out = ask(&valid.to_string(), origin, false);
         assert_eq!(out.status.code(), Some(EXIT_CONFIG));
         assert_eq!(
             text(&out),
@@ -435,6 +450,16 @@ fn context_reads_only_visible_evidence_within_the_encoded_budget() {
             }]
         }));
     }
+    let review = format!("Launch approved. {}", "ř中🦀\"".repeat(1150));
+    let correction = "Correction: cancel launch.";
+    docs.push(json!({
+        "id":"review", "title":"Review", "author":"team", "text":"Review",
+        "readers":["grp:testers"], "uri":"https://example.org/review",
+        "sections":[
+            {"text":review, "readers":["grp:testers"], "location":{"kind":"comment","label":"old"}},
+            {"text":correction, "readers":["grp:testers"], "location":{"kind":"comment","label":"new"}}
+        ]
+    }));
     let fixture = sandbox.input(
         "notes.json",
         &json!({"cursor":"1", "documents":docs}).to_string(),
@@ -449,6 +474,7 @@ name = "notes"
 uri = "file://{}/store"
 [identity]
 hashing_key = {{env="FYRR_IDENTITY_KEY"}}
+encryption_key = {{env="FYRR_ENCRYPTION_KEY"}}
 [[identity.api_keys]]
 name = "allowed"
 key = {{env="ALLOWED_KEY"}}
@@ -460,10 +486,16 @@ readers = ["grp:other"]
 [reader.http]
 listen = "{address}"
 public_url = "{origin}/mcp"
-{}
+[[sources]]
+id = "team"
+type = "sentinel-docs"
+permissions = "sync"
+intervals = {{ permissions="30m" }}
+[sources.scope]
+fixture = "{}"
 "#,
             sandbox.output().display(),
-            common::source("team", "sentinel-docs", &fixture, "")
+            fixture.display()
         ),
     );
     for args in [
@@ -480,7 +512,6 @@ public_url = "{origin}/mcp"
         let (stdout, stderr) = text(&output);
         assert!(output.status.success(), "{args:?}: {stdout}{stderr}");
     }
-    std::fs::remove_file(fixture).unwrap();
     struct Reader(std::process::Child);
     impl Drop for Reader {
         fn drop(&mut self) {
@@ -495,10 +526,11 @@ public_url = "{origin}/mcp"
             .spawn()
             .unwrap(),
     );
-    let ask = |input: Value, identity, expand| {
+    let invoke = |input: Value, identity, expand, read: bool| {
         let mut command = common::fyrr();
         command
             .arg("context")
+            .args(read.then_some("read"))
             .env("FYRR_READER", &origin)
             .env("FYRR_NAMESPACE", "notes")
             .env("FYRR_API_KEY", key(identity))
@@ -508,6 +540,7 @@ public_url = "{origin}/mcp"
         }
         command.output().unwrap()
     };
+    let ask = |input, identity, expand| invoke(input, identity, expand, false);
     let question = json!({"question":"oprava"});
     let ticket = json!({"title":"záloha","excerpt":"záloha"});
     let first = common::wait_until(
@@ -599,6 +632,94 @@ public_url = "{origin}/mcp"
             }
         }
     }
+    let read = |input, identity| answer(invoke(input, identity, false, true))["items"][0].clone();
+    let found = answer(ask(json!({"question":"approved"}), 1, false));
+    let reference = json!({"evidence_ref":found["hits"][0]["evidence_ref"]});
+    let unavailable = json!({"status":"unavailable"});
+    let stale = json!({"status":"stale_cursor"});
+    assert_eq!(read(reference.clone(), 2), unavailable);
+    assert_eq!(read(json!({"uri":"test://missing"}), 1), unavailable);
+    let first = read(reference.clone(), 1);
+    assert_eq!(first["uri"], "https://example.org/review");
+    assert_ne!(first["updated_at"], first["committed_at"]);
+    assert!(first["updated_at"].is_string() && first["committed_at"].is_string());
+    let saved = json!({"cursor":first["next_cursor"]});
+    assert_eq!(read(saved.clone(), 2), stale);
+    for input in [
+        reference.clone(),
+        json!({"uri":"https://example.org/review"}),
+    ] {
+        let mut item = read(input.clone(), 1);
+        let mut joined = String::new();
+        for _ in 0..10 {
+            joined.push_str(item["text"].as_str().unwrap());
+            if item["next_cursor"].is_null() {
+                break;
+            }
+            assert_eq!(item["truncated"], true);
+            item = read(json!({"cursor":item["next_cursor"]}), 1);
+        }
+        assert!(item["next_cursor"].is_null());
+        if input == reference {
+            assert_eq!(joined, review);
+        } else {
+            assert_eq!(joined, format!("{review}{correction}"));
+        }
+    }
+    let newer = answer(ask(json!({"question":"cancel"}), 1, false));
+    let comments =
+        json!({"evidence_refs":[reference["evidence_ref"],newer["hits"][0]["evidence_ref"]]});
+    let comments = answer(invoke(comments, 1, false, true));
+    assert!(
+        comments["items"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Launch approved.")
+    );
+    assert_eq!(comments["items"][1]["text"], correction);
+    let revoked = &hits[0]["evidence_ref"];
+    let batch = json!({"evidence_refs":[reference["evidence_ref"], revoked, single["hits"][0]["evidence_ref"]]});
+    let items = answer(invoke(batch.clone(), 1, false, true));
+    assert!(
+        items["items"][1]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with(hits[0]["excerpt"].as_str().unwrap())
+    );
+    assert_eq!(
+        invoke(json!({"evidence_refs":[revoked,revoked]}), 1, false, true)
+            .status
+            .code(),
+        Some(2)
+    );
+    let changed = docs.last_mut().unwrap();
+    changed["revision"] = json!("r2");
+    changed["sections"][0]["text"] = json!("Approval withdrawn.");
+    let denied = docs
+        .iter_mut()
+        .find(|d| d["id"] == hits[0]["root_id"])
+        .unwrap();
+    denied["permission_revision"] = json!("p2");
+    denied["revision"] = json!("r2");
+    denied["readers"] = json!(["grp:other"]);
+    denied["sections"][0]["readers"] = denied["readers"].clone();
+    sandbox.input(
+        "notes.json",
+        &json!({"cursor":"2","documents":docs}).to_string(),
+    );
+    for action in ["sync", "commit"] {
+        let out = sandbox.configured(
+            &config,
+            ["writer", action],
+            &[("ALLOWED_KEY", &key(1)), ("EXCLUDED_KEY", &key(2))],
+        );
+        assert!(out.status.success(), "{:?}", text(&out));
+    }
+    assert_eq!(read(saved, 1), stale);
+    let result = answer(invoke(batch, 1, false, true));
+    assert_eq!(result["items"][0], json!({"status":"changed"}));
+    assert_eq!(result["items"][1], unavailable);
+    assert_eq!(result["items"][2]["text"], single["hits"][0]["excerpt"]);
 }
 
 #[test]
