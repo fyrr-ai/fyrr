@@ -65,6 +65,17 @@ def test_alias_and_value():
         stale = view(index, replace(stamp, revision="new"))
         assert not stale.edges and stale.coverage[APP, LIB].compiler == "stale"
 
+    # Two files emit the same SCIP identity. Hiding one cannot resolve the alias.
+    stamp, hashes, _, raw = manifest("a", SRC)
+    duplicate = raw.replace(b"b/retry().", b"a/retry().")
+    index = load(stamp, SRC, parse, artifact=(stamp, hashes, digest(duplicate), duplicate))
+    graph = View({APP: index}, {APP: stamp}, lambda p, path: path != "src/a.rs")
+    assert not graph.walk(site(graph, " sample()."))
+    assert not graph.walk(site(graph, " a/retry()."), incoming=True, references=True)
+    assert graph.coverage[APP, LIB].confirmed_calls == 0
+    assert sum(e.kind == "possible_invocation" for e in graph.edges) == 4
+    assert "src/a.rs" not in repr(vars(graph))
+
 
 def test_typescript():
     path = "src/client.ts"

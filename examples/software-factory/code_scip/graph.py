@@ -124,6 +124,12 @@ class View:
         }
         projects_readable = {p for p, _ in grants}
         for project, index in indexes.items():
+            # Uniqueness belongs to the build, independent of file grants.
+            for path, (_, occurrences) in index.documents.items():
+                for o in occurrences:
+                    if o.definition:
+                        identity = project, o.symbol
+                        targets[identity] = None if identity in targets else (project, path, o.span)
             if project not in projects_readable:
                 continue
             head = heads[project]
@@ -151,10 +157,7 @@ class View:
                     visible[project, path] = tree, occurrences
                     for o in occurrences:
                         if o.definition:
-                            site = project, path, o.span
-                            self.definitions[site] = o
-                            identity = project, o.symbol
-                            targets[identity] = None if identity in targets else site
+                            self.definitions[project, path, o.span] = o
 
         for (project, path), (tree, occurrences) in visible.items():
             calls = tree.calls.copy()
@@ -167,7 +170,7 @@ class View:
                     owners[o.span] = caller
                 candidates = [targets[p, o.symbol] for p in projects if (p, o.symbol) in targets]
                 target = candidates[0] if len(candidates) == 1 else None
-                if target is None or o.symbol.startswith("local "):
+                if target not in self.definitions or o.symbol.startswith("local "):
                     continue
                 kind = "reference"
                 if o.span in calls:
