@@ -50,6 +50,11 @@ result, including when making hints. Never reuse cached text.
 - `can_read(job, actor, ref)` must confirm live access to the repo and each source.
 - `current(job)` must confirm the assignment, revision and scope are still valid.
   Return false for permanent invalidation. Raise on uncertainty in either callback.
+- For a decision covering the whole read, pass `confirm=callback` to `run`.
+  After the individual checks, `callback(job, actor, refs)` must confirm the
+  live assignment, role, repo and all citations together. Only `True` permits
+  disclosure. The deadline is checked again on return. A withheld reply can
+  follow a successful write. See the [runner drill](../memory_proofs/).
 - Missing, forbidden, unverifiable and expired findings all return `{"error":"withheld"}`.
   Fix `invalid_request` fields or inspect again after `stale_edit` or `unavailable`.
 
