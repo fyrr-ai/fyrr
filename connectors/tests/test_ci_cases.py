@@ -5,6 +5,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -49,6 +50,61 @@ def test_a_row_runs_every_python_project_it_owns_tests_from():
         directories = ci_cases.python_directories(spec)
         for case in rows[row]["cases"]:
             assert any(case.startswith(f"python:{directory}/") for directory in directories)
+
+
+def test_sdk_batches_keep_files_and_conftests_together_and_report_every_result(tmp_path):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    for name in ("ci", "ci-cases", "ci-cases.json", "lib.sh", "pins.env"):
+        shutil.copy(SCRIPT.with_name(name), scripts)
+    sdk = tmp_path / "connectors"
+    tests = sdk / "tests"
+    tests.mkdir(parents=True)
+    # Use the running SDK's pytest from PATH in an empty, offline uv project.
+    (sdk / "pyproject.toml").write_text('[project]\nname = "sample"\nversion = "1"\n')
+    env = dict(
+        os.environ,
+        GITHUB_JOB="quick-checks",
+        FYRR_CI_LOG_DIR=str(tmp_path / "logs"),
+        UV_OFFLINE="1",
+        PYTEST_ADDOPTS="",
+        UV_PYTHON=sys.executable,
+        UV_PROJECT_ENVIRONMENT=str(sdk / ".venv"),
+        PATH=f"{Path(sys.executable).parent}:{os.environ['PATH']}",
+    )
+    subprocess.run(["uv", "lock"], cwd=sdk, env=env, check=True)
+    (tests / "test_new.py").write_text(
+        "import pytest\nseen = []\n@pytest.mark.parametrize('i', range(2))\n"
+        "def test_new(i):\n    seen.append(i)\n    assert len(seen) == i + 1\n"
+    )
+    (tests / "test_fail.py").write_text("def test_fail(): assert False\n")
+    (tests / "test_skip.py").write_text("import pytest\ndef test_skip(): pytest.skip()\n")
+    for package in ("one", "two"):
+        path = tests / package
+        path.mkdir()
+        (path / "conftest.py").write_text("seen = []\n")
+        for i in range(2):
+            (path / f"test_{package}_{i}.py").write_text(
+                "from conftest import seen\ndef test_shared():\n"
+                f"    seen.append({i})\n    assert len(seen) == {i + 1}\n"
+            )
+    result = subprocess.run(
+        ["bash", "scripts/ci", "--prebuilt", "--row=python-sdk"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    logs = tmp_path / "logs"
+    log = (logs / "01-python-connector-sdk.log").read_text()
+    assert log.count("test session starts") == 5, log
+    for path in tests.rglob("test_*.py"):
+        assert log.count(f"{path.relative_to(sdk)} ") == 1, log
+    assert "1 selected cases, process exited 1" in log
+    assert "expected 1 passed cases, got []" in log
+    summary = (logs / "summary.txt").read_text()
+    assert "python connector SDK FAIL 6 1 1 " in " ".join(summary.split()), summary
 
 
 def test_a_case_cannot_be_both_a_case_and_a_child_of_one_row():
