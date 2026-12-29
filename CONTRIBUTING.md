@@ -212,6 +212,12 @@ indexed content stays the same. Add `--only <provider>` to repeat one check.
   private channel. That member has no roles and does not own the server. A bot
   cannot read as a member, so the check compares the roles and overwrites from
   which Discord derives access. The bot needs Manage Permissions in the channel.
+- **Dropbox** removes and adds a second account as a viewer of a shared folder and
+  adds the folder to that account's own Dropbox again. Both accounts are free and
+  sign in to one development app. `refresh_token` has only the two read
+  permissions. `sharing_refresh_token` and `reader_refresh_token` also need
+  `sharing.write`, and the reader's needs `account_info.read`. Dropbox shares
+  only with a verified e-mail address. The refresh tokens do not expire.
 - **GitHub** removes and adds a second person as a collaborator on a private
   repository. Use a separate organization whose base permission is
   `No permission`, and let that person join it once. Install a private app with

@@ -163,40 +163,26 @@ def validate(path, value):
     VALIDATOR.evolve(schema=SCHEMAS[name]).validate(value)
 
 
-def test_simulated_answers(dropbox, monkeypatch, tmp_path):
-    monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "scripts"))
-    from live_simulated import dropbox as simulated
-
-    def check(url, token, folder_path, *, revoke=None):
-        headers = {"Authorization": f"Bearer {token}"}
-        args = {"path": folder_path, "recursive": False}
-        path = LIST
-        while True:
-            response = requests.post(url + path, json=args, headers=headers, timeout=5)
-            assert response.status_code == 200
-            listing = response.json()
-            validate(path, listing)
-            if not listing["has_more"]:
-                break
-            assert path == LIST
-            path, args = LIST + "/continue", {"cursor": listing["cursor"]}
-        [item] = listing["entries"]
-        download = {**headers, "Dropbox-API-Arg": json.dumps({"path": item["id"]})}
-        response = requests.post(url + DOWNLOAD, headers=download, timeout=5)
+def test_fake_answers(dropbox):
+    headers = {"Authorization": "Bearer synthetic"}
+    args = {"path": FOLDER, "recursive": False}
+    url, path = dropbox[-1]["api_endpoint"], LIST
+    while True:
+        response = requests.post(url + path, json=args, headers=headers, timeout=5)
         assert response.status_code == 200
-        result = json.loads(response.headers["Dropbox-API-Result"])
-        validate(DOWNLOAD, result)
-        assert result == metadata(item) and len(response.content) == result["size"]
-        if revoke:
-            revoke()
-            for route, auth, body in ((LIST, headers, args), (DOWNLOAD, download, None)):
-                denied = requests.post(url + route, headers=auth, json=body, timeout=5)
-                assert denied.status_code == 409
-                VALIDATOR.evolve(schema=SCHEMAS["PathNotFound"]).validate(denied.json()["error"])
-
-    with simulated.fixture(tmp_path, "東京") as (settings, scope, env, _, revoke, _):
-        check(settings["api_endpoint"], env[simulated.ALICE], scope["folder_path"], revoke=revoke)
-    check(dropbox[-1]["api_endpoint"], "synthetic", FOLDER)
+        listing = response.json()
+        validate(path, listing)
+        if not listing["has_more"]:
+            break
+        assert path == LIST
+        path, args = LIST + "/continue", {"cursor": listing["cursor"]}
+    [item] = listing["entries"]
+    download = {**headers, "Dropbox-API-Arg": json.dumps({"path": item["id"]})}
+    response = requests.post(url + DOWNLOAD, headers=download, timeout=5)
+    assert response.status_code == 200
+    result = json.loads(response.headers["Dropbox-API-Result"])
+    validate(DOWNLOAD, result)
+    assert result == metadata(item) and len(response.content) == result["size"]
 
 
 def test_app_renewal(monkeypatch, caplog, capsys):

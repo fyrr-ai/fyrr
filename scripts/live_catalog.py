@@ -61,6 +61,13 @@ SYNCED = {
         "reader_client_secret",
     ),
     "discord": ("token",),
+    "dropbox": (
+        "app_key",
+        "app_secret",
+        "refresh_token",
+        "sharing_refresh_token",
+        "reader_refresh_token",
+    ),
     "github": ("private_key",),
     "google-calendar": ("service_account", "reader_service_account"),
     "hubspot": ("service_key", "client_id", "client_secret", "refresh_token"),
