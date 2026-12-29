@@ -1,6 +1,6 @@
 //! Source preparation under the cursor lease.
 use super::driver::{ErrMap, Request, RowPolicy, drive_provider};
-use super::host::Host;
+use super::host::{Host, provider_failure};
 use super::*;
 use crate::batch::KindStats;
 use crate::embedding::WriterEmbedding;
@@ -36,6 +36,13 @@ struct Preparation<'a> {
     credentials: &'a Credentials,
     /// Whether the provider may state a revision order (`ProviderInfo::revision_orders`).
     revision_orders: bool,
+}
+
+fn worker_timeout() -> Option<std::time::Duration> {
+    std::env::var("FYRR_WORKER_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map(std::time::Duration::from_millis)
 }
 
 /// One kind of a source's read: whether it starts over, whether it runs only
@@ -81,7 +88,17 @@ pub(super) async fn prepared_kind(
                 credentials,
                 revision_orders: run.revision_orders,
             };
-            preparation.prepare(cache, run, embedding, spare).await
+            // A new publication invalidates the plan. Only sequence numbers
+            // used for unconfirmed parts must carry over to the next attempt.
+            let mut sequence = 0;
+            loop {
+                if let Some(outcome) = preparation
+                    .prepare(cache, run, embedding, spare, &mut sequence)
+                    .await?
+                {
+                    return Ok(outcome);
+                }
+            }
         }
     })
     .await;
@@ -156,14 +173,16 @@ async fn kind_config(
 impl Preparation<'_> {
     /// The read of the kind under its cursor lease: what waits is scanned, the
     /// provider read and its envelopes written, and the cursor moved. Sets
-    /// `embedding` once a content read opened its cache.
+    /// `embedding` once a content read opened its cache. Only a change of
+    /// publication before provider I/O returns `None` to plan another read.
     async fn prepare(
         &self,
         cache: &mut CommandCache,
         run: KindRun,
         embedding: &mut Option<WriterEmbedding>,
         spare: &mut Option<Host>,
-    ) -> Result<KindOutcome> {
+        sequence: &mut u64,
+    ) -> Result<Option<KindOutcome>> {
         let KindRun {
             kind,
             full,
@@ -206,8 +225,13 @@ impl Preparation<'_> {
         let (mut state, skip_not_due, replaces_rejection) =
             preparation.cursor_state(&pending, due).await?;
         if skip_not_due {
-            return Ok(not_due(kind, &state, state::next_due(source, kind, &state)));
+            return Ok(Some(not_due(
+                kind,
+                &state,
+                state::next_due(source, kind, &state),
+            )));
         }
+        state.sequence = state.sequence.max(*sequence);
         preparation.backpressure(&pending, full)?;
         let fingerprint = source.pre_index.as_ref().map(|step| step.fingerprint());
         let transition = kind == SyncKind::Content
@@ -250,12 +274,22 @@ impl Preparation<'_> {
         // The first permissions read of a source that was `fixed` ends the reader list
         // published for it: like one that replaces a rejection, it leaves nothing out, reads
         // from the start and ends with an envelope.
-        let listed = kind == SyncKind::Permissions
-            && crate::commit::listed(
-                config,
-                &*crate::io::policy(config, &head).await?,
-                &source.id,
-            );
+        let group_permissions = kind == SyncKind::Permissions && gitlab_group(source);
+        let mut literals = BTreeMap::new();
+        let listed = if kind == SyncKind::Permissions {
+            let policy = crate::io::policy(config, &head).await?;
+            let listed = crate::commit::listed(config, &policy, &source.id);
+            if group_permissions && (pending.confirmed_waits || replaces_rejection) {
+                literals = fixed_tokens(
+                    config,
+                    &source.id,
+                    policy.fixed_grants.get(&source.id).map(Vec::as_slice),
+                )?;
+            }
+            listed
+        } else {
+            false
+        };
         if listed {
             state.cursor = None;
         }
@@ -300,20 +334,47 @@ impl Preparation<'_> {
             pending.listed.clone(),
             config.clone(),
         ));
-        let revision_batches = preparation.revision_stream(&dataset, &revisions).await?;
+        let staged = group_permissions && pending.confirmed_waits && !replaces_rejection;
+        let verified = (group_permissions
+            && (staged || !listed)
+            && !recovering.as_ref().is_some_and(|r| r.awaited))
+        .then(|| crate::scratch::index::Index::command(config).map(Arc::new))
+        .transpose()?;
+        let revision_batches = preparation
+            .revision_stream(&dataset, &revisions, verified.clone(), staged)
+            .await?;
+        let context = ReadContext {
+            fixed: listed.then_some(&literals),
+            literals: &literals,
+            staged,
+            verified: verified.as_deref(),
+            started: run.started,
+            refresh,
+            full,
+            base: &base,
+            pending: &pending,
+            permission_stream,
+            replaces_rejection: replaces_rejection
+                || listed
+                || (group_permissions && pending.replacing(&source.id)),
+            recovering: recovering.as_ref(),
+            recovering_listing: head.recovering
+                && kind == SyncKind::Reconcile
+                && gitlab_group(source)
+                && source.permissions == fyrr_core::config::PermissionsMode::Sync,
+        };
+        if staged
+            && !preparation
+                .begin_permission_read(&head, &mut state, context, dataset.as_deref())
+                .await?
+        {
+            *sequence = state.sequence;
+            return Ok(None);
+        }
         let stats = preparation
             .read(
                 &mut state,
-                ReadContext {
-                    started: run.started,
-                    refresh,
-                    full,
-                    base: &base,
-                    pending: &pending,
-                    permission_stream,
-                    replaces_rejection: replaces_rejection || listed,
-                    recovering: recovering.as_ref(),
-                },
+                context,
                 RevisionView {
                     dataset: &dataset,
                     pending: revisions,
@@ -326,6 +387,7 @@ impl Preparation<'_> {
         // A completed read, even one that found nothing, moves the schedule and
         // is the record of the source's last read.
         state.updated_at = fyrr_core::clock::now();
+        state.unread_parts.clone_from(&stats.unread_parts);
         if kind == SyncKind::Content {
             state.without_text = stats.without_text;
             state.too_large = stats.too_large;
@@ -342,14 +404,14 @@ impl Preparation<'_> {
         lease.write(state.clone()).await?;
         let next_due = state::next_due(source, kind, &state);
         let Some(cache) = &*embedding else {
-            return Ok(KindOutcome {
+            return Ok(Some(KindOutcome {
                 last_read_at: (kind != SyncKind::Reconcile || stats.listing_complete)
                     .then_some(state.updated_at),
                 next_due,
                 ..KindOutcome::read(kind, stats)
-            });
+            }));
         };
-        Ok(KindOutcome {
+        Ok(Some(KindOutcome {
             last_read_at: Some(state.updated_at),
             cache_hits: Some(cache.hits),
             cache_misses: Some(cache.misses),
@@ -358,7 +420,7 @@ impl Preparation<'_> {
             reserved_microusd: cache.stats.reserved_microusd,
             next_due,
             ..KindOutcome::read(kind, stats)
-        })
+        }))
     }
 }
 
@@ -392,6 +454,10 @@ fn not_due(
 /// recovery gate.
 #[derive(Clone, Copy)]
 struct ReadContext<'a> {
+    fixed: Option<&'a BTreeMap<String, String>>,
+    literals: &'a BTreeMap<String, String>,
+    staged: bool,
+    verified: Option<&'a crate::scratch::index::Index>,
     started: tokio::time::Instant,
     refresh: bool,
     full: bool,
@@ -400,6 +466,13 @@ struct ReadContext<'a> {
     permission_stream: bool,
     replaces_rejection: bool,
     recovering: Option<&'a Recovering>,
+    recovering_listing: bool,
+}
+
+impl ReadContext<'_> {
+    fn whole_permissions(self) -> bool {
+        self.replaces_rejection || self.recovering.is_some_and(|r| r.awaited)
+    }
 }
 
 /// A permissions read of a namespace behind a recovery gate: whether the gate
@@ -407,6 +480,35 @@ struct ReadContext<'a> {
 struct Recovering {
     awaited: bool,
     grants: std::collections::BTreeMap<String, fyrr_core::connector::ContainerGrant>,
+}
+
+/// Match literal operator grants in the two token domains without
+/// extending a fixed list to linked source accounts.
+fn fixed_tokens(
+    config: &fyrr_core::config::Config,
+    source: &str,
+    fixed: Option<&[String]>,
+) -> Result<BTreeMap<String, String>> {
+    let hasher = fyrr_storage::Hasher::new(config);
+    let scoped = crate::apply::SourceTokens::new(config, &hasher, source);
+    let mut tokens = BTreeMap::new();
+    for token in config
+        .identity
+        .stdio_readers
+        .iter()
+        .chain(config.identity.api_keys.iter().flat_map(|k| &k.readers))
+    {
+        let literal = hasher.principal("tok", token)?;
+        if fixed.is_none_or(|readers| readers.contains(&literal)) {
+            tokens.insert(scoped.token(token)?, literal.clone());
+            tokens.insert(literal.clone(), literal);
+        }
+    }
+    Ok(tokens)
+}
+
+fn gitlab_group(source: &fyrr_core::config::SourceConfig) -> bool {
+    source.provider == "gitlab" && crate::batch::group_listing(source)
 }
 
 fn linear_bindings(cursor: &str) -> impl Iterator<Item = (&str, &str)> {
@@ -605,12 +707,19 @@ impl Preparation<'_> {
             source["related_cursors"] = serde_json::json!([cursor]);
         }
         let source_json = source.to_string();
-        // shortcut: a members snapshot is held whole until the provider read
-        // ends, as the commit holds it whole too.
+        // Hold the members snapshot or the final part of a recovery
+        // listing until the provider reports which parts it read.
         let mut held: Vec<ConnectorBatch> = Vec::new();
         // A permission read is held the same way: its roots are put as
         // parts, and the envelope that ends the read confirms them all.
         let mut permissions = crate::prepare::HeldPermissions::new(limits);
+        let whole = context.whole_permissions();
+        let check_removals = whole && context.verified.is_some();
+        if self.kind == SyncKind::Permissions && gitlab_group(self.source) {
+            permissions.cache = Some(pending.bodies.clone());
+        }
+        let pending_read = context.staged && !whole;
+        let mut named = std::collections::BTreeSet::new();
         // A read that repeats the published rights writes nothing: only when
         // nothing of the source waits to be published, so the published
         // rows are what the committer applies the read to, and not when the
@@ -619,6 +728,8 @@ impl Preparation<'_> {
             Some(dataset)
                 if self.kind == SyncKind::Permissions
                     && !replaces_rejection
+                    && !(gitlab_group(self.source) && whole)
+                    && !pending_read
                     && !pending.source_pending =>
             {
                 Some(
@@ -628,9 +739,9 @@ impl Preparation<'_> {
                         dataset.clone(),
                         // These snapshots emit only document permissions. No container
                         // grants are needed to compare their rows with the publication.
-                        recovering
-                            .map(|r| r.grants.clone())
-                            .or_else(|| self.file_access().then(Default::default)),
+                        recovering.map(|r| r.grants.clone()).or_else(|| {
+                            (self.file_access() || gitlab_group(self.source)).then(Default::default)
+                        }),
                     )
                     .await?,
                 )
@@ -674,9 +785,19 @@ impl Preparation<'_> {
                     held.push(batch);
                     Ok(())
                 } else if self.kind == SyncKind::Permissions {
+                    if pending_read
+                        && let BatchBody::PermissionChanges { documents, .. } = &batch.body
+                    {
+                        named.extend(documents.iter().map(|d| d.root_id.clone()));
+                    }
                     if let Some(repeats) = &mut repeats {
                         repeats
-                            .retain_changes(self.config, &self.source.id, &mut batch)
+                            .retain_changes(
+                                self.config,
+                                &self.source.id,
+                                &mut batch,
+                                context.verified,
+                            )
                             .await?;
                     }
                     permissions.push(self.config, &self.source.id, batch, state, base)?;
@@ -689,6 +810,13 @@ impl Preparation<'_> {
                         base,
                     )
                     .await
+                } else if context.recovering_listing
+                    && matches!(&batch.body, BatchBody::Listing(p) if p.last && p.complete)
+                {
+                    // Only the provider's final report confirms that every
+                    // part of this listing was readable.
+                    held.push(batch);
+                    Ok(())
                 } else {
                     crate::prepare::non_content(
                         self.config,
@@ -710,6 +838,26 @@ impl Preparation<'_> {
             return Err(code);
         }
         driven?;
+        if context.recovering_listing {
+            for batch in &mut held {
+                if !checker.covers_all_parts()
+                    && let BatchBody::Listing(part) = &mut batch.body
+                {
+                    part.complete = false;
+                    checker.stats.listing_complete = false;
+                }
+                crate::prepare::non_content(
+                    self.config,
+                    &self.source.id,
+                    batch,
+                    state,
+                    self.lease,
+                    base.clone(),
+                    false,
+                )
+                .await?;
+            }
+        }
         // A read that replaces one that may hold a removal is a whole snapshot too.
         if self.kind == SyncKind::Members
             && (checker.stats.batches > 0 || replaces_rejection)
@@ -718,6 +866,22 @@ impl Preparation<'_> {
             return Err(WriterError::MembershipSnapshotIncomplete);
         }
         if self.kind == SyncKind::Permissions {
+            if whole && !checker.covers_all_parts() {
+                if check_removals {
+                    self.keep_removals(context, dataset.as_deref(), state, &mut permissions)
+                        .await?;
+                }
+                let failure = provider_failure(
+                    Some("transient_failure".into()),
+                    crate::ProviderReason::Other,
+                );
+                return Err(ErrMap::NON_CONTENT.of(failure));
+            }
+            if pending_read && Self::repeats_pending(context, &named, &permissions)? {
+                // The confirmed chain already covers the fresh decisions.
+                *state = self.lease.state().await?;
+                return Ok(checker.finish(&self.source.provider));
+            }
             crate::prepare::permission_end(
                 self.config,
                 &self.source.id,
@@ -725,14 +889,16 @@ impl Preparation<'_> {
                 state,
                 self.lease,
                 base.clone(),
-                replaces_rejection || recovering.is_some_and(|r| r.awaited),
+                whole,
             )
             .await?;
         }
         // A members read ends with a complete-read envelope only when it
         // replaces a rejected generation: it alone consumes the rejection
         // markers. Any other members read writes nothing beyond its parts.
-        self.members_end(&held, state, context).await?;
+        if self.kind == SyncKind::Members {
+            self.members_end(&held, state, context).await?;
+        }
         Ok(checker.finish(&self.source.provider))
     }
 

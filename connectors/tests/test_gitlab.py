@@ -81,6 +81,8 @@ def server_fixture():
             if result is None:
                 return self.send_json(404, {})
             status, rows, headers = result
+            if callable(status):
+                status = status()
             headers = {k: v() if callable(v) else v for k, v in headers.items() if v is not None}
             self.send_json(status, rows() if callable(rows) else rows, headers)
 
@@ -659,8 +661,81 @@ def test_group_membership_and_readers(api):
     assert empty.complete and not empty.root_ids
 
 
-def test_partial_group_keeps_only_upserts(api):
+@pytest.mark.parametrize(
+    "status,code", [(403, "forbidden"), (404, "not_found"), (500, "transient_failure")]
+)
+def test_unread_group_project(api, status, code, monkeypatch):
+    monkeypatch.setattr("fyrr_connectors._http.time.sleep", lambda _: None)
     settings, respond, issue, _, _ = api
+    projects = [{**PRIVATE, "id": n} for n in (42, 43, 44)]
+    respond("projects", projects)
+    for n in (43, 44):
+        respond("issues", [{**issue, "project_id": n}], project=n)
+        respond("merge_requests", [], project=n)
+        respond("members/all", [{**MEMBER, "id": n}], project=n)
+    [first] = synced(settings, {}).content(None)
+    known = {row["root_id"]: row["source_revision"] for row in first.changes.to_pylist()}
+    failed, gone = (f"gitlab:project:{n}:issue:7" for n in (43, 44))
+    changed, added = "gitlab:project:42:issue:7", "gitlab:project:42:issue:8"
+    respond("issues", [{**issue, "title": "Změna"}, {**issue, "id": 8, "iid": 2}])
+    respond("issues", [], project=44)
+    respond("issues", {}, project=43, status=status)
+    source = synced(settings, known)
+    changes = {r["root_id"]: r for b in source.content(first.cursor) for r in b.changes.to_pylist()}
+    assert {root: r["op"] for root, r in changes.items()} == {
+        gone: "delete",
+        changed: "upsert",
+        added: "upsert",
+    }
+    assert source._unread_counts() == {code: 1}
+    source = synced(settings, known)
+    [listing] = source.listing(None)
+    assert listing.complete and set(listing.root_ids) == known.keys() - {gone} | {added}
+    assert source._unread_counts() == {code: 1}
+    for root in (changed, added):
+        known[root] = changes[root]["source_revision"]
+
+    def check_access(scope=GROUP):
+        source = synced(settings, known, scope)
+        grants = {d.root_id: d.readers for b in source.permissions(None) for d in b.documents}
+        assert grants[changed] and grants[added] and not grants[gone]
+        if status == 500:
+            assert failed not in grants
+        else:
+            assert grants[failed] == ()
+        assert source._unread_counts() == {code: 1}
+
+    check_access()
+    respond("issues", [{**issue, "project_id": 43, "user_notes_count": 1}], project=43)
+    respond("issues/1/discussions", {}, project=43, status=status)
+    comments = {**GROUP, "comments": True}
+    check_access(comments)
+    source = synced(settings, known, comments)
+    assert [r["root_id"] for b in source.content(None) for r in b.changes.to_pylist()] == [gone]
+    assert source._unread_counts() == {code: 1}
+    respond(
+        "members/all",
+        [{**MEMBER, "id": 999}],
+        project=43,
+        status=iter([200] + [status] * 6).__next__,
+    )
+    check_access()
+    projects[1] = {"id": 43, "path_with_namespace": "group/repo"}
+    respond("", {}, project=43, status=status)
+    check_access()
+    if status == 500:
+        assert not list(synced(settings, known).members(None))
+        # A later refusal takes precedence over an earlier transient failure.
+        respond("", {**PRIVATE, "id": 43}, project=43, status=iter([500] * 6 + [200]).__next__)
+        respond("issues", {}, project=43, status=403)
+        source = synced(settings, known)
+        [permissions] = source.permissions(None)
+        assert not next(d.readers for d in permissions.documents if d.root_id == failed)
+        assert source._unread_counts() == {"forbidden": 1}
+
+
+def test_partial_group_keeps_only_upserts(api):
+    settings, respond, issue, _, calls = api
     known = {"gitlab:project:45:issue:7": "previous"}
     cursor = "a" * 32
     # The first project fits in a partial batch. The final count contradicts the list.
@@ -673,6 +748,29 @@ def test_partial_group_keeps_only_upserts(api):
         next(scan)
     with pytest.raises(ValueError, match="gitlab_paging_invalid"):
         next(synced(settings, known).listing(None))
+
+    for kind in ("permissions", "members"):
+        with pytest.raises(ValueError, match="gitlab_paging_invalid"):
+            next(getattr(synced(settings, known), kind)(None))
+
+    # A project failure can be isolated. The same status on the group is fatal.
+    respond("projects", [PRIVATE])
+    respond("issues", {}, status=403)
+    [removed] = synced(settings, known).content(cursor)
+    assert removed.changes.column("op").to_pylist() == ["delete"]
+    respond("issues", [issue])
+    respond("projects", {}, status=403)
+    for kind in ("content", "listing", "permissions", "members"):
+        with pytest.raises(ValueError, match="http_failure"):
+            next(getattr(synced(settings, known), kind)(None))
+
+    respond("projects", [], **{"X-Total": "0", "X-Total-Pages": "1"})
+    calls.clear()
+    [removed] = synced(settings, known).content(cursor)
+    assert removed.changes.column("op").to_pylist() == ["delete"]
+    [revoked] = synced(settings, known).permissions(None)
+    assert [doc.readers for doc in revoked.documents] == [()]
+    assert calls == ["/api/v4/groups/9/projects"] * 4
 
     # A second walk for deletes loses the next page. It must not emit a delete.
     public = [{**PRIVATE, "id": n, "visibility": "public"} for n in range(1, 101)]
@@ -718,9 +816,11 @@ def test_fixed_group_skips_only_disabled_feeds(api):
 
     # A 403 on an enabled feed cannot prove its documents are gone.
     respond("projects", [PRIVATE, other])
-    for kind in ("content", "reconcile"):
-        with pytest.raises(ValueError, match="http_failure"):
-            run(kind)
+    [listing] = run("reconcile").documents
+    assert listing["body"]["root_ids"] == expected
+    respond("merge_requests", {}, status=401)
+    with pytest.raises(ValueError, match="http_failure"):
+        run("content")
 
 
 def test_group_or_project_scope(api):
@@ -934,14 +1034,27 @@ def test_file_access_by_project(api):
     assert {doc.root_id: doc.readers for doc in grants.documents} == {
         root: (f"usr:gitlab:{host}:{101 if ':42:' in root else 102}",) for root in known
     }
+    # Blank and missing paths in the same project must survive a later raw read failure.
+    changed = blob(respond, "changed.md", "changed")
+    respond("repository/tree", [blob(respond, "README", " "), changed])
+    respond(f"repository/blobs/{changed['id']}/raw", {}, page=None, status=403)
+    source = synced(settings, {**known, "gitlab:project:42:file:missing": "old"}, scope)
+    assert all(r["op"] == "upsert" for b in source.content(None) for r in b.changes.to_pylist())
+    assert source._unread_counts() == {"forbidden": 1}
+    respond("repository/tree", [blob(respond, "README", "hello")])
+
     # A branch lookup alone cannot distinguish a missing branch from a failed read.
     respond("repository/branches/" + quote(name, safe=""), {}, page=None, status=404)
     branches = [{"name": f"other-{i}"} for i in range(100)]
     respond("repository/branches", branches, **{"X-Next-Page": "2"})
-    for last in ([{"name": name}], [{}]):
-        respond("repository/branches", last, page=2)
-        with pytest.raises(ValueError):
-            next(synced(settings, known, scope).listing(None))
+    respond("repository/branches", [{"name": name}], page=2)
+    source = synced(settings, known, scope)
+    [listing] = source.listing(None)
+    assert source._unread_counts() == {"not_found": 1}
+    assert known.keys() <= set(listing.root_ids)
+    respond("repository/branches", [{}], page=2)
+    with pytest.raises(ValueError, match="gitlab_branch_invalid"):
+        next(synced(settings, known, scope).listing(None))
     respond("repository/branches", [{"name": "releaseXv11"}], page=2)
     with pytest.raises(ValueError, match="http_failure"):
         next(
@@ -1015,6 +1128,11 @@ def test_partial_tree_or_blob_never_deletes(api):
 if __name__ == "__main__":
     # scripts/diff-vs-main resumes a project whose only comment is internal.
     with server_fixture() as (settings, respond, issue, _, _):
+        respond("projects", [{**PRIVATE, "id": n} for n in (42, 43, 44)])
+        for project in (43, 44):
+            respond("issues", [{**issue, "project_id": project}], project=project)
+            respond("merge_requests", [], project=project)
+            respond("members/all", [{**MEMBER, "id": project}], project=project)
         issue["user_notes_count"] = 1
         respond("issues/1/discussions", [discussion(note(1, internal=True))])
         branch(respond)

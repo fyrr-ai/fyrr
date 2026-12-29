@@ -52,11 +52,7 @@ impl<'a> Step<'a> {
             .transpose()
             .map_err(|_| WriterError::CredentialUnavailable)?;
         // Leave a fifth of the worker budget for embeddings and staging.
-        let window = std::env::var("FYRR_WORKER_TIMEOUT_MS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .map(Duration::from_millis)
-            .map(|budget| budget - budget / 5);
+        let window = worker_timeout().map(|budget| budget - budget / 5);
         Ok(Self {
             config,
             started,

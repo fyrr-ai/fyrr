@@ -21,7 +21,7 @@ pub(super) struct ErrMap<E> {
 }
 
 impl<E: Copy> ErrMap<E> {
-    fn of(&self, failure: Failure) -> E {
+    pub(super) fn of(&self, failure: Failure) -> E {
         match failure {
             Failure::Provider(code, reason) => (self.provider)(code, reason),
             Failure::Tuple => self.tuple,
@@ -124,6 +124,7 @@ pub(super) async fn drive_provider<E: Copy>(
         drop(rows);
         on_batch(batch, &mut checker.stats).await?;
     }
+    checker.stats.unread_parts = run.unread_parts;
     if request.kind == SyncKind::Content {
         checker.stats.without_text = run.without_text;
         checker.stats.too_large = run.too_large;

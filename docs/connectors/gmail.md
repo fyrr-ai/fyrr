@@ -113,6 +113,10 @@ place. An unreadable mailbox keeps its documents without grants until a
 successful permissions sync and commit.
 
 Allow up to 1,000 group entries and 100,000 message IDs across the team.
+If a single mailbox exceeds 100,000 IDs, [`unread_parts`](../cli.md#sync-sources)
+counts it under `document_limit`. Its documents stay without grants. Other
+mailboxes continue. Reduce `since_days` and sync again. If the combined
+list of readable mailboxes exceeds the limit, split the group.
 Each sync has 10,000 API requests including retries, apart from OAuth.
 Repeat content sync and commit to resume. After an interrupted `--full`,
 a normal sync resumes each unfinished mailbox after its last successful

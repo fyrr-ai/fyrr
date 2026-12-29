@@ -286,6 +286,10 @@ class Snapshot(Connector[SettingsT, ScopeT]):
         document. An unmounted disk and a mistyped prefix list nothing at all."""
         self._entries = (self._entries or 0) + entries
 
+    def _unread_reason(self, root: str) -> str | None:
+        """The failure of the part that owns this root, if any."""
+        return None
+
     def _of_files(self, root: str) -> bool:
         """Whether `root` comes from the folder or prefix that `_listed` counts."""
         return True
@@ -366,6 +370,8 @@ class Snapshot(Connector[SettingsT, ScopeT]):
         else:
             walked: dict[str, str] = {}
             roots = self._roots(walked) | self._roots(walked)
+        if self._unread_parts:
+            roots.update(root for root in revisions() if self._unread_reason(root))
         # Count each blank once, unless either walk kept its ID. Never add
         # it to the reconciliation rows: that would preserve the old text.
         self._listing_blanks.difference_update(roots)
@@ -506,6 +512,10 @@ class Snapshot(Connector[SettingsT, ScopeT]):
         lookup = self.context.lookup_revisions
         if lookup is None:
             raise ValueError("revision_view_unavailable")
+        if self._unread_parts:
+            missing = {root for root in missing if not self._unread_reason(root)}
+            if not missing:
+                return
         gone = sorted(missing)
         # A pending delete has no live revision.
         live = lookup(gone)
@@ -682,6 +692,16 @@ class SyncedSnapshot(Snapshot[SettingsT, ScopeT]):
         not be equal: on a busy source some document changes between them every time."""
         self._known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
         first, second = self._checked_access(), self._checked_access()
+        if self._unread_parts:
+            # One failed pass rules out new grants, even for a document seen
+            # before the failure. Silence keeps a published grant. An empty
+            # grant revokes it on a definite refusal.
+            for root in self._known.keys() | first.keys() | second.keys():
+                if reason := self._unread_reason(root):
+                    first.pop(root, None)
+                    second.pop(root, None)
+                    if reason == "transient_failure":
+                        self._known.pop(root, None)
         readers = _readers(first)
         # A failed read hides everything from a reader. One alone must not revoke it all.
         if readers != _readers(second):
@@ -729,6 +749,9 @@ class SyncedSnapshot(Snapshot[SettingsT, ScopeT]):
         if self.context.permissions == "fixed":
             return
         readers, _ = self._confirmed_access()
+        # A partial identity snapshot would remove previously published users.
+        if "transient_failure" in self._unread_parts.values():
+            return
         ids = sorted(token[4:] for token in readers)
         snapshot = uuid4().hex
         yield from self.split_batches(

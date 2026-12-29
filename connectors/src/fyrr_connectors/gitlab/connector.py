@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from urllib.parse import parse_qs, urlsplit
@@ -54,6 +55,27 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
     skipped_projects = 0
+
+    def _unread_reason(self, root: str) -> str | None:
+        return (
+            self._unread_parts.get(root.split(":", 3)[2])
+            if root.startswith("gitlab:project:")
+            else None
+        )
+
+    @contextmanager
+    def _part(self, project: int) -> Iterator[None]:
+        try:
+            yield
+        except ValueError as error:
+            status = getattr(error, "status", None)
+            if self.context.scope.group_id is None or status not in (403, 404, 500):
+                raise
+            key = str(project)
+            if status == 500:
+                self._unread_parts.setdefault(key, "transient_failure")
+            else:
+                self._unread_parts[key] = "forbidden" if status == 403 else "not_found"
 
     def _client(self):
         settings = self.context.settings
@@ -111,7 +133,9 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
             for root, revision in self._access_revisions().items():
                 project = int(root.split(":", 3)[2])
                 if project not in by_project:
-                    by_project[project] = self._readers(client, project)
+                    by_project[project] = ()
+                    with self._part(project):
+                        by_project[project] = self._readers(client, project)
                 if readers := by_project[project]:
                     grants[root] = Grant(revision, readers)
             return grants
@@ -155,7 +179,12 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
                 and info.get("empty_repo") is not True
             )
             if need_access or (need_branch and not (sync and _excluded(info))):
-                info = _project(client, project)
+                details = None
+                with self._part(project):
+                    details = _project(client, project)
+                if details is None:
+                    continue
+                info = details
             if sync and not _syncable(info):
                 self.skipped_projects += 1
                 continue
@@ -180,33 +209,39 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
                     path := field_name(info, "path_with_namespace")
                 ):
                     labels += attributes(project_name=path)
-                for feed in feeds:
-                    path = f"/api/v4/projects/{project}/{feed}"
-                    params = {"scope": "all", "order_by": "created_at", "sort": "asc"}
-                    if feed == "issues":
-                        params["confidential"] = "false"
-                    for item in self._items(client, path, **params):
-                        if doc := self._document(client, item, feed, project, name, labels):
-                            yield doc
-                if (scope.prose or scope.code) and (
-                    self.context.permissions == "fixed" or _syncable(info)
-                ):
-                    yield from files(client, info, name, scope, self._items, labels)
+                with self._part(project):
+                    for feed in feeds:
+                        path = f"/api/v4/projects/{project}/{feed}"
+                        params = {"scope": "all", "order_by": "created_at", "sort": "asc"}
+                        if feed == "issues":
+                            params["confidential"] = "false"
+                        for item in self._items(client, path, **params):
+                            if doc := self._document(client, item, feed, project, name, labels):
+                                yield doc
+                    if (scope.prose or scope.code) and (
+                        self.context.permissions == "fixed" or _syncable(info)
+                    ):
+                        yield from files(client, info, name, scope, self._items, labels)
 
     def _upserts(self, known: dict[str, str], seen: set[str]) -> Iterator[Upsert]:
         self._blank: set[str] = set()
         for doc in self._scan(seen):
+            if self._unread_reason(doc.root_id):
+                continue
             change = self._document_change(doc)
-            if known.get(doc.root_id) == change.source_revision:
+            # Comments are read while rendering, after the feed yielded this document.
+            if self._unread_reason(doc.root_id) or known.get(doc.root_id) == change.source_revision:
                 continue
             if isinstance(doc, File):
-                rendered = doc.materialize(change, self.context.limits.document_max_bytes)
-                if rendered is None:
-                    if doc.root_id in known:
-                        self._blank.add(doc.root_id)
-                    continue
-                change = rendered
-            yield change
+                with self._part(int(doc.root_id.split(":", 3)[2])):
+                    rendered = doc.materialize(change, self.context.limits.document_max_bytes)
+                    if rendered is None:
+                        if doc.root_id in known:
+                            self._blank.add(doc.root_id)
+                    else:
+                        yield rendered
+            else:
+                yield change
 
     def _deletes(self, known: dict[str, str], seen: set[str]) -> Iterator[Delete]:
         # A verified blank blob is a replacement, not a missing path. Wait for a complete scan.
@@ -338,6 +373,10 @@ class GitLab(SyncedSnapshot[Settings, Scope]):
         )
 
     def _comments(self, client, item: dict, feed: str) -> Iterator[str]:
+        with self._part(item["project_id"]):
+            yield from self._discussion_text(client, item, feed)
+
+    def _discussion_text(self, client, item: dict, feed: str) -> Iterator[str]:
         # Only an explicit zero rules out comments. Edits need not change the
         # count or the parent's updated_at. /notes alone misses thread replies.
         count = item.get("user_notes_count")

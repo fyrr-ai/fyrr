@@ -1,0 +1,47 @@
+# A healthy group resumes with the same provider requests and fewer reads.
+[fixture]
+documents = 0
+publish = false
+env = { FYRR_TEST_GITLAB = "test-token" }
+
+[fixture.fake]
+script = "test_gitlab.py"
+request_log = true
+source = """
+[[sources]]
+id = "gitlab"
+type = "gitlab"
+permissions = "sync"
+intervals = { permissions = "15m", members = "15m" }
+[sources.settings]
+token = { env = "FYRR_TEST_GITLAB" }
+api_endpoint = "{endpoint}"
+[sources.scope]
+group_id = 9
+"""
+
+[[step]]
+name = "index three projects on main"
+connector = "base"
+run = ["writer", "sync", "gitlab", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "publish the group"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "resume the group"
+run = ["writer", "sync", "gitlab", "--kind", "content", "--kind", "permissions", "--kind", "members", "--kind", "reconcile"]
+want = 0
+
+[[expect]]
+match = '^resume the group \| (request GET ok dataset\.lance/(_indices/\{uuid\}/page_(data|lookup)\.lance: 1 -> 0|data/\{hex\}\.lance: 18 -> 15)|requests by kind GET dataset\.lance: 34 -> 29)$'
+why = "Compare permissions with the rows already read for their revisions."
+
+[[expect]]
+match = '^resume the group \| (request GET ok|requests by kind GET) head\.json: 20 -> 19$'
+why = "GitLab groups grant access by document and need no container lookup."

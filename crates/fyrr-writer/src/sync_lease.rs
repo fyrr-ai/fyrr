@@ -519,6 +519,7 @@ pub fn initial_cursor(config: &Config, source: &str, kind: SyncKind) -> CursorSt
         without_text: None,
         too_large: None,
         unsupported_type: None,
+        unread_parts: Default::default(),
         completed_generation: 0,
     }
 }

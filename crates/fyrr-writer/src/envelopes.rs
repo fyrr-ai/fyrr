@@ -60,6 +60,9 @@ async fn source_reads(
                     "last_read_at": state.as_ref().map(|s| s.updated_at),
                     "age_ms": state.as_ref().map(|s| (now - s.updated_at).num_milliseconds().max(0)),
                 });
+                if let Some(cursor) = &state && !cursor.unread_parts.is_empty() {
+                    read["unread_parts"] = serde_json::json!(cursor.unread_parts);
+                }
                 if let Some(skipped) = crate::batch::SkippedProjects::read(
                     &source.provider, kind, state.as_ref().and_then(|s| s.cursor.as_deref()),
                 ) {
@@ -293,6 +296,8 @@ pub(crate) async fn status(config: &Config, sources: bool) -> Result<serde_json:
     let keys: BTreeSet<_> = walked.iter().cloned().chain(taken_chains).collect();
     // An unreadable one that no chain can hold fails `writer status`, as it
     // fails the commit.
+    // Reuse the group cursors already read while confirming the chains.
+    let mut cursors = BTreeMap::new();
     let (mut chains, links) = crate::commit::chains(
         config,
         &taken.chains,
@@ -300,6 +305,20 @@ pub(crate) async fn status(config: &Config, sources: bool) -> Result<serde_json:
         &keys,
         &unreadable,
         &unresolved,
+        |state| {
+            if sources
+                && matches!(state.kind, SyncKind::Content | SyncKind::Reconcile)
+                && config
+                    .sources
+                    .iter()
+                    .any(|s| s.id == state.source_id && crate::batch::group_listing(s))
+            {
+                // Group reports need only the timestamp, chain and counts.
+                let mut summary = state.clone();
+                summary.cursor = None;
+                cursors.insert((state.source_id.clone(), state.kind), summary);
+            }
+        },
     )
     .await?;
     // A source whose chain does not reach what a publication took publishes
@@ -391,7 +410,18 @@ pub(crate) async fn status(config: &Config, sources: bool) -> Result<serde_json:
     let lance_dataset = NamespaceLayout::new(storage, &config.namespace.name).dataset_uri();
     let lance_version = head.content.as_ref().map(|p| p.lance_version);
     let details = if sources {
-        Some(source_status(config, &head, &identity, &taken, &broken_content, history).await?)
+        Some(
+            source_status(
+                config,
+                &head,
+                &identity,
+                &taken,
+                &broken_content,
+                history,
+                cursors,
+            )
+            .await?,
+        )
     } else {
         None
     };
@@ -442,6 +472,7 @@ async fn source_status(
     taken: &crate::commit::Taken,
     broken_content: &BTreeSet<String>,
     mut history: History,
+    mut cursors: BTreeMap<(String, SyncKind), fyrr_core::connector::CursorState>,
 ) -> Result<serde_json::Value> {
     use serde_json::json;
     let mut documents = BTreeMap::<String, u64>::new();
@@ -466,12 +497,18 @@ async fn source_status(
         let id = &source.id;
         let documents = documents.get(id).copied().unwrap_or_default();
         let kind = SyncKind::Content;
+        let mut peek = async |kind| {
+            if let Some(state) = cursors.remove(&(id.clone(), kind)) {
+                return Ok(Some(state));
+            }
+            crate::sync_lease::CursorLease::peek(config, id, kind).await
+        };
         // A valid but stale cursor can predate a published skip. Its timestamp
         // and the chain it confirms cannot describe the last completed read.
         let (cursor, damaged) = if broken_content.contains(id) {
             (None, true)
         } else {
-            match crate::sync_lease::CursorLease::peek(config, id, kind).await {
+            match peek(kind).await {
                 Ok(state) => (state, false),
                 Err(WriterError::CursorInvalid) => (None, true),
                 Err(error) => return Err(error),
@@ -510,7 +547,20 @@ async fn source_status(
             "quarantine_history": if incomplete {"incomplete"} else {"complete"},
             "quarantine_entries": (!incomplete || !counts.is_empty()).then_some(counts),
         });
+        // A listing advances independently of the content and authorization reads.
+        if crate::batch::group_listing(source) {
+            match peek(SyncKind::Reconcile).await {
+                Ok(Some(state)) if !state.unread_parts.is_empty() => {
+                    row["reconcile_unread_parts"] = json!(state.unread_parts);
+                }
+                Ok(_) | Err(WriterError::CursorInvalid) => {}
+                Err(error) => return Err(error),
+            }
+        }
         if let Some(cursor) = &cursor {
+            if !cursor.unread_parts.is_empty() {
+                row["unread_parts"] = json!(cursor.unread_parts);
+            }
             for (reason, count) in [
                 ("without_text", cursor.without_text),
                 ("too_large", cursor.too_large),
@@ -1132,6 +1182,7 @@ async fn cleanup_held_with_limit(
                 &keys,
                 &BTreeSet::new(),
                 &listed,
+                |_| {},
             )
             .await?;
             let facts = crate::commit::Facts {

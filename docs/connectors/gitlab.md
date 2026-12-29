@@ -65,6 +65,44 @@ Filter on `project` with the full path, for example `group/subgroup/repo`. When 
 moves out or is deleted, fyrr removes its documents after two complete scans miss it and
 the writer commits the change. A failed or incomplete list cannot remove documents.
 
+Two complete, successful empty project lists confirm that all projects are gone.
+
+If one project returns `403`, `404` or `500`, its documents stay in the index.
+Other projects still sync if the run stays within its time and request limits.
+With `sync`, a permissions read revokes access to that project's documents
+on `403` or `404`. After a `500`, existing readers keep
+access only to the same published revision, unless a removal is pending. New readers wait
+for a successful permissions read. If one reader replaces another, neither
+may have access until then. Changed documents stay hidden until GitLab
+confirms their readers. A member sync that encounters a `500` keeps the last
+complete account list.
+
+If you run another group permissions sync before committing, the writer
+keeps pending removals ready to commit. New readers wait until the new
+read confirms their access, even if a commit runs during that read.
+
+After a successful permissions sync, the next commit applies the removals
+the writer found.
+
+One `--timeout` covers both the wait for a commit or maintenance job and
+the GitLab permissions read. If the wait leaves too little time to finish,
+the sync can time out while waiting or during the read. A removal in GitLab
+may then take effect later if the writer hasn't read it yet.
+After a timeout, wait for the other job to finish and any remaining lease to expire.
+Then retry the failed permissions sync and commit the result.
+
+To change from `fixed` to `sync`, [purge the source and add it under a new
+ID](../blocked-sources.md). Changing modes in place can change every revision
+even if the text stays the same. The published fixed list applies until the
+writer commits a complete permissions read that ends the list. If another
+permissions read fails before that commit, the entire group can stay hidden
+until the next successful permissions read and commit.
+
+A [restored copy](../backup.md#backup-and-copy) waits for a complete listing
+and a complete permissions read. If you configured a members interval, it
+also waits for a complete account list. Check
+[`unread_parts`](../cli.md#sync-sources), restore access or retry, then sync and commit.
+
 ## Repository files (needs v0.3.0)
 
 To find deployment instructions and other project documentation, add `prose = true`

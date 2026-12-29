@@ -236,7 +236,7 @@ impl From<WireError> for Failure {
 }
 
 /// Keep only a listed connector code and, for JSON Lines, a bounded line number.
-fn provider_failure(code: Option<String>, cause: ProviderReason) -> Failure {
+pub(super) fn provider_failure(code: Option<String>, cause: ProviderReason) -> Failure {
     if let Some(line @ 1..=100_001) = code
         .as_deref()
         .and_then(|code| code.strip_prefix("jsonl_invalid_line_"))
@@ -357,6 +357,8 @@ enum Message {
         without_text: Option<u64>,
         too_large: Option<u64>,
         unsupported_type: Option<u64>,
+        #[serde(default)]
+        unread_parts: fyrr_core::connector::UnreadParts,
     },
     Failed {
         /// [`provider_failure`] checks the code and any line number.
@@ -516,8 +518,8 @@ impl Host {
     async fn handshake(&mut self) -> Result<(), StartError> {
         match self.read_message().await {
             Ok(Message::Ready {
-                // Protocols 4 and 5 add optional counts to the final message.
-                protocol: 3 | 4 | PROTOCOL_VERSION,
+                // Protocols 4 through 6 add optional counts to the final message.
+                protocol: 3 | 4 | 5 | PROTOCOL_VERSION,
                 ..
             }) => {
                 self.supports_check = true;
@@ -651,6 +653,7 @@ impl Host {
                 without_text: None,
                 too_large: None,
                 unsupported_type: None,
+                unread_parts: Default::default(),
             }),
             Message::Failed { code, cause } => Err(provider_failure(code, cause)),
             _ => Err(self.out_of_step()),
@@ -771,6 +774,7 @@ pub(super) struct Run<'h> {
     pub(super) without_text: Option<u64>,
     pub(super) too_large: Option<u64>,
     pub(super) unsupported_type: Option<u64>,
+    pub(super) unread_parts: fyrr_core::connector::UnreadParts,
 }
 
 impl Run<'_> {
@@ -839,7 +843,9 @@ impl Run<'_> {
                     without_text,
                     too_large,
                     unsupported_type,
+                    unread_parts,
                 } => {
+                    self.unread_parts = unread_parts;
                     self.without_text = without_text.filter(|n| *n > 0);
                     self.too_large = too_large.filter(|n| *n > 0);
                     self.unsupported_type = unsupported_type.filter(|n| *n > 0);

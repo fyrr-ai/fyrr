@@ -60,6 +60,12 @@ class AttachmentSnapshot(DelegatedSnapshot[SettingsT, ScopeT]):
     _misses: dict[str, set[str | None]] | None = None
     _first_grants: dict[str, Grant] | None = None
 
+    def _unread_mailbox(self, uid: str, error: Exception) -> None:
+        if str(error) == "document_limit":
+            self._unread_parts[uid] = "document_limit"
+        else:
+            self._unread_parts.setdefault(uid, "unreadable")
+
     def _delegate(self, profile: Principal) -> Self:
         delegate = super()._delegate(profile)
         delegate._as_reader = self._reader(profile)

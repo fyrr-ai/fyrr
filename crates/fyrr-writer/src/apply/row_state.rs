@@ -75,10 +75,18 @@ impl PermissionState {
         self.revision.as_deref()?.strip_prefix("fyrr:proof:v1:")
     }
 
-    pub(super) fn proves(&self, revision: Option<&str>) -> bool {
-        self.proof()
-            .and_then(|proof| proof.rsplit_once(':'))
-            .is_some_and(|(bound, _)| Some(bound) == revision)
+    pub(crate) fn proof_revision(value: &str) -> Option<&str> {
+        value
+            .strip_prefix("fyrr:proof:v1:")?
+            .rsplit_once(':')
+            .map(|(bound, _)| bound)
+    }
+
+    pub(crate) fn proves(&self, revision: Option<&str>) -> bool {
+        self.revision
+            .as_deref()
+            .and_then(Self::proof_revision)
+            .is_some_and(|bound| Some(bound) == revision)
     }
 
     pub(super) fn readers_for(&self, revision: Option<&str>) -> &[String] {
@@ -569,10 +577,9 @@ mod tests {
     }
 
     /// Every function outside tests that hashes a reader token, and how many
-    /// times. A new one must be reviewed against the recovery gate: the
-    /// closed identity drops an operator's reader by the prefixes of
-    /// [`a_sync_source_scopes_its_row_tokens_by_its_id`], so a sync row token
-    /// of any other form would be readable through it. Then add it here.
+    /// times. Review new sites against the recovery gate before adding them.
+    /// The closed identity keeps literal operator tokens. The reader withholds
+    /// a copied sync source until both permissions and reconciliation clear.
     #[test]
     fn reader_tokens_are_hashed_only_where_reviewed() {
         let allowed: BTreeMap<(&str, &str), usize> = [
@@ -581,6 +588,9 @@ mod tests {
             (("fyrr-writer/src/apply/row_state.rs", "container"), 1),
             // A fixed source's configured readers.
             (("fyrr-writer/src/commit.rs", "fixed_grants"), 1),
+            // During a switch from fixed to sync, keep only shared literals
+            // for the same revision. Scoped grants could admit linked users.
+            (("fyrr-writer/src/python/prepared.rs", "fixed_tokens"), 1),
             // The stdio subject's readers.
             (
                 ("fyrr-writer/src/commit/namespace.rs", "configured_identity"),

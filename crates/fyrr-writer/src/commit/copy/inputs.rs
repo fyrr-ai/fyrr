@@ -644,6 +644,7 @@ mod tests {
             without_text: None,
             too_large: None,
             unsupported_type: None,
+            unread_parts: Default::default(),
             completed_generation: 0,
         };
         (format!("cursors/{source}-{}.json", kind.as_str()), state)

@@ -1,9 +1,12 @@
 //! Pending envelope discovery and preparation gates.
 use super::*;
+use crate::prepare::{HeldPermissions, PermissionCheck};
 use crate::sync::interval;
 use futures::TryStreamExt;
+use fyrr_core::connector::DocumentPermission;
 use fyrr_core::envelope::{RejectionMarker, chain_position};
 use fyrr_core::limits::{MAX_PENDING_CONTENT_BYTES, MAX_PENDING_CONTENT_ENVELOPES};
+use std::collections::BTreeSet;
 
 #[derive(Default)]
 pub(crate) struct CommandCache {
@@ -204,6 +207,7 @@ enum Body {
 }
 
 pub(super) struct Pending {
+    published: Arc<crate::commit::Taken>,
     /// The same content cursor that confirmed the pending revision chain.
     pub(super) content_cursor: Option<String>,
     /// Whether an envelope of the source, of any kind but members, which change
@@ -225,7 +229,377 @@ pub(super) struct Pending {
     rewind: Option<(String, u32)>,
 }
 
+impl Pending {
+    pub(super) fn replacing(&self, source: &str) -> bool {
+        self.confirmed_waits
+            && self
+                .published
+                .rewind(source, SyncKind::Permissions)
+                .is_some()
+    }
+
+    async fn permission(
+        &self,
+        config: &fyrr_core::config::Config,
+        id: &str,
+    ) -> Result<PreparedEnvelope> {
+        let (_, root) = fyrr_storage::namespace_store(config)?;
+        let path = root.clone().join("envelopes").join(format!("{id}.json"));
+        match self
+            .bodies
+            .get::<Kept>(crate::scratch::index::Evidence::Preparation, path.as_ref())?
+        {
+            Some((_, held)) => Ok(held.value),
+            None if let Some(part) = self
+                .bodies
+                .get(crate::scratch::index::Evidence::UnconfirmedPermission, id)? =>
+            {
+                Ok(part)
+            }
+            None if let Some(stamp) = self.bodies.get::<String>(
+                crate::scratch::index::Evidence::PermissionStamp,
+                path.as_ref(),
+            )? =>
+            {
+                let held = fyrr_storage::Held::<PreparedEnvelope>::read(self.store.as_ref(), &path)
+                    .await?;
+                if held.value.namespace != config.namespace.name || held.value.envelope_id != id {
+                    return Err(WriterError::PublicationInvalid);
+                }
+                let envelope = held.value.clone();
+                self.bodies.put(
+                    crate::scratch::index::Evidence::Preparation,
+                    path.as_ref(),
+                    &(stamp, held),
+                )?;
+                Ok(envelope)
+            }
+            None => crate::io::stored_link(self.store.as_ref(), &root, id)
+                .await?
+                .ok_or(WriterError::PublicationInvalid),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Decisions {
+    next: Option<String>,
+    stop: Option<String>,
+    documents: Vec<DocumentPermission>,
+    named: BTreeSet<String>,
+}
+
+impl Decisions {
+    async fn next_document(
+        &mut self,
+        prep: &Preparation<'_>,
+        pending: &Pending,
+        sequence: &mut u64,
+    ) -> Result<Option<DocumentPermission>> {
+        loop {
+            if let Some(document) = self.documents.pop() {
+                return Ok(Some(document));
+            }
+            let Some(id) = self
+                .next
+                .take()
+                .filter(|id| Some(id) != self.stop.as_ref() && !pending.published.contains(id))
+            else {
+                return Ok(None);
+            };
+            let envelope = pending.permission(prep.config, &id).await?;
+            let EnvelopePayload::Permissions(payload) = envelope.payload else {
+                return Err(WriterError::PublicationInvalid);
+            };
+            if envelope.source_id != prep.source.id
+                || envelope.envelope_id != id
+                || envelope.sequence > *sequence
+            {
+                return Err(WriterError::PublicationInvalid);
+            }
+            *sequence = envelope
+                .sequence
+                .checked_sub(1)
+                .ok_or(WriterError::PublicationInvalid)?;
+            self.next = envelope.previous;
+            self.documents = payload.documents;
+        }
+    }
+}
+
 impl Preparation<'_> {
+    /// Before contacting the group, withhold pending additions in one cursor
+    /// write. A closed copy still needs a fresh read. Otherwise keep the
+    /// removals at the original position relative to content.
+    pub(super) async fn begin_permission_read(
+        &self,
+        head: &ServingHead,
+        state: &mut CursorState,
+        context: ReadContext<'_>,
+        dataset: Option<&lance::Dataset>,
+    ) -> Result<bool> {
+        let pending = context.pending;
+        let sequence = state.sequence;
+        let can_reuse = context.verified.is_some()
+            && (!context.whole_permissions() || state.updated_at == chrono::DateTime::UNIX_EPOCH);
+        let last = state.last.take().ok_or(WriterError::PublicationInvalid)?;
+        state.last = pending
+            .published
+            .watermark(&self.source.id, self.kind)
+            .cloned();
+        state.updated_at = chrono::DateTime::UNIX_EPOCH;
+        let copy = context.recovering.is_some_and(|r| r.awaited);
+        let mut held = crate::prepare::HeldPermissions::new(crate::batch::Limits::for_source(
+            self.config,
+            self.source,
+        ));
+        let mut base = None;
+        if !copy {
+            let end = pending.permission(self.config, &last.id).await?;
+            if end.kind != SyncKind::Permissions
+                || end.source_id != self.source.id
+                || end.envelope_id != last.id
+            {
+                return Err(WriterError::PublicationInvalid);
+            }
+            if can_reuse {
+                // An unchanged read reuses these sequence numbers for the provider.
+                held.cache = Some(Arc::new(crate::scratch::index::Index::command(
+                    self.config,
+                )?));
+            }
+            base = end.base_head;
+            state.cursor = end.cursor.start;
+            self.retain_pending(
+                ReadContext {
+                    base: &base,
+                    ..context
+                },
+                dataset,
+                Decisions {
+                    next: Some(last.id),
+                    ..Default::default()
+                },
+                PermissionCheck::Restate {
+                    fixed: context.fixed,
+                    verified: context.verified,
+                },
+                &mut held,
+                state,
+            )
+            .await?;
+            // If all waiting readers are verified, keep the confirmed chain.
+            if can_reuse && !held.restricted {
+                *state = self.lease.state().await?;
+                state.sequence = sequence;
+                return Ok(true);
+            }
+            held.put_parts(self.config, &self.source.id, state, self.lease, &base, true)
+                .await?;
+        }
+        // The cursor lease excludes other reads. Serialize just the switch
+        // with commit and retry if it has already published a different view.
+        // A committer can renew its lease throughout a long publication.
+        // Every attempt shares the worker's original time limit.
+        let deadline = context.started + worker_timeout().unwrap_or_else(fyrr_storage::lease_ttl);
+        crate::lease::Held::wait_unscanned(self.config, deadline)
+            .await?
+            .with(|guard| async move {
+                if served_identity(&guard.head().await?) != served_identity(head) {
+                    return Ok(false);
+                }
+                if copy {
+                    self.lease.write(state.clone()).await?;
+                } else {
+                    crate::prepare::permission_end(
+                        self.config,
+                        &self.source.id,
+                        &mut held,
+                        state,
+                        self.lease,
+                        base,
+                        true,
+                    )
+                    .await?;
+                }
+                Ok(true)
+            })
+            .await
+    }
+
+    /// Match each fresh decision against the newest pending one, or the
+    /// published revision if no change to that document is pending.
+    pub(super) fn repeats_pending(
+        context: ReadContext<'_>,
+        named: &BTreeSet<String>,
+        held: &HeldPermissions,
+    ) -> Result<bool> {
+        use crate::scratch::index::Evidence;
+        let index = context.verified.ok_or(WriterError::PublicationInvalid)?;
+        for root in named {
+            let Some(mut fresh) = held.decision(root)? else {
+                return Ok(false);
+            };
+            if let Some(saved) =
+                index.get::<DocumentPermission>(Evidence::VerifiedPermission, root)?
+            {
+                fresh.readers.sort();
+                if fresh != saved {
+                    return Ok(false);
+                }
+            } else if context.pending.content_count > 0
+                || index
+                    .get::<crate::apply::DocumentState>(Evidence::PublishedState, root)?
+                    .and_then(|state| state.permission?.revision)
+                    != Some(fresh.permission_revision)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The provider's unconfirmed parts stay off the confirmed chain.
+    /// Only removals may follow the previous cursor, with no end marker
+    /// that could count as a successful replacement.
+    pub(super) async fn keep_removals(
+        &self,
+        context: ReadContext<'_>,
+        dataset: Option<&lance::Dataset>,
+        state: &mut CursorState,
+        permissions: &mut HeldPermissions,
+    ) -> Result<()> {
+        let mut confirmed = self.lease.state().await?;
+        // A previous incomplete attempt can already have removed readers
+        // without ending the rejected generation. Keep its newest decision.
+        let index = context.verified.ok_or(WriterError::PublicationInvalid)?;
+        if !context.staged && context.pending.confirmed_waits {
+            let mut previous = Decisions {
+                next: confirmed.last.as_ref().map(|l| l.id.clone()),
+                ..Default::default()
+            };
+            let mut sequence = confirmed.sequence;
+            while let Some(mut doc) = previous
+                .next_document(self, context.pending, &mut sequence)
+                .await?
+            {
+                doc.readers.sort();
+                index.put(
+                    crate::scratch::index::Evidence::VerifiedPermission,
+                    &doc.root_id,
+                    &doc,
+                )?;
+            }
+        }
+        let decisions = Decisions {
+            next: state.last.as_ref().map(|l| l.id.clone()),
+            stop: confirmed.last.as_ref().map(|l| l.id.clone()),
+            documents: permissions.take_documents(),
+            ..Default::default()
+        };
+        // Skip the sequence numbers already used for unconfirmed parts.
+        confirmed.sequence = state.sequence;
+        let mut removals =
+            HeldPermissions::new(crate::batch::Limits::for_source(self.config, self.source));
+        self.retain_pending(
+            context,
+            dataset,
+            decisions,
+            PermissionCheck::Remove {
+                complete: context.staged,
+                verified: index,
+                fixed: context.fixed,
+            },
+            &mut removals,
+            &mut confirmed,
+        )
+        .await?;
+        removals
+            .put_parts(
+                self.config,
+                &self.source.id,
+                &mut confirmed,
+                self.lease,
+                context.base,
+                true,
+            )
+            .await?;
+        if confirmed.sequence > state.sequence {
+            self.lease.write(confirmed).await?;
+        }
+        Ok(())
+    }
+
+    /// Follow links newest first. Collect a bounded page across envelope
+    /// boundaries so each dataset scan covers more than one small part.
+    async fn retain_pending(
+        &self,
+        context: ReadContext<'_>,
+        dataset: Option<&lance::Dataset>,
+        mut decisions: Decisions,
+        check: PermissionCheck<'_>,
+        permissions: &mut HeldPermissions,
+        state: &mut CursorState,
+    ) -> Result<()> {
+        let pending = context.pending;
+        let mut sequence = state.sequence;
+        let mut page = Vec::new();
+        let mut bytes = 0;
+        // This is a read page. put_parts still enforces the configured
+        // commit size on each output envelope, even for very small groups.
+        let limit = fyrr_core::limits::MAX_ENVELOPE_BYTES;
+        loop {
+            let document = decisions
+                .next_document(self, pending, &mut sequence)
+                .await?;
+            let size = document.as_ref().map_or(0, crate::prepare::item_bytes);
+            if !page.is_empty()
+                && (document.is_none()
+                    || page.len() >= crate::apply::PAGE_ROOTS
+                    || bytes + size > limit)
+            {
+                permissions
+                    .retain_verified(
+                        &self.source.id,
+                        dataset,
+                        std::mem::take(&mut page),
+                        permissions.largest_header(
+                            self.config,
+                            &self.source.id,
+                            state,
+                            context.base,
+                        )?,
+                        check,
+                        context.literals,
+                    )
+                    .await?;
+                crate::prepare::permission_parts(
+                    self.config,
+                    &self.source.id,
+                    permissions,
+                    state,
+                    self.lease,
+                    context.base,
+                )
+                .await?;
+                bytes = 0;
+            }
+            let Some(mut doc) = document else { break };
+            if decisions.named.insert(doc.root_id.clone()) {
+                bytes += size;
+                page.push(doc);
+            } else if !context.whole_permissions()
+                && let Some(index) = context.verified
+            {
+                // Commit can publish an earlier ordinary read on its own.
+                // Check its additions even when the latest decision is a removal.
+                permissions.restricted |=
+                    !crate::prepare::already_verified(index, &mut doc, context.literals)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn scan(
         &self,
         cache: &mut CommandCache,
@@ -317,6 +691,7 @@ impl Preparation<'_> {
             }
         }
         Ok(Pending {
+            published: published.clone(),
             content_cursor: content.and_then(|state| state.cursor).or(fallback),
             source_pending,
             content_paths,
@@ -359,9 +734,10 @@ impl Preparation<'_> {
         // A run of them is read at once, as the committer reads envelopes,
         // those this command kept from its index; each is then taken in
         // listing order.
+        let group = self.kind == SyncKind::Permissions && gitlab_group(self.source);
         let file_permissions = self.kind == SyncKind::Permissions && self.file_access();
         let pending_by_id = |path: &Path| {
-            file_permissions
+            (file_permissions || group)
                 && crate::commit::envelope_id_of(path)
                     .and_then(chain_position)
                     .is_some_and(|at| {
@@ -384,9 +760,9 @@ impl Preparation<'_> {
                 futures::future::join_all(run.iter().zip(kept).map(|(object, kept)| async move {
                     match kept {
                         Ok(Some(kept)) => Body::Kept(kept),
-                        // File permissions need the content chain and only the
-                        // presence of other pending changes. Keep checking
-                        // stamps for every body already read by this command.
+                        // Group permissions follow confirmed links on demand.
+                        // Superseded parts need no GET. Keep checking the
+                        // stamps of bodies this command already read.
                         Ok(None) if pending_by_id(&object.location) => Body::Pending,
                         Ok(None) => {
                             Body::Read(fyrr_storage::Held::read(store, &object.location).await)
@@ -402,6 +778,13 @@ impl Preparation<'_> {
                     let path = object.location.clone();
                     let (held, put_stamp) = match body {
                         Body::Pending => {
+                            if group && (object.e_tag.is_some() || object.version.is_some()) {
+                                index.replace(
+                                    crate::scratch::index::Evidence::PermissionStamp,
+                                    path.as_ref(),
+                                    &stamp,
+                                )?;
+                            }
                             source_pending = true;
                             continue;
                         }
@@ -583,6 +966,235 @@ impl Preparation<'_> {
 mod tests {
     use super::*;
     use crate::scratch::index::Evidence;
+
+    #[test]
+    fn only_gitlab_groups_need_every_project_for_recovery() {
+        for (provider, key, required) in [
+            ("gitlab", "group_id", true),
+            ("gitlab", "project_id", false),
+            ("outlook", "group_id", false),
+            ("gmail", "group", false),
+        ] {
+            let source = serde_json::from_value(serde_json::json!({
+                "id": "docs", "type": provider, "permissions": "sync", "scope": {(key): 1}
+            }))
+            .unwrap();
+            assert_eq!(gitlab_group(&source), required, "{provider}");
+            assert_eq!(crate::batch::group_listing(&source), key != "project_id");
+        }
+    }
+
+    #[tokio::test]
+    async fn group_permission_rereads_confirm_only_the_required_access() {
+        let (mut config, root) = crate::lease::tests::created("group-reread").await;
+        config.sources.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "own", "type": "gitlab", "permissions": "sync", "scope": {"group_id": 9}
+            }))
+            .unwrap(),
+        );
+        let kind = SyncKind::Permissions;
+        let head = fyrr_storage::optional_head(&config).await.unwrap().unwrap();
+        let credentials = crate::secrets::Credentials::default();
+        for copy in [false, true] {
+            let lease = crate::sync_lease::CursorLease::acquire(&config, "own", kind)
+                .await
+                .unwrap();
+            let prep = Preparation {
+                config: &config,
+                source: &config.sources[0],
+                kind,
+                lease: &lease,
+                credentials: &credentials,
+                revision_orders: false,
+            };
+            let mut cursor = lease.state().await.unwrap();
+            let mut held = crate::prepare::HeldPermissions::new(crate::batch::Limits::for_source(
+                &config,
+                prep.source,
+            ));
+            crate::prepare::permission_end(
+                &config,
+                "own",
+                &mut held,
+                &mut cursor,
+                &lease,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+            let pending = prep
+                .scan(&mut CommandCache::default(), &head)
+                .await
+                .unwrap();
+            let recovery = Recovering {
+                awaited: copy,
+                grants: Default::default(),
+            };
+            let context = ReadContext {
+                staged: !copy,
+                fixed: None,
+                literals: &BTreeMap::new(),
+                verified: None,
+                started: tokio::time::Instant::now(),
+                refresh: false,
+                full: false,
+                base: &None,
+                pending: &pending,
+                permission_stream: true,
+                replaces_rejection: !copy,
+                recovering: Some(&recovery),
+                recovering_listing: false,
+            };
+            let prior = cursor.last.clone();
+            let mut stale = head.clone();
+            stale.recovering = !head.recovering;
+            assert_eq!(
+                prep.begin_permission_read(&stale, &mut cursor.clone(), context, None)
+                    .await,
+                Ok(false)
+            );
+            assert_eq!(lease.state().await.unwrap().last, prior);
+            let holder = crate::lease::Held::acquire_unscanned(&config)
+                .await
+                .unwrap();
+            let (switched, released) = tokio::join!(
+                prep.begin_permission_read(&head, &mut cursor, context, None),
+                async {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    holder.release().await
+                }
+            );
+            released.unwrap();
+            assert!(switched.unwrap());
+            if !copy {
+                let index = crate::scratch::index::Index::command(&config).unwrap();
+                let doc = |root: &str, readers| DocumentPermission {
+                    root_id: root.into(),
+                    readers,
+                    containers: vec![],
+                    permission_revision: "fyrr:proof:v1:r:p".into(),
+                };
+                index
+                    .put(
+                        Evidence::VerifiedPermission,
+                        "one",
+                        &doc("one", vec!["old".into()]),
+                    )
+                    .unwrap();
+                let batch = |readers| ConnectorBatch {
+                    schema_version: fyrr_core::connector::CONNECTOR_CONTRACT_VERSION,
+                    source_id: "own".into(),
+                    kind,
+                    cursor: fyrr_core::connector::CursorStep {
+                        start: None,
+                        end: "next".into(),
+                    },
+                    body: BatchBody::PermissionChanges {
+                        documents: vec![doc("one", vec![]), doc("two", readers)],
+                        container_grants: vec![],
+                    },
+                };
+                held.push(
+                    &config,
+                    "own",
+                    batch(vec!["usr:new".into()]),
+                    &cursor,
+                    &None,
+                )
+                .unwrap();
+                let end = cursor.last.clone();
+                held.put_parts(&config, "own", &mut cursor, &lease, &None, true)
+                    .await
+                    .unwrap();
+                assert_eq!(lease.state().await.unwrap().last, end);
+                prep.keep_removals(
+                    ReadContext {
+                        verified: Some(&index),
+                        ..context
+                    },
+                    None,
+                    &mut cursor,
+                    &mut held,
+                )
+                .await
+                .unwrap();
+                let last = lease.state().await.unwrap().last.unwrap();
+                let part = pending.permission(&config, &last.id).await.unwrap();
+                assert_eq!(part.previous, end.map(|link| link.id));
+                assert!(!crate::apply::complete_read(&part));
+                let EnvelopePayload::Permissions(payload) = part.payload else {
+                    unreachable!()
+                };
+                assert_eq!(payload.documents, vec![doc("one", vec![])]);
+                let end = pending
+                    .permission(&config, &part.previous.unwrap())
+                    .await
+                    .unwrap();
+                assert!(crate::apply::complete_read(&end));
+                assert!(end.previous.is_none());
+
+                // An ordinary read can have two pending decisions for one root.
+                // Keep the removal without letting the earlier grant publish first.
+                cursor = lease.state().await.unwrap();
+                for readers in [vec!["usr:new".into()], vec![]] {
+                    held.push(&config, "own", batch(readers), &cursor, &None)
+                        .unwrap();
+                    crate::prepare::permission_end(
+                        &config,
+                        "own",
+                        &mut held,
+                        &mut cursor,
+                        &lease,
+                        None,
+                        true,
+                    )
+                    .await
+                    .unwrap();
+                }
+                let index = crate::scratch::index::Index::command(&config).unwrap();
+                let ordinary = ReadContext {
+                    replaces_rejection: false,
+                    verified: Some(&index),
+                    ..context
+                };
+                assert!(
+                    prep.begin_permission_read(&head, &mut cursor, ordinary, None)
+                        .await
+                        .unwrap()
+                );
+                let protected = cursor.last.clone().unwrap();
+                let end = pending.permission(&config, &protected.id).await.unwrap();
+                let part = pending
+                    .permission(&config, &end.previous.unwrap())
+                    .await
+                    .unwrap();
+                assert!(part.previous.is_none());
+                let EnvelopePayload::Permissions(payload) = part.payload else {
+                    unreachable!()
+                };
+                assert_eq!(
+                    payload.documents,
+                    vec![doc("one", vec![]), doc("two", vec![])]
+                );
+                assert!(
+                    prep.begin_permission_read(&head, &mut cursor, ordinary, None)
+                        .await
+                        .unwrap()
+                );
+                assert_eq!(lease.state().await.unwrap().last, Some(protected));
+            }
+            lease.release().await.unwrap();
+            let stored = crate::sync_lease::CursorLease::peek(&config, "own", kind)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(stored.last, prior);
+            assert_eq!(stored.last.is_none(), copy);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn file_access_uses_providers_with_download_retries() {

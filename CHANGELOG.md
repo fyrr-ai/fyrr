@@ -82,6 +82,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - The [GitHub connector](docs/connectors/github.md#choose-repositories-needs-v030) can follow names, patterns or a whole installation with exclusions and use each repository’s default branch.
 - Search [GitHub](docs/connectors/github.md#documents) and [GitLab](docs/connectors/gitlab.md#documents) files by path. The first content sync after upgrade downloads and publishes each repository file once more. With GitLab `permissions = "sync"`, sync content before permissions to restore access.
 - [GitLab repository files](docs/connectors/gitlab.md#repository-files-needs-v030) can be searched by heading, with source code available on request.
+- [GitLab groups](docs/connectors/gitlab.md#a-whole-group-needs-v030) keep syncing when one project is unreadable. `writer sync` and `writer status` count unread projects and team mailboxes by reason (needs v0.3.0).
 - The [GitLab connector](docs/connectors/gitlab.md) can follow a group and its subgroups, with separate readers for each project.
 - [Self-managed GitLab](docs/connectors/gitlab.md#match-by-company-e-mail-needs-v030) can link members by confirmed company e-mail when you set `corporate_domains` and use an administrator token (needs v0.3.0).
 - [`fyrr writer connect onedrive`](docs/connectors/onedrive.md#browser-sign-in) signs in through a browser, stores the token encrypted and prints a source for the folder and readers you choose (needs v0.3.0).

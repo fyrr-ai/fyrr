@@ -19,6 +19,11 @@ const MAX_PAGE_COUNT: u32 = 1_073_741_823;
 pub(crate) enum Evidence {
     Preparation,
     PendingRevision,
+    PublishedState,
+    RevisionPage,
+    VerifiedPermission,
+    PermissionStamp,
+    UnconfirmedPermission,
 }
 
 #[derive(Debug)]
@@ -159,12 +164,10 @@ impl Index {
         self.with_db(|db| get_from(db, kind, key))
     }
 
-    #[cfg(test)]
     pub(crate) fn put(&self, kind: Evidence, key: &str, value: &impl Serialize) -> Result<()> {
         self.batch(|batch| batch.put(kind, key, value))
     }
 
-    #[cfg(test)]
     pub(crate) fn replace(&self, kind: Evidence, key: &str, value: &impl Serialize) -> Result<()> {
         self.batch(|batch| batch.replace(kind, key, value))
     }

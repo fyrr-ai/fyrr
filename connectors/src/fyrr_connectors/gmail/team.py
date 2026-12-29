@@ -110,6 +110,7 @@ class Team:
                 except (ValueError, _http.ApiError) as error:
                     if str(error) == "request_limit":
                         raise
+                    self.gmail._unread_mailbox(uid, error)
                     # An unreadable mailbox proves neither a deletion nor a grant.
                     ids = None
                 if ids is not None:
