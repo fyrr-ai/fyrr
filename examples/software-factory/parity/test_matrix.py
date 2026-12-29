@@ -1,4 +1,5 @@
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -7,11 +8,28 @@ import run_matrix as matrix
 
 @pytest.fixture(scope="module")
 def rows():
-    return matrix.run(Path(os.environ["FYRR_BINARY"]))["rows"]
+    binary = Path(os.environ["FYRR_BINARY"])
+    report = matrix.run(binary)
+    assert report["release"] == "open"
+    assert len(report["rows"]) == 3448
+    versions = [run["binary"] for run in report["readers"]]
+    assert versions[0].endswith("(full build)")
+    if len(matrix.readers(binary)) == 2:
+        assert versions[1].endswith("(reader-only build)")
+    for run in report["readers"]:
+        assert run["storage"] and run["http_429"] == run["reader_writes"] == 0
+    return report["rows"]
 
 
 def test_reader(rows):
     for path, _, source, _ in matrix.fixtures(False):
+        assert rows[f"fyrr/{path}/discovery"]["status"] == "passed"
+        for capability, paths in (
+            ("syntax", {"a.rs", "a.py", "a.pyi", "py-script", "a.ts", "a.tsx"}),
+            ("freshness", {"a.rs", "a.py", "a.pyi", "py-script", "a.ts", "a.tsx"}),
+            ("resolved", {"a.rs", "a.py", "a.ts", "a.tsx"}),
+        ):
+            assert (rows[f"fyrr/{path}/{capability}"]["status"] == "passed") == (path in paths)
         if source is not None:
             for arm in ("native", "fyrr"):
                 assert rows[f"{arm}/{path}/text"]["status"] == "passed", path
@@ -22,6 +40,34 @@ def test_reader(rows):
         "native/a.ipynb/reference-site",
     ):
         assert rows[key]["status"] == "passed"
+    expected = [
+        "repos",
+        "repo.remove",
+        "repo.set_access",
+        "scip_status",
+        "access-only",
+        "after-error",
+        "no-help",
+        "feedback",
+        "usefulness",
+        "pruning",
+        "disable",
+        "withdrawal",
+        "expiry",
+        "deletion",
+        "correction",
+        "passive-overlap",
+        "unanswered-question",
+        "combined-answer",
+    ]
+    assert {k for k, r in rows.items() if "/shared/" in k and r["status"] == "passed"} == {
+        "fyrr/shared/" + task for task in expected
+    }
+    assert not any(
+        r["status"] == "passed"
+        for k, r in rows.items()
+        if k.startswith(("Engram/", "Loom/")) or k.split("/")[1] in matrix.CLIENTS
+    )
     assert rows["fyrr/a.ipynb/syntax"]["status"] == "untested"
     assert rows["Engram/Codex/startup"]["status"] == "untested"
     for arm in ("native", "fyrr", "Loom"):
@@ -42,7 +88,26 @@ def test_duplicate_task(tmp_path, monkeypatch):
         matrix.task_rows()
 
 
-def test_release_controls(rows):
+def test_reader_paths(monkeypatch, tmp_path):
+    full = tmp_path / "full/fyrr"
+    sibling = tmp_path / "reader/fyrr"
+    monkeypatch.delenv("FYRR_READER_BIN", raising=False)
+    assert matrix.readers(full) == [full]
+    sibling.parent.mkdir()
+    sibling.symlink_to(os.environ["FYRR_BINARY"])
+    assert matrix.readers(full) == [full, sibling]
+    monkeypatch.setenv("FYRR_READER_BIN", "")
+    assert matrix.readers(full) == [full, sibling]
+    explicit = Path(os.environ["FYRR_BINARY"]).resolve()
+    monkeypatch.setenv("FYRR_READER_BIN", str(explicit))
+    assert matrix.readers(full) == [full, explicit]
+    for path in ("/tmp", str(tmp_path / "missing")):
+        monkeypatch.setenv("FYRR_READER_BIN", path)
+        with pytest.raises(SystemExit, match="FYRR_READER_BIN is not a file"):
+            matrix.readers(full)
+
+
+def test_release_controls(rows, monkeypatch):
     # Isolate each fault against an otherwise perfect inventory, never against existing failures.
     clean = {key: {"status": "passed"} for key in rows}
     assert matrix.release(clean) == "passed"
@@ -58,10 +123,49 @@ def test_release_controls(rows):
         assert changed[key]["status"] == "failed"
         assert rows["native/a.ipynb/text"]["status"] == "passed"
         assert matrix.release(clean | changed) == "blocked"
-    for actual in (None, [], ["b::retry"], ["a::retry", "a::retry"]):
-        result = matrix.check(2238, "Indexer or reference missing", ["a::retry"], actual)
-        assert matrix.release(clean | {"fyrr/a.rs/resolved": result}) == "blocked"
+    data = "// π\r\nfn Needle() {}".encode()
+    name = "fyrr/a.rs/syntax"
+    info: dict = {}
+    matrix.code_extract.extract("a.rs", data, "", info)
+    info["sections"][1]["code_symbol"]["source_span"]["start_byte"] -= 1
+    assert matrix.release(clean | {name: matrix.syntax("a.rs", data, info)}) == "blocked"
+    monkeypatch.delitem(matrix.code_extract._grammars(), "rust")
+    fallback: dict = {}
+    sections = matrix.code_extract.extract("a.rs", data, "", fallback)
+    assert fallback["extraction_status"] == "text_fallback"
+    assert "Needle" in "".join(s.text for s in sections)
+    assert rows["fyrr/a.rs/text"]["status"] == "passed"
+    assert matrix.release(clean | {name: matrix.syntax("a.rs", data, fallback)}) == "blocked"
+
+    load = matrix.graph.load
+
+    def damaged(stamp, sources, parse, *, artifact):
+        index = load(stamp, sources, parse, artifact=artifact)
+        if stamp.revision == "a":
+            if fault == "indexer":
+                index.documents.clear()
+            else:
+                _, occurrences = index.documents["src/lib.rs"]
+                use = next(o for o in occurrences if o.span == (125, 130))
+                occurrences.remove(use)
+                if fault == "decoy":
+                    occurrences.append(
+                        replace(use, symbol=use.symbol.replace("a/retry", "b/retry"))
+                    )
+        return index
+
+    monkeypatch.setattr(matrix.graph, "load", damaged)
+    for fault in ("indexer", "missing", "decoy"):
+        changed = matrix.task_rows()
+        matrix.references(changed, {k: {} for k in matrix.CALLS}, lambda source: source)
+        key = "fyrr/a.rs/resolved"
+        assert changed[key]["status"] == "failed"
+        assert matrix.release(clean | {key: changed[key]}) == "blocked"
+        assert (changed["fyrr/a.rs/call"]["status"] == "failed") == (fault == "indexer")
+        if fault == "decoy":
+            assert changed[key]["metrics"]["incorrect_exact_edges"] == 1
     denied = matrix.check(2223, "Access denied", [1], [1], available=False)
+    assert denied["status"] == "unavailable"
     assert matrix.release(clean | {"Engram/Codex/startup": denied}) == "open"
     for query in ({"hits": [1]}, {"hits": [], "metadata": {"title": "ForbiddenTitle"}}):
         leak = matrix.denied(query, {"documents": []})

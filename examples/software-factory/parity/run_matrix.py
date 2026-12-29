@@ -5,18 +5,45 @@ import ast
 import csv
 import hashlib
 import json
-import runpy
+import os
+import site
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
 import urllib.request
+from collections import Counter
+from copy import deepcopy
+from dataclasses import replace
+from importlib import import_module
 from pathlib import Path
-
-from fyrr_connectors.github.tree import eligible
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
-RETRIEVAL = runpy.run_path(str(HERE.parents[2] / "scripts/eval-retrieval"))
+FACTORY = HERE.parent
+# The two locked projects use the same Python but install different extras.
+sys.path[:0] = [str(FACTORY), str(FACTORY / "load")]
+for project in ("connectors", "clients/python"):
+    venv = HERE.parents[2] / project / ".venv"
+    site.addsitedir(sysconfig.get_path("purelib", vars={"base": str(venv)}))
+
+code_extract = import_module("fyrr_connectors.github.code_extract")
+eligible = import_module("fyrr_connectors.github.tree").eligible
+
+protocol = import_module("eval.replay")
+RETRIEVAL = protocol.fixture
+publication = import_module("code_publication")
+lookup = import_module("code_symbols.lookup")
+graph = import_module("code_scip.graph")
+refs = import_module("refs.factory_refs")
+context = import_module("task_context")
+memory = import_module("memory_admin")
+quality = import_module("recall_quality")
+recall = import_module("error_recall")
+events = import_module("recovery.check_event")
+httpx = import_module("httpx")
+Client = import_module("fyrr_client").Client
 CLIENTS = ("Claude Code", "Codex", "Gemini CLI")
 NOTEBOOK = "a.ipynb"
 
@@ -140,60 +167,642 @@ def denied(query, fetch):
     return check(2228, "Denied content or metadata", [True], [not leaked])
 
 
-def run(binary, download=False):
-    started = time.monotonic()
-    rows = task_rows()
-    files, docs, queries = {}, {}, {}
-    for path, row, text, query in fixtures(download):
-        rows.update(language_rows(path, row))
-        selected = eligible(path, prose=True, code=True)
-        files[path] = dict(
-            language=row["language"],
-            compiler=row["compiler"],
-            eligible=1,
-            selected=int(selected),
-            skipped=None if selected else "GitHub suffix/name filter",
-            partial=None,
-            failed=None,
-            span_accuracy=None,
-            incorrect_exact_edges=None,
-            freshness=None,
-        )
-        rows[f"fyrr/{path}/discovery"] = check(
-            2235, f"Skip {path}", [path], [path] if selected else []
-        )
-        if text is None:
-            continue
-        queries[path] = query
-        docs[path] = dict(id=path, text=text, section=path, readers=["usr:ann", "usr:ben"])
-    docs["ForbiddenRepo"] = dict(
-        id="ForbiddenRepo",
-        text="Needle ForbiddenContent",
-        section="private",
-        title="ForbiddenTitle",
-        readers=["usr:ann"],
+def task(rows, name, **checks):
+    row = rows["fyrr/shared/" + name]
+    row.update(status="passed" if checks and all(checks.values()) else "failed", metrics=checks)
+
+
+SIGNATURES = {
+    "a.rs": "fn Needle()",
+    "a.py": "def Needle():",
+    "a.pyi": "def Needle() -> int:",
+    "py-script": "def Needle():",
+    "a.ts": "function Needle(): number",
+    "a.tsx": "function Needle()",
+}
+
+
+def syntax(path, data, info):
+    """Match the declaration in the original UTF-8 blob, including its line bounds."""
+    start = data.index(SIGNATURES[path].encode())
+    gold = lookup.location(data, start, len(data))
+    expected = ("Needle", SIGNATURES[path], "function", *gold.values())
+    symbols = [s["code_symbol"] for s in info["sections"] if "code_symbol" in s]
+    found = [
+        (s["qualified_name"], s["signature"], s["kind"], *(s["source_span"][k] for k in gold))
+        for s in symbols
+    ]
+    row = check(
+        2237, "Wrong definition, qualified name, signature or byte range", [expected], found
     )
-    for doc in docs.values():
-        doc["vector"] = RETRIEVAL["axis"](0)
-    setup = time.monotonic()
-    for path, query in queries.items():
-        text = docs[path]["text"]
-        match = subprocess.run(
-            ["rg", "--no-config", "-nF", query],
-            input=text.encode(),
-            capture_output=True,
-            check=False,
+    row["metrics"]["span_accuracy"] = [int([s["source_span"] for s in symbols] == [gold]), 1]
+    if info["extraction_status"] != "parsed":
+        row["status"] = "failed"
+    return row
+
+
+SCIP = FACTORY / "code_scip/fixtures"
+# Independent call token and definition byte spans. None requires uncertain dispatch.
+BINDING = ("generated.ts", (44, 49))
+CALLS = {
+    "a.rs": (
+        "src/lib.rs",
+        {
+            (85, 90): ("src/a.rs", (7, 12)),
+            (101, 106): ("src/b.rs", (7, 12)),
+            (136, 137): None,
+            (148, 151): ("src/a.rs", (25, 28)),
+        },
+    ),
+    "a.py": ("service.py", {(93, 98): ("service.py", (4, 9)), (139, 142): None, (175, 176): None}),
+    "a.ts": (
+        "app.ts",
+        {
+            (250, 255): BINDING,
+            (350, 355): BINDING,
+            (374, 379): None,
+            (392, 397): None,
+            (425, 426): None,
+        },
+    ),
+    "a.tsx": ("form.tsx", {(71, 75): BINDING, (80, 81): None}),
+}
+
+
+# One separately labelled non-call use per companion file (function value or import).
+USES = {
+    "a.rs": ((125, 130), ("src/a.rs", (7, 12))),
+    "a.py": ((158, 163), ("service.py", (4, 9))),
+    "a.ts": ((416, 421), BINDING),
+    "a.tsx": ((9, 13), BINDING),
+}
+
+
+def calls(view, path, gold, reference=None):
+    edges = [
+        (e.use[2], e.target and e.target[1:], e.kind)
+        for e in view.edges
+        if e.use[1] == path
+        and (e.kind != "reference" or e.use[2] in gold or (reference and e.use[2] == reference[0]))
+    ]
+    expected_edges = [
+        (use, t, "confirmed_call" if t else "possible_invocation") for use, t in gold.items()
+    ]
+    if reference:
+        expected_edges.append((*reference, "reference"))
+    row = check(2238, "Missing reference or false exact target", expected_edges, edges)
+    exact = [e for e in edges if e[1]]
+    correct = len(set(exact).intersection(expected_edges))
+    expected = sum(bool(e[1]) for e in expected_edges)
+    row["metrics"].update(
+        source=path,
+        precision=[correct, len(exact)],
+        recall=[correct, expected],
+        incorrect_exact_edges=len(exact) - correct,
+    )
+    return row
+
+
+def references(rows, files, read):
+    parse = import_module("code_scip.syntax").parse
+    matrix = SCIP / "matrix"
+    hashes = json.loads((matrix / "sha256.json").read_bytes())
+    hashes.update(
+        {
+            "a.scip": "345ff40ef9c02aa047f1902a54f8052e9d4dca1e93b925d8a1f77b635939c32e",
+            "b.scip": "7b650cd2cd915a2ee55f7dbca01ff3075ce508699712f37f3a0d779ee39adf43",
+        }
+    )
+    project = ("demo", "main")
+
+    def build(name, suffixes):
+        rust = ".rs" in suffixes
+        artifact = (SCIP if rust else matrix) / f"{name}.scip"
+        source = (
+            {f"src/{p.name}": p.read_bytes() for p in (SCIP / "src").glob("*.rs")}
+            if rust
+            else {p: (matrix / p).read_bytes() for p in hashes if p.endswith(suffixes)}
         )
-        if match.returncode not in (0, 1):
-            match.check_returncode()
-        found = [int(match.stdout.split(b":", 1)[0])] if match.stdout else []
-        expected = next(i for i, line in enumerate(text.splitlines(), 1) if query in line)
-        rows[f"native/{path}/text"] = check(2235, "Wrong first literal line", [expected], found)
-    rows.update(controls(*notebook_control(docs[NOTEBOOK]["text"])))
-    indexed = time.monotonic()
-    with tempfile.TemporaryDirectory() as work:
-        reader, keys = RETRIEVAL["publish"](binary.resolve(), Path(work), docs)
-        with reader as server:
+        if name == "b":
+            source["src/lib.rs"] = source["src/lib.rs"].replace(b"use a", b"use b")
+        stamp = graph.Stamp(name, "debug", "lock")
+        manifest = None
+        if artifact.is_file():
+            raw = artifact.read_bytes()
+            digests = (
+                {p: hashlib.sha256(data).hexdigest() for p, data in source.items()}
+                if rust
+                else hashes
+            )
+            manifest = stamp, digests, hashes[artifact.name], raw
+        index = graph.load(stamp, read(source), parse, artifact=manifest)
+        return graph.View({project: index}, {project: stamp}, lambda *_: True), index
+
+    rust, index = build("a", (".rs",))
+    python, _ = build("py", (".py",))
+    web, _ = build("ts", (".ts", ".tsx", ".js", ".jsx"))
+    for key, current in (("a.rs", rust), ("a.py", python), ("a.ts", web), ("a.tsx", web)):
+        path, gold = CALLS[key]
+        rows[f"fyrr/{key}/call"] = calls(current, path, gold)
+        covered = current.coverage[project, path].semantic_coverage
+        resolved = calls(current, path, gold, USES[key])
+        resolved["metrics"]["coverage"] = covered
+        if covered != (sum(bool(t) for t in gold.values()), len(gold)):
+            resolved["status"] = "failed"
+        rows[f"fyrr/{key}/resolved"] = resolved
+        files[key]["incorrect_exact_edges"] = resolved["metrics"]["incorrect_exact_edges"]
+        files[key]["reference_source"] = path
+
+    path, gold = CALLS["a.rs"]
+    changed, second = build("b", (".rs",))
+    old = graph.View({project: index}, {project: second.stamp}, lambda *_: True)
+    rebound = calls(changed, path, gold | {(85, 90): ("src/b.rs", (7, 12))})
+    task(
+        rows,
+        "scip_status",
+        stale=not old.edges and old.coverage[project, path].compiler == "stale",
+        rebound=rebound["status"] == "passed",
+        partial=changed.coverage[project, path].semantic_coverage == (3, 4),
+    )
+
+
+def revisions(rows, files, docs, work, writer, ann, ben):
+    upstream = publication.Source(work / "upstream")
+    fork = publication.Source(work / "fork")
+    for repo in (upstream, fork):
+        repo.initialize(writer)
+        repo.access(writer, 1, ["usr:ann", "usr:ben"], minimum=1)
+
+    def publish(repo, event, data):
+        blobs = {p: lookup.blob_sha(b) for p, b in data.items()}
+        repo.publish(
+            writer,
+            event,
+            str(event) * 40 if data else None,
+            blobs,
+            {p: publication.File(blobs[p], (b.decode(),)) for p, b in data.items()},
+        )
+        return repo.status()[0]
+
+    def read(repo, user, version, path):
+        try:
+            page = repo.fetch(user, writer, version, path)
+        except publication.Unavailable:
+            return None
+        return [r["text"].encode() for d in page["documents"] for r in d["records"]]
+
+    # Keep the shebang first. A multibyte comment separates byte and character offsets.
+    original = {}
+    for p, sig in SIGNATURES.items():
+        comment = "# π" if sig.startswith("def") else "// π"
+        original[p] = docs[p]["text"].replace(sig, comment + "\r\n" + sig).encode()
+    first = publish(upstream, 1, original)
+    other = publish(fork, 1, {"a.rs": b"fn fork() {}"})
+    for path, data in original.items():
+        info: dict = {}
+        fetched = read(upstream, ben, first, path)
+        code_extract.extract(path, b"".join(fetched or []), "", info)
+        row = rows[f"fyrr/{path}/syntax"]
+        variant = syntax(path, data, info)
+        if fetched != [data] or variant["status"] != "passed":
+            row["status"] = "failed"
+        row["metrics"]["unicode"] = variant["metrics"]
+    before = read(upstream, ben, first, "a.rs")
+    upstream.access(writer, 2, ["usr:ann"], minimum=1)
+    grant = upstream.status()[0]
+    task(
+        rows,
+        "repo.set_access",
+        visible=before == [original["a.rs"]],
+        unchanged=replace(first, grant=2) == grant,
+        denied=read(upstream, ben, grant, "a.rs") is None,
+        old=read(upstream, ben, first, "a.rs") is None,
+        owner=read(upstream, ann, grant, "a.rs") == before,
+    )
+    task(
+        rows,
+        "repos",
+        upstream=before == [original["a.rs"]],
+        fork=read(fork, ben, other, "a.rs") == [b"fn fork() {}"],
+    )
+    moved = {"č/" + p: b.replace(b"Needle", b"Moved") for p, b in original.items()}
+    new = publish(upstream, 2, moved)
+    for p in original:
+        target = "č/" + p
+        result = check(
+            2236,
+            "Serve previous blob after rename",
+            [moved[target]],
+            read(upstream, ann, new, target),
+        )
+        if read(upstream, ann, grant, p) is not None or read(upstream, ann, new, p) != []:
+            result["status"] = "failed"
+        rows[f"fyrr/{p}/freshness"] = result
+        files[p]["freshness"] = result["status"]
+    removed = publish(upstream, 3, {})
+    task(
+        rows,
+        "repo.remove",
+        removed=removed.revision is None,
+        current=read(upstream, ann, removed, "č/a.rs") is None,
+        stale=read(upstream, ann, new, "č/a.rs") is None,
+    )
+
+    def verified(source):
+        version = publish(fork, fork.status()[0].event + 1, source)
+        return {p: read(fork, ben, version, p)[0] for p in source}
+
+    references(rows, files, verified)
+
+
+def pin(client, root):
+    page = client.fetch("task", dict(source_id="_api", root_id=root, consistency="strong"))
+    record = page["documents"][0]["records"][0]
+    loc = refs.Location("task", "_api", root, record["record_id"], record["revision"], 0)
+    return refs.Batch(page["metadata"]["publication_id"], (loc.encode(),), (len(record["text"]),))
+
+
+REV = "a" * 40
+TEAM = ["usr:ann", "usr:ben"]
+
+
+def feedback(rows, work, writer, ann, url, key, notes, root):
+    job = dict(
+        tenant="team",
+        repo="repo",
+        branch="main",
+        revision=REV,
+        task="batch",
+        run="ci",
+        attempt=1,
+        event_seq=1,
+        check_id="batch",
+        evidence_refs=["b" * 32],
+    )
+
+    snapshot = protocol.freeze((protocol.HERE / "snapshot.json").read_bytes())
+    assignment = snapshot["tasks"][0]
+    hidden = json.loads((protocol.HERE / "held_out.json").read_bytes())[0]
+    initial = assignment["choices"][0]
+    capacity = snapshot["ci_capacity"][0]
+
+    def run(attempt, size):
+        return events.run_check(
+            [sys.executable, "-c", f"raise SystemExit({size} > {capacity})"],
+            store=work,
+            principal="ann",
+            job=dict(job, attempt=attempt),
+            retry_seconds=protocol.SECONDS,
+        )
+
+    failed = run(1, initial)
+    trigger = recall.Recall(work, "ann", url, "task")
+
+    def hints(current, category="capacity"):
+        return trigger.lookup(current, category, api_key=key, approved={root: batch})
+
+    batch = pin(ann, root)
+    offered = hints(job)
+    size = int(offered[0]["fix"]) if offered else initial
+    used = size != initial
+    passed = run(2, size) == 0 and all(protocol.grade(assignment, {"batch": size}, hidden))
+    trigger.outcome(changed_action=used, verified_fix=passed)
+    task(
+        rows,
+        "after-error",
+        failure=failed == 1,
+        changed=trigger.counts.hints_changed_action == 1,
+        verified=trigger.counts.verified_fixes == 1,
+        once=not hints(job),
+    )
+    task(
+        rows,
+        "no-help",
+        unrelated=not hints(job, "timeout") and trigger.counts.no_hit == 1,
+        retry=passed and not hints(dict(job, attempt=2)),
+    )
+
+    scope = quality.Scope("team", "repo", frozenset(TEAM))
+    query = quality.Context(scope, "batch", "size", REV, "capacity", "")
+    replay = quality.Replay(scope, ann, "task")
+    advice, rare = [
+        quality.Advice(query, ((k, notes[k]),), 1, n, reviewed=True)
+        for n, k in enumerate((root, "rare"))
+    ]
+
+    def rank(enabled):
+        return replay.rank(query, [advice, rare], "retry", 10, enabled=enabled)
+
+    baseline = rank(False)
+    kind = quality.Kind
+    replay.record([quality.Signal(advice, "run", "offer", kind.OFFERED)], enabled=True)
+    delivered = rank(True).suggestions
+    if passed and used:
+        verdict = f"run independently_confirmed {root}"
+        writer.write("task", {"upserts": [dict(id="verdict", text=verdict, readers=TEAM)]})
+        evidence = replace(advice, evidence=(*advice.evidence, ("verdict", verdict)))
+        confirmation = quality.Signal(evidence, "run", "result", kind.CONFIRMED)
+        replay.record([confirmation, confirmation], enabled=True)
+    ranked = rank(True).suggestions
+    task(
+        rows,
+        "feedback",
+        delivery=delivered[1].tasks == {kind.OFFERED: 1},
+        replay=ranked[0].tasks == {kind.OFFERED: 1, kind.CONFIRMED: 1},
+    )
+    task(
+        rows,
+        "usefulness",
+        verified=passed and used and ranked[0].evidence_ids == (root, "verdict"),
+        promoted=ranked[0] != delivered[0],
+        rollback=rank(False) == baseline,
+    )
+    replay.suppress(root)
+    pruned = rank(True)
+    task(
+        rows,
+        "pruning",
+        rare=pruned.suggestions == baseline.suggestions[:1],
+        suppressed=[d.reason for d in pruned.withheld] == ["suppressed"],
+    )
+    for attempt, name in enumerate(("old", "progress"), 1):
+        event = events.latest(
+            work, principal="ann", tenant="team", task="batch", run="ci", attempt=attempt
+        )
+        notes[name] = f"attempt {attempt}: {event['status']}"
+
+
+def lifecycle(rows, work, writer, ann, ben):
+    now = 100
+    job = memory.Job("team", "repo", "main", REV, "batch", "change", "ann", 200, ("ben",))
+
+    def granted(current, actor, ref):
+        return bool(
+            {"ann": ann, "ben": ben}[actor].fetch(
+                "task", dict(source_id="_api", root_id=ref, consistency="strong")
+            )["documents"]
+        )
+
+    state = memory.TaskMemory(
+        writer,
+        "task-memory-demo",
+        "usr:admin",
+        work / "ledger",
+        lambda j: j == job,
+        granted,
+        lambda: now,
+    )
+    admin = memory.Admin(
+        state, ("team", "repo"), {"owner": "ann", "ops": "operator"}.get, lambda a: a == "ann", {}
+    )
+    admin.setup()
+    activity = import_module("shared_activity").Activity(state, work, job, enabled=True)
+    activity.publish(
+        1, now, role="worker", paths=("code",), blocking_question="Retry?", next_known_step="Check"
+    )
+    other = replace(job, assignment="next", author="ben", task="other")
+    overlap = activity.hint("ben", other, paths=("code",))
+    unrelated = activity.hint("ben", other, paths=("other",))
+    task(
+        rows,
+        "passive-overlap",
+        shared=overlap.get("shared_paths") == ["code"],
+        hidden=unrelated == {"status": "unknown", "advisory_only": True},
+    )
+    task(
+        rows,
+        "unanswered-question",
+        question=overlap.get("blocking_question") == "Retry?",
+        pending=overlap.get("pending_answer"),
+        hidden="Retry?" not in str(unrelated),
+    )
+    active = state._fetch(job.assignment)
+    activity.withdraw()
+
+    def save(key):
+        return admin.run(
+            "owner",
+            job,
+            dict(op="remember", id=key, text="old", reason="retry", evidence_refs=["code"]),
+        )
+
+    admin.control("ops", "pause", "project")
+    paused = save("note")
+    admin.control("ops", "resume", "project")
+    first = save("note")
+    task(rows, "disable", paused=paused == memory.DENIED, resumed=first.get("version") == 1)
+    cursor = admin.runner.save_page(job, "ben", "note")
+    corrected = admin.run(
+        "owner", job, dict(op="correct", id="note", version=1, text="new", reason="check")
+    )
+    task(
+        rows,
+        "correction",
+        corrected=corrected.get("text") == "new"
+        and admin.run("owner", job, dict(op="recall", id="note")) == corrected,
+        stale=bool(cursor) and admin.runner.brief(job, "ben", cursor) == memory.DENIED,
+    )
+    expiring = save("expire")
+    backup = [
+        dict(id=r["id"], version=r["version"], readers=["usr:admin"], text=json.dumps(r))
+        for r in (corrected, expiring, active)
+    ]
+    after = admin.run("owner", job, dict(op="withdraw", id="note", version=2))
+
+    def closed(key):
+        return admin.run("owner", job, dict(op="recall", id=key)) == memory.DENIED
+
+    task(
+        rows,
+        "withdrawal",
+        receipt=after == {"status": "withdrawn", "id": "note"},
+        closed=closed("note"),
+    )
+    now = 201
+    expired = closed("expire")
+    # Restore the retired rows over HTTP, keeping the tombstone ledger outside the backup.
+    admin.runner.begin_restore([])
+    writer.write(state.namespace, {"upserts": backup})
+    restored = all(state._fetch(k) for k in ("note", "expire"))
+    gated = closed("expire") and closed("note")
+    admin.runner.purge_restored()
+    task(
+        rows,
+        "expiry",
+        expired=expired,
+        restored=restored and gated,
+        hidden=closed("expire") and state._fetch("expire") is None,
+    )
+    task(
+        rows, "deletion", restored=restored, hidden=closed("note") and state._fetch("note") is None
+    )
+
+
+def combined(rows, work, writer, ann, ben, url, key):
+    root = recall.scope_id("repo", "batch", "capacity")
+    notes = {
+        "repo": "main",
+        "batch": "check",
+        "code": "# π\nsize = 4",
+        "incident": "timeout",
+        "lesson": "unapproved",
+        "ForbiddenRepo": "ForbiddenContent",
+        "rare": "use streaming",
+        root: json.dumps(dict(revision=REV, fix="4", applies_when="capacity", next_check="batch")),
+    }
+
+    def record(k):
+        return dict(
+            id=k,
+            text=notes[k],
+            project="repo",
+            task_key="batch",
+            active=k in ("code", "incident"),
+            kind=k,
+            rev_group="old" if k == "old" else REV,
+            expires_at=int(time.time()) + 600,
+            topic="",
+            stance="",
+            approved=False,
+            readers=["usr:ann"] if k == "ForbiddenRepo" else TEAM,
+        )
+
+    attributes = dict.fromkeys(("task_key", "kind", "rev_group", "topic", "stance"), "string")
+    attributes.update(expires_at="int", active="bool", approved="bool")
+    writer.write(
+        "task",
+        dict(
+            settings=dict(write_api=dict(open=False), attributes=attributes),
+            upserts=list(map(record, notes)),
+        ),
+    )
+    feedback(rows, work, writer, ann, url, key, notes, root)
+    writer.write("task", {"upserts": [record("old"), record("progress")]})
+    lifecycle(rows, work, writer, ann, ben)
+    scope = refs.Scope("team", "repo", "batch", REV, 0, time.time() + 600)
+    transfer = refs.Handoff(scope, {"task": 2}, assignment=lambda _: scope, live=None)
+    incident = pin(ben, "incident").tokens[0]
+    git = pin(ben, "code").tokens[0]
+    before = transfer.read(ben, evidence_ref=incident)
+    writer.write("task", dict(patches=[dict(id="incident", readers=["usr:ann"])]))
+    task(
+        rows,
+        "access-only",
+        visible=before == ("timeout",),
+        denied=transfer.read(ben, evidence_ref=incident) == (),
+        unchanged=transfer.read(ben, evidence_ref=git) == (notes["code"],),
+    )
+
+    # Exhaust the local source allowance before requesting the combined brief.
+    source = import_module("load.replay").Source()
+    for _ in range(20):
+        source.sync("idle_sync")
+    try:
+        source.sync("cold_import")
+        quota = ()
+    except RuntimeError as error:
+        if str(error) != "REST allowance exhausted":
+            raise
+        quota = None
+    request = context.Request("batch", "repo", "main", REV, stage="manual")
+
+    def answer(client, limit=4096, token=None, hidden=("ForbiddenRepo",)):
+        def select(selection, _):
+            selection.pin(refs.Location.decode(incident))
+
+        groups = context.Scope(
+            frozenset({REV}),
+            {"task": ("code", "progress", "old", "lesson", *hidden), "quota": quota},
+        )
+        runner = context.Run(
+            client,
+            "task",
+            lambda _: groups,
+            lambda c, r, h: h["content"] == notes[h["root_id"]],
+            select=select,
+        )
+        raw = runner.read(request, limit, evidence_ref=token)
+        if len(raw) > limit:
+            raise ValueError("answer exceeds budget")
+        return json.loads(raw)
+
+    initial = answer(ann)
+    writer.write("task", dict(deletes=["incident"]))
+    result = answer(ben)
+    clipped = answer(ben, 128)
+    items = result["items"]
+    task(
+        rows,
+        "combined-answer",
+        before=any(
+            i["evidence_ref"] == incident and i["text"] == "timeout" for i in initial["items"]
+        ),
+        deleted=not answer(ann, token=incident)["items"],
+        partial=result["status"] == "partial" and result["gaps"] == ["quota", "stale"],
+        precision=[i["text"] for i in items] == [notes["code"], "attempt 2: finished"],
+        progress=notes["old"] == "attempt 1: failed" and notes["old"] not in str(result),
+        references=[i["evidence_ref"] for i in items] == [git, pin(ben, "progress").tokens[0]]
+        and all(answer(ben, token=i["evidence_ref"])["items"] == [i] for i in items),
+        budget=clipped.get("more") and clipped["status"] == "partial",
+        denied=result == answer(ben, hidden=())
+        and "Forbidden" not in str(result)
+        and not answer(ben, token=pin(ann, "ForbiddenRepo").tokens[0])["items"],
+    )
+
+
+def readers(binary):
+    sibling = binary.parent.parent / "reader/fyrr"
+    second = RETRIEVAL["reader_override"]() or sibling
+    if not second.is_file():
+        return [binary]
+    if not os.access(second, os.X_OK):
+        raise SystemExit("FYRR_READER_BIN is not executable")
+    return [binary, second]
+
+
+def replay(binary, reader, work, rows, files, docs, queries):
+    accounts = {"admin": ["read", "write", "admin"], "ann": ["read"], "ben": ["read"]}
+    base, env, w, r = RETRIEVAL["configure"](binary, work, accounts=accounts)
+    with (work / "fyrr.toml").open("a") as config:
+        print("[writer.serve]\nmaintenance = false", file=config)
+    log = protocol.Diagnostics(work / "reader.jsonl")
+    keys = {u: env["EVAL_" + u.upper()] for u in RETRIEVAL["READERS"]}
+    url = "http://" + r
+    # Include internal clients opened by error_recall. Evaluation rejects non-200s itself.
+    statuses: Counter[int] = Counter()
+    send = httpx.HTTPTransport.handle_request
+
+    def observe(transport, request):
+        response = send(transport, request)
+        statuses[response.status_code] += 1
+        return response
+
+    started = time.monotonic()
+    with RETRIEVAL["serve"](base, env, "writer", w) as service:
+        response = RETRIEVAL["post"](
+            service,
+            env["EVAL_ADMIN"],
+            "documents",
+            upserts=list(docs.values()),
+            settings=dict(
+                embedding=dict(model="fixture", dimensions=RETRIEVAL["DIM"]),
+                attributes=dict(section="string", title="string"),
+            ),
+        )
+        if response["upserted"] != len(docs):
+            raise RuntimeError("incomplete publication")
+        with (
+            RETRIEVAL["serve"](
+                [reader, *base[1:]],
+                dict(env, FYRR_OBJECT_STORE_DIAGNOSTICS=str(log.path)),
+                "reader",
+                r,
+            ) as server,
+            patch.object(httpx.HTTPTransport, "handle_request", observe),
+            Client(url, "http://" + w, api_key=env["EVAL_ADMIN"], max_retries=0) as writer,
+            Client(url, api_key=keys["ann"], max_retries=0) as ann,
+            Client(url, api_key=keys["ben"], max_retries=0) as ben,
+        ):
             ev = RETRIEVAL["Evaluation"](server, keys, docs)
             ready = time.monotonic()
             for path, query in queries.items():
@@ -224,16 +833,125 @@ def run(binary, download=False):
                 ev.read("ben", "query", query="ForbiddenContent", retrieval="lexical"),
                 ev.read("ben", "fetch", source_id="_api", root_id="ForbiddenRepo"),
             )
+            revisions(rows, files, docs, work, writer, ann, ben)
+            combined(rows, work, writer, ann, ben, url, keys["ann"])
             done = time.monotonic()
+    counts = log.take()
+    writes = sum(n for method, n in counts.items() if method not in ("GET", "HEAD", "LIST"))
+    valid = bool(counts and statuses[200] and not writes and not statuses[429])
+    return dict(
+        binary=subprocess.check_output([reader, "--version"], text=True).strip(),
+        storage=counts,
+        reader_writes=writes,
+        valid=valid,
+        http_429=statuses[429],
+        index=ready - started,
+        read=done - ready,
+    )
+
+
+def run(binary, download=False):
+    binary = binary.resolve()
+    builds = readers(binary)
+    started = time.monotonic()
+    rows = task_rows()
+    files, docs, queries = {}, {}, {}
+    for path, row, text, query in fixtures(download):
+        rows.update(language_rows(path, row))
+        selected = eligible(path, prose=True, code=True, code_paths=("*",))
+        files[path] = dict(
+            language=row["language"],
+            compiler=row["compiler"],
+            eligible=1,
+            selected=int(selected),
+            skipped=int(not selected),
+            skip_reason=None if selected else "GitHub path filter",
+            legacy_selected=int(eligible(path, prose=True, code=True)),
+            partial=None,
+            fallback=None,
+            failed=None,
+            span_accuracy=None,
+            incorrect_exact_edges=None,
+            freshness=None,
+        )
+        rows[f"fyrr/{path}/discovery"] = check(
+            2235, f"Skip {path}", [path], [path] if selected else []
+        )
+        if text is None:
+            continue
+        info: dict = {}
+        sections = code_extract.extract(path, text.encode(), "", info)
+        status = info["extraction_status"]
+        files[path].update(
+            partial=int(status == "partial"),
+            failed=int(
+                status == "text_fallback"
+                and (path in SIGNATURES or info["reason"] != "unsupported_grammar")
+            ),
+            fallback=int(status == "text_fallback"),
+            reason=info.get("reason"),
+            extraction=status,
+        )
+        if "".join(s.text for s in sections) != text:
+            raise ValueError(f"{path}: extraction changed source")
+        if path in SIGNATURES:
+            result = syntax(path, text.encode(), info)
+            rows[f"fyrr/{path}/syntax"] = result
+            files[path]["span_accuracy"] = result["metrics"]["span_accuracy"]
+        queries[path] = query
+        docs[path] = dict(id=path, text=text, section=path, readers=["usr:ann", "usr:ben"])
+    docs["ForbiddenRepo"] = dict(
+        id="ForbiddenRepo",
+        text="Needle ForbiddenContent",
+        section="private",
+        title="ForbiddenTitle",
+        readers=["usr:ann"],
+    )
+    for doc in docs.values():
+        doc["vector"] = RETRIEVAL["axis"](0)
+    setup = time.monotonic()
+    for path, query in queries.items():
+        text = docs[path]["text"]
+        match = subprocess.run(
+            ["rg", "--no-config", "-nF", query],
+            input=text.encode(),
+            capture_output=True,
+            check=False,
+        )
+        if match.returncode not in (0, 1):
+            match.check_returncode()
+        found = [int(match.stdout.split(b":", 1)[0])] if match.stdout else []
+        expected = next(i for i, line in enumerate(text.splitlines(), 1) if query in line)
+        rows[f"native/{path}/text"] = check(2235, "Wrong first literal line", [expected], found)
+    rows.update(controls(*notebook_control(docs[NOTEBOOK]["text"])))
+    indexed = time.monotonic()
+    runs = []
+    baseline = rows
+    # Compare complete reports so a passing second reader cannot mask a first-reader miss.
+    for reader in builds:
+        current = deepcopy(baseline)
+        with tempfile.TemporaryDirectory() as work:
+            runs.append(replay(binary, reader, Path(work), current, files, docs, queries))
+        verdict = release(current)
+        runs[-1]["release"] = verdict if runs[-1]["valid"] else "blocked"
+        if rows is baseline:
+            rows = current
+        else:
+            for key, row in current.items():
+                if row != rows[key]:
+                    rows[key].update(status="failed", reader_only=row)
+
     with binary.open("rb") as file:
         digest = hashlib.file_digest(file, "sha256").hexdigest()
+    verdict = release(rows)
+    if any(f["failed"] for f in files.values()) or not all(r["valid"] for r in runs):
+        verdict = "blocked"
     return dict(
-        release=release(rows),
+        release=verdict,
         files=files,
+        readers=runs,
         rows=rows,
-        seconds=dict(
-            setup=setup - started, native=indexed - setup, index=ready - indexed, read=done - ready
-        ),
+        seconds=dict(setup=setup - started, native=indexed - setup),
         bytes=sum(len(d["text"].encode()) for d in docs.values()),
         ongoing_cost=None,
         python=sys.version.split()[0],

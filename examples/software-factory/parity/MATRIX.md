@@ -1,38 +1,54 @@
 # Context coverage by task
 
-**Release blocked.** On 2026-12-29 the GitHub path filter accepted 31 of 141
-eligible paths. All 141 samples were searchable when supplied directly, including
-the 110 skipped paths. No end-to-end code or memory parity claim follows.
+**Release open.** Both local reader builds agree on all 3,448 rows.
+The explicitly selected GitHub fixture tree admits all 141 paths. With
+no `code_paths`, the legacy filter still admits only 31. Neither result
+measures parser coverage.
+
+| Replay | Passed | Failed | Untested | Unavailable | Exit |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Offline | 459 | 0 | 2,632 | 357 | 2 |
+| With held-out files | 465 | 0 | 2,626 | 357 | 2 |
 
 ## Reproduce from the repository root
 
-Install ripgrep. The commands use the full binary in `target/debug/fyrr`.
-To use another full build, set `FYRR_BINARY` to its absolute path first.
-The runner downloads three public files. Omit `--held-out` for offline replay
-with those text checks left untested.
+Install ripgrep and uv. Supply a full executable in `FYRR_BINARY`. Set
+`FYRR_READER_BIN` to an absolute reader-only executable for the second
+deployment. Empty and unset both look for `../reader/fyrr` relative to the
+full executable's directory. Without either, only the full build runs.
+An explicit missing path or directory stops the run before publication.
+Both locked environments are required. The runner imports the grammars
+from the connector environment and the HTTP client from the client environment.
 
 ```sh
 export FYRR_BINARY="${FYRR_BINARY:-$PWD/target/debug/fyrr}"
+export FYRR_READER_BIN="${FYRR_READER_BIN:-}"
 mkdir -p target
 (cd connectors && uv sync --locked --all-extras)
-connectors/.venv/bin/python examples/software-factory/parity/run_matrix.py --binary "$FYRR_BINARY" --held-out > target/matrix.json
+(cd clients/python && uv sync --locked)
+p=examples/software-factory/parity
+connectors/.venv/bin/python "$p/run_matrix.py" --binary "$FYRR_BINARY" >target/matrix-offline.json
+connectors/.venv/bin/python "$p/run_matrix.py" --binary "$FYRR_BINARY" --held-out >target/matrix-held.json
 (cd connectors && uv run --locked --all-extras pytest ../examples/software-factory/parity)
+(cd clients/python && uv run --locked pytest ../../examples/software-factory/parity)
 ```
 
-Expect exit 1 for a failed row, 2 for open evidence alone, 0 only for all
-passed. Missing rows invalidate the run. Inspect `rows` in the JSON artifact
-by arm/path/capability or arm/client/task. Each entry gives the owner issue
-number, failure example, status and metrics. The frozen run had 317 passed,
-110 failed, 2,664 untested and 357 unavailable rows. A missing grant or
-indexer cannot earn credit. Any disclosure blocks release.
+Run the replay commands separately in a shell that stops on nonzero exit.
+Only `--held-out` needs network access after setup. A failed check or
+disclosure blocks release (exit 1). Open evidence alone returns 2.
+Only all passed returns 0. The inventory digest rejects missing or renamed
+rows. Inspect `rows` for owner, counterexample, status and metrics, `files`
+for coverage, and `readers` for timings and storage operations.
 
 ## Frozen inputs and integrations
 
-- [fyrr full](https://github.com/fyrr-ai/fyrr/tree/00e01e6b9de00d934dc011156ed4538722e33739)
-  reports 0.2.1. Python 3.13.15, ripgrep 16.0.0, single runner, cold disposable
-  namespace, two synthetic keys, no model. The JSON records versions, binary
-  digest, input bytes and elapsed seconds for setup, native lookup, publication
-  including startup, and reads. Ongoing costs remain unknown.
+- [fyrr sources](https://github.com/fyrr-ai/fyrr/tree/6a70255fcf7078afe45302787af06ee5182f135f)
+  on 2026-12-29, full and reader-only 0.2.1, Python 3.13.15, ripgrep 16.0.0.
+  Each disposable local deployment uses a full writer with background
+  maintenance disabled, two synthetic readers and a trusted administrator.
+  Both runs had zero HTTP 429s and zero reader object-store writes. The
+  report includes the full binary digest, text corpus bytes and elapsed
+  seconds. There is no model. Ongoing costs remain unknown.
 - [Loom code index](https://github.com/ClickHouse/loom/blob/8b39da867e4d47e8aa159c38d716a8bdaf17ac18/docs/features/code-index/overview.md),
   [operations](https://github.com/ClickHouse/loom/blob/8b39da867e4d47e8aa159c38d716a8bdaf17ac18/docs/features/code-index/operations.md)
   and [handoffs](https://github.com/ClickHouse/loom/blob/8b39da867e4d47e8aa159c38d716a8bdaf17ac18/docs/features/plans-and-handoffs.md)
@@ -52,25 +68,52 @@ indexer cannot earn credit. Any disclosure blocks release.
 compiler column describes Loom. A dash in edges means text only. Source
 samples test literal visibility. [Held-out inputs](held_out.tsv) pin whole-file
 SHA-256 and one six-line window starting at the labelled declaration per repo.
-Count only these files. Full-tree scale and partial parses remain unknown.
-Discovery calls the GitHub predicate with code and prose enabled. Native
-fixed-string line lookup runs first. Both readers must find the same literal
-in the path filter and fetch the revision-checked excerpt (two hits, 512
-characters, lexical only). One private duplicate tests search and fetch denial.
+Discovery tests only these paths with prose, code and `code_paths = ["*"]`
+in the disposable tree. The JSON also records the legacy selection. Native
+fixed-string line lookup runs first. Both identities must find the literal
+and fetch its revision-checked excerpt (two hits, 512 characters, lexical
+only). A private duplicate tests search and fetch denial including metadata.
 
-For syntax require qualified definition, signature, kind and exact original
-UTF-8 range. The notebook control checks Python AST definition and use spans
-independently of resolution. For each edge require a labelled target and a
-same-name decoy. Reject false exact edges. Change only the import and reject
-stale dependent results. Precision and recall are [correct, returned] and
-[correct, expected]. Unknown counts missing labels. Null and zero denominators
-mean unmeasured. Unsupported text-only structure stays unavailable.
+Of 138 offline texts, seven parse and 131 fall back to text. Adding the
+three windows gives eight parses and two partial files (Click and
+TypeScript). Unsupported grammar fallback has a reason and earns no
+syntax or resolution credit. The three windows have no structural labels.
+Null means unmeasured.
 
-[Tasks](tasks.tsv) splits every capability into a separate check. Reproduce
-the named counterexample and require the opposite observed outcome with
-independent evidence. Client rows run on each client, including both other
-resume destinations. Planning, scheduling and execution are outside scope.
-Revision integrity, removal, feedback and combined answers remain untested.
+- Six paths (`a.rs`, `a.py`, `a.pyi`, `py-script`, `a.ts`, `a.tsx`) also
+  round-trip through [code publication](../code_publication/README.md)
+  with a multibyte comment before the declaration. Both versions must match
+  the qualified name, signature, kind, UTF-8 bytes and lines. Then rename
+  and edit the file. Two repositories share a path. A grant changes
+  without a content change.
+  Removed and obsolete generations must refuse reads. The notebook
+  definition and use spans are native Python AST controls only.
+- [SCIP companions](../code_scip/README.md) supply separately labelled
+  calls and one non-call use each for `a.rs` (`src/lib.rs`), `a.py` (`service.py`),
+  `a.ts` (`app.ts`) and `a.tsx` (`form.tsx`). Confirmed calls over all call
+  sites are 3/4, 1/3, 2/5 and 1/2. Every other invocation must stay
+  uncertain. Check the target file and byte span, same-name decoys, alias
+  and an import-only Rust edit against both builds of the fixture.
+  Precision and recall give correct over returned and expected exact
+  labels respectively. `unknown` counts missing labels. No other dialect
+  inherits a score.
+- [Tasks](tasks.tsv) require the opposite of the named failure. Replay
+  shared overlap and unrelated questions, saved references after incident
+  revocation, paused capture, correction, withdrawal and expiry. Restore
+  retired rows through HTTP and purge them against the surviving ledger.
+  Storage snapshots, external copies and cross-site retention remain open.
+- The [evaluation protocol](../eval/PROTOCOL.md) supplies the frozen batch
+  assignment and independent grader. Check a failed job, changed action,
+  successful retry, unrelated error, duplicate feedback, ranking rollback,
+  suppression and retention of a rare rule. The [combined answer](../task_context/README.md)
+  must preserve exact code and confirmed progress with reopenable references,
+  omit the old attempt, deleted incident, draft and private evidence, report
+  stale and exhausted sources, and signal truncation at 128 bytes.
+  The separate 30-worker quota task remains open.
+
+Loom, Engram, live Claude Code, Codex and Gemini CLI, unsupported grammars
+and the human pilot remain untested or unavailable. No planning, scheduling
+or agent execution is scored.
 
 For paired acceptance keep Git history, CI, exports and native resume. Freeze
 grants, revisions, tools, model and budget per assignment. Rotate arms, split
