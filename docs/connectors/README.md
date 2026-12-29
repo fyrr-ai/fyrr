@@ -113,7 +113,7 @@ supports `fixed`.
 | --- | --- | --- | --- | --- |
 | [Azure Blob Storage](azure-blob.md) | `azure-blob` | Files under one container prefix | Profiles | Simulated |
 | [Box](box.md) | `box` | Files in a folder or tree | Profiles | Daily |
-| [Dropbox](dropbox.md) | `dropbox` | Files in a folder or tree | Profiles | Simulated |
+| [Dropbox](dropbox.md) | `dropbox` | Files in a folder or tree | Profiles | Daily |
 | [Google Cloud Storage](gcs.md) | `gcs` | Files under one bucket prefix | Profiles | Simulated |
 | [Google Drive](google-drive.md) | `google-drive` | Docs, Sheets, Slides and uploaded files | Imported | Reads daily |
 | [JSON Lines](jsonl.md) (needs v0.3.0) | `jsonl` | One file of exported documents | Fixed readers only | Local file tests |

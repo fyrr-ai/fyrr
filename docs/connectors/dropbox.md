@@ -10,8 +10,6 @@
 > - **Leaves out** symlinks and files that need an export.
 > - **Needs** a Dropbox access token or [offline access](#renew-the-content-token) (needs v0.3.0).
 > - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
-> - **Tested** only against an imitation of the service, so start with test data
->   ([what this means](README.md#all-connectors)).
 
 ## Setup
 
@@ -41,8 +39,8 @@ The writer needs to reach `api.dropboxapi.com` and `content.dropboxapi.com`.
 ## Renew the content token
 
 **Needs v0.3.0.** The writer can renew the token for the account that reads
-the files, even during a long scan. We have tested renewal with a simulated
-service only. We have not tested it against a live Dropbox account.
+the files, even during a long scan. The daily test signs in to Dropbox this
+way. Renewal in the middle of a scan has only been tested with a simulated service.
 
 1. Follow the [Dropbox OAuth guide](https://docs.dropboxapi.com/dropbox-api/docs/oauth).
    Request only `files.metadata.read` and `files.content.read`. Include
@@ -161,7 +159,8 @@ text. For a scan, add a text layer with OCR, then sync and commit again.
 ## Synchronized access
 
 First [set up `sync`](access.md#set-it-up). Each reader needs a separate
-access token and the same paths to shared files. The content login does
+access token and the same paths to shared files. A reader has to add a shared
+folder to their own Dropbox before fyrr can see it there. The content login does
 not renew personal tokens. If Dropbox refuses a reader's token in both
 passes, the next permissions commit removes that reader's access.
 
