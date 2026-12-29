@@ -1,0 +1,58 @@
+owner	scope	capabilities	failing_example
+2237	code	grep.literal grep.regex grep.message grep.files grep.presence	Miss log with variable ID or put a main-only literal on release
+2237	code	files file_selection enclosing outline map trace	Resolve nested frame to outer method or omit matching glob
+2237	code	symbol uses read preview	Hide overload, clip signature or overrun directory budget after count
+2237	code	search pattern calibrate	Rank a comment as a definition or claim absence outside indexed scope
+2220	code	ask verify_citations	Return an unsupported line or reuse a revoked cached answer
+2221	code	cursor	Resume a stale cursor after renaming the Unicode path
+2238	code	callers callees examples verify	Bind both retry definitions through one renamed import or label indirect dispatch exact
+2238	code	scip_ingest scip_status	Accept partial build as complete or stale build after import-only edit
+2238	code	registrations path_guards	Claim a registered callback unused or omit guarded path condition
+2238	code	contract	Confirm same-name service without matching schema and build
+2239	code	impact edit_context diagram	Miss dependent service or expose hidden hop in diff, calls, module or service view
+2239	code	test_gate tests_for test_home coverage_claim	Equate co-change with measured execution or miss required suite
+2239	code	rename_plan	Rename ambiguous uses or return a patch that fails to apply
+2240	code	context_pack context_packs review_brief conventions	Drop rejected alternative or attribute unrelated review to this PR
+2240	code	history symbol_history blame_range why catch_up	Attribute moved lines to wrong release or include post-cutoff change
+2240	code	pr_check bisect_candidates	Call a related PR duplicate or rank outside good/bad range
+2240	code	backport_gap backport_gaps first_build	Miss unfixed branch or report build preceding merge
+2240	code	setting_facts	Miss changed setting default or randomized CI override
+2236	code	repos repo.add repo.add_branch repo.remote_branches repo.remove	Keep removed branch readable or mix fork with upstream
+2236	code	repo.set_access repo.set_source repo.set_documents	Retain revoked metadata or publish unmerged Markdown
+2236	code	repo_group.set repo_group.list repo_group.delete	Reveal private group member after membership change
+2236	code	index_status coverage index_errors recent_commits changed_paths	Show stale mirror, failed file or unknown revision as current
+2236	code	refresh reindex coverage.watch coverage.unwatch	Signal ready before dependent repair or after cancellation
+2236	code	overlay shipping	Leak a local edit across reads or serve incomplete replica as fresh
+2241	code	spec-links draft_targets draft_doc	Keep removed requirement linked or draft unsupported guidance
+2241	code	caller-lessons linked-memory	Move function and change dependency but retain stale advice
+2219	code	hook_events agent_use agent_sessions session_timeline outcome	Count local fallback as use or show another user's trace
+2243	handoff	turn compaction resume branch-primer	Show wrong branch note or lose last confirmed check on compaction
+2243	handoff	brief-save brief-history concurrency	Discard competing dead end, accept stale revision or lose pinned brief
+2243	handoff	workstream-list switch fork close reopen	Save switch to wrong project or reopen closed work on late save
+2227	handoff	handoff-link restore	Read newer revision through old link or restore deleted brief
+2227	handoff	inbox pull history updates	Deliver twice, include completed task or show unrelated recipient counts
+2242	handoff	passive-overlap unanswered-question	Miss concurrent edit or expose unrelated private question
+2229	handoff	decision knowledge	Promote proposal to fact or rank completed transient work as durable
+2222	common	consent capture sanitization	Upload transcript canary or capture without approval
+2222	common	interrupted-check	Infer success after kill between start and acknowledgment
+2226	common	recovery	Require authored note, invent uncommitted patch or replay stale attempt
+2224	common	access-only	Saved reference still reveals count after incident grant removed with Git unchanged
+2225	common	private-learning correction withdrawal	Broaden branch audience on merge or ignore owner's correction
+2228	common	expiry deletion	Show expired evidence after offline restart or restore
+2230	engram	after-error no-help	Repeat known failure, block legitimate retry or advise unrelated job
+2232	engram	extraction	Attribute passing check to unverified procedure
+2246	engram	decision-learning convention-learning pitfall-learning	Accept quarantined input or lose exception in private candidate
+2223	engram	scoped-recall follow-up	Recall foreign repo, path, symbol or tool or repeat unchanged lookup
+2247	engram	feedback usefulness pruning	Treat delivery as verified use, count replay twice or evict valid rare rule
+2229	engram	revalidation	Keep invalidated fix after rebase, rename or revert
+2245	engram	admin disable retention purge	Pause still captures or deletion leaves derived copy in another site
+2244	common	review deduplication contradiction	Merge competing claims as agreement or omit contrary evidence
+2248	common	combined-answer	Join stale code, deleted incident or unsupported lesson within brief
+2231	common	quota	Fan out 30 workers after quota exhaustion or hide missing results
+2233	client	setup opt-out	Enable unintended project or fail to stop capture
+2223	client	startup prompt-delivery	Show inaccessible hint, miss applicable evidence or exceed budget
+2237	client	code-hook grep-shim	Redirect edited local file or mislabel enclosing function
+2226	client	cross-client-resume	Lose confirmed failure on switch to either other client
+2227	client	addressed-review	Leak reviewer-only message or overwrite independent verdict
+2219	common	paired-acceptance	Score timeout as accepted or expose future answer
+2234	common	repetition throughput	Infer tenfold accepted changes from fewer repeated calls
