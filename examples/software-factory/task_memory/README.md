@@ -56,6 +56,11 @@ result, including when making hints. Never reuse cached text.
 At closure, reassignment, invalidation or expiry, run inspect under the original job
 with the updated authority even if nobody recalls it. Denial takes effect on every
 access. Withdrawal returns `{"status":"withdrawn","id":"f1"}` once denial is durable.
+The author can withdraw even without source access. Before sending the first write,
+the runner saves its scope, deadline and content digest in SQLite. If the outcome is
+unknown, retry the same request or withdraw the pending ID under the original job.
+Closing inspect retires pending IDs too. Unknown and foreign IDs stay withheld.
+
 Retry `cleanup(id)` for SQLite `retired` rows with `deleted=0`. Keep these tombstones.
 Only the retention owner sets `copies_removed=1` after confirming removal of old
 publications, caches and backups. Active deletion alone proves none of that.

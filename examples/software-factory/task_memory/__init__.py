@@ -1,5 +1,6 @@
 """One trusted runner, one private database and one closed fyrr namespace."""
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -84,6 +85,10 @@ class TaskMemory:
                 "CREATE TABLE IF NOT EXISTS retired (id TEXT PRIMARY KEY, "
                 "deleted INTEGER DEFAULT 0, copies_removed INTEGER DEFAULT 0)"
             )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS pending (id TEXT PRIMARY KEY, scope TEXT, "
+                "expires_at INTEGER, digest BLOB)"
+            )
 
     def _fetch(self, key: str) -> dict[str, Any] | None:
         page = self.client.fetch(
@@ -154,8 +159,58 @@ class TaskMemory:
         scope = asdict(job)
         scope.pop("readers")
         scope.pop("expires_at")
+        deadline = job.expires_at
+
+        def retire() -> None:
+            db.execute("DELETE FROM pending WHERE id=?", (key,))
+            db.execute("INSERT INTO retired(id) VALUES (?)", (key,))
+            db.commit()  # A failed delete must never roll back denial.
+            with suppress(FyrrError, httpx.HTTPError, sqlite3.Error):
+                self.cleanup(key)
+
+        def live() -> bool:
+            try:
+                active = self.current(job)
+            except Exception:
+                active = None
+            if active is False:
+                retire()
+                return False
+            try:
+                now = self.clock()
+            except Exception:
+                return False
+            if now >= deadline:
+                retire()
+                return False
+            return active is True and now < deadline
+
+        pending = None
+        if record is None:
+            pending = db.execute(
+                "SELECT scope, expires_at, digest FROM pending WHERE id=?", (key,)
+            ).fetchone()
+            if pending:
+                if pending[0] != json.dumps(scope):
+                    return denied
+                deadline = min(deadline, pending[1])
+            elif op != "remember":
+                return denied
+        else:
+            if actor not in record["readers"] or any(record[k] != v for k, v in scope.items()):
+                return denied
+            deadline = min(deadline, record["expires_at"])
+
+        # Withdrawal discloses no content, even if the author's source access has ended.
+        if op == "withdraw":
+            if record is not None and request["version"] != record["version"]:
+                return {"error": "stale_edit"}
+            retire()
+            return {"status": "withdrawn", "id": key}
         if record is None:
             if op != "remember":
+                if op == "inspect":
+                    live()  # A closed job must also retire an unacknowledged first write.
                 return denied
             record = {
                 "kind": "task_finding",
@@ -166,14 +221,6 @@ class TaskMemory:
                 "evidence_refs": list(request["evidence_refs"]),
                 "version": 0,
             }
-        elif actor not in record["readers"] or any(record[k] != v for k, v in scope.items()):
-            return denied
-
-        def retire() -> None:
-            db.execute("INSERT INTO retired(id) VALUES (?)", (key,))
-            db.commit()  # A failed delete must never roll back denial.
-            with suppress(FyrrError, httpx.HTTPError, sqlite3.Error):
-                self.cleanup(key)
 
         def allowed() -> bool:
             try:
@@ -183,28 +230,13 @@ class TaskMemory:
                 )
             except Exception:
                 granted = False
-            try:
-                active = self.current(job)
-            except Exception:
-                active = None
-            try:
-                now = self.clock()
-            except Exception:
-                return False
-            deadline = min(job.expires_at, record["expires_at"])
-            if active is False or now >= deadline:
-                retire()
-                return False
-            return granted and active is True and now < deadline
+            return live() and granted
 
         if not allowed():
             return denied
         version = record["version"]
         if request.get("version", version) != version:
             return {"error": "stale_edit"}
-        if op == "withdraw":
-            retire()
-            return {"status": "withdrawn", "id": key}
         if op in ("remember", "correct"):
             if op == "remember" and version:
                 if version == 1 and all(
@@ -221,6 +253,20 @@ class TaskMemory:
             text = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
             if len(text.encode()) > 16384:
                 return {"error": "invalid_request"}
+            if not version:
+                digest = hashlib.sha256(text.encode()).digest()
+                if pending and pending[2] != digest:
+                    return {"error": "stale_edit"}
+                if not pending:
+                    # Persist ownership before a timeout or crash can leave a write in flight.
+                    db.execute(
+                        "INSERT INTO pending VALUES (?, ?, ?, ?)",
+                        (key, json.dumps(scope), deadline, digest),
+                    )
+                    db.commit()
+                    db.execute("BEGIN IMMEDIATE")
+                    if not db.execute("SELECT 1 FROM pending WHERE id=?", (key,)).fetchone():
+                        return denied
             if not self._write(
                 {
                     "upserts": [
@@ -234,6 +280,7 @@ class TaskMemory:
                 return {"error": "stale_edit"}
             if self._fetch(key) != record:
                 return {"error": "unavailable"}
+            db.execute("DELETE FROM pending WHERE id=?", (key,))
             if not allowed():
                 return denied
         return record
