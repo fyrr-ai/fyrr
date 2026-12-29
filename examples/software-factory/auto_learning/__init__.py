@@ -12,7 +12,10 @@ from contextlib import closing
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
+from code_memory import Memory
+from decisions.reviewed import Scope
 from learning.lessons import Evidence, Lesson, _read
+from memory_review import Journal
 from recovery.check_event import validate_event
 from task_memory import Job
 
@@ -304,3 +307,38 @@ class Runner:
             ):
                 return candidate
             return None
+
+    def reviewed(self, actor: str, journal: Journal, memory: Memory) -> str | None:
+        """Resolve advice alongside a live brief. Never put it in a checkpoint."""
+        try:
+            candidate = self.recall(actor, "startup", "reviewed_durable_lesson")
+            if (
+                not candidate
+                or journal.book is not memory.book
+                or journal.book.namespace != self.namespace
+            ):
+                return None
+            lesson = candidate.failed_approach
+            scope = Scope(self.job.branch, lesson.revision, [lesson.path], ["MAX_BATCH"], [])
+            active = journal.view(candidate.fingerprint, actor, current=scope)
+            # Withhold both versions while a confirmed replacement awaits supersession.
+            if len(active) != 1:
+                return None
+            (finding,) = active.values()
+            for hint in memory.recall(actor):
+                if not hint.actionable or not hint.advice:
+                    continue
+                citation = hint.advice.review.evidence_refs[0]
+                if (citation["source_id"], citation["root_id"]) != ("_api", lesson.source_ref):
+                    continue
+                if (
+                    any(
+                        support.author == lesson.owner and support.evidence == hint.advice
+                        for support in finding.supports
+                    )
+                    and self.clock() < lesson.expires_at
+                ):
+                    return hint.advice.review.reason
+        except Exception as exc:
+            self._unavailable(exc)
+        return None

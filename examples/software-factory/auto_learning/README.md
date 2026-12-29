@@ -1,4 +1,4 @@
-# Avoid repeating a failed batch without a handoff
+# Avoid repeating a failed batch
 
 Replay two jobs per agent on a local writer and reader. Needs v0.3.0.
 From the repository root with uv and the full `fyrr` on PATH, run
@@ -9,7 +9,13 @@ uv sync --locked
 uv run --locked pytest -qs tests/test_factory_auto_learning.py
 ```
 
-Expect two passes. Compare repeated failures, unsupported claims, accepted jobs,
+Expect three passes with the full build. Set `FYRR_READER_BIN` to the reader-only
+executable to run all three tests with both readers (six passes). An empty or
+unset value looks for `reader/fyrr` beside `full/fyrr`. The writer always uses
+the full build. Only the test deployment disables writer maintenance so that
+the two identities can check the same publication.
+
+Compare repeated failures, unsupported claims, accepted jobs,
 word and punctuation tokens (source, model input and returned hint), elapsed ms
 and synthetic cost units. All arms get the same checkout and ordinary CI.
 There are no notes. Extra fields save no retries over confirmed events here.
@@ -44,3 +50,31 @@ for a named task reader. A reviewed_durable_lesson requires human approval of th
 exact candidate and recipient with `approved=True`. Both require continuing access
 for both identities. Edits and expiry suppress every view. On opt-out or removal
 call `withdraw()` as owner even during outages. Retain the tombstone.
+
+## Resolve advice at pickup
+
+Learning stays off by default. A [working brief](../working_brief/) can
+change hands without sharing a candidate. Checkpoint the approved goal and
+its evidence. Send only the brief address. Keep candidate text, fingerprints
+and review receipts out of the brief and message.
+
+1. Use the same owner-side [Decisions](../decisions/) for the
+   [review journal](../memory_review/) and [code memory](../code_memory/).
+   Submit under the candidate fingerprint as the topic, with the lesson
+   owner as author and the lesson expiry as the deadline. Cite the published
+   source first. Scope the review to the job branch, revision, source path
+   and `MAX_BATCH`. Include the source owner and named recipient in the audience.
+2. The owner confirms the review on the default branch. Bind its private
+   promotion topic and exact review to the fingerprint with `Memory.bind`.
+   Approve the durable share separately. For a replacement, confirm it,
+   supersede its predecessor and bind the new promotion.
+3. After `Branch.pickup` returns the expected brief for this job, call
+   `runner.reviewed(actor, journal, memory)` for that recipient. Display
+   the returned reason alongside the brief for this pickup only. Serialize
+   pickups with edits and withdrawals. A missing result leaves the brief
+   usable without advice.
+
+Only a single active review matching actionable `current` or `moved` code
+can supply advice. A changed or removed definition, pending replacement
+with two confirmed versions, withdrawn review, expired candidate or lost
+grant suppresses it. Never use a saved hint or raw candidate as a fallback.
