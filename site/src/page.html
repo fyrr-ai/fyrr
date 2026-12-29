@@ -57,9 +57,10 @@
   .versus small { display: block; font-size: 16px; line-height: 22px; font-weight: 500; letter-spacing: -.01em; }
   .versus i { display: block; width: var(--w, 0); min-width: 6px; height: 8px; margin-top: 8px; background: #93a4ff; }
   .versus .guess i { background: repeating-linear-gradient(90deg, #93a4ff 0 4px, transparent 4px 8px); }
-  .versus .none i { visibility: hidden; }
   .versus tbody tr:first-child { background: var(--yellow); color: #000; }
   .versus tbody tr:first-child i { background: #000; }
+  .prices td:nth-child(2) { width: 14%; } .prices small { white-space: nowrap; }
+  .versus .prices i { height: 28px; margin-top: 0; }
   .fine { max-width: 1040px; margin-top: 20px; font-size: 14px; line-height: 20px; text-wrap: pretty; }
   .screen a:not(.all) { text-decoration: underline; text-underline-offset: 4px; }
   @media (max-width: 1240px), (max-height: 840px) {
@@ -74,7 +75,8 @@
     .versus table { width: calc(100% + 24px); margin: 10px -12px 0; }
     .versus :is(th, td) { padding-right: 10px; } .versus tr > :first-child { width: 28%; padding-left: 12px; }
     .versus thead :is(th, td) { padding-bottom: 4px; font-size: 14px; line-height: 18px; }
-    .versus tbody :is(th, td) { height: 38px; padding-top: 5px; font-size: 16px; line-height: 19px; } .versus small { display: none; } .versus i { height: 5px; margin-top: 3px; }
+    .versus tbody :is(th, td) { height: 38px; padding-top: 5px; font-size: 16px; line-height: 19px; } .runs small { display: none; } .versus i { height: 5px; margin-top: 3px; }
+    .versus .prices :is(th, td) { height: 58px; padding-top: 9px; } .prices small { font-size: 13px; line-height: 17px; } .prices td:nth-child(2) { width: 18%; } .versus .prices i { height: 20px; }
     .fine { margin-top: 10px; font-size: 11px; line-height: 14px; }
   }
 
@@ -206,11 +208,20 @@
 <section class="screen versus" id="numbers">
   <h2>How fyrr compares. <span>Slide to your size.</span></h2>
   <div class="sizes">
-    <label>Documents <output></output><input type="range" id="docs" min="0" max="300" value="100"></label>
-    <label>Searches a month <output></output><input type="range" id="asks" min="0" max="200" value="100"></label>
+    <label>Documents <output></output><input type="range" name="docs" min="0" max="300" value="100"></label>
   </div>
   <div class="runs"></div>
-  <p class="fine">Price is our estimate from AWS list prices with one machine for each product. Speed is the median of a repeated search over MS MARCO passages on an i9&#8209;12900H with local storage, interpolated between <a href="/homepage-runs.json">our runs</a>; ~ is an estimate past the largest one or a run on a busy machine.</p>
+  <p class="fine">One search is the median of a repeated search over MS MARCO passages, searches per second are with eight at a time, both on an i5&#8209;12500 server and interpolated between <a href="/homepage-runs.json">our runs</a>. Past a product's largest run, ~ is our estimate and &ge; or &le; carries that run's figure on. PipesHub ran short of memory in its searches at a million documents, so they do not count as a run. RAGFlow 1.1.0 <a href="https://github.com/infiniflow/ragflow/issues/22961">fails to search</a> more than about 65,000 documents.</p>
+</section>
+
+<section class="screen versus" id="price">
+  <h2>What it costs a month. <span>One server for each.</span></h2>
+  <div class="sizes">
+    <label>Documents <output></output><input type="range" name="docs" min="0" max="300" value="100"></label>
+    <label>Searches a month <output></output><input type="range" name="asks" min="0" max="200" value="100"></label>
+  </div>
+  <table><tbody class="prices"></tbody></table>
+  <p class="fine">Our estimate from AWS list prices: the smallest server that holds the most memory each product took in our runs, with its disk, traffic and embeddings. fyrr also pays for its bucket. ~ is our estimate past a product's largest run, &ge; a run's own server where it may need a larger one.</p>
 </section>
 
 <section class="screen access" id="access">

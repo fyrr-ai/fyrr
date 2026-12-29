@@ -243,7 +243,7 @@ texts = [
 
 [[example]]
 doc = "site/src/blog/a-million-documents-in-13-ms.html"
-texts = ["Slowest 5% from", "with the slowest 5% beside it", "an Intel i9-12900H with 32 GB of memory"]
+texts = ["Slowest 5% from", "with the slowest 5% beside it", "an Intel i5-12500 with 64 GB of memory"]
 
 # Amazon S3 Standard list prices in dollars per request: GET and HEAD $0.0004
 # per 1,000; PUT, COPY, POST and LIST $0.005 per 1,000.

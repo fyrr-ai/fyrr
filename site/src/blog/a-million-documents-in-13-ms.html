@@ -140,7 +140,7 @@
   <p class="lead">How search works when the whole index is files in a bucket, and what the 13 ms leaves out.</p>
 
   <p>fyrr answers a search over a million documents in about 13 milliseconds, and it has no database. Its whole index is a set of files in an S3 bucket, or in a plain folder.</p>
-  <p>That 13 needs two footnotes before we go on. It is the median for a question the reader has seen before, measured on one machine with the files on a local disk. A question it has not seen took 20 ms. Everything else it leaves out is listed <a href="#small-print">further down</a>, next to every number we measured.</p>
+  <p>That 13 needs two footnotes before we go on. It is the median for a question the reader has seen before, measured on one machine with the files on a local disk. A question it has not seen took 15 ms. Everything else it leaves out is listed <a href="#small-print">further down</a>, next to every number we measured.</p>
   <p>If you run search for a team, or you only wonder how a bucket can stand in for a database, this post follows one question from the moment it is asked to its answer.</p>
 
   <h2 id="system">Two programs and a bucket</h2>
@@ -219,31 +219,31 @@
     <div class="field bars times">
       <ol>
         <li class="th"><span>A million documents</span><span>Median</span><small>Slowest 5% from</small><div></div></li>
-        <li><span>The same question again</span><span>13.4 ms</span><small>24 ms</small><div><i style="--w:33.5%"></i></div></li>
-        <li><span>A new question</span><span>20.3 ms</span><small>149 ms</small><div><i style="--w:50.75%"></i></div></li>
-        <li><span>The same again, 8 asking at once</span><span>25.8 ms</span><small>37 ms</small><div><i style="--w:64.5%"></i></div></li>
-        <li><span>A new one, 8 asking at once</span><span>40.0 ms</span><small>69 ms</small><div><i style="--w:100%"></i></div></li>
+        <li><span>The same question again</span><span>13.1 ms</span><small>19 ms</small><div><i style="--w:32.75%"></i></div></li>
+        <li><span>A new question</span><span>15.2 ms</span><small>23 ms</small><div><i style="--w:38%"></i></div></li>
+        <li><span>The same again, 8 asking at once</span><span>28.1 ms</span><small>38 ms</small><div><i style="--w:70.25%"></i></div></li>
+        <li><span>A new one, 8 asking at once</span><span>32.1 ms</span><small>47 ms</small><div><i style="--w:80.25%"></i></div></li>
       </ol>
     </div>
     <figcaption>The thin line marks 16.7 ms, one frame of a 60 Hz screen. The yellow row is the 13 on our homepage.</figcaption>
   </figure>
   <p>For scale: a 60 Hz screen needs 16.7 ms to draw one frame, so a repeated search is over before your monitor has finished showing that you pressed Enter. Now the footnotes, in the order in which they would change the number for you.</p>
   <ul>
-    <li><strong>It is a repeated question.</strong> The reader remembers the vectors of recent questions, so a repeat skips the embedding model. A new question took 20.3 ms.</li>
+    <li><strong>It is a repeated question.</strong> The reader remembers the vectors of recent questions, so a repeat skips the embedding model. A new question took 15.2 ms.</li>
     <li><strong>The embedding model was a stand-in.</strong> We searched MS MARCO passages with their published Cohere vectors, which a local endpoint handed out. A real model adds its own time to every new question, and over the internet that can easily be more than the search.</li>
-    <li><strong>The files were in a folder.</strong> The machine was an Intel i9-12900H with 32 GB of memory and an NVMe disk, and the index sat in a folder on that disk. A warm search is built to read the reader's own copy in both cases, but this run measured no bucket, so we claim nothing about one.</li>
-    <li><strong>One person was asking.</strong> With eight asking at once, the median was 25.8 ms for repeats and 40.0 ms for new questions.</li>
-    <li><strong>A median hides the tail.</strong> One new question in twenty took 149 ms or more.</li>
+    <li><strong>The files were in a folder.</strong> The machine was an Intel i5-12500 with 64 GB of memory and an NVMe disk, and the index sat in a folder on that disk. A warm search is built to read the reader's own copy in both cases, but this run measured no bucket, so we claim nothing about one.</li>
+    <li><strong>One person was asking.</strong> With eight asking at once, the median was 28.1 ms for repeats and 32.1 ms for new questions.</li>
+    <li><strong>A median hides the tail.</strong> One new question in twenty took 23 ms or more.</li>
     <li><strong>Whoever asked could read everything.</strong> For somebody who may read only a sliver of the documents, the vector search has to look further.</li>
-    <li><strong>It is one run of fyrr 0.2.0 with 250 questions,</strong> and your documents are not MS MARCO.</li>
+    <li><strong>It is one run of fyrr 0.2.1 with 250 questions,</strong> and your documents are not MS MARCO.</li>
   </ul>
   <p>The <a href="/homepage-runs.json">raw results</a> are public, and the docs show <a href="/docs/performance#measure-a-change">how to measure</a> on your own data.</p>
 
   <h2 id="cost">What a million documents cost</h2>
   <figure>
     <ul class="tiles bill">
-      <li><b>20<span>min</span></b><p>to index a million documents, with their vectors already computed</p></li>
-      <li><b>364<span>MB</span></b><p>of memory while it waits for questions, and 2.1 GB at the peak of indexing</p></li>
+      <li><b>16<span>min</span></b><p>to index a million documents, with their vectors already computed</p></li>
+      <li><b>381<span>MB</span></b><p>of memory while it waits for questions, and 2.1 GB at the peak of indexing</p></li>
       <li><b>3.9<span>GB</span></b><p>of files in the bucket, which each reader copies to a disk of its own</p></li>
     </ul>
   </figure>
