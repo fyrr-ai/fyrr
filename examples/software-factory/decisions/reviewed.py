@@ -1,7 +1,7 @@
 """Owner-side review of published sources. Only return advice after a fresh lookup."""
 
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import date
 from typing import Literal
 
@@ -74,14 +74,27 @@ class Decisions:
     readers: dict[str, Client]
     # The source owner selects maintained documents and reviews, never task notes.
     authoritative: set[tuple[str, str]]
+    # A check can support a decision but cannot publish one by itself.
+    supporting: set[tuple[str, str]] = field(default_factory=set)
 
     def _evidence(self, client: Client, review: Review) -> FetchOutput | None:
         refs = review.evidence_refs
-        if any((ref["source_id"], ref["root_id"]) not in self.authoritative for ref in refs):
+        keys = [(ref["source_id"], ref["root_id"]) for ref in refs]
+        if (
+            not keys
+            or keys[0] not in self.authoritative
+            or any(key not in self.authoritative and key not in self.supporting for key in keys[1:])
+        ):
             return None
         page = client.fetch(self.namespace, {"documents": refs, "consistency": "strong"})
         documents = page["documents"]
-        if page["document_changed"] or page["next_cursor"] or len(documents) != len(refs):
+        if (
+            page["document_changed"]
+            or page["next_cursor"]
+            or page["metadata"]["stale_version"]
+            or page["metadata"]["degraded"]
+            or len(documents) != len(refs)
+        ):
             return None
         for doc, ref in zip(documents, refs, strict=True):
             window = ref["window"]
@@ -146,7 +159,12 @@ class Decisions:
             self.namespace,
             {"source_id": "_api", "root_id": "review/" + topic, "consistency": "strong"},
         )
-        if not page["documents"] or page["next_cursor"]:
+        if (
+            not page["documents"]
+            or page["next_cursor"]
+            or page["metadata"]["stale_version"]
+            or page["metadata"]["degraded"]
+        ):
             return None
         entry = json.loads("".join(r["text"] for r in page["documents"][0]["records"]))
         if reader not in entry["audience"]:
