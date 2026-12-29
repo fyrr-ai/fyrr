@@ -289,6 +289,26 @@ def test_lookup(tmp_path, sections):
         assert after == [ask(name=name) for name in NAMES]
 
 
+@pytest.mark.parametrize("sections", [True, False], ids=["file", "definition"])
+def test_candidate_limit(tmp_path, sections):
+    data = b"def run(): pass"
+    fact = symbol("python", "run", "def run():", (0, len(data)))
+    files = [File(f"{i}.py", data, [fact], repo="demo" if i < 249 else "other") for i in range(251)]
+    with deployment(tmp_path / "limit", sections, files, "a" * 40) as (ask, *_):
+        for field in ("name", "qualified"):
+            query = {field: "run"}
+            assert ask(repo="demo", **query)["state"] == "ambiguous"
+            page = ask(**query)
+            paths: set[str] = set()
+            while True:
+                assert page["state"] == "partial"
+                paths.update(item["path"] for item in page["items"])
+                if "next" not in page:
+                    break
+                page = ask(cursor=page["next"], **query)
+            assert len(paths) == 250
+
+
 def test_hybrid(tmp_path):
     text = "from jobs import submit as enqueue"
     fact = symbol("python", "enqueue", text, (0, len(text)), kind="import", source="resolved")

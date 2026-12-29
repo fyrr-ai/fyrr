@@ -213,7 +213,7 @@ def lookup(
             )
         )
     ambiguous = (name is not None or qualified is not None) and len(items) > 1
-    state = "ambiguous" if ambiguous else "partial" if partial else "ok" if items else "missing"
+    state = "partial" if partial else "ambiguous" if ambiguous else "ok" if items else "missing"
     return paginate(state, items, pin.publication, cursor)
 
 
