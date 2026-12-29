@@ -158,7 +158,7 @@ def serve(base, env, role, address):
             child.terminate()
 
 
-def configure(binary, work, diagnostics=None, *, accounts=None):
+def configure(binary, work, *, accounts=None):
     writer, reader = free_address(), free_address()
     env = dict(
         os.environ,
@@ -167,8 +167,7 @@ def configure(binary, work, diagnostics=None, *, accounts=None):
         EVAL_ENCRYPT=secrets.token_hex(32),
         EVAL_OPERATOR=secrets.token_hex(16),
     )
-    if diagnostics:
-        env["FYRR_OBJECT_STORE_DIAGNOSTICS"] = str(diagnostics)
+    env.pop("FYRR_OBJECT_STORE_DIAGNOSTICS", None)
     config = work / "fyrr.toml"
     settings = f"""[namespace]
 name = "eval"
@@ -210,7 +209,7 @@ group_requests_per_minute = 10000
 
 
 def publish(binary, work, rows, *, diagnostics=None):
-    base, env, writer, reader = configure(binary, work, diagnostics)
+    base, env, writer, reader = configure(binary, work)
     with serve(base, env, "writer", writer) as server:
         result = post(
             server,
@@ -225,6 +224,8 @@ def publish(binary, work, rows, *, diagnostics=None):
         )
         if result["upserted"] != len(rows):
             raise RuntimeError("incomplete publication")
+    if diagnostics:
+        env["FYRR_OBJECT_STORE_DIAGNOSTICS"] = str(diagnostics)
     return serve(base, env, "reader", reader), {
         name: env["EVAL_" + name.upper()] for name in READERS
     }
@@ -476,12 +477,17 @@ def held_out(ev):
     }
 
 
-def reader_override():
+def reader_override(full=None):
     path = os.environ.get("FYRR_READER_BIN")
     if not path:
-        return None
+        if full is None:
+            return None
+        sibling = full.parent.parent / "reader/fyrr"
+        return sibling if sibling.is_file() else None
     if not Path(path).is_file():
-        raise SystemExit(f"FYRR_READER_BIN is not a file: {path}")
+        raise ValueError(f"FYRR_READER_BIN is not a file: {path}")
+    if not os.access(path, os.X_OK):
+        raise ValueError(f"FYRR_READER_BIN is not executable: {path}")
     return Path(path).resolve()
 
 
@@ -489,11 +495,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "target/release/fyrr")
     args = parser.parse_args()
-    override = reader_override()
+    full = args.binary.absolute()
+    try:
+        reader_bin = reader_override(full)
+    except ValueError as error:
+        parser.error(str(error))
+    if reader_bin:
+        version = subprocess.check_output([reader_bin, "--version"], text=True)
+        if "(reader-only build)" not in version:
+            parser.error(f"expected a reader-only build: {reader_bin}")
     rows = corpus()
     (ROOT / "target").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as tmp:
-        reader, keys = publish(args.binary.resolve(), Path(tmp).resolve(), rows)
+        reader, keys = publish(full, Path(tmp).resolve(), rows)
         with reader as server:
             ev = Evaluation(server, keys, rows)
             denied = ev.read("ben", "fetch", source_id="_api", root_id="private")
@@ -501,14 +515,28 @@ def main():
                 raise RuntimeError("ben fetched a denied document")
             results = {mode: relevance(ev, mode) for mode in MODES}
             vectors = held_out(ev)
-    env = dict(os.environ, FYRR_EVAL_BINARY=str(args.binary.resolve()))
+    env = dict(os.environ, FYRR_EVAL_BINARY=str(full))
+    env.pop("FYRR_OBJECT_STORE_DIAGNOSTICS", None)
+    if reader_bin:
+        env["FYRR_READER_BIN"] = str(reader_bin)
     factory = ROOT / "examples/software-factory"
     subprocess.run([sys.executable, factory / "eval/test_replay.py"], env=env, check=True)
-    if override:
-        env["FYRR_READER_BIN"] = str(override)
     subprocess.run([sys.executable, "-m", "code_impact.replay"], cwd=factory, env=env, check=True)
     client = ["uv", "run", "--locked", "--project", str(ROOT / "clients/python"), "python"]
-    subprocess.run([*client, "-m", "code_memory.replay"], cwd=factory, env=env, check=True)
+    # The client fixtures invoke fyrr by name, including when --binary has a custom name.
+    with tempfile.TemporaryDirectory(dir=ROOT / "target") as directory:
+        commands = full.parent
+        if full.name != "fyrr":
+            commands = Path(directory)
+            (commands / "fyrr").symlink_to(full)
+        env["PATH"] = str(commands) + os.pathsep + os.environ["PATH"]
+        subprocess.run(
+            [*client, "-m", "code_memory.replay"],
+            cwd=factory,
+            env=env,
+            stdout=sys.stderr,
+            check=True,
+        )
     report = {"rows": len(rows), "relevance": results, "held_out": vectors}
     print(json.dumps(report, indent=2))
     if vectors["errors"] or vectors["short"] or vectors["zero_overlap"]:
