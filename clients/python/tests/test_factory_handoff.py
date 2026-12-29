@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import httpx
 import pytest
 
 from fyrr_client import Client
@@ -35,7 +36,7 @@ def test_factory_handoff(
     database = store / "jobs.sqlite"
     job = memory.Job("team", "repo", "fix", "abc", "retry", "a1", "bob", 200, ("ann",))
     live = job
-    reviewer = "ann"
+    reviewer: str | None = None
     passed = False
     now = 100
     wakes: list[str] = []
@@ -45,12 +46,31 @@ def test_factory_handoff(
     denied = {"error": "withheld"}
     invalid = {"error": "invalid_request"}
     stale = {"error": "stale_edit"}
+    fault = ""
+
+    class Interrupt(httpx.HTTPTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal fault
+            if fault == "fetch" and request.url.path.endswith("/fetch"):
+                fault = ""
+                raise httpx.ReadTimeout("no confirmation")
+            response = super().handle_request(request)
+            if request.url.path.endswith("/documents") and response.status_code == 200:
+                if fault == "confirm":
+                    fault = "fetch"
+                elif fault == "delete":
+                    response.read()
+                    fault = ""
+                    raise SystemExit
+            return response
+
     with (
         Client(
             deployment.reader_url,
             deployment.writer_url,
             api_key=deployment.admin_key,
             timeout=WRITE_TIMEOUT,
+            transport=Interrupt(),
             max_retries=0,
         ) as admin,
         Client(deployment.reader_url, api_key=deployment.read_key, max_retries=0) as ann,
@@ -86,6 +106,8 @@ def test_factory_handoff(
             )
 
         def wake(key: str) -> None:
+            if mode == "stop":
+                raise SystemExit
             wakes.append(key)
             if mode == "direct":
                 received.append(run("ann", key, "recall"))
@@ -119,6 +141,7 @@ def test_factory_handoff(
             {"text": "č" * 20000},
         ):
             assert run("bob", uuid4().hex, "remember", body=note | bad) == invalid
+        assert run("bob", private, "send", "ann", body=note | {"text": "\ud800"}) == invalid
         assert run("bob", private, "remember", body=note) == {
             "id": private,
             "version": 1,
@@ -130,10 +153,22 @@ def test_factory_handoff(
         assert not wakes
 
         key = uuid4().hex
+        fault = "confirm"
+        unavailable = {"id": key, "version": 1, "status": "unavailable"}
+        original = {"text": note["text"], "reason": note["reason"]}
+        assert run("bob", key, "send", "ann", body=note) == unavailable | {"version": 0}
+        for version in ("0", "-1", str(2**63 - 1), "9" * 30):
+            assert run("bob", key, "withdraw", version) == invalid
+            assert run("bob", key, "replace", version, body=original) == invalid
+        assert run("bob", key, "inspect") == unavailable | original
+        assert not wakes
         mode = "direct"
         delivery = {"id": key, "version": 1, "status": "received"}
-        for _ in range(2):
-            assert run("bob", key, "send", "ann", body=note) == delivery
+        assert run("bob", key, "send", "ann", body=note) == delivery
+        fault = "fetch"
+        assert run("bob", key, "inspect") == unavailable
+        assert run("bob", key, "inspect") == delivery | original
+        assert run("bob", key, "send", "ann", body=note) == delivery
         assert wakes == [key]
         assert received == [delivery | {"text": "Čaj 📦", "reason": "timeout"}]
         assert run("ann", key, "recall") == received[0]
@@ -152,9 +187,19 @@ def test_factory_handoff(
                 assert run("eve", ref, op) == denied
         assert run("ann", key, "withdraw", "1") == denied
 
-        mode = "deferred"
         edit = {"text": "oprava", "reason": "retested"}
         pending = {"id": key, "version": 2, "status": "pending"}
+        fault = "confirm"
+        assert run("bob", key, "replace", "1", body=edit) == unavailable
+        undelivered = pending | edit | {"status": "unavailable"}
+        assert run("bob", key, "inspect") == undelivered
+        assert run("bob", key, "replace", "1", body=original) == stale
+        mode = "stop"
+        with pytest.raises(SystemExit):
+            run("bob", key, "replace", "1", body=edit)
+        assert run("bob", key, "inspect") == undelivered
+        assert wakes == [key]
+        mode = "deferred"
         assert run("bob", key, "replace", "1", body=edit) == pending
         assert wakes == [key, key]
         assert run("bob", key, "replace", "1", body=edit) == stale
@@ -162,17 +207,22 @@ def test_factory_handoff(
         assert run("bob", key, "inspect") == pending | edit
         assert run("ann", wakes[-1], "recall") == pending | edit | {"status": "received"}
         withdrawn = pending | {"status": "withdrawn"}
-        for _ in range(2):
-            assert run("bob", key, "withdraw", "2") == withdrawn
+        fault = "delete"
+        with pytest.raises(SystemExit):
+            run("bob", key, "withdraw", "2")
+        assert run("bob", key, "inspect") == withdrawn
+        assert run("bob", key, "withdraw", "2") == withdrawn
         assert run("ann", key, "recall") == denied
         assert run("bob", key, "inspect") == withdrawn
         assert run("eve", key, "inspect") == denied
 
-        for address in (("reviewer",), ("ann", "--conclusion")):
+        for address in (("ann", "--conclusion"), ("ann",), ("reviewer",)):
+            reviewer = None if len(address) == 2 else "ann"
             key = uuid4().hex
             passed = False
             assert run("bob", key, "send", *address, body=note)["status"] == "pending"
-            assert run("bob", key, "send", "ann", body=note) == denied
+            if len(address) == 2:
+                assert run("bob", key, "send", "ann", body=note) == denied
             assert run("ann", key, "recall") == denied
             passed = True
             assert run("ann", key, "recall")["text"] == note["text"]
@@ -220,4 +270,4 @@ def test_factory_handoff(
         assert run("ann", key, "recall") == denied
         assert run("bob", key, "inspect") == unavailable
         with closing(sqlite3.connect(database)) as db:
-            assert db.execute("SELECT count(*) FROM handoffs").fetchone() == (8,)
+            assert db.execute("SELECT count(*) FROM handoffs").fetchone() == (9,)

@@ -19,10 +19,14 @@ def _request(argv: list[str], stdin: TextIO, key: str) -> Result:
     match argv:
         case ["remember"] | ["send", _] | ["send", _, "--conclusion"]:
             op = "remember"
-        case ["replace", _]:
+        case ["replace" | "withdraw", raw_version]:
+            version = int(raw_version)
+            # The maximum signed version is reserved for task memory deletion.
+            if not 0 < version < 2**63 - 1 - (argv[0] == "replace"):
+                raise ValueError
+            if argv[0] == "withdraw":
+                return dict(op="withdraw", id=key, version=version)
             op = "correct"
-        case ["withdraw", version]:
-            return dict(op="withdraw", id=key, version=int(version))
         case ["inspect"] | ["recall"]:
             return dict(op=argv[0], id=key)
         case _:
@@ -36,8 +40,10 @@ def _request(argv: list[str], stdin: TextIO, key: str) -> Result:
         fields.add("evidence_refs")
     if not isinstance(body, dict) or body.keys() != fields:
         raise ValueError
+    # JSON escapes can introduce unpaired surrogates even on a UTF-8 stream.
+    json.dumps(body, ensure_ascii=False).encode()
     if op == "correct":
-        body["version"] = int(argv[1])
+        body["version"] = version
     return dict(op=op, id=key, **body)
 
 
@@ -79,21 +85,21 @@ class Handoff:
                     try:
                         self.inbox(target)(key)
                     except Exception:
-                        db.execute(
-                            "UPDATE handoffs SET status='unavailable' "
-                            "WHERE id=? AND version=? AND status='pending'",
-                            (key, result["version"]),
-                        )
+                        outcome = "unavailable"
                     else:
-                        db.execute(
-                            "UPDATE handoffs SET notified=version WHERE id=? AND version=?",
-                            (key, result["version"]),
-                        )
+                        outcome = "pending"
+                    # Synchronous pickup, denial, withdrawal or a newer edit wins.
+                    version = result["version"]
+                    db.execute(
+                        "UPDATE handoffs SET status=?,notified=? "
+                        "WHERE id=? AND version=? AND status='sending'",
+                        (outcome, version if outcome == "pending" else 0, key, version),
+                    )
                     row = db.execute(
                         "SELECT status FROM handoffs WHERE id=? AND version=?",
                         (key, result["version"]),
                     ).fetchone()
-                    result["status"] = row[0] if row else "unavailable"
+                    result["status"] = row[0] if row and row[0] != "sending" else "unavailable"
                 return result
         except (sqlite3.Error, OSError):
             return {"error": "unavailable"} if owner else denied
@@ -112,13 +118,18 @@ class Handoff:
             "target TEXT, role INTEGER, gated INTEGER, version INTEGER, "
             "status TEXT, notified INTEGER)"
         )
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS handoff_withdrawals (id TEXT PRIMARY KEY, version INTEGER)"
+        )
         inserted = 0
         if op == "remember":
             send = argv[0] == "send"
-            role = send and argv[1] == "reviewer"
-            target = self.reviewer if role else argv[1] if send else None
+            target = argv[1] if send else None
+            if target == "reviewer":
+                target = self.reviewer
             if send and (not target or target == actor or target not in job.readers):
                 return denied
+            role = send and target == self.reviewer
             gated = role or len(argv) == 3
             # Reserve the original route before the first possibly ambiguous write.
             inserted = db.execute(
@@ -134,11 +145,30 @@ class Handoff:
         if op == "remember" and row[:3] != (target, role, gated):
             return denied
         target, role, gated, version, status, notified = row
+        if status == "pending" and notified != version:
+            status = "unavailable"
 
         def update(state: str) -> Result:
-            db.execute("UPDATE handoffs SET version=?,status=? WHERE id=?", (version, state, key))
+            if (version, state) != row[3:5]:
+                db.execute(
+                    "UPDATE handoffs SET version=?,status=? WHERE id=?", (version, state, key)
+                )
             return {"id": key, "version": version, "status": state}
 
+        # Task memory commits retirement before cleanup, which can be interrupted.
+        # Only an owner withdrawal in progress can turn that tombstone into a receipt.
+        intent = db.execute("SELECT version FROM handoff_withdrawals WHERE id=?", (key,)).fetchone()
+        if intent or op == "withdraw":
+            retired = db.execute("SELECT 1 FROM retired WHERE id=?", (key,)).fetchone()
+            if intent and retired:
+                version, status = intent[0], "withdrawn"
+                update(status)
+            if intent:
+                db.execute("DELETE FROM handoff_withdrawals WHERE id=?", (key,))
+            if op == "withdraw" and not retired:
+                db.execute(
+                    "INSERT INTO handoff_withdrawals VALUES (?,?)", (key, request["version"])
+                )
         if status == "withdrawn":
             if owner and (op == "inspect" or (op == "withdraw" and request["version"] == version)):
                 return {"id": key, "version": version, "status": status}
@@ -146,23 +176,36 @@ class Handoff:
         active = target in job.readers and (not role or self.reviewer == target)
         bound = replace(job, readers=(target,) if active else ())
         try:
-            ready = owner or not gated or self.passed(job, actor) is True
+            needs_pass = gated or actor == self.reviewer
+            ready = owner or not needs_pass or self.passed(job, actor) is True
         except Exception:
             ready = False
         record = self.memory.run(bound, actor, request)
+        # Retry an unconfirmed correction only if that exact edit already landed.
+        if (
+            op == "correct"
+            and record.get("error") == "stale_edit"
+            and (version < request["version"] + 1 or status in ("unavailable", "sending"))
+        ):
+            current = self.memory.run(bound, actor, {"op": "inspect", "id": key})
+            if current.get("version") == request["version"] + 1 and all(
+                current[k] == request[k] for k in ("text", "reason")
+            ):
+                record = current
         if "error" in record:
             if record["error"] == "invalid_request" and inserted:
                 db.execute("DELETE FROM handoffs WHERE id=?", (key,))
             if record["error"] in ("stale_edit", "invalid_request"):
                 return record
-            failed = update("unavailable")
-            return failed if owner else denied
+            if not owner and status != "received":
+                update("unavailable")
+            return {"id": key, "version": version, "status": "unavailable"} if owner else denied
         if op == "withdraw":
             version = request["version"]
             return update("withdrawn")
         if record["version"] != version:
             version = record["version"]
-            status = "pending" if target else "saved"
+            status = "unavailable" if target else "saved"
         if target and not active:
             status = "unavailable"
         if not owner:
@@ -170,11 +213,14 @@ class Handoff:
                 return denied
             status = "received"
         if op in ("inspect", "recall"):
-            return update(status) | {"text": record["text"], "reason": record["reason"]}
+            result = update(status)
+            if status == "sending":
+                result["status"] = "unavailable"
+            return result | {"text": record["text"], "reason": record["reason"]}
         if not target or status == "received":
             return update(status)
         if not active or "error" in self.memory.run(bound, target, {"op": "recall", "id": key}):
             return update("unavailable")
-        if status == "pending" and notified == version:
+        if status == "pending":
             return update(status)
-        return update("pending") | {"wake": target}
+        return update("sending") | {"wake": target}

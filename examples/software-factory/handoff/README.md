@@ -11,6 +11,13 @@ cd clients/python
 uv run --locked pytest tests/test_factory_handoff.py
 ```
 
+## How delivery works
+
+fyrr stores the finding. Your trusted external runner or caller supplies notification
+and deferred pickup. fyrr does not launch a worker or bundle an agent scheduler
+integration. The example uses a callback that can recall immediately or save an
+opaque reference for a later session.
+
 ## Connect the runner
 
 Follow [task memory](../task_memory/README.md) to provision a closed namespace and
@@ -31,10 +38,12 @@ For each request, call
   and whose `can_read` checks each source. List every dependency in the finding.
   On closure or expiry, inspect under the original job and run task memory cleanup.
 - `inbox(actor)` selects a private callback. Its only argument is the opaque key.
-  Recall synchronously or queue the key for later. Coalesce duplicate wakeups by
-  key and process each returned `(id, version)` once. Always recall for fresh text.
+  Return normally after pickup or durable acceptance for later pickup. Raise on
+  failure. Coalesce duplicate wakeups by key and process each `(id, version)` once.
+  Always recall for fresh text.
 - `passed(job, actor)` must confirm a recorded independent pass for this assignment
-  and revision. Until then, a reviewer or flagged conclusion stays withheld.
+  and revision. This applies to the assigned reviewer even when addressed by
+  name, and to any recipient of a flagged conclusion.
   Retry recall after the pass. Never log stdin, callback exceptions or results.
 
 ## Worker requests
@@ -56,7 +65,12 @@ For a new finding, stream one JSON object on stdin. For a replacement, omit
 {"text":"Čaj 📦","reason":"timeout","evidence_refs":["incident:7"]}
 ```
 
-The owner sees `saved` for a private note, `pending` before pickup, `received` after
-recall and `withdrawn` after cancellation. For `unavailable`, inspect before retrying
-the same send. On `stale_edit`, inspect and edit the latest version. Unknown and
+A private note is `saved`. A successful callback makes the finding `pending` until
+pickup. A successful recipient recall records `received`, even if the callback
+then fails. Withdrawal records `withdrawn`.
+
+On `unavailable`, inspect again. If delivery is still unconfirmed, retry the same
+send or replacement with the original reference, version and input. An exact
+retry can deliver a correction that already landed without writing another
+version. On `stale_edit`, inspect before editing the latest version. Unknown and
 forbidden references both return `withheld`. Fix malformed input on `invalid_request`.
