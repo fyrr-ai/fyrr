@@ -1,0 +1,5 @@
+{"crates":[
+  {"display_name":"app","root_module":"app.rs","edition":"2021","deps":[{"crate":1,"name":"bridge"}]},
+  {"display_name":"bridge","root_module":"bridge.rs","edition":"2021","deps":[{"crate":2,"name":"service"}]},
+  {"display_name":"service","root_module":"service.rs","edition":"2021","deps":[]}
+]}
