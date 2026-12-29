@@ -1,8 +1,12 @@
 """Replay a task against two local source files and their published copies."""
 
+import inspect
 import json
+import shutil
+import subprocess
 import sys
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import replace
 from importlib import import_module
 from pathlib import Path
@@ -16,6 +20,7 @@ import pytest
 from fyrr_client import Client
 from fyrr_client.models import WriteRow
 
+from . import conftest
 from .conftest import ROOT, WRITE_TIMEOUT, Deployment
 
 sys.path.insert(0, str(ROOT / "examples/software-factory/refs"))
@@ -28,6 +33,26 @@ finally:
 class Ref(Protocol):
     @property
     def root(self) -> str: ...
+
+
+@pytest.fixture
+def deployment() -> Iterator[Deployment]:
+    # Keep the CLI and worker requests off the shared deployment's quota.
+    yield from inspect.unwrap(conftest.deployment)()
+
+
+def context(binary: Path, url: str, ns: str, key: str, **body: object) -> list[dict[str, str]]:
+    search = "question" in body
+    result = subprocess.run(
+        [binary, "context", *([] if search else ["read"])],
+        env={"FYRR_READER": url, "FYRR_NAMESPACE": ns, "FYRR_API_KEY": key},
+        input=json.dumps(body).encode(),
+        capture_output=True,
+        timeout=20,
+        check=True,
+    )
+    entries: list[dict[str, str]] = json.loads(result.stdout)["hits" if search else "items"]
+    return entries
 
 
 class CountRequests(httpx.HTTPTransport):
@@ -98,7 +123,8 @@ def test_factory_refs(deployment: Deployment, tmp_path: Path) -> None:
             writer.write(ns, {"upserts": rows})
 
         items = [row(4, "📦 Čaj"), row(3, "Private"), row(2, "Old decision"), row(1, "Extra")]
-        notes = [row(2, "Test evidence"), row(1, "A" * 16384)]
+        items[0]["id"] = "účtenka 📦"
+        notes = [row(2, "Test evidence"), row(1, "📦 " * 600 + "faktura " + "A" * 13000)]
         for ns in limits:
             writer.write(
                 ns,
@@ -138,9 +164,14 @@ def test_factory_refs(deployment: Deployment, tmp_path: Path) -> None:
             refs.Handoff(scope, dict.fromkeys(limits, 3), assignment=assignments.get, live=grants)
 
         def compare(worker: Client) -> tuple[str, ...]:
+            # Time and count the paired runs separately from the CLI compatibility probes.
+            http = ann_http.calls.total() + bob_http.calls.total()
+            live = calls["live"]
             start = perf_counter()
             actual: tuple[str, ...] = runner.read(worker)
             seconds["fyrr"] += perf_counter() - start
+            calls["paired_http"] += ann_http.calls.total() + bob_http.calls.total() - http
+            calls["paired_live"] += calls["live"] - live
             start = perf_counter()
             direct: list[str] = []
             for ns, limit in limits.items():
@@ -166,14 +197,50 @@ def test_factory_refs(deployment: Deployment, tmp_path: Path) -> None:
         assert sum(len(batch.tokens) for batch in runner._saved.values()) == 5
         for batch in runner._saved.values():
             for token in batch.tokens:
-                assert "Private" not in repr(refs.EvidenceRef.decode(token))
+                assert "Private" not in repr(refs.Location.decode(token))
+
+        full = shutil.which("fyrr")
+        assert full
+        binaries = [Path(full)]
+        reader = Path(full).parent.parent / "reader/fyrr"
+        if Path(full).parent.name == "full" and reader.is_file():
+            binaries.append(reader)
+        tokens = runner._saved[decisions].tokens
+        for binary in binaries:
+            hit = context(
+                binary, deployment.reader_url, decisions, deployment.read_key, question="Čaj"
+            )[0]
+            token = hit["evidence_ref"]
+            assert token == tokens[0]
+            assert runner.read(bob, evidence_ref=token) == ("📦 Čaj",)
+            opened = context(
+                binary, deployment.reader_url, decisions, deployment.bob_key, evidence_refs=tokens
+            )
+            assert [item["text"] for item in opened] == [r["text"] for r in items[:3]]
+
+        assert bob_http.calls[decisions, "fetch"] == 2 + len(binaries)
+        assert bob_http.calls[reviews, "fetch"] == 2
+        # A match later in the same record cannot extend the approved excerpt.
+        later = context(
+            Path(full), deployment.reader_url, reviews, deployment.read_key, question="faktura"
+        )[0]
+        offset = refs.Location.decode(later["evidence_ref"]).start
+        assert offset > 320 and notes[1]["text"][offset:].startswith(later["excerpt"])
+        assert runner.read(bob, evidence_ref=later["evidence_ref"]) == ()
+        with pytest.raises(ValueError, match="namespace"):
+            runner._saved[decisions].references(reviews)
+        location = refs.Location.decode(tokens[0])
+        assert runner.read(bob, evidence_ref=location._replace(namespace="other").encode()) == ()
+        for invalid in ("", tokens[0][3:], tokens[0] + "="):
+            with pytest.raises(ValueError):
+                runner.read(bob, evidence_ref=invalid)
 
         before = bob_http.calls.copy()
         for field in ("tenant", "repo", "task", "input_version", "expires", "valid_from"):
             assignments[bob] = replace(scope, **{field: "different"})
             assert runner.read(bob) == ()
         del assignments[bob]
-        assert runner.read(bob) == ()
+        assert runner.read(bob, evidence_ref=tokens[0]) == ()
         assert bob_http.calls == before
         expired = replace(scope, expires=time() - 1)
         assignments[bob] = expired
@@ -192,19 +259,37 @@ def test_factory_refs(deployment: Deployment, tmp_path: Path) -> None:
         assert bob_http.edits == 1
         assert bob_http.calls[decisions, "query"] == before[decisions, "query"] + 2
         assert "Private" in compare(ann)
+        for binary in binaries:
+            opened = context(
+                binary, deployment.reader_url, decisions, deployment.bob_key, evidence_refs=tokens
+            )
+            assert opened[0]["text"] == "📦 Čaj"
+            assert opened[1:] == [{"status": "unavailable"}, {"status": "changed"}]
+        assert runner.read(bob, evidence_ref=tokens[1]) == ()
+        assert runner.read(bob, evidence_ref=tokens[2]) == ()
 
         # A separate correction leaves the old quotation's record revision intact.
         items[2]["active"] = False
         items.insert(0, row(5, "Correction"))
         publish(decisions, items)
         assert compare(bob)[0] == "Correction"
-        assert bob_http.calls[decisions, "query"] == before[decisions, "query"] + 3
+        assert bob_http.calls[decisions, "query"] == bob_http.changed[decisions]
 
         # A newer, restricted correction leaves the shared decision active.
         items.insert(0, {**row(6, "Restricted correction"), "readers": ["usr:ann"]})
         publish(decisions, items)
         assert compare(bob)[0] == "Correction"
         assert compare(ann)[0] == "Restricted correction"
+        restricted = runner._refreshed[ann][decisions].tokens[0]
+        for binary in binaries:
+            assert context(
+                binary,
+                deployment.reader_url,
+                decisions,
+                deployment.bob_key,
+                evidence_ref=restricted,
+            ) == [{"status": "unavailable"}]
+        assert runner.read(bob, evidence_ref=restricted) == ()
 
         assert bob_http.calls[reviews, "query"] == bob_http.changed[reviews]
         queries = bob_http.calls[reviews, "query"]
@@ -232,8 +317,8 @@ def test_factory_refs(deployment: Deployment, tmp_path: Path) -> None:
         }
         assert runner.counts["refresh"] == runner.counts["fallback"] >= 4
         assert calls["direct"] == 30
-        http = ann_http.calls.total() + bob_http.calls.total()
         print(
-            f"fyrr {http} HTTP + {calls['live']} live in {seconds['fyrr']:.6f}s, "
+            f"fyrr {calls['paired_http']} HTTP + {calls['paired_live']} live "
+            f"in {seconds['fyrr']:.6f}s, "
             f"direct {calls['direct']} in {seconds['direct']:.6f}s"
         )
