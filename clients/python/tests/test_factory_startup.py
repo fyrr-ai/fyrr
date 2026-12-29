@@ -26,6 +26,40 @@ TASK = b"Implement this change locally."
 QUESTION = "Žluťoučký rollback"
 
 
+def test_stalled_dns(tmp_path: Path) -> None:
+    ticket = tmp_path / "ticket.json"
+    ticket.write_text(
+        json.dumps({"task": "export", "revision": "1", "approved_question": QUESTION})
+    )
+    # Model a libc resolver that cannot dispatch Python signal handlers until it returns.
+    script = """
+import runpy, signal, socket, sys, time
+from pathlib import Path
+
+def stall(*args, **kwargs):
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+    print("resolving", flush=True)
+    time.sleep(6)
+    raise socket.gaierror
+
+socket.getaddrinfo = stall
+packet = runpy.run_path(sys.argv[1])["startup"](Path(sys.argv[2]), "test-key")
+sys.stdout.buffer.write(packet)
+"""
+    started = time.monotonic()
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", script, STARTUP, ticket],
+        env={"FYRR_READER": "https://reader.invalid", "FYRR_NAMESPACE": "main"},
+        capture_output=True,
+        check=True,
+        timeout=8,
+    )
+    assert 2.9 <= time.monotonic() - started < 5
+    marker, _, line = result.stdout.splitlines()
+    assert marker == b"resolving" and not result.stderr
+    assert json.loads(line) == {"outcome": "unavailable", "evidence": []}
+
+
 @pytest.mark.parametrize(
     ("client", "args"), [("claude", "-p"), ("codex", "exec -"), ("gemini", "")]
 )
@@ -68,8 +102,16 @@ def test_factory_startup(deployment: Deployment, tmp_path: Path, client: str, ar
         def do_POST(self) -> None:
             body = self.rfile.read(int(self.headers["Content-Length"]))
             calls.append(json.loads(body))
-            if outage == "stall":
-                time.sleep(6)
+            if outage == "trickle":
+                self.send_response(200)
+                self.end_headers()
+                # Each byte arrives before the socket timeout, but the reply never finishes.
+                for _ in range(7):
+                    try:
+                        self.wfile.write(b" ")
+                    except ConnectionError:
+                        break
+                    time.sleep(1)
                 return
             if outage:
                 self.send_response(503)
@@ -202,10 +244,10 @@ def test_factory_startup(deployment: Deployment, tmp_path: Path, client: str, ar
             assert not start("unavailable", 0, approved_question="fyrr_key_synthetic")
             outage = "busy"
             assert not start("unavailable", 1)
-            outage = "stall"
+            outage = "trickle"
             started = time.monotonic()
             assert not start("unavailable", 1)
-            assert time.monotonic() - started < 5
+            assert 2.9 <= time.monotonic() - started < 5
             del env["FYRR_READER"]
             assert not start("unavailable", 0)
             run(STARTUP, "uninstall", client)

@@ -5,9 +5,9 @@ import base64
 import hashlib
 import json
 import os
-import signal
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Literal
 
@@ -122,10 +122,6 @@ def field(value: object) -> str:
     return value
 
 
-def timeout(*_: object) -> None:
-    raise TimeoutError
-
-
 def startup(ticket: Path, key: str) -> bytes:
     try:
         job = json.loads(ticket.read_bytes())
@@ -148,28 +144,38 @@ def startup(ticket: Path, key: str) -> bytes:
         selection = encode(refs or question)
         if not key or key.encode() in selection or b"fyrr_key_" in selection:
             raise ValueError
-        # A socket timeout alone cannot bound DNS or a trickling response.
-        signal.signal(signal.SIGALRM, timeout)
-        signal.alarm(3)
         reader = httpx.URL(os.environ["FYRR_READER"])
         if reader.scheme != "https" and reader.host not in ("127.0.0.1", "::1"):
             raise ValueError
-        with Client(str(reader), api_key=key, timeout=2, max_retries=0) as client:
-            return lookup(client, os.environ["FYRR_NAMESPACE"], question, refs)
-    except (
-        OSError,
-        ValueError,
-        TypeError,
-        KeyError,
-        AttributeError,
-        RecursionError,
-        httpx.HTTPError,
-        httpx.InvalidURL,
-        FyrrError,
-    ):
+        namespace = os.environ["FYRR_NAMESPACE"]
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, httpx.InvalidURL):
         return packet("unavailable", [])
-    finally:
-        signal.alarm(0)
+
+    result: bytes | None = None
+
+    def read() -> None:
+        nonlocal result
+        try:
+            with Client(str(reader), api_key=key, timeout=2, max_retries=0) as client:
+                result = lookup(client, namespace, question, refs)
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+            RecursionError,
+            httpx.HTTPError,
+            httpx.InvalidURL,
+            FyrrError,
+        ):
+            pass
+
+    # DNS can block Python signal handlers. A slow stream can reset every socket timeout.
+    thread = threading.Thread(target=read, daemon=True)
+    thread.start()
+    thread.join(timeout=3)
+    return packet("unavailable", []) if thread.is_alive() or result is None else result
 
 
 def main() -> int:

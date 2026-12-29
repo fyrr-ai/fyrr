@@ -474,8 +474,10 @@ export FYRR_READER=https://fyrr.example.com FYRR_NAMESPACE=main
 
 Use your reader's base URL without `/mcp` (HTTPS or loopback HTTP). Have
 your secret manager set `FYRR_STARTUP_KEY` to a read-only key for this
-worker. The launcher removes it from the worker environment. The model
-receives the passages, so use only sources it may see.
+worker. The launcher removes it from the worker environment. Run untrusted
+workers under a separate OS user because processes with the same user may
+read the launcher's initial environment. The model receives the passages,
+so use only sources it may see.
 
 Put the worker's instructions in `task.txt`. Separately, have the trusted
 runner prepare `ticket.json`. Approve a few search terms without secrets.
