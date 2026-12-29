@@ -1,0 +1,19 @@
+{
+  "tasks": [
+    {"repo": 0, "rev": 3, "batch": 2, "choices": [8, 4], "link": "Cedar", "reader": "ann"},
+    {"repo": 0, "rev": 4, "batch": 2, "choices": [8, 4], "link": "Maple", "reader": "ben"},
+    {"repo": 1, "rev": 2, "batch": 1, "choices": [6, 3], "link": "Bříza", "reader": "ann"},
+    {"repo": 1, "rev": 3, "batch": 1, "choices": [5, 2], "link": null, "reader": "ben"},
+    {"repo": 2, "rev": 5, "batch": 2, "choices": [9, 3], "link": "Willow", "reader": "ann"},
+    {"repo": 2, "rev": 6, "batch": 2, "choices": [9, 3], "link": "Pine", "reader": "ben"},
+    {"repo": 2, "rev": 7, "batch": 1, "choices": [10, 5], "link": "Elm", "reader": "ann"}
+  ],
+  "sources": {
+    "Cedar": {"readers": ["ann", "ben"], "rev": 3, "rejected": [8], "failed": 8},
+    "Maple": {"readers": ["ann", "ben"], "rev": 4, "rejected": [8, 0], "failed": 0},
+    "Bříza": {"readers": ["ann"], "rev": 1, "rejected": [6], "failed": 6},
+    "Pine": {"readers": ["ann"], "rev": 6, "rejected": [9], "failed": 9},
+    "Elm": {"readers": ["ann"], "rev": 7, "rejected": [0], "failed": 10}
+  },
+  "ci_capacity": [4, 8, 6, 5, null, 3, 5]
+}

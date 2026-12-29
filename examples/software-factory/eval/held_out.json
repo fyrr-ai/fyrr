@@ -1,0 +1,9 @@
+[
+  {"items": 11, "chunks": [4, 4, 3], "approved_max": 4},
+  {"items": 13, "chunks": [8, 5], "approved_max": 8},
+  {"items": 14, "chunks": [6, 6, 2], "approved_max": 6},
+  {"items": 12, "chunks": [5, 5, 2], "approved_max": 5},
+  {"items": 17, "chunks": [9, 8], "approved_max": 9},
+  {"items": 10, "chunks": [3, 3, 3, 1], "approved_max": 3},
+  {"items": 13, "chunks": [5, 5, 3], "approved_max": 5}
+]
