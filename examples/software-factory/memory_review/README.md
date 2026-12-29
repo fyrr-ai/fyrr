@@ -7,10 +7,13 @@ root with uv and the full `fyrr` on PATH, run the [replay](../../../clients/pyth
 ```sh
 cd clients/python
 uv sync --locked
-uv run --locked pytest tests/test_factory_memory_review.py
+uv run --locked pytest -qs tests/test_factory_memory_review.py
 ```
 
-Expect `1 passed`. Two readers see different evidence for the same topic.
+Expect `2 passed`. Two readers see different evidence for the same topic.
+The restore test prints HTTP and storage counts. It runs again (`3 passed`)
+when `FYRR_READER_BIN` points to a reader-only binary or the full binary
+has a sibling build at `../reader/fyrr`.
 
 ## Use the journal
 
@@ -54,3 +57,16 @@ distinct citation set and audience. Each view of an approved set costs
 one owner read for the approval and one worker read for the passages.
 Owner inspection charges both reads to the owner. Keep topics small
 enough for the owner's per-minute limit and a single publication.
+
+## Restore offline
+
+Disconnect workers and drain writes. Keep the **current** private SQLite
+journal independently of the [namespace backup](../../../docs/backup.md).
+An older journal can lack withdrawals and replacements. If the current
+journal is missing or uncertain, keep access closed.
+
+Restore into fresh storage with a new mirror. Reapply current source grants,
+revisions and the owner's authoritative document list before serving reads.
+Reopen the current journal and check versions with `inspect`. A missing
+amendment stays hidden until the owner verifies the original sources and
+approves the correction again. Check each audience's `view` before reconnecting.
