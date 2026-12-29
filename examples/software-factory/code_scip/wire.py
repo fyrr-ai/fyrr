@@ -1,10 +1,11 @@
-"""Bounded subset of scip.proto used by rust-analyzer and scip-typescript."""
+"""Bounded subset of scip.proto used by the approved build tools."""
 
 from array import array
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
+from pathlib import PurePosixPath
 
 Span = tuple[int, int]
 LIMIT = 1 << 20
@@ -54,6 +55,8 @@ class _Fields:
 
 def _positions(source, encoding):
     require(encoding in (1, 2, 3))
+    # Build tools can treat these as line breaks. Only map LF and CRLF.
+    require(source.count(b"\r") == source.count(b"\r\n"))
     # Map code units to UTF-8 bytes. Interior bytes and surrogate halves
     # are not boundaries. Two compact arrays bound memory even for ASCII.
     offsets = array("i", [0])
@@ -115,11 +118,26 @@ def decode(data, sources, digests, artifact_digest):
         require(remaining >= 0 and sha256(source).hexdigest() == digests.get(path))
         require(doc.one(5, source) == source)
         language = doc.one(4).decode().lower()
-        require(
-            (producer[0], language)
-            in {("rust-analyzer", "rust"), ("scip-typescript", "typescript")}
-        )
-        span = _positions(source, doc.one(6, 0))
+        encoding = doc.one(6, 0)
+        # scip-python 0.6.8 omits both fields. Only ASCII has identical
+        # offsets in all three encodings.
+        if producer == ("scip-python", "0.6.8") and not language and not encoding:
+            require(path.endswith(".py") and source.isascii())
+            language, encoding = "python", 1
+        else:
+            require(
+                (producer[0], language)
+                == {
+                    ".rs": ("rust-analyzer", "rust"),
+                    ".ts": ("scip-typescript", "typescript"),
+                    ".tsx": ("scip-typescript", "typescriptreact"),
+                    ".js": ("scip-typescript", "javascript"),
+                    ".jsx": ("scip-typescript", "javascriptreact"),
+                }.get(PurePosixPath(path).suffix)
+            )
+        if producer[0] == "scip-typescript":
+            require(b"\xe2\x80\xa8" not in source and b"\xe2\x80\xa9" not in source)
+        span = _positions(source, encoding)
         functions = {s.one(1) for s in doc.messages(3) if s.one(5, 0) == 17}
         occurrences = []
         for o in doc.messages(2):

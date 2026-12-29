@@ -1,0 +1,14 @@
+{
+  "openapi": "3.0.3",
+  "info": {"title": "Orders", "version": "1"},
+  "paths": {
+    "/orders/retry": {
+      "post": {
+        "operationId": "retryOrder",
+        "x-scip-client": "scip-typescript npm client 1.0.0 `generated.ts`/retry().",
+        "x-scip-handler": "scip-python python service 1 service/retry().",
+        "responses": {"200": {"description": "Order accepted"}}
+      }
+    }
+  }
+}

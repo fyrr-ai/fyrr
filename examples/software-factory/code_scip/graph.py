@@ -1,7 +1,9 @@
 """Build a request-local view. Never expose the unfiltered indexes to a reader."""
 
+import json
 from collections import deque
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from hashlib import sha256
 
 from .wire import LIMIT, Occurrence, Span, decode, require
 
@@ -20,44 +22,26 @@ class Stamp:
 class Syntax:
     definitions: dict[Span, str]
     calls: dict[Span, bool]  # callee token -> direct syntax
-
-
-def syntax(root):
-    """Walk a Rust or TypeScript Tree-sitter tree from the syntax producer."""
-    definitions, calls = {}, {}
-    pending = [root]
-    while pending:
-        node = pending.pop()
-        pending.extend(node.named_children)
-        if node.type in ("function_item", "function_declaration", "method_definition"):
-            method = node.type == "method_definition" or node.parent.type == "declaration_list"
-            definitions[node.byte_range] = "method" if method else "function"
-        if node.type == "call_expression":
-            target = node.child_by_field_name("function")
-            if target.type == "generic_function":
-                target = target.child_by_field_name("function")
-            if target.type == "scoped_identifier":
-                target = target.child_by_field_name("name")
-            if target.type in ("field_expression", "member_expression"):
-                target = target.child_by_field_name("field") or target.child_by_field_name(
-                    "property"
-                )
-            if target:
-                calls[target.byte_range] = target.type == "identifier" and not root.has_error
-    return Syntax(definitions, calls)
+    tagged_definitions: set[Span] = field(default_factory=set)
+    tagged_calls: set[Span] | None = None
+    functions: set[Span] = field(default_factory=set)  # stable function name tokens
+    # Callee token -> absolute import token or relative module path.
+    imported_calls: dict[Span, Span | str] = field(default_factory=dict)
 
 
 @dataclass
 class Index:
     stamp: Stamp
     pins: dict[Project, Stamp]
-    syntax: dict[str, Syntax]
+    syntax: dict[str, Syntax | None]
     producer: tuple[str, str] | None
     documents: dict[str, tuple[str, list[Occurrence]]]
 
 
 def load(stamp, sources, parse, *, pins=None, artifact=None):
     """Use a trusted parser on the same bytes as the approved build manifest."""
+    from .syntax import syntax
+
     require(stamp.revision and stamp.config and stamp.dependencies and len(pins or {}) <= 32)
     require(len(sources) <= 256 and sum(map(len, sources.values())) <= LIMIT)
     producer, documents = None, {}
@@ -65,7 +49,24 @@ def load(stamp, sources, parse, *, pins=None, artifact=None):
         built, digests, digest, data = artifact
         require(built == stamp)
         producer, documents = decode(data, sources, digests, digest)
-    trees = {path: syntax(parse(path, data)) for path, data in sources.items()}
+    trees = {path: syntax(path, parse(path, data)) for path, data in sources.items()}
+    # scip-python omits kinds. For both dynamic languages the definition
+    # itself must also have a stable name, even for calls from another file.
+    for path, (language, occurrences) in documents.items():
+        require(trees[path] is not None)
+        if language in ("python", "javascript", "javascriptreact"):
+            documents[path] = (
+                language,
+                [
+                    replace(
+                        o,
+                        function=o.definition
+                        and (language == "python" or o.function)
+                        and o.span in trees[path].functions,
+                    )
+                    for o in occurrences
+                ],
+            )
     return Index(stamp, pins or {}, trees, producer, documents)
 
 
@@ -76,8 +77,16 @@ class Coverage:
     compiler: str
     producer: tuple[str, str] | None
     language: str | None
-    syntax_calls: int
-    confirmed_calls: int
+    syntax_coverage: tuple[int | None, int] | None
+    semantic_coverage: tuple[int, int] | None
+
+    @property
+    def syntax_calls(self):
+        return self.syntax_coverage[1] if self.syntax_coverage else 0
+
+    @property
+    def confirmed_calls(self):
+        return self.semantic_coverage[0] if self.semantic_coverage else 0
 
 
 @dataclass(frozen=True)
@@ -109,7 +118,7 @@ def _uses(occurrences):
 
 
 class View:
-    def __init__(self, indexes, heads, allowed):
+    def __init__(self, indexes, heads, allowed, *, contract=None):
         require(len(indexes) <= 32)
         self.coverage: dict[tuple[Project, str], Coverage] = {}
         self.definitions: dict[Site, Occurrence] = {}
@@ -144,23 +153,26 @@ class View:
                     occurrences = []
                 same = head.revision == index.stamp.revision
                 status = "stale" if not fresh else "matched" if language else "missing"
+                tagged = len(tree.tagged_calls) if tree and tree.tagged_calls is not None else None
                 self.coverage[project, path] = Coverage(
                     index.stamp.revision,
                     same,
                     status,
                     index.producer,
                     language,
-                    len(tree.calls) if same else 0,
-                    0,
+                    (tagged, len(tree.calls)) if same and tree else None,
+                    None,
                 )
-                if same:
+                if same and tree:
                     visible[project, path] = tree, occurrences
                     for o in occurrences:
                         if o.definition:
                             self.definitions[project, path, o.span] = o
 
         for (project, path), (tree, occurrences) in visible.items():
+            source = self.coverage[project, path]
             calls = tree.calls.copy()
+            by_span = {o.span: o.symbol for o in occurrences} if tree.imported_calls else {}
             projects = (project, *indexes[project].pins)
             owners = {}
             for o, owner in _uses(occurrences):
@@ -172,21 +184,66 @@ class View:
                 target = candidates[0] if len(candidates) == 1 else None
                 if target not in self.definitions or o.symbol.startswith("local "):
                     continue
+                target_coverage = self.coverage[target[:2]]
+                if source.producer and target_coverage.producer:
+                    if source.producer[0] != target_coverage.producer[0]:
+                        continue
+                elif source.language != target_coverage.language:
+                    # Hand-built indexes can omit the producer.
+                    continue
                 kind = "reference"
                 if o.span in calls:
                     if not calls[o.span] or not self.definitions[target].function:
                         continue
+                    # scip-python can resolve through a conditional re-export.
+                    # Require the imported module to own the function directly.
+                    module = tree.imported_calls.get(o.span)
+                    if isinstance(module, str):
+                        paths = (module + ".py", module + "/__init__.py")
+                        if not module or target[0] != project or target[1] not in paths:
+                            continue
+                    elif (
+                        module and by_span.get(module) != o.symbol.rpartition("/")[0] + "/__init__:"
+                    ):
+                        continue
                     kind = "confirmed_call"
                     del calls[o.span]
                 self.edges.append(Edge(caller, use, target, kind))
-            key = project, path
-            self.coverage[key] = replace(
-                self.coverage[key], confirmed_calls=len(tree.calls) - len(calls)
-            )
+            if source.compiler == "matched":
+                total = len(tree.calls)
+                self.coverage[project, path] = replace(
+                    source, semantic_coverage=(total - len(calls), total)
+                )
             for span in sorted(calls):
                 self.edges.append(
                     Edge(owners.get(span), (project, path, span), None, "possible_invocation")
                 )
+
+        if contract is not None:
+            client, handler, schema_path, route, method, digest, data = contract
+            if not allowed(client[0], schema_path):
+                return
+            require(len(data) <= LIMIT and sha256(data).hexdigest() == digest)
+            require(isinstance(route, str) and isinstance(method, str))
+            try:
+                operation = json.loads(data)["paths"][route][method]
+                symbols = operation["x-scip-client"], operation["x-scip-handler"]
+            except (KeyError, IndexError, TypeError, RecursionError) as error:
+                raise ValueError("invalid service contract") from error
+            for symbol in symbols:
+                require(
+                    isinstance(symbol, str) and symbol.strip() and not symbol.startswith("local ")
+                )
+            endpoints = []
+            for (project, stamp), symbol in zip((client, handler), symbols, strict=True):
+                site = targets.get((project, symbol))
+                if heads.get(project) != stamp or site not in self.definitions:
+                    return
+                if not self.definitions[site].function:
+                    return
+                endpoints.append(site)
+            origin, destination = endpoints
+            self.edges.append(Edge(origin, origin, destination, "service_contract"))
 
     def walk(self, start: Site, *, incoming=False, depth=1, limit=20, references=False):
         require(1 <= depth <= 8 and 1 <= limit <= 100)

@@ -1,26 +1,19 @@
+import json
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 
 import pytest
-import tree_sitter_rust as rust
-import tree_sitter_typescript as ts
-from tree_sitter import Language, Parser, Query, QueryCursor
 
-from .graph import Stamp, View, load, syntax
+from .graph import Stamp, View, load
+from .syntax import GRAMMARS, parse
 from .wire import LIMIT, _positions, decode
 
 FIX = Path(__file__).parent / "fixtures"
-RUST = Language(rust.language())
-TS = Language(ts.language_typescript())
 APP, BRIDGE, SERVICE = ("app", "main"), ("bridge", "release"), ("service", "main")
 A = Stamp("a", "debug", "lock")
 LIB = "src/lib.rs"
 SRC = {f"src/{p.name}": p.read_bytes() for p in (FIX / "src").glob("*.rs")}
-
-
-def parse(path, data):
-    return Parser(TS if path.endswith(".ts") else RUST).parse(data).root_node
 
 
 def digest(data):
@@ -101,7 +94,7 @@ def test_typescript():
     assert graph.walk(target, incoming=True) == uses[1:]
 
 
-def test_chain():
+def chain():
     indexes = {}
     for project, pins in [(APP, {BRIDGE: A}), (BRIDGE, {SERVICE: A}), (SERVICE, {})]:
         path = project[0] + ".rs"
@@ -109,6 +102,11 @@ def test_chain():
         indexes[project] = load(
             A, sources, parse, pins=pins, artifact=manifest("chain/" + path, sources)
         )
+    return indexes
+
+
+def test_chain():
+    indexes = chain()
     heads = dict.fromkeys(indexes, A)
     grants = {"owner": set(indexes), "reader": {APP, SERVICE}}
 
@@ -117,6 +115,8 @@ def test_chain():
 
     graph = query("owner")
     start, bridge, end = [site(graph, f" {fn}().") for fn in ("start", "forward", "retry")]
+    assert graph.coverage[BRIDGE, "bridge.rs"].syntax_coverage == (0, 1)
+    assert graph.coverage[BRIDGE, "bridge.rs"].semantic_coverage == (1, 1)
     calls = graph.walk(start, depth=2)
     assert [e.target for e in calls] == [bridge, end]
     assert graph.walk(end, depth=2, incoming=True) == calls[::-1]
@@ -140,19 +140,145 @@ def test_chain():
     assert vars(query("owner")) == vars(hidden)
 
 
+MATRIX = FIX / "matrix"
+WEB, API = ("client", "main"), ("api", "release")
+SCHEMA = (MATRIX / "openapi.json").read_bytes()
+SHA = "21144481a361ce9f4ad649fa9262dabac12ae8c771ae44acba4c19a6a2be970e"
+CONTRACT = ((WEB, A), (API, A), "openapi.json", "/orders/retry", "post", SHA, SCHEMA)
+
+
+def matrix():
+    indexes = {}
+    hashes = json.loads((MATRIX / "sha256.json").read_bytes())
+    for project, artifact, suffixes in [
+        (WEB, "ts.scip", (".ts", ".js", ".tsx", ".jsx")),
+        (API, "py.scip", (".py",)),
+    ]:
+        sources = {p: (MATRIX / p).read_bytes() for p in hashes if p.endswith(suffixes)}
+        build = A, hashes, hashes[artifact], (MATRIX / artifact).read_bytes()
+        indexes[project] = load(A, sources, parse, artifact=build)
+    return indexes
+
+
 def test_syntax():
-    code = b"impl Foo { fn run(&self) { b::retry(); retry::<T>(); self.retry(); f(); } }"
-    root = parse(LIB, code)
-    tags = QueryCursor(Query(RUST, rust.TAGS_QUERY)).captures(root)
-    assert tags["definition.function"] == tags["definition.method"]
-    tree = syntax(root)
-    assert list(tree.definitions.values()) == ["method"]
-    assert len(tags["reference.call"]) == 2
-    assert [code[slice(*s)] for s in sorted(tree.calls)] == [b"retry", b"retry", b"retry", b"f"]
-    graph = view(load(A, {LIB: code}, parse))
-    assert graph.coverage[APP, LIB].compiler == "missing"
-    assert len(graph.edges) == 4
+    from code_symbols.labelled_sources import matrix as symbols
+
+    sources = {p.name: p.read_bytes() for p in MATRIX.iterdir() if p.suffix in GRAMMARS}
+    sources.update({f.path: f.data for f in symbols()})
+    sources["alias.py"] = b"def retry(): pass\ntype retry = int\nretry()\n"
+    sources["generic.py"] = b"def retry(): pass\ntype retry[T] = list[T]\nretry()\n"
+    index = load(A, sources, parse)
+    graph = view(index)
+    supported = {"rust", "python", "typescript", "javascript", "jsx", "tsx"}
+    for file in symbols():
+        coverage = graph.coverage[APP, file.path]
+        assert (coverage.syntax_coverage is not None) == (file.facts[0]["language"] in supported)
+        assert coverage.semantic_coverage is None
+    for path, tagged, names in [
+        ("calls.rs", 2, ["retry", "retry", "retry", "f"]),
+        ("service.py", 3, ["retry", "run", "f"]),
+        ("app.ts", None, ["rerun", "rerun", "retry", "retry", "f"]),
+    ]:
+        tree = index.syntax[path]
+        assert [sources[path][slice(*s)].decode() for s in sorted(tree.calls)] == names
+        coverage = graph.coverage[APP, path]
+        assert coverage.syntax_coverage == (tagged, len(names))
+        assert coverage.semantic_coverage is None
+    for path in ("alias.py", "generic.py"):
+        assert list(index.syntax[path].calls.values()) == [False]
+    tree = index.syntax["calls.rs"]
+    assert sorted(tree.definitions.values()) == ["function", "function", "method", "method"]
+    assert tree.tagged_definitions == set(tree.definitions)
     assert all(e.kind == "possible_invocation" and e.target is None for e in graph.edges)
+
+
+def test_matrix():
+    indexes = matrix()
+    indexes[SERVICE] = load(A, SRC, parse, artifact=manifest("a", SRC), pins={WEB: A, API: A})
+    heads = dict.fromkeys(indexes, A)
+
+    def query(contract=None, hidden=None):
+        return View(indexes, heads, lambda p, path: (p, path) != hidden, contract=contract)
+
+    graph = query()
+    assert all(e.target is None or e.use[0] == e.target[0] for e in graph.edges)
+    binding = site(graph, "`generated.ts`/retry().")
+    handler = site(graph, "service/retry().")
+    assert graph.walk(site(graph, "`app.ts`/start()."))[0].target == binding
+    assert graph.walk(site(graph, "service/Service#run()."))[0].target == handler
+    assert graph.coverage[WEB, "app.ts"].semantic_coverage == (2, 5)
+    assert graph.coverage[API, "service.py"].semantic_coverage == (1, 3)
+    assert [e.target for e in graph.walk(site(graph, "`api.m`/go()."))] == [
+        site(graph, "`api.x`/direct()."),
+        site(graph, " api/local()."),
+    ]
+    assert any(e.use[1] == "public.ts" and e.target == binding for e in graph.edges)
+    for path in ("worker.js", "form.tsx", "panel.jsx"):
+        assert graph.coverage[WEB, path].syntax_coverage == (None, 2)
+        assert graph.coverage[WEB, path].semantic_coverage == (1, 2)
+        assert any(
+            e.use[1] == path and e.target == binding and e.kind == "confirmed_call"
+            for e in graph.edges
+        )
+    assert graph.walk(site(graph, "`app.ts`/Base#"), references=True)[0].target == site(
+        graph, "`app.ts`/Service#"
+    )
+    assert graph.walk(site(graph, "`app.ts`/Child#"), references=True)[0].target == site(
+        graph, "`app.ts`/Base#"
+    )
+    for project, path, names in [
+        (WEB, "app.ts", [b"retry", b"retry", b"f"]),
+        (API, "service.py", [b"run", b"f"]),
+        (WEB, "rebound.js", [b"retry"]),
+        (WEB, "caller.ts", [b"again"]),
+        (API, "wildcard.py", [b"retry"]),
+        (API, "api/m.py", [b"retry"]),
+        (
+            API,
+            "rebound.py",
+            b"over decorated twice wrapped retry indirect send captured".split(),
+        ),
+    ]:
+        data = (MATRIX / path).read_bytes()
+        assert [
+            data[slice(*e.use[2])]
+            for e in graph.edges
+            if e.use[:2] == (project, path) and e.target is None
+        ] == names
+    assert graph.coverage[API, "rebound.py"].semantic_coverage == (2, 10)
+    _, _, _, route, method, _, _ = CONTRACT
+    assert f'fetch("{route}", {{ method: "{method.upper()}"' in (MATRIX / binding[1]).read_text()
+    linked = query(CONTRACT)
+    assert not linked.walk(binding)
+    (edge,) = [e for e in linked.walk(binding, references=True) if e.kind == "service_contract"]
+    assert edge.target == handler
+    assert vars(query(CONTRACT, (WEB, "openapi.json"))) == vars(graph)
+    schema = json.loads(SCHEMA)
+    schema["paths"][route][method]["x-scip-handler"] = None
+    bad = json.dumps(schema).encode()
+    with pytest.raises(ValueError):
+        query((*CONTRACT[:-2], digest(bad), bad), (WEB, "generated.ts"))
+    assert edge in linked.walk(handler, references=True, incoming=True)
+    with pytest.raises(ValueError):
+        query((*CONTRACT[:-1], SCHEMA + b" "))
+    assert query(CONTRACT, (API, "service.py")).walk(binding, references=True) == graph.walk(
+        binding, references=True
+    )
+    # Without a position encoding, a non-ASCII source cannot be mapped safely.
+    changed = {"service.py": (MATRIX / "service.py").read_bytes() + "# π".encode()}
+    with pytest.raises(ValueError):
+        load(A, changed, parse, artifact=manifest("matrix/py", changed))
+    heads[WEB] = replace(A, config="changed")
+    assert not query(CONTRACT).walk(binding, references=True)
+
+    # The same relative paths in a pinned project cannot satisfy local imports.
+    path = "api/m.py"
+    api = indexes[API]
+    caller = replace(
+        api, pins={API: A}, syntax={path: api.syntax[path]}, documents={path: api.documents[path]}
+    )
+    split = View({APP: caller, API: api}, {APP: A, API: A}, lambda p, path: True)
+    assert split.coverage[APP, path].semantic_coverage == (0, 3)
 
 
 def test_untrusted_input():
@@ -173,6 +299,15 @@ def test_untrusted_input():
 
 
 def test_offsets():
+    for source in (b'HELP = """one\rtwo"""', b"end\r"):
+        with pytest.raises(ValueError):
+            _positions(source, 1)
+    path = "src/client.ts"
+    data = (FIX.parents[3] / "clients/typescript" / path).read_bytes()
+    for separator in ("\u2028", "\u2029"):
+        sources = {path: data + separator.encode()}
+        with pytest.raises(ValueError):
+            load(A, sources, parse, artifact=manifest("client", sources))
     text = "Příliš 🧪"
     source = f"//\r\n{text}rerun()".encode()
     for encoding, codec, width in [(1, "utf8", 1), (2, "utf-16-le", 2), (3, "utf-32-le", 4)]:

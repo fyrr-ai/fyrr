@@ -4,11 +4,22 @@ This offline example checks which definition a call names. Run from the reposito
 
 ```sh
 cd connectors
-uv run --locked --all-extras --with tree-sitter==0.27.0 --with tree-sitter-rust==0.24.2 \
-  --with tree-sitter-typescript==0.23.2 pytest -q ../examples/software-factory/code_scip
+uv run --locked --all-extras pytest -q ../examples/software-factory/code_scip
 ```
 
-The six tests use real SCIP protobufs. The Rust fixtures come from rust-analyzer
+For the HTTP replay, put a full build of `fyrr` on PATH (needs v0.3.0).
+Run from `connectors`.
+
+```sh
+cd ../clients/python
+uv run --locked pytest -q tests/test_factory_code_scip.py
+```
+
+The replay checks the bytes each identity can fetch at one publication.
+It revokes access to the schema first, then to the middle repository
+and the Python files, repeating the traversal after each change.
+
+The tests use real SCIP protobufs. The Rust fixtures come from rust-analyzer
 1.100.1 with the adjacent project manifests. For `b.scip` only the import in
 `src/lib.rs` changes to `use b::retry as rerun;`. The chain splits one build
 by crate to model three separately authorized repositories. The TypeScript
@@ -17,20 +28,48 @@ scip-typescript 0.6.2 on `clients/typescript` at `94fd1698d`. If the client
 changes, regenerate the excerpt and source digest together in an approved build.
 All fixtures omit machine paths.
 
+The [matrix](fixtures/matrix) pairs scip-typescript 0.6.2 and scip-python
+0.6.8 output with [source and artifact hashes](fixtures/matrix/sha256.json).
+Python output lacks a position encoding, so this example accepts only ASCII
+for that compiler. Syntax alone accepts UTF-8. JavaScript and JSX use the
+TypeScript and TSX grammars on their shared syntax. Other languages in the
+[declaration matrix](../code_symbols/labelled_sources.py) have unknown coverage.
+
 - **Syntax** costs one local Tree-sitter parse per file. A possible invocation has
-  a byte span but no verified target. No compiler or service runs here.
+  a byte span and an unknown target (`None`). `syntax_coverage` reports
+  (calls also found by default tags, calls found by walking the tree).
+  Rust tags find two of the four calls in [calls.rs](fixtures/matrix/calls.rs).
+  The pinned TypeScript wheel lacks the inherited JavaScript call query.
+  For TS, TSX, JS and JSX the pair is `(None, walked calls)`.
 - **Compiler evidence** costs an isolated build plus hashing and decoding.
   Supply `load` with immutable sources and a trusted manifest binding the build
   stamp, source SHA-256 digests and artifact SHA-256 to the approved bytes.
   Include the full dependency closure in the stamp and pin cross-project builds.
   A direct call needs a unique SCIP function definition and matching syntax.
   Taking a function value is a reference. Methods and indirect calls stay uncertain.
+  Python, JS and JSX also check for repeated bindings in the caller and target
+  files. This conservative check can miss a valid call when nested scopes reuse
+  a name. Python calls through re-exports, calls to decorated functions and
+  calls into or out of files with wildcard imports stay uncertain.
+  Relative imports must point to the defining file in the same project.
+  Absolute imports in a `src/` layout can stay uncertain, for example
+  `from pkg.x import f` in `src/pkg/m.py`.
+  This example does not detect dynamic attribute patches such as `a.retry = other`.
+  Use LF or CRLF for SCIP sources. JS and TS line separators U+2028 and
+  U+2029 are unsupported.
+  `semantic_coverage` reports (confirmed calls, walked calls). Missing or
+  stale evidence gives `None`. No compiler or service runs during import.
   Invalid input raises `ValueError`. Omit the artifact for syntax alone.
+- **Service contracts** use an approved [OpenAPI operation](fixtures/matrix/openapi.json).
+  Pass `View` the two project and stamp pairs, schema path in the client project,
+  route, method, approved digest and schema bytes as in [the test](test_graph.py).
+  The reader must have access to the schema. The operation names exact
+  SCIP identities in `x-scip-client` and `x-scip-handler`. Both definitions must
+  be unique, readable and current. Use `references=True` to follow this link.
+  It proves a binding and says nothing about runtime dispatch.
 - **Traversal** rebuilds a filtered view per request with current branch heads
   and file grants. Discard it after the request. Missing or stale pins suppress
-  compiler evidence. Coverage counts parsed and confirmed calls separately.
-  `matched` only compares supplied snapshots. Publication and live invalidation
-  are outside this example.
+  compiler evidence. `matched` only compares supplied snapshots.
 
 Each project fits in 256 files, 1 MiB of source and 1 MiB of packed-range SCIP.
 A view accepts 32 projects. A walk scans visible edges per visited definition,
