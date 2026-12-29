@@ -19,10 +19,12 @@ uv run --locked pytest -qs tests/test_factory_refs.py
 
 The [test](../../../clients/python/tests/test_factory_refs.py) starts a
 local reader and writer. Five workers alternate between two identities.
-It then changes grants and decisions and removes one source. Expect one
+The test replays references in both directions with the full CLI and,
+in the CI binary layout, its reader-only sibling. It then changes grants
+and decisions and removes one source. Expect one
 passing test and totals for reader requests, live checks and direct file
-reads, including discovery and the failed lookup. Times exclude setup
-and publication. These small local files favor direct reading.
+reads, including discovery and failed lookups. The comparison excludes
+setup, publication and CLI checks. These small local files favor direct reading.
 
 ## Connect a runner
 
@@ -52,8 +54,26 @@ of a longer record.
   Keep one client per worker identity for the task. An unchanged batch
   replays the saved selection and cannot discover additional evidence
   visible only to a different worker. Start a new lookup for wider discovery.
-- `EvidenceRef.encode` and `decode` handle private, reversible tokens in
-  memory. They carry record coordinates and revision, never authority.
-  Keep them inside the runner. CLI reference replay remains unverified.
-  Inspect `counts` for searches, revalidations, reuse, rejected checks,
+- Inspect `counts` for searches, revalidations, reuse, rejected checks,
   fallbacks and refreshes. An empty tuple means no evidence was released.
+
+## Replay a CLI citation
+
+Pass a [`fyrr context`](../../../docs/cli.md#fyrr-context) hit unchanged
+as `runner.read(worker, evidence_ref=hit["evidence_ref"])`. The reference
+only selects a matching passage from the worker's authorized task results.
+The namespace, document, record, revision and Unicode start must match.
+The runner keeps the exact end separately. A different or obsolete
+location returns an empty tuple. Use `runner.read(worker)` to see current
+corrections. Malformed references raise `ValueError`.
+
+For [check recovery](../cross_client_recovery/README.md), retain
+`batch.references(namespace)` from the original lookup. This pairs each
+location with its saved end and checks the namespace. A CLI token alone
+cannot reconstruct the approved window.
+
+The runner saves the same reversible `v1.` strings. Keep them private.
+The trusted runner can send them as `evidence_refs` on standard input to
+`fyrr context read` under the worker's identity. The CLI checks published
+permissions and can read past the excerpt. Use the runner for assignment,
+window and live grant checks before releasing evidence.

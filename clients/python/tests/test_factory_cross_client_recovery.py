@@ -153,10 +153,12 @@ def test_cross_client_recovery(
         scope = refs.Scope(job.tenant, job.repo, job.task, job.revision, now - 1, job.expires_at)
         lookup = refs.Handoff(scope, {namespace: 3}, assignment=lambda _: scope, live=None)
         assert len(lookup.read(ann)) == 3
-        original = tuple(refs.EvidenceRef.decode(t) for t in lookup._saved[namespace].tokens)
+        original = lookup._saved[namespace].references(namespace)
         shared = original[:2]
         source = shared[0].document()
         assert source["root_id"] == "cart-test"
+        assert source["window"]["start"] == 0
+        assert source["window"]["end"] == len(rows[2]["text"])
         patch = "b" * 40
 
         def resume(plan: Any, current: str | None = patch, changed: bool = False) -> Any:

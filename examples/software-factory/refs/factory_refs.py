@@ -27,7 +27,43 @@ class Scope:
     expires: float
 
 
+class Location(NamedTuple):
+    namespace: str
+    source: str
+    root: str
+    record: str
+    revision: str
+    start: int
+
+    def encode(self) -> str:
+        data = json.dumps(self, ensure_ascii=False, separators=(",", ":")).encode()
+        return "v1." + urlsafe_b64encode(data).rstrip(b"=").decode()
+
+    @classmethod
+    def decode(cls, token: str) -> Location:
+        if not token.startswith("v1.") or len(token) > 65536:
+            raise ValueError("invalid evidence reference")
+        try:
+            fields = json.loads(urlsafe_b64decode(token[3:] + "==="))
+        except (ValueError, RecursionError):
+            raise ValueError("invalid evidence reference") from None
+        if (
+            not isinstance(fields, list)
+            or len(fields) != 6
+            or not all(isinstance(s, str) and s for s in fields[:5])
+            or type(fields[5]) is not int
+            or not 0 <= fields[5] < 2**32
+        ):
+            raise ValueError("invalid evidence reference")
+        ref = cls(*fields)
+        if ref.encode() != token:
+            raise ValueError("noncanonical evidence reference")
+        return ref
+
+
 class EvidenceRef(NamedTuple):
+    """The runner's exact window, also bound to the check by Recovery."""
+
     source: str
     root: str
     record: str
@@ -35,13 +71,8 @@ class EvidenceRef(NamedTuple):
     start: int
     end: int
 
-    def encode(self) -> str:
-        return urlsafe_b64encode(json.dumps(self).encode()).decode()
-
-    @classmethod
-    def decode(cls, token: str) -> EvidenceRef:
-        # Only the runner's own in-memory tokens cross this boundary.
-        return cls(*json.loads(urlsafe_b64decode(token)))
+    def location(self, namespace: str) -> Location:
+        return Location(namespace, self.source, self.root, self.record, self.revision, self.start)
 
     def document(self) -> FetchDocument:
         return {
@@ -59,6 +90,16 @@ class EvidenceRef(NamedTuple):
 class Batch(NamedTuple):
     publication: str
     tokens: tuple[str, ...]
+    ends: tuple[int, ...]
+
+    def references(self, namespace: str) -> tuple[EvidenceRef, ...]:
+        refs = []
+        for token, end in zip(self.tokens, self.ends, strict=True):
+            loc = Location.decode(token)
+            if loc.namespace != namespace:
+                raise ValueError("wrong evidence namespace")
+            refs.append(EvidenceRef(loc.source, loc.root, loc.record, loc.revision, loc.start, end))
+        return tuple(refs)
 
 
 LiveCheck = Callable[[Client, str, tuple[EvidenceRef, ...]], set[EvidenceRef] | None]
@@ -94,15 +135,24 @@ class Handoff:
         except UNAVAILABLE:
             return False
 
-    def read(self, worker: Client) -> tuple[str, ...]:
+    def read(self, worker: Client, *, evidence_ref: str | None = None) -> tuple[str, ...]:
         """Only literal evidence crosses into any worker, including a blind reviewer."""
-        passages = []
+        selected = Location.decode(evidence_ref) if evidence_ref is not None else None
+        passages: list[str] = []
         for namespace, limit in self._limits.items():
+            if selected and selected.namespace != namespace:
+                continue
             if not self._assigned(worker):
                 self.counts["rejection"] += 1
                 return ()
             try:
-                passages.extend(self._resolve(worker, namespace, limit))
+                # A CLI citation can narrow an authorized result, never supply a fetch target.
+                current = self._resolve(worker, namespace, limit)
+                passages.extend(
+                    text
+                    for ref, text in current.items()
+                    if not selected or ref.location(namespace) == selected
+                )
             except UNAVAILABLE:
                 self.counts["rejection"] += 1
         if not self._assigned(worker):
@@ -110,7 +160,7 @@ class Handoff:
             return ()
         return tuple(passages)
 
-    def _resolve(self, worker: Client, namespace: str, limit: int) -> list[str]:
+    def _resolve(self, worker: Client, namespace: str, limit: int) -> Passages:
         # A narrower refresh must never replace another worker's selection.
         saved = self._refreshed.get(worker, {}).get(namespace) or self._saved.get(namespace)
         denied: list[DocumentKey] = []
@@ -128,11 +178,11 @@ class Handoff:
             ]
             if current and not denied:
                 self.counts["reuse"] += 1
-                return list(current.values())
+                return current
             self.counts["rejection"] += 1
             self.counts["fallback"] += 1
             if not self._assigned(worker):
-                return []
+                return {}
 
         self.counts["refresh" if saved else "original_search"] += 1
         result = worker.query(
@@ -155,7 +205,7 @@ class Handoff:
         meta = result["metadata"]
         if meta["stale_version"] or meta["degraded"] or result.get("truncated"):
             self.counts["rejection"] += 1
-            return []
+            return {}
         found: Passages = {}
         for hit in result["hits"]:
             excerpt = hit["excerpt"]
@@ -174,8 +224,12 @@ class Handoff:
             self.counts["rejection"] += 1
         if allowed:
             batches = self._refreshed.setdefault(worker, {}) if saved else self._saved
-            batches[namespace] = Batch(meta["publication_id"], tuple(r.encode() for r in allowed))
-        return list(allowed.values())
+            batches[namespace] = Batch(
+                meta["publication_id"],
+                tuple(r.location(namespace).encode() for r in allowed),
+                tuple(r.end for r in allowed),
+            )
+        return allowed
 
     def _allowed(self, worker: Client, namespace: str, found: Passages) -> Passages:
         if not found or self._live is None:
@@ -187,7 +241,7 @@ class Handoff:
 
     @staticmethod
     def _fetch(worker: Client, namespace: str, saved: Batch) -> Passages:
-        refs = tuple(EvidenceRef.decode(token) for token in saved.tokens)
+        refs = saved.references(namespace)
         page = worker.fetch(
             namespace, {"documents": [r.document() for r in refs], "consistency": "strong"}
         )
