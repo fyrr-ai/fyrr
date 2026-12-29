@@ -346,6 +346,14 @@ across restarts until `withdrawn` confirms each ID. Retry unconfirmed requests
 under the original assignment and author at the requested version after
 replay, before running `purge_restored` to repeat deletes and verify the
 remaining count and contents. Keep workers disconnected on any failure.
+
+With the [memory administration example](../examples/software-factory/memory_admin/README.md),
+keep the current review journal and copy inventory alongside the runner ledger.
+Retry a lost withdrawal reply through `Admin.run` with the original job and
+request. Before reconnecting, repeat the operator audit on the restored stores.
+Check every review revision and its private approvals, even when the current
+view is empty. A backup can bring those approvals back.
+
 Recheck assignments and grants before reopening. A successful
 purge verifies active records only. [Old files and copies](operations.md#what-a-delete-leaves-and-until-when)
 have no guaranteed erasure time.

@@ -828,6 +828,17 @@ hold the lease, or many namespaces wait for their turn.
 **To be faster**, run `fyrr writer maintain` after the delete, and again when the older
 versions are `purge_window` old. This does not shorten the time of the temporary files.
 
+#### Verify removal of a task finding (needs v0.3.0)
+
+In the [memory administration example](../examples/software-factory/memory_admin/README.md),
+use `inspect` to trace a finding while access is still valid. When a contributing
+source is deleted, call `admin.control(token, "delete", "source", ref)` to
+block dependent findings. Have the review owner close affected reviews.
+Run `admin.audit(token, retry=True)` as the project operator. Check
+`outstanding` for each ID. Retry `unknown` and `failed` stores and follow up
+on `retained` copies with their owners. Only a verified zero counts as
+`purged` for that store.
+
 #### Temporary files
 
 **A temporary file can hold deleted text longer than any version does.** A sync first

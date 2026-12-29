@@ -47,6 +47,13 @@ read the same notes. Never share or reassign it. The writer derives ownership fr
 the key configuration. Treat the client label as self-reported. Deletion removes the
 note from the current publication. Retained versions can still contain it.
 
+Keep personal notes outside the [project memory runner](../examples/software-factory/memory_admin/README.md),
+its key scope and its removal inventory. A project operator can audit removals
+without gaining access to finding text. Inspection and export still require
+the original audience, current assignment and access to every source.
+Keep the ledger and review receipts private to the runner. Return removal
+counts only to authorized operators.
+
 ## Who may read what
 
 **Who is asking:**
