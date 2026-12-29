@@ -70,7 +70,7 @@ def test_shared_activity(
                 "settings": {"write_api": {"open": False}},
                 "upserts": [
                     {"id": ref, "readers": both, "text": "source"}
-                    for ref in (job.repo, job.task, path, symbol, source, "reply")
+                    for ref in (job.repo, job.task, path, symbol, source, "reply", "PROJ:123")
                 ],
             },
         )
@@ -128,7 +128,11 @@ def test_shared_activity(
                 assert runner.publish(1, now, **status)
                 assert not runner.publish(1, now, **status)
                 now += 1
-                assert not runner.publish(2, now, **status)
+                assert not runner.publish(3, now, **status)
+                runner = replace(runner, memory=replace(store))
+                cleared = status | {"blocking_question": None}
+                assert not runner.publish(2, now, **cleared)
+                assert not runner.publish(3, now, **cleared)
                 assert len(writes) == 1
                 first = hint()
                 assert first["advisory_only"] and first["pending_answer"]
@@ -136,7 +140,13 @@ def test_shared_activity(
                 assert first["worker"] == "ann" and first["age_seconds"] == 1
                 assert first["shared_paths"] == [path] and first["separate_branches"]
                 assert first["possible_symbol_conflicts"] == [symbol]
-                assert first["last_verified_check"] == "unknown"
+                assert first["status"] == "active" and first["last_verified_check"] == "unknown"
+                checks.rmdir()
+                assert hint() == first
+                checks.mkdir(mode=0o700)
+                checks.chmod(0o755)
+                assert hint() == first
+                checks.chmod(0o700)
                 assert runner.hint("bob", work) == unknown
                 assert runner.hint("bob", replace(work, task="cart")) == first | {
                     "shared_paths": [],
@@ -149,14 +159,14 @@ def test_shared_activity(
                     admin.write(rights, {"patches": [{"id": ref, "readers": ["usr:ann"]}]})
                     assert hint() == unknown
                     assert not runner.answer(
-                        "bob", "reply", "EUR", version=1, event_seq=3, event_ts=now
+                        "bob", "reply", "EUR", version=1, event_seq=4, event_ts=now
                     )
                     admin.write(rights, {"patches": [{"id": ref, "readers": both}]})
-                assert runner.answer("bob", "reply", "EUR", version=1, event_seq=3, event_ts=now)
+                assert runner.answer("bob", "reply", "EUR", version=1, event_seq=4, event_ts=now)
                 assert not runner.answer(
-                    "bob", "reply", "USD", version=1, event_seq=4, event_ts=now
+                    "bob", "reply", "USD", version=1, event_seq=5, event_ts=now
                 )
-                assert runner.answer("bob", "reply", "Kč", version=2, event_seq=4, event_ts=now)
+                assert runner.answer("bob", "reply", "Kč", version=2, event_seq=5, event_ts=now)
                 assert hint()["answer"] == {"author": "bob", "source": "reply", "text": "Kč"}
                 assert not hint()["pending_answer"]
                 assert not runner.publish(3, now, **(status | {"role": "editor"}))
@@ -188,6 +198,9 @@ def test_shared_activity(
                 admin.write(rights, {"patches": [{"id": source, "readers": both}]})
                 now = verified["expires_at"]
                 assert hint()["last_verified_check"] == "unknown"
+                (result,) = checks.iterdir()
+                result.write_text("{")
+                assert hint()["last_verified_check"] == "unknown"
                 admin.write(rights, {"patches": [{"id": "reply", "readers": ["usr:ann"]}]})
                 assert hint() == unknown
                 admin.write(rights, {"patches": [{"id": "reply", "readers": both}]})
@@ -208,15 +221,20 @@ def test_shared_activity(
                     assignments[job.assignment] = job
                     if reason == "expire":
                         now -= 1
-                    assert not runner.publish(5, now, **(status | {"role": "editor"}))
+                    assert not runner.publish(6, now, **(status | {"role": "editor"}))
                     assert not runner.answer(
-                        "bob", "reply", "USD", version=3, event_seq=6, event_ts=now
+                        "bob", "reply", "USD", version=3, event_seq=7, event_ts=now
                     )
                     job = replace(job, assignment=uuid4().hex, expires_at=now + 600)
                     assignments[job.assignment] = job
                     runner = replace(runner, job=job)
                     assert runner.publish(1, now, **status)
-                assert hint()["worker"] == "ann"
+                job = replace(job, assignment="a2", task="PROJ:123")
+                assignments[job.assignment] = job
+                runner = replace(runner, job=job)
+                assert runner.publish(1, now, **status)
+                active = hint()
+                assert active["status"] == "active" and active["last_verified_check"] == "unknown"
             finally:
                 worker.terminate()
                 worker.wait(timeout=10)

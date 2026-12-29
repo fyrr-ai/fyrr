@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx
 from recovery import check_event
-from task_memory import Job, TaskMemory
+from task_memory import Job, TaskMemory, _valid
 
 from fyrr_client import FyrrError
 
@@ -79,15 +79,34 @@ class Activity:
         if previous:
             if event_seq <= previous["event_seq"] or event_ts < previous["event_ts"]:
                 return False
-            if all(previous.get(k) == v for k, v in data.items()):
-                return False
             request.update(op="correct", version=previous["version"])
         else:
             request.update(op="remember", evidence_refs=[self.job.task])
         request["text"] = json.dumps(
             dict(data, event_seq=event_seq, event_ts=event_ts), ensure_ascii=False
         )
-        return "error" not in self.memory.run(self.job, self.job.author, request)
+        if not _valid(request):
+            return False
+        duplicate = previous is not None and all(previous.get(k) == v for k, v in data.items())
+        key = self.job.assignment
+        try:
+            # Use TaskMemory's transaction so a delayed correction cannot race a duplicate.
+            with closing(sqlite3.connect(self.memory.database)) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS activity_seq (id TEXT PRIMARY KEY, seq INTEGER)"
+                )
+                seen = db.execute("SELECT seq FROM activity_seq WHERE id=?", (key,)).fetchone()
+                if seen and event_seq <= seen[0]:
+                    return False
+                if not duplicate:
+                    result = self.memory._run(db, self.job, self.job.author, request)
+                    if "error" in result:
+                        return False
+                db.execute("INSERT OR REPLACE INTO activity_seq VALUES (?, ?)", (key, event_seq))
+                return not duplicate
+        except (FyrrError, httpx.HTTPError, sqlite3.Error, ValueError, KeyError, TypeError):
+            return False
 
     def publish(
         self,
@@ -151,14 +170,17 @@ class Activity:
 
     def _check(self, actor: str) -> dict[str, Any] | str:
         job = self.job
-        event = check_event.latest(
-            self.checks,
-            principal=job.author,
-            tenant=job.tenant,
-            task=job.task,
-            run=job.assignment,
-            attempt=self.attempt,
-        )
+        try:
+            event = check_event.latest(
+                self.checks,
+                principal=job.author,
+                tenant=job.tenant,
+                task=job.task,
+                run=job.assignment,
+                attempt=self.attempt,
+            )
+        except (OSError, ValueError):
+            return "unknown"
         if (
             event
             and event["last_verified_stage"] == "check_exited"
