@@ -146,6 +146,7 @@ class TaskMemory:
             if not _valid(request):
                 return {"error": "invalid_request"}
             with closing(sqlite3.connect(self.database)) as db, db:
+                db.execute("PRAGMA secure_delete=ON")
                 db.execute("BEGIN IMMEDIATE")
                 return self._run(db, job, actor, request, confirm)
         except (FyrrError, httpx.HTTPError, sqlite3.Error, ValueError, KeyError, TypeError):
