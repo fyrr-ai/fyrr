@@ -16,7 +16,7 @@ from learning.lessons import Evidence, Lesson, _read
 from recovery.check_event import validate_event
 from task_memory import Job
 
-from fyrr_client import Client
+from fyrr_client import Client, FyrrError
 
 # Closed vocabulary. Never forward a substring of a message or tool response.
 FIELDS = {
@@ -178,11 +178,22 @@ class Runner:
             _digest(scope, rows, self.allow, Candidate.extractor_version),
         )
 
+    def _unavailable(self, exc: Exception) -> None:
+        # A callback can put private text in a custom exception's name or message.
+        kind = type(exc)
+        name = (
+            kind.__name__
+            if kind in (FyrrError, TimeoutError, ValueError, KeyError)
+            else "Exception"
+        )
+        self.audit["unavailable"] += 1
+        self.audit[f"error:{name}"] += 1
+
     def _live(self, actor: str) -> Candidate | None:
         try:
             return self._derive(actor)
-        except Exception:
-            self.audit["unavailable"] += 1
+        except Exception as exc:
+            self._unavailable(exc)
             return None
 
     def capture(self, propose: Callable[[str], str] | None = None, *, price: int = 0) -> bool:
@@ -220,8 +231,8 @@ class Runner:
                 )
                 try:
                     answer = propose(data)
-                except Exception:
-                    self.audit["unavailable"] += 1
+                except Exception as exc:
+                    self._unavailable(exc)
                     return False
                 if type(answer) is not str or answer != candidate.decision:
                     db.execute(

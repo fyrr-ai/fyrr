@@ -11,10 +11,13 @@ from typing import Any
 
 import pytest
 
-from fyrr_client import Client
+from fyrr_client import Client, FyrrError
 from fyrr_client.models import WriteRow
 
 from .conftest import ROOT
+
+# Register a separate deployment here so the replay has its own reader quota.
+from .conftest import deployment as deployment
 from .test_factory_learning import factory as factory
 from .test_factory_learning import learning, now, workers
 
@@ -56,6 +59,7 @@ def export(auto: Any, job: Any, agent: str) -> Any:
 def test_replay(factory: Factory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     auto = setup(monkeypatch, factory)
     namespace, _, readers = factory
+    _, sources = learning._read(readers["ann"], namespace, *(job.ref for job in learning.JOBS))
     for arm, allow in (
         ("files_plus_notes", ()),
         ("events_only", ()),
@@ -66,8 +70,7 @@ def test_replay(factory: Factory, tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         start = time.perf_counter()
         for agent in ("Claude Code", "Codex", "Gemini CLI"):
             for job in learning.JOBS:
-                _, rows = learning._read(readers["ann"], namespace, job.ref)
-                source = rows[job.ref]
+                source = sources[job.ref]
                 bound = int(source.split()[-1])
                 item = export(auto, job, agent)
                 runner = auto.Runner(
@@ -153,6 +156,14 @@ def test_lifetime(
     runner.enabled = True
     assert not replace(runner, destination="external").capture(interrupt, price=1)
     assert not runner.capture(interrupt, price=3)
+
+    def unavailable(data: str) -> str:
+        raise FyrrError(429, private)
+
+    outage = replace(runner, database=tmp_path / "outage")
+    assert not outage.capture(unavailable)
+    assert outage.audit["unavailable"] == outage.audit["error:FyrrError"] == 1
+    assert private not in repr(outage.audit)
     runner.allow = tuple(auto.FIELDS)
     for changed in (
         replace(item, approved=1),
@@ -197,6 +208,7 @@ def test_lifetime(
         live = item
     offline = True
     assert not runner.recall("bob", "startup", DURABLE)
+    assert runner.audit["error:TimeoutError"] == runner.audit["unavailable"] == 1
     offline = False
     writer.write(namespace, {"patches": [{"id": job.ref, "readers": ["usr:ann"]}]})
     assert not runner.recall("bob", "startup", DURABLE)

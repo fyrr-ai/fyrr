@@ -16,6 +16,7 @@ There are no notes. Extra fields save no retries over confirmed events here.
 
 ## Connect a trusted runner
 
+For standalone imports from the repository root, set `PYTHONPATH=examples/software-factory`.
 Use [Runner](__init__.py) as in the [test](../../../clients/python/tests/test_factory_auto_learning.py).
 Bind authenticated readers and a [Job](../task_memory/) to one closed project namespace.
 Set `enabled=True` separately for Claude Code, Codex or Gemini CLI. On each access
