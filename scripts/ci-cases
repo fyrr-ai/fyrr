@@ -26,6 +26,7 @@ import sys
 import tempfile
 import time
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import quote, unquote
 
@@ -42,6 +43,7 @@ MANIFEST = ROOT / "scripts/ci-cases.json"
 SHARDS = ROOT / "scripts/ci-shards.json"
 BUILD = ROOT / "target/ci-build/manifest.json"
 CASE_CPUS = 2
+SDK_WORKERS = 4
 REPORT_SECONDS = 60
 WORKER_SECONDS = {"quick": 10 * 60, "full": 30 * 60}
 # Python projects with their own tests: the CI row that runs them and their `uv` extras.
@@ -611,7 +613,29 @@ def outcomes(directory, cases):
     return results
 
 
-def run(spec, compiled=None):
+def sdk_batches(groups):
+    """Keep package conftests together. Only the flat SDK directory splits by file."""
+    root = "python:connectors:tests"
+    if root not in groups or (ROOT / "connectors/tests/conftest.py").exists():
+        yield from groups.items()
+        return
+    for group, names in groups.items():
+        if group != root:
+            yield group, names
+    files = collections.defaultdict(list)
+    for name in groups[root]:
+        files[name.split("::", 1)[0]].append(name)
+    # Case counts are a rough cost estimate. Give each worker several batches
+    # so a slow file need not hold up the rest of its share.
+    batches = [[] for _ in range(4 * SDK_WORKERS)]
+    for names in sorted(files.values(), key=len, reverse=True):
+        min(batches, key=len).extend(names)
+    for index, batch in enumerate(batches):
+        if batch:
+            yield f"{root}:{index}", batch
+
+
+def run(spec, compiled=None, *, parallel_sdk=False):
     groups = collections.defaultdict(list)
     for case in spec["cases"]:
         group, name = case.split("/", 1) if not case.startswith("python:") else (None, None)
@@ -630,9 +654,10 @@ def run(spec, compiled=None):
         logs = Path(os.environ.get("FYRR_CI_LOG_DIR") or tempfile.mkdtemp(prefix="fyrr-ci-"))
         for stale in [*logs.glob("*.libtest"), *logs.glob("*.error")]:
             stale.unlink()
+
     # Run every group even after one fails, so each case reports its result.
-    failures = []
-    for group, names in groups.items():
+    def run_one(batch):
+        group, names = batch
         env = dict(os.environ)
         traces = []
         python = group.startswith("python:")
@@ -665,7 +690,9 @@ def run(spec, compiled=None):
             if spec.get("batch") and "FYRR_TEST_TMP" in env:
                 env["TMPDIR"] = env["FYRR_TEST_TMP"]
         try:
-            failure = run_group(group, names, command, cwd, env, None if python else logs)
+            failure = run_group(
+                group, names, command, cwd, env, None if python else logs, parallel_sdk
+            )
             if traces and not failure:
                 directory = Path(env["FYRR_TRACE_DIR"])
                 subprocess.run(
@@ -681,8 +708,13 @@ def run(spec, compiled=None):
             failure = f"{group}: {type(error).__name__}: {error}"
             if not python:
                 (logs / f"{quote(group, safe='')}.error").write_text(failure + "\n")
-        if failure:
-            failures.append(failure)
+        return failure
+
+    if parallel_sdk:
+        with ThreadPoolExecutor(max_workers=SDK_WORKERS) as pool:
+            failures = list(filter(None, pool.map(run_one, sdk_batches(groups))))
+    else:
+        failures = list(filter(None, map(run_one, groups.items())))
     if rust:
         # `scripts/ci` reads the row's counts from here: one per selected case.
         results = outcomes(logs, rust).values()
@@ -692,7 +724,7 @@ def run(spec, compiled=None):
         raise RuntimeError("\n".join(failures))
 
 
-def run_group(group, names, command, cwd, env, logs):
+def run_group(group, names, command, cwd, env, logs, parallel_sdk):
     """Run one test binary or pytest directory; return its test failure, if any.
 
     libtest inherits stdout, so its output never passes through this process and
@@ -700,14 +732,28 @@ def run_group(group, names, command, cwd, env, logs):
     read from a pipe, as bytes.
     """
     if logs is None:
-        output = bytearray()
-        with subprocess.Popen(
-            command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
-        ) as process:
-            for line in process.stdout:
-                sys.stdout.buffer.write(line)
-                sys.stdout.buffer.flush()
-                output += line
+        if parallel_sdk:
+            # One write per session keeps pytest summaries intact for scripts/ci.
+            with tempfile.TemporaryDirectory() as cache:
+                process = subprocess.run(
+                    [*command, "-o", f"cache_dir={cache}"],
+                    cwd=cwd,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                )
+            output = process.stdout
+            sys.stdout.buffer.write(output)
+            sys.stdout.buffer.flush()
+        else:
+            output = bytearray()
+            with subprocess.Popen(
+                command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+            ) as process:
+                for line in process.stdout:
+                    sys.stdout.buffer.write(line)
+                    sys.stdout.buffer.flush()
+                    output += line
         if process.returncode:
             return f"{group}: {len(names)} selected cases, process exited {process.returncode}"
         counts = re.findall(r"(\d+) passed", output.decode(errors="replace"))
@@ -1081,7 +1127,9 @@ def main():
         cases = selected_cases(cases)
         if not cases:
             raise ValueError("zero-case row")
-        run({**spec, "cases": cases}, compiled)
+        # Only the Ubuntu PR and merge queue job runs SDK tests in parallel.
+        parallel_sdk = row == "python-sdk" and os.environ.get("GITHUB_JOB") == "quick-checks"
+        run({**spec, "cases": cases}, compiled, parallel_sdk=parallel_sdk)
     else:
         raise ValueError(f"unknown mode: {mode}")
 
