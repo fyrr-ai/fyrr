@@ -75,6 +75,7 @@ class Admin:
             return {"error": "invalid_request"}
         key = request["id"]
         with closing(sqlite3.connect(self.memory.database)) as db, db:
+            db.execute("PRAGMA secure_delete=ON")
             if op == "remember" and actor == job.author:
                 if db.execute("SELECT 1 FROM retired WHERE id=?", (key,)).fetchone():
                     return DENIED.copy()

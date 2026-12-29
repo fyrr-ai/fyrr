@@ -254,11 +254,17 @@ def test_memory_admin(
                 retried = admin.audit(operator, retry=True)["f2"]["stores"]["active"]
                 assert retried["outcome"] == "purged"
                 assert not reader.fetch(namespace, restored)["documents"]
-            for key, kind, value in (
-                ("x", "record", "x"),
-                ("y", "subject", "ann"),
-                ("z", "project", ""),
-            ):
+            # Split SQLite history pages, then retire one record while its neighbors stay live.
+            for key in ("x", "a", "b", "c"):
+                text = f"private-{key} " * 60
+                assert admin.run(owner, job, single | {"id": key, "text": text})["version"] == 1
+                edit = dict(op="correct", id=key, version=1, text=text + "!", reason="fix")
+                assert admin.run(owner, job, edit)["version"] == 2
+            assert admin.control(operator, "delete", "record", "x")["confirmed"]
+            assert admin.run(owner, job, inspect | {"id": "x"}) == withheld
+            ledger = database.read_bytes()
+            assert b"private-x" not in ledger and b"private-a" in ledger
+            for key, kind, value in (("y", "subject", "ann"), ("z", "project", "")):
                 assert admin.run(owner, job, single | {"id": key})["version"] == 1
                 assert admin.control(operator, "delete", "subject", "bob") == withheld
                 assert admin.control(operator, "delete", kind, value)["confirmed"]
