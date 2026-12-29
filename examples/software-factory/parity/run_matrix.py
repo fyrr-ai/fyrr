@@ -229,27 +229,55 @@ CALLS = {
 }
 
 
-# One separately labelled non-call use per companion file (function value or import).
+# Every non-call reference in the companion files, including module and parameter uses.
 USES = {
-    "a.rs": ((125, 130), ("src/a.rs", (7, 12))),
-    "a.py": ((158, 163), ("service.py", (4, 9))),
-    "a.ts": ((416, 421), BINDING),
-    "a.tsx": ((9, 13), BINDING),
+    "a.rs": {
+        (4, 5): ("src/a.rs", (0, 44)),
+        (11, 12): ("src/b.rs", (0, 18)),
+        (18, 19): ("src/a.rs", (0, 44)),
+        (21, 26): ("src/a.rs", (7, 12)),
+        (30, 35): ("src/a.rs", (7, 12)),
+        (98, 99): ("src/b.rs", (0, 18)),
+        (122, 123): ("src/a.rs", (0, 44)),
+        (125, 130): ("src/a.rs", (7, 12)),
+        (145, 146): ("src/a.rs", (0, 44)),
+    },
+    "a.py": {
+        (29, 34): ("service.py", (10, 15)),
+        (99, 104): ("service.py", (70, 75)),
+        (135, 138): ("service.py", (118, 121)),
+        (143, 148): ("service.py", (123, 128)),
+        (158, 163): ("service.py", (4, 9)),
+        (177, 182): ("service.py", (123, 128)),
+    },
+    "a.ts": {
+        (17, 22): BINDING,
+        (146, 153): ("app.ts", (52, 59)),
+        (288, 292): ("app.ts", (130, 134)),
+        (323, 330): ("app.ts", (52, 59)),
+        (339, 344): ("app.ts", (274, 279)),
+        (370, 373): ("app.ts", (318, 321)),
+        (386, 391): ("app.ts", (332, 337)),
+        (416, 421): BINDING,
+    },
+    "a.tsx": {(9, 13): BINDING},
 }
+PROJECT = ("demo", "main")
 
 
-def calls(view, path, gold, reference=None):
+def calls(view, path, gold, references=None):
     edges = [
-        (e.use[2], e.target and e.target[1:], e.kind)
+        (e.use[2], e.target, e.kind)
         for e in view.edges
         if e.use[1] == path
-        and (e.kind != "reference" or e.use[2] in gold or (reference and e.use[2] == reference[0]))
+        and (references is not None or e.kind != "reference" or e.use[2] in gold)
     ]
     expected_edges = [
-        (use, t, "confirmed_call" if t else "possible_invocation") for use, t in gold.items()
+        (use, (PROJECT, *t) if t else None, "confirmed_call" if t else "possible_invocation")
+        for use, t in gold.items()
     ]
-    if reference:
-        expected_edges.append((*reference, "reference"))
+    if references is not None:
+        expected_edges.extend((use, (PROJECT, *t), "reference") for use, t in references.items())
     row = check(2238, "Missing reference or false exact target", expected_edges, edges)
     exact = [e for e in edges if e[1]]
     correct = len(set(exact).intersection(expected_edges))
@@ -273,7 +301,6 @@ def references(rows, files, read):
             "b.scip": "7b650cd2cd915a2ee55f7dbca01ff3075ce508699712f37f3a0d779ee39adf43",
         }
     )
-    project = ("demo", "main")
 
     def build(name, suffixes):
         rust = ".rs" in suffixes
@@ -296,7 +323,7 @@ def references(rows, files, read):
             )
             manifest = stamp, digests, hashes[artifact.name], raw
         index = graph.load(stamp, read(source), parse, artifact=manifest)
-        return graph.View({project: index}, {project: stamp}, lambda *_: True), index
+        return graph.View({PROJECT: index}, {PROJECT: stamp}, lambda *_: True), index
 
     rust, index = build("a", (".rs",))
     python, _ = build("py", (".py",))
@@ -304,7 +331,7 @@ def references(rows, files, read):
     for key, current in (("a.rs", rust), ("a.py", python), ("a.ts", web), ("a.tsx", web)):
         path, gold = CALLS[key]
         rows[f"fyrr/{key}/call"] = calls(current, path, gold)
-        covered = current.coverage[project, path].semantic_coverage
+        covered = current.coverage[PROJECT, path].semantic_coverage
         resolved = calls(current, path, gold, USES[key])
         resolved["metrics"]["coverage"] = covered
         if covered != (sum(bool(t) for t in gold.values()), len(gold)):
@@ -315,14 +342,16 @@ def references(rows, files, read):
 
     path, gold = CALLS["a.rs"]
     changed, second = build("b", (".rs",))
-    old = graph.View({project: index}, {project: second.stamp}, lambda *_: True)
-    rebound = calls(changed, path, gold | {(85, 90): ("src/b.rs", (7, 12))})
+    old = graph.View({PROJECT: index}, {PROJECT: second.stamp}, lambda *_: True)
+    retry = ("src/b.rs", (7, 12))
+    imports = {(18, 19): ("src/b.rs", (0, 18)), (21, 26): retry, (30, 35): retry}
+    rebound = calls(changed, path, gold | {(85, 90): retry}, USES["a.rs"] | imports)
     task(
         rows,
         "scip_status",
-        stale=not old.edges and old.coverage[project, path].compiler == "stale",
+        stale=not old.edges and old.coverage[PROJECT, path].compiler == "stale",
         rebound=rebound["status"] == "passed",
-        partial=changed.coverage[project, path].semantic_coverage == (3, 4),
+        partial=changed.coverage[PROJECT, path].semantic_coverage == (3, 4),
     )
 
 
@@ -400,10 +429,26 @@ def revisions(rows, files, docs, work, writer, ann, ben):
         rows[f"fyrr/{p}/freshness"] = result
         files[p]["freshness"] = result["status"]
     removed = publish(upstream, 3, {})
+
+    def gone(path):
+        # The adapter rejects a removed generation before it reaches the reader.
+        page = writer.fetch(
+            new.namespace, dict(source_id="_api", root_id="file:" + path, consistency="strong")
+        )
+        meta = page["metadata"]
+        return not (
+            page["documents"]
+            or page["next_cursor"]
+            or meta["stale_version"]
+            or meta["degraded"]
+            or meta["omitted_bytes"]
+        )
+
     task(
         rows,
         "repo.remove",
         removed=removed.revision is None,
+        deleted=all(gone(path) for path in moved),
         current=read(upstream, ann, removed, "č/a.rs") is None,
         stale=read(upstream, ann, new, "č/a.rs") is None,
     )
@@ -602,10 +647,15 @@ def lifecycle(rows, work, writer, ann, ben):
         and admin.run("owner", job, dict(op="recall", id="note")) == corrected,
         stale=bool(cursor) and admin.runner.brief(job, "ben", cursor) == memory.DENIED,
     )
+    deleted = save("delete")
+    receipt = admin.control("ops", "delete", "record", "delete")
+    denied = admin.run("owner", job, dict(op="recall", id="delete")) == memory.DENIED
+    state.cleanup("delete")
+    purged = state._fetch("delete") is None
     expiring = save("expire")
     backup = [
         dict(id=r["id"], version=r["version"], readers=["usr:admin"], text=json.dumps(r))
-        for r in (corrected, expiring, active)
+        for r in (corrected, expiring, active, deleted)
     ]
     after = admin.run("owner", job, dict(op="withdraw", id="note", version=2))
 
@@ -623,7 +673,7 @@ def lifecycle(rows, work, writer, ann, ben):
     # Restore the retired rows over HTTP, keeping the tombstone ledger outside the backup.
     admin.runner.begin_restore([])
     writer.write(state.namespace, {"upserts": backup})
-    restored = all(state._fetch(k) for k in ("note", "expire"))
+    restored = all(state._fetch(k) for k in ("note", "expire", "delete"))
     gated = closed("expire") and closed("note")
     admin.runner.purge_restored()
     task(
@@ -634,7 +684,13 @@ def lifecycle(rows, work, writer, ann, ben):
         hidden=closed("expire") and state._fetch("expire") is None,
     )
     task(
-        rows, "deletion", restored=restored, hidden=closed("note") and state._fetch("note") is None
+        rows,
+        "deletion",
+        requested=receipt == {"requested": "delete", "confirmed": True},
+        denied=denied,
+        purged=purged,
+        restored=restored,
+        hidden=all(closed(k) and state._fetch(k) is None for k in ("note", "delete")),
     )
 
 

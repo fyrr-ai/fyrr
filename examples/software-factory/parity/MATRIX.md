@@ -85,21 +85,28 @@ Null means unmeasured.
   with a multibyte comment before the declaration. Both versions must match
   the qualified name, signature, kind, UTF-8 bytes and lines. Then rename
   and edit the file. Two repositories share a path. A grant changes
-  without a content change.
-  Removed and obsolete generations must refuse reads. The notebook
-  definition and use spans are native Python AST controls only.
-- [SCIP companions](../code_scip/README.md) supply separately labelled
-  calls and one non-call use each for `a.rs` (`src/lib.rs`), `a.py` (`service.py`),
-  `a.ts` (`app.ts`) and `a.tsx` (`form.tsx`). Confirmed calls over all call
-  sites are 3/4, 1/3, 2/5 and 1/2. Every other invocation must stay
-  uncertain. Check the target file and byte span, same-name decoys, alias
-  and an import-only Rust edit against both builds of the fixture.
-  Precision and recall give correct over returned and expected exact
-  labels respectively. `unknown` counts missing labels. No other dialect
-  inherits a score.
+  without a content change. The adapter must refuse removed and obsolete
+  generations. Strong admin fetches must also find all six renamed files
+  absent from the original namespace after removal. The notebook definition
+  and use spans are native Python AST controls only.
+- [SCIP companions](../code_scip/README.md) label every call and non-call
+  reference in four files. The resolved rows include all exact edges,
+  even at unexpected sites. Check the project, target file, byte spans and
+  kind, including the renamed import in both Rust builds. Every unconfirmed
+  invocation must stay uncertain. Precision and recall give correct over
+  returned and expected exact edges respectively. `unknown` counts missing
+  labels. No other dialect inherits a score.
+
+  | Row | Companion | Confirmed calls / sites | Non-call references | Precision | Recall |
+  | --- | --- | ---: | ---: | ---: | ---: |
+  | `a.rs` | `src/lib.rs` | 3/4 | 9 | 12/12 | 12/12 |
+  | `a.py` | `service.py` | 1/3 | 6 | 7/7 | 7/7 |
+  | `a.ts` | `app.ts` | 2/5 | 8 | 10/10 | 10/10 |
+  | `a.tsx` | `form.tsx` | 1/2 | 1 | 2/2 | 2/2 |
+
 - [Tasks](tasks.tsv) require the opposite of the named failure. Replay
   shared overlap and unrelated questions, saved references after incident
-  revocation, paused capture, correction, withdrawal and expiry. Restore
+  revocation, paused capture, correction, withdrawal, admin deletion and expiry. Restore
   retired rows through HTTP and purge them against the surviving ledger.
   Storage snapshots, external copies and cross-site retention remain open.
 - The [evaluation protocol](../eval/PROTOCOL.md) supplies the frozen batch

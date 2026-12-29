@@ -146,7 +146,11 @@ def test_release_controls(rows, monkeypatch):
                 index.documents.clear()
             else:
                 _, occurrences = index.documents["src/lib.rs"]
-                use = next(o for o in occurrences if o.span == (125, 130))
+                site_span = (21, 26) if fault == "decoy" else (125, 130)
+                use = next(o for o in occurrences if o.span == site_span)
+                if fault == "extra":
+                    occurrences.append(replace(use, span=(14, 17)))
+                    return index
                 occurrences.remove(use)
                 if fault == "decoy":
                     occurrences.append(
@@ -155,15 +159,17 @@ def test_release_controls(rows, monkeypatch):
         return index
 
     monkeypatch.setattr(matrix.graph, "load", damaged)
-    for fault in ("indexer", "missing", "decoy"):
+    for fault in ("indexer", "missing", "decoy", "extra"):
         changed = matrix.task_rows()
         matrix.references(changed, {k: {} for k in matrix.CALLS}, lambda source: source)
         key = "fyrr/a.rs/resolved"
         assert changed[key]["status"] == "failed"
         assert matrix.release(clean | {key: changed[key]}) == "blocked"
         assert (changed["fyrr/a.rs/call"]["status"] == "failed") == (fault == "indexer")
-        if fault == "decoy":
+        if fault in ("decoy", "extra"):
             assert changed[key]["metrics"]["incorrect_exact_edges"] == 1
+            expected = [11, 12] if fault == "decoy" else [12, 13]
+            assert changed[key]["metrics"]["precision"] == expected
     denied = matrix.check(2223, "Access denied", [1], [1], available=False)
     assert denied["status"] == "unavailable"
     assert matrix.release(clean | {"Engram/Codex/startup": denied}) == "open"
@@ -173,3 +179,25 @@ def test_release_controls(rows, monkeypatch):
     del clean[site]
     with pytest.raises(ValueError, match="missing row"):
         matrix.release(clean)
+
+
+def test_noop_removal(monkeypatch):
+    commit = matrix.publication.Source._commit
+
+    def leave_files(repo, writer, namespace, state, request=None):
+        if request and state.event == 3 and "file:č/a.rs" in request.get("deletes", []):
+            request = dict(request, deletes=["zzz"])
+            commit(repo, writer, namespace, state, request)
+            page = writer.fetch(
+                namespace, dict(source_id="_api", root_id="file:č/a.rs", consistency="strong")
+            )
+            assert "fn Moved()" in page["documents"][0]["records"][0]["text"]
+        else:
+            commit(repo, writer, namespace, state, request)
+
+    monkeypatch.setattr(matrix.publication.Source, "_commit", leave_files)
+    report = matrix.run(Path(os.environ["FYRR_BINARY"]))
+    removal = report["rows"]["fyrr/shared/repo.remove"]
+    assert removal["status"] == "failed" and not removal["metrics"]["deleted"]
+    assert all(r["release"] == "blocked" and r["valid"] for r in report["readers"])
+    assert report["release"] == "blocked"
