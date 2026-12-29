@@ -337,8 +337,9 @@ impl Preparation<'_> {
         state: &mut CursorState,
         context: ReadContext<'_>,
         dataset: Option<&lance::Dataset>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let pending = context.pending;
+        let sequence = state.sequence;
         let can_reuse = context.verified.is_some()
             && (!context.whole_permissions() || state.updated_at == chrono::DateTime::UNIX_EPOCH);
         let last = state.last.take().ok_or(WriterError::PublicationInvalid)?;
@@ -390,33 +391,40 @@ impl Preparation<'_> {
             // If all waiting readers are verified, keep the confirmed chain.
             if can_reuse && !held.restricted {
                 *state = self.lease.state().await?;
-                return Ok(());
+                state.sequence = sequence;
+                return Ok(true);
             }
             held.put_parts(self.config, &self.source.id, state, self.lease, &base, true)
                 .await?;
         }
         // The cursor lease excludes other reads. Serialize just the switch
         // with commit and retry if it has already published a different view.
-        crate::lease::LeaseGuard::with_unscanned(self.config, |guard| async move {
-            if served_identity(&guard.head().await?) != served_identity(head) {
-                return Err(WriterError::SyncBusy);
-            }
-            if copy {
-                self.lease.write(state.clone()).await
-            } else {
-                crate::prepare::permission_end(
-                    self.config,
-                    &self.source.id,
-                    &mut held,
-                    state,
-                    self.lease,
-                    base,
-                    true,
-                )
-                .await
-            }
-        })
-        .await
+        // A committer can renew its lease throughout a long publication.
+        // Every attempt shares the worker's original time limit.
+        let deadline = context.started + worker_timeout().unwrap_or_else(fyrr_storage::lease_ttl);
+        crate::lease::Held::wait_unscanned(self.config, deadline)
+            .await?
+            .with(|guard| async move {
+                if served_identity(&guard.head().await?) != served_identity(head) {
+                    return Ok(false);
+                }
+                if copy {
+                    self.lease.write(state.clone()).await?;
+                } else {
+                    crate::prepare::permission_end(
+                        self.config,
+                        &self.source.id,
+                        &mut held,
+                        state,
+                        self.lease,
+                        base,
+                        true,
+                    )
+                    .await?;
+                }
+                Ok(true)
+            })
+            .await
     }
 
     /// Match each fresh decision against the newest pending one, or the
@@ -1045,12 +1053,21 @@ mod tests {
             assert_eq!(
                 prep.begin_permission_read(&stale, &mut cursor.clone(), context, None)
                     .await,
-                Err(WriterError::SyncBusy)
+                Ok(false)
             );
             assert_eq!(lease.state().await.unwrap().last, prior);
-            prep.begin_permission_read(&head, &mut cursor, context, None)
+            let holder = crate::lease::Held::acquire_unscanned(&config)
                 .await
                 .unwrap();
+            let (switched, released) = tokio::join!(
+                prep.begin_permission_read(&head, &mut cursor, context, None),
+                async {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    holder.release().await
+                }
+            );
+            released.unwrap();
+            assert!(switched.unwrap());
             if !copy {
                 let index = crate::scratch::index::Index::command(&config).unwrap();
                 let doc = |root: &str, readers| DocumentPermission {
@@ -1142,9 +1159,11 @@ mod tests {
                     verified: Some(&index),
                     ..context
                 };
-                prep.begin_permission_read(&head, &mut cursor, ordinary, None)
-                    .await
-                    .unwrap();
+                assert!(
+                    prep.begin_permission_read(&head, &mut cursor, ordinary, None)
+                        .await
+                        .unwrap()
+                );
                 let protected = cursor.last.clone().unwrap();
                 let end = pending.permission(&config, &protected.id).await.unwrap();
                 let part = pending
@@ -1159,9 +1178,11 @@ mod tests {
                     payload.documents,
                     vec![doc("one", vec![]), doc("two", vec![])]
                 );
-                prep.begin_permission_read(&head, &mut cursor, ordinary, None)
-                    .await
-                    .unwrap();
+                assert!(
+                    prep.begin_permission_read(&head, &mut cursor, ordinary, None)
+                        .await
+                        .unwrap()
+                );
                 assert_eq!(lease.state().await.unwrap().last, Some(protected));
             }
             lease.release().await.unwrap();

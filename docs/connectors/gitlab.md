@@ -81,6 +81,12 @@ If you run another group permissions sync before committing, the writer
 keeps pending removals ready to commit. New readers wait until the new
 read confirms their access, even if a commit runs during that read.
 
+Before reading GitLab, the permissions sync may wait for a commit or
+maintenance job to finish. This wait counts toward `--timeout`. If the sync
+times out while waiting, a removal in GitLab may take effect later.
+Wait for the other job to finish and any remaining lease to expire.
+Then retry the failed permissions sync and commit the result.
+
 To change from `fixed` to `sync`, [purge the source and add it under a new
 ID](../blocked-sources.md). Changing modes in place can change every revision
 even if the text stays the same. The published fixed list applies until the

@@ -188,7 +188,7 @@ The kinds are those of the `telemetry chain=blocked` line. The codes are errors 
 | `cursor_behind` | Somebody put back a cursor that is older than what is published | [Purge the source](#recover-a-blocked-source). Another copy put back by hand can lose changes too |
 | `publication_invalid` | An [envelope is damaged](#a-damaged-envelope) | Put the original envelope back, or purge its source |
 | `immutable_object_conflict` | A listing met an envelope that a lost or older cursor left behind | Sync again. Each failed read gets past one leftover |
-| `committer_busy` | A new cursor was needed while another process was publishing | Sync again |
+| `committer_busy` | Another writer held the namespace lease when the sync needed to create a cursor or confirm pending GitLab group permissions | Retry after the other writer finishes or its lease expires |
 
 ### Recover a blocked source
 

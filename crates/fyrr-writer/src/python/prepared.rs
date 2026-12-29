@@ -38,6 +38,13 @@ struct Preparation<'a> {
     revision_orders: bool,
 }
 
+fn worker_timeout() -> Option<std::time::Duration> {
+    std::env::var("FYRR_WORKER_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map(std::time::Duration::from_millis)
+}
+
 /// One kind of a source's read: whether it starts over, whether it runs only
 /// when due, whether permissions travel with content, and whether the
 /// provider may state a revision order.
@@ -81,7 +88,17 @@ pub(super) async fn prepared_kind(
                 credentials,
                 revision_orders: run.revision_orders,
             };
-            preparation.prepare(cache, run, embedding, spare).await
+            // A new publication invalidates the plan. Only sequence numbers
+            // used for unconfirmed parts must carry over to the next attempt.
+            let mut sequence = 0;
+            loop {
+                if let Some(outcome) = preparation
+                    .prepare(cache, run, embedding, spare, &mut sequence)
+                    .await?
+                {
+                    return Ok(outcome);
+                }
+            }
         }
     })
     .await;
@@ -156,14 +173,16 @@ async fn kind_config(
 impl Preparation<'_> {
     /// The read of the kind under its cursor lease: what waits is scanned, the
     /// provider read and its envelopes written, and the cursor moved. Sets
-    /// `embedding` once a content read opened its cache.
+    /// `embedding` once a content read opened its cache. Only a change of
+    /// publication before provider I/O returns `None` to plan another read.
     async fn prepare(
         &self,
         cache: &mut CommandCache,
         run: KindRun,
         embedding: &mut Option<WriterEmbedding>,
         spare: &mut Option<Host>,
-    ) -> Result<KindOutcome> {
+        sequence: &mut u64,
+    ) -> Result<Option<KindOutcome>> {
         let KindRun {
             kind,
             full,
@@ -206,8 +225,13 @@ impl Preparation<'_> {
         let (mut state, skip_not_due, replaces_rejection) =
             preparation.cursor_state(&pending, due).await?;
         if skip_not_due {
-            return Ok(not_due(kind, &state, state::next_due(source, kind, &state)));
+            return Ok(Some(not_due(
+                kind,
+                &state,
+                state::next_due(source, kind, &state),
+            )));
         }
+        state.sequence = state.sequence.max(*sequence);
         preparation.backpressure(&pending, full)?;
         let fingerprint = source.pre_index.as_ref().map(|step| step.fingerprint());
         let transition = kind == SyncKind::Content
@@ -339,10 +363,13 @@ impl Preparation<'_> {
                 && gitlab_group(source)
                 && source.permissions == fyrr_core::config::PermissionsMode::Sync,
         };
-        if staged {
-            preparation
+        if staged
+            && !preparation
                 .begin_permission_read(&head, &mut state, context, dataset.as_deref())
-                .await?;
+                .await?
+        {
+            *sequence = state.sequence;
+            return Ok(None);
         }
         let stats = preparation
             .read(
@@ -377,14 +404,14 @@ impl Preparation<'_> {
         lease.write(state.clone()).await?;
         let next_due = state::next_due(source, kind, &state);
         let Some(cache) = &*embedding else {
-            return Ok(KindOutcome {
+            return Ok(Some(KindOutcome {
                 last_read_at: (kind != SyncKind::Reconcile || stats.listing_complete)
                     .then_some(state.updated_at),
                 next_due,
                 ..KindOutcome::read(kind, stats)
-            });
+            }));
         };
-        Ok(KindOutcome {
+        Ok(Some(KindOutcome {
             last_read_at: Some(state.updated_at),
             cache_hits: Some(cache.hits),
             cache_misses: Some(cache.misses),
@@ -393,7 +420,7 @@ impl Preparation<'_> {
             reserved_microusd: cache.stats.reserved_microusd,
             next_due,
             ..KindOutcome::read(kind, stats)
-        })
+        }))
     }
 }
 
