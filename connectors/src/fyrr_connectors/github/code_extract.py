@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from tree_sitter import Language, Query
 
 # Bump for grammar pins, detection, queries or section layout changes.
-EXTRACTOR_VERSION = "ts-1"
+EXTRACTOR_VERSION = "ts-2"
 PARSE_BYTES = 256 * 1024
 SECTION_BYTES = 4096
 _LANGUAGES = {
@@ -51,9 +51,11 @@ _LANGUAGES = {
 _TAGS = {
     "rust": """(function_item) @function (function_signature_item) @method
         (impl_item) @impl (struct_item) @struct (trait_item) @trait (mod_item) @module
-        (enum_item) @enum (type_item) @type (macro_definition) @macro""",
+        (union_item) @union (enum_item) @enum (type_item) @type (macro_definition) @macro""",
     "python": "(class_definition) @class (function_definition) @function",
     "typescript": """(class_declaration) @class (function_declaration) @function
+        (abstract_class_declaration) @class (abstract_method_signature) @method
+        (module) @module (internal_module) @module
         (method_definition) @method (interface_declaration) @interface
         (method_signature) @method (function_signature) @function
         (type_alias_declaration) @type (enum_declaration) @enum""",
@@ -104,11 +106,11 @@ def version() -> str:
 
 
 def _definitions(data: bytes, language: str) -> tuple[dict[int, dict[str, Any]], str | None]:
-    if len(data) > PARSE_BYTES:
-        return {}, "parse_limit"
     grammars = _grammars()
     if language not in grammars:
         return {}, "unsupported_grammar" if grammars else "missing_extra"
+    if len(data) > PARSE_BYTES:
+        return {}, "parse_limit"
     from tree_sitter import Parser, QueryCursor
 
     grammar, query = grammars[language]
@@ -219,7 +221,7 @@ def extract(
             if budget >= 0:
                 records.append(record)
             else:
-                reason = "metadata_limit"
+                reason = reason or "metadata_limit"
             sections.append(
                 Section(
                     text=data[start:end].decode(),

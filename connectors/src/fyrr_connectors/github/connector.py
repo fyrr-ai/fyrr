@@ -474,6 +474,7 @@ class GitHub(Connector[Settings, Scope]):
                         stamp = f"{file.blob}:{repository_revision}"
                         if file.language is not None:
                             stamp += f":{code_extract.version()}:{file.language}"
+                            stamp += f":{limits.document_max_bytes}"
                         known = self._lookup(file.root)
                         if known and _stamped(known, stamp):
                             continue

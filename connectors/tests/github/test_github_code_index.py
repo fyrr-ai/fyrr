@@ -1,5 +1,7 @@
 """Code selection, exact Git byte coordinates and incremental publication."""
 
+from dataclasses import replace
+
 from fyrr_connectors.github import render
 
 
@@ -147,3 +149,65 @@ def test_language_change_and_revocation(github, index):
     [grant] = [g for batch in index.run("permissions") for g in batch.container_grants]
     assert not grant.readers
     assert not any("/git/blobs/" in url for _, url, _ in github.requests)
+
+
+def test_raised_size_limit_replaces_marker(github, index):
+    index.scope["repositories"][0].update(code=True, code_paths=["src/*"])
+    source = "def brew(): pass\n"
+    github.branch(1, {"src/app.py": source})
+    index.limits = replace(index.limits, document_max_bytes=len(source) - 1)
+    [marker] = index.sync().values()
+    assert marker["metadata"]["connector_map"]["reason"] == "size_limit"
+    assert not index.sync()
+
+    index.limits = replace(index.limits, document_max_bytes=len(source))
+    [doc] = index.sync().values()
+    assert doc["root_id"] == marker["root_id"]
+    assert doc["sections"][0]["text"] == source
+    assert doc["metadata"]["connector_map"]["extraction_status"] == "parsed"
+    assert not index.sync()
+
+
+def test_abstract_class_and_named_scopes(github, index):
+    index.scope["repositories"][0].update(code=True, code_paths=["src/*"])
+    github.branch(
+        1,
+        {
+            "src/pot.ts": (
+                "export abstract class Teapot { abstract lid(): void; pour() { return 1 } }"
+                "\nmodule Tea { class Leaf {} }"
+            ),
+            "src/cup.rs": "union Cup { volume: u32, weight: f32 }",
+        },
+    )
+    symbols = {}
+    for doc in index.sync().values():
+        meta = doc["metadata"]["connector_map"]
+        assert meta["extraction_status"] == "parsed"
+        for record in meta["sections"]:
+            if symbol := record.get("code_symbol"):
+                symbols[symbol["qualified_name"]] = (symbol["kind"], symbol["enclosing_symbol"])
+    assert symbols == {
+        "Teapot": ("class", None),
+        "Teapot.lid": ("method", "Teapot"),
+        "Teapot.pour": ("method", "Teapot"),
+        "Tea": ("module", None),
+        "Tea.Leaf": ("class", "Tea"),
+        "Cup": ("union", None),
+    }
+
+
+def test_large_fallback_keeps_original_reason(github, index):
+    index.scope["repositories"][0].update(code=True, code_paths=["src/*"])
+    index.limits = replace(index.limits, document_max_bytes=1 << 20, max_bytes=4 << 20)
+    source = "茶\n" * (1 << 18)
+    reasons = {"src/Big.kt": "unsupported_grammar", "src/Big.py": "parse_limit"}
+    github.branch(1, dict.fromkeys(reasons, source))
+    coverage = {}
+    for doc in index.sync().values():
+        meta = doc["metadata"]["connector_map"]
+        assert len(meta["sections"]) < len(doc["sections"])
+        assert not any("code_symbol" in record for record in meta["sections"])
+        assert "".join(section["text"] for section in doc["sections"]) == source
+        coverage[meta["path"]] = (meta["extraction_status"], meta["reason"])
+    assert coverage == {path: ("text_fallback", reason) for path, reason in reasons.items()}

@@ -58,18 +58,23 @@ Use the file version and symbol range to disambiguate them.
 - `parsed` means the pinned grammar accepted the file and the supported
   captures fit. Syntax cannot prove a reference's target.
 - `partial` with `incomplete_parse` or `symbol_limit` keeps text without
-  symbols. With `metadata_limit`, only a prefix of section records fits
-  the 16 KiB connector map. The remaining text is still searchable.
+  symbols. A successful parse that exceeds the 16 KiB connector map
+  reports `metadata_limit`.
 - `text_fallback` with `unsupported_grammar`, `missing_extra` or
   `parse_limit` keeps UTF-8 text without symbols. The parser accepts up
   to 256 KiB and 512 captures with a 250 ms cooperative deadline.
   With `binary`, `invalid_utf8` or `size_limit`, only the reason is
   published. There are no source coordinates for that marker.
 
+When the map fills up, it contains a prefix of the section records.
+The remaining text stays searchable. A file that fell back to text
+keeps its original reason even when its map fills up.
+
 Each source section is at most 4,096 bytes. Imports, comments and long
 bodies stay in order. Change a trusted override to correct detection.
 Bump `EXTRACTOR_VERSION` when changing detection, grammar pins or queries.
-The connector rechecks unchanged blobs when that stamp changes.
+The connector rechecks selected files when that stamp or
+`document_max_bytes` changes, including files previously over the limit.
 
 ## Reproduce the decision
 
