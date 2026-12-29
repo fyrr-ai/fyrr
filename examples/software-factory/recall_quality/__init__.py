@@ -1,9 +1,15 @@
 """In-memory replay for a trusted runner with one reader per authorized scope."""
 
+import json
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
+
+from auto_learning import Runner
+from error_recall import Hint
+from memory_admin import Admin
+from refs.factory_refs import Batch, Location
 
 from fyrr_client import Client
 
@@ -39,7 +45,15 @@ class Context:
     exception: str
 
 
-AdviceKey = tuple[Context, tuple[str, str]]
+@dataclass(frozen=True)
+class Finding:
+    id: str
+    version: int
+    fingerprint: str
+    evidence_ref: str
+
+
+AdviceKey = tuple[Context, tuple[str, str], Finding | None]
 
 
 @dataclass(frozen=True)
@@ -49,14 +63,27 @@ class Advice:
     source_authority: int
     created_at: int
     reviewed: bool = False
+    finding: Finding | None = None
 
     @property
     def identity(self) -> AdviceKey:
-        return self.context, self.evidence[0]
+        return self.context, self.evidence[0], self.finding
 
     @property
     def evidence_ids(self) -> tuple[str, ...]:
         return tuple(key for key, _ in self.evidence)
+
+    def live_fix(self) -> str | None:
+        if not self.evidence:
+            return None
+        try:
+            note = json.loads(self.evidence[0][1])
+        except (TypeError, ValueError, RecursionError):
+            return None
+        if not isinstance(note, dict) or note.get("revision") != self.context.revision:
+            return None
+        fix = note.get("fix")
+        return fix if isinstance(fix, str) and fix.strip() else None
 
 
 @dataclass(frozen=True)
@@ -85,12 +112,90 @@ class Ranking:
 
 
 @dataclass(frozen=True)
+class Live:
+    """One author's approved batch fixes and private lesson for this assignment."""
+
+    admin: Admin
+    token: str = field(repr=False)
+    runner: Runner
+    approved: Mapping[str, Batch]
+
+    def permits(self, advice: Advice, reader: Client, namespace: str) -> bool:
+        job = self.runner.job
+        scope = advice.context.scope
+        pin = advice.finding
+        if (
+            not pin
+            or (job.tenant, job.repo, job.revision)
+            != (scope.tenant, scope.project, advice.context.revision)
+            or self.runner.namespace != namespace
+            or self.runner.readers.get(job.author) is not reader
+            or self.admin.authenticate(self.token) != job.author
+        ):
+            return False
+        record = self.admin.run(self.token, job, {"op": "recall", "id": pin.id})
+        if record.get("version") != pin.version or advice.live_fix() != record["text"]:
+            return False
+        root, text = advice.evidence[0]
+        batch = self.approved.get(root.partition(".")[0])
+        if not batch or (pin.evidence_ref, len(text)) not in zip(
+            batch.tokens, batch.ends, strict=True
+        ):
+            return False
+        lesson = self.runner.recall(job.author, "symbol:MAX_BATCH")
+        if not lesson or lesson.fingerprint != pin.fingerprint or lesson.decision != record["text"]:
+            return False
+        # Later verdicts have their own published grants and are checked in _current.
+        required = {root, job.task, lesson.retry_ref, lesson.failed_approach.source_ref}
+        return required <= set(advice.evidence_ids) and required <= set(record["evidence_refs"])
+
+
+@dataclass(frozen=True)
 class Replay:
     scope: Scope
     reader: Client
     namespace: str
+    live: Live | None = None
     _events: dict[str, Signal] = field(default_factory=dict, init=False, repr=False)
     _blocked: dict[str, str] = field(default_factory=dict, init=False, repr=False)
+
+    def feedback(self, key: str, purge: bool) -> int:
+        """memory_admin.Store callback for every version of one finding."""
+        keys = [
+            k for k, s in self._events.items() if s.advice.finding and s.advice.finding.id == key
+        ]
+        if purge:
+            for k in keys:
+                del self._events[k]
+            return 0
+        return len(keys)
+
+    def outcome(
+        self,
+        hint: Hint | None,
+        advice: Advice,
+        retry_key: str,
+        *,
+        changed_action: bool,
+        verified_fix: bool,
+        enabled: bool = False,
+    ) -> None:
+        """Report one selected hint. Never attribute aggregate counters to a fix."""
+        if (
+            enabled is not True
+            or not self.live
+            or not hint
+            or not advice.finding
+            or not retry_key
+            or hint["fix"] != advice.live_fix()
+            or hint["evidence_ref"] != advice.finding.evidence_ref
+        ):
+            return
+        task = self.live.runner.job.task
+        signals = [Signal(advice, task, "offer/" + retry_key, Kind.OFFERED)]
+        if changed_action is True and verified_fix is True:
+            signals.append(Signal(advice, task, "confirm/" + retry_key, Kind.CONFIRMED))
+        self.record(signals, enabled=True)
 
     def suppress(self, evidence_id: str) -> None:
         """Drop all derived state for this evidence, retaining a scoped veto."""
@@ -112,9 +217,11 @@ class Replay:
             and a.reviewed is True
             and a.evidence
             and all(key and text for key, text in a.evidence)
+            and (self.live.permits(a, self.reader, self.namespace) if self.live else not a.finding)
         ]
         ids = sorted({key for a in approved for key in a.evidence_ids})
         rows = {}
+        references = {}
         publication = None
         for offset in range(0, len(ids), 5):
             page = self.reader.fetch(
@@ -134,8 +241,24 @@ class Replay:
             publication = version
             for doc in page["documents"]:
                 if len(doc["records"]) == 1:
-                    rows[doc["root_id"]] = doc["records"][0]["text"]
-        return {a for a in approved if all(rows.get(key) == text for key, text in a.evidence)}
+                    row = doc["records"][0]
+                    key = doc["root_id"]
+                    rows[key] = row["text"]
+                    if self.live:
+                        references[key] = Location(
+                            self.namespace,
+                            doc["source_id"],
+                            key,
+                            row["record_id"],
+                            row["revision"],
+                            0,
+                        ).encode()
+        return {
+            a
+            for a in approved
+            if all(rows.get(key) == text for key, text in a.evidence)
+            and (not a.finding or references[a.evidence_ids[0]] == a.finding.evidence_ref)
+        }
 
     def record(self, signals: Iterable[Signal], *, enabled: bool = False) -> None:
         if enabled is not True:
