@@ -29,10 +29,9 @@ sys.path.pop(0)
 
 @pytest.fixture
 def deployment(monkeypatch: pytest.MonkeyPatch) -> Iterator[Deployment]:
-    # Keep publications stable between evidence reads and allow the replay's request volume.
+    # Keep publications stable between evidence reads.
     settings = r"""
-sed -i -e '/^\[writer\]$/a serve.maintenance = false' \
-       -e '/^\[reader.http\]$/a user_requests_per_minute = 1000' "$FYRR_CONFIG"
+sed -i '/^\[writer\]$/a serve.maintenance = false' "$FYRR_CONFIG"
 """
     guide = (ROOT / "examples/guides/start").read_text().rstrip()
     start = guide.replace("fyrr config check", settings + "fyrr config check")
