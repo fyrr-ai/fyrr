@@ -1,0 +1,91 @@
+language	paths	compiler	edges	source
+C	a.c a.h	clang	call include	int Needle(void) { return 1; }
+C++	include/a.h a.cc a.cpp a.cxx a.hpp a.hxx a.ipp a.inl	clang	call include inherit override	int Needle() { return 1; }
+Python	a.py a.pyw	python	call import inherit override read	def Needle(): return 42
+Python	a.pyi	python	import inherit override	def Needle() -> int: ...
+Python	py-script	python	call import	#!/usr/bin/env python3\ndef Needle(): return 42
+Python	a.ipynb	python	call import inherit override read	{"cells":[{"cell_type":"code","execution_count":null,"metadata":{},"outputs":[],"source":["def Needle(): return 42\n","x = 'ř', Needle()"]}],"metadata":{},"nbformat":4,"nbformat_minor":5}
+JavaScript	a.js a.mjs a.cjs	typescript	call new import inherit override read	function Needle() { return 1; }
+TypeScript	a.ts a.mts a.cts	typescript	call new import inherit override read	function Needle(): number { return 1; }
+JSX	a.jsx	typescript	call new import inherit override read	function Needle() { return <div/>; }
+TSX	a.tsx	typescript	call new import inherit override read	function Needle() { return <div/>; }
+Vue	a.vue	-	call new import inherit override	<script>function Needle() {}</script>
+Svelte	a.svelte	-	call new import inherit override	<script>function Needle() {}</script>
+Astro	a.astro	-	call new import inherit override	---\nfunction Needle() {}\n---
+Angular	a.component.html	-	component	<button (click)="Needle()">Go</button>
+Go	a.go	go	call embed implement sql	package main\nfunc Needle() {}
+Rust	a.rs	-	call use impl	fn Needle() {}
+Java	A.java	java	call import inherit sql route http	class Needle {}
+Kotlin	A.kt A.kts	java	call import inherit	class Needle
+Scala	A.scala A.sc	SemanticDB	call new import inherit	class Needle
+C#	A.cs	-	call new inherit route	class Needle {}
+Swift	a.swift	-	call inherit protocol extension	func Needle() {}
+PHP	a.php	-	call new use require inherit trait route	<?php function Needle() {}
+Ruby	a.rb a.rake a.gemspec Gemfile Rakefile	-	call require inherit mixin sql	class Needle\nend
+Lua	a.lua	-	call require	function Needle() end
+Shell	a.sh a.bash a.bats .bashrc sh-script	-	call source	#!/bin/sh\nNeedle() { :; }
+Prisma	a.prisma	-	relation	model Needle {\n id Int @id\n}
+Protobuf	a.proto	-	import type	message Needle {}
+FlatBuffers	a.fbs	-	import type	table Needle { id:int; }
+Thrift	a.thrift	-	include type extends	service Needle {}
+GoTemplate	a.tpl a.tmpl a.gotmpl	-	template	{{define "Needle"}}ok{{end}}
+Helm	templates/job.yaml	-	template	name: {{include "Needle" .}}
+Terraform	a.tf	-	read	variable "Needle" {}
+Terraform	a.tfvars	-	read	Needle = true
+HCL	a.hcl	-	read	Needle = true
+Kubernetes	deploy.yaml	-	read	apiVersion: v1\nkind: ConfigMap\nmetadata: {name: job, labels: {id: Needle}}
+Jsonnet	a.jsonnet a.libsonnet	-	call import	{ Needle: 1 }
+GraphQL	a.graphql a.gql	-	type implements	type Needle { id: ID }
+TLA+	Needle.tla	-	include operator	---- MODULE Needle ----\n====
+TLC	model.cfg	-	include	SPECIFICATION Needle
+CMake	CMakeLists.txt a.cmake	-	include link	add_library(Needle a.c)
+Markdown	a.md	-	link read	# Needle
+Docs	a.mdc a.mdx a.rst a.html a.htm	-	link read	Needle
+SQL	a.sql	-	table	CREATE TABLE Needle (id INT);
+PythonSQL	query.py	-	table	db.execute("SELECT * FROM Needle")
+ShellSQL	query.sh	-	table	psql -c 'SELECT * FROM Needle'
+Docker	Dockerfile	-	script	FROM scratch AS Needle
+Make	Makefile	-	script	Needle: ; @true
+Jenkins	Jenkinsfile	-	script	stage('Needle') {}
+CI	.github/workflows/job.yml	-	script	jobs: {Needle: {runs-on: ubuntu-latest}}
+Dart	a.dart	-	-	void Needle() {}
+Elixir	a.ex a.exs	-	-	defmodule Needle do\nend
+Zig	a.zig	-	-	fn Needle() void {}
+Clojure	a.clj a.cljs	-	-	(def Needle 1)
+Config	a.json	-	-	{"Needle":1}
+Config	a.toml a.cfg	-	-	Needle = 1
+CSS	a.css	-	-	.Needle {}
+Text	a.txt a.unknown	-	-	Needle
+Erlang	a.erl a.hrl	-	-	Needle
+Haskell	a.hs	-	-	Needle
+OCaml	a.ml a.mli	-	-	Needle
+R	a.r	-	-	Needle
+Julia	a.jl	-	-	Needle
+Perl	a.pl a.pm	-	-	Needle
+Objective-C	a.m	-	-	Needle
+Objective-C++	a.mm	-	-	Needle
+Groovy	a.groovy a.gradle	-	-	Needle
+PowerShell	a.ps1 a.psm1	-	-	Needle
+Batch	a.bat a.cmd	-	-	Needle
+Nim	a.nim	-	-	Needle
+Verilog	a.v a.sv	-	-	Needle
+VHDL	a.vhd	-	-	Needle
+Solidity	a.sol	-	-	Needle
+F#	a.fs a.fsx	-	-	Needle
+VisualBasic	a.vb	-	-	Needle
+Pascal	a.pas	-	-	Needle
+D	a.d	-	-	Needle
+Crystal	a.cr	-	-	Needle
+Elm	a.elm	-	-	Needle
+PureScript	a.purs	-	-	Needle
+Reason	a.re	-	-	Needle
+Haxe	a.hx	-	-	Needle
+CapnProto	a.capnp	-	-	Needle
+Assembly	a.asm a.s	-	-	Needle
+CUDA	a.cu a.cuh	-	-	Needle
+OpenCL	a.cl	-	-	Needle
+GLSL	a.glsl	-	-	Needle
+HLSL	a.hlsl	-	-	Needle
+WGSL	a.wgsl	-	-	Needle
+Metal	a.metal	-	-	Needle
+Cython	a.pyx a.pxd a.pxi	-	-	Needle
