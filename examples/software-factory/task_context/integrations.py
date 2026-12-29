@@ -78,7 +78,7 @@ class Selection:
 
     def linked(self, memory: Memory, actor: str, target: Target) -> None:
         hints = memory.recall(actor, target)
-        if not hints:
+        if not any(hint.actionable and hint.advice for hint in hints):
             self.gaps.append("linked_memory")
         for hint in hints:
             if hint.actionable and hint.advice:
@@ -123,10 +123,10 @@ class Selection:
 
     def activity(self, activity: Activity, work: Job, path: str, root: str) -> None:
         hint = activity.hint(work.author, work, paths=(path,))
-        if hint["status"] == "active" and hint["shared_paths"]:
-            self._expect(root, hint["blocking_question"] or hint["next_known_step"])
-        else:
+        if hint["status"] != "active" or not hint["shared_paths"]:
             self.gaps.append("related_work")
+        elif hint["pending_answer"] or not hint["blocking_question"]:
+            self._expect(root, hint["blocking_question"] or hint["next_known_step"])
 
     def brief(self, branch: Branch, actor: str, root: str) -> None:
         data = branch.resume(self.client, actor)

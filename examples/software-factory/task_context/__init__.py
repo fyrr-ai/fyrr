@@ -128,6 +128,8 @@ class Run:
             for root in roots:
                 hit = hits.get(root)
                 if hit is None or hit["content"] is None:
+                    if root in selection.pins:
+                        gaps.append("stale")
                     continue
                 location = Location(
                     self.namespace, hit["source_id"], root, hit["record_id"], hit["revision"], 0
@@ -145,6 +147,8 @@ class Run:
                 if attrs["rev_group"] not in scope.groups:
                     continue
                 if attrs["kind"] == "lesson" and attrs.get("approved") is not True:
+                    if root in selection.pins:
+                        gaps.append("stale")
                     continue
                 try:
                     allowed = self.live(self.client, request, hit)

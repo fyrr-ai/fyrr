@@ -60,6 +60,7 @@ Different stances on the same nonempty topic signal disagreement.
   query rechecks the failure and its approved references independently.
 - For `activity`, `brief` and `lesson`, supply separate published rows for the
   blocking question or next step, checkpoint goal and approved decision.
+  The runner omits a question once someone answers it.
   Publish only summaries independently safe for the row's readers. Keep
   private journals and grants outside the namespace. The runner compares
   these texts exactly on every read. Other sources pin the published record
@@ -74,6 +75,8 @@ Different stances on the same nonempty topic signal disagreement.
   A manual question or `stage="manual"` bypasses repeat suppression.
 
 Check `status` and `gaps`. An `empty` answer has no new visible items.
+The `linked_memory` gap means no reviewed advice is actionable. A missing
+or changed pinned row or a pinned lesson without approval adds `stale`.
 For `stale` or `unavailable`, refresh the source or restore access.
 A `partial` answer with `more` can end mid-record. Request full detail
 explicitly with the same task, a larger budget and `evidence_ref` from the

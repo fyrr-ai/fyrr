@@ -33,6 +33,16 @@ PATH = "service.rs"
 NOTE = "b" * 32
 
 
+@pytest.fixture(scope="module")
+def binaries() -> tuple[Path, Path]:
+    full = shutil.which("fyrr")
+    assert full
+    configured = os.environ.get("FYRR_READER_BIN")
+    if configured and not Path(configured).is_file():
+        raise ValueError("FYRR_READER_BIN must point to a file")
+    return Path(full), Path(configured or Path(full).resolve().parents[1] / "reader/fyrr")
+
+
 @pytest.fixture
 def deployment(monkeypatch: pytest.MonkeyPatch) -> Iterator[Deployment]:
     # Only this deployment needs stable publications across independent reads.
@@ -47,7 +57,10 @@ def deployment(monkeypatch: pytest.MonkeyPatch) -> Iterator[Deployment]:
 
 
 def test_payment_retry(
-    deployment: Deployment, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    binaries: tuple[Path, Path],
+    deployment: Deployment,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     monkeypatch.syspath_prepend(str(FACTORY))
     context = import_module("task_context")
@@ -199,6 +212,7 @@ def test_payment_retry(
             stance="one",
         )
         question = "Is a timeout safe to replay?"
+        question_row = row("question", question)
         goal = "Retry payments without charging twice."
         constraint = "Reuse the payment key."
         files = {path.name: path.read_bytes() for path in CHAIN.glob("*.rs")}
@@ -223,7 +237,7 @@ def test_payment_retry(
                 ),
                 id=error_id,
             ),
-            row("question", question),
+            question_row,
             row("goal", goal, id=NOTE),
             row("private", "restricted/path.py", readers=[users[first]]),
             row("audit", "Review only", readers=[users[reviewer]]),
@@ -259,7 +273,8 @@ def test_payment_retry(
         assert lessons.capture()
         candidate = lessons.recall("ann", "startup")
         assert candidate
-        rows.append(row("lesson", candidate.decision, approved=True))
+        lesson = row("lesson", candidate.decision, approved=True)
+        rows.append(lesson)
         for actor in branches:
             assert lessons.share(actor, candidate, "reviewed_durable_lesson", approved=True)
 
@@ -545,12 +560,7 @@ def test_payment_retry(
         assert results[0]["storage"] <= results[1]["storage"]
         assert results[0]["checks"] + 3 == results[1]["checks"]
 
-        full = shutil.which("fyrr")
-        assert full
-        reader_bin = (
-            os.environ.get("FYRR_READER_BIN") or Path(full).resolve().parents[1] / "reader/fyrr"
-        )
-        for binary in (Path(full), Path(reader_bin)):
+        for binary in binaries:
             for client in users:
                 items = list(combined[client].values())
                 for start in range(0, len(items), 5):
@@ -578,7 +588,26 @@ def test_payment_retry(
         assert not any(i["kind"] == "test" for i in missing["items"])
         indexes["app", task.ref] = app
 
+        changed_definition = replace(
+            definition, references_digest=sha256(files["bridge.rs"]).hexdigest()
+        )
+        for build in (linked.Build(REV, (changed_definition,)), None):
+            links.update(task.ref, {PATH: files[PATH]}, build)
+            unverified = read(run(first, groups[1]))
+            assert "linked_memory" in unverified["gaps"]
+            assert constraint not in json.dumps(unverified)
+        links.update(task.ref, {PATH: files[PATH]}, linked.Build(REV, (definition,)))
+
         # A published summary alone cannot replace a live approval or an exact pin.
+        for original, change in (
+            (lesson, {"approved": False}),
+            (review, {"task_key": "prior-task"}),
+        ):
+            writer.write(namespace, {"upserts": [original | change]})
+            missing = read(run(first, groups[1]))
+            assert "stale" in missing["gaps"], original["id"]
+            assert original["id"] not in {i["root_id"] for i in missing["items"]}
+            writer.write(namespace, {"upserts": [original]})
         lessons.withdraw()
         withdrawn = read(run(first, sources))
         assert "approved_lessons" in withdrawn["gaps"]
@@ -665,6 +694,17 @@ def test_payment_retry(
                 writer.write(namespace, {"upserts": [row_data]})
         stale = read(run(first, dict(sources, active=())))
         assert "stale" in stale["gaps"] and "Unverified replacement" not in json.dumps(stale)
+        question_row["text"] = question
+        writer.write(namespace, {"upserts": [question_row]})
+        assert shared.answer("bob", NOTE, "Use the same key.", version=1, event_seq=2, event_ts=now)
+        answered = read(run(first, {"active": ()}))
+        assert answered["status"] == "ok" and question not in json.dumps(answered)
+        shared.withdraw()
+        branches["ann"] = replace(branches["ann"], deadline=now)
+        scope = replace(scope, expires=now)
+        blocked = read(run(first, {"active": ()}))
+        assert blocked["gaps"] == ["briefs", "related_work", "revalidation"]
+        assert not blocked["items"]
         review["topic"] = incident["topic"] = "ž" * 250
         incident.update(stance="one", text="Stop after one.")
         writer.write(namespace, {"upserts": [review, incident]})
@@ -677,6 +717,7 @@ def test_payment_retry(
         large = '💳"\nč' * 1500
         code["text"] = large
         writer.write(namespace, {"upserts": [code]})
+        assert "startup" in read(run(first, {"active": ()}))["gaps"]
         assert not read(quiet, evidence_ref=token)["items"]
         for limit in (128, 512, 513, 514, 515):
             clipped = read(quiet, manual, limit)
