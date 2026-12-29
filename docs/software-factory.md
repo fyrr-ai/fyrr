@@ -244,6 +244,56 @@ read-only identity for each worker. The reader cannot tell who is assigned
 to the ticket. In the exercise, Bob can read the code. Giving him the
 review task would still leave the incident unavailable.
 
+### Fit task context into one reply
+
+The [task context runner](../examples/software-factory/task_context/README.md)
+(**needs v0.3.0**) gives code, earlier decisions and active work one
+UTF-8 byte budget per reply. In Python, call
+`run.read(Request("payment-retry"), budget_bytes=6144)`. The runner checks
+the assignment, makes one strong `query` for up to 32 selected records
+and verifies live grants before packing the reply. Check `status` and `gaps`.
+If `more` is true, request detail with the same task and a larger budget,
+passing `evidence_ref=item["evidence_ref"]` to `run.read`.
+
+The runner creates `evidence_ref` and rechecks it on the detail read.
+Neither HTTP client takes it as a `fetch` argument. In TypeScript, use
+`await client.query(namespace, request)` with the same task, revision
+group and root ID filters. Your runner must check grants and measure the
+entire serialized reply in bytes after UTF-8 encoding. A hit limit only
+counts documents.
+
+To recheck one passage separately, use `query` for MCP's `search` and
+`fetch` for the exact excerpt. These examples use a `client` with the
+worker's key while the payment exercise's records are still available.
+
+**[Python](../clients/python/README.md)**
+
+```python
+page = client.query("shop", {"query": "payment retry", "limit": 1, "consistency": "strong"})
+for hit in page["hits"]:
+    if excerpt := hit["excerpt"]:
+        detail = client.fetch("shop", {
+            "source_id": hit["source_id"], "root_id": hit["root_id"], "consistency": "strong",
+            "window": {"record_id": hit["record_id"], "revision": hit["revision"],
+                       "start": excerpt["start"], "end": excerpt["end"]},
+        })
+```
+
+**[TypeScript](../clients/typescript/README.md)**
+
+```typescript
+const page = await client.query("shop", { query: "payment retry", limit: 1, consistency: "strong" });
+for (const { source_id, root_id, record_id, revision, excerpt } of page.hits) {
+  if (!excerpt) continue;
+  const detail = await client.fetch("shop", {
+    source_id, root_id, consistency: "strong",
+    window: { record_id, revision, start: excerpt.start, end: excerpt.end },
+  });
+}
+```
+
+Withhold the passage if `documents` is empty or `document_changed` is true.
+
 ### Sync requests and freshness
 
 The writer [syncs sources](connectors/README.md) and publishes changes.
@@ -290,6 +340,7 @@ After the local check, run this from the same directory in each runner shell.
 . clients/python/.venv/bin/activate
 export PATH="$PATH:$HOME/.local/bin"
 startup="$PWD/examples/software-factory/startup/startup.py"
+export FYRR_READER=https://fyrr.example.com FYRR_NAMESPACE=main
 ```
 
 Set `FYRR_READER` to your HTTPS reader origin without `/mcp` and
@@ -358,6 +409,16 @@ missing context. For `unavailable`, continue without history and check the
 ticket, key and reader. Set `"self_contained":true` for a typo fix to get
 `no_retrieval` without contacting the reader.
 
+### Resume after a worker stops
+
+Before a check, save approved progress in a
+[working brief](../examples/software-factory/working_brief/README.md).
+At startup or after compaction, call `resume(reader, principal)` with the
+worker's reader. It rechecks the assignment and pinned evidence. If it
+returns `None`, continue from the job alone. A handoff authorizes one
+named recipient for one version. The replay uses synthetic client switches
+and a simulated native resume. It runs no vendor CLI or model.
+
 ## What the runner keeps
 
 This Python workflow **needs v0.3.0**. Opt in separately for each job.
@@ -412,24 +473,39 @@ For the payment ticket, the author can `remember` “Retry with the original
 key” with a reason and a reference to the review. Use `inspect` with the ID
 issued by the runner to get the current version. Send `correct` with that
 ID and version to limit the advice to retries of the same order. The new
-version keeps the citations and names the version it supersedes. Inspect
-again before calling `withdraw` with the latest version. The author can
-withdraw even after losing source access.
+version keeps the citations and names the version it supersedes. Keep the
+version returned by `correct` for `withdraw`. If the author loses source
+access, `inspect` withholds the finding, but the author can still withdraw
+it with the latest version.
 
-### Shared activity (proposed)
+### Shared activity
 
-There is no shared activity query in the reader. A runner that offers
-“Who else is editing the gateway?” should require separate per-job opt-in.
-On request, check task and source access before revealing even a name,
-path or count. Show the branch, revision, evidence age and deadline.
-Distinguish a shared path on another branch from a possible symbol
-conflict. Report the last check as unknown until its result is confirmed.
+The reader has no shared activity endpoint. To ask “Who else is editing
+the gateway?”, opt in per job with the
+[shared activity runner](../examples/software-factory/shared_activity/README.md).
+Call `Activity.hint` once per candidate assignment. The runner checks task
+and source access before revealing even a name, path or count. On denial
+or lost contact it returns an `unknown` hint. Never cache hints.
+
+Keep only `active` hints for the same task, a shared path or a possible
+symbol conflict. Check the branch, revision, age and expiry. An unconfirmed
+check leaves `last_verified_check` set to `unknown`.
 
 Share only changes to approved status, role, paths or symbols, blocking
 question and next step. Route attributed answers through the existing
-runner with correction and expiry. Mark lost contact stale or unknown.
+runner with correction and expiry.
 Withdraw on opt-out, cancellation, reassignment or expiry and reject late
 updates. Hints never lock a file or require polling an idle writer.
+
+### Review automated learning
+
+[Automated learning](../examples/software-factory/auto_learning/README.md)
+is off by default. Opt in separately for each client. Derive private
+candidates only from approved events. Keep transcripts and raw output
+out of capture. Require explicit review before reuse. Sharing a task finding
+requires an explicit grant to a named reader. A durable lesson requires
+human approval of the exact candidate and recipient. Recheck both
+parties' access on recall.
 
 ### Revocation, retention and restore
 
@@ -470,8 +546,8 @@ alone grants no access.
 
 The payment exercise restarts a Python process under the same identity.
 The [crash fixture](../examples/software-factory/cross_client_recovery/README.md)
-and [working brief](../examples/software-factory/working_brief/README.md)
-use synthetic client switches. **Pending integration.** A restart between
+and [working brief replay](#resume-after-a-worker-stops) use synthetic
+client switches. **Pending integration.** A restart between
 installed clients, directed delivery, [recall after failure](../examples/software-factory/error_recall/README.md),
 promotion and a combined answer still need one packaged walkthrough.
 
@@ -481,10 +557,11 @@ promotion and a combined answer still need one packaged walkthrough.
   or [check a resolved reference](../examples/software-factory/code_scip/README.md).
 - For a failed check, compare [which correction to show](../examples/software-factory/recall_quality/README.md)
   and [what a lesson adds](../examples/software-factory/learning/README.md).
-- Measure [accepted changes](../examples/software-factory/eval/PROTOCOL.md),
-  [source requests under load](../examples/software-factory/load/README.md)
-  and [task coverage](../examples/software-factory/parity/MATRIX.md) separately.
+- Measure [accepted changes](../examples/software-factory/eval/PROTOCOL.md) and
+  [source requests under load](../examples/software-factory/load/README.md) separately.
   Reader latency measures only part of a ticket.
+- Audit the [capability matrix](../examples/software-factory/parity/MATRIX.md)
+  by task and client. Every untested row stays open for the release decision.
 
 - [Recover a failed check without a transcript](https://fyrr.dev/blog/recover-a-check)
 - [Which calls does a code reference prove?](https://fyrr.dev/blog/proving-a-call)
