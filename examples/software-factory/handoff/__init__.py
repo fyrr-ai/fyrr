@@ -13,6 +13,8 @@ from typing import Any, TextIO
 from task_memory import Job, TaskMemory
 
 Result = dict[str, Any]
+_REQUESTED_PASS = 1
+_REVIEWER_AT_SEND = 2
 
 
 def _request(argv: list[str], stdin: TextIO, key: str) -> Result:
@@ -125,12 +127,13 @@ class Handoff:
         if op == "remember":
             send = argv[0] == "send"
             target = argv[1] if send else None
-            if target == "reviewer":
+            role = target == "reviewer"
+            if role:
                 target = self.reviewer
             if send and (not target or target == actor or target not in job.readers):
                 return denied
-            role = send and target == self.reviewer
-            gated = role or len(argv) == 3
+            requested = _REQUESTED_PASS if role or len(argv) == 3 else 0
+            gated = requested | (_REVIEWER_AT_SEND if send and target == self.reviewer else 0)
             # Reserve the original route before the first possibly ambiguous write.
             inserted = db.execute(
                 "INSERT OR IGNORE INTO handoffs VALUES (?,?,?,?,?,0,'unavailable',0)",
@@ -142,7 +145,11 @@ class Handoff:
         ).fetchone()
         if not row or (not owner and actor != row[0]):
             return denied
-        if op == "remember" and row[:3] != (target, role, gated):
+        # Match the original address and flag. Keep the original pass requirement
+        # even if a named recipient has since stopped reviewing.
+        if op == "remember" and (
+            row[:2] != (target, role) or row[2] & _REQUESTED_PASS != requested
+        ):
             return denied
         target, role, gated, version, status, notified = row
         if status == "pending" and notified != version:
@@ -193,6 +200,8 @@ class Handoff:
             ):
                 record = current
         if "error" in record:
+            if op == "withdraw":
+                db.execute("DELETE FROM handoff_withdrawals WHERE id=?", (key,))
             if record["error"] == "invalid_request" and inserted:
                 db.execute("DELETE FROM handoffs WHERE id=?", (key,))
             if record["error"] in ("stale_edit", "invalid_request"):
@@ -223,4 +232,7 @@ class Handoff:
             return update("unavailable")
         if status == "pending":
             return update(status)
+        if not gated and target == self.reviewer:
+            # An unconfirmed send may first reach the recipient during review.
+            db.execute("UPDATE handoffs SET gated=? WHERE id=?", (_REVIEWER_AT_SEND, key))
         return update("sending") | {"wake": target}

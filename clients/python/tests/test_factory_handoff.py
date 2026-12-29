@@ -162,6 +162,8 @@ def test_factory_handoff(
             assert run("bob", key, "replace", version, body=original) == invalid
         assert run("bob", key, "inspect") == unavailable | original
         assert not wakes
+        # The named recipient became the reviewer while confirmation was missing.
+        reviewer, passed = "ann", True
         mode = "direct"
         delivery = {"id": key, "version": 1, "status": "received"}
         assert run("bob", key, "send", "ann", body=note) == delivery
@@ -221,11 +223,17 @@ def test_factory_handoff(
             key = uuid4().hex
             passed = False
             assert run("bob", key, "send", *address, body=note)["status"] == "pending"
-            if len(address) == 2:
+            if address == ("ann",):
+                assert run("bob", key, "send", "reviewer", body=note) == denied
+                reviewer = None
+            else:
                 assert run("bob", key, "send", "ann", body=note) == denied
             assert run("ann", key, "recall") == denied
             passed = True
             assert run("ann", key, "recall")["text"] == note["text"]
+            if address == ("ann",):
+                assert run("bob", key, "send", "ann", body=note) == delivery | {"id": key}
+                named = key
 
         key = uuid4().hex
         assert run("bob", key, "send", "reviewer", body=note)["status"] == "pending"
@@ -253,8 +261,15 @@ def test_factory_handoff(
         key = uuid4().hex
         mode = "failed"
         assert run("bob", key, "send", "ann", body=note) == failed | {"id": key}
+        reviewer, passed = "ann", False
         mode = "deferred"
-        assert run("bob", key, "send", "ann", body=note)["status"] == "pending"
+        assert run("bob", key, "send", "ann", body=note) == failed | {
+            "id": key,
+            "status": "pending",
+        }
+        reviewer = None
+        assert run("ann", key, "recall") == denied
+        passed = True
         admin.write(sources, {"patches": [{"id": "src/košík.py", "readers": ["usr:bob"]}]})
         assert run("ann", key, "recall") == denied
         unavailable = failed | {"id": key}
@@ -266,7 +281,14 @@ def test_factory_handoff(
             sources, {"patches": [{"id": "src/košík.py", "readers": ["usr:bob", "usr:ann"]}]}
         )
         assert run("bob", key, "send", "ann", body=note)["status"] == "pending"
+        assert run("bob", private, "withdraw", "2") == stale
+        fault = "fetch"
+        assert run("bob", named, "withdraw", "1") == failed | {"id": named}
         now = 200
+        # The runner can also retire expired records directly through task memory.
+        for ref in (private, named):
+            assert restart().run(job, "bob", {"op": "inspect", "id": ref}) == denied
+            assert run("bob", ref, "inspect") == failed | {"id": ref}
         assert run("ann", key, "recall") == denied
         assert run("bob", key, "inspect") == unavailable
         with closing(sqlite3.connect(database)) as db:

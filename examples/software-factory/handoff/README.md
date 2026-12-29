@@ -42,8 +42,10 @@ For each request, call
   failure. Coalesce duplicate wakeups by key and process each `(id, version)` once.
   Always recall for fresh text.
 - `passed(job, actor)` must confirm a recorded independent pass for this assignment
-  and revision. This applies to the assigned reviewer even when addressed by
-  name, and to any recipient of a flagged conclusion.
+  and revision. A named delivery stays with that worker across reviewer changes.
+  A pass remains required if they were reviewing when addressed, even after
+  the role ends. Current reviewers and recipients of flagged conclusions also
+  need a pass. A role delivery requires the original reviewer to still hold the role.
   Retry recall after the pass. Never log stdin, callback exceptions or results.
 
 ## Worker requests
