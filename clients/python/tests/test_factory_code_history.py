@@ -1,12 +1,11 @@
 """Replay a payment regression through the private write API and the local reader."""
 
 import json
-import os
 import shutil
 import socket
 import sys
+from collections.abc import Iterator
 from pathlib import Path
-from time import monotonic
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlsplit
@@ -22,12 +21,15 @@ from .test_factory_refs import context
 
 sys.path.insert(0, str(ROOT / "examples/software-factory"))
 from code_history import history  # type: ignore[import-not-found]
+from code_memory import replay  # type: ignore[import-not-found]
 from code_symbols.labelled_sources import File, symbol  # type: ignore[import-not-found]
 from code_symbols.lookup import attributes, documents  # type: ignore[import-not-found]
 from decisions.reviewed import Decisions, Review, Scope  # type: ignore[import-not-found]
 
 sys.path.pop(0)
 
+FULL = Path(shutil.which("fyrr") or "fyrr")
+BINARIES = replay.readers(FULL)
 PROJECT = "demo/shop"
 OLD, NEW = "src/platby/účtuj.py", "src/nové platby/handler.py"
 SETTINGS: dict[str, object] = dict(
@@ -72,6 +74,13 @@ def snapshot(
 ) -> WriteRow:
     data = dict(path=path, branch=branch, commit=commit, status=status, text=text, **fields)
     return row(key, kind, day, json.dumps(data, ensure_ascii=False))
+
+
+@pytest.fixture(params=BINARIES)
+def deployment(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Deployment]:
+    # Only explicit writes may advance the publication between pinning and lookup.
+    with replay.deployment(FULL, request.param, tmp_path, "code_history") as instance:
+        yield instance
 
 
 def test_payment_history(deployment: Deployment, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -303,13 +312,6 @@ def test_payment_history(deployment: Deployment, monkeypatch: pytest.MonkeyPatch
         ]
         assert partial["uncertainty"] and partial["history_gaps"] == partial["unavailable_sources"]
         assert lookup(bob, {})["timeline"] == []
-        full_bin = shutil.which("fyrr")
-        assert full_bin
-        binaries = [Path(full_bin)]
-        sibling = Path(full_bin).parent.parent / "reader/fyrr"
-        reader_bin = os.getenv("FYRR_READER_BIN")
-        if reader_bin or sibling.is_file():
-            binaries.append(Path(reader_bin or sibling))
 
         def reopen(binary: Path, key: str, *roots: str) -> list[dict[str, str]]:
             return context(
@@ -321,7 +323,8 @@ def test_payment_history(deployment: Deployment, monkeypatch: pytest.MonkeyPatch
             )
 
         unavailable = {"status": "unavailable"}
-        for binary in binaries:
+        for binary in BINARIES:
+            print(f"code_history CLI {binary}", file=sys.stderr)
             for key in (deployment.read_key, deployment.bob_key):
                 closed, inline, private, check = reopen(
                     binary, key, "rejected", "inline", "INC-782", "failure"
@@ -333,24 +336,19 @@ def test_payment_history(deployment: Deployment, monkeypatch: pytest.MonkeyPatch
                 else:
                     assert private["text"] == incident["text"]
                     assert json.loads(check["text"])["text"] == "Double charge"
-            # Maintenance can publish several times between pages. Restart at the same revision.
-            deadline = monotonic() + 5
-            while True:
-                (page,) = reopen(binary, deployment.read_key, "retry")
-                raw = ""
-                while page["status"] == "ok":
-                    raw += page["text"]
-                    if not page.get("next_cursor"):
-                        break
-                    (page,) = context(
-                        binary,
-                        deployment.reader_url,
-                        namespace,
-                        deployment.read_key,
-                        cursor=page["next_cursor"],
-                    )
-                if page["status"] != "stale_cursor" or monotonic() >= deadline:
+            (page,) = reopen(binary, deployment.read_key, "retry")
+            raw = ""
+            while page["status"] == "ok":
+                raw += page["text"]
+                if not page.get("next_cursor"):
                     break
+                (page,) = context(
+                    binary,
+                    deployment.reader_url,
+                    namespace,
+                    deployment.read_key,
+                    cursor=page["next_cursor"],
+                )
             assert page["status"] == "ok" and json.loads(raw)["text"] == retry
 
         writer.write(namespace, {"patches": [{"id": "rejected", "readers": ["usr:ann"]}]})
@@ -358,7 +356,7 @@ def test_payment_history(deployment: Deployment, monkeypatch: pytest.MonkeyPatch
         revoked = lookup(bob, symbol_name=name)
         assert revoked["decision"] is None and rejected not in str(revoked)
         assert lookup(ann, symbol_name=name)["decision"] == original["decision"]
-        for binary in binaries:
+        for binary in BINARIES:
             assert reopen(binary, deployment.bob_key, "rejected") == [unavailable]
             assert reopen(binary, deployment.read_key, "rejected")[0]["text"] == record["text"]
         assert "rejected" not in str(lookup(bob))
