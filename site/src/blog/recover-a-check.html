@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<!--HEAD-->
+<title>Recover a failed check without a transcript · fyrr</title>
+<meta name="description" content="How a runner can preserve the outcome of a payment test when the worker and its edits disappear.">
+<meta property="og:title" content="Recover a failed check without a transcript">
+<meta property="og:description" content="What can the next worker prove from one acknowledged result?">
+<style>
+/*BASE*/
+</style>
+</head>
+<body>
+<!--HEADER-->
+<main>
+<article class="post">
+  <header>
+    <p class="crumbs"><a href="/blog">Blog</a> / Engineering</p>
+    <h1>Recover a failed check without a transcript</h1>
+    <p class="meta"><time datetime="2026-12-29">29 December 2026</time></p>
+  </header>
+  <p class="lead">Suppose the first worker made a mistake while writing a regression test. If its sandbox vanishes, how would the next worker tell a broken test from a broken gateway?</p>
+
+  <p>In our <a href="/docs/software-factory">local exercise</a>, a gateway accepts a payment and loses the reply. A retry should carry the original key so the gateway can recognize the order. The fake gateway counts distinct keys. Give it a new one and it counts a second charge.</p>
+  <p>Run the check. It exits with code 7. Throw away the directory containing the test and read the private record in another process. These are the fields the exercise prints.</p>
+  <pre><code>timeout_after_accept <mark>failed</mark> check_exited</code></pre>
+  <p>Look at what disappeared. Even the exit code is gone. The runner saw it, classified the result and kept the classification. A syntax error in the test could also have produced <code>failed</code>. Reporting a second charge on that evidence alone would turn a real observation into a guess.</p>
+
+  <h2>Move the write before the handoff</h2>
+  <p>A worker can describe the failure in its last message only if it gets to send one. Instead, put the process that observes the exit in charge of the record. The <a href="https://github.com/fyrr-ai/fyrr/blob/main/examples/software-factory/recovery/check_event.py">example runner</a> writes twice to the same private location outside the working directory.</p>
+  <ul>
+    <li><strong>Before launch</strong> it records the check, job, revision and start. Lose the runner here and even the launch is uncertain.</li>
+    <li><strong>After exit</strong> it replaces the start with the observed outcome. A signal leaves the outcome unknown. A normal exit distinguishes success from failure.</li>
+  </ul>
+  <p>Each write syncs a temporary file, replaces the record and syncs the directory before returning. A later sequence wins. If the runner loses the acknowledgement, read the record again. A start alone is insufficient even if a terminal showed a failure just before disconnecting.</p>
+
+  <h2>Try to disprove the first result</h2>
+  <p>The revision identifies a starting point. A worker could have changed the gateway, the test or both. A patch identifier helps compare two saved patches. It cannot restore either one.</p>
+  <p>Start from the named revision. Check the original review with the replacement's credentials. Recreate the smallest test the review justifies. First send the same key twice and verify that the fake counts one charge. Then run the gateway's retry through it. If both pass, investigate what differed in the lost attempt before editing the gateway.</p>
+  <p>Now take away incident access while keeping repository access. The replacement can still inspect the gateway. Even a short explanation copied out of the incident could disclose what the reader now withholds. Check the assignment and every source again before passing a hint to a reviewer.</p>
+
+  <h2>Keep the result small and private</h2>
+  <p>The example opts one synthetic job into a retry window. The runner keeps only the latest event for that principal and attempt. It omits command lines, streams and conversations. Expiry stops reads. The runner still has to remove the files.</p>
+  <p><a href="/docs/software-factory">Run the exercise</a> with a development build (needs v0.3.0). It demonstrates a fresh process reading the same principal's event. Automated recovery in a different agent client and delivery to a reviewer still need integration. Even with the original checkout, <a href="/blog/proving-a-call">a familiar call can point to a different function</a>.</p>
+</article>
+
+<!--END-->
+</main>
+<!--SCRIPTS-->
+</body>
+</html>

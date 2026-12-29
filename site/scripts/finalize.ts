@@ -30,7 +30,9 @@ await writeFile('dist/use-cases.html', await page('use-cases.html', '/', 'use-ca
 // The blog: its list of posts, and every post of src/blog under its file name.
 const posts = (await readdir('src/blog')).map(file => `blog/${file}`);
 await mkdir('dist/blog', { recursive: true });
-for (const file of ['blog.html', ...posts]) await writeFile(`dist/${file}`, await page(file, '/', 'blog', 'end', [], screens));
+await writeFile('dist/blog.html', await page('blog.html', '/', 'blog', 'end', [], screens));
+const article = screens + await read('post.css');
+for (const file of posts) await writeFile(`dist/${file}`, await page(file, '/', 'blog', 'end', [], article));
 // The README banner is not part of the site: scripts/render-pictures.mjs photographs .banner/index.html.
 await mkdir('.banner', { recursive: true });
 await writeFile('.banner/index.html', (await read('banner.html')).replace('<!--HEAD-->', () => head).replace('/*BASE*/', () => style + geist)

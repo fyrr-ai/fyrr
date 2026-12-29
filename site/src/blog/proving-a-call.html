@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<!--HEAD-->
+<title>Which calls does a code reference prove? · fyrr</title>
+<meta name="description" content="Two Rust builds have an identical call site. Follow an alias, a function value and an indirect call through the checked-in SCIP files.">
+<meta property="og:title" content="Which calls does a code reference prove?">
+<meta property="og:description" content="The call stays put while its target moves. How to check the binding before changing a retry.">
+<style>
+/*BASE*/
+</style>
+</head>
+<body>
+<!--HEADER-->
+<main>
+<article class="post">
+  <header>
+    <p class="crumbs"><a href="/blog">Blog</a> / Engineering</p>
+    <h1>Which calls does a code reference prove?</h1>
+    <p class="meta"><time datetime="2026-12-29">29 December 2026</time></p>
+  </header>
+  <p class="lead">A reviewer asks whether changing <code>a::retry</code> affects <code>sample</code>. In one build the answer is yes. In the next, the direct call goes elsewhere. Should the reviewer stop reading?</p>
+
+  <p>Here is the body of <code>sample</code> in both versions of our <a href="https://github.com/fyrr-ai/fyrr/blob/main/examples/software-factory/code_scip/fixtures/src/lib.rs">Rust fixture</a>. Both modules define a function called <code>retry</code>.</p>
+  <pre><code>let _note = "Příliš 🧪"; <mark>rerun()</mark>;
+b::retry();
+let f = a::retry;
+f();
+a::run();</code></pre>
+  <p>A search for <code>retry</code> finds a call to the other function and an assignment. The parser sees a call at <code>rerun()</code>, but the name we searched for never appears there. The most useful line for the reviewer might be the short one at the end.</p>
+
+  <h2>Change only the import</h2>
+  <p>The <a href="https://github.com/fyrr-ai/fyrr/tree/main/examples/software-factory/code_scip">offline example</a> includes two SCIP files from rust-analyzer. Each records occurrences of symbols in one build. The test pairs each file with its own source and walks the direct calls from <code>sample</code>.</p>
+  <pre><code>use <mark>a</mark>::retry as rerun;
+  → a::retry, b::retry, a::run
+
+use <mark>b</mark>::retry as rerun;
+  → b::retry, b::retry, a::run</code></pre>
+  <p>The second list contains two distinct call sites for the same function. Deduplicating by target would lose a location. Reusing the first build's answer because the function body stayed unchanged would invent a direct call.</p>
+  <p>The example joins the parser's call range to a symbol occurrence with a unique function definition. Try locating <code>rerun</code> by counting characters after the accented letters and emoji. A UTF-8 byte offset and a UTF-16 column differ on this line. Convert the declared positions and check the actual slice against the build's source bytes.</p>
+
+  <h2>Follow the last line</h2>
+  <p>Open <a href="https://github.com/fyrr-ai/fyrr/blob/main/examples/software-factory/code_scip/fixtures/src/a.rs">a.rs</a>. Its <code>run</code> calls <code>retry()</code>. Both builds therefore retain a path from <code>sample</code> through <code>a::run</code> to <code>a::retry</code>. A direct caller list alone would miss that reason to test <code>sample</code>.</p>
+  <p>There is another reason. The assignment takes a reference to <code>a::retry</code>. The invocation happens on the next line. You can trace the value of <code>f</code> here, but the example leaves the indirect call unresolved. Counting the assignment as a call would put the invocation on a line that never executes the function.</p>
+
+  <h2>What to put in the review</h2>
+  <p>Give the exact revision, file and range. Separate the confirmed path through <code>run</code> from the indirect call that needs inspection. If the dependency build changes or an intermediate repository is hidden, withhold that path. An empty answer with incomplete coverage cannot justify deleting the function.</p>
+  <p>The <a href="https://github.com/fyrr-ai/fyrr/blob/main/examples/software-factory/code_scip/test_graph.py">fixture tests</a> exercise both imports, a stale build and a hidden dependency. This is an offline analysis. The <a href="/docs/software-factory">payment exercise</a> (needs v0.3.0) opens exact text through a reader. Resolving calls from that reader still needs integration. The same distinction matters when you <a href="/blog/recover-a-check">revisit a failed check</a> on a new revision.</p>
+</article>
+
+<!--END-->
+</main>
+<!--SCRIPTS-->
+</body>
+</html>

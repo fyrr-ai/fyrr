@@ -73,6 +73,18 @@ try {
         assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `Overflow: ${path} at ${size}`);
       }
     }
+    await page.setViewportSize({ width, height: 900 });
+    for (const slug of ['recover-a-check', 'proving-a-call']) {
+      const path = `/blog/${slug}`;
+      await page.goto(`${base}/blog`);
+      await page.locator(`a[href="${path}"]`).click();
+      await page.locator('article a[href="/docs/software-factory"]').first().click();
+      await page.waitForURL('**/docs/software-factory');
+      await page.locator(`a[href="${path}"]`).click();
+      await page.waitForURL(`${base}${path}`);
+      await page.locator('article h1').waitFor();
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `Overflow: ${path} at ${width}`);
+    }
     assert.deepEqual(errors, [], `Browser errors at ${width}`);
     await context.close();
     console.log(`${width}px: ${navigation.reduce((count, [, entries]) => count + entries.length, 0)} docs pages, legacy URL, Unicode font loading, search, result navigation, ${width >= 992 ? 'desktop table of contents, ' : ''}exact code copying, use cases, blog passed`);
