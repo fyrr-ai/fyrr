@@ -223,7 +223,12 @@ def test_matrix():
         (API, "service.py", [b"run", b"f"]),
         (WEB, "rebound.js", [b"retry"]),
         (WEB, "caller.ts", [b"again"]),
-        (API, "rebound.py", [b"over", b"decorated", b"twice", b"wrapped", b"retry"]),
+        (API, "wildcard.py", [b"retry"]),
+        (
+            API,
+            "rebound.py",
+            b"over decorated twice wrapped retry indirect send captured".split(),
+        ),
     ]:
         data = (MATRIX / path).read_bytes()
         assert [
@@ -231,6 +236,7 @@ def test_matrix():
             for e in graph.edges
             if e.use[:2] == (project, path) and e.target is None
         ] == names
+    assert graph.coverage[API, "rebound.py"].semantic_coverage == (2, 10)
     _, _, _, route, method, _, _ = CONTRACT
     assert f'fetch("{route}", {{ method: "{method.upper()}"' in (MATRIX / binding[1]).read_text()
     linked = query(CONTRACT)

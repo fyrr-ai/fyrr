@@ -32,6 +32,10 @@ _PY_BINDINGS = """
 (aliased_import alias: (identifier) @bind)
 (import_statement name: (dotted_name . (identifier) @bind))
 (import_from_statement name: (dotted_name . (identifier) @bind))
+(import_from_statement) @from
+(wildcard_import) @wildcard
+(case_clause (case_pattern) @bind)
+(type_alias_statement left: (_) @bind)
 (assignment left: (_) @bind)
 (augmented_assignment left: (_) @bind)
 (named_expression name: (_) @bind)
@@ -66,10 +70,20 @@ _BINDINGS = {
 }
 
 
-def _rebound(root, suffix):
+def _bindings(root, suffix):
     if suffix not in _BINDINGS:
-        return set()
-    pending = QueryCursor(_BINDINGS[suffix]).captures(root).get("bind", [])
+        return set(), {}
+    captures = QueryCursor(_BINDINGS[suffix]).captures(root)
+    if "wildcard" in captures:
+        return None, {}
+    imports = {}
+    for statement in captures.get("from", []):
+        module = statement.child_by_field_name("module_name")
+        if module:
+            for name in statement.children_by_field_name("name"):
+                local = name.child_by_field_name("alias") or name
+                imports[local.text] = module.byte_range
+    pending = captures.get("bind", [])
     counts: Counter[bytes] = Counter()
     while pending:
         node = pending.pop()
@@ -89,7 +103,7 @@ def _rebound(root, suffix):
             "subscript_expression",
         ):
             pending.extend(node.named_children)
-    return {name for name, count in counts.items() if count > 1}
+    return {name for name, count in counts.items() if count > 1}, imports
 
 
 def parse(path, data):
@@ -104,6 +118,7 @@ class Syntax:
     tagged_definitions: set[Span]
     tagged_calls: set[Span] | None
     functions: set[Span]  # stable function name tokens
+    imported_calls: dict[Span, Span]  # callee token -> Python from-module token
 
 
 def syntax(path, root):
@@ -111,7 +126,9 @@ def syntax(path, root):
         return None
     suffix = Path(path).suffix
     tags = QueryCursor(_TAGS[GRAMMARS[suffix]]).captures(root)
-    rebound = _rebound(root, suffix)
+    rebound, imports = _bindings(root, suffix)
+    stable = not root.has_error and rebound is not None
+    imported_calls = {}
     tagged_definitions = {
         node.byte_range
         for kind in ("definition.function", "definition.method")
@@ -142,8 +159,8 @@ def syntax(path, root):
             name = node.child_by_field_name("name")
             if (
                 name
+                and stable
                 and name.text not in rebound
-                and not root.has_error
                 and (suffix != ".py" or parent.type == "module")
             ):
                 functions.add(name.byte_range)
@@ -154,12 +171,7 @@ def syntax(path, root):
             target = target.child_by_field_name("function")
         if target and target.type == "scoped_identifier":
             target = target.child_by_field_name("name")
-        direct = (
-            target
-            and target.type == "identifier"
-            and target.text not in rebound
-            and not root.has_error
-        )
+        direct = target and target.type == "identifier" and stable and target.text not in rebound
         if target and target.type in ("field_expression", "member_expression", "attribute"):
             target = (
                 target.child_by_field_name("field")
@@ -168,6 +180,8 @@ def syntax(path, root):
             )
         if target:
             calls[target.byte_range] = direct
+            if direct and target.text in imports:
+                imported_calls[target.byte_range] = imports[target.text]
             if node.byte_range in expressions:
                 tagged.add(target.byte_range)
     # The locked TypeScript wheel omits the inherited JavaScript call query.
@@ -177,4 +191,5 @@ def syntax(path, root):
         tagged_definitions,
         tagged if suffix in (".rs", ".py") else None,
         functions,
+        imported_calls,
     )

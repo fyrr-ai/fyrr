@@ -49,8 +49,11 @@ TypeScript and TSX grammars on their shared syntax. Other languages in the
   Taking a function value is a reference. Methods and indirect calls stay uncertain.
   Python, JS and JSX also check for repeated bindings in the caller and target
   files. This conservative check can miss a valid call when nested scopes reuse
-  a name. Decorated Python functions stay uncertain. Use LF or CRLF for SCIP
-  sources. JS and TS line separators U+2028 and U+2029 are unsupported.
+  a name. Python calls through re-exports, calls to decorated functions and
+  calls into or out of files with wildcard imports stay uncertain.
+  This example does not detect dynamic attribute patches such as `a.retry = other`.
+  Use LF or CRLF for SCIP sources. JS and TS line separators U+2028 and
+  U+2029 are unsupported.
   `semantic_coverage` reports (confirmed calls, walked calls). Missing or
   stale evidence gives `None`. No compiler or service runs during import.
   Invalid input raises `ValueError`. Omit the artifact for syntax alone.

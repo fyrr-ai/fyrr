@@ -1,4 +1,7 @@
-from service import retry as wrapped  # type: ignore[import-not-found]
+from compat import retry as indirect  # type: ignore[import-not-found]
+from service import retry as direct  # type: ignore[import-not-found]
+from service import retry as wrapped
+from wildcard import send  # type: ignore[import-not-found]
 
 try:
     from service import retry
@@ -36,3 +39,17 @@ decorated(1)
 twice(1)
 wrapped(1)
 retry(1)
+
+direct(1)
+indirect(1)
+send()
+
+
+def captured(fn):
+    return fn
+
+
+match wrap:
+    case captured:  # noqa: F811
+        pass
+captured(1)

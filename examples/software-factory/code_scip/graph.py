@@ -159,6 +159,7 @@ class View:
 
         for (project, path), (tree, occurrences) in visible.items():
             calls = tree.calls.copy()
+            by_span = {o.span: o.symbol for o in occurrences} if tree.imported_calls else {}
             projects = (project, *indexes[project].pins)
             owners = {}
             for o, owner in _uses(occurrences):
@@ -175,6 +176,11 @@ class View:
                 kind = "reference"
                 if o.span in calls:
                     if not calls[o.span] or not self.definitions[target].function:
+                        continue
+                    # scip-python can resolve through a conditional re-export.
+                    # Require the imported module to own the function directly.
+                    module = tree.imported_calls.get(o.span)
+                    if module and by_span.get(module) != o.symbol.rpartition("/")[0] + "/__init__:":
                         continue
                     kind = "confirmed_call"
                     del calls[o.span]
