@@ -25,15 +25,23 @@ Keep receipts, the database and owner access away from workers and models.
    `[valid_from, valid_until)`. Group related claims by topic. The exact scope,
    claim and replacement condition identify a rule. Each submission must
    independently support it. Cite **all** required passages together.
-2. Inspect `view(topic, reader)`. A missing approval time means a proposal.
+2. Let authorized reviewers compare proposals with `view(topic, reader)`.
+   A missing approval time means a proposal.
    Label links at submission as `contradiction`, `refinement`, `narrower_scope`
    or `replacement`. Only the human owner calls `review` with the returned ID
-   and version. Confirm or amend against the current default branch. Confirm
-   a replacement before superseding its predecessor. Pinning never grants
-   access. Reject, supersede and withdraw permanently close that ID.
-3. For recall supply `current=scope` and optionally `query=text` for search.
+   and version. Confirm or amend against the current default branch.
+   Each independent set of citations needs access for the owner and every
+   intended reader. An unavailable citation excludes that whole set. A read
+   error aborts the action. Confirm a replacement before superseding its
+   predecessor. Pinning never grants access. Reject, supersede and withdraw
+   permanently close that ID.
+3. After a restart or `stale_edit`, authenticate the owner and call
+   `inspect(topic, key, actor)` with the owner's reader ID. Compare `reviewed`
+   and `pending` evidence before retrying with the returned `version`.
+   Even if no evidence remains, the owner can still withdraw the finding.
+4. For workers always supply `current=scope` and optionally `query=text` for search.
    Use only this result for summaries and references. Conflicts abstain.
    To explain a past answer, pass `as_of` in Unix seconds and its checkout.
    Every call checks the cited revisions with the reader's current grants.
-   On `stale_edit`, inspect again before retrying. On read failure withhold
-   the answer and retry the lookup. Never serve a saved result.
+   A view spanning publications returns no findings. On read failure
+   withhold the answer and retry the lookup. Never serve a saved result.

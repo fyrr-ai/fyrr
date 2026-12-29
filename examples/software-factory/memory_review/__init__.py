@@ -12,6 +12,9 @@ from typing import Literal, get_args
 
 from decisions.reviewed import Advice, Decisions, Review, Scope
 
+from fyrr_client import Client
+from fyrr_client.models import FetchOutput, FetchRequest, WriteRequest, WriteResponse
+
 Relation = Literal["contradiction", "refinement", "narrower_scope", "replacement"]
 Action = Literal["confirm", "reject", "amend", "supersede", "pin", "unpin", "withdraw"]
 CLOSED = ("reject", "supersede", "withdraw")
@@ -78,6 +81,52 @@ class Finding:
     pinned: bool
     related: dict[str, Relation] = field(default_factory=dict)
     uncertain: bool = False
+
+
+@dataclass
+class Inspection:
+    version: int
+    reviewed: list[Support] = field(default_factory=list)
+    pending: list[Support] = field(default_factory=list)
+
+
+class _Changed(RuntimeError):
+    """The reads cannot describe one publication."""
+
+
+class _Ineligible(Exception):
+    """A complete evidence request returned a missing or changed document."""
+
+
+@dataclass
+class _Snapshot(Client):
+    """Observe even the empty fetches that Decisions reduces to None."""
+
+    client: Client
+    publications: set[str]
+
+    def fetch(self, namespace: str, request: FetchRequest) -> FetchOutput:
+        page = self.client.fetch(namespace, request)
+        meta = page["metadata"]
+        self.publications.add(meta["publication_id"])
+        if len(self.publications) != 1 or meta["stale_version"] or page["next_cursor"]:
+            raise _Changed("Retry the complete review on one publication")
+        refs = request.get("documents")
+        if refs and (page["document_changed"] or len(page["documents"]) < len(refs)):
+            raise _Ineligible
+        return page
+
+    def write(self, namespace: str, request: WriteRequest) -> WriteResponse:
+        return self.client.write(namespace, request)
+
+
+def _snapshot(book: Decisions) -> Decisions:
+    publications: set[str] = set()
+    return replace(
+        book,
+        owner=_Snapshot(book.owner, publications),
+        readers={name: _Snapshot(client, publications) for name, client in book.readers.items()},
+    )
 
 
 @dataclass
@@ -164,6 +213,16 @@ class Journal:
                 state.version += 1
             return key, state.version
 
+    def _promote(self, name: str, review: Review, current: Scope, audience: list[str]) -> bool:
+        sources = {(ref["source_id"], ref["root_id"]) for ref in review.evidence_refs}
+        if not sources <= self.book.authoritative:
+            return False
+        try:
+            _snapshot(self.book).promote(name, review, current, audience=audience, approved=True)
+        except _Ineligible:
+            return False
+        return True
+
     def review(
         self,
         topic: str,
@@ -198,12 +257,7 @@ class Journal:
                     review = replace(item.review, reason=reason)
                     name = "memory/" + _digest([key, state.version, asdict(review), item.audience])
                     if name not in published:
-                        # Skip a stale bundle as a whole, never remove a required citation.
-                        published[name] = bool(self.book._evidence(self.book.owner, review))
-                        if published[name]:
-                            self.book.promote(
-                                name, review, current, audience=item.audience, approved=True
-                            )
+                        published[name] = self._promote(name, review, current, item.audience)
                     if published[name]:
                         promotions[digest] = name
                 if not promotions:
@@ -225,14 +279,73 @@ class Journal:
             )
             return state.version
 
-    def _resolve(self, item: _Submission, reader: str) -> Advice | None:
+    def inspect(self, topic: str, key: str, actor: str) -> Inspection:
+        """Owner-only receipt recovery. Even a finding without evidence can be retired."""
+        if actor != self.book.owner_id:
+            raise PermissionError("Owner only")
+        with self._transaction(topic) as (now, states, _):
+            state = states[key]
+            result = Inspection(state.version)
+            if state.action not in CLOSED:
+                for support, approved in self._supports(_snapshot(self.book), state, now, None, {}):
+                    (result.reviewed if approved else result.pending).append(support)
+            return result
+
+    @staticmethod
+    def _resolve(book: Decisions, item: _Submission, reader: str | None) -> Advice | None:
         review = item.review
         if item.promotion:
-            return self.book.lookup(item.promotion, reader, review.scope)
-        page = self.book._evidence(self.book.readers[reader], review)
-        if not page:
+            if reader is not None:
+                return book.lookup(item.promotion, reader, review.scope)
+            # The owner is not a member of the worker audience. Check the private
+            # approval directly and resolve its passages under the owner's grants.
+            page = book.owner.fetch(
+                book.namespace,
+                {
+                    "source_id": "_api",
+                    "root_id": "review/" + item.promotion,
+                    "consistency": "strong",
+                },
+            )
+            if not page["documents"]:
+                return None
+            entry = json.loads("".join(r["text"] for r in page["documents"][0]["records"]))
+            if entry != {"review": asdict(review), "audience": item.audience}:
+                return None
+        client = book.owner if reader is None else book.readers[reader]
+        evidence = book._evidence(client, review)
+        if not evidence:
             return None
-        return Advice(review, [doc["records"][0]["text"] for doc in page["documents"]])
+        return Advice(review, [doc["records"][0]["text"] for doc in evidence["documents"]])
+
+    def _supports(
+        self,
+        book: Decisions,
+        state: _State,
+        at: float,
+        reader: str | None,
+        cache: dict[str, Advice | None],
+    ) -> Iterator[tuple[Support, bool]]:
+        for item in state.submissions.values():
+            start, end = item.valid_from, item.valid_until
+            if not start <= at < end:
+                continue
+            if reader is not None and (
+                reader not in item.audience
+                or (state.approved_at is not None and not item.promotion)
+            ):
+                continue
+            review = item.review
+            bundle = item.promotion or _digest(asdict(review))
+            if bundle not in cache:
+                try:
+                    cache[bundle] = self._resolve(book, item, reader)
+                except _Ineligible:
+                    cache[bundle] = None
+            advice = cache[bundle]
+            if advice and advice.review == review:
+                support = Support(item.author, item.recorded_at, start, end, advice)
+                yield support, bool(item.promotion)
 
     def view(
         self,
@@ -249,25 +362,14 @@ class Journal:
         with self._transaction(topic, as_of) as (at, states, _):
             visible: dict[str, Finding] = {}
             cache: dict[str, Advice | None] = {}
+            book = _snapshot(self.book)
             for key, state in states.items():
                 if state.action in CLOSED:
                     continue
-                supports = []
-                for item in state.submissions.values():
-                    start, end = item.valid_from, item.valid_until
-                    if (
-                        reader not in item.audience
-                        or not start <= at < end
-                        or (state.approved_at is not None and not item.promotion)
-                    ):
-                        continue
-                    review = item.review
-                    bundle = item.promotion or _digest(asdict(review))
-                    if bundle not in cache:
-                        cache[bundle] = self._resolve(item, reader)
-                    advice = cache[bundle]
-                    if advice and advice.review == review:
-                        supports.append(Support(item.author, item.recorded_at, start, end, advice))
+                try:
+                    supports = [s for s, _ in self._supports(book, state, at, reader, cache)]
+                except _Changed:
+                    return {}
                 if supports:
                     summary = supports[0].evidence.review.reason
                     visible[key] = Finding(summary, supports, state.approved_at, state.pinned)

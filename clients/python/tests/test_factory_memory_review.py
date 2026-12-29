@@ -6,10 +6,11 @@ from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
+import httpx
 import pytest
 
 from fyrr_client import Client
-from fyrr_client.models import FetchDocument
+from fyrr_client.models import FetchDocument, FetchOutput, FetchRequest
 
 from .conftest import ROOT, WRITE_TIMEOUT, Deployment
 
@@ -22,15 +23,34 @@ sys.path.pop(0)
 
 def test_memory_review(deployment: Deployment, tmp_path: Path) -> None:
     namespace = "memory-" + uuid4().hex[:12]
+    reads: list[str] = []
+    offline = False
+    interleave = False
+
+    class Reader(Client):
+        def fetch(self, namespace: str, request: FetchRequest) -> FetchOutput:
+            nonlocal interleave
+            page = super().fetch(namespace, request)
+            if offline and self is bob:
+                raise httpx.ReadTimeout("Lost the reader response")
+            reads.append(request.get("root_id") or "")
+            if interleave and self is owner:
+                interleave = False
+                owner.write(
+                    namespace,
+                    {"upserts": [{"id": uuid4().hex, "text": "Other work", "readers": team}]},
+                )
+            return page
+
     with (
-        Client(
+        Reader(
             deployment.reader_url,
             deployment.writer_url,
             api_key=deployment.admin_key,
             timeout=WRITE_TIMEOUT,
         ) as owner,
-        Client(deployment.reader_url, api_key=deployment.read_key) as ann,
-        Client(deployment.reader_url, api_key=deployment.bob_key) as bob,
+        Reader(deployment.reader_url, api_key=deployment.read_key) as ann,
+        Reader(deployment.reader_url, api_key=deployment.bob_key) as bob,
     ):
         team = ["usr:admin", "usr:ann", "usr:bob"]
         owner.write(
@@ -95,13 +115,40 @@ def test_memory_review(deployment: Deployment, tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="stale_edit"):
             journal.submit(topic, "0", "save", source, *window)
         assert not journal.view(topic, "ann", current=main)
+        reads.clear()
         version = journal.review(topic, key, version, "confirm", current=main)
+        assert len(reads) == 6  # Owner and both readers for each independent bundle.
+        reads.clear()
         facts = journal.view(topic, "ann", current=main, query="KLÍČ")
+        assert len(reads) == 4  # Two approvals and their evidence.
         assert list(facts) == [key]
         supports = facts[key].supports
         assert len(supports) == 50 and {s.author for s in supports} == set(map(str, range(50)))
         assert all((s.recorded_at, s.valid_from, s.valid_until) == (100, 90, 300) for s in supports)
         assert [s.evidence.review.evidence_refs for s in supports] == [[guide], [check]] * 25
+
+        private = replace(rule, reason="Wait", evidence_refs=[branch])
+        left = journal.submit("pair", "a", "left", private, ["ann"], 90, 300)
+        journal.review("pair", *left, "confirm", current=main)
+        right = journal.submit(
+            "pair", "b", "right", rule, *window, relation="contradiction", target=left[0]
+        )
+        journal.review("pair", *right, "confirm", current=main)
+        public = journal.view("pair", "bob", current=main)
+        assert list(public) == [right[0]] and not public[right[0]].related
+        assert not journal.view("pair", "ann", current=main)
+        interleave = True
+        assert not journal.view("pair", "ann", current=main)
+        assert not interleave
+        assert not journal.view("pair", "ann", current=main)
+        owner.write(namespace, {"patches": [{"id": "branch", "readers": team[:1]}]})
+        assert journal.view("pair", "ann", current=main) == public
+        owner.write(namespace, {"patches": [{"id": "branch", "readers": team[:2]}]})
+        reads.clear()
+        assert not journal.view("pair", "ann", current=main)
+        book.withdraw(reads[0].removeprefix("review/"))
+        assert journal.view("pair", "ann", current=main) == public
+        assert not journal.inspect("pair", left[0], book.owner_id).reviewed
 
         narrow = replace(main, symbols=["send"])
         exception = replace(
@@ -176,10 +223,37 @@ def test_memory_review(deployment: Deployment, tmp_path: Path) -> None:
             journal.review(topic, new, v, "confirm", current=main)
         v = journal.review(topic, new, v, "confirm", current=updated)
         assert journal.view(topic, "ann")[new].related == {key: "replacement"}
+        journal.submit("pending", "p", "one", rule, *window)
+        pair = journal.submit("pending", "p", "two", source, *window)
+        owner.write(namespace, {"patches": [{"id": "guide", "readers": team[:2]}]})
+        offline = True
+        with pytest.raises(httpx.ReadTimeout):
+            journal.review("pending", *pair, "confirm", current=main)
+        offline = False
+        interleave = True
+        with pytest.raises(RuntimeError, match="publication"):
+            journal.review("pending", *pair, "confirm", current=main)
+        owner.write(namespace, {"patches": [{"id": "check", "readers": team[:2]}]})
+        with pytest.raises(ValueError, match="original sources"):
+            journal.review("pending", *pair, "confirm", current=main)
+        owner.write(namespace, {"patches": [{"id": "check", "readers": team}]})
+        journal.review("pending", *pair, "confirm", current=main)
+        assert [
+            s.evidence.review.evidence_refs
+            for s in journal.view("pending", "ann")[pair[0]].supports
+        ] == [[check]]
+        version = journal.review(
+            topic, key, version, "amend", current=main, amendment="Use one key"
+        )
+        assert len(journal.view(topic, "ann")[key].supports) == 25
+        book.authoritative.remove(("_api", "guide"))
+        version = journal.review(topic, key, version, "confirm", current=main)
+        book.authoritative.add(("_api", "guide"))
         owner.write(namespace, {"patches": [{"id": "guide", "readers": team[:1]}]})
         assert not journal.view(topic, "ann", current=narrow)
         assert len(journal.view(topic, "ann", current=main)[key].supports) == 25
         journal.review(topic, key, version, "supersede")
+        journal = replace(journal)
         assert not journal.view(topic, "ann", current=main)
         assert journal.view(topic, "ann", current=updated)[new].summary == rule.reason
         past = journal.view(topic, "ann", as_of=pinned)
@@ -189,7 +263,21 @@ def test_memory_review(deployment: Deployment, tmp_path: Path) -> None:
             assert support.evidence.review.scope == main
             assert support.evidence.review.evidence_refs == [check]
             assert support.evidence.passages == ["Retry only with a key"]
-        journal.review(topic, new, v, "withdraw")
+        approved = journal.view(topic, "ann")
+        journal.submit(
+            topic, "late", "extra", successor, *window, relation="replacement", target=key
+        )
+        journal = replace(journal)
+        assert journal.view(topic, "ann") == approved
+        with pytest.raises(ValueError, match="stale_edit"):
+            journal.review(topic, new, v, "withdraw")
+        with pytest.raises(PermissionError):
+            journal.inspect(topic, new, "ann")
+        inspection = journal.inspect(topic, new, book.owner_id)
+        assert inspection.version == v + 1
+        assert [s.author for s in inspection.reviewed] == ["0"]
+        assert [s.author for s in inspection.pending] == ["late"]
+        journal.review(topic, new, inspection.version, "withdraw")
         journal = replace(journal)
         with pytest.raises(ValueError, match="stale_edit"):
             journal.submit(
@@ -206,9 +294,21 @@ def test_memory_review(deployment: Deployment, tmp_path: Path) -> None:
         assert journal.submit(topic, "0", "changed", revised, *window) == (valid, 2)
         journal.review(topic, valid, 2, "confirm", current=retry.scope)
         assert len(journal.view(topic, "ann", current=retry.scope)[valid].supports) == 1
-        now = 300
-        assert not journal.view(topic, "ann")
-        large = replace(rule, reason="📦" * 4100)
+        journal = replace(journal)
+        assert not journal.view(topic, "ann", current=main)
+        with pytest.raises(ValueError, match="original sources"):
+            journal.review("pending", pair[0], pair[1] + 1, "amend", current=main, amendment="New")
+        journal.submit(topic, "1", "another", revised, *window)
+        journal = replace(journal)
+        recovered = journal.inspect(topic, valid, book.owner_id)
+        journal.review(topic, valid, recovered.version, "confirm", current=retry.scope)
+        now = 299
+        merged = replace(journal).view(topic, "ann", current=retry.scope)
+        assert [s.author for s in merged[valid].supports] == ["0", "1"]
+        for deadline in (300, 301):
+            now = deadline
+            assert not replace(journal).view(topic, "ann")
+        large = replace(revised, scope=main, reason="📦" * 4100)
         receipt = journal.submit(topic, "0", "large", large, ["ann"], 300, 400)
         with pytest.raises(ValueError, match="Shorten"):
             journal.review(topic, *receipt, "confirm", current=main)
