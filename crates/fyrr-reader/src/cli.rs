@@ -1,4 +1,6 @@
-//! The `fyrr reader` subcommands.
+//! Reader commands and the shared reader client.
+
+pub mod context;
 
 use crate::error::*;
 use clap::{Args, Subcommand};
