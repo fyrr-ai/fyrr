@@ -9,6 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from time import time
 from typing import NamedTuple
+from weakref import WeakKeyDictionary
 
 import httpx
 
@@ -81,6 +82,7 @@ class Handoff:
         self._assignment = assignment
         self._live = live
         self._saved: dict[str, Batch] = {}
+        self._refreshed: WeakKeyDictionary[Client, dict[str, Batch]] = WeakKeyDictionary()
         self.counts: Counter[str] = Counter()
 
     def _assigned(self, worker: Client) -> bool:
@@ -102,7 +104,6 @@ class Handoff:
             try:
                 passages.extend(self._resolve(worker, namespace, limit))
             except UNAVAILABLE:
-                self._saved.pop(namespace, None)
                 self.counts["rejection"] += 1
         if not self._assigned(worker):
             self.counts["rejection"] += 1
@@ -110,7 +111,8 @@ class Handoff:
         return tuple(passages)
 
     def _resolve(self, worker: Client, namespace: str, limit: int) -> list[str]:
-        saved = self._saved.pop(namespace, None)
+        # A narrower refresh must never replace another worker's selection.
+        saved = self._refreshed.get(worker, {}).get(namespace) or self._saved.get(namespace)
         denied: list[DocumentKey] = []
         if saved:
             self.counts["revalidation"] += 1
@@ -125,7 +127,6 @@ class Handoff:
                 if ref not in allowed
             ]
             if current and not denied:
-                self._saved[namespace] = saved
                 self.counts["reuse"] += 1
                 return list(current.values())
             self.counts["rejection"] += 1
@@ -172,9 +173,8 @@ class Handoff:
         if allowed != found:
             self.counts["rejection"] += 1
         if allowed:
-            self._saved[namespace] = Batch(
-                meta["publication_id"], tuple(r.encode() for r in allowed)
-            )
+            batches = self._refreshed.setdefault(worker, {}) if saved else self._saved
+            batches[namespace] = Batch(meta["publication_id"], tuple(r.encode() for r in allowed))
         return list(allowed.values())
 
     def _allowed(self, worker: Client, namespace: str, found: Passages) -> Passages:

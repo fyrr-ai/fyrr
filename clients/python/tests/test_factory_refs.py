@@ -34,7 +34,8 @@ class CountRequests(httpx.HTTPTransport):
     def __init__(self, published: dict[str, str]) -> None:
         super().__init__()
         self.calls: Counter[tuple[str, str]] = Counter()
-        self.published = published
+        self.initial = published
+        self.published: dict[str, str] = {}
         self.changed: Counter[str] = Counter()
         self.sizes: list[int] = []
         self.edits = 0
@@ -48,7 +49,8 @@ class CountRequests(httpx.HTTPTransport):
         body = json.loads(response.read())
         self.edits += int(body.get("document_changed", False))
         publication: str = body["metadata"]["publication_id"]
-        if operation == "fetch" and self.published[namespace] != publication:
+        initial = self.initial.setdefault(namespace, publication)
+        if operation == "fetch" and self.published.get(namespace, initial) != publication:
             self.changed[namespace] += 1
         self.published[namespace] = publication
         return response
@@ -122,8 +124,13 @@ def test_factory_refs(deployment: Deployment, tmp_path: Path) -> None:
                 and r["project"] == scope.repo
             ]
 
-        def grants(worker: Client, ns: str, batch: tuple[Ref, ...]) -> set[Ref]:
-            allowed = {r["id"] for r in source(worker, ns, "live")}
+        def grants(worker: Client, ns: str, batch: tuple[Ref, ...]) -> set[Ref] | None:
+            try:
+                allowed = {r["id"] for r in source(worker, ns, "live")}
+            except FileNotFoundError:
+                if worker is ann:
+                    return None
+                raise
             return {r for r in batch if r.root in allowed}
 
         runner = refs.Handoff(scope, limits, assignment=assignments.get, live=grants)
@@ -177,12 +184,14 @@ def test_factory_refs(deployment: Deployment, tmp_path: Path) -> None:
         publish(decisions, items)
         assert "Private" not in compare(bob)
         assert bob_http.calls[decisions, "query"] == before[decisions, "query"] + 1
+        assert "Private" in compare(ann)
 
         items[2]["text"] = "Amended"
         publish(decisions, items)
         assert "Amended" in compare(bob)
         assert bob_http.edits == 1
         assert bob_http.calls[decisions, "query"] == before[decisions, "query"] + 2
+        assert "Private" in compare(ann)
 
         # A separate correction leaves the old quotation's record revision intact.
         items[2]["active"] = False
@@ -190,6 +199,13 @@ def test_factory_refs(deployment: Deployment, tmp_path: Path) -> None:
         publish(decisions, items)
         assert compare(bob)[0] == "Correction"
         assert bob_http.calls[decisions, "query"] == before[decisions, "query"] + 3
+
+        # A newer, restricted correction leaves the shared decision active.
+        items.insert(0, {**row(6, "Restricted correction"), "readers": ["usr:ann"]})
+        publish(decisions, items)
+        assert compare(bob)[0] == "Correction"
+        assert compare(ann)[0] == "Restricted correction"
+
         assert bob_http.calls[reviews, "query"] == bob_http.changed[reviews]
         queries = bob_http.calls[reviews, "query"]
 
@@ -201,7 +217,11 @@ def test_factory_refs(deployment: Deployment, tmp_path: Path) -> None:
 
         sources[reviews].unlink()
         assert len(compare(bob)) == 3
-        assert calls["failed_direct"] == 1
+        assert len(compare(ann)) == 3
+        assert calls["failed_direct"] == 2
+        # Each worker reuses their own refreshed batch until the next publication.
+        assert bob_http.calls[decisions, "query"] == bob_http.changed[decisions]
+        assert ann_http.calls[decisions, "query"] == 1 + ann_http.changed[decisions]
         assert set(runner.counts) == {
             "original_search",
             "reuse",
@@ -211,7 +231,7 @@ def test_factory_refs(deployment: Deployment, tmp_path: Path) -> None:
             "refresh",
         }
         assert runner.counts["refresh"] == runner.counts["fallback"] >= 4
-        assert calls["direct"] == 20
+        assert calls["direct"] == 30
         http = ann_http.calls.total() + bob_http.calls.total()
         print(
             f"fyrr {http} HTTP + {calls['live']} live in {seconds['fyrr']:.6f}s, "

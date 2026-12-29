@@ -46,7 +46,10 @@ of a longer record.
   published permissions suffice.
 - Each saved namespace takes one strong batch fetch. A missing or changed
   record, a denied grant or a different publication (including maintenance)
-  triggers at most one fresh query for that namespace. An unchanged batch
+  triggers at most one fresh query for that namespace. Workers share only
+  the initial selection. Each refresh stays with the reader client that
+  ran it, so narrower grants cannot replace another worker's evidence.
+  Keep one client per worker identity for the task. An unchanged batch
   replays the saved selection and cannot discover additional evidence
   visible only to a different worker. Start a new lookup for wider discovery.
 - `EvidenceRef.encode` and `decode` handle private, reversible tokens in
