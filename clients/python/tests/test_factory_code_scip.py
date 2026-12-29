@@ -22,9 +22,9 @@ def test_scip(deployment: Deployment, monkeypatch: pytest.MonkeyPatch) -> None:
     scip = import_module("code_scip.test_graph")
     namespace = "scip-" + uuid4().hex
     files = {
-        p.name: p.read_bytes()
+        p.relative_to(folder).as_posix(): p.read_bytes()
         for folder in (scip.MATRIX, scip.FIX / "chain")
-        for p in folder.iterdir()
+        for p in folder.rglob("*")
         if p.suffix in scip.GRAMMARS
     }
     files["openapi.json"] = scip.SCHEMA
@@ -86,6 +86,7 @@ def test_scip(deployment: Deployment, monkeypatch: pytest.MonkeyPatch) -> None:
         assert graph.coverage[("syntax", "main"), "calls.rs"].syntax_coverage == (2, 4)
         assert graph.coverage[scip.WEB, "app.ts"].semantic_coverage == (2, 5)
         assert graph.coverage[scip.API, "service.py"].semantic_coverage == (1, 3)
+        assert graph.coverage[scip.API, "api/m.py"].semantic_coverage == (2, 3)
         assert any(e.kind == "service_contract" for e in graph.edges)
         writer.write(namespace, {"patches": [{"id": "openapi.json", "readers": []}]})
         assert query(ann).edges == [e for e in graph.edges if e.kind != "service_contract"]

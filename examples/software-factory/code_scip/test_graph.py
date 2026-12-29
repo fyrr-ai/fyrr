@@ -165,6 +165,7 @@ def test_syntax():
 
     sources = {p.name: p.read_bytes() for p in MATRIX.iterdir() if p.suffix in GRAMMARS}
     sources.update({f.path: f.data for f in symbols()})
+    sources["alias.py"] = b"def retry(): pass\ntype retry = int\nretry()\n"
     index = load(A, sources, parse)
     graph = view(index)
     supported = {"rust", "python", "typescript", "javascript", "jsx", "tsx"}
@@ -182,6 +183,7 @@ def test_syntax():
         coverage = graph.coverage[APP, path]
         assert coverage.syntax_coverage == (tagged, len(names))
         assert coverage.semantic_coverage is None
+    assert list(index.syntax["alias.py"].calls.values()) == [False]
     tree = index.syntax["calls.rs"]
     assert sorted(tree.definitions.values()) == ["function", "function", "method", "method"]
     assert tree.tagged_definitions == set(tree.definitions)
@@ -204,6 +206,10 @@ def test_matrix():
     assert graph.walk(site(graph, "service/Service#run()."))[0].target == handler
     assert graph.coverage[WEB, "app.ts"].semantic_coverage == (2, 5)
     assert graph.coverage[API, "service.py"].semantic_coverage == (1, 3)
+    assert [e.target for e in graph.walk(site(graph, "`api.m`/go()."))] == [
+        site(graph, "`api.x`/direct()."),
+        site(graph, " api/local()."),
+    ]
     assert any(e.use[1] == "public.ts" and e.target == binding for e in graph.edges)
     for path in ("worker.js", "form.tsx", "panel.jsx"):
         assert graph.coverage[WEB, path].syntax_coverage == (None, 2)
@@ -224,6 +230,7 @@ def test_matrix():
         (WEB, "rebound.js", [b"retry"]),
         (WEB, "caller.ts", [b"again"]),
         (API, "wildcard.py", [b"retry"]),
+        (API, "api/m.py", [b"retry"]),
         (
             API,
             "rebound.py",

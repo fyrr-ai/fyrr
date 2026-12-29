@@ -35,7 +35,7 @@ _PY_BINDINGS = """
 (import_from_statement) @from
 (wildcard_import) @wildcard
 (case_clause (case_pattern) @bind)
-(type_alias_statement left: (_) @bind)
+(type_alias_statement left: (type (identifier) @bind))
 (assignment left: (_) @bind)
 (augmented_assignment left: (_) @bind)
 (named_expression name: (_) @bind)
@@ -70,7 +70,8 @@ _BINDINGS = {
 }
 
 
-def _bindings(root, suffix):
+def _bindings(root, path):
+    suffix = path.suffix
     if suffix not in _BINDINGS:
         return set(), {}
     captures = QueryCursor(_BINDINGS[suffix]).captures(root)
@@ -79,10 +80,24 @@ def _bindings(root, suffix):
     imports = {}
     for statement in captures.get("from", []):
         module = statement.child_by_field_name("module_name")
-        if module:
-            for name in statement.children_by_field_name("name"):
-                local = name.child_by_field_name("alias") or name
-                imports[local.text] = module.byte_range
+        if not module:
+            continue
+        origin: Span | str = module.byte_range
+        if module.type == "relative_import":
+            # scip-python omits the package prefix on relative module tokens.
+            prefix, *tail = module.named_children
+            level = sum(child.type == "." for child in prefix.children)
+            parents = path.parts[:-level]
+            names = [
+                n.text.decode()
+                for part in tail
+                for n in part.named_children
+                if n.type == "identifier" and n.text
+            ]
+            origin = "/".join((*parents, *names)) if parents else ""
+        for name in statement.children_by_field_name("name"):
+            local = name.child_by_field_name("alias") or name
+            imports[local.text] = origin
     pending = captures.get("bind", [])
     counts: Counter[bytes] = Counter()
     while pending:
@@ -118,15 +133,17 @@ class Syntax:
     tagged_definitions: set[Span]
     tagged_calls: set[Span] | None
     functions: set[Span]  # stable function name tokens
-    imported_calls: dict[Span, Span]  # callee token -> Python from-module token
+    # Callee token -> absolute import token or relative module path.
+    imported_calls: dict[Span, Span | str]
 
 
 def syntax(path, root):
     if root is None:
         return None
-    suffix = Path(path).suffix
+    path = Path(path)
+    suffix = path.suffix
     tags = QueryCursor(_TAGS[GRAMMARS[suffix]]).captures(root)
-    rebound, imports = _bindings(root, suffix)
+    rebound, imports = _bindings(root, path)
     stable = not root.has_error and rebound is not None
     imported_calls = {}
     tagged_definitions = {

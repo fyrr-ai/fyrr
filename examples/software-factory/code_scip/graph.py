@@ -180,7 +180,13 @@ class View:
                     # scip-python can resolve through a conditional re-export.
                     # Require the imported module to own the function directly.
                     module = tree.imported_calls.get(o.span)
-                    if module and by_span.get(module) != o.symbol.rpartition("/")[0] + "/__init__:":
+                    if isinstance(module, str):
+                        paths = (module + ".py", module + "/__init__.py")
+                        if not module or target[0] != project or target[1] not in paths:
+                            continue
+                    elif (
+                        module and by_span.get(module) != o.symbol.rpartition("/")[0] + "/__init__:"
+                    ):
                         continue
                     kind = "confirmed_call"
                     del calls[o.span]

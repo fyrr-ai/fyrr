@@ -51,6 +51,9 @@ TypeScript and TSX grammars on their shared syntax. Other languages in the
   files. This conservative check can miss a valid call when nested scopes reuse
   a name. Python calls through re-exports, calls to decorated functions and
   calls into or out of files with wildcard imports stay uncertain.
+  Relative imports must point to the defining file in the same project.
+  Absolute imports in a `src/` layout can stay uncertain, for example
+  `from pkg.x import f` in `src/pkg/m.py`.
   This example does not detect dynamic attribute patches such as `a.retry = other`.
   Use LF or CRLF for SCIP sources. JS and TS line separators U+2028 and
   U+2029 are unsupported.
