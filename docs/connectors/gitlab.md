@@ -81,10 +81,14 @@ If you run another group permissions sync before committing, the writer
 keeps pending removals ready to commit. New readers wait until the new
 read confirms their access, even if a commit runs during that read.
 
-Before reading GitLab, the permissions sync may wait for a commit or
-maintenance job to finish. This wait counts toward `--timeout`. If the sync
-times out while waiting, a removal in GitLab may take effect later.
-Wait for the other job to finish and any remaining lease to expire.
+After a successful permissions sync, the next commit applies the removals
+the writer found.
+
+One `--timeout` covers both the wait for a commit or maintenance job and
+the GitLab permissions read. If the wait leaves too little time to finish,
+the sync can time out while waiting or during the read. A removal in GitLab
+may then take effect later if the writer hasn't read it yet.
+After a timeout, wait for the other job to finish and any remaining lease to expire.
 Then retry the failed permissions sync and commit the result.
 
 To change from `fixed` to `sync`, [purge the source and add it under a new
