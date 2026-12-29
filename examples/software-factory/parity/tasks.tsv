@@ -30,7 +30,7 @@ owner	scope	capabilities	failing_example
 2243	handoff	brief-save brief-history concurrency	Discard competing dead end, accept stale revision or lose pinned brief
 2243	handoff	workstream-list switch fork close reopen	Save switch to wrong project or reopen closed work on late save
 2227	handoff	handoff-link restore	Read newer revision through old link or restore deleted brief
-2227	handoff	inbox pull history updates	Deliver twice, include completed task or show unrelated recipient counts
+2227	handoff	inbox pull inbox-history updates	Deliver twice, include completed task or show unrelated recipient counts
 2242	handoff	passive-overlap unanswered-question	Miss concurrent edit or expose unrelated private question
 2229	handoff	decision knowledge	Promote proposal to fact or rank completed transient work as durable
 2222	common	consent capture sanitization	Upload transcript canary or capture without approval

@@ -6,11 +6,14 @@ the 110 skipped paths. No end-to-end code or memory parity claim follows.
 
 ## Reproduce from the repository root
 
-Set `FYRR_BINARY` to an absolute path to the full binary. Install ripgrep and
-use the locked connector environment. The second command downloads three public
-files. Omit `--held-out` for offline replay with those text checks left untested.
+Install ripgrep. The commands use the full binary in `target/debug/fyrr`.
+To use another full build, set `FYRR_BINARY` to its absolute path first.
+The runner downloads three public files. Omit `--held-out` for offline replay
+with those text checks left untested.
 
 ```sh
+export FYRR_BINARY="${FYRR_BINARY:-$PWD/target/debug/fyrr}"
+mkdir -p target
 (cd connectors && uv sync --locked --all-extras)
 connectors/.venv/bin/python examples/software-factory/parity/run_matrix.py --binary "$FYRR_BINARY" --held-out > target/matrix.json
 (cd connectors && uv run --locked --all-extras pytest ../examples/software-factory/parity)
@@ -20,7 +23,7 @@ Expect exit 1 for a failed row, 2 for open evidence alone, 0 only for all
 passed. Missing rows invalidate the run. Inspect `rows` in the JSON artifact
 by arm/path/capability or arm/client/task. Each entry gives the owner issue
 number, failure example, status and metrics. The frozen run had 317 passed,
-110 failed, 2,646 untested and 372 unavailable rows. A missing grant or
+110 failed, 2,664 untested and 357 unavailable rows. A missing grant or
 indexer cannot earn credit. Any disclosure blocks release.
 
 ## Frozen inputs and integrations

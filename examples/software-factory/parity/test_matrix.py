@@ -24,6 +24,22 @@ def test_reader(rows):
         assert rows[key]["status"] == "passed"
     assert rows["fyrr/a.ipynb/syntax"]["status"] == "untested"
     assert rows["Engram/Codex/startup"]["status"] == "untested"
+    for arm in ("native", "fyrr", "Loom"):
+        assert rows[f"{arm}/a.rst/syntax"]["status"] == "unavailable"
+        assert rows[f"{arm}/a.rst/resolved"]["status"] == "untested"
+        assert rows[f"{arm}/shared/history"]["owner"] == 2240
+        assert rows[f"{arm}/shared/inbox-history"]["owner"] == 2227
+
+
+def test_duplicate_task(tmp_path, monkeypatch):
+    (tmp_path / "tasks.tsv").write_text(
+        "owner\tscope\tcapabilities\tfailing_example\n"
+        "2240\tcode\thistory\tWrong release\n"
+        "2227\thandoff\thistory\tWrong recipient\n"
+    )
+    monkeypatch.setattr(matrix, "HERE", tmp_path)
+    with pytest.raises(ValueError, match="Duplicate task: native/shared/history"):
+        matrix.task_rows()
 
 
 def test_release_controls(rows):

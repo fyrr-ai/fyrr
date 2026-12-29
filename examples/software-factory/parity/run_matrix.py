@@ -99,6 +99,7 @@ def controls(definitions, references):
 
 
 def task_rows():
+    rows = {}
     for task in table("tasks"):
         scope = task["scope"]
         clients = CLIENTS if scope == "client" else ("shared",)
@@ -111,7 +112,10 @@ def task_rows():
             for client in clients:
                 for name in task["capabilities"].split():
                     key = f"{arm}/{client}/{name}"
-                    yield key, check(int(task["owner"]), task["failing_example"])
+                    if key in rows:
+                        raise ValueError(f"Duplicate task: {key}")
+                    rows[key] = check(int(task["owner"]), task["failing_example"])
+    return rows
 
 
 def language_rows(path, row):
@@ -124,10 +128,8 @@ def language_rows(path, row):
             ("syntax", 2237, "Wrong definition, qualified name, signature or byte range"),
             ("resolved", 2238, "Missing reference or false exact target under partial coverage"),
         ):
-            yield (
-                prefix + name,
-                check(owner, example, available=row["edges"] != "-" and row["language"] != "Docs"),
-            )
+            available = row["edges"] != "-" and not (name == "syntax" and row["language"] == "Docs")
+            yield prefix + name, check(owner, example, available=available)
         if row["edges"] != "-":
             for edge in row["edges"].split():
                 yield prefix + edge, check(2238, f"Miss {edge} or bind same-name decoy")
@@ -140,7 +142,7 @@ def denied(query, fetch):
 
 def run(binary, download=False):
     started = time.monotonic()
-    rows = dict(task_rows())
+    rows = task_rows()
     files, docs, queries = {}, {}, {}
     for path, row, text, query in fixtures(download):
         rows.update(language_rows(path, row))
@@ -244,7 +246,7 @@ def run(binary, download=False):
 def release(rows):
     # Pin the complete inventory independently of the observations, including open rows.
     digest = hashlib.sha256("\n".join(sorted(rows)).encode()).hexdigest()
-    if digest != "fd197ce4f795c820c13b138a92b68e5e3be5bb6cf6cfc06355a9602d799fe723":
+    if digest != "3037e0553c9ee15e2865e670fd75f4d68e5b8ed97943a341f15759b76a9948f8":
         raise ValueError("Frozen matrix changed or missing row")
     if any(row["status"] == "failed" for row in rows.values()):
         return "blocked"
