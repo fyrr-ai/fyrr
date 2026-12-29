@@ -317,15 +317,9 @@ impl Preparation<'_> {
         .then(|| crate::scratch::index::Index::command(config).map(Arc::new))
         .transpose()?;
         let revision_batches = preparation
-            .revision_stream(
-                &dataset,
-                &revisions,
-                verified.clone(),
-                staged && (listed || pending.replacing(&source.id)),
-            )
+            .revision_stream(&dataset, &revisions, verified.clone(), staged)
             .await?;
         let context = ReadContext {
-            head: &head,
             fixed: listed.then_some(&literals),
             literals: &literals,
             staged,
@@ -345,13 +339,9 @@ impl Preparation<'_> {
                 && gitlab_group(source)
                 && source.permissions == fyrr_core::config::PermissionsMode::Sync,
         };
-        if group_permissions
-            && context.whole_permissions()
-            && pending.confirmed_waits
-            && !replaces_rejection
-        {
+        if staged {
             preparation
-                .begin_whole_read(&head, &mut state, context, dataset.as_deref())
+                .begin_permission_read(&head, &mut state, context, dataset.as_deref())
                 .await?;
         }
         let stats = preparation
@@ -437,7 +427,6 @@ fn not_due(
 /// recovery gate.
 #[derive(Clone, Copy)]
 struct ReadContext<'a> {
-    head: &'a ServingHead,
     fixed: Option<&'a BTreeMap<String, String>>,
     literals: &'a BTreeMap<String, String>,
     staged: bool,
@@ -702,16 +691,7 @@ impl Preparation<'_> {
         if self.kind == SyncKind::Permissions && gitlab_group(self.source) {
             permissions.cache = Some(pending.bodies.clone());
         }
-        let pending_read = state
-            .last
-            .as_ref()
-            .filter(|_| {
-                self.kind == SyncKind::Permissions
-                    && pending.confirmed_waits
-                    && !whole
-                    && gitlab_group(self.source)
-            })
-            .map(|last| last.id.clone());
+        let pending_read = context.staged && !whole;
         let mut named = std::collections::BTreeSet::new();
         // A read that repeats the published rights writes nothing: only when
         // nothing of the source waits to be published, so the published
@@ -722,7 +702,7 @@ impl Preparation<'_> {
                 if self.kind == SyncKind::Permissions
                     && !replaces_rejection
                     && !(gitlab_group(self.source) && whole)
-                    && pending_read.is_none()
+                    && !pending_read
                     && !pending.source_pending =>
             {
                 Some(
@@ -778,7 +758,7 @@ impl Preparation<'_> {
                     held.push(batch);
                     Ok(())
                 } else if self.kind == SyncKind::Permissions {
-                    if pending_read.is_some()
+                    if pending_read
                         && let BatchBody::PermissionChanges { documents, .. } = &batch.body
                     {
                         named.extend(documents.iter().map(|d| d.root_id.clone()));
@@ -830,13 +810,7 @@ impl Preparation<'_> {
         if let Some(code) = callbacks.failure() {
             return Err(code);
         }
-        if let Err(error) = driven {
-            if let Some(last) = pending_read {
-                self.failed_pending(context, dataset.as_deref(), last, None)
-                    .await?;
-            }
-            return Err(error);
-        }
+        driven?;
         if context.recovering_listing {
             for batch in &mut held {
                 if !checker.covers_all_parts()
@@ -865,35 +839,19 @@ impl Preparation<'_> {
             return Err(WriterError::MembershipSnapshotIncomplete);
         }
         if self.kind == SyncKind::Permissions {
-            if !checker.covers_all_parts() {
-                if whole {
-                    if check_removals {
-                        self.keep_removals(context, dataset.as_deref(), state, &mut permissions)
-                            .await?;
-                    }
-                    let failure = provider_failure(
-                        Some("transient_failure".into()),
-                        crate::ProviderReason::Other,
-                    );
-                    return Err(ErrMap::NON_CONTENT.of(failure));
+            if whole && !checker.covers_all_parts() {
+                if check_removals {
+                    self.keep_removals(context, dataset.as_deref(), state, &mut permissions)
+                        .await?;
                 }
-                if let Some(last) = pending_read {
-                    self.failed_pending(
-                        context,
-                        dataset.as_deref(),
-                        last,
-                        Some((named, &mut permissions, state)),
-                    )
-                    .await?;
-                    return Ok(checker.finish(&self.source.provider));
-                }
-            } else if !checker.stats.unread_parts.is_empty()
-                && let Some(last) = pending_read
-                && self
-                    .repeats_pending(context, &last, Some((&named, &permissions)))
-                    .await?
-            {
-                // A repeated refusal already has its removal on the chain.
+                let failure = provider_failure(
+                    Some("transient_failure".into()),
+                    crate::ProviderReason::Other,
+                );
+                return Err(ErrMap::NON_CONTENT.of(failure));
+            }
+            if pending_read && Self::repeats_pending(context, &named, &permissions)? {
+                // The confirmed chain already covers the fresh decisions.
                 *state = self.lease.state().await?;
                 return Ok(checker.finish(&self.source.provider));
             }

@@ -176,7 +176,6 @@ pub(super) const LIST_OPEN: u64 = 4;
 
 #[derive(Clone, Copy)]
 pub(crate) enum PermissionCheck<'a> {
-    Refresh(Option<&'a Index>, &'a std::collections::BTreeSet<String>),
     Restate {
         fixed: Option<&'a BTreeMap<String, String>>,
         verified: Option<&'a Index>,
@@ -285,23 +284,22 @@ impl HeldPermissions {
         if let Some(dataset) = dataset
             && !matches!(check, PermissionCheck::Remove { complete: true, .. })
         {
+            // Before the provider starts, the index covers the entire group.
+            // A missing root then has no published readers to retain.
+            let (index, complete) = match check {
+                PermissionCheck::Restate { verified, .. } => (verified, verified.is_some()),
+                PermissionCheck::Remove { verified, .. } => (Some(verified), false),
+            };
             let mut missing = Vec::new();
             for doc in &documents {
-                if let PermissionCheck::Restate {
-                    verified: Some(index),
-                    ..
-                }
-                | PermissionCheck::Remove {
-                    verified: index, ..
-                }
-                | PermissionCheck::Refresh(Some(index), _) = check
+                if let Some(index) = index
                     && let Some(state) = index.get::<crate::apply::DocumentState>(
                         Evidence::PublishedState,
                         &doc.root_id,
                     )?
                 {
                     previous.insert(doc.root_id.clone(), state);
-                } else {
+                } else if !complete {
                     missing.push(doc.root_id.clone());
                 }
             }
@@ -322,11 +320,6 @@ impl HeldPermissions {
                 .filter(|p| p.proves(revision))
                 .map_or(&[][..], |p| p.readers.as_slice());
             match check {
-                PermissionCheck::Refresh(_, fresh) => {
-                    if !fresh.contains(&document.root_id) {
-                        restrict(&mut document, readers, revision, literals);
-                    }
-                }
                 PermissionCheck::Restate { fixed, .. } => {
                     let original = document.clone();
                     if let Some(fixed) = fixed {

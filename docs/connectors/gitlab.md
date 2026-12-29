@@ -77,6 +77,10 @@ may have access until then. Changed documents stay hidden until GitLab
 confirms their readers. A member sync that encounters a `500` keeps the last
 complete account list.
 
+If you run another group permissions sync before committing, the writer
+keeps pending removals ready to commit. New readers wait until the new
+read confirms their access, even if a commit runs during that read.
+
 To change from `fixed` to `sync`, [purge the source and add it under a new
 ID](../blocked-sources.md). Changing modes in place can change every revision
 even if the text stays the same. The published fixed list applies until the

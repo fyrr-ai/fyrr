@@ -480,7 +480,7 @@ async fn published_pages(
                 .collect()
         })
         .boxed();
-    // A waiting whole read needs the published proofs before provider I/O.
+    // A waiting group read needs the published proofs before provider I/O.
     // Read them with the revisions and replay the same bounded pages in order.
     let Some(index) = evidence.filter(|_| eager) else {
         return Ok(pages);

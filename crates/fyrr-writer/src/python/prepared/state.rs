@@ -281,12 +281,6 @@ impl Pending {
     }
 }
 
-type PartialRead<'a> = (
-    BTreeSet<String>,
-    &'a mut HeldPermissions,
-    &'a mut CursorState,
-);
-
 #[derive(Default)]
 struct Decisions {
     next: Option<String>,
@@ -334,10 +328,10 @@ impl Decisions {
 }
 
 impl Preparation<'_> {
-    /// Before contacting the group, replace a waiting whole read in one cursor
+    /// Before contacting the group, withhold pending additions in one cursor
     /// write. A closed copy still needs a fresh read. Otherwise keep the
     /// removals at the original position relative to content.
-    pub(super) async fn begin_whole_read(
+    pub(super) async fn begin_permission_read(
         &self,
         head: &ServingHead,
         state: &mut CursorState,
@@ -345,7 +339,8 @@ impl Preparation<'_> {
         dataset: Option<&lance::Dataset>,
     ) -> Result<()> {
         let pending = context.pending;
-        let retry = state.updated_at == chrono::DateTime::UNIX_EPOCH && context.verified.is_some();
+        let can_reuse = context.verified.is_some()
+            && (!context.whole_permissions() || state.updated_at == chrono::DateTime::UNIX_EPOCH);
         let last = state.last.take().ok_or(WriterError::PublicationInvalid)?;
         state.last = pending
             .published
@@ -366,8 +361,8 @@ impl Preparation<'_> {
             {
                 return Err(WriterError::PublicationInvalid);
             }
-            if retry {
-                // A skipped retry reuses these sequence numbers for the provider.
+            if can_reuse {
+                // An unchanged read reuses these sequence numbers for the provider.
                 held.cache = Some(Arc::new(crate::scratch::index::Index::command(
                     self.config,
                 )?));
@@ -392,9 +387,8 @@ impl Preparation<'_> {
                 state,
             )
             .await?;
-            // A previous correction already confirmed the same decisions.
-            // Keep its chain and the verified set for any further removals.
-            if retry && !held.restricted {
+            // If all waiting readers are verified, keep the confirmed chain.
+            if can_reuse && !held.restricted {
                 *state = self.lease.state().await?;
                 return Ok(());
             }
@@ -427,171 +421,34 @@ impl Preparation<'_> {
 
     /// Match each fresh decision against the newest pending one, or the
     /// published revision if no change to that document is pending.
-    pub(super) async fn repeats_pending(
-        &self,
+    pub(super) fn repeats_pending(
         context: ReadContext<'_>,
-        last: &str,
-        partial: Option<(&BTreeSet<String>, &HeldPermissions)>,
+        named: &BTreeSet<String>,
+        held: &HeldPermissions,
     ) -> Result<bool> {
-        let Some(index) = context.verified else {
-            return Ok(false);
-        };
-        let mut prior = Decisions {
-            next: Some(last.to_owned()),
-            ..Default::default()
-        };
-        let mut sequence = self.lease.state().await?.sequence;
-        while let Some(mut doc) = prior
-            .next_document(self, context.pending, &mut sequence)
-            .await?
-        {
-            if !prior.named.insert(doc.root_id.clone()) {
+        use crate::scratch::index::Evidence;
+        let index = context.verified.ok_or(WriterError::PublicationInvalid)?;
+        for root in named {
+            let Some(mut fresh) = held.decision(root)? else {
                 return Ok(false);
-            }
-            if let Some((named, held)) = partial
-                && named.contains(&doc.root_id)
+            };
+            if let Some(saved) =
+                index.get::<DocumentPermission>(Evidence::VerifiedPermission, root)?
             {
-                if held.decision(&doc.root_id)?.as_ref() != Some(&doc) {
+                fresh.readers.sort();
+                if fresh != saved {
                     return Ok(false);
                 }
-            } else if !crate::prepare::already_verified(index, &mut doc, context.literals)? {
+            } else if context.pending.content_count > 0
+                || index
+                    .get::<crate::apply::DocumentState>(Evidence::PublishedState, root)?
+                    .and_then(|state| state.permission?.revision)
+                    != Some(fresh.permission_revision)
+            {
                 return Ok(false);
-            }
-        }
-        if let Some((named, held)) = partial {
-            for root in named.difference(&prior.named) {
-                if context.pending.content_count > 0 {
-                    return Ok(false);
-                }
-                let revision = index
-                    .get::<crate::apply::DocumentState>(
-                        crate::scratch::index::Evidence::PublishedState,
-                        root,
-                    )?
-                    .and_then(|state| state.permission?.revision);
-                if revision.is_none()
-                    || revision != held.decision(root)?.map(|doc| doc.permission_revision)
-                {
-                    return Ok(false);
-                }
             }
         }
         Ok(true)
-    }
-
-    /// Serialize only after an ordinary read reports a failure. A commit
-    /// that already took the pending grant establishes the new baseline.
-    pub(super) async fn failed_pending(
-        &self,
-        context: ReadContext<'_>,
-        dataset: Option<&lance::Dataset>,
-        last: String,
-        partial: Option<PartialRead<'_>>,
-    ) -> Result<()> {
-        if self
-            .repeats_pending(
-                context,
-                &last,
-                partial.as_ref().map(|(named, held, _)| (named, &**held)),
-            )
-            .await?
-        {
-            if let Some((_, _, state)) = partial {
-                *state = self.lease.state().await?;
-            }
-            return Ok(());
-        }
-        let mut cursor = self.lease.state().await?;
-        let mut held =
-            HeldPermissions::new(crate::batch::Limits::for_source(self.config, self.source));
-        let failed = partial.is_none();
-        let (named, permissions, state) =
-            partial.unwrap_or((BTreeSet::new(), &mut held, &mut cursor));
-        let tip = state.last.as_ref().map(|link| link.id.clone());
-        let tail = permissions.take_documents();
-        let deadline = tokio::time::Instant::now() + fyrr_storage::lease_ttl();
-        let mut head = context.head.clone();
-        loop {
-            let fresh;
-            let pinned;
-            let unchanged = served_identity(&head) == served_identity(context.head);
-            let (pending, dataset) = if unchanged {
-                (context.pending, dataset)
-            } else {
-                fresh = self.scan(&mut CommandCache::default(), &head).await?;
-                if failed && !fresh.confirmed_waits {
-                    return Ok(());
-                }
-                pinned = if fresh.confirmed_waits && head.content.is_some() {
-                    Some(fyrr_storage::pinned_with(self.config, &head, None).await?)
-                } else {
-                    None
-                };
-                (&fresh, pinned.as_ref())
-            };
-            // Write the bounded parts off the confirmed chain. One read
-            // covers both the new provider decisions and older pending roots.
-            // After a concurrent publication, reuse the input but keep
-            // advancing the sequence past the parts already written.
-            state.last = pending
-                .published
-                .watermark(&self.source.id, self.kind)
-                .cloned();
-            if failed {
-                state.updated_at = chrono::DateTime::UNIX_EPOCH;
-            }
-            self.retain_pending(
-                context,
-                dataset,
-                Decisions {
-                    next: tip.clone(),
-                    stop: state.last.as_ref().map(|l| l.id.clone()),
-                    documents: tail.clone(),
-                    ..Default::default()
-                },
-                PermissionCheck::Refresh(context.verified.filter(|_| unchanged), &named),
-                permissions,
-                state,
-            )
-            .await?;
-            permissions
-                .put_parts(
-                    self.config,
-                    &self.source.id,
-                    state,
-                    self.lease,
-                    context.base,
-                    true,
-                )
-                .await?;
-            let expected = served_identity(&head);
-            let next = crate::lease::Held::wait_unscanned(self.config, deadline)
-                .await?
-                .with(|guard| {
-                    let state = &mut *state;
-                    let permissions = &mut *permissions;
-                    async move {
-                        let current = guard.head().await?;
-                        if served_identity(&current) != expected {
-                            return Ok::<_, WriterError>(Some(current));
-                        }
-                        crate::prepare::permission_end(
-                            self.config,
-                            &self.source.id,
-                            permissions,
-                            state,
-                            self.lease,
-                            context.base.clone(),
-                            true,
-                        )
-                        .await?;
-                        Ok(None)
-                    }
-                })
-                .await?;
-            let Some(changed) = next else { return Ok(()) };
-            head = changed;
-        }
     }
 
     /// The provider's unconfirmed parts stay off the confirmed chain.
@@ -719,10 +576,17 @@ impl Preparation<'_> {
                 .await?;
                 bytes = 0;
             }
-            let Some(doc) = document else { break };
+            let Some(mut doc) = document else { break };
             if decisions.named.insert(doc.root_id.clone()) {
                 bytes += size;
                 page.push(doc);
+            } else if !context.whole_permissions()
+                && let Some(index) = context.verified
+            {
+                // Commit can publish an earlier ordinary read on its own.
+                // Check its additions even when the latest decision is a removal.
+                permissions.restricted |=
+                    !crate::prepare::already_verified(index, &mut doc, context.literals)?;
             }
         }
         Ok(())
@@ -1113,7 +977,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn whole_permission_rereads_confirm_only_the_required_access() {
+    async fn group_permission_rereads_confirm_only_the_required_access() {
         let (mut config, root) = crate::lease::tests::created("group-reread").await;
         config.sources.push(
             serde_json::from_value(serde_json::json!({
@@ -1161,7 +1025,6 @@ mod tests {
                 grants: Default::default(),
             };
             let context = ReadContext {
-                head: &head,
                 staged: !copy,
                 fixed: None,
                 literals: &BTreeMap::new(),
@@ -1180,12 +1043,12 @@ mod tests {
             let mut stale = head.clone();
             stale.recovering = !head.recovering;
             assert_eq!(
-                prep.begin_whole_read(&stale, &mut cursor.clone(), context, None)
+                prep.begin_permission_read(&stale, &mut cursor.clone(), context, None)
                     .await,
                 Err(WriterError::SyncBusy)
             );
             assert_eq!(lease.state().await.unwrap().last, prior);
-            prep.begin_whole_read(&head, &mut cursor, context, None)
+            prep.begin_permission_read(&head, &mut cursor, context, None)
                 .await
                 .unwrap();
             if !copy {
@@ -1203,7 +1066,7 @@ mod tests {
                         &doc("one", vec!["old".into()]),
                     )
                     .unwrap();
-                let batch = ConnectorBatch {
+                let batch = |readers| ConnectorBatch {
                     schema_version: fyrr_core::connector::CONNECTOR_CONTRACT_VERSION,
                     source_id: "own".into(),
                     kind,
@@ -1212,11 +1075,18 @@ mod tests {
                         end: "next".into(),
                     },
                     body: BatchBody::PermissionChanges {
-                        documents: vec![doc("one", vec![]), doc("two", vec!["usr:new".into()])],
+                        documents: vec![doc("one", vec![]), doc("two", readers)],
                         container_grants: vec![],
                     },
                 };
-                held.push(&config, "own", batch, &cursor, &None).unwrap();
+                held.push(
+                    &config,
+                    "own",
+                    batch(vec!["usr:new".into()]),
+                    &cursor,
+                    &None,
+                )
+                .unwrap();
                 let end = cursor.last.clone();
                 held.put_parts(&config, "own", &mut cursor, &lease, &None, true)
                     .await
@@ -1241,6 +1111,58 @@ mod tests {
                     unreachable!()
                 };
                 assert_eq!(payload.documents, vec![doc("one", vec![])]);
+                let end = pending
+                    .permission(&config, &part.previous.unwrap())
+                    .await
+                    .unwrap();
+                assert!(crate::apply::complete_read(&end));
+                assert!(end.previous.is_none());
+
+                // An ordinary read can have two pending decisions for one root.
+                // Keep the removal without letting the earlier grant publish first.
+                cursor = lease.state().await.unwrap();
+                for readers in [vec!["usr:new".into()], vec![]] {
+                    held.push(&config, "own", batch(readers), &cursor, &None)
+                        .unwrap();
+                    crate::prepare::permission_end(
+                        &config,
+                        "own",
+                        &mut held,
+                        &mut cursor,
+                        &lease,
+                        None,
+                        true,
+                    )
+                    .await
+                    .unwrap();
+                }
+                let index = crate::scratch::index::Index::command(&config).unwrap();
+                let ordinary = ReadContext {
+                    replaces_rejection: false,
+                    verified: Some(&index),
+                    ..context
+                };
+                prep.begin_permission_read(&head, &mut cursor, ordinary, None)
+                    .await
+                    .unwrap();
+                let protected = cursor.last.clone().unwrap();
+                let end = pending.permission(&config, &protected.id).await.unwrap();
+                let part = pending
+                    .permission(&config, &end.previous.unwrap())
+                    .await
+                    .unwrap();
+                assert!(part.previous.is_none());
+                let EnvelopePayload::Permissions(payload) = part.payload else {
+                    unreachable!()
+                };
+                assert_eq!(
+                    payload.documents,
+                    vec![doc("one", vec![]), doc("two", vec![])]
+                );
+                prep.begin_permission_read(&head, &mut cursor, ordinary, None)
+                    .await
+                    .unwrap();
+                assert_eq!(lease.state().await.unwrap().last, Some(protected));
             }
             lease.release().await.unwrap();
             let stored = crate::sync_lease::CursorLease::peek(&config, "own", kind)
@@ -1249,15 +1171,6 @@ mod tests {
                 .unwrap();
             assert_ne!(stored.last, prior);
             assert_eq!(stored.last.is_none(), copy);
-            if let Some(last) = stored.last {
-                let part = pending.permission(&config, &last.id).await.unwrap();
-                let end = pending
-                    .permission(&config, &part.previous.unwrap())
-                    .await
-                    .unwrap();
-                assert!(crate::apply::complete_read(&end));
-                assert!(end.previous.is_none());
-            }
         }
         std::fs::remove_dir_all(root).unwrap();
     }
