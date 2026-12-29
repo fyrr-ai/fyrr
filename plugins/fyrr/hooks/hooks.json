@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "[ \"$FYRR_PLUGIN_HOOK\" = off ] || cat \"${CLAUDE_PLUGIN_ROOT}/hooks/session-start.txt\""
+            "command": "[ \"$FYRR_PLUGIN_HOOK\" = off ] || { [ -n \"$FYRR_STARTUP_JOB\" ] && [ \"$FYRR_STARTUP_JOB\" = \"$FYRR_STARTUP_DONE\" ]; } || cat \"${CLAUDE_PLUGIN_ROOT}/hooks/session-start.txt\""
           }
         ]
       }
