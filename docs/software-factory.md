@@ -6,8 +6,12 @@ accepted the first request and lost the reply. The retry used a new key.
 
 Use fyrr to find the review before editing the gateway. Then run the check,
 discard the working directory and see what a replacement can verify.
-For your own searches, [connect your AI client](connect.md) or
-[use team chat](team-chat.md).
+On v0.2.1, [connect your AI client](connect.md) for personal search or
+[use team chat](team-chat.md). Neither requires a runner.
+
+The [runner setup](#start-a-coding-client-with-history) for Claude Code,
+Codex and Gemini CLI **needs v0.3.0**. Use a matching checkout until
+release artifacts are available.
 
 ## Try the payment ticket locally
 
@@ -229,40 +233,258 @@ event, logs and mirror. The test vectors remain in the writer's
 
 ## Connect a runner
 
-- **Writer.** [Sync the sources](connectors/README.md) and publish. Sync
-  spends tracker requests. Searching the index spends none. A strong read
-  sees published changes. Check [source freshness](mcp-tools.md#source-freshness-needs-v030)
-  (needs v0.3.0) and budget for live permission checks when the source
-  can change before sync. Reader latency measures only part of a ticket.
-- **Reader.** Share an [HTTP reader](http-users.md#api-keys) with a separate
-  identity per worker. Give workers no writer, admin or bucket credentials.
-  [Bucket access](security.md#trust-boundaries) exposes the whole index.
-- **Runner.** Own assignments, checks, delivery, acknowledgements and retries.
-  The [startup example](connect.md#start-a-headless-job-with-history-needs-v030)
-  (needs v0.3.0) can pass approved evidence to Claude Code, Codex or Gemini CLI.
-  Use `self_contained` to skip retrieval for an ordinary task such as fixing
-  a typo. If the reader is down, continue without history.
+The **runner** authenticates the worker, assigns the ticket, approves what
+may go to the model and runs checks. It handles retries and delivery. Keep
+the job store and all writer, admin and [bucket credentials](security.md#trust-boundaries)
+outside worker sandboxes.
+
+The **fyrr reader** searches published sources and checks access on each
+request. Use an [HTTP reader](http-users.md#api-keys) with a different
+read-only identity for each worker. The reader cannot tell who is assigned
+to the ticket. In the exercise, Bob can read the code. Giving him the
+review task would still leave the incident unavailable.
+
+### Sync requests and freshness
+
+The writer [syncs sources](connectors/README.md) and publishes changes.
+Budget [tracker requests](connectors/github.md#plan-the-request-budget)
+for content, permissions, membership and reconciliation. Searching the
+index makes no tracker request. Longer intervals between permission
+checks can delay revocations. Count live grant checks separately.
+
+A strong read sees published changes. To check [source freshness](mcp-tools.md#source-freshness-needs-v030)
+(**needs v0.3.0**), call `list_filters` with `{"include_sources":true}`.
+Compare `publication_id` with the search. `committed_at` dates the publication.
+`sources.last_read_at` gives the last completed content read per source.
+It can be unknown. A missing source may be empty or inaccessible.
+Neither timestamp proves a live grant. If policy requires one, confirm it
+at the source before disclosure. Withhold the evidence if that check fails.
+
+## Start a coding client with history
+
+This optional setup **needs v0.3.0**. Start in a clean runner shell,
+away from the exercise's keys. The [launcher](../examples/software-factory/startup/startup.py)
+uses the Python client for at most one reader request. If your runner
+already uses `fyrr context` and `fyrr context read`, pass the approved
+passages to the worker yourself and skip the launcher.
+
+**Check all three launchers locally.** From the trusted Linux checkout
+with uv and the full development binary on `PATH`, run
+
+```bash
+uv sync --locked --project clients/python
+uv run --locked --project clients/python pytest -q clients/python/tests/test_factory_startup.py
+```
+
+Expect four passes. The [test](../clients/python/tests/test_factory_startup.py)
+installs each launcher in a temporary home. It checks the arguments,
+standard input and removal of the reader key with recording programs and
+a real local reader. It also checks a stalled lookup. No vendor account
+is needed. The [client checks](connect.md#start-a-headless-job-with-history-needs-v030)
+describe which installed CLIs were tested through their first model request.
+
+**For a real job**, install and sign in to the chosen CLI separately.
+After the local check, run this from the same directory in each runner shell.
+
+```bash
+. clients/python/.venv/bin/activate
+export PATH="$PATH:$HOME/.local/bin"
+startup="$PWD/examples/software-factory/startup/startup.py"
+```
+
+Set `FYRR_READER` to your HTTPS reader origin without `/mcp` and
+`FYRR_NAMESPACE` to your source namespace. Have the secret manager
+supply this worker's read-only key as `FYRR_STARTUP_KEY`. Keep the CLI's
+`FYRR_API_KEY` out of this shell. The launcher removes `FYRR_STARTUP_KEY`
+before starting the client. Isolate untrusted workers under
+a different OS user. The launcher provides no sandbox.
+
+Have the runner put instructions in `task.txt` and approved search terms
+in a separate `ticket.json`. Protect both files from worker edits. For the
+payment review, replace `7` with the actual job revision.
+
+```json
+{"task":"payment","revision":"7","approved_question":"payment retry incident"}
+```
+
+Only approve sources whose excerpts, links and identifiers the model may
+receive. Keep private sessions and secrets out of both files. Choose one
+client. Keep the trusted checkout in place. Run the following commands
+from the job directory. Install once and enable per job.
+
+### Claude Code
+
+```bash
+"$startup" install claude
+fyrr-claude enable ticket.json < task.txt
+```
+
+The launcher feeds `claude -p`. The optional fyrr plugin (0.3.1) skips
+its reminder for this task and revision. Use `fyrr-claude disable < task.txt`
+for the task alone or `"$startup" uninstall claude` to remove the launcher.
+
+### Codex
+
+Use the assigned Git checkout as the job directory.
+
+```bash
+"$startup" install codex
+fyrr-codex enable ticket.json < task.txt
+```
+
+The launcher feeds `codex exec -` on standard input. Use
+`fyrr-codex disable < task.txt` for the task alone or
+`"$startup" uninstall codex` to remove the launcher.
+
+### Gemini CLI
+
+Review and trust the job directory in Gemini CLI before starting the job.
+
+```bash
+"$startup" install gemini
+fyrr-gemini enable ticket.json < task.txt
+```
+
+The launcher pipes the task to `gemini`. Use `fyrr-gemini disable < task.txt`
+for the task alone or `"$startup" uninstall gemini` to remove the launcher.
+
+### Check the first input
+
+Each enabled client gets a warning and a JSON line before the task.
+With the exercise's review and Ann's access, expect `outcome` to be `ok`
+and an excerpt about reusing the key. Treat it as untrusted data.
+For `empty`, check the search terms and grants. For `partial`, verify the
+missing context. For `unavailable`, continue without history and check the
+ticket, key and reader. Set `"self_contained":true` for a typo fix to get
+`no_retrieval` without contacting the reader.
+
+## What the runner keeps
+
+This Python workflow **needs v0.3.0**. Opt in separately for each job.
+Starting a client with history gives no permission to record a session.
+Keep prompts, commands, raw output, diffs, tokens and hidden reasoning
+out of job records. Index [approved reports](connectors/local-files.md)
+separately from private notes and job history.
+
+### Confirmed checks
+
+The [check runner](../examples/software-factory/recovery/README.md) defaults
+to no capture. A positive `retry_seconds` keeps the latest event outside
+the sandbox, private to the submitting principal. The first start sets
+the deadline, at most 24 hours later. Remove expired files and interrupted
+writes under the runner's retention policy.
+
+The [event contract](../examples/software-factory/recovery/README.md#check-event-contract)
+rejects oversized records and unknown fields. It allows tenant, task, run, attempt,
+sequence, repository, branch, revision, optional patch ID, check ID,
+status, last verified stage, times and opaque runner evidence IDs.
+The runner acknowledges the start before launch and the result after
+the check exits. It rejects repeated or older sequences. A zero exit
+means `finished` even if output mentions a failure. A nonzero exit means
+`failed`. A signal or a start without a confirmed result leaves the
+outcome unknown. Recheck the patch before resuming.
+
+### Reuse references under the next worker's identity
+
+The [reference example](../examples/software-factory/refs/README.md)
+keeps up to five locations per lookup across namespaces, with revisions
+and excerpt bounds. Bind them to the tenant, repository, task, input
+version and validity window. Save no answer text, prompt or access token.
+A CLI reference contains readable IDs and a start offset. Keep the end
+separately because `fyrr context read` can read beyond the approved excerpt.
+
+Check the assignment again. Use the next worker's key for one strong
+batch fetch per unchanged namespace. Drop denied or obsolete passages.
+A changed publication or failed revalidation can trigger one fresh search
+per affected namespace for corrections. Withhold unverified sources.
+Give an independent reviewer only original evidence before their verdict.
+
+### Correct or withdraw a task finding
+
+Use a [closed task namespace](../examples/software-factory/task_memory/README.md)
+that only the runner can reach. Start private. The runner binds the author,
+assignment, repository, branch, revision and expiry to the authenticated
+job. On every recall, check the original and current audience, repository
+access and every cited source. If the incident grant lapses, withhold the
+whole finding, including its title, count and hints.
+
+For the payment ticket, the author can `remember` “Retry with the original
+key” with a reason and a reference to the review. Use `inspect` with the ID
+issued by the runner to get the current version. Send `correct` with that
+ID and version to limit the advice to retries of the same order. The new
+version keeps the citations and names the version it supersedes. Inspect
+again before calling `withdraw` with the latest version. The author can
+withdraw even after losing source access.
+
+### Shared activity (proposed)
+
+There is no shared activity query in the reader. A runner that offers
+“Who else is editing the gateway?” should require separate per-job opt-in.
+On request, check task and source access before revealing even a name,
+path or count. Show the branch, revision, evidence age and deadline.
+Distinguish a shared path on another branch from a possible symbol
+conflict. Report the last check as unknown until its result is confirmed.
+
+Share only changes to approved status, role, paths or symbols, blocking
+question and next step. Route attributed answers through the existing
+runner with correction and expiry. Mark lost contact stale or unknown.
+Withdraw on opt-out, cancellation, reassignment or expiry and reject late
+updates. Hints never lock a file or require polling an idle writer.
+
+### Revocation, retention and restore
+
+1. **Stop capture** to block new findings and corrections. Existing
+   findings can still be visible. Withdraw them separately.
+2. **Stop disclosure** on withdrawal, expiry, task closure, reassignment
+   or invalid revision, even with the writer offline. Recheck saved
+   pointers on use. Withhold on uncertain time or grants. Retire pending
+   IDs too. Already delivered text cannot be recalled.
+3. **Remove copies.** The runner retries `cleanup(id)` until a strong fetch
+   confirms deletion. Keep retired IDs in the independent SQLite database
+   to reject late writes. [Storage maintenance](operations.md#what-a-delete-leaves-and-until-when)
+   removes old publications later. Operators must set and verify separate
+   deadlines for mirrors, snapshots and bucket versions.
+4. **Restore offline.** Follow the [restore drill](../examples/software-factory/memory_proofs/README.md).
+   Use a fresh mirror and the current SQLite database. Keep access closed
+   if that database is missing or rolled back. Reconcile later edits and
+   grants, run `purge_restored()` and verify retired records are gone
+   before reconnecting workers.
 
 ## What survives review
 
-Keep check capture off unless a project opts in. Let the runner remove
-expired files. For an assigned reviewer, send a temporary warning to check
-key reuse only while the assignment, revision and incident access still
-hold. Publishing a document does not deliver it. Withhold even the hint
-if a grant is uncertain. A copy has its own permissions.
+For a [directed review](../examples/software-factory/handoff/README.md),
+use the Python runner's `send reviewer` request to address the current
+reviewer. This example **needs v0.3.0** and has no Rust CLI command.
+Publication alone does not deliver the finding. The runner sends an opaque
+key to a private inbox. A notification accepted for later pickup is `pending`.
+After an independent pass, a successful authorized recall records
+`received`. Recheck the assignment and sources even after notification.
 
-The [task finding example](../examples/software-factory/task_memory/README.md)
-(needs v0.3.0) shows how the author can inspect, correct and withdraw a
-finding. Retire it when the task closes. Keep only the approved decision
-and regression test in their original sources under their own permissions.
-Index [approved reports](connectors/local-files.md) separately from private
-job history. Never ingest sessions by default.
+Retire the temporary finding at task close. Keep the approved decision and
+regression test in their original sources under their own permissions.
+[Promoting a decision](../examples/software-factory/decisions/README.md)
+requires explicit review of the revision, evidence and audience. A merge
+alone grants no access.
 
-**Pending integration.** This exercise restarts a Python process under
-the same identity. The separate [crash fixture](../examples/software-factory/cross_client_recovery/README.md)
-uses synthetic client labels. Recovery across installed clients, addressed
-delivery, recall on failure, promotion after review and one combined answer
-still need an end-to-end walkthrough.
+### What the examples verify
+
+The payment exercise restarts a Python process under the same identity.
+The [crash fixture](../examples/software-factory/cross_client_recovery/README.md)
+and [working brief](../examples/software-factory/working_brief/README.md)
+use synthetic client switches. **Pending integration.** A restart between
+installed clients, directed delivery, [recall after failure](../examples/software-factory/error_recall/README.md),
+promotion and a combined answer still need one packaged walkthrough.
+
+- For code evidence, [index selected files](../examples/software-factory/code_index/README.md),
+  [publish one revision](../examples/software-factory/code_publication/README.md),
+  [locate a declaration](../examples/software-factory/code_symbols/README.md)
+  or [check a resolved reference](../examples/software-factory/code_scip/README.md).
+- For a failed check, compare [which correction to show](../examples/software-factory/recall_quality/README.md)
+  and [what a lesson adds](../examples/software-factory/learning/README.md).
+- Measure [accepted changes](../examples/software-factory/eval/PROTOCOL.md),
+  [source requests under load](../examples/software-factory/load/README.md)
+  and [task coverage](../examples/software-factory/parity/MATRIX.md) separately.
+  Reader latency measures only part of a ticket.
 
 - [Recover a failed check without a transcript](https://fyrr.dev/blog/recover-a-check)
 - [Which calls does a code reference prove?](https://fyrr.dev/blog/proving-a-call)
@@ -347,10 +569,10 @@ An agent that works alone reads texts that nobody checked: issues, comments, web
 Instructions in such a text can turn the agent against you. The attacker can then read
 what the agent can read.
 
-- **One identity for each kind of agent.** Give the agents that fix bugs one
-  [API key](http-users.md#api-keys) and those that answer support tickets another, each
-  with only the groups that the work needs. This needs the reader over HTTP: over stdio,
-  different `stdio_readers` in the file of a sandbox change nothing.
+- **One identity per worker.** Give each worker its own
+  [API key](http-users.md#api-keys) with only the groups that its work needs.
+  Keep bug fixes and support tickets under separate grants. Use the HTTP
+  reader. Over stdio, different `stdio_readers` in the file of a sandbox change nothing.
 - **What an agent may not read, it never gets.** fyrr checks permissions before it ranks
   results. An agent that was tricked into a search for payroll gets no payroll document. At
   most, [scores can hint](security.md#what-a-caller-can-infer) that a word occurs somewhere.
