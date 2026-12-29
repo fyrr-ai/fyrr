@@ -25,7 +25,7 @@ def test_memory_review(deployment: Deployment, tmp_path: Path) -> None:
     namespace = "memory-" + uuid4().hex[:12]
     reads: list[str] = []
     offline = False
-    interleave = False
+    interleave = 0
 
     class Reader(Client):
         def fetch(self, namespace: str, request: FetchRequest) -> FetchOutput:
@@ -34,12 +34,13 @@ def test_memory_review(deployment: Deployment, tmp_path: Path) -> None:
             if offline and self is bob:
                 raise httpx.ReadTimeout("Lost the reader response")
             reads.append(request.get("root_id") or "")
-            if interleave and self is owner:
-                interleave = False
-                owner.write(
-                    namespace,
-                    {"upserts": [{"id": uuid4().hex, "text": "Other work", "readers": team}]},
-                )
+            if interleave:
+                interleave -= 1
+                if interleave == 0:
+                    owner.write(
+                        namespace,
+                        {"upserts": [{"id": uuid4().hex, "text": "Other work", "readers": team}]},
+                    )
             return page
 
     with (
@@ -137,19 +138,70 @@ def test_memory_review(deployment: Deployment, tmp_path: Path) -> None:
         public = journal.view("pair", "bob", current=main)
         assert list(public) == [right[0]] and not public[right[0]].related
         assert not journal.view("pair", "ann", current=main)
-        interleave = True
-        assert not journal.view("pair", "ann", current=main)
-        assert not interleave
+        # Publish inside a lookup and between two complete findings.
+        for position, scope in ((1, main), (2, None)):
+            interleave = position
+            assert not journal.view("pair", "ann", current=scope)
+            assert not interleave
         assert not journal.view("pair", "ann", current=main)
         owner.write(namespace, {"patches": [{"id": "branch", "readers": team[:1]}]})
         assert journal.view("pair", "ann", current=main) == public
         owner.write(namespace, {"patches": [{"id": "branch", "readers": team[:2]}]})
         reads.clear()
         assert not journal.view("pair", "ann", current=main)
-        book.withdraw(reads[0].removeprefix("review/"))
+        approval = reads[0].removeprefix("review/")
+        book.promote(approval, rule, main, audience=["ann"], approved=True)
+        assert not journal.inspect("pair", left[0], book.owner_id).reviewed
+        book.withdraw(approval)
         assert journal.view("pair", "ann", current=main) == public
         assert not journal.inspect("pair", left[0], book.owner_id).reviewed
 
+        topic = "citations"
+        roots = [f"long-{i}" for i in range(5)]
+        owner.write(
+            namespace,
+            {"upserts": [{"id": r, "text": "x" * 13200, "readers": team} for r in roots]},
+        )
+        book.authoritative.update(("_api", r) for r in roots)
+        oversized = list(map(cite, roots))
+        assert owner.fetch(namespace, {"documents": oversized, "consistency": "strong"})[
+            "next_cursor"
+        ]
+        past_end = cite("guide")
+        assert past_end["window"]
+        context: FetchDocument = {**guide, "window": {**past_end["window"], "context": 1}}
+        past_end["window"]["end"] = 500
+        for invalid in ([check, check], [context]):
+            with pytest.raises(ValueError, match="invalid_request"):
+                journal.submit(
+                    topic, "a", "duplicate", replace(rule, evidence_refs=invalid), *window
+                )
+        safe, v = journal.submit(topic, "a", "duplicate", rule, ["ann"], 90, 300)
+        assert not journal.view(topic, "bob")
+        journal.review(topic, safe, v, "confirm", current=main)
+        baseline = journal.view(topic, "ann")
+        for name, refs in (("paged", oversized), ("short", [check, past_end])):
+            bad = replace(rule, reason=name, evidence_refs=refs)
+            receipt = journal.submit(topic, "b", name, bad, *window)
+            journal = replace(journal)
+            assert journal.view(topic, "ann") == baseline
+            with pytest.raises(ValueError, match="original sources"):
+                journal.review(topic, *receipt, "confirm", current=main)
+            inspection = journal.inspect(topic, receipt[0], book.owner_id)
+            assert not inspection.pending and not inspection.reviewed
+            journal.review(topic, receipt[0], inspection.version, "withdraw")
+            journal.submit(topic, "c", name, replace(rule, evidence_refs=refs), *window)
+        journal = replace(journal)
+        inspection = journal.inspect(topic, safe, book.owner_id)
+        assert inspection.reviewed == baseline[safe].supports and not inspection.pending
+        v = journal.review(topic, safe, inspection.version, "confirm", current=main)
+        v = journal.review(topic, safe, v, "amend", current=main, amendment="Once")
+        assert [s.author for s in journal.view(topic, "ann")[safe].supports] == ["a"]
+        closed = journal.review(topic, safe, v, "withdraw")
+        with pytest.raises(ValueError, match="stale_edit"):
+            journal.review(topic, safe, closed, "confirm", current=main)
+
+        topic = "retry"
         narrow = replace(main, symbols=["send"])
         exception = replace(
             rule,
@@ -230,7 +282,7 @@ def test_memory_review(deployment: Deployment, tmp_path: Path) -> None:
         with pytest.raises(httpx.ReadTimeout):
             journal.review("pending", *pair, "confirm", current=main)
         offline = False
-        interleave = True
+        interleave = 1
         with pytest.raises(RuntimeError, match="publication"):
             journal.review("pending", *pair, "confirm", current=main)
         owner.write(namespace, {"patches": [{"id": "check", "readers": team[:2]}]})

@@ -12,7 +12,7 @@ from typing import Literal, get_args
 
 from decisions.reviewed import Advice, Decisions, Review, Scope
 
-from fyrr_client import Client
+from fyrr_client import Client, FyrrError
 from fyrr_client.models import FetchOutput, FetchRequest, WriteRequest, WriteResponse
 
 Relation = Literal["contradiction", "refinement", "narrower_scope", "replacement"]
@@ -95,7 +95,7 @@ class _Changed(RuntimeError):
 
 
 class _Ineligible(Exception):
-    """A complete evidence request returned a missing or changed document."""
+    """A citation set cannot supply all its passages in one fetch."""
 
 
 @dataclass
@@ -106,13 +106,24 @@ class _Snapshot(Client):
     publications: set[str]
 
     def fetch(self, namespace: str, request: FetchRequest) -> FetchOutput:
-        page = self.client.fetch(namespace, request)
+        refs = request.get("documents")
+        try:
+            page = self.client.fetch(namespace, request)
+        except FyrrError as error:
+            if refs and error.status in (400, 413) and error.code == "invalid_argument":
+                raise _Ineligible from error
+            raise
         meta = page["metadata"]
         self.publications.add(meta["publication_id"])
-        if len(self.publications) != 1 or meta["stale_version"] or page["next_cursor"]:
+        if (
+            len(self.publications) != 1
+            or meta["stale_version"]
+            or (not refs and page["next_cursor"])
+        ):
             raise _Changed("Retry the complete review on one publication")
-        refs = request.get("documents")
-        if refs and (page["document_changed"] or len(page["documents"]) < len(refs)):
+        if refs and (
+            page["next_cursor"] or page["document_changed"] or len(page["documents"]) < len(refs)
+        ):
             raise _Ineligible
         return page
 
@@ -178,8 +189,11 @@ class Journal:
         target: str = "",
     ) -> tuple[str, int]:
         """Runner-only receipt. A contribution can never edit a promotion."""
+        refs = review.evidence_refs
         if (
-            not all(s.strip() for s in (topic, author, retry))
+            len({(ref["source_id"], ref["root_id"]) for ref in refs}) != len(refs)
+            or any(ref["window"] and ref["window"].get("context") is not None for ref in refs)
+            or not all(s.strip() for s in (topic, author, retry))
             or valid_from >= valid_until
             or not audience
             or not set(audience) <= self.book.readers.keys()
