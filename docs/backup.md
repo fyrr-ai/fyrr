@@ -339,10 +339,14 @@ with the current private SQLite journal kept independently of the backup.
 Stop if it is missing or rolled back. Before switching storage, use
 `begin_restore` to record the latest confirmed active findings, including
 corrections. Keep unknown versions closed until verified or retired.
+Use `correct_restore` offline to replace a mistaken list after verification.
 
-Replay missing corrections and run `purge_restored` to repeat deletes and
-verify the remaining count and contents. On failure keep workers disconnected,
-even after restart. Recheck assignments and grants before reopening. A successful
+Replay missing creations and corrections. Callers must retain withdrawals
+across restarts until `withdrawn` confirms each ID. Retry unconfirmed requests
+under the original assignment and author at the requested version after
+replay, before running `purge_restored` to repeat deletes and verify the
+remaining count and contents. Keep workers disconnected on any failure.
+Recheck assignments and grants before reopening. A successful
 purge verifies active records only. [Old files and copies](operations.md#what-a-delete-leaves-and-until-when)
 have no guaranteed erasure time.
 

@@ -4,8 +4,8 @@ import hashlib
 import json
 import secrets
 import sqlite3
-from collections.abc import Iterable
-from contextlib import closing
+from collections.abc import Iterable, Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -86,12 +86,27 @@ class Runner:
                 db.executemany("INSERT INTO restore_expected VALUES (?, ?)", expected)
             db.execute("UPDATE retired SET deleted=0, copies_removed=0")
 
+    @contextmanager
+    def _open_restore(self) -> Iterator[sqlite3.Connection]:
+        uri = self.memory.database.resolve().as_uri() + "?mode=rw"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            if not _restoring(db):
+                raise RuntimeError("Call begin_restore first")
+            self.page = None
+            yield db
+
+    def correct_restore(self, active: Iterable[dict[str, Any]]) -> None:
+        """Replace an incorrect list offline without lifting the restore gate."""
+        with self._open_restore() as db, db:
+            db.execute("DELETE FROM restore_expected")
+            db.executemany(
+                "INSERT INTO restore_expected VALUES (?, ?)",
+                ((row["id"], _digest(row)) for row in active),
+            )
+
     def purge_restored(self) -> None:
         """Keep workers closed across failures until every remaining finding matches."""
-        self.page = None
-        with closing(sqlite3.connect(self.memory.database)) as db:
-            if not _restoring(db):
-                self.begin_restore(())  # A closed task expects an empty namespace.
+        with self._open_restore() as db:
             for (key,) in db.execute("SELECT id FROM retired WHERE deleted=0").fetchall():
                 self.memory.cleanup(key)
             if db.execute("SELECT 1 FROM retired WHERE deleted=0").fetchone():

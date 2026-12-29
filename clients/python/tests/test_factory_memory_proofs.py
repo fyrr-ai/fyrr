@@ -210,7 +210,8 @@ def test_memory_lifecycle(private_store: Path, monkeypatch: pytest.MonkeyPatch) 
         with serve(live, "reader", reader):
             for key in keys:
                 assert runner.run(job, "ann", save | {"id": key})["version"] == 1
-            assert runner.run(ongoing, "ann", save | {"id": "active"})["version"] == 1
+            for key in ("active", "behind"):
+                assert runner.run(ongoing, "ann", save | {"id": key})["version"] == 1
             original = client.fetch(NS, lookup)["documents"][0]["records"][0]["text"]
             command(live, "namespace", "copy", "--to-config", str(backup))
 
@@ -255,6 +256,11 @@ def test_memory_lifecycle(private_store: Path, monkeypatch: pytest.MonkeyPatch) 
             active = recall | {"id": "active"}
             updated = runner.run(ongoing, "ann", correction | {"id": "active"})
             assert updated["version"] == 2 and restart().run(ongoing, "bob", active) == updated
+            correct_behind = correction | {"id": "behind"}
+            save_missing = save | {"id": "missing"}
+            behind = runner.run(ongoing, "ann", correct_behind)
+            missing = runner.run(ongoing, "ann", save_missing)
+            assert (behind["version"], missing["version"]) == (2, 1)
             assert runner.page is None and runner.brief(job, "bob", old) == withheld
             edited = runner.save_page(job, "bob", "edit")
             assert runner.brief(job, "bob", edited) == {"text": "fixed"}
@@ -306,6 +312,8 @@ def test_memory_lifecycle(private_store: Path, monkeypatch: pytest.MonkeyPatch) 
             assert runner.run(job, "ann", save) == withheld  # Even an idempotent retry.
             change = ""
             assert proofs.Runner(runner.memory, capture=True).run(job, "bob", recall) == withheld
+            uncertain = proofs.Runner(runner.memory, capture=True, confirm=lambda *_: 1)
+            assert uncertain.run(job, "bob", recall) == withheld
             revision = "def"
             assert runner.run(job, "ann", recall | {"id": "code"}) == withheld
             revision = "abc"
@@ -375,10 +383,16 @@ def test_memory_lifecycle(private_store: Path, monkeypatch: pytest.MonkeyPatch) 
             assert db.execute("SELECT count(*) FROM retired WHERE copies_removed=1").fetchone() == (
                 len(keys),
             )
-        runner.begin_restore([updated])
-        restart().begin_restore([updated])
-        with pytest.raises(RuntimeError, match="different findings"):
-            restart().begin_restore([])
+        # No restore is open. An unpaired purge must leave the journal alone.
+        with pytest.raises(RuntimeError, match="begin_restore"):
+            runner.purge_restored()
+        with closing(sqlite3.connect(database)) as db:
+            assert db.execute("SELECT deleted, copies_removed FROM retired").fetchall() == [
+                (1, 1)
+            ] * len(keys)
+        # Simulate an operator who incorrectly expected a closed namespace.
+        runner.begin_restore([])
+        restart().begin_restore([])
         command(backup, "namespace", "copy", "--to-config", str(restored))
         command(restored, "keys")
         with serve(restored, "reader", reader):
@@ -400,10 +414,54 @@ def test_memory_lifecycle(private_store: Path, monkeypatch: pytest.MonkeyPatch) 
                 assert db.execute(status).fetchall() == [(0, 0)] * len(keys)
             assert restart().run(ongoing, "bob", active) == withheld
             with serve(restored, "writer", writer):
+                # Even an empty list must check for extra active findings.
+                with pytest.raises(RuntimeError, match="Unexpected active"):
+                    restart().purge_restored()
+                complete = [updated, behind, missing]
+                with pytest.raises(RuntimeError, match="different findings"):
+                    restart().begin_restore(complete)
+                restart().correct_restore(complete)
+                with pytest.raises(RuntimeError, match="different findings"):
+                    restart().begin_restore([])
+                assert restart().run(ongoing, "bob", active) == withheld
+
+                # The caller retains the original author, assignment and versioned requests.
+                pending = private_store / "withdrawals.json"
+                requests = [
+                    withdraw | {"id": row["id"], "version": row["version"]}
+                    for row in (behind, missing)
+                ]
+                pending.write_text(
+                    json.dumps(
+                        {
+                            "author": ongoing.author,
+                            "assignment": ongoing.assignment,
+                            "requests": requests,
+                        }
+                    )
+                )
+                for _ in range(2):
+                    attempt = restart()
+                    requests = json.loads(pending.read_text())["requests"]
+                    assert attempt.run(ongoing, "ann", requests[0]) == {"error": "stale_edit"}
+                    assert attempt.run(ongoing, "ann", requests[1]) == withheld
+                operator = restart()
+                for request, expected in ((correct_behind, behind), (save_missing, missing)):
+                    assert operator.memory.run(ongoing, "ann", request, confirm=confirm) == expected
+
+                # Retry before the final purge. Never substitute the backup's version.
+                retained = json.loads(pending.read_text())
+                assert retained["assignment"] == ongoing.assignment
+                for request in retained["requests"]:
+                    assert restart().run(ongoing, retained["author"], request) == {
+                        "status": "withdrawn",
+                        "id": request["id"],
+                    }
+                pending.unlink()
                 with pytest.raises(RuntimeError, match="Reconcile"):
                     restart().purge_restored()
                 with closing(sqlite3.connect(database)) as db:
-                    assert db.execute(status).fetchall() == [(1, 0)] * len(keys)
+                    assert db.execute(status).fetchall() == [(1, 0)] * (len(keys) + 2)
                 assert restart().run(ongoing, "bob", active) == withheld
                 # Only the offline operator can replay the confirmed correction.
                 assert (
@@ -416,7 +474,16 @@ def test_memory_lifecycle(private_store: Path, monkeypatch: pytest.MonkeyPatch) 
                 restart().purge_restored()
                 assert restart().run(ongoing, "bob", active) == updated
                 assert restart().run(job, "bob", recall) == withheld
-                # Even during recovery, a withdrawal takes effect immediately.
+                for key in ("behind", "missing"):
+                    assert restart().run(ongoing, "bob", recall | {"id": key}) == withheld
+                # A lost purge reply must not start another restore or discard a cursor.
+                cursor = runner.save_page(ongoing, "bob", "active")
+                with pytest.raises(RuntimeError, match="begin_restore"):
+                    runner.purge_restored()
+                assert runner.brief(ongoing, "bob", cursor) == {"text": "fixed"}
+                assert restart().run(ongoing, "bob", active) == updated
+
+                # A matching withdrawal can be confirmed without replay.
                 runner.begin_restore([updated])
                 assert runner.run(ongoing, "ann", withdraw | {"id": "active"}) == {
                     "status": "withdrawn",

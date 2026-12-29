@@ -63,16 +63,27 @@ serves the same publication. Already delivered text cannot be recalled.
 2. Before switching storage, call `runner.begin_restore(active)` with those
    complete records, or an empty list for a closed namespace. This clears
    the cursor, resets deletion and copy confirmations and saves IDs and
-   digests in SQLite. Retry with the same records. The runner withholds
-   findings even after a restart. Withdrawals still take effect.
+   digests in SQLite. Retry with the same records. If the list was wrong,
+   independently verify the complete list and call `runner.correct_restore(active)`
+   offline. This replaces only the expected findings. Access stays closed
+   across restarts and retired IDs stay retired.
 3. [Copy the backup back](../../../docs/backup.md#copy-a-backup-back) to a new
-   root with restricted keys and a fresh mirror. Run `runner.purge_restored()`.
-   It replays deletes, checks the active count and compares each complete
-   record against its digest. On failure keep workers disconnected. Replay
-   missing corrections in order through the operator's private `TaskMemory`
-   with the original author and live checks. Retry the purge. If its outcome
-   is unknown, repeat `begin_restore` with the same records before retrying.
-4. Only after success, recheck assignments and rights and reconnect workers.
+   root with restricted keys and a fresh mirror. Replay missing creations
+   and corrections in order through the operator's private `TaskMemory`
+   with the original author and live checks.
+4. **Resolve withdrawals before purging.** The caller must durably retain the
+   original assignment, authenticated author, ID and requested version until
+   the runner returns `withdrawn` for that ID. A backup can hold an earlier
+   version (`stale_edit`) or lack the finding (`withheld`). Inspect stays
+   closed. After replay, repeat each unconfirmed request as its original
+   author under the original job, even after restart. Never substitute the
+   backup's version. If any request remains unconfirmed, keep workers
+   disconnected and investigate. The runner does not track these requests.
+5. Call `runner.purge_restored()`. It replays deletes and verifies the active
+   count and every digest. A call without an open restore raises an error and
+   changes nothing. If the reply was lost, repeat `begin_restore` with the
+   last verified list before retrying. Keep workers disconnected on failure.
+6. Only after success, recheck assignments and rights and reconnect workers.
    Only the retention owner may set `copies_removed` after verifying all
    copies are gone.
 
