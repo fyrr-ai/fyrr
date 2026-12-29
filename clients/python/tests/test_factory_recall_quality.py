@@ -50,10 +50,9 @@ def test_signals_and_revalidation(factory: Factory) -> None:
     docs = {
         "a": "raise to eight",
         "b": "limit to four",
-        "source": "košík v2",
+        "source": "audit contradicted a",
         "check": "failed then passed",
         "proof": "trial independently_confirmed b",
-        "counter": "audit contradicted a",
         "conflict": "review contradicted b",
     }
     readers = ["usr:ann", "usr:bob"]
@@ -68,7 +67,8 @@ def test_signals_and_revalidation(factory: Factory) -> None:
     def advice(*keys: str) -> Any:
         return q.Advice(context, tuple((k, docs[k]) for k in keys), 1, 10, reviewed=True)
 
-    a = replace(advice("a", "source", "check", "counter"), created_at=1, source_authority=2)
+    # Keep both candidates in one fetch. Maintenance can publish between pages.
+    a = replace(advice("a", "source"), created_at=1, source_authority=2)
     b = advice("b", "source", "proof", "conflict")
     candidates = [b, a]
     args = (context, candidates, "next", 20)
@@ -100,7 +100,8 @@ def test_signals_and_revalidation(factory: Factory) -> None:
     a_first, b_second = shown
     assert b_second.tasks == {"offered": 1, "opened": 1, "cited": 1}
     assert a_first.evidence_ids == a.evidence_ids
-    replay.record([q.Signal(a, "trial", "pass", kind.CONFIRMED)], enabled=True)
+    checked = replace(a, evidence=(*a.evidence, ("check", docs["check"])))
+    replay.record([q.Signal(checked, "trial", "pass", kind.CONFIRMED)], enabled=True)
     assert not rank().suggestions[0].tasks  # An unrelated pass has no independent verdict.
     replay.record([q.Signal(b, "next", "again", kind.OFFERED)], enabled=True)
     assert rank().withheld[0].reason == "repeat limit"
