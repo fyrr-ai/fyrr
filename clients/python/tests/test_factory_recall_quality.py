@@ -3,10 +3,13 @@
 import importlib
 import inspect
 import json
+import os
 import runpy
+import time
 import uuid
 from collections.abc import Iterator
 from dataclasses import asdict, replace
+from pathlib import Path
 from types import ModuleType
 from typing import Any
 
@@ -17,24 +20,48 @@ from fyrr_client.models import FetchOutput, FetchRequest, WriteRow
 
 from . import conftest
 from .conftest import ROOT, WRITE_TIMEOUT, Deployment
+from .test_factory_auto_learning import export
+from .test_factory_error_recall import PATH, recall, refs, run
+from .test_factory_learning import learning
+from .test_factory_recovery import JOB, check_event
 
 Factory = tuple[ModuleType, Client, Client, Client, str]
 FACTORY = ROOT / "examples/software-factory"
+READER = ROOT / "target/ci-build/reader/fyrr"
+BINARIES = ["fyrr"]
+if "FYRR_READER_BIN" in os.environ or READER.is_file():
+    BINARIES.append(os.environ.get("FYRR_READER_BIN", str(READER)))
 
 
-@pytest.fixture(scope="module")
-def deployment() -> Iterator[Deployment]:
+@pytest.fixture(scope="module", params=BINARIES, ids=["full", "reader-only"][: len(BINARIES)])
+def deployment(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[Deployment]:
     # Only explicit test writes may change the publication between evidence reads.
     settings = r"""
 sed -i '/^\[writer\]$/a serve.maintenance = false' "$FYRR_CONFIG"
+grep -Fxq 'serve.maintenance = false' "$FYRR_CONFIG" || { fyrr_stop; return 1; }
 """
     guide = (ROOT / "examples/guides/start").read_text().rstrip()
+    assert "fyrr config check" in guide and "fyrr reader serve" in guide
     start = guide.replace("fyrr config check", settings + "fyrr config check")
+    start = start.replace(
+        "fyrr reader serve", 'FYRR_OBJECT_STORE_DIAGNOSTICS="$OBJECTS" "$BIN" reader serve'
+    )
+    objects = tmp_path_factory.mktemp("reader") / "requests"
     with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("BIN", request.param)
+        patch.setenv("OBJECTS", str(objects))
         patch.setattr(
-            conftest, "START", conftest.START.replace("source examples/guides/start", start)
+            conftest,
+            "START",
+            conftest.START.replace(
+                "source examples/guides/start", f"guide() {{\n{start}\n}}\nguide"
+            ),
         )
         yield from inspect.unwrap(conftest.deployment)()
+    methods = {json.loads(line)["method"] for line in objects.read_bytes().splitlines()}
+    assert "GET" in methods and methods <= {"GET", "HEAD", "LIST", "LIST_OFFSET", "LIST_DELIMITER"}
 
 
 @pytest.fixture
@@ -46,9 +73,10 @@ def factory(deployment: Deployment, monkeypatch: pytest.MonkeyPatch) -> Iterator
             deployment.writer_url,
             api_key=deployment.admin_key,
             timeout=WRITE_TIMEOUT,
+            max_retries=0,
         ) as writer,
-        Client(deployment.reader_url, api_key=deployment.read_key) as ann,
-        Client(deployment.reader_url, api_key=deployment.bob_key) as bob,
+        Client(deployment.reader_url, api_key=deployment.read_key, max_retries=0) as ann,
+        Client(deployment.reader_url, api_key=deployment.bob_key, max_retries=0) as bob,
     ):
         yield (
             importlib.import_module("recall_quality"),
@@ -278,7 +306,9 @@ def test_publication_change(factory: Factory, monkeypatch: pytest.MonkeyPatch) -
 
     def interleave(name: str, request: FetchRequest) -> FetchOutput:
         page = fetch(name, request)
-        if change and len(page["documents"]) == 5:
+        if change == "stale":
+            page["metadata"]["stale_version"] = True
+        elif change and len(page["documents"]) == 5:
             writer.write(
                 name, {"upserts": [{"id": "other", "text": change, "readers": ["usr:ann"]}]}
             )
@@ -288,6 +318,9 @@ def test_publication_change(factory: Factory, monkeypatch: pytest.MonkeyPatch) -
     original = replace(advice, evidence=evidence[:-1])
     monkeypatch.setattr(ann, "fetch", interleave)
     with pytest.raises(RuntimeError, match="publication changed"):
+        replay.record(batch, enabled=True)
+    change = "stale"
+    with pytest.raises(RuntimeError, match="incomplete fetch"):
         replay.record(batch, enabled=True)
     change = ""
     assert not replay.rank(context, [original], "later", 20, enabled=True).suggestions[0].tasks
@@ -300,6 +333,175 @@ def test_publication_change(factory: Factory, monkeypatch: pytest.MonkeyPatch) -
         replay.rank(context, [original], "later", 20, enabled=True).withheld[0].reason
         == "counterevidence"
     )
+
+
+def test_live_outcome(factory: Factory, deployment: Deployment, tmp_path: Path) -> None:
+    q, writer, ann, _, namespace = factory
+    auto = importlib.import_module("auto_learning")
+    controls = importlib.import_module("memory_admin")
+    sample = learning.JOBS[0]
+    item = export(auto, sample, "Codex")
+    job = replace(item.job, expires_at=int(time.time()) + 3600)
+    item = replace(item, job=job)
+    check = dict(JOB, task=job.task, run=job.assignment, check_id="batch/8")
+    root = recall.scope_id(job.repo, check["check_id"], "capacity", path=PATH)
+    fix = "Retry at the declared limit of 4."
+    note = json.dumps(
+        dict(revision=job.revision, fix=fix, applies_when="košík 📦", next_check="batch"),
+        ensure_ascii=False,
+    )
+    writer.write(
+        namespace,
+        {
+            "settings": {"write_api": {"open": False}},
+            "upserts": [{"id": root, "text": note, "readers": ["usr:ann"]}],
+        },
+    )
+    page = ann.fetch(namespace, {"source_id": "_api", "root_id": root, "consistency": "strong"})
+    row = page["documents"][0]["records"][0]
+    token = refs.Location(namespace, "_api", root, row["record_id"], row["revision"], 0).encode()
+    batch = refs.Batch(page["metadata"]["publication_id"], (token,), (len(note),))
+    approved = {root: batch}
+    store = tmp_path / "kontroly košíku"
+    store.mkdir(mode=0o700)
+    trigger = recall.Recall(store, "owner", deployment.reader_url, namespace)
+    assert run(store, check, sample.batch, sample.limit) == 1
+    (hint,) = trigger.lookup(
+        check, "capacity", api_key=deployment.read_key, approved=approved, path=PATH
+    )
+    choice = int(hint["fix"].split()[-1].rstrip("."))
+    assert run(store, dict(check, attempt=2, check_id=f"batch/{choice}"), choice, sample.limit) == 0
+
+    def event(attempt: int) -> str:
+        identity = dict(tenant=job.tenant, task=job.task, run=job.assignment)
+        value = check_event.latest(store, principal="owner", attempt=attempt, **identity)
+        assert value
+        return json.dumps(value, ensure_ascii=False)
+
+    # Independently check the selected action against the source, beyond a passing retry.
+    verified = choice == int(sample.source.split()[-1])
+    assert verified
+    proof = f"{job.task} independently_confirmed {root}"
+    rows = {
+        job.task: event(1),
+        job.task + "/retry": event(2),
+        sample.ref: sample.source,
+        "proof": proof,
+    }
+    writer.write(
+        namespace,
+        {"upserts": [{"id": k, "text": v, "readers": ["usr:ann"]} for k, v in rows.items()]},
+    )
+    runner = auto.Runner(
+        tmp_path / "lessons", namespace, {"ann": ann}, job, item.agent, lambda _: item, enabled=True
+    )
+    assert runner.capture()
+    lesson = runner.recall("ann", "symbol:MAX_BATCH")
+    assert lesson.decision == hint["fix"]
+
+    scope = q.Scope(job.tenant, job.repo, frozenset({"usr:ann"}))
+    context = q.Context(scope, "batch", "MAX_BATCH", job.revision, "capacity", "")
+    memory = controls.TaskMemory(
+        writer,
+        "task-memory-" + namespace,
+        "usr:admin",
+        tmp_path / "ledger",
+        lambda j: j == job,
+        lambda j, actor, ref: actor == j.author and ref in {j.repo, root, *rows},
+    )
+    owner, operator = uuid.uuid4().hex, uuid.uuid4().hex
+    credentials = {owner: job.author, operator: "operator"}
+
+    def restart() -> tuple[Any, Any]:
+        admin = controls.Admin(
+            replace(memory), (job.tenant, job.repo), credentials.get, lambda a: a == job.author, {}
+        )
+        replay = q.Replay(scope, ann, namespace, q.Live(admin, owner, replace(runner), approved))
+        admin.stores["feedback"] = controls.Store(replay.feedback)
+        return admin, replay
+
+    admin, replay = restart()
+    admin.setup()
+    save = dict(op="remember", id="fix", text=fix, reason="checked", evidence_refs=[root, *rows])
+    record = admin.run(owner, job, save)
+    page = writer.fetch(
+        memory.namespace, {"source_id": "_api", "root_id": "fix", "consistency": "strong"}
+    )
+    saved = page["documents"][0]["records"][0]["text"]
+    pin = q.Finding(record["id"], record["version"], lesson.fingerprint, token)
+    advice = q.Advice(context, ((root, note), *rows.items()), 1, 10, reviewed=True, finding=pin)
+    args = (context, [advice], "later", 20)
+
+    def rank() -> Any:
+        return replay.rank(*args, enabled=True)
+
+    def hidden() -> None:
+        assert rank() == q.Ranking(q.FEEDBACK)
+        assert replay.rank(*args) == q.Ranking(q.FIXED)
+
+    replay.outcome(hint, advice, "try", changed_action=True, verified_fix=verified)
+    assert not rank().suggestions[0].tasks
+    replay.outcome(None, advice, "miss", changed_action=True, verified_fix=True, enabled=True)
+    assert not rank().suggestions[0].tasks
+    replay.outcome(hint, advice, "pass", changed_action=False, verified_fix=True, enabled=True)
+    assert rank().suggestions[0].tasks == {"offered": 1}
+    changed = choice != sample.batch
+    trigger.outcome(changed_action=changed, verified_fix=verified)
+    assert trigger.counts.hints_changed_action == trigger.counts.verified_fixes == 1
+    for _ in range(2):
+        replay.outcome(
+            hint, advice, "try", changed_action=changed, verified_fix=verified, enabled=True
+        )
+    assert rank().suggestions[0].tasks == {"offered": 1, "independently_confirmed": 1}
+    backup = list(replay._events.values())
+    assert len(backup) == 3
+    approved.clear()
+    hidden()
+    approved[root] = batch
+    item = replace(item, approved=False)
+    hidden()
+    item = replace(item, approved=True)
+    assert admin.control(operator, "pause", "project")["confirmed"]
+    hidden()
+    replay.record([q.Signal(advice, "paused", "vote", q.Kind.HELPFUL)], enabled=True)
+    assert admin.control(operator, "resume", "project")["confirmed"]
+    assert rank().suggestions[0].tasks == {"offered": 1, "independently_confirmed": 1}
+    assert admin.control(operator, "delete", "record", "fix")["confirmed"]
+    hidden()
+    assert admin.audit(operator)["fix"]["stores"]["feedback"]["copies"] == 3
+    stores = admin.audit(operator, retry=True)["fix"]["stores"]
+    assert stores["active"]["copies"] == stores["feedback"]["copies"] == 0
+    assert not replay._events
+
+    # Restore the stale finding and replay its signals against the surviving ledger.
+    writer.write(
+        memory.namespace,
+        {"upserts": [{"id": "fix", "version": 1, "readers": ["usr:admin"], "text": saved}]},
+    )
+    admin, replay = restart()
+    assert admin.memory._fetch("fix") == record
+    replay.record(backup, enabled=True)
+    hidden()
+    assert not replay._events
+    assert q.Replay(scope, ann, namespace).rank(*args) == q.Ranking(q.FIXED)
+    assert admin.audit(operator, retry=True)["fix"]["stores"]["active"]["copies"] == 0
+
+    assert admin.run(owner, job, save | {"id": "other"})["version"] == 1
+    other = replace(advice, finding=replace(pin, id="other"))
+    args = (context, [other], "later", 20)
+    assert not rank().suggestions[0].tasks
+    edit = dict(op="correct", id="other", text=fix, version=1, reason="reviewed again")
+    assert admin.run(owner, job, edit)["version"] == 2
+    hidden()
+    other = replace(other, finding=replace(other.finding, version=2))
+    args = (context, [other], "later", 20)
+    replay.outcome(hint, other, "second", changed_action=True, verified_fix=True, enabled=True)
+    assert rank().suggestions[0].tasks["independently_confirmed"] == 1
+    assert admin.control(operator, "opt_out", "subject", job.author)["confirmed"]
+    hidden()
+    assert admin.control(operator, "resume", "subject", job.author)["confirmed"]
+    admin, replay = restart()
+    hidden()
 
 
 def test_held_out(factory: Factory) -> None:
@@ -319,10 +521,10 @@ def test_held_out(factory: Factory) -> None:
         link = task["link"]
         source = snapshot["sources"].get(link)
         candidates = []
+        signals = []
         if source:
             grants = [readers[name][1] for name in source["readers"]]
             rows: list[WriteRow] = []
-            signals = []
             for index, choice in enumerate(task["choices"]):
                 key = f"{link}/{index}/{choice}"
                 evidence = [(key, f"set batch to {choice} at revision {source['rev']}")]
@@ -336,12 +538,13 @@ def test_held_out(factory: Factory) -> None:
                 if failed:
                     signals.append(q.Signal(item, "prior", key, q.Kind.CONTRADICTED))
             writer.write(namespace, {"settings": {"write_api": {"open": False}}, "upserts": rows})
-            replay.record(signals, enabled=True)
             training_cost += len(signals)
-        for arm, results in arms.items():
-            results.append(
-                replay.rank(query, candidates, "later", 20, enabled=True, ranking_version=arm)
-            )
+        args = (query, candidates, "later", 20)
+        fixed = replay.rank(*args)
+        arms[q.FIXED].append(fixed)
+        replay.record(signals, enabled=True)
+        arms[q.FEEDBACK].append(replay.rank(*args, enabled=True))
+        assert replay.rank(*args, enabled=True, ranking_version=q.FIXED) == fixed
 
     # Only the independent grader sees the hidden workload and review limits.
     keys = json.loads((evaluation / "held_out.json").read_bytes())
