@@ -26,6 +26,8 @@ and two readers with separate mirrors. It needs no Git host or model account.
   a new event even for a force push back to an old commit. Pass `None` for
   an incomplete listing. An empty listing with a revision is an empty tree.
   A confirmed ref deletion has an empty listing and no revision.
+  Omit files without text from both inputs because the writer rejects
+  empty sections.
 - Send `access` events separately, with their own increasing sequence and
   trusted fyrr readers. Use an empty list for unknown or revoked access.
   Set `minimum` to the first tree event safe for the grant. This blocks a new
@@ -44,10 +46,14 @@ references. The adapter checks the caller with a strong read, reads the code
 strongly and rechecks the generation before returning. Treat any error as
 unavailable. Never fall back to a cached answer.
 
-Retry the same event with the same client version and credentials. The journal
-holds the pending request and writer-issued key. The next pass reconciles it
-before computing the remaining changes. If the key expires or local state is
-lost, retire the old directory and rebuild from a verified tree and grants in
+After a `400` or `413` refusal, send a corrected event with a higher sequence
+number. The journal drops the refused request so later events can proceed.
+
+After a lost reply, retry the same event with the same client version and
+credentials. The journal holds the request and its writer-issued key.
+The next pass reconciles it before computing the remaining changes.
+If the key expires or local state is lost, retire the old directory.
+Rebuild from a verified tree and grants in
 a fresh directory. Remove the retired namespace through the writer once
 no process uses it. The replay uses frozen inputs. Integration with the
 source extractor remains unverified.

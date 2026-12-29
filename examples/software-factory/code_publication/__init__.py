@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
-from fyrr_client import Client
+from fyrr_client import Client, FyrrError
 from fyrr_client.models import FetchOutput, SearchOutput, WriteRequest, WriteRow
 
 
@@ -136,7 +136,13 @@ class Source:
             self._save(state)
         if state.pending is None:
             return
-        receipt = writer.write(namespace, state.pending)
+        try:
+            receipt = writer.write(namespace, state.pending)
+        except FyrrError as error:
+            if error.status in (400, 413):
+                state.pending = None
+                self._save(state)
+            raise
         if receipt.get("skipped"):
             raise Unavailable
         if isinstance(state, _Access):

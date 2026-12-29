@@ -11,7 +11,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from fyrr_client import Client
+from fyrr_client import Client, FyrrError
 
 from . import conftest
 from .conftest import ROOT, WRITE_TIMEOUT, Deployment
@@ -33,7 +33,7 @@ def deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Depl
 python3() {
     if [[ $1 == examples/quickstart/toy-embeddings.py ]]; then
         shift
-        command python3 -c '
+        exec python3 -c '
 import runpy, sys, os
 def count(frame, event, arg):
     if event == "call" and frame.f_code.co_name == "do_POST":
@@ -256,3 +256,20 @@ def test_publish(deployment: Deployment, tmp_path: Path) -> None:
         assert snapshot(bob, writer) == recovered
         with pytest.raises(Unavailable):
             source.fetch(bob, mirror, current, "renamed")
+
+        stable, _ = source.status()
+        with pytest.raises(FyrrError) as refused:
+            source.access(writer, 2, ["bob"], minimum=7)
+        assert refused.value.status == 400
+        assert source.status() == (stable, "access")
+        source.access(writer, 3, ["usr:ann"], minimum=7)
+        with pytest.raises(Unavailable):
+            source.fetch(bob, mirror, source.status()[0], "renamed")
+
+        stable, _ = source.status()
+        with pytest.raises(FyrrError) as refused:
+            publish(8, {"large": File("5", ("x" * 16385,))})
+        assert refused.value.status == 413
+        assert source.status() == (stable, "write")
+        publish(9, new)
+        assert snapshot(ann, mirror) == recovered
