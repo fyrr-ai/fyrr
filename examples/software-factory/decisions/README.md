@@ -48,5 +48,6 @@ authoritative documents or checkout state.
    `relation="conflict"`, mark a replacement `"supersedes"`, or call
    `withdraw`. A merge, cherry-pick or frequent mention never promotes a note.
 
-Keep reviews short. Each review and its evidence must each fit one fetch
-page (up to five distinct evidence documents and 64 KiB of text).
+The review and its audience must fit one 16 KiB record as UTF-8 JSON.
+The cited passages must fit one fetch page of up to five distinct
+documents and 64 KiB of text.

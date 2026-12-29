@@ -163,7 +163,7 @@ def test_reviewed_decision(deployment: Deployment, tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="Cite"):
             replace(reviewed, evidence_refs=[])
         with pytest.raises(ValueError, match="Shorten"):
-            publish(replace(reviewed, reason="📦" * 20000))
+            publish(replace(reviewed, reason="📦" * 4100))
         with pytest.raises(ValueError, match="original sources"):
             publish(replace(reviewed, evidence_refs=[task]))
         with pytest.raises(ValueError, match="Narrow the audience"):

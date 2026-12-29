@@ -109,8 +109,8 @@ class Decisions:
         if not audience or not set(audience) <= self.readers.keys():
             raise ValueError("Name each reader")
         entry = json.dumps({"review": asdict(review), "audience": audience}, ensure_ascii=False)
-        if len(entry.encode()) > 65536:
-            raise ValueError("Shorten the review to fit a fetch page")
+        if len(entry.encode()) > 16_384:
+            raise ValueError("Shorten the review to fit the 16 KiB record limit")
         source = self._evidence(self.owner, review)
         if not source:
             raise ValueError("Check the original sources")
