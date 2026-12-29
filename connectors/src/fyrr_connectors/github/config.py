@@ -31,6 +31,11 @@ def valid_branch(value: str) -> bool:
     return bool(value and len(value.encode()) <= 1024 and "\0" not in value)
 
 
+class LanguageOverride(ConfigModel):
+    path: str = setting(description="Exact repository-relative path")
+    language: str = setting(description="Language name", pattern=r"^[a-z][a-z0-9_+-]{0,63}$")
+
+
 @dataclass(frozen=True)
 class SelectedRepository:
     id: int
@@ -42,6 +47,9 @@ class SelectedRepository:
     by_pattern: bool
     default_branch: bool
     history_depth: int
+    code_paths: tuple[str, ...] = ()
+    code_exclude: tuple[str, ...] = ()
+    language_overrides: tuple[LanguageOverride, ...] = ()
 
 
 class RepositoryScope(ConfigModel):
@@ -62,6 +70,16 @@ class RepositoryScope(ConfigModel):
     code: bool = setting(
         description="Opt in to source code text for this repository", default=False
     )
+    code_paths: tuple[str, ...] = setting(
+        description="With code enabled, replace the legacy suffix list with source path globs",
+        default=(),
+    )
+    code_exclude: tuple[str, ...] = setting(
+        description="Exclude matching paths from the selected tree", default=()
+    )
+    language_overrides: tuple[LanguageOverride, ...] = setting(
+        description="Trusted language choices for selected code paths", default=()
+    )
     history_depth: int = setting(
         description="Recent branch commits to index, zero disables history",
         minimum=0,
@@ -74,6 +92,10 @@ class RepositoryScope(ConfigModel):
             raise ConfigError("scope.repositories", "choose one of id, name or pattern")
         if self.name is not None and not valid_name(self.name):
             raise ConfigError("scope.repositories.name", "expected owner/name")
+        if (self.code_exclude or self.language_overrides) and not self.code_paths:
+            raise ConfigError("scope.repositories.code_paths", "required for code rules")
+        if not all(self.code_paths) or not all(self.code_exclude):
+            raise ConfigError("scope.repositories.code_paths", "expected nonempty globs")
         if self.exclude and self.pattern is None:
             raise ConfigError("scope.repositories.exclude", "requires pattern")
         if self.pattern is not None:
