@@ -1,18 +1,21 @@
 """One trusted runner, one reader identity and one task run."""
 
 import json
-from base64 import urlsafe_b64decode, urlsafe_b64encode
+import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from hashlib import sha256
 from time import time
 from typing import Any
 
-import httpx
+from refs.factory_refs import UNAVAILABLE, Location
 
-from fyrr_client import Client, FyrrError
+from fyrr_client import Client
 from fyrr_client.models import Filter, SearchHit
 
+from .integrations import Selection
+
+READ_ERRORS = (*UNAVAILABLE, sqlite3.Error, KeyError, ValueError, TypeError, RuntimeError)
 FIELDS = ["kind", "rev_group", "expires_at", "topic", "stance", "approved"]
 STAGES = {
     "startup",
@@ -49,11 +52,6 @@ def _encode(value: object) -> bytes:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
 
 
-def _reference(namespace: str, hit: SearchHit) -> str:
-    fields = namespace, hit["source_id"], hit["root_id"], hit["record_id"], hit["revision"], 0
-    return "v1." + urlsafe_b64encode(_encode(fields)).rstrip(b"=").decode()
-
-
 @dataclass
 class Run:
     client: Client
@@ -61,6 +59,7 @@ class Run:
     assignment: Callable[[Request], Scope | None]
     live: Callable[[Client, Request, SearchHit], bool | None]
     proactive: bool = True
+    select: Callable[[Selection, Request], None] | None = None
     _seen: dict[str, bytes] = field(default_factory=dict, init=False)
 
     def __post_init__(self) -> None:
@@ -81,15 +80,21 @@ class Run:
             scope = self.assignment(request)
             if not scope or not scope.groups:
                 return b'{"status":"unavailable","items":[]}'
-            gaps = [name for name, ids in scope.sources.items() if ids is None]
+            selection = Selection(self.client, self.namespace, manual)
+            if self.select:
+                try:
+                    self.select(selection, request)
+                except READ_ERRORS:
+                    return b'{"status":"unavailable","items":[],"gaps":["sources"]}'
+            gaps = selection.gaps
+            gaps.extend(name for name, ids in scope.sources.items() if ids is None)
             roots = list(
                 dict.fromkeys(root for ids in scope.sources.values() if ids for root in ids)
             )
+            roots.extend(root for root in selection.pins if root not in roots)
             if evidence_ref is not None:
-                if not evidence_ref.startswith("v1.") or len(evidence_ref) > 65536:
-                    raise ValueError("invalid reference")
                 # Narrow only. Compare the entire canonical reference after the strong read.
-                _, _, selected, _, _, _ = json.loads(urlsafe_b64decode(evidence_ref[3:] + "==="))
+                selected = Location.decode(evidence_ref).root
                 roots = [selected] if selected in roots else []
             if not roots:
                 return self._pack({}, gaps, budget_bytes, manual)
@@ -123,14 +128,27 @@ class Run:
             for root in roots:
                 hit = hits.get(root)
                 if hit is None or hit["content"] is None:
+                    if root in selection.pins:
+                        gaps.append("stale")
                     continue
-                token = _reference(self.namespace, hit)
+                location = Location(
+                    self.namespace, hit["source_id"], root, hit["record_id"], hit["revision"], 0
+                )
+                pin = selection.pins.get(root)
+                if pin is not None and pin != (
+                    location if isinstance(pin, Location) else hit["content"]
+                ):
+                    gaps.append("stale")
+                    continue
+                token = location.encode()
                 if evidence_ref is not None and token != evidence_ref:
                     continue
                 attrs = {name: hit["attributes"][name] for name in FIELDS}
                 if attrs["rev_group"] not in scope.groups:
                     continue
                 if attrs["kind"] == "lesson" and attrs.get("approved") is not True:
+                    if root in selection.pins:
+                        gaps.append("stale")
                     continue
                 try:
                     allowed = self.live(self.client, request, hit)
@@ -150,7 +168,7 @@ class Run:
                     return b'{"status":"stale","items":[]}'
                 gaps.append("stale")
             return self._pack(current, gaps, budget_bytes, manual)
-        except (FyrrError, httpx.HTTPError, OSError, KeyError, ValueError, TypeError, RuntimeError):
+        except READ_ERRORS:
             return b'{"status":"unavailable","items":[]}'
 
     def _pack(
