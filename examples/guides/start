@@ -43,6 +43,16 @@ sed -e "s|file:///home/you/.local/share/fyrr/guides|file://$FYRR_GUIDE_DIR/index
   -e "s|127.0.0.1:8091|127.0.0.1:$writer_port|" \
   examples/guides/fyrr.toml >"$FYRR_GUIDE_DIR/fyrr.toml"
 
+# [reader.http] is the last table in the guide config.
+if [[ ${FYRR_GUIDE_READER_RPM+x} ]]; then
+  if [[ ! $FYRR_GUIDE_READER_RPM =~ ^[1-9][0-9]*$ ]]; then
+    echo "FYRR_GUIDE_READER_RPM must be a positive integer" >&2
+    fyrr_stop
+    return 1
+  fi
+  echo "user_requests_per_minute = $FYRR_GUIDE_READER_RPM" >>"$FYRR_GUIDE_DIR/fyrr.toml"
+fi
+
 secret() { echo "fyrr_key_$(openssl rand -hex 32)"; }
 export FYRR_CONFIG="$FYRR_GUIDE_DIR/fyrr.toml"
 export FYRR_IDENTITY_KEY="$(openssl rand -hex 32)" FYRR_ENCRYPTION_KEY="$(openssl rand -hex 32)"
