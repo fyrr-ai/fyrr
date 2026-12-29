@@ -158,7 +158,7 @@ def serve(base, env, role, address):
             child.terminate()
 
 
-def configure(binary, work, diagnostics=None):
+def configure(binary, work, diagnostics=None, *, accounts=None):
     writer, reader = free_address(), free_address()
     env = dict(
         os.environ,
@@ -194,15 +194,15 @@ public_url = "http://{reader}/mcp"
 user_requests_per_minute = 10000
 group_requests_per_minute = 10000
 """
-    for name in ("writer", *READERS):
+    if accounts is None:
+        accounts = {"writer": ["write"], **{name: ["read", "admin"] for name in READERS}}
+    for name, roles in accounts.items():
         var = "EVAL_" + name.upper()
         env[var] = "fyrr_key_" + secrets.token_hex(32)
         settings += f'[[identity.api_keys]]\nname = "{name}"\nkey = {{ env = "{var}" }}\n'
-        settings += (
-            'roles = ["write"]\n'
-            if name == "writer"
-            else f'roles = ["read", "admin"]\nreaders = ["usr:{name}"]\n'
-        )
+        settings += f"roles = {json.dumps(roles)}\n"
+        if "read" in roles:
+            settings += f'readers = ["usr:{name}"]\n'
     config.write_text(settings)
     base = [str(binary), "--config", str(config)]
     subprocess.run([*base, "writer", "keys"], env=env, check=True, stdout=subprocess.DEVNULL)
@@ -507,6 +507,8 @@ def main():
     if override:
         env["FYRR_READER_BIN"] = str(override)
     subprocess.run([sys.executable, "-m", "code_impact.replay"], cwd=factory, env=env, check=True)
+    client = ["uv", "run", "--locked", "--project", str(ROOT / "clients/python"), "python"]
+    subprocess.run([*client, "-m", "code_memory.replay"], cwd=factory, env=env, check=True)
     report = {"rows": len(rows), "relevance": results, "held_out": vectors}
     print(json.dumps(report, indent=2))
     if vectors["errors"] or vectors["short"] or vectors["zero_overlap"]:

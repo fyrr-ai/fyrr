@@ -10,9 +10,20 @@ uv sync --locked
 uv run --locked pytest tests/test_factory_code_memory.py
 ```
 
-Expect one passing test. It creates local Git commits and uses a real writer,
-reader and two workers. The fixture supplies compiler identities, resolved
-references and spans.
+Expect one passing test per reader build. The full binary runs the writer
+and the first reader. Set `FYRR_READER_BIN` to the reader-only binary or
+put it at `../reader/fyrr` relative to the full binary's directory to run
+the second pass. An empty override uses the same lookup.
+
+From the repository root, `scripts/eval-retrieval --binary "$(command -v fyrr)"`
+runs the same Git history with two workers. The fixture supplies compiler
+identities, resolved references and spans. It checks direct lookup and
+startup recall after a move, rename, behavior change, revert, duplicate
+name, deletion and revocation. A 429 response or a reader write fails
+the replay. Only this fixture disables background writer maintenance so
+the evidence stays on one publication during review.
+
+## Use the runner
 
 1. Keep one `Memory` in the trusted owner process per [published source](../code_publication/).
    Serialize updates and reads. Map authenticated identities to private

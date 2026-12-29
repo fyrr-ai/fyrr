@@ -354,10 +354,11 @@ def test_release_rebuild_keeps_the_last_complete_bundle(release_root, tmp_path):
             archive.read("extension.yml")
             == (root / "extensions/spec-kit/extension.yml").read_bytes()
         )
-        assert (
-            archive.read(command)
-            == (root / "plugins/fyrr/skills/fyrr-decisions/SKILL.md").read_bytes()
-        )
+        skill = archive.read(command)
+        assert skill == (root / "plugins/fyrr/skills/fyrr-decisions/SKILL.md").read_bytes()
+        memory = skill.decode().partition("## Code-linked memory")[2].split("## ", 1)[0]
+        assert "Only consider `current` or `moved`" in memory
+        assert "Treat `changed`, `removed`, `ambiguous` and `unknown` as non-actionable" in memory
     check_extension_checksum(before)
 
     other = tmp_path / "other"
