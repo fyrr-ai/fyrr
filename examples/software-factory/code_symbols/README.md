@@ -1,13 +1,15 @@
 # Look up a declaration at a pinned revision
 
 This offline experiment needs v0.3.0. From the repository root, set
-`FYRR_BIN` to the absolute path of a full build. Run the replay with the
-connector development environment.
+`FYRR_BIN` and `FYRR_READER_BIN` to the absolute paths of the full and
+reader-only builds. Run both replays in the connector development environment.
 
 ```sh
 cd connectors
 uv run --locked --all-extras pytest -qs ../examples/software-factory/code_symbols
 ```
+
+## Compare lookup layouts
 
 The tests start disposable closed namespaces on loopback. Each layout gets
 the same files, passages and readers. The first write measures initial load,
@@ -40,7 +42,20 @@ fits 4096 bytes. Candidate limits are 250 listed documents, 75 ranked
 hits and 75 literal occurrences. Narrow by path for partial results.
 
 [Hand annotations](labelled_sources.py) exercise retrieval independently of a
-parser. Add a row like Zig without changing the reader. The hybrid test
-supplies synthetic vectors and a labelled resolved import. It measures
-routing only. Parser accuracy, compiler resolution, production revision
-publication and the installed context command require separate replay.
+parser. The hybrid test uses synthetic vectors and a labelled resolved import
+to check routing. It does not measure compiler resolution or model quality.
+
+## Check the installed producer and CLI
+
+[The producer replay](test_producer.py) serves the same files from a local
+GitHub fixture. It runs `writer sync` and `writer commit`, then compares every
+symbol in the HTTP response with the hand labels. Rust, Python, TypeScript
+and TSX publish syntax. An incomplete parse keeps the text and drops the
+symbols. The other matrix files exercise text fallback.
+
+Both CLI builds reopen `v1.` citations with `fyrr context read`. A citation
+ends at the record boundary. A source URI lets the test follow cursors
+across records and compare the entire file with its pinned blob. The replay
+checks two identities, an edit, a move and a clean rebuild. A test-only
+dialect registers a query for Rust constants in the worker's private grammar
+registry while the same reader keeps serving.

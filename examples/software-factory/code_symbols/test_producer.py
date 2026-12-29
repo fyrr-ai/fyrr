@@ -1,0 +1,377 @@
+"""Replay hand-labelled blobs through the GitHub worker, HTTP and the installed CLI."""
+
+import json
+import os
+import runpy
+import subprocess
+from contextlib import contextmanager
+from dataclasses import replace
+from pathlib import Path
+
+from labelled_sources import LONG, NAMES, File, corpus, symbol
+from lookup import blob_sha, encode, location
+from test_lookup import ROOT, configure, ev
+
+from fyrr_connectors.github import code_extract
+from fyrr_connectors.github.tree import FileRef
+
+fake = runpy.run_path(str(ROOT / "connectors/tests/github/fake_github.py"))
+
+# Language, path, search term, commented and quoted decoys, enclosing declaration,
+# member, signature and incomplete edit. All line breaks below become CRLF.
+CASES = [
+    (
+        "rust",
+        "nested.rs",
+        "rustprobe",
+        '// fn ghost() {}\nconst MSG: &str = "fn ghost() {}";',
+        "impl Žluť",
+        "impl",
+        "fn rustprobe(&self) {\n" + "    // 🍵 čaj\n" * 600 + "}",
+        "fn rustprobe(&self)",
+        "fn unfinished(",
+    ),
+    (
+        "python",
+        "inner.py",
+        "pyprobe",
+        '# def ghost(): pass\nmsg = "def ghost(): pass"',
+        "def Žluť():",
+        "function",
+        "def pyprobe():\n        return '茶'",
+        "def pyprobe():",
+        "def unfinished(",
+    ),
+    (
+        "typescript",
+        "nested.ts",
+        "tsprobe",
+        '// function ghost() {}\nconst msg = "function ghost() {}";',
+        "class Žluť",
+        "class",
+        "tsprobe(x: number): number { return x }",
+        "tsprobe(x: number): number",
+        "function unfinished(",
+    ),
+    (
+        "tsx",
+        "nested.tsx",
+        "tsxprobe",
+        '// function ghost() {}\nconst msg = "function ghost() {}";',
+        "class Žluť",
+        "class",
+        "tsxprobe() { return <b>茶</b> }",
+        "tsxprobe()",
+        "function unfinished(",
+    ),
+]
+
+
+def fixtures():
+    supported = {row[0] for row in CASES}
+    assert set(code_extract._grammars()) == supported
+    files = {}
+    for file in corpus():
+        lang = file.facts[0]["language"] if file.facts else "unknown"
+        if file.path == "comments.py":
+            lang = "python"
+        if file.coverage == "partial":
+            # The producer drops all captures on a syntax error.
+            file = replace(file, facts=[])
+        if file.path == "App.vue":
+            lang = "vue"
+        if lang in {"scala", "swift", "lua", "zig", "shell"}:
+            lang = "unknown"
+        if lang not in supported:
+            file = replace(file, facts=[], coverage="text_fallback")
+        files[file.path] = lang, file
+    for lang, path, term, decoys, outer, kind, member, sig, broken in CASES:
+        python = lang == "python"
+        prefix = (decoys + "\n").replace("\n", "\r\n").encode()
+        opening = (outer + ("" if python else " {") + "\r\n    ").encode()
+        start = len(prefix) + len(opening)
+        body = member.replace("\n", "\r\n").encode()
+        data = prefix + opening + body + (b"" if python else b"\r\n}")
+        files[path] = (
+            lang,
+            File(
+                path,
+                data,
+                [
+                    symbol(lang, "Žluť", outer, (len(prefix), len(data)), kind=kind),
+                    symbol(
+                        lang,
+                        "Žluť." + term,
+                        sig,
+                        (start, start + len(body)),
+                        kind="function" if python else "method",
+                    ),
+                ],
+            ),
+        )
+        bad = "broken" + Path(path).suffix
+        files[bad] = lang, File(bad, data + b"\r\n" + broken.encode(), [], coverage="partial")
+    files["rules.custom"] = (
+        "rules",
+        File("rules.custom", b"const customprobe: i32 = 3;", [], coverage="text_fallback"),
+    )
+    return files
+
+
+@contextmanager
+def github(work, world, plugin=None):
+    source = f"""
+[[sources]]
+id='github'
+type='github'
+permissions='sync'
+intervals={{permissions='15m',members='15m'}}
+[sources.settings]
+app_id=10
+installation_id=20
+account_id=30
+private_key={{env='FAKE_KEY'}}
+api_endpoint='{world.origin}'
+"""
+    for repo in (1, 2):
+        source += f"""
+[[sources.scope.repositories]]
+id={repo}
+branch='main'
+code=true
+code_paths=['*']
+language_overrides=[{{path='rules.custom',language='rules'}}]
+issues=false
+pull_requests=false
+prose=false
+"""
+    base, env, _, addr = configure(work, ("github.com:7", "github.com:8"), source)
+    env["FAKE_KEY"] = world.key
+
+    def writer(*args):
+        subprocess.run([*base, "writer", *args], env=env, check=True, stdout=subprocess.DEVNULL)
+
+    def sync(plugin=None):
+        if plugin:
+            env["PYTHONPATH"] = str(plugin)
+        writer("sync", "github", "--kind", "permissions", "--kind", "members", "--kind", "content")
+        writer("commit")
+
+    def context(binary, user="ANN", **request):
+        args = [] if "question" in request else ["read"]
+        raw = subprocess.check_output(
+            [binary, "context", *args],
+            env=dict(
+                os.environ,
+                FYRR_READER="http://" + addr,
+                FYRR_NAMESPACE="eval",
+                FYRR_API_KEY=env["EVAL_" + user],
+            ),
+            input=encode(request),
+        )
+        assert len(raw) <= 8192
+        return json.loads(raw)["items" if args else "hits"]
+
+    writer("namespace", "create")
+    sync(plugin)
+    with ev["serve"](base, env, "reader", addr) as server:
+
+        def fetch(path, repo=1, user="ANN"):
+            root = FileRef(repo, "main", path, "", "", None).root
+
+            def page(**request):
+                return ev["post"](
+                    server, env["EVAL_" + user], "fetch", consistency="strong", **request
+                )
+
+            result = page(source_id="github", root_id=root)
+            docs = result["documents"]
+            while cursor := result.get("next_cursor"):
+                result = page(cursor=cursor)
+                [more] = result["documents"]
+                assert more["root_id"] == root
+                docs[0]["records"].extend(more["records"])
+            return docs
+
+        yield fetch, context, sync
+
+
+def check_file(doc, file, revision, language, version):
+    meta = doc["connector_map"]
+    assert (meta["tenant"], meta["repo"], meta["ref"], meta["path"]) == (
+        "github.com:30",
+        1,
+        "main",
+        file.path,
+    )
+    assert (meta["revision"], meta["blob_sha"], meta["language"], meta["extractor_version"]) == (
+        revision,
+        blob_sha(file.data),
+        language,
+        version,
+    )
+    status, reason = "parsed", None
+    if file.coverage == "partial":
+        status, reason = "partial", "incomplete_parse"
+    elif file.coverage == "text_fallback":
+        status, reason = "text_fallback", "unsupported_grammar"
+    assert (meta["extraction_status"], meta.get("reason")) == (status, reason)
+    expected = []
+    for fact in file.facts:
+        [(i, j)] = fact["ranges"]
+        expected.append(
+            dict(
+                qualified_name=fact["qualified_name"],
+                kind=fact["kind"],
+                signature=fact["signature"],
+                enclosing_symbol=fact["enclosing_symbol"] or None,
+                source_span=location(file.data, i, j),
+            )
+        )
+    actual = []
+    data = b""
+    for record, section in zip(doc["records"], meta["sections"], strict=True):
+        text = record["text"].encode()
+        assert section["source_span"] == location(file.data, len(data), len(data) + len(text))
+        data += text
+        if "code_symbol" in section:
+            fact = section["code_symbol"]
+            assert fact["source_span"]["start_byte"] == section["source_span"]["start_byte"]
+            actual.append(fact)
+    assert data == file.data
+    assert actual == expected, file.path
+
+
+def branch(world, files, repo=1):
+    rev = world.branch(repo, {path: f.data for path, (_, f) in files.items()})
+    # The synthetic server normally uses sha1(data). Give it Git blob IDs.
+    for path, (_, file) in files.items():
+        key = blob_sha(file.data)
+        world.commits[rev][path] = key
+        world.blobs[key] = file.data
+    return rev
+
+
+def snapshot(fetch, files, revision, version):
+    docs = {}
+    for path, (lang, file) in files.items():
+        [doc] = fetch(path)
+        check_file(doc, file, revision, lang, version)
+        docs[path] = doc
+    return docs
+
+
+def read(context, binary, **request):
+    data = b""
+    first_cursor = None
+    for _ in range(64):
+        [item] = context(binary, **request)
+        assert item["status"] == "ok"
+        data += item["text"].encode()
+        if not item["truncated"]:
+            return data, first_cursor
+        first_cursor = first_cursor or item["next_cursor"]
+        request = {"cursor": item["next_cursor"]}
+    raise AssertionError("too many pages")
+
+
+def check_cli(context, docs, files, binaries):
+    # A URI crosses section boundaries. A citation stops at the end of one record.
+    for path, doc in docs.items():
+        for binary in binaries:
+            data, _ = read(context, binary, uri=doc["source_uri"])
+            assert data == files[path][1].data, path
+
+    refs = {}
+    queries = {term: [path, "broken" + Path(path).suffix] for _, path, term, *_ in CASES}
+    queries.update({name: ["one.py", "copy.py", "comments.py"] for name in NAMES})
+    assert not context(binaries[0], question="absent")
+    assert not context(binaries[0], question=LONG)
+    for term, paths in queries.items():
+        visible = {docs[p]["root_id"]: p for p in paths}
+        hits = context(binaries[0], question=term)
+        assert sorted(h["root_id"] for h in hits) == sorted(visible)
+        for hit in hits:
+            name = visible[hit["root_id"]]
+            [record] = [r for r in docs[name]["records"] if r["record_id"] == hit["record_id"]]
+            assert term in record["text"]
+            assert record["revision"] == hit["revision"]
+            assert hit["uri"] == docs[name]["source_uri"]
+            ref = hit["evidence_ref"]
+            assert ref.startswith("v1.")
+            if term in NAMES and name != "comments.py":
+                assert record["text"] == f"def {term}(): pass\n"
+            for binary in binaries:
+                body, cursor = read(context, binary, evidence_ref=ref)
+                assert body == record["text"].encode()
+                assert context(binary, "BEN", evidence_ref=ref) == [{"status": "unavailable"}]
+                if name == "nested.rs":
+                    assert cursor
+                refs[name] = ref, cursor
+    return refs
+
+
+def test_producer(tmp_path):
+    files = fixtures()
+    binaries = os.environ["FYRR_BIN"], os.environ["FYRR_READER_BIN"]
+    with fake["FakeServer"](fake["FakeGitHub"]()) as server:
+        world = server.world
+        world.repo(2)
+        world.collaborator(1, 7)
+        world.collaborator(2, 8)
+        branch(world, {"denied.py": files.pop("denied.py")}, 2)
+        revision = branch(world, files)
+        with github(tmp_path / "live", world) as (fetch, context, sync):
+            docs = snapshot(fetch, files, revision, code_extract.version())
+            assert not fetch("denied.py", 2)
+            [private] = fetch("denied.py", 2, "BEN")
+            [hit] = context(binaries[0], "BEN", question=NAMES[0])
+            assert hit["root_id"] == private["root_id"]
+            for binary in binaries:
+                assert context(binary, evidence_ref=hit["evidence_ref"]) == [
+                    {"status": "unavailable"}
+                ]
+                [item] = context(binary, "BEN", evidence_ref=hit["evidence_ref"])
+                assert item["text"] == f"def {NAMES[0]}(): pass\n"
+            refs = check_cli(context, docs, files, binaries)
+
+            lang, file = files["inner.py"]
+            file = replace(file, data=file.data.replace("茶".encode(), "酒".encode()))
+            files[file.path] = lang, file
+            edited = branch(world, files)
+            sync()
+            [doc] = fetch(file.path)
+            check_file(doc, file, edited, lang, code_extract.version())
+            for binary in binaries:
+                assert context(binary, evidence_ref=refs["inner.py"][0]) == [{"status": "changed"}]
+                assert context(binary, cursor=refs["nested.rs"][1]) == [{"status": "stale_cursor"}]
+
+            lang, file = files.pop("copy.py")
+            files["nový soubor.py"] = lang, replace(file, path="nový soubor.py")
+            revision = branch(world, files)
+            # Install a new dialect for the worker alone. The HTTP reader stays up.
+            plugin = tmp_path / "plugin"
+            plugin.mkdir()
+            (plugin / "sitecustomize.py").write_text("""
+from fyrr_connectors.github import code_extract
+from tree_sitter import Query
+
+registry = code_extract._grammars()
+rust, _ = registry["rust"]
+registry["rules"] = rust, Query(rust, "(const_item) @constant")
+code_extract.EXTRACTOR_VERSION = "test-rules"
+""")
+            sync(plugin)
+            assert not fetch("copy.py")
+            lang, file = files["rules.custom"]
+            fact = symbol(
+                lang, "customprobe", file.data.decode(), (0, len(file.data)), kind="constant"
+            )
+            files[file.path] = lang, replace(file, facts=[fact], coverage="ok")
+            after = snapshot(fetch, files, revision, "test-rules")
+            [hit] = context(binaries[0], question="customprobe")
+            assert hit["root_id"] == after[file.path]["root_id"]
+            for binary in binaries:
+                assert read(context, binary, evidence_ref=hit["evidence_ref"])[0] == file.data
+        with github(tmp_path / "clean", world, plugin) as (fetch, *_):
+            assert snapshot(fetch, files, revision, "test-rules") == after
