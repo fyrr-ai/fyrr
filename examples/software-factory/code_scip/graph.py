@@ -2,10 +2,9 @@
 
 import json
 from collections import deque
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 
-from .syntax import Syntax, syntax
 from .wire import LIMIT, Occurrence, Span, decode, require
 
 Project = tuple[str, str]  # repository and branch
@@ -20,6 +19,17 @@ class Stamp:
 
 
 @dataclass
+class Syntax:
+    definitions: dict[Span, str]
+    calls: dict[Span, bool]  # callee token -> direct syntax
+    tagged_definitions: set[Span] = field(default_factory=set)
+    tagged_calls: set[Span] | None = None
+    functions: set[Span] = field(default_factory=set)  # stable function name tokens
+    # Callee token -> absolute import token or relative module path.
+    imported_calls: dict[Span, Span | str] = field(default_factory=dict)
+
+
+@dataclass
 class Index:
     stamp: Stamp
     pins: dict[Project, Stamp]
@@ -30,6 +40,8 @@ class Index:
 
 def load(stamp, sources, parse, *, pins=None, artifact=None):
     """Use a trusted parser on the same bytes as the approved build manifest."""
+    from .syntax import syntax
+
     require(stamp.revision and stamp.config and stamp.dependencies and len(pins or {}) <= 32)
     require(len(sources) <= 256 and sum(map(len, sources.values())) <= LIMIT)
     producer, documents = None, {}
@@ -158,6 +170,7 @@ class View:
                             self.definitions[project, path, o.span] = o
 
         for (project, path), (tree, occurrences) in visible.items():
+            source = self.coverage[project, path]
             calls = tree.calls.copy()
             by_span = {o.span: o.symbol for o in occurrences} if tree.imported_calls else {}
             projects = (project, *indexes[project].pins)
@@ -171,7 +184,12 @@ class View:
                 target = candidates[0] if len(candidates) == 1 else None
                 if target not in self.definitions or o.symbol.startswith("local "):
                     continue
-                if indexes[target[0]].producer[0] != indexes[project].producer[0]:
+                target_coverage = self.coverage[target[:2]]
+                if source.producer and target_coverage.producer:
+                    if source.producer[0] != target_coverage.producer[0]:
+                        continue
+                elif source.language != target_coverage.language:
+                    # Hand-built indexes can omit the producer.
                     continue
                 kind = "reference"
                 if o.span in calls:
@@ -191,11 +209,10 @@ class View:
                     kind = "confirmed_call"
                     del calls[o.span]
                 self.edges.append(Edge(caller, use, target, kind))
-            key = project, path
-            if self.coverage[key].compiler == "matched":
+            if source.compiler == "matched":
                 total = len(tree.calls)
-                self.coverage[key] = replace(
-                    self.coverage[key], semantic_coverage=(total - len(calls), total)
+                self.coverage[project, path] = replace(
+                    source, semantic_coverage=(total - len(calls), total)
                 )
             for span in sorted(calls):
                 self.edges.append(

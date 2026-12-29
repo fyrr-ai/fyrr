@@ -166,6 +166,7 @@ def test_syntax():
     sources = {p.name: p.read_bytes() for p in MATRIX.iterdir() if p.suffix in GRAMMARS}
     sources.update({f.path: f.data for f in symbols()})
     sources["alias.py"] = b"def retry(): pass\ntype retry = int\nretry()\n"
+    sources["generic.py"] = b"def retry(): pass\ntype retry[T] = list[T]\nretry()\n"
     index = load(A, sources, parse)
     graph = view(index)
     supported = {"rust", "python", "typescript", "javascript", "jsx", "tsx"}
@@ -183,7 +184,8 @@ def test_syntax():
         coverage = graph.coverage[APP, path]
         assert coverage.syntax_coverage == (tagged, len(names))
         assert coverage.semantic_coverage is None
-    assert list(index.syntax["alias.py"].calls.values()) == [False]
+    for path in ("alias.py", "generic.py"):
+        assert list(index.syntax[path].calls.values()) == [False]
     tree = index.syntax["calls.rs"]
     assert sorted(tree.definitions.values()) == ["function", "function", "method", "method"]
     assert tree.tagged_definitions == set(tree.definitions)
@@ -268,6 +270,15 @@ def test_matrix():
         load(A, changed, parse, artifact=manifest("matrix/py", changed))
     heads[WEB] = replace(A, config="changed")
     assert not query(CONTRACT).walk(binding, references=True)
+
+    # The same relative paths in a pinned project cannot satisfy local imports.
+    path = "api/m.py"
+    api = indexes[API]
+    caller = replace(
+        api, pins={API: A}, syntax={path: api.syntax[path]}, documents={path: api.documents[path]}
+    )
+    split = View({APP: caller, API: api}, {APP: A, API: A}, lambda p, path: True)
+    assert split.coverage[APP, path].semantic_coverage == (0, 3)
 
 
 def test_untrusted_input():

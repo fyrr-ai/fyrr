@@ -1,7 +1,6 @@
 """Compare the pinned grammars' default tags with a walk of the same tree."""
 
 from collections import Counter
-from dataclasses import dataclass
 from pathlib import Path
 
 import tree_sitter_python as python
@@ -9,6 +8,7 @@ import tree_sitter_rust as rust
 import tree_sitter_typescript as ts
 from tree_sitter import Language, Parser, Query, QueryCursor
 
+from .graph import Syntax as Syntax
 from .wire import Span
 
 _RUST = Language(rust.language())
@@ -35,7 +35,7 @@ _PY_BINDINGS = """
 (import_from_statement) @from
 (wildcard_import) @wildcard
 (case_clause (case_pattern) @bind)
-(type_alias_statement left: (type (identifier) @bind))
+(type_alias_statement left: (type [(identifier) @bind (generic_type . (identifier) @bind)]))
 (assignment left: (_) @bind)
 (augmented_assignment left: (_) @bind)
 (named_expression name: (_) @bind)
@@ -124,17 +124,6 @@ def _bindings(root, path):
 def parse(path, data):
     grammar = GRAMMARS.get(Path(path).suffix)
     return Parser(grammar).parse(data).root_node if grammar else None
-
-
-@dataclass
-class Syntax:
-    definitions: dict[Span, str]
-    calls: dict[Span, bool]  # callee token -> direct syntax
-    tagged_definitions: set[Span]
-    tagged_calls: set[Span] | None
-    functions: set[Span]  # stable function name tokens
-    # Callee token -> absolute import token or relative module path.
-    imported_calls: dict[Span, Span | str]
 
 
 def syntax(path, root):
