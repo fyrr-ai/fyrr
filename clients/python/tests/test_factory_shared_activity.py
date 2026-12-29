@@ -235,6 +235,21 @@ def test_shared_activity(
                 assert runner.publish(1, now, **status)
                 active = hint()
                 assert active["status"] == "active" and active["last_verified_check"] == "unknown"
+
+                # Let event 2 commit just before event 3 enters its save transaction.
+                with monkeypatch.context() as patch:
+
+                    def interleave(self: Any, *args: Any, **kwargs: Any) -> Any:
+                        patch.undo()
+                        assert runner.publish(2, now, **cleared)
+                        return self._save(*args, **kwargs)
+
+                    patch.setattr(activity.Activity, "_save", interleave)
+                    accepted = runner.publish(3, now, **status)
+                retry = runner.publish(3, now, **status)
+                latest = hint()
+                assert (accepted, retry, latest["pending_answer"]) == (True, False, True)
+                assert latest["version"] == 3
             finally:
                 worker.terminate()
                 worker.wait(timeout=10)

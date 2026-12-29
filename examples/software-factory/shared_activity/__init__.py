@@ -13,6 +13,8 @@ from task_memory import Job, TaskMemory, _valid
 
 from fyrr_client import FyrrError
 
+_STATUS_FIELDS = ("role", "paths", "symbol_refs", "blocking_question", "next_known_step")
+
 
 def _safe(value: str) -> bool:
     return (
@@ -48,10 +50,15 @@ class Activity:
         except Exception:
             return False
 
-    def _read(self, actor: str) -> dict[str, Any] | None:
-        if self.enabled is not True:
+    def _read(self, actor: str, db: sqlite3.Connection | None = None) -> dict[str, Any] | None:
+        request = {"op": "recall", "id": self.job.assignment}
+        if self.enabled is not True or not _valid(request):
             return None
-        record = self.memory.run(self.job, actor, {"op": "recall", "id": self.job.assignment})
+        record = (
+            self.memory.run(self.job, actor, request)
+            if db is None
+            else self.memory._run(db, self.job, actor, request, None)
+        )
         if "error" in record:
             return None
         data: dict[str, Any] = json.loads(record["text"])
@@ -67,7 +74,12 @@ class Activity:
         )
 
     def _save(
-        self, previous: dict[str, Any] | None, data: dict[str, Any], event_seq: int, event_ts: int
+        self,
+        actor: str,
+        data: dict[str, Any],
+        event_seq: int,
+        event_ts: int,
+        version: int | None = None,
     ) -> bool:
         if not (
             check_event._positive(event_seq)
@@ -75,22 +87,9 @@ class Activity:
             and event_ts <= self.memory.clock() < self.job.expires_at
         ):
             return False
-        request: dict[str, Any] = {"id": self.job.assignment, "reason": "activity"}
-        if previous:
-            if event_seq <= previous["event_seq"] or event_ts < previous["event_ts"]:
-                return False
-            request.update(op="correct", version=previous["version"])
-        else:
-            request.update(op="remember", evidence_refs=[self.job.task])
-        request["text"] = json.dumps(
-            dict(data, event_seq=event_seq, event_ts=event_ts), ensure_ascii=False
-        )
-        if not _valid(request):
-            return False
-        duplicate = previous is not None and all(previous.get(k) == v for k, v in data.items())
         key = self.job.assignment
         try:
-            # Use TaskMemory's transaction so a delayed correction cannot race a duplicate.
+            # Compare against the same snapshot used for the write and sequence update.
             with closing(sqlite3.connect(self.memory.database)) as db, db:
                 db.execute("BEGIN IMMEDIATE")
                 db.execute(
@@ -99,8 +98,38 @@ class Activity:
                 seen = db.execute("SELECT seq FROM activity_seq WHERE id=?", (key,)).fetchone()
                 if seen and event_seq <= seen[0]:
                     return False
+                previous = self._read(actor, db)
+                if version is not None:
+                    if not previous or previous["version"] != version:
+                        return False
+                    source = data["answer"]["source"]
+                    if not (
+                        previous["blocking_question"]
+                        and self._allowed(actor, [source])
+                        and self._allowed(self.job.author, [source])
+                    ):
+                        return False
+                    data.update((k, previous[k]) for k in _STATUS_FIELDS)
+                elif previous and previous["blocking_question"] == data["blocking_question"]:
+                    data["answer"] = previous.get("answer")
+
+                request: dict[str, Any] = {"id": key, "reason": "activity"}
+                if previous:
+                    if event_seq <= previous["event_seq"] or event_ts < previous["event_ts"]:
+                        return False
+                    request.update(op="correct", version=previous["version"])
+                else:
+                    request.update(op="remember", evidence_refs=[self.job.task])
+                duplicate = previous is not None and all(
+                    previous.get(k) == v for k, v in data.items()
+                )
                 if not duplicate:
-                    result = self.memory._run(db, self.job, self.job.author, request)
+                    request["text"] = json.dumps(
+                        dict(data, event_seq=event_seq, event_ts=event_ts), ensure_ascii=False
+                    )
+                    if not _valid(request):
+                        return False
+                    result = self.memory._run(db, self.job, self.job.author, request, None)
                     if "error" in result:
                         return False
                 db.execute("INSERT OR REPLACE INTO activity_seq VALUES (?, ?)", (key, event_seq))
@@ -133,7 +162,6 @@ class Activity:
             and self._allowed(job.author, [*paths, *symbol_refs])
         ):
             return False
-        previous = self._read(job.author)
         data = dict(
             role=role,
             paths=sorted(set(paths)),
@@ -141,32 +169,21 @@ class Activity:
             blocking_question=blocking_question,
             next_known_step=next_known_step,
         )
-        if previous and previous["blocking_question"] == blocking_question:
-            data["answer"] = previous.get("answer")
-        return self._save(previous, data, event_seq, event_ts)
+        return self._save(job.author, data, event_seq, event_ts)
 
     def answer(
         self, actor: str, source: str, text: str, *, version: int, event_seq: int, event_ts: int
     ) -> bool:
         """Bind an authenticated human reply or correction to the exact snapshot seen."""
-        previous = self._read(actor)
-        if not (
-            previous
-            and previous["blocking_question"]
-            and type(version) is int
-            and previous["version"] == version
-            and _safe(text)
-            and _safe(source)
-            and self._allowed(actor, [source])
-            and self._allowed(self.job.author, [source])
+        if (
+            self.enabled is not True
+            or type(version) is not int
+            or not _safe(text)
+            or not _safe(source)
         ):
             return False
-        data = {
-            k: previous[k]
-            for k in ("role", "paths", "symbol_refs", "blocking_question", "next_known_step")
-        }
-        data["answer"] = dict(author=actor, text=text, source=source)
-        return self._save(previous, data, event_seq, event_ts)
+        data = {"answer": dict(author=actor, text=text, source=source)}
+        return self._save(actor, data, event_seq, event_ts, version)
 
     def _check(self, actor: str) -> dict[str, Any] | str:
         job = self.job
