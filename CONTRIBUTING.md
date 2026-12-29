@@ -483,9 +483,11 @@ those rows select that row, and the harness they share
 that more than one module uses lives) selects every row that runs cases from them.
 A change to `.github/workflows/ci.yml`, `.github/actions/setup-forge/action.yml`
 or `scripts/ci-shards.json` selects every row the map names.
-One `build` job compiles the test executables for
-every leg of `rows`, which runs them prebuilt (`FYRR_CI_PREBUILT=1`). The quick
-job leaves the quick cases of each row a leg runs whole to that leg
+One `build` job supplies the prebuilt test executables to `quick-client`, four
+Rust shards and every leg of `rows` (`FYRR_CI_PREBUILT=1`). Main always builds
+them. PRs and merge groups can reuse the archive for identical build inputs.
+Add any new compile-time files outside `crates/` to `scripts/ci-rows-build`.
+The quick shards leave the quick cases of each row a leg runs whole to that leg
 (`scripts/ci --skip-step=NAME`): the required `full-tier rows for changed
 paths` passes only when the leg passed. A path the map does not name selects nothing, and a
 PR that selects no row starts no `rows` job. A newer revision of the PR cancels it with the other
