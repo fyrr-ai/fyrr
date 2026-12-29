@@ -25,6 +25,9 @@
 
 ## Restore
 
+For task memory, [close worker access](#restore-task-memory-needs-v030)
+before restoring a publication or copying a backup back.
+
 ```sh
 fyrr writer restore PUBLICATION_ID
 ```
@@ -257,6 +260,8 @@ your copies take, make one and look at `bytes` and `seconds` in its output.
 
 ### Copy a backup back
 
+For task memory, [prepare the runner](#restore-task-memory-needs-v030) first.
+
 1. Write `restored.toml`: your production file with a new `uri` in `[storage]`. To use the old
    one again, first [empty the original storage](#use-the-original-storage-again).
 2. Copy with the backup as the source:
@@ -325,6 +330,21 @@ A copy needs a storage without a namespace of this name. So you delete the damag
 
 5. Follow the steps above, with `prod.toml` in place of `restored.toml`. The deletion keeps the
    published API keys, so leave out step 4.
+
+### Restore task memory (needs v0.3.0)
+
+Keep workers disconnected and stop writes. Follow the
+[runner drill](../examples/software-factory/memory_proofs/README.md#restore-while-workers-are-disconnected)
+with the current private SQLite journal kept independently of the backup.
+Stop if it is missing or rolled back. Before switching storage, use
+`begin_restore` to record the latest confirmed active findings, including
+corrections. Keep unknown versions closed until verified or retired.
+
+Replay missing corrections and run `purge_restored` to repeat deletes and
+verify the remaining count and contents. On failure keep workers disconnected,
+even after restart. Recheck assignments and grants before reopening. A successful
+purge verifies active records only. [Old files and copies](operations.md#what-a-delete-leaves-and-until-when)
+have no guaranteed erasure time.
 
 ### When a copy fails
 

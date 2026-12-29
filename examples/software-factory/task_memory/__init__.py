@@ -30,6 +30,9 @@ class Job:
     readers: tuple[str, ...] = ()
 
 
+Confirm = Callable[[Job, str, tuple[str, ...]], bool]
+
+
 def _string(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip()) and "\0" not in value
 
@@ -135,19 +138,26 @@ class TaskMemory:
             ):
                 db.execute("UPDATE retired SET deleted=1 WHERE id=?", (key,))
 
-    def run(self, job: Job, actor: str, request: dict[str, Any]) -> dict[str, Any]:
+    def run(
+        self, job: Job, actor: str, request: dict[str, Any], *, confirm: Confirm | None = None
+    ) -> dict[str, Any]:
         """Only the runner supplies job, actor and the initial stable ID."""
         try:
             if not _valid(request):
                 return {"error": "invalid_request"}
             with closing(sqlite3.connect(self.database)) as db, db:
                 db.execute("BEGIN IMMEDIATE")
-                return self._run(db, job, actor, request)
+                return self._run(db, job, actor, request, confirm)
         except (FyrrError, httpx.HTTPError, sqlite3.Error, ValueError, KeyError, TypeError):
             return {"error": "unavailable"}
 
     def _run(
-        self, db: sqlite3.Connection, job: Job, actor: str, request: dict[str, Any]
+        self,
+        db: sqlite3.Connection,
+        job: Job,
+        actor: str,
+        request: dict[str, Any],
+        confirm: Confirm | None,
     ) -> dict[str, Any]:
         key, op = request["id"], request["op"]
         denied = {"error": "withheld"}
@@ -176,6 +186,9 @@ class TaskMemory:
             if active is False:
                 retire()
                 return False
+            return before_deadline() and active is True
+
+        def before_deadline() -> bool:
             try:
                 now = self.clock()
             except Exception:
@@ -183,7 +196,7 @@ class TaskMemory:
             if now >= deadline:
                 retire()
                 return False
-            return active is True and now < deadline
+            return now < deadline
 
         pending = None
         if record is None:
@@ -232,6 +245,16 @@ class TaskMemory:
                 granted = False
             return live() and granted
 
+        def disclose() -> dict[str, Any]:
+            if confirm is not None:
+                try:
+                    granted = confirm(job, actor, (job.repo, *record["evidence_refs"]))
+                except Exception:
+                    granted = False
+                if not before_deadline() or granted is not True:
+                    return denied
+            return record
+
         if not allowed():
             return denied
         version = record["version"]
@@ -242,7 +265,7 @@ class TaskMemory:
                 if version == 1 and all(
                     record[k] == request[k] for k in ("text", "reason", "evidence_refs")
                 ):
-                    return record
+                    return disclose()
                 return {"error": "stale_edit"}
             record.update(
                 text=request["text"],
@@ -283,4 +306,4 @@ class TaskMemory:
             db.execute("DELETE FROM pending WHERE id=?", (key,))
             if not allowed():
                 return denied
-        return record
+        return disclose()
