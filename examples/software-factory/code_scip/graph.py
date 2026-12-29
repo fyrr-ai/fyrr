@@ -38,15 +38,20 @@ def load(stamp, sources, parse, *, pins=None, artifact=None):
         require(built == stamp)
         producer, documents = decode(data, sources, digests, digest)
     trees = {path: syntax(path, parse(path, data)) for path, data in sources.items()}
-    # scip-python omits symbol kinds. An exact definition token from the
-    # matching syntax tree distinguishes a function from a value or method.
+    # scip-python omits kinds. For both dynamic languages the definition
+    # itself must also have a stable name, even for calls from another file.
     for path, (language, occurrences) in documents.items():
         require(trees[path] is not None)
-        if language == "python":
+        if language in ("python", "javascript", "javascriptreact"):
             documents[path] = (
                 language,
                 [
-                    replace(o, function=o.definition and o.span in trees[path].functions)
+                    replace(
+                        o,
+                        function=o.definition
+                        and (language == "python" or o.function)
+                        and o.span in trees[path].functions,
+                    )
                     for o in occurrences
                 ],
             )
@@ -60,7 +65,7 @@ class Coverage:
     compiler: str
     producer: tuple[str, str] | None
     language: str | None
-    syntax_coverage: tuple[int, int] | None
+    syntax_coverage: tuple[int | None, int] | None
     semantic_coverage: tuple[int, int] | None
 
     @property
@@ -136,13 +141,14 @@ class View:
                     occurrences = []
                 same = head.revision == index.stamp.revision
                 status = "stale" if not fresh else "matched" if language else "missing"
+                tagged = len(tree.tagged_calls) if tree and tree.tagged_calls is not None else None
                 self.coverage[project, path] = Coverage(
                     index.stamp.revision,
                     same,
                     status,
                     index.producer,
                     language,
-                    (len(tree.tagged_calls), len(tree.calls)) if same and tree else None,
+                    (tagged, len(tree.calls)) if same and tree else None,
                     None,
                 )
                 if same and tree:
@@ -185,25 +191,28 @@ class View:
                 )
 
         if contract is not None:
-            client, handler, route, method, digest, data = contract
+            client, handler, schema_path, route, method, digest, data = contract
+            if not allowed(client[0], schema_path):
+                return
             require(len(data) <= LIMIT and sha256(data).hexdigest() == digest)
+            require(isinstance(route, str) and isinstance(method, str))
             try:
                 operation = json.loads(data)["paths"][route][method]
-                endpoints = []
-                for (project, stamp), extension in (
-                    (client, "x-scip-client"),
-                    (handler, "x-scip-handler"),
-                ):
-                    symbol = operation[extension]
-                    require(isinstance(symbol, str) and not symbol.startswith("local "))
-                    site = targets.get((project, symbol))
-                    if heads.get(project) != stamp or site not in self.definitions:
-                        return
-                    if not self.definitions[site].function:
-                        return
-                    endpoints.append(site)
-            except (KeyError, TypeError, RecursionError) as error:
+                symbols = operation["x-scip-client"], operation["x-scip-handler"]
+            except (KeyError, IndexError, TypeError, RecursionError) as error:
                 raise ValueError("invalid service contract") from error
+            for symbol in symbols:
+                require(
+                    isinstance(symbol, str) and symbol.strip() and not symbol.startswith("local ")
+                )
+            endpoints = []
+            for (project, stamp), symbol in zip((client, handler), symbols, strict=True):
+                site = targets.get((project, symbol))
+                if heads.get(project) != stamp or site not in self.definitions:
+                    return
+                if not self.definitions[site].function:
+                    return
+                endpoints.append(site)
             origin, destination = endpoints
             self.edges.append(Edge(origin, origin, destination, "service_contract"))
 

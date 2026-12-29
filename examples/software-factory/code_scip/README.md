@@ -16,8 +16,8 @@ uv run --locked pytest -q tests/test_factory_code_scip.py
 ```
 
 The replay checks the bytes each identity can fetch at one publication.
-It repeats the traversal after revoking access to the middle repository
-and the Python handler.
+It revokes access to the schema first, then to the middle repository
+and the Python files, repeating the traversal after each change.
 
 The tests use real SCIP protobufs. The Rust fixtures come from rust-analyzer
 1.100.1 with the adjacent project manifests. For `b.scip` only the import in
@@ -39,18 +39,25 @@ TypeScript and TSX grammars on their shared syntax. Other languages in the
   a byte span and an unknown target (`None`). `syntax_coverage` reports
   (calls also found by default tags, calls found by walking the tree).
   Rust tags find two of the four calls in [calls.rs](fixtures/matrix/calls.rs).
+  The pinned TypeScript wheel lacks the inherited JavaScript call query.
+  For TS, TSX, JS and JSX the pair is `(None, walked calls)`.
 - **Compiler evidence** costs an isolated build plus hashing and decoding.
   Supply `load` with immutable sources and a trusted manifest binding the build
   stamp, source SHA-256 digests and artifact SHA-256 to the approved bytes.
   Include the full dependency closure in the stamp and pin cross-project builds.
   A direct call needs a unique SCIP function definition and matching syntax.
   Taking a function value is a reference. Methods and indirect calls stay uncertain.
+  Python, JS and JSX also check for repeated bindings in the caller and target
+  files. This conservative check can miss a valid call when nested scopes reuse
+  a name. Decorated Python functions stay uncertain. Use LF or CRLF for SCIP
+  sources. JS and TS line separators U+2028 and U+2029 are unsupported.
   `semantic_coverage` reports (confirmed calls, walked calls). Missing or
   stale evidence gives `None`. No compiler or service runs during import.
   Invalid input raises `ValueError`. Omit the artifact for syntax alone.
 - **Service contracts** use an approved [OpenAPI operation](fixtures/matrix/openapi.json).
-  Pass `View` the two project and stamp pairs, route, method, approved digest
-  and schema bytes as in [the test](test_graph.py). The operation names exact
+  Pass `View` the two project and stamp pairs, schema path in the client project,
+  route, method, approved digest and schema bytes as in [the test](test_graph.py).
+  The reader must have access to the schema. The operation names exact
   SCIP identities in `x-scip-client` and `x-scip-handler`. Both definitions must
   be unique, readable and current. Use `references=True` to follow this link.
   It proves a binding and says nothing about runtime dispatch.

@@ -1,5 +1,6 @@
 """Compare the pinned grammars' default tags with a walk of the same tree."""
 
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -23,6 +24,74 @@ _TAGS = {
 }
 
 
+# These providers can report a write as a reference to the original function.
+# Count bindings across the file, conservatively including nested scopes.
+_PY_BINDINGS = """
+(function_definition name: (identifier) @bind)
+(class_definition name: (identifier) @bind)
+(aliased_import alias: (identifier) @bind)
+(import_statement name: (dotted_name . (identifier) @bind))
+(import_from_statement name: (dotted_name . (identifier) @bind))
+(assignment left: (_) @bind)
+(augmented_assignment left: (_) @bind)
+(named_expression name: (_) @bind)
+(for_statement left: (_) @bind)
+(for_in_clause left: (_) @bind)
+(as_pattern alias: (_) @bind)
+[(global_statement) (nonlocal_statement) (delete_statement)
+ (parameters) (lambda_parameters)] @bind
+"""
+_JS_BINDINGS = """
+(function_declaration name: (_) @bind)
+(generator_function_declaration name: (_) @bind)
+(function_expression name: (_) @bind)
+(class_declaration name: (_) @bind)
+(variable_declarator name: (_) @bind)
+(import_specifier alias: (_) @bind)
+(import_specifier !alias name: (_) @bind)
+(import_clause (identifier) @bind)
+(namespace_import (identifier) @bind)
+(assignment_expression left: (_) @bind)
+(augmented_assignment_expression left: (_) @bind)
+(update_expression argument: (_) @bind)
+(for_in_statement left: (_) @bind)
+(catch_clause parameter: (_) @bind)
+(required_parameter pattern: (_) @bind)
+(arrow_function parameter: (_) @bind)
+"""
+_BINDINGS = {
+    ".py": Query(_PYTHON, _PY_BINDINGS),
+    ".js": Query(_TS, _JS_BINDINGS),
+    ".jsx": Query(_TSX, _JS_BINDINGS),
+}
+
+
+def _rebound(root, suffix):
+    if suffix not in _BINDINGS:
+        return set()
+    pending = QueryCursor(_BINDINGS[suffix]).captures(root).get("bind", [])
+    counts: Counter[bytes] = Counter()
+    while pending:
+        node = pending.pop()
+        if node.type in ("identifier", "type_identifier", "shorthand_property_identifier_pattern"):
+            text = node.text
+            if text is not None:
+                counts[text] += 1
+        elif node.type in ("default_parameter", "typed_default_parameter"):
+            pending.extend(node.children_by_field_name("name"))
+        elif node.type in ("assignment_pattern", "object_assignment_pattern"):
+            pending.extend(node.children_by_field_name("left"))
+        elif node.type not in (
+            "type",
+            "attribute",
+            "member_expression",
+            "subscript",
+            "subscript_expression",
+        ):
+            pending.extend(node.named_children)
+    return {name for name, count in counts.items() if count > 1}
+
+
 def parse(path, data):
     grammar = GRAMMARS.get(Path(path).suffix)
     return Parser(grammar).parse(data).root_node if grammar else None
@@ -33,14 +102,16 @@ class Syntax:
     definitions: dict[Span, str]
     calls: dict[Span, bool]  # callee token -> direct syntax
     tagged_definitions: set[Span]
-    tagged_calls: set[Span]
-    functions: set[Span]  # name tokens of top-level Python functions
+    tagged_calls: set[Span] | None
+    functions: set[Span]  # stable function name tokens
 
 
 def syntax(path, root):
     if root is None:
         return None
-    tags = QueryCursor(_TAGS[GRAMMARS[Path(path).suffix]]).captures(root)
+    suffix = Path(path).suffix
+    tags = QueryCursor(_TAGS[GRAMMARS[suffix]]).captures(root)
+    rebound = _rebound(root, suffix)
     tagged_definitions = {
         node.byte_range
         for kind in ("definition.function", "definition.method")
@@ -69,7 +140,12 @@ def syntax(path, root):
             )
             definitions[node.byte_range] = "method" if method else "function"
             name = node.child_by_field_name("name")
-            if name and parent.type == "module" and not root.has_error:
+            if (
+                name
+                and name.text not in rebound
+                and not root.has_error
+                and (suffix != ".py" or parent.type == "module")
+            ):
                 functions.add(name.byte_range)
         if node.type not in ("call", "call_expression"):
             continue
@@ -78,7 +154,12 @@ def syntax(path, root):
             target = target.child_by_field_name("function")
         if target and target.type == "scoped_identifier":
             target = target.child_by_field_name("name")
-        direct = target and target.type == "identifier" and not root.has_error
+        direct = (
+            target
+            and target.type == "identifier"
+            and target.text not in rebound
+            and not root.has_error
+        )
         if target and target.type in ("field_expression", "member_expression", "attribute"):
             target = (
                 target.child_by_field_name("field")
@@ -89,4 +170,11 @@ def syntax(path, root):
             calls[target.byte_range] = direct
             if node.byte_range in expressions:
                 tagged.add(target.byte_range)
-    return Syntax(definitions, calls, tagged_definitions, tagged, functions)
+    # The locked TypeScript wheel omits the inherited JavaScript call query.
+    return Syntax(
+        definitions,
+        calls,
+        tagged_definitions,
+        tagged if suffix in (".rs", ".py") else None,
+        functions,
+    )

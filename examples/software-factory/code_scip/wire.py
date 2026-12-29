@@ -55,6 +55,8 @@ class _Fields:
 
 def _positions(source, encoding):
     require(encoding in (1, 2, 3))
+    # Build tools can treat these as line breaks. Only map LF and CRLF.
+    require(source.count(b"\r") == source.count(b"\r\n"))
     # Map code units to UTF-8 bytes. Interior bytes and surrogate halves
     # are not boundaries. Two compact arrays bound memory even for ASCII.
     offsets = array("i", [0])
@@ -133,6 +135,8 @@ def decode(data, sources, digests, artifact_digest):
                     ".jsx": ("scip-typescript", "javascriptreact"),
                 }.get(PurePosixPath(path).suffix)
             )
+        if producer[0] == "scip-typescript":
+            require(b"\xe2\x80\xa8" not in source and b"\xe2\x80\xa9" not in source)
         span = _positions(source, encoding)
         functions = {s.one(1) for s in doc.messages(3) if s.one(5, 0) == 17}
         occurrences = []

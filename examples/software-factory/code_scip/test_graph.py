@@ -144,7 +144,7 @@ MATRIX = FIX / "matrix"
 WEB, API = ("client", "main"), ("api", "release")
 SCHEMA = (MATRIX / "openapi.json").read_bytes()
 SHA = "21144481a361ce9f4ad649fa9262dabac12ae8c771ae44acba4c19a6a2be970e"
-CONTRACT = ((WEB, A), (API, A), "/orders/retry", "post", SHA, SCHEMA)
+CONTRACT = ((WEB, A), (API, A), "openapi.json", "/orders/retry", "post", SHA, SCHEMA)
 
 
 def matrix():
@@ -175,7 +175,7 @@ def test_syntax():
     for path, tagged, names in [
         ("calls.rs", 2, ["retry", "retry", "retry", "f"]),
         ("service.py", 3, ["retry", "run", "f"]),
-        ("app.ts", 0, ["rerun", "rerun", "retry", "retry", "f"]),
+        ("app.ts", None, ["rerun", "rerun", "retry", "retry", "f"]),
     ]:
         tree = index.syntax[path]
         assert [sources[path][slice(*s)].decode() for s in sorted(tree.calls)] == names
@@ -206,6 +206,7 @@ def test_matrix():
     assert graph.coverage[API, "service.py"].semantic_coverage == (1, 3)
     assert any(e.use[1] == "public.ts" and e.target == binding for e in graph.edges)
     for path in ("worker.js", "form.tsx", "panel.jsx"):
+        assert graph.coverage[WEB, path].syntax_coverage == (None, 2)
         assert graph.coverage[WEB, path].semantic_coverage == (1, 2)
         assert any(
             e.use[1] == path and e.target == binding and e.kind == "confirmed_call"
@@ -220,6 +221,9 @@ def test_matrix():
     for project, path, names in [
         (WEB, "app.ts", [b"retry", b"retry", b"f"]),
         (API, "service.py", [b"run", b"f"]),
+        (WEB, "rebound.js", [b"retry"]),
+        (WEB, "caller.ts", [b"again"]),
+        (API, "rebound.py", [b"over", b"decorated", b"twice", b"wrapped", b"retry"]),
     ]:
         data = (MATRIX / path).read_bytes()
         assert [
@@ -227,12 +231,18 @@ def test_matrix():
             for e in graph.edges
             if e.use[:2] == (project, path) and e.target is None
         ] == names
-    _, _, route, method, _, _ = CONTRACT
+    _, _, _, route, method, _, _ = CONTRACT
     assert f'fetch("{route}", {{ method: "{method.upper()}"' in (MATRIX / binding[1]).read_text()
     linked = query(CONTRACT)
     assert not linked.walk(binding)
     (edge,) = [e for e in linked.walk(binding, references=True) if e.kind == "service_contract"]
     assert edge.target == handler
+    assert vars(query(CONTRACT, (WEB, "openapi.json"))) == vars(graph)
+    schema = json.loads(SCHEMA)
+    schema["paths"][route][method]["x-scip-handler"] = None
+    bad = json.dumps(schema).encode()
+    with pytest.raises(ValueError):
+        query((*CONTRACT[:-2], digest(bad), bad), (WEB, "generated.ts"))
     assert edge in linked.walk(handler, references=True, incoming=True)
     with pytest.raises(ValueError):
         query((*CONTRACT[:-1], SCHEMA + b" "))
@@ -265,6 +275,15 @@ def test_untrusted_input():
 
 
 def test_offsets():
+    for source in (b'HELP = """one\rtwo"""', b"end\r"):
+        with pytest.raises(ValueError):
+            _positions(source, 1)
+    path = "src/client.ts"
+    data = (FIX.parents[3] / "clients/typescript" / path).read_bytes()
+    for separator in ("\u2028", "\u2029"):
+        sources = {path: data + separator.encode()}
+        with pytest.raises(ValueError):
+            load(A, sources, parse, artifact=manifest("client", sources))
     text = "Příliš 🧪"
     source = f"//\r\n{text}rerun()".encode()
     for encoding, codec, width in [(1, "utf8", 1), (2, "utf-16-le", 2), (3, "utf-32-le", 4)]:

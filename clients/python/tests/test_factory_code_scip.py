@@ -15,7 +15,9 @@ from .conftest import ROOT, WRITE_TIMEOUT, Deployment
 def test_scip(deployment: Deployment, monkeypatch: pytest.MonkeyPatch) -> None:
     # Use the pinned optional grammars without adding them to the HTTP client.
     monkeypatch.syspath_prepend(ROOT / "examples/software-factory")
-    (packages,) = (ROOT / "connectors/.venv/lib").glob("python*/site-packages")
+    packages = next((ROOT / "connectors/.venv/lib").glob("python*/site-packages"), None)
+    if packages is None:
+        pytest.fail("Missing connectors/.venv. Run: cd connectors && uv sync --locked --all-extras")
     monkeypatch.syspath_prepend(packages)
     scip = import_module("code_scip.test_graph")
     namespace = "scip-" + uuid4().hex
@@ -25,7 +27,8 @@ def test_scip(deployment: Deployment, monkeypatch: pytest.MonkeyPatch) -> None:
         for p in folder.iterdir()
         if p.suffix in scip.GRAMMARS
     }
-    private = {"bridge.rs", "service.py"}
+    files["openapi.json"] = scip.SCHEMA
+    private = {"bridge.rs", *(path for path in files if path.endswith(".py"))}
     with (
         Client(
             deployment.reader_url,
@@ -84,6 +87,8 @@ def test_scip(deployment: Deployment, monkeypatch: pytest.MonkeyPatch) -> None:
         assert graph.coverage[scip.WEB, "app.ts"].semantic_coverage == (2, 5)
         assert graph.coverage[scip.API, "service.py"].semantic_coverage == (1, 3)
         assert any(e.kind == "service_contract" for e in graph.edges)
+        writer.write(namespace, {"patches": [{"id": "openapi.json", "readers": []}]})
+        assert query(ann).edges == [e for e in graph.edges if e.kind != "service_contract"]
         hidden = query(bob)
         assert not hidden.walk(start, depth=2, references=True)
         assert not hidden.walk(end, depth=2, incoming=True, references=True)
