@@ -1,0 +1,223 @@
+"""Two authenticated workers exchange a finding through a private runner."""
+
+import importlib
+import inspect
+import json
+import sqlite3
+from contextlib import closing
+from dataclasses import replace
+from io import StringIO
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import pytest
+
+from fyrr_client import Client
+
+from . import conftest
+from .conftest import ROOT, WRITE_TIMEOUT, Deployment
+
+# Give the runner its own guide deployment and per-key request budget.
+deployment = pytest.fixture(inspect.unwrap(conftest.deployment))
+
+
+def test_factory_handoff(
+    deployment: Deployment, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(ROOT / "examples/software-factory"))
+    memory = importlib.import_module("task_memory")
+    handoff = importlib.import_module("handoff")
+    namespace = "task-memory-" + uuid4().hex[:12]
+    sources = "sources-" + uuid4().hex[:12]
+    store = tmp_path / "job store"
+    store.mkdir(mode=0o700)
+    database = store / "jobs.sqlite"
+    job = memory.Job("team", "repo", "fix", "abc", "retry", "a1", "bob", 200, ("ann",))
+    live = job
+    reviewer = "ann"
+    passed = False
+    now = 100
+    wakes: list[str] = []
+    received: list[dict[str, Any]] = []
+    mode = "deferred"
+    note = {"text": "Čaj 📦", "reason": "timeout", "evidence_refs": ["src/košík.py"]}
+    denied = {"error": "withheld"}
+    invalid = {"error": "invalid_request"}
+    stale = {"error": "stale_edit"}
+    with (
+        Client(
+            deployment.reader_url,
+            deployment.writer_url,
+            api_key=deployment.admin_key,
+            timeout=WRITE_TIMEOUT,
+            max_retries=0,
+        ) as admin,
+        Client(deployment.reader_url, api_key=deployment.read_key, max_retries=0) as ann,
+        Client(deployment.reader_url, api_key=deployment.bob_key, max_retries=0) as bob,
+    ):
+        admin.write(
+            sources,
+            {
+                "settings": {"write_api": {"open": False}},
+                "upserts": [
+                    {"id": "src/košík.py", "text": "retry", "readers": ["usr:ann", "usr:bob"]}
+                ],
+            },
+        )
+
+        def can_read(context: object, actor: str, ref: str) -> bool:
+            reader = {"ann": ann, "bob": bob}[actor]
+            return ref == "repo" or bool(
+                reader.fetch(
+                    sources, {"source_id": "_api", "root_id": ref, "consistency": "strong"}
+                )["documents"]
+            )
+
+        def restart() -> Any:
+            return memory.TaskMemory(
+                admin,
+                namespace,
+                "usr:admin",
+                database,
+                lambda context: context == replace(live, readers=context.readers),
+                can_read,
+                lambda: now,
+            )
+
+        def wake(key: str) -> None:
+            wakes.append(key)
+            if mode == "direct":
+                received.append(run("ann", key, "recall"))
+                raise TimeoutError("lost ack")
+            if mode == "failed":
+                raise OSError("private routing details")
+
+        def run(
+            actor: str, key: str, *argv: str, body: object = None, context: Any = job
+        ) -> dict[str, Any]:
+            runner = handoff.Handoff(
+                restart(), reviewer, lambda *_: passed, {"ann": wake}.__getitem__
+            )
+            result: dict[str, Any] = runner.run(
+                context, actor, key, list(argv), StringIO(json.dumps(body, ensure_ascii=False))
+            )
+            return result
+
+        store.chmod(0o750)
+        with pytest.raises(PermissionError):
+            run("bob", uuid4().hex, "remember", body=note)
+        store.chmod(0o700)
+        restart().setup()
+        private = uuid4().hex
+        assert run("bob", private, "send", "eve", body=note) == denied
+        for bad in (
+            {"tenant": "foreign"},
+            {"expires_at": 201},
+            {"readers": ["eve"]},
+            {"text": ""},
+            {"text": "č" * 20000},
+        ):
+            assert run("bob", uuid4().hex, "remember", body=note | bad) == invalid
+        assert run("bob", private, "remember", body=note) == {
+            "id": private,
+            "version": 1,
+            "status": "saved",
+        }
+        assert run("bob", private, "recall")["text"] == note["text"]
+        assert run("ann", private, "recall") == denied
+        assert run("bob", private, "send", "ann", body=note) == denied
+        assert not wakes
+
+        key = uuid4().hex
+        mode = "direct"
+        delivery = {"id": key, "version": 1, "status": "received"}
+        for _ in range(2):
+            assert run("bob", key, "send", "ann", body=note) == delivery
+        assert wakes == [key]
+        assert received == [delivery | {"text": "Čaj 📦", "reason": "timeout"}]
+        assert run("ann", key, "recall") == received[0]
+        assert not ann.fetch(
+            namespace, {"source_id": "_api", "root_id": key, "consistency": "strong"}
+        )["documents"]
+        for other in (
+            replace(job, tenant="elsewhere"),
+            replace(job, revision="def"),
+            replace(job, branch="main"),
+            replace(job, assignment="a2"),
+        ):
+            assert run("ann", key, "recall", context=other) == denied
+        for ref in (key, private, uuid4().hex):
+            for op in ("inspect", "recall"):
+                assert run("eve", ref, op) == denied
+        assert run("ann", key, "withdraw", "1") == denied
+
+        mode = "deferred"
+        edit = {"text": "oprava", "reason": "retested"}
+        pending = {"id": key, "version": 2, "status": "pending"}
+        assert run("bob", key, "replace", "1", body=edit) == pending
+        assert wakes == [key, key]
+        assert run("bob", key, "replace", "1", body=edit) == stale
+        assert run("bob", key, "withdraw", "1") == stale
+        assert run("bob", key, "inspect") == pending | edit
+        assert run("ann", wakes[-1], "recall") == pending | edit | {"status": "received"}
+        withdrawn = pending | {"status": "withdrawn"}
+        for _ in range(2):
+            assert run("bob", key, "withdraw", "2") == withdrawn
+        assert run("ann", key, "recall") == denied
+        assert run("bob", key, "inspect") == withdrawn
+        assert run("eve", key, "inspect") == denied
+
+        for address in (("reviewer",), ("ann", "--conclusion")):
+            key = uuid4().hex
+            passed = False
+            assert run("bob", key, "send", *address, body=note)["status"] == "pending"
+            assert run("bob", key, "send", "ann", body=note) == denied
+            assert run("ann", key, "recall") == denied
+            passed = True
+            assert run("ann", key, "recall")["text"] == note["text"]
+
+        key = uuid4().hex
+        assert run("bob", key, "send", "reviewer", body=note)["status"] == "pending"
+        count = len(wakes)
+        assert run("bob", key, "send", "reviewer", body=note)["status"] == "pending"
+        assert len(wakes) == count
+        reviewer = "eve"
+        assert run("ann", key, "recall") == denied
+        assert run("eve", key, "recall", context=replace(job, readers=("eve",))) == denied
+        live = replace(job, assignment="a2", readers=("eve",))
+        assert run("eve", key, "recall", context=live) == denied
+        assert run("ann", key, "recall") == denied
+        failed = {"id": key, "version": 1, "status": "unavailable"}
+        assert run("bob", key, "inspect") == failed
+
+        for drift in (replace(job, branch="main"), replace(job, revision="def")):
+            live = job
+            key = uuid4().hex
+            assert run("bob", key, "send", "ann", body=note)["status"] == "pending"
+            live = drift
+            assert run("ann", key, "recall") == denied
+            assert run("bob", key, "inspect") == failed | {"id": key}
+
+        live = job
+        key = uuid4().hex
+        mode = "failed"
+        assert run("bob", key, "send", "ann", body=note) == failed | {"id": key}
+        mode = "deferred"
+        assert run("bob", key, "send", "ann", body=note)["status"] == "pending"
+        admin.write(sources, {"patches": [{"id": "src/košík.py", "readers": ["usr:bob"]}]})
+        assert run("ann", key, "recall") == denied
+        unavailable = failed | {"id": key}
+        assert run("bob", key, "inspect") == unavailable | {"text": "Čaj 📦", "reason": "timeout"}
+        count = len(wakes)
+        assert run("bob", key, "send", "ann", body=note) == unavailable
+        assert len(wakes) == count
+        admin.write(
+            sources, {"patches": [{"id": "src/košík.py", "readers": ["usr:bob", "usr:ann"]}]}
+        )
+        assert run("bob", key, "send", "ann", body=note)["status"] == "pending"
+        now = 200
+        assert run("ann", key, "recall") == denied
+        assert run("bob", key, "inspect") == unavailable
+        with closing(sqlite3.connect(database)) as db:
+            assert db.execute("SELECT count(*) FROM handoffs").fetchone() == (8,)
