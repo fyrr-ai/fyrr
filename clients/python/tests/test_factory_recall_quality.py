@@ -1,6 +1,7 @@
 """Replay synthetic earlier outcomes and grade later assignments with a real reader."""
 
 import importlib
+import inspect
 import json
 import runpy
 import uuid
@@ -14,10 +15,26 @@ import pytest
 from fyrr_client import Client
 from fyrr_client.models import FetchOutput, FetchRequest, WriteRow
 
+from . import conftest
 from .conftest import ROOT, WRITE_TIMEOUT, Deployment
 
 Factory = tuple[ModuleType, Client, Client, Client, str]
 FACTORY = ROOT / "examples/software-factory"
+
+
+@pytest.fixture(scope="module")
+def deployment() -> Iterator[Deployment]:
+    # Only explicit test writes may change the publication between evidence reads.
+    settings = r"""
+sed -i '/^\[writer\]$/a serve.maintenance = false' "$FYRR_CONFIG"
+"""
+    guide = (ROOT / "examples/guides/start").read_text().rstrip()
+    start = guide.replace("fyrr config check", settings + "fyrr config check")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            conftest, "START", conftest.START.replace("source examples/guides/start", start)
+        )
+        yield from inspect.unwrap(conftest.deployment)()
 
 
 @pytest.fixture
@@ -67,7 +84,7 @@ def test_signals_and_revalidation(factory: Factory) -> None:
     def advice(*keys: str) -> Any:
         return q.Advice(context, tuple((k, docs[k]) for k in keys), 1, 10, reviewed=True)
 
-    # Keep both candidates in one fetch. Maintenance can publish between pages.
+    # Keep both candidates in one fetch.
     a = replace(advice("a", "source"), created_at=1, source_authority=2)
     b = advice("b", "source", "proof", "conflict")
     candidates = [b, a]
