@@ -1,6 +1,6 @@
 {
   "name": "fyrr",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Look up earlier decisions with sources and dates. A session reminder asks Claude Code to search fyrr first. Add the fyrr MCP server separately.",
   "author": {
     "name": "fyrr",

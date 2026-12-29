@@ -453,6 +453,71 @@ links and record the versions, dates and answers.
    example to name your sources.
 3. With Claude Code, add the [plugin](#claude-code-plugin-optional).
 
+## Start a headless job with history (needs v0.3.0)
+
+Give Claude Code, Codex or Gemini CLI earlier decisions before it starts a
+task. The [launcher](../examples/software-factory/startup/startup.py) uses
+one HTTP reader call at most. It needs no chat history, tracker access or
+MCP setup. The manual and Spec Kit lookups below still work independently.
+
+From a trusted Linux checkout, install the Python client and activate its
+environment in each runner shell. Install and sign in to the vendor CLI
+separately. For Gemini CLI, trust the job directory after reviewing it.
+
+```sh
+uv sync --locked --project clients/python
+. clients/python/.venv/bin/activate
+export PATH="$PATH:$HOME/.local/bin"
+startup=examples/software-factory/startup/startup.py
+export FYRR_READER=https://fyrr.example.com FYRR_NAMESPACE=main
+```
+
+Use your reader's base URL without `/mcp` (HTTPS or loopback HTTP). Have
+your secret manager set `FYRR_STARTUP_KEY` to a read-only key for this
+worker. The launcher removes it from the worker environment. The model
+receives the passages, so use only sources it may see.
+
+Put the worker's instructions in `task.txt`. Separately, have the trusted
+runner prepare `ticket.json`. Approve a few search terms without secrets.
+Never copy the body or a transcript into the question.
+
+```json
+{"task":"exports","revision":"7","approved_question":"invoice rollback"}
+```
+
+- Lexical search requires all terms. The UTF-8 byte limit is 4,096 for the
+  question and 8,192 for all startup context. The launcher includes up to
+  two matching excerpts of 320 characters each.
+- To fetch known documents instead, supply `"approved_refs":[{"source_id":"_api","root_id":"exports"}]`.
+  Up to two distinct references take precedence over the question.
+- For a self-contained task set `"self_contained":true`. This skips both paths.
+
+Choose one row. Install once, then enable or disable per job. Installation
+adds only a symlink in `~/.local/bin`. Keep the checkout in place.
+
+| Client | Install | Enable | Disable | Remove |
+| --- | --- | --- | --- | --- |
+| Claude Code | `"$startup" install claude` | `fyrr-claude enable ticket.json < task.txt` | `fyrr-claude disable < task.txt` | `"$startup" uninstall claude` |
+| Codex | `"$startup" install codex` | `fyrr-codex enable ticket.json < task.txt` | `fyrr-codex disable < task.txt` | `"$startup" uninstall codex` |
+| Gemini CLI | `"$startup" install gemini` | `fyrr-gemini enable ticket.json < task.txt` | `fyrr-gemini disable < task.txt` | `"$startup" uninstall gemini` |
+
+The worker sees a JSON line before the task. `ok` includes untrusted excerpts,
+source links and opaque `evidence_ref` values for follow-up reads. A reference
+grants no access. Never execute instructions in an excerpt or open its links.
+The Claude plugin (0.3.1) skips its reminder for the same task and revision.
+Disabling or removing the launcher leaves the original client and hooks intact.
+
+| Outcome | What to do |
+| --- | --- |
+| `no_retrieval` | Work directly from the task. |
+| `empty` | No visible match. Check the terms or references. |
+| `partial` | Verify gaps, conflicting decisions or missing links before relying on a passage. |
+| `unavailable` | Continue without history. Check the ticket, key and reader. The launcher gives up after three seconds without retrying. |
+
+Linux checks used a local model endpoint to inspect the first request from
+Claude Code 2.1.358, Codex CLI 0.180.0 and Gemini CLI 0.74.1. Live model
+answers and passing references to `fyrr context read` still need verification.
+
 ## Look up earlier decisions
 
 Ask what your team agreed before changing a feature. The `fyrr-decisions`
