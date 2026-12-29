@@ -28,7 +28,8 @@ source checks and Job. Keep personal notes separate. Import `Admin` and
   `"project"` for all findings. On source deletion pass `"source", ref` to
   retire every dependent finding and block new uses. For a project or
   subject, `pause` blocks use until `resume`. `opt_out` persists across resume.
-  Neither promises erasure.
+  Neither promises erasure. Still run the author's closing `inspect` on
+  expiry or job closure so blocked findings retire too.
 
 Register each name in `STORES` with `Store(check, deadline, external)`.
 Index every derivative by all contributing IDs. Before reuse, recall each
@@ -37,8 +38,10 @@ asked, then counts remaining copies or returns None on uncertainty. Use Unix
 deadlines or None. Publications and backups are checked read-only.
 
 Run `audit(token, retry=True)` after withdrawal, deletion and **before serving
-a restore**. Repeat without retry to verify. Each ID lists the confirmed
-request, stores and outstanding work. Only an observed zero means `purged`.
+a restore**. Each ID lists the confirmed request, stores and outstanding work.
+Only a verified zero means `purged`. The active store needs a confirmed
+writer delete and an empty read. An empty filtered read alone, even after
+a skipped delete, leaves it `unknown`.
 A timeout or missing adapter stays `unknown`, other errors stay `failed`.
 Retry both. A backup can remain `retained` after active purge and even past
 its deadline. Keep tombstones and verify expiry with the retention owner.

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any
 
+import httpx
 from task_memory import Job, TaskMemory, _valid
 
 STORES = (
@@ -95,6 +96,8 @@ class Admin:
                     "SELECT 1 FROM targets JOIN blocks USING(tag) WHERE id=?", (key,)
                 ).fetchone()
             ):
+                if request["op"] == "inspect":
+                    self.memory.run(job, actor, request)  # Retire on closure without disclosure.
                 return DENIED.copy()
             record = self.memory.run(job, actor, request)
             if "error" in record or op == "withdraw":
@@ -144,6 +147,7 @@ class Admin:
             return DENIED.copy()
         tag = _tag(kind, value)
         with closing(sqlite3.connect(self.memory.database)) as db, db:
+            db.execute("PRAGMA secure_delete=ON")
             db.execute("BEGIN IMMEDIATE")
             if action == "resume":
                 db.execute("DELETE FROM blocks WHERE tag=? AND action='pause'", (tag,))
@@ -191,7 +195,7 @@ class Admin:
                         outcome = (
                             "unknown" if copies is None else "retained" if copies else "purged"
                         )
-                    except TimeoutError:
+                    except (TimeoutError, httpx.TimeoutException):
                         outcome = "unknown"
                     except Exception:
                         outcome = "failed"
@@ -210,12 +214,13 @@ class Admin:
                 )
         return report
 
-    def _active(self, key: str, retry: bool) -> int:
-        if self.memory._fetch(key) is None:
-            return 0
+    def _active(self, key: str, retry: bool) -> int | None:
         if retry:
-            with closing(sqlite3.connect(self.memory.database)) as db, db:
-                db.execute("UPDATE retired SET deleted=0 WHERE id=?", (key,))
-            self.memory.cleanup(key)
-            return int(self.memory._fetch(key) is not None)
-        return 1
+            with closing(sqlite3.connect(self.memory.database)) as db:
+                with db:
+                    db.execute("UPDATE retired SET deleted=0, copies_removed=0 WHERE id=?", (key,))
+                self.memory.cleanup(key)
+                if db.execute("SELECT 1 FROM retired WHERE id=? AND deleted=1", (key,)).fetchone():
+                    return 0
+        # A filtered read can prove presence but never absence.
+        return 1 if self.memory._fetch(key) is not None else None

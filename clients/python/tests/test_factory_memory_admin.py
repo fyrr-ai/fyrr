@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import httpx
 import pytest
 
 from fyrr_client import Client
@@ -74,6 +75,8 @@ def test_memory_admin(
 
     def check(name: str, key: str, purge: bool) -> int:
         if offline and name == "caches":
+            if key == "f2":
+                raise httpx.ReadTimeout(private)
             raise TimeoutError(private)
         if offline and name == "feedback":
             raise ValueError(private)
@@ -182,6 +185,7 @@ def test_memory_admin(
             shell.stdin.flush()
             assert shell.stdout.readline().strip() == "copied"
 
+            assert private.encode() in database.read_bytes()
             writer.write(sources, {"deletes": ["log"]})
             assert admin.run(owner, job, inspect) == withheld
             assert admin.control(operator, "delete", "source", "log")["confirmed"]
@@ -190,12 +194,15 @@ def test_memory_admin(
                 admin.run(owner, job, {"op": "withdraw", "version": 1, "id": "f2"})["status"]
                 == "withdrawn"
             )
+            assert private.encode() not in database.read_bytes()
             assert admin.audit(operator)["f1"]["stores"]["active"]["copies"] == 1
             report = admin.audit(operator, retry=True)
             assert private not in str(report)
             assert report["f1"]["requested"] == "delete" and report["f2"]["requested"] == "withdraw"
             stores = report["f1"]["stores"]
             assert stores["caches"]["outcome"] == stores["caches"]["processor"] == "unknown"
+            timed_out = report["f2"]["stores"]["caches"]
+            assert timed_out["outcome"] == "unknown" and timed_out["copies"] is None
             assert stores["feedback"]["outcome"] == "failed"
             assert set(report["f1"]["outstanding"]) == {
                 "caches",
@@ -206,7 +213,9 @@ def test_memory_admin(
             assert admin.audit(denied, retry=True) == withheld
             offline = False
             result = restart(client).audit(operator, retry=True)["f1"]
-            assert result["outstanding"] == ["publications", "backups"]
+            # The guide writer has no version retention and skips the repeated delete.
+            assert result["stores"]["active"]["outcome"] == "unknown"
+            assert result["outstanding"] == ["publications", "backups", "active"]
             assert result["stores"]["backups"] == dict(
                 outcome="retained", copies=1, deadline=300, reason="retention", processor="local"
             )
@@ -235,9 +244,16 @@ def test_memory_admin(
             assert admin.run(owner, job, inspect | {"id": "f2"}) == withheld
             assert admin.run(owner, job, single) == withheld
             assert admin.audit(operator)["f2"]["stores"]["active"]["outcome"] == "retained"
-            assert (
-                admin.audit(operator, retry=True)["f2"]["stores"]["active"]["outcome"] == "purged"
-            )
+            restored: FetchRequest = {**lookup, "root_id": "f2"}
+            client.write(namespace, {"patches": [{"id": "f2", "readers": ["usr:ann"]}]})
+            with Client(guide.reader_url, api_key=guide.read_key) as reader:
+                assert reader.fetch(namespace, restored)["documents"]
+                assert not client.fetch(namespace, restored)["documents"]
+                active = admin.audit(operator)["f2"]["stores"]["active"]
+                assert active["outcome"] == "unknown" and active["copies"] is None
+                retried = admin.audit(operator, retry=True)["f2"]["stores"]["active"]
+                assert retried["outcome"] == "purged"
+                assert not reader.fetch(namespace, restored)["documents"]
             for key, kind, value in (
                 ("x", "record", "x"),
                 ("y", "subject", "ann"),
@@ -247,6 +263,12 @@ def test_memory_admin(
                 assert admin.control(operator, "delete", "subject", "bob") == withheld
                 assert admin.control(operator, "delete", kind, value)["confirmed"]
                 assert admin.run(owner, job, inspect | {"id": key}) == withheld
+            expiring: FetchRequest = {**lookup, "root_id": "expiring"}
+            assert admin.run(owner, job, single | {"id": "expiring"})["version"] == 1
             admin.control(operator, "opt_out", "subject", "ann")
             admin.control(operator, "resume", "subject", "ann")
             assert admin.run(owner, job, single | {"id": "new"}) == withheld
+            admin.memory.clock = lambda: job.expires_at
+            assert admin.run(owner, job, inspect | {"id": "expiring"}) == withheld
+            assert "expiring" in admin.audit(operator)
+            assert not client.fetch(namespace, expiring)["documents"]
