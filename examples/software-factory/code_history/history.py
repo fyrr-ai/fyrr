@@ -39,6 +39,8 @@ def _event(
     status = doc["status"]
     date = doc["created_at"]
     if kind == "github-commit":
+        # The writer splits the single commit section without removing separators.
+        text = "".join(r["text"] for r in doc["records"])
         commit, short, text = text.split("\n", 2)
         if short != commit[:12] or path not in text.splitlines():
             return None
@@ -49,7 +51,7 @@ def _event(
         branch, commit = _field(info["branch"]), _field(info["commit_sha"])
         date = doc["updated_at"]
     elif kind in ("github-pr", "github-issue"):
-        mention = re.compile(r"(?<![\w./-])" + re.escape(path) + r"(?![\w./-])")
+        mention = re.compile(r"(?<![\w./-])" + re.escape(path) + r"(?![\w/-]|\.\w)")
         matches = [r for r in doc["records"] if mention.search(r["text"])]
         if not matches:
             return None
@@ -77,10 +79,15 @@ def _event(
         applicability = "default"
     elif branch in releases:
         applicability = "release"
-    duplicate = None
+    duplicate = False
+    start = 0
     if phrase.strip() and kind in ("github-pr", "review", "github-issue"):
-        duplicate = re.search(re.escape(phrase), text, re.IGNORECASE)
-    start = max(0, duplicate.start() - 128) if duplicate else 0
+        proposal = re.compile(re.escape(phrase), re.IGNORECASE)
+        if match := proposal.search(text):
+            duplicate = True
+            start = max(0, match.start() - 128)
+        elif kind != "review":
+            duplicate = any(proposal.search(r["text"]) for r in doc["records"] if r is not record)
     result: Event = dict(
         source_id=doc["source_id"],
         source_type=kind,
@@ -95,7 +102,7 @@ def _event(
         applicability=applicability,
         date=date,
         text=text[start : start + 512],
-        possible_duplicate=duplicate is not None,
+        possible_duplicate=duplicate,
     )
     if kind in TYPES["commits"]:
         for key, pattern in (

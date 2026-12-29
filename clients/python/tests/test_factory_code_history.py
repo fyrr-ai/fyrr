@@ -41,6 +41,16 @@ def row(key: str, kind: str, day: int, text: str) -> WriteRow:
     }
 
 
+def two_records(key: str, kind: str, day: int, first: str, second: str) -> WriteRow:
+    doc = row(key, kind, day, "")
+    del doc["text"]
+    doc["sections"] = [
+        {"text": first, "location": {"kind": "heading", "index": 0}},
+        {"text": second},
+    ]
+    return doc
+
+
 def snapshot(
     key: str,
     kind: str,
@@ -62,7 +72,14 @@ def test_payment_history(deployment: Deployment, monkeypatch: pytest.MonkeyPatch
     first, bad, revert, backport = (c * 40 for c in "abcd")
     rejected = "Opakovat platbu? Ne, zákazník zaplatí dvakrát."
     changes = [
-        row("initial", "github-commit", 1, f"{first}\n{first[:12]}\nImplement payments\n{OLD}"),
+        two_records(
+            "initial",
+            "github-commit",
+            1,
+            f"{first}\n{first[:12]}\nImplement payments\n" + "žluť " * 2000 + "\n",
+            "platba " * 1000 + f"\n{OLD}",
+        ),
+        two_records("inline", "github-pr", 2, "Opakovat platbu 2", f"Zamítnuto pro {OLD}:42"),
         snapshot(
             "rejected",
             "review",
@@ -95,14 +112,10 @@ def test_payment_history(deployment: Deployment, monkeypatch: pytest.MonkeyPatch
             branch="retry",
         ),
         row("ticket", "github-issue", 8, f"Retry safely in `{NEW}`"),
+        row("sentence", "github-pr", 9, f"Retry on timeout in {NEW}."),
+        row("suffix", "github-pr", 9, f"Retry on timeout in {NEW}.bak"),
         row("irrelevant", "github-pr", 9, f"other/{NEW}"),
         row("other", "github-pr", 9, NEW) | {"project": "demo/other"},
-    ]
-    comment = row("inline", "github-pr", 2, "")
-    del comment["text"]
-    comment["sections"] = [
-        {"text": "Decision", "location": {"kind": "heading", "index": 0}},
-        {"text": f"Zamítnuto pro {OLD}:42"},
     ]
     incident = snapshot("INC-782", "incident", 4, bad, "resolved", "private outage")
     incident["readers"] = ["usr:bob"]
@@ -138,9 +151,7 @@ def test_payment_history(deployment: Deployment, monkeypatch: pytest.MonkeyPatch
         Client(deployment.reader_url, api_key=deployment.read_key) as ann,
         Client(deployment.reader_url, api_key=deployment.bob_key) as bob,
     ):
-        writer.write(
-            namespace, {"settings": {"write_api": {"open": False}}, "upserts": [*changes, comment]}
-        )
+        writer.write(namespace, {"settings": {"write_api": {"open": False}}, "upserts": changes})
         before = lookup(ann)
         writer.write(namespace, {"upserts": [incident]})
         answer = lookup(ann)
@@ -165,12 +176,13 @@ def test_payment_history(deployment: Deployment, monkeypatch: pytest.MonkeyPatch
             "retry",
             "initial",
             "inline",
+            "sentence",
             "ticket",
         ]
         for key, event in evidence.items():
             assert event["source_id"] == "_api" and event["record_id"]
             assert event["uri"] == f"https://example.test/{key}"
-            assert event["possible_duplicate"] == (key in {"rejected", "retry"})
+            assert event["possible_duplicate"] == (key in {"inline", "rejected", "retry"})
             assert event["candidate_first_bad"] == (key == "rename")
         assert evidence["initial"]["commit"] == first
         assert evidence["rejected"]["text"] == rejected
