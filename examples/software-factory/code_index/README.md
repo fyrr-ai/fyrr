@@ -138,6 +138,26 @@ target showed the same recall as its splitter alone and missed the
 native Rust performance or full-repository recall. Before changing the
 runtime, repeat on larger held-out trees with equal recovery guarantees.
 Require a demonstrated correctness or recall gain, or at least 20% lower
-median update cost. Superseded retries and revision-wide publication
-still need a freshness guarantee. Cross-file bindings need separate
-resolution evidence.
+median update cost. Cross-file bindings need separate resolution evidence.
+
+## Replay an interrupted rename
+
+The [publication example](../code_publication/) can also take the GitHub
+connector's incremental file sections and repository grants. From the
+checkout root, set `FYRR_BIN` and `FYRR_READER_BIN` to the absolute paths of
+the full and reader-only executables. Run
+
+```sh
+PATH="$(dirname "$FYRR_BIN"):$PATH" FYRR_READER_BIN="$FYRR_READER_BIN" uv run --project clients/python --locked pytest clients/python/tests/test_factory_code_publication.py -s
+```
+
+Expect one passing test. It checks each scan against a frozen Git manifest,
+loses the first of two write replies and revokes a reader before retrying.
+Both mirrors must refuse an incomplete revision. The recovered files must
+match a clean import. The test prints GitHub requests (including blob reads),
+embedding requests, reader calls, storage operations and writes. Verification
+reads run outside the measured steps. An idle scan makes no writes.
+
+This replay maps two synthetic collaborators to the guide's readers.
+The publisher stores section text and blob IDs. Use the connector replay
+above to check symbol metadata and source spans.

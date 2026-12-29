@@ -1,12 +1,15 @@
-"""Frozen trees, a real writer, two independent mirrors and two caller identities."""
+"""GitHub trees, a real writer, two independent mirrors and two caller identities."""
 
 import inspect
 import json
+import os
 import socket
+import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -29,6 +32,10 @@ def deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Depl
     monkeypatch.setenv("SECOND", str(port))
     monkeypatch.setenv("COUNTERS", str(tmp_path))
     monkeypatch.setenv("FYRR_OBJECT_STORE_DIAGNOSTICS", str(tmp_path / "objects"))
+    reader = ROOT / "target/ci-build/reader/fyrr"
+    # Standalone guide runs can still use the full binary for both mirrors.
+    default = str(reader) if reader.exists() or os.getenv("FYRR_CI_PREBUILT") else "fyrr"
+    monkeypatch.setenv("SECOND_BIN", os.getenv("FYRR_READER_BIN", default))
     start = r"""
 python3() {
     if [[ $1 == examples/quickstart/toy-embeddings.py ]]; then
@@ -49,7 +56,7 @@ runpy.run_path("examples/quickstart/toy-embeddings.py")
 source examples/guides/start || exit 1
 sed -e "s/:$reader_port/:$SECOND/g" -e 's|/mirror"|/second"|' \
     "$FYRR_CONFIG" > "$FYRR_GUIDE_DIR/second.toml"
-fyrr --config "$FYRR_GUIDE_DIR/second.toml" reader serve >&2 &
+"$SECOND_BIN" --config "$FYRR_GUIDE_DIR/second.toml" reader serve >&2 &
 FYRR_GUIDE_PIDS+=("$!")
 for _ in $(seq 1 100); do
     curl -fsS -o /dev/null "http://127.0.0.1:$SECOND/readyz" 2>/dev/null && break
@@ -60,6 +67,24 @@ echo "http://127.0.0.1:$SECOND" > "$COUNTERS/url"
     command = conftest.START.replace("source examples/guides/start || exit 1;", start)
     monkeypatch.setattr(conftest, "START", command)
     yield from inspect.unwrap(conftest.deployment)()
+
+
+@pytest.fixture
+def producer() -> Iterator[subprocess.Popen[str]]:
+    # Keep Tree-sitter and the GitHub SDK in their own locked environment.
+    script = ROOT / "examples/software-factory/code_index/publication.py"
+    with subprocess.Popen(
+        ["uv", "run", "--locked", "--all-extras", "python", script],
+        cwd=ROOT / "connectors",
+        env={k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"},
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as process:
+        yield process
+        assert process.stdin
+        process.stdin.close()
+        assert process.wait(timeout=10) == 0
 
 
 class Wire(httpx.HTTPTransport):
@@ -88,38 +113,54 @@ class Wire(httpx.HTTPTransport):
         return response
 
 
-def test_publish(deployment: Deployment, tmp_path: Path) -> None:
+def test_publish(deployment: Deployment, tmp_path: Path, producer: subprocess.Popen[str]) -> None:
     wire = Wire()
     second = (tmp_path / "url").read_text().strip()
     first = deployment.reader_url
     source = Source(tmp_path / "main")
     old = {
-        "čaj a.py": File("1", ("def sample(): pass", "def removed(): pass")),
-        "gone": File("2", ("sample obsolete",)),
-        "move": File("3", ("sample moved",)),
+        "čaj a.py": "def sample(): return '茶'\ndef removed(): pass\n",
+        "gone.rs": "fn sample() { obsolete(); }",
+        "move.ts": "function sample() { return 'moved'; }",
     }
-    new = {"čaj a.py": File("4", ("def sample(): return 42",)), "renamed": old["move"]}
+    new = {"čaj a.py": "def sample(): return 42\n", "renamed.ts": old["move.ts"]}
+    github = blobs = 0
 
-    def counts() -> tuple[int, ...]:
-        return (
-            (tmp_path / "provider").stat().st_size,
-            wire.reads,
-            (tmp_path / "objects").read_bytes().count(b"\n"),
-            len(wire.bodies),
-        )
+    def produce(**request: object) -> dict[str, Any]:
+        nonlocal github, blobs
+        assert producer.stdin and producer.stdout
+        print(json.dumps(request), file=producer.stdin, flush=True)
+        result: dict[str, Any] = json.loads(producer.stdout.readline())
+        github += result["github"]
+        blobs += result["blobs"]
+        return result
+
+    def counts() -> dict[str, int]:
+        return {
+            "github": github,
+            "blobs": blobs,
+            "provider": (tmp_path / "provider").stat().st_size,
+            "reader": wire.reads,
+            "storage": (tmp_path / "objects").read_bytes().count(b"\n"),
+            "mutations": len(wire.bodies),
+        }
 
     @contextmanager
     def measure(label: str) -> Iterator[None]:
         before = counts()
         yield
-        delta = [a - b for a, b in zip(counts(), before, strict=True)]
-        print(label, "provider, reader, storage, mutations", delta)
-        if label == "idle":
-            assert delta[:2] == [0, 0] and delta[3] == 0
+        delta = {key: value - before[key] for key, value in counts().items()}
+        print(label, delta)
+        if label in ("idle", "unrelated"):
+            assert delta["provider"] == delta["reader"] == delta["mutations"] == delta["blobs"] == 0
         if label in ("access", "edit", "grouped"):
-            assert delta[3] == 1
+            assert delta["mutations"] == 1
         if label == "access":
-            assert delta[0] == 0
+            assert delta["provider"] == delta["blobs"] == 0
+        if label == "edit":
+            assert delta["blobs"] == 1
+        if label == "rebuild":
+            assert delta["blobs"] == len(new)
 
     with (
         Client(
@@ -132,17 +173,18 @@ def test_publish(deployment: Deployment, tmp_path: Path) -> None:
         Client(second, api_key=deployment.admin_key, transport=wire) as mirror,
         Client(first, api_key=deployment.read_key, transport=wire) as ann,
         Client(second, api_key=deployment.bob_key, transport=wire) as bob,
+        Client(second, api_key=deployment.read_key, transport=wire) as ann_second,
+        Client(first, api_key=deployment.bob_key, transport=wire) as bob_first,
     ):
 
-        def publish(event: int, tree: dict[str, File], limit: int = 2) -> None:
-            source.publish(
-                writer,
-                event,
-                f"rev-{event}",
-                {p: f.blob_sha for p, f in tree.items()},
-                tree,
-                limit=limit,
-            )
+        def access(event: int, users: list[int], minimum: int) -> None:
+            identities = {"usr:github.com:7": "usr:ann", "usr:github.com:8": "usr:bob"}
+            grants = produce(readers=users)["readers"]
+            source.access(writer, event, [identities[g] for g in grants], minimum=minimum)
+
+        def publish(event: int, tree: dict[str, Any], limit: int = 2) -> None:
+            files = {p: File(sha, tuple(parts)) for p, (sha, parts) in tree["files"].items()}
+            source.publish(writer, event, tree["head"], tree["expected"], files, limit=limit)
 
         def snapshot(user: Client, code: Client) -> dict[str, list[str]]:
             version, stage = source.status()
@@ -162,114 +204,160 @@ def test_publish(deployment: Deployment, tmp_path: Path) -> None:
         wire.stop = ""
         source.initialize(writer)
         assert source.status()[0].namespace == namespace
-        source.access(writer, 1, ["usr:ann"], minimum=1)
-        publish(1, old)
+        access(1, [7], 1)
+        base = produce(files={"renamed.ts": new["renamed.ts"]})
+        first_tree = produce(files=old)
+        publish(1, first_tree)
         original = snapshot(ann, writer)
-        assert original == {"file:" + p: list(f.sections) for p, f in old.items()}
+        assert original == {
+            "file:čaj a.py": ["def sample(): return '茶'\n", "def removed(): pass\n"],
+            "file:gone.rs": [old["gone.rs"]],
+            "file:move.ts": [old["move.ts"]],
+        }
         assert not ann.fetch(
-            namespace, {"source_id": "_api", "root_id": "file:move", "consistency": "strong"}
+            namespace, {"source_id": "_api", "root_id": "file:move.ts", "consistency": "strong"}
         )["documents"]
         with measure("idle"):
-            publish(1, old)
-            publish(2, old)
+            idle = produce()
+            assert idle["changes"] == 0
+            publish(1, idle)
+        with measure("unrelated"):
+            unrelated = produce(files={**old, "notes.txt": "not selected"})
+            assert unrelated["changes"] == 0
+            publish(2, unrelated)
+        assert first_tree["head"] != source.status()[0].revision == unrelated["head"]
         before, _ = source.status()
         with measure("access"):
-            source.access(writer, 2, ["usr:ann", "usr:bob"], minimum=3)
+            access(2, [7, 8], 3)
         with pytest.raises(Unavailable):
             source.search(bob, mirror, source.status()[0], "sample")
         with pytest.raises(Unavailable):
-            source.fetch(ann, writer, before, "move")
+            source.fetch(ann, writer, before, "move.ts")
         edited = {**old, "čaj a.py": new["čaj a.py"]}
         with measure("edit"):
-            publish(3, edited)
+            publish(3, produce(files=edited))
         assert len(json.loads(wire.bodies[-1])["upserts"]) == 1
         version, _ = source.status()
         assert not source.search(bob, mirror, version, "removed")["hits"]
         assert snapshot(ann, writer) == snapshot(bob, mirror)
 
         # One edit, one rename and a deletion fit together at four IDs.
-        publish(4, old)
+        publish(4, produce(files=old))
         with measure("grouped"):
-            publish(5, new, limit=4)
+            publish(5, produce(files=new), limit=4)
         batch = json.loads(wire.bodies[-1])
-        assert set(batch["deletes"]) == {"file:move", "file:gone"}
+        assert set(batch["deletes"]) == {"file:move.ts", "file:gone.rs"}
         assert len(batch["upserts"]) == 2
-        publish(6, old, limit=4)
+        previous = produce(files=old)
+        publish(6, previous, limit=4)
         late = json.loads(wire.bodies[-1])
         cached, _ = source.status()
 
+        target = produce(files=new)
         for stop in ("before", "after"):
             wire.stop = stop
             with pytest.raises(httpx.TransportError, match=stop):
-                publish(7, new)
+                publish(7, target)
             source = Source(tmp_path / "main")
             assert source.status() == (cached, "write")
             for user, code in ((ann, writer), (bob, mirror)):
                 with pytest.raises(Unavailable):
                     source.search(user, code, cached, "sample")
                 with pytest.raises(Unavailable):
-                    source.fetch(user, code, cached, "move")
+                    source.fetch(user, code, cached, "move.ts")
         assert wire.bodies[-1] == wire.bodies[-2]
         lost = wire.bodies[-1]
+        before_revoke = blobs
         with pytest.raises(httpx.ReadError):
-            source.access(writer, 3, ["usr:bob"], minimum=7)
+            access(3, [8], 7)
         patch = wire.bodies[-1]
+        assert source.status() == (cached, "write")
+        with pytest.raises(Unavailable):
+            source.fetch(ann, writer, cached, "move.ts")
         wire.stop = ""
-        source.access(writer, 3, ["usr:bob"], minimum=7)
-        assert wire.bodies[-1] == patch
-        publish(7, new)
-        assert wire.bodies[-2] == lost and json.loads(lost)["idempotency_key"]
+        access(3, [8], 7)
+        assert blobs == before_revoke
+        assert wire.bodies[-1] == patch and json.loads(patch)["idempotency_key"]
+        pending, stage = source.status()
+        assert (pending.event, pending.grant, stage) == (6, 3, "write")
+        assert not ann.fetch(
+            namespace, {"source_id": "_api", "root_id": "access", "consistency": "strong"}
+        )["documents"]
+        retry = len(wire.bodies)
+        publish(7, produce())
+        assert len(wire.bodies) == retry + 2
+        assert wire.bodies[retry] == lost and json.loads(lost)["idempotency_key"]
+        assert set(json.loads(lost)["deletes"]) == {"file:move.ts", "file:gone.rs"}
         writer.write(cached.namespace, late)
         current, _ = source.status()
-        for code in (writer, mirror):
+        assert (current.event, current.revision, current.grant) == (7, target["head"], 3)
+        for denied, allowed, code in ((ann, bob_first, writer), (ann_second, bob, mirror)):
             with pytest.raises(Unavailable):
-                source.search(ann, code, current, "sample")
+                source.search(denied, code, current, "sample")
             with pytest.raises(Unavailable):
-                source.fetch(ann, code, current, "renamed")
-            for path in ("move", "gone"):
-                assert not source.fetch(bob, code, current, path)["documents"]
-            assert snapshot(bob, code) == {"file:" + p: list(f.sections) for p, f in new.items()}
+                source.fetch(denied, code, current, "renamed.ts")
+            with pytest.raises(Unavailable):
+                source.fetch(denied, code, cached, "move.ts")
+            for path in ("move.ts", "gone.rs"):
+                assert not source.fetch(allowed, code, current, path)["documents"]
+            for query in ("removed", "obsolete"):
+                assert not source.search(allowed, code, current, query)["hits"]
+            assert snapshot(allowed, code) == {"file:" + p: [text] for p, text in new.items()}
         recovered = snapshot(bob, mirror)
         with pytest.raises(ValueError, match="stale"):
-            publish(6, old)
+            publish(6, previous)
         with pytest.raises(ValueError, match="stale"):
             source.access(writer, 2, ["usr:ann"], minimum=1)
+        writes = len(wire.bodies)
         with pytest.raises(ValueError, match="partial"):
-            source.publish(writer, 8, "forced", {"renamed": "3"}, {})
+            publish(8, produce(force=base["head"], rebuild=True, fail="renamed.ts"))
+        assert len(wire.bodies) == writes
         assert source.status() == (current, "scan")
-        source.publish(writer, 8, "forced", {"renamed": "3"}, {"renamed": old["move"]})
-        wire.race = lambda: source.access(writer, 4, ["usr:ann"], minimum=8)
+        publish(8, produce())
+        assert source.status()[0].revision == base["head"]
+        with pytest.raises(ValueError, match="stale"):
+            publish(7, target)
+        assert snapshot(bob, mirror) == {"file:renamed.ts": [new["renamed.ts"]]}
+        wire.race = lambda: access(4, [7], 8)
         with pytest.raises(Unavailable):
             source.search(bob, mirror, source.status()[0], "sample")
         wire.race = None
-        publish(9, {})
-        assert source.status()[0].revision == "rev-9" and snapshot(ann, writer) == {}
-        source.publish(writer, 10, None, {}, {})
+        empty = produce(files={})
+        publish(9, empty)
+        assert empty["head"] and source.status()[0].revision == empty["head"]
+        assert snapshot(ann, writer) == {}
+        assert not source.fetch(ann, writer, source.status()[0], "renamed.ts")["documents"]
+        publish(10, produce(delete=True))
+        assert source.status()[0].revision is None
         with pytest.raises(Unavailable):
             source.search(ann, mirror, source.status()[0], "sample")
+        with pytest.raises(Unavailable):
+            source.fetch(ann, writer, source.status()[0], "renamed.ts")
 
         source = Source(tmp_path / "worktree")
         with measure("rebuild"):
             source.initialize(writer)
-            source.access(writer, 1, ["usr:bob"], minimum=7)
-            publish(7, new)
-        assert snapshot(bob, writer) == recovered
+            clean = produce(force=target["head"], rebuild=True)
+            access(1, [8], 7)
+            publish(7, clean)
+        assert source.status()[0].revision == current.revision
+        assert snapshot(bob_first, writer) == snapshot(bob, mirror) == recovered
         with pytest.raises(Unavailable):
-            source.fetch(bob, mirror, current, "renamed")
+            source.fetch(bob, mirror, current, "renamed.ts")
 
         stable, _ = source.status()
         with pytest.raises(FyrrError) as refused:
             source.access(writer, 2, ["bob"], minimum=7)
         assert refused.value.status == 400
         assert source.status() == (stable, "access")
-        source.access(writer, 3, ["usr:ann"], minimum=7)
+        access(3, [7], 7)
         with pytest.raises(Unavailable):
-            source.fetch(bob, mirror, source.status()[0], "renamed")
+            source.fetch(bob, mirror, source.status()[0], "renamed.ts")
 
         stable, _ = source.status()
         with pytest.raises(FyrrError) as refused:
-            publish(8, {"large": File("5", ("x" * 16385,))})
+            source.publish(writer, 8, "large", {"large": "5"}, {"large": File("5", ("x" * 16385,))})
         assert refused.value.status == 413
         assert source.status() == (stable, "write")
-        publish(9, new)
+        publish(9, target)
         assert snapshot(ann, mirror) == recovered
