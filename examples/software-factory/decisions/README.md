@@ -6,18 +6,30 @@ access each time. The result is advice. It never blocks an operation.
 
 ## Run locally
 
-Needs v0.3.0. From the repository root with Git, uv and the full `fyrr`
-binary on `PATH`, run the [example test](../../../clients/python/tests/test_factory_decisions.py).
+Needs v0.3.0. Put the full `fyrr` on `PATH` and set `FYRR_READER_BIN`
+to the absolute path of the reader-only binary. The CI layout finds
+`reader/fyrr` beside `full/fyrr` automatically. With Git and uv, run the
+[example test](../../../clients/python/tests/test_factory_decisions.py) from the repository root.
 
 ```sh
 cd clients/python
 uv sync --locked
-uv run --locked pytest tests/test_factory_decisions.py
+uv run --locked pytest -qs tests/test_factory_decisions.py
 ```
 
-Expect `1 passed`. The test uses a temporary Git repository, a local writer,
-a reader and two worker identities. Only one can read the original check.
-After that grant is removed, even that worker loses the advice.
+Expect `1 passed`. The test starts a local writer and reader and replays
+one `v1.` check reference through [Handoff](../refs/) and `fyrr context read`.
+With only the full binary available, it tests that CLI alone.
+
+| Temporary Git repository and published sources | Ann's CLI result | Decision lookup for Ann |
+| --- | --- | --- |
+| Unchanged experiment or merge without approval | `ok` | No advice |
+| Owner approves the review and withdraws the finding | `ok` | Reviewed passages |
+| Revert and contradictory check | `changed` | No old advice, then conflict and replacement after review |
+| Grant revoked or check deleted | `unavailable` | No advice |
+
+Bob always gets `unavailable` for this check. Neither worker receives
+text from a changed or unavailable reference.
 
 ## Review and reuse
 
@@ -27,14 +39,17 @@ Reserve `review/` IDs for the owner. Bind each authenticated worker to its
 own reader client. Never accept a caller's choice of identity, client,
 authoritative documents or checkout state.
 
-1. Keep experiments private. For a handoff, grant only the named task
-   collaborators access to the task note. Close the task by deleting it.
-   Never add a task note to `authoritative`. List only published reviews,
-   tests and maintained documents by `(source_id, root_id)`.
+1. Use [TaskMemory](../task_memory/) in a separate closed namespace.
+   Name collaborators explicitly. Save the check handle with `remember`
+   and keep its exact window in the runner. On `recall`, use the handle
+   to select that window. Withdraw the finding when the task closes.
+   Never cite the note itself or copy its text into a review.
 2. After merge, check the exact default branch revision, paths, symbols
    and check IDs. Write a fresh `Review` with the date, reason and condition
    for replacement. Label a proposal, confirmed outcome or inference.
-   Cite the decision first and include **every** original source using
+   Put published reviews and maintained documents in `authoritative`
+   and checks in `supporting`, keyed by `(source_id, root_id)`.
+   Cite an authoritative decision first and include **every** original source using
    [record windows](../../../docs/mcp-tools.md#read-around-a-hit).
 3. Call `promote` with explicit approval and individual readers. It checks
    every passage for the owner and each reader. If anyone lacks access,
