@@ -69,4 +69,5 @@ Restore into fresh storage with a new mirror. Reapply current source grants,
 revisions and the owner's authoritative document list before serving reads.
 Reopen the current journal and check versions with `inspect`. A missing
 amendment stays hidden until the owner verifies the original sources and
-approves the correction again. Check each audience's `view` before reconnecting.
+approves the correction again. If the publication changes during an amendment
+(`_Changed`), retry the whole review. Check each audience's `view` before reconnecting.

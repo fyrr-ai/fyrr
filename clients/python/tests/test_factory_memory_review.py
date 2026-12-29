@@ -11,7 +11,7 @@ import sys
 from collections import Counter
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
@@ -22,7 +22,7 @@ import pytest
 from fyrr_client import Client
 from fyrr_client.models import FetchDocument, FetchOutput, FetchRequest
 
-from .conftest import ROOT, WRITE_TIMEOUT, Deployment
+from .conftest import ROOT, WRITE_TIMEOUT
 from .test_factory_memory_proofs import NS, config, serve
 
 sys.path.insert(0, str(ROOT / "examples/software-factory"))
@@ -47,8 +47,46 @@ def cite(owner: Client, namespace: str, root: str) -> FetchDocument:
     }
 
 
-def test_memory_review(deployment: Deployment, tmp_path: Path) -> None:
-    namespace = "memory-" + uuid4().hex[:12]
+def review_config(root: Path, name: str, reader: str, writer: str) -> Path:
+    path = config(root, name, reader, writer)
+    # Only explicit test writes may advance the publication during a review.
+    path.write_text(
+        path.read_text().replace('namespace_prefix = "source-"', f'namespace_prefix = "{NS}"')
+        + f"""
+[writer.serve]
+maintenance = false
+[[identity.api_keys]]
+name = "ann"
+key = {{ env = "ANN_KEY" }}
+namespace_prefix = "{NS}"
+readers = ["usr:ann"]
+"""
+    )
+    return path
+
+
+@pytest.fixture
+def review_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, str, str]:
+    for name in ("HASH_KEY", "ENC_KEY", "OPERATOR"):
+        monkeypatch.setenv(name, secrets.token_hex(32))
+    for name in ("RUNNER_KEY", "WORKER_KEY", "ANN_KEY"):
+        monkeypatch.setenv(name, "fyrr_key_" + secrets.token_hex(32))
+    with socket.socket() as first, socket.socket() as second:
+        for sock in (first, second):
+            sock.bind(("127.0.0.1", 0))
+        reader, writer = (f"127.0.0.1:{sock.getsockname()[1]}" for sock in (first, second))
+    live = review_config(tmp_path, "live", reader, writer)
+    subprocess.run(["fyrr", "--config", live, "writer", "keys"], check=True, timeout=90)
+    return live, reader, writer
+
+
+def test_memory_review(review_store: tuple[Path, str, str], tmp_path: Path) -> None:
+    live, reader, writer = review_store
+    # Keep the guide fixture's reader allowance for the 50-contributor replay.
+    live.write_text(
+        live.read_text().replace("[reader.http]", "[reader.http]\nuser_requests_per_minute = 10000")
+    )
+    namespace = NS
     reads: list[str] = []
     offline = False
     interleave = 0
@@ -70,16 +108,19 @@ def test_memory_review(deployment: Deployment, tmp_path: Path) -> None:
             return page
 
     with (
+        serve(live, "writer", writer),
         Reader(
-            deployment.reader_url,
-            deployment.writer_url,
-            api_key=deployment.admin_key,
+            f"http://{reader}",
+            f"http://{writer}",
+            api_key=os.environ["RUNNER_KEY"],
             timeout=WRITE_TIMEOUT,
+            max_retries=0,
         ) as owner,
-        Reader(deployment.reader_url, api_key=deployment.read_key) as ann,
-        Reader(deployment.reader_url, api_key=deployment.bob_key) as bob,
+        Reader(f"http://{reader}", api_key=os.environ["ANN_KEY"], max_retries=0) as ann,
+        Reader(f"http://{reader}", api_key=os.environ["WORKER_KEY"], max_retries=0) as bob,
+        ExitStack() as services,
     ):
-        team = ["usr:admin", "usr:ann", "usr:bob"]
+        team = ["usr:runner", "usr:ann", "usr:bob"]
         owner.write(
             namespace,
             {
@@ -92,6 +133,7 @@ def test_memory_review(deployment: Deployment, tmp_path: Path) -> None:
             },
         )
 
+        services.enter_context(serve(live, "reader", reader))
         guide, check, branch = (cite(owner, namespace, r) for r in ("guide", "check", "branch"))
         book = Decisions(
             namespace,
@@ -184,8 +226,12 @@ def test_memory_review(deployment: Deployment, tmp_path: Path) -> None:
             **guide,
             "window": {**past_end["window"], "record_id": "\ud800"},
         }
+        unbounded: FetchDocument = {
+            **guide,
+            "window": {**past_end["window"], "end": float("inf")},  # type: ignore[typeddict-item]
+        }
         past_end["window"]["end"] = 500
-        for invalid in ([check, check], [context], [malformed]):
+        for invalid in ([check, check], [context], [malformed], [unbounded]):
             with pytest.raises(ValueError, match="invalid_request"):
                 journal.submit(
                     topic, "a", "duplicate", replace(rule, evidence_refs=invalid), *window
@@ -390,7 +436,10 @@ def test_memory_review(deployment: Deployment, tmp_path: Path) -> None:
 
 def reader_binaries() -> list[Path | None]:
     if configured := os.environ.get("FYRR_READER_BIN"):
-        return [None, Path(configured).resolve(strict=True)]
+        binary = Path(configured)
+        if not binary.is_file():
+            raise ValueError("FYRR_READER_BIN must point to a file")
+        return [None, binary.resolve()]
     full = Path(shutil.which("fyrr") or "fyrr")
     sibling = full.parent.parent / "reader/fyrr"
     if full.parent.name == "full" and sibling.is_file():
@@ -400,31 +449,14 @@ def reader_binaries() -> list[Path | None]:
 
 @pytest.mark.parametrize("binary", reader_binaries(), ids=lambda b: "reader" if b else "full")
 def test_review_restore(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, binary: Path | None
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    binary: Path | None,
+    review_store: tuple[Path, str, str],
 ) -> None:
-    for name in ("HASH_KEY", "ENC_KEY", "OPERATOR"):
-        monkeypatch.setenv(name, secrets.token_hex(32))
-    for name in ("RUNNER_KEY", "WORKER_KEY", "ANN_KEY"):
-        monkeypatch.setenv(name, "fyrr_key_" + secrets.token_hex(32))
-    with socket.socket() as first, socket.socket() as second:
-        for sock in (first, second):
-            sock.bind(("127.0.0.1", 0))
-        reader, writer = (f"127.0.0.1:{sock.getsockname()[1]}" for sock in (first, second))
-    live, backup, restored = (
-        config(tmp_path, name, reader, writer) for name in ("live", "backup", "restored")
-    )
-    for path in (live, backup, restored):
-        path.write_text(
-            path.read_text().replace('namespace_prefix = "source-"', f'namespace_prefix = "{NS}"')
-            + f"""
-[[identity.api_keys]]
-name = "ann"
-key = {{ env = "ANN_KEY" }}
-namespace_prefix = "{NS}"
-readers = ["usr:ann"]
-"""
-        )
-
+    live, reader, writer = review_store
+    backup = review_config(tmp_path, "backup", reader, writer)
+    restored = review_config(tmp_path, "restored", reader, writer)
     full = shutil.which("fyrr")
     assert full
     if binary:
@@ -467,7 +499,6 @@ readers = ["usr:ann"]
         with closing(sqlite3.connect(database)) as source, closing(sqlite3.connect(saved)) as dest:
             source.backup(dest)
 
-    command(live, "keys")
     with client("RUNNER_KEY") as owner, client("ANN_KEY") as ann, client("WORKER_KEY") as bob:
         team = ["usr:runner", "usr:ann", "usr:bob"]
         roots = ["guide", "check", "log"]

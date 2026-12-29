@@ -24,10 +24,12 @@ def _digest(value: object) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
-def _valid_ids(review: Review) -> bool:
+def _valid_citations(review: Review) -> bool:
     # SQLite JSON can round-trip lone surrogates that cannot go on the HTTP wire.
     for ref in review.evidence_refs:
-        window = ref.get("window") or {}
+        window = ref.get("window")
+        if not window or type(window.get("start")) is not int or type(window.get("end")) is not int:
+            return False
         for value in (
             ref.get("source_id"),
             ref.get("root_id"),
@@ -210,7 +212,7 @@ class Journal:
         """Runner-only receipt. A contribution can never edit a promotion."""
         refs = review.evidence_refs
         if (
-            not _valid_ids(review)
+            not _valid_citations(review)
             or len({(ref["source_id"], ref["root_id"]) for ref in refs}) != len(refs)
             or any(ref["window"] and ref["window"].get("context") is not None for ref in refs)
             or not all(s.strip() for s in (topic, author, retry))
@@ -248,7 +250,7 @@ class Journal:
             return key, state.version
 
     def _promote(self, name: str, review: Review, current: Scope, audience: list[str]) -> bool:
-        if not _valid_ids(review):
+        if not _valid_citations(review):
             return False
         sources = {(ref["source_id"], ref["root_id"]) for ref in review.evidence_refs}
         if not sources <= self.book.authoritative:
@@ -364,7 +366,7 @@ class Journal:
     ) -> Iterator[tuple[Support, bool]]:
         for item in state.submissions.values():
             start, end = item.valid_from, item.valid_until
-            if not start <= at < end or not _valid_ids(item.review):
+            if not start <= at < end or not _valid_citations(item.review):
                 continue
             if reader is not None and (
                 reader not in item.audience
