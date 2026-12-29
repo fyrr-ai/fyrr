@@ -9,8 +9,10 @@ uv sync --locked
 uv run --locked pytest -qs tests/test_factory_recall_quality.py
 ```
 
-Expect two passes. The local writer, reader and grant changes are real.
-On a read error stop the trial and check the deployment. Never serve a saved result.
+Expect four passes. The local writer, reader and grant changes are real.
+On `publication changed` or `incomplete fetch`, retry the whole call with the
+same keys. If reads keep failing, stop the trial and check the deployment.
+Never serve a saved result.
 
 ## Interpret the replay
 
@@ -40,10 +42,12 @@ scope, time, review decisions, immutable evidence pairs and unique retry keys.
 Give it a closed namespace. Every use checks published grants and exact text
 at one publication. Use a fresh replay when the authorization scope changes.
 
-Require `enabled=True` to record or apply feedback. Independent verdict rows
-contain the task ID, verdict and advice ID separated by spaces. A later pass
-alone proves nothing. Two offers stop repeats on that assignment. Each task
-counts once per kind. Rank by matching fields (at least two), confirmation,
+Require `enabled=True` to record or apply feedback. Append each verdict as
+a separate evidence row with task ID, verdict and advice ID separated by
+spaces. The original context, advice ID and exact text identify the advice.
+Only signals whose supporting rows still match and remain readable count.
+A later pass alone proves nothing. Two offers stop repeats on that assignment.
+Each task counts once per kind. Rank by matching fields (at least two), confirmation,
 authority, freshness, net votes capped at two and evidence IDs. Revision must
 match. Inspect `withheld` for conflicts before approving a replacement.
 

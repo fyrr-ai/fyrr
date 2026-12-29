@@ -1,6 +1,6 @@
 """In-memory replay for a trusted runner with one reader per authorized scope."""
 
-from collections import Counter, defaultdict
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -39,6 +39,9 @@ class Context:
     exception: str
 
 
+AdviceKey = tuple[Context, tuple[str, str]]
+
+
 @dataclass(frozen=True)
 class Advice:
     context: Context
@@ -46,6 +49,10 @@ class Advice:
     source_authority: int
     created_at: int
     reviewed: bool = False
+
+    @property
+    def identity(self) -> AdviceKey:
+        return self.context, self.evidence[0]
 
     @property
     def evidence_ids(self) -> tuple[str, ...]:
@@ -96,7 +103,7 @@ class Replay:
         self.suppress(evidence_id)
         self._blocked[evidence_id] = "retired"
 
-    def _current(self, candidates: Iterable[Advice]) -> list[Advice]:
+    def _current(self, candidates: Iterable[Advice]) -> set[Advice]:
         approved = [
             a
             for a in candidates
@@ -120,24 +127,21 @@ class Replay:
                 },
             )
             version = page["metadata"]["publication_id"]
-            if (
-                page["next_cursor"]
-                or page["document_changed"]
-                or page["metadata"]["stale_version"]
-                or (publication is not None and publication != version)
-            ):
-                return []
+            if page["next_cursor"] or page["document_changed"] or page["metadata"]["stale_version"]:
+                raise RuntimeError("incomplete fetch")
+            if publication is not None and publication != version:
+                raise RuntimeError("publication changed")
             publication = version
             for doc in page["documents"]:
                 if len(doc["records"]) == 1:
                     rows[doc["root_id"]] = doc["records"][0]["text"]
-        return [a for a in approved if all(rows.get(key) == text for key, text in a.evidence)]
+        return {a for a in approved if all(rows.get(key) == text for key, text in a.evidence)}
 
     def record(self, signals: Iterable[Signal], *, enabled: bool = False) -> None:
         if enabled is not True:
             return
         batch = list(signals)
-        current = set(self._current({s.advice for s in batch}))
+        current = self._current({s.advice for s in batch})
         for s in batch:
             if (
                 s.advice in current
@@ -147,8 +151,11 @@ class Replay:
                 and isinstance(s.kind, Kind)
             ):
                 if s.kind in (Kind.CONFIRMED, Kind.CONTRADICTED):
-                    verdict = f"{s.task_id} {s.kind} {s.advice.evidence_ids[0]}"
-                    if not any(text == verdict for _, text in s.advice.evidence[1:]):
+                    root = s.advice.evidence_ids[0]
+                    verdict = f"{s.task_id} {s.kind} {root}"
+                    if not any(
+                        key != root and text == verdict for key, text in s.advice.evidence[1:]
+                    ):
                         continue
                 self._events.setdefault(s.retry_key, s)
 
@@ -167,15 +174,21 @@ class Replay:
         version = ranking_version if enabled is True else FIXED
         if query.scope != self.scope or not query.revision:
             return Ranking(version)
-        events: dict[Advice, list[Signal]] = defaultdict(list)
+        choices = dict.fromkeys(a for a in candidates if a.evidence)
+        events: dict[AdviceKey, list[Signal]] = {a.identity: [] for a in choices}
+        evidence = set(choices)
         if version == FEEDBACK:
             for event in self._events.values():
-                events[event.advice].append(event)
+                if event.advice.identity in events:
+                    events[event.advice.identity].append(event)
+                    evidence.add(event.advice)
 
+        # Validate candidates and later verdicts together at one publication.
+        current = self._current(evidence)
         ranked = []
         withheld = []
-        for a in self._current(dict.fromkeys(candidates)):
-            if query.revision != a.context.revision or now < a.created_at:
+        for a in choices:
+            if a not in current or query.revision != a.context.revision or now < a.created_at:
                 continue
             matches = tuple(
                 name
@@ -186,7 +199,8 @@ class Replay:
             blocked = {self._blocked[key] for key in ids if key in self._blocked}
             if "retired" in blocked:
                 continue
-            history = events[a]
+            history = [s for s in events[a.identity] if s.advice in current and not blocked]
+            ids += tuple(sorted({key for s in history for key in s.advice.evidence_ids} - set(ids)))
             counts = Counter(kind for kind, _ in {(s.kind, s.task_id) for s in history})
             offers = sum(s.kind == Kind.OFFERED and s.task_id == task_id for s in history)
             age = now - a.created_at

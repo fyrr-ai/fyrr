@@ -12,17 +12,16 @@ from typing import Any
 import pytest
 
 from fyrr_client import Client
-from fyrr_client.models import WriteRow
+from fyrr_client.models import FetchOutput, FetchRequest, WriteRow
 
 from .conftest import ROOT, WRITE_TIMEOUT, Deployment
 
+Factory = tuple[ModuleType, Client, Client, Client, str]
 FACTORY = ROOT / "examples/software-factory"
 
 
 @pytest.fixture
-def factory(
-    deployment: Deployment, monkeypatch: pytest.MonkeyPatch
-) -> Iterator[tuple[ModuleType, Client, Client, Client, str]]:
+def factory(deployment: Deployment, monkeypatch: pytest.MonkeyPatch) -> Iterator[Factory]:
     monkeypatch.syspath_prepend(str(FACTORY))
     with (
         Client(
@@ -43,7 +42,7 @@ def factory(
         )
 
 
-def test_signals_and_revalidation(factory: tuple[ModuleType, Client, Client, Client, str]) -> None:
+def test_signals_and_revalidation(factory: Factory) -> None:
     q, writer, ann, bob, namespace = factory
     scope = q.Scope("demo", "shop", frozenset({"usr:ann"}))
     context = q.Context(scope, "batch", "košík", "v2", "too large", "OverflowError")
@@ -174,7 +173,118 @@ def test_signals_and_revalidation(factory: tuple[ModuleType, Client, Client, Cli
     assert rank() == q.Ranking(q.FEEDBACK) and replay.rank(*args) == q.Ranking(q.FIXED)
 
 
-def test_held_out(factory: tuple[ModuleType, Client, Client, Client, str]) -> None:
+def test_late_verdict(factory: Factory) -> None:
+    q, writer, ann, _, namespace = factory
+    scope = q.Scope("demo", "shop", frozenset({"usr:ann"}))
+    context = q.Context(scope, "batch", "košík", "v2", "too large", "")
+    replay = q.Replay(scope, ann, namespace)
+    original = q.Advice(context, (("a", "raise to eight"),), 1, 10, reviewed=True)
+    readers = ["usr:ann"]
+    writer.write(
+        namespace,
+        {
+            "settings": {"write_api": {"open": False}},
+            "upserts": [{"id": "a", "text": "raise to eight", "readers": readers}],
+        },
+    )
+    replay.record(
+        [
+            q.Signal(original, "trial", "offer", q.Kind.OFFERED),
+            q.Signal(original, "trial", "vote", q.Kind.HELPFUL),
+        ],
+        enabled=True,
+    )
+
+    def verdict(key: str, kind: str) -> Any:
+        text = f"{key} {kind} a"
+        writer.write(namespace, {"upserts": [{"id": key, "text": text, "readers": readers}]})
+        enriched = replace(original, evidence=(*original.evidence, (key, text)), source_authority=2)
+        replay.record([q.Signal(enriched, key, key, kind)], enabled=True)
+        return enriched
+
+    def rank() -> Any:
+        return replay.rank(context, [original], "later", 20, enabled=True)
+
+    proof = verdict("trial", q.Kind.CONFIRMED)
+    verdict("audit", q.Kind.CONTRADICTED)
+    assert not rank().suggestions
+    (conflict,) = rank().withheld
+    assert conflict.reason == "review conflict"
+    assert set(conflict.evidence_ids) == {"a", "trial", "audit"}
+    assert conflict.tasks == {
+        "offered": 1,
+        "helpful": 1,
+        "independently_confirmed": 1,
+        "contradicted": 1,
+    }
+
+    writer.write(namespace, {"patches": [{"id": "trial", "readers": ["usr:bob"]}]})
+    (counter,) = rank().withheld
+    assert counter.reason == "counterevidence" and counter.evidence_ids == ("a", "audit")
+    assert q.Kind.CONFIRMED not in counter.tasks
+    writer.write(namespace, {"deletes": ["audit"]})
+    assert rank().suggestions[0].tasks == {"offered": 1, "helpful": 1}
+    writer.write(namespace, {"patches": [{"id": "trial", "readers": readers}]})
+    replay.record([q.Signal(proof, "trial", "again", q.Kind.OFFERED)], enabled=True)
+    assert (
+        replay.rank(context, [proof], "trial", 20, enabled=True).withheld[0].reason
+        == "repeat limit"
+    )
+
+    # A replacement at the same ID cannot inherit history or serve as its own verdict.
+    text = "self contradicted a"
+    writer.write(namespace, {"upserts": [{"id": "a", "text": text, "readers": readers}]})
+    duplicate = replace(original, evidence=(("a", text), ("a", text)))
+    replay.record([q.Signal(duplicate, "self", "self", q.Kind.CONTRADICTED)], enabled=True)
+    replacement = replace(duplicate, evidence=(("a", text),))
+    assert not replay.rank(context, [replacement], "later", 20, enabled=True).suggestions[0].tasks
+
+
+def test_publication_change(factory: Factory, monkeypatch: pytest.MonkeyPatch) -> None:
+    q, writer, ann, _, namespace = factory
+    scope = q.Scope("demo", "shop", frozenset({"usr:ann"}))
+    context = q.Context(scope, "batch", "košík", "v2", "too large", "")
+    replay = q.Replay(scope, ann, namespace)
+    evidence = (*((str(i), f"source {i}") for i in range(5)), ("proof", "audit contradicted 0"))
+    writer.write(
+        namespace,
+        {
+            "settings": {"write_api": {"open": False}},
+            "upserts": [{"id": k, "text": v, "readers": ["usr:ann"]} for k, v in evidence],
+        },
+    )
+    advice = q.Advice(context, evidence, 1, 10, reviewed=True)
+    batch = [q.Signal(advice, "audit", "retry", q.Kind.CONTRADICTED)]
+    fetch = ann.fetch
+    change = "first"
+
+    def interleave(name: str, request: FetchRequest) -> FetchOutput:
+        page = fetch(name, request)
+        if change and len(page["documents"]) == 5:
+            writer.write(
+                name, {"upserts": [{"id": "other", "text": change, "readers": ["usr:ann"]}]}
+            )
+        return page
+
+    # The sixth row is needed only by the signal, even when ranking the original.
+    original = replace(advice, evidence=evidence[:-1])
+    monkeypatch.setattr(ann, "fetch", interleave)
+    with pytest.raises(RuntimeError, match="publication changed"):
+        replay.record(batch, enabled=True)
+    change = ""
+    assert not replay.rank(context, [original], "later", 20, enabled=True).suggestions[0].tasks
+    replay.record(batch, enabled=True)
+    change = "second"
+    with pytest.raises(RuntimeError, match="publication changed"):
+        replay.rank(context, [original], "later", 20, enabled=True)
+    change = ""
+    assert (
+        replay.rank(context, [original], "later", 20, enabled=True).withheld[0].reason
+        == "counterevidence"
+    )
+
+
+def test_held_out(factory: Factory) -> None:
     q, writer, ann, bob, namespace = factory
     evaluation = FACTORY / "eval"
     tools = runpy.run_path(str(evaluation / "replay.py"))
