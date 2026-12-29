@@ -1,6 +1,6 @@
 """Replay a lesson across pinned code publications and independent access events."""
 
-import inspect
+import shutil
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -10,16 +10,16 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
+import httpx
 import pytest
 
 from fyrr_client import Client
 from fyrr_client.models import FetchDocument
 
-from . import conftest
 from .conftest import ROOT, WRITE_TIMEOUT, Deployment
 
 sys.path.insert(0, str(ROOT / "examples/software-factory"))
-from code_memory import Build, Definition, Memory  # type: ignore[import-not-found]
+from code_memory import Build, Definition, Memory, replay  # type: ignore[import-not-found]
 from code_publication import File, Source  # type: ignore[import-not-found]
 from code_symbols.lookup import blob_sha  # type: ignore[import-not-found]
 from decisions.reviewed import Decisions, Review, Scope  # type: ignore[import-not-found]
@@ -27,28 +27,34 @@ from decisions.reviewed import Decisions, Review, Scope  # type: ignore[import-n
 sys.path.pop(0)
 
 
-@pytest.fixture
-def deployment(monkeypatch: pytest.MonkeyPatch) -> Iterator[Deployment]:
-    # Keep publications stable between evidence reads.
-    settings = r"""
-sed -i '/^\[writer\]$/a serve.maintenance = false' "$FYRR_CONFIG"
-"""
-    guide = (ROOT / "examples/guides/start").read_text().rstrip()
-    start = guide.replace("fyrr config check", settings + "fyrr config check")
-    monkeypatch.setattr(
-        conftest, "START", conftest.START.replace("source examples/guides/start", start)
-    )
-    yield from inspect.unwrap(conftest.deployment)()
+FULL = Path(shutil.which("fyrr") or "fyrr")
+
+
+@pytest.fixture(params=replay.readers(FULL))
+def deployment(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Deployment]:
+    with replay.deployment(FULL, request.param, tmp_path) as instance:
+        yield instance
+
+
+class CheckedTransport(httpx.HTTPTransport):
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        response = super().handle_request(request)
+        assert response.status_code != 429
+        return response
 
 
 def test_code_memory(deployment: Deployment, tmp_path: Path) -> None:
     url = deployment.reader_url
     with (
         Client(
-            url, deployment.writer_url, api_key=deployment.admin_key, timeout=WRITE_TIMEOUT
+            url,
+            deployment.writer_url,
+            api_key=deployment.admin_key,
+            timeout=WRITE_TIMEOUT,
+            transport=CheckedTransport(),
         ) as owner,
-        Client(url, api_key=deployment.read_key) as ann,
-        Client(url, api_key=deployment.bob_key) as bob,
+        Client(url, api_key=deployment.read_key, transport=CheckedTransport()) as ann,
+        Client(url, api_key=deployment.bob_key, transport=CheckedTransport()) as bob,
     ):
         users = {"usr:admin": owner, "usr:ann": ann, "usr:bob": bob}
         team = list(users)
@@ -237,6 +243,9 @@ def test_code_memory(deployment: Deployment, tmp_path: Path) -> None:
         assert not memory.recall(team[1]) and memory.lookup(team[1], location[1:]) is None
         memory.update("main", *pins[-1])
         verify("moved", second, location[1:])
+        renamed = ("send", moved, "Pokladna.zaplať")
+        verify("moved", publish(1, (renamed,)), renamed[1:])
+        verify("moved", publish(1, (location,)), location[1:])
         copy = ("other-send", "copy.py", name)
         verify("unknown", publish(2, (location,), compiler=False), location[1:])
         candidate = ("send", "candidate.py", name)
@@ -244,9 +253,9 @@ def test_code_memory(deployment: Deployment, tmp_path: Path) -> None:
         verify("ambiguous", ambiguous, candidate[1:])
         assert memory.lookup(team[1], location[1:])[1] == memory.recall(team[1])[:1]
         verify("removed", publish(1, ()), location[1:])
-        renamed = ("send", moved, "Pokladna.zaplať")
-        verify("moved", publish(1, (renamed,)), renamed[1:])
+        verify("current", publish(1, (original,)))
         verify("changed", publish(1, (original,), body="return False"))
+        verify("current", publish(1, (original,)))  # Revert the behavior change.
         verify("changed", publish(1, (original,), params="self, force"))
         for file in (dep, check):
             verify("changed", publish(1, (original,), edit={file: "pass"}))
@@ -259,9 +268,9 @@ def test_code_memory(deployment: Deployment, tmp_path: Path) -> None:
         verify("unknown", publish(2, (original,), compiler=False))
         verify("unknown", publish(0, (original,), branch=None))
         assert memory.recall(team[1])[0].observed_branch is None
-        verify("current", publish(2, (original,)))
-        current = publish(1, (original,), edit={check: "assert not valid"})
-        verify("changed", current)
+        verify("changed", publish(2, (original,), edit={check: "assert not valid"}))
+        current = publish(1, (original,))
+        verify("current", current)
         source.access(owner, 2, team[:2], minimum=event)
         assert memory.lookup(team[2], (path, name)) is None and memory.recall(team[2]) == []
         assert memory.recall(team[0])[0].advice.review == lesson
@@ -273,9 +282,13 @@ def test_code_memory(deployment: Deployment, tmp_path: Path) -> None:
             reason="No charge.",
         )
         bind("payment", "free", exception)
-        assert not memory.recall(team[1])[0].actionable
+        direct = memory.lookup(team[1], (path, name))
+        assert direct is not None and direct[1] == memory.recall(team[1])[:1]
+        (hint,) = direct[1]
+        assert hint.topic == "free" and not hint.actionable and hint.advice is None
         assert [a.review for a in memory.inspect(team[0], "payment")] == [lesson, exception]
         owner.write(ns, {"patches": [{"id": "guide", "readers": team[:1]}]})
-        assert memory.recall(team[1]) == []
+        direct = memory.lookup(team[1], (path, name))
+        assert direct is not None and direct[1] == memory.recall(team[1]) == []
         source.access(owner, 3, [], minimum=event)
         assert memory.inspect(team[0], "payment") == memory.recall(team[0]) == []
