@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from collections.abc import Iterator
@@ -43,6 +44,8 @@ def deployment() -> Iterator[Deployment]:
     process = subprocess.Popen(
         ["bash", "-c", START],
         cwd=ROOT,
+        # All tests share the same reader keys and their per-minute allowances.
+        env={**os.environ, "FYRR_GUIDE_READER_RPM": "10000"},
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
