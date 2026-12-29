@@ -296,8 +296,8 @@ pub(crate) async fn status(config: &Config, sources: bool) -> Result<serde_json:
     let keys: BTreeSet<_> = walked.iter().cloned().chain(taken_chains).collect();
     // An unreadable one that no chain can hold fails `writer status`, as it
     // fails the commit.
-    // Reuse the content cursor that confirmed the history we report.
-    let mut content = BTreeMap::new();
+    // Reuse the group cursors already read while confirming the chains.
+    let mut cursors = BTreeMap::new();
     let (mut chains, links) = crate::commit::chains(
         config,
         &taken.chains,
@@ -307,7 +307,7 @@ pub(crate) async fn status(config: &Config, sources: bool) -> Result<serde_json:
         &unresolved,
         |state| {
             if sources
-                && state.kind == SyncKind::Content
+                && matches!(state.kind, SyncKind::Content | SyncKind::Reconcile)
                 && config
                     .sources
                     .iter()
@@ -316,7 +316,7 @@ pub(crate) async fn status(config: &Config, sources: bool) -> Result<serde_json:
                 // Group reports need only the timestamp, chain and counts.
                 let mut summary = state.clone();
                 summary.cursor = None;
-                content.insert(state.source_id.clone(), summary);
+                cursors.insert((state.source_id.clone(), state.kind), summary);
             }
         },
     )
@@ -418,7 +418,7 @@ pub(crate) async fn status(config: &Config, sources: bool) -> Result<serde_json:
                 &taken,
                 &broken_content,
                 history,
-                content,
+                cursors,
             )
             .await?,
         )
@@ -472,7 +472,7 @@ async fn source_status(
     taken: &crate::commit::Taken,
     broken_content: &BTreeSet<String>,
     mut history: History,
-    mut content: BTreeMap<String, fyrr_core::connector::CursorState>,
+    mut cursors: BTreeMap<(String, SyncKind), fyrr_core::connector::CursorState>,
 ) -> Result<serde_json::Value> {
     use serde_json::json;
     let mut documents = BTreeMap::<String, u64>::new();
@@ -497,14 +497,18 @@ async fn source_status(
         let id = &source.id;
         let documents = documents.get(id).copied().unwrap_or_default();
         let kind = SyncKind::Content;
+        let mut peek = async |kind| {
+            if let Some(state) = cursors.remove(&(id.clone(), kind)) {
+                return Ok(Some(state));
+            }
+            crate::sync_lease::CursorLease::peek(config, id, kind).await
+        };
         // A valid but stale cursor can predate a published skip. Its timestamp
         // and the chain it confirms cannot describe the last completed read.
         let (cursor, damaged) = if broken_content.contains(id) {
             (None, true)
-        } else if let Some(state) = content.remove(id) {
-            (Some(state), false)
         } else {
-            match crate::sync_lease::CursorLease::peek(config, id, kind).await {
+            match peek(kind).await {
                 Ok(state) => (state, false),
                 Err(WriterError::CursorInvalid) => (None, true),
                 Err(error) => return Err(error),
@@ -545,7 +549,7 @@ async fn source_status(
         });
         // A listing advances independently of the content and authorization reads.
         if crate::batch::group_listing(source) {
-            match crate::sync_lease::CursorLease::peek(config, id, SyncKind::Reconcile).await {
+            match peek(SyncKind::Reconcile).await {
                 Ok(Some(state)) if !state.unread_parts.is_empty() => {
                     row["reconcile_unread_parts"] = json!(state.unread_parts);
                 }

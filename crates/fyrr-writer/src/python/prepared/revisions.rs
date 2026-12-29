@@ -568,34 +568,42 @@ impl Preparation<'_> {
                 let EnvelopePayload::Content(payload) = envelope.payload else {
                     return Ok(Vec::new());
                 };
-                let roots: Vec<_> = payload
-                    .documents
-                    .iter()
-                    .map(|d| d.root_id.clone())
-                    .collect();
-                // The preceding stream already applied the pending overlay to
-                // every published root. Only new roots need this second pass.
-                if let Some(index) = evidence
-                    && index.read_batch(|batch| {
-                        for root in &roots {
-                            if batch
-                                .get::<crate::apply::DocumentState>(Evidence::PublishedState, root)?
-                                .is_none_or(|s| {
-                                    s.deleted
-                                        || s.content_purged
-                                        || s.revision.is_none_or(|r| r.is_empty())
-                                })
-                            {
-                                return Ok(false);
+                // The published stream is exhausted before this one starts.
+                // Live roots already received the overlay. An insert missing
+                // from that complete scan needs only its pending sequence.
+                let mut lookup = evidence.is_none();
+                let mut roots = Vec::new();
+                if let Some(index) = evidence {
+                    index.read_batch(|batch| {
+                        for doc in &payload.documents {
+                            match batch.get::<crate::apply::DocumentState>(
+                                Evidence::PublishedState,
+                                &doc.root_id,
+                            )? {
+                                Some(s)
+                                    if !s.deleted
+                                        && !s.content_purged
+                                        && s.revision.as_ref().is_some_and(|r| !r.is_empty()) =>
+                                {
+                                    continue;
+                                }
+                                None if doc.expected_prior_revision.is_none() => {}
+                                // Confirm tombstones, purged rows and unknown
+                                // predecessors against the pinned content.
+                                _ => lookup = true,
                             }
+                            roots.push(doc.root_id.clone());
                         }
-                        Ok(true)
-                    })?
-                {
+                        Ok(())
+                    })?;
+                } else {
+                    roots.extend(payload.documents.iter().map(|d| d.root_id.clone()));
+                }
+                if roots.is_empty() {
                     return Ok(Vec::new());
                 }
-                let (published, effective) =
-                    revision_views(dataset.as_deref(), &pending, &roots).await?;
+                let dataset = dataset.as_deref().filter(|_| lookup);
+                let (published, effective) = revision_views(dataset, &pending, &roots).await?;
                 Ok(payload
                     .documents
                     .into_iter()

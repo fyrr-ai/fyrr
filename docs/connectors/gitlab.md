@@ -77,10 +77,12 @@ may have access until then. Changed documents stay hidden until GitLab
 confirms their readers. A member sync that encounters a `500` keeps the last
 complete account list.
 
-Changing from `fixed` to `sync` can change the revision even if the text
-stays the same. The published fixed list applies until a complete permissions
-read is committed. To change modes, [purge the source and add it under a new
-ID](../blocked-sources.md).
+To change from `fixed` to `sync`, [purge the source and add it under a new
+ID](../blocked-sources.md). Changing modes in place can change every revision
+even if the text stays the same. The published fixed list applies until the
+writer commits a complete permissions read that ends the list. If another
+permissions read fails before that commit, the entire group can stay hidden
+until the next successful permissions read and commit.
 
 A [restored copy](../backup.md#backup-and-copy) waits for a complete listing
 and a complete permissions read. If you configured a members interval, it
