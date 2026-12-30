@@ -11,7 +11,7 @@ from .._snapshot import Document
 from .._snapshot_http import client
 from ..arrow import Delete
 from ..connector import ListingBatch
-from .categories import categories, positive_id
+from .categories import categories, positive_id, uncategorized
 from .config import Scope, Settings
 
 BATCH_SIZE = 20
@@ -44,7 +44,7 @@ class Discourse(PublicSnapshot[Settings, Scope]):
             api.session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=()))
             scope = self.context.scope
             if scope.categories is not None:
-                docs = _latest(api, categories(api, scope.categories))
+                docs = _latest(api, scope.categories)
             else:
                 assert scope.topic_ids is not None
                 docs = self._topics(api, scope.topic_ids)
@@ -71,7 +71,9 @@ class Discourse(PublicSnapshot[Settings, Scope]):
                 yield doc
 
 
-def _latest(api, selected: dict[int, bool]) -> Iterator[Document]:
+def _latest(api, paths: list[str]) -> Iterator[Document]:
+    selected = categories(api, paths)
+    checked_site = False
     before = None
     while True:
         params: dict[str, int] = {} if before is None else {"before": before}
@@ -100,7 +102,10 @@ def _latest(api, selected: dict[int, bool]) -> Iterator[Document]:
                 continue
             category = positive_id(post.get("category_id"))
             if category not in selected:
-                raise error
+                if checked_site:
+                    raise error
+                selected[category] = uncategorized(api, category, "*" in paths)
+                checked_site = True
             if selected[category]:
                 topic = positive_id(post.get("topic_id"))
                 title = _title(post.get("topic_title"))

@@ -50,8 +50,12 @@ categories = ["support", "docs/internal"]
 ```
 
 Use up to 256 unique paths. Copy the slugs between `/c/` and the category number
-in the URL. For example, `/c/docs/internal/42` gives `docs/internal`. A named
-category includes its subcategories. The wildcard skips every category marked
+in the URL. For example, `/c/docs/internal/42` gives `docs/internal`. Copy each
+segment exactly as it appears in the URL. Discourse can percent-encode non-ASCII
+text (`%E6%B5%8B`) or use `<id>-category` for an empty slug (`5-category`).
+
+A named category includes its subcategories. The wildcard includes public posts
+in Uncategorized even when it is absent from the category list. It skips any category marked
 `read_restricted`. To include one, name its full path. Naming only its parent
 does not include it. The category must still be visible while signed out.
 If any path is unknown or a category lacks a valid

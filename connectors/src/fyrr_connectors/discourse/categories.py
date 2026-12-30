@@ -15,6 +15,18 @@ def positive_id(value) -> int:
     return value
 
 
+def _checked(value) -> dict:
+    if not isinstance(value, dict) or value.keys() & {"error", "errors", "partial", "truncated"}:
+        raise ValueError("invalid_page")
+    return value
+
+
+def _category_id(row: dict) -> int:
+    if type(_checked(row).get("read_restricted")) is not bool:
+        raise ValueError("invalid_page")
+    return positive_id(row.get("id"))
+
+
 def _pages(api, parent: int | None) -> Iterator[dict]:
     params = {"include_subcategories": "true"}
     if parent is not None:
@@ -22,17 +34,13 @@ def _pages(api, parent: int | None) -> Iterator[dict]:
     for page in count(1):
         if page > 1:
             params["page"] = str(page)
-        data = api.get("/categories.json", params=params)
-        error = ValueError("invalid_page")
-        if not isinstance(data, dict) or not isinstance(group := data.get("category_list"), dict):
-            raise error
-        if any(row.keys() & {"error", "errors", "partial", "truncated"} for row in (data, group)):
-            raise error
-        rows = entries(group.get("categories"), error)
-        yield from rows
-        # Lazy loading returns 20 parents plus a preview of their children.
-        if sum(row.get("parent_category_id", parent) == parent for row in rows) < 20:
+        data = _checked(api.get("/categories.json", params=params))
+        group = _checked(data.get("category_list"))
+        rows = entries(group.get("categories"), ValueError("invalid_page"))
+        # Discourse can prune Uncategorized after applying the page limit.
+        if not rows:
             return
+        yield from rows
 
 
 def _complete(row, children: dict[int, dict]) -> bool:
@@ -62,16 +70,17 @@ def categories(api, paths: list[str]) -> dict[int, bool]:
     seen: set[int] = set()
 
     def add(row, parent=None):
-        identity = positive_id(row.get("id"))
+        identity = _category_id(row)
         actual = row.get("parent_category_id", parent)
         if actual is not None:
             actual = positive_id(actual)
         slug = row.get("slug")
+        if slug == "":
+            # Category#slug_for_url substitutes the ID when transliteration fails.
+            slug = row["slug"] = f"{identity}-category"
         if (
-            row.keys() & {"error", "errors", "partial", "truncated"}
-            or not isinstance(slug, str)
+            not isinstance(slug, str)
             or not SLUG.fullmatch(slug)
-            or type(row.get("read_restricted")) is not bool
             or (parent is not None and actual != parent)
             or identity in seen
         ):
@@ -121,3 +130,22 @@ def categories(api, paths: list[str]) -> dict[int, bool]:
     if "*" not in requested and not requested <= found:
         raise ConfigError("scope.categories", "unknown category path")
     return selected
+
+
+def uncategorized(api, identity: int, wildcard: bool) -> bool:
+    """Only the site's Uncategorized ID can appear outside the category tree."""
+    error = ValueError("invalid_page")
+    site = _checked(api.get("/site.json", params={}))
+    if positive_id(site.get("uncategorized_category_id")) != identity:
+        raise error
+
+    # Lazy loading can omit the category metadata from the site response too.
+    rows = [row for row in entries(site.get("categories", []), error) if row.get("id") == identity]
+    if not rows:
+        if not wildcard:
+            return False
+        data = _checked(api.get(f"/c/{identity}/show.json", params={}))
+        rows = [_checked(data.get("category"))]
+    if len(rows) != 1 or _category_id(rows[0]) != identity:
+        raise error
+    return wildcard and not rows[0]["read_restricted"]
