@@ -22,7 +22,7 @@ from mail_parts import bodies, check_repair, wire_headers
 from fyrr_connectors import runtime, testkit
 from fyrr_connectors.config import ConfigError
 from fyrr_connectors.imap.config import Scope
-from fyrr_connectors.validate import MAX_CURSOR_BYTES
+from fyrr_connectors.validate import MAX_CURSOR_BYTES, check_cursor
 
 
 @pytest.fixture(scope="module")
@@ -457,6 +457,12 @@ def test_incremental(mailbox, commands):
 
     assert walk() == ([], [])
     assert commands.count(select) == commands.count(FETCH_FLAGS) == 1
+    # A corrupt proof invalidates the entire cursor, including its overflow marker.
+    corrupt = first.cursor.replace(":all::", ":" + "/" * 20 + ":*:")
+    [repaired] = _scan(settings, SCOPE, known).content(corrupt)
+    commands.clear()
+    assert not list(_scan(settings, SCOPE, known).content(repaired.cursor))
+    assert not any(b"BODY" in c for c in commands)
     flags = responses[FETCH_FLAGS]
     for damaged in (
         flags.split(b"* 4")[0],
@@ -694,12 +700,9 @@ def test_large_refresh(mailbox, monkeypatch, commands, switch):
     }
 
 
-@pytest.mark.parametrize("gap", ["unflagged", "relisted", "legacy", "overflow"])
-def test_refresh_gaps(mailbox, monkeypatch, commands, gap):
+def _refresh_mailbox(mailbox, monkeypatch, scope, earlier):
     settings, _, responses = mailbox
     monkeypatch.setattr("fyrr_connectors.imap.connector._MAX_PROOFS", 3)
-    scope = SCOPE if gap == "legacy" else {"mailboxes": ["*"]}
-    earlier = {"relisted": ["Archive"], "overflow": ["F1", "F2", "F3", "F4"]}.get(gap, [])
     listing = b'LIST "" "*"'
     responses[listing] = b'* LIST (\\Trash) "/" Trash\r\n* LIST () "/" Z\r\n'
     select = b"* 6 EXISTS\r\n* OK [UIDVALIDITY 13] epoch\r\n"
@@ -716,7 +719,28 @@ def test_refresh_gaps(mailbox, monkeypatch, commands, gap):
     [first] = _scan(settings, scope, {}, reader="grp:old").content(None)
     known = {row["root_id"]: row["source_revision"] for row in first.changes.to_pylist()}
     pending = set(known)
-    cursor = first.cursor
+    cursors = [first.cursor]
+
+    def sync():
+        before = len(cursors)
+        for batch in _scan(settings, scope, known, reader="grp:new").content(cursors[-1]):
+            check_cursor("cursor", batch.cursor)
+            cursors.append(batch.cursor)
+            for row in batch.changes.to_pylist():
+                assert row["op"] == "upsert" and row["readers"] == ["grp:new"]
+                pending.remove(row["root_id"])
+                known[row["root_id"]] = row["source_revision"]
+        return len(cursors) - before
+
+    return responses, pending, cursors, sync
+
+
+@pytest.mark.parametrize("gap", ["unflagged", "relisted", "legacy", "overflow"])
+def test_refresh_gaps(mailbox, monkeypatch, commands, gap):
+    scope = SCOPE if gap == "legacy" else {"mailboxes": ["*"]}
+    earlier = {"relisted": ["Archive"], "overflow": ["F1", "F2", "F3", "F4"]}.get(gap, [])
+    responses, pending, _, sync = _refresh_mailbox(mailbox, monkeypatch, scope, earlier)
+    listing = b'LIST "" "*"'
     original = responses.copy()
     if gap == "legacy":
         # The body fetch hides UID 5, but confirmation already sees it again.
@@ -739,12 +763,7 @@ def test_refresh_gaps(mailbox, monkeypatch, commands, gap):
             if attempt < len(budgets):
                 patch.setattr("fyrr_connectors.imap.connector.MAX_REQUESTS", budgets[attempt])
             try:
-                for batch in _scan(settings, scope, known, reader="grp:new").content(cursor):
-                    cursor = batch.cursor
-                    for row in batch.changes.to_pylist():
-                        assert row["op"] == "upsert" and row["readers"] == ["grp:new"]
-                        pending.remove(row["root_id"])
-                        known[row["root_id"]] = row["source_revision"]
+                sync()
             except RuntimeError as error:
                 assert attempt < len(budgets) and str(error) == "request_limit"
             else:
@@ -752,7 +771,56 @@ def test_refresh_gaps(mailbox, monkeypatch, commands, gap):
         responses.update(original)
     assert not pending
     commands.clear()
-    assert not list(_scan(settings, scope, known, reader="grp:new").content(cursor))
+    assert not sync()
+    assert not any(b"BODY" in command for command in commands)
+
+
+@pytest.mark.parametrize("gap", ["folder", "unflagged", "legacy", "overflow"])
+def test_interrupted_retry(mailbox, monkeypatch, commands, gap):
+    scope = SCOPE if gap == "legacy" else {"mailboxes": ["*"]}
+    earlier = {"folder": ["Archive", "F2"], "overflow": ["Archive", "F2", "F3"]}.get(gap, [])
+    responses, pending, cursors, sync = _refresh_mailbox(mailbox, monkeypatch, scope, earlier)
+    original = responses.copy()
+
+    # Finish a refresh with folders to retry. The UID flags in the second
+    # walk already show the two messages hidden in the first walk.
+    if earlier:
+        for folder in earlier:
+            responses[f'EXAMINE "{folder}"'.encode()] = None
+    else:
+        for uid in (5, 6):
+            responses[_fetch(uid)] = _literal(
+                b"UID %d FLAGS (\\Deleted) " % uid, b"\r\nBody", seq=uid - 4
+            )
+    sync()
+    assert pending
+
+    # Miss Archive or UID 5 again, then stop after advancing beyond it.
+    responses.update(original)
+    if earlier:
+        responses[b'EXAMINE "Archive"'] = None
+    else:
+        responses[FETCH_FLAGS] = responses[FETCH_FLAGS].replace(
+            b"UID 5 FLAGS ()", b"UID 5 FLAGS (\\Deleted)"
+        )
+    if gap == "legacy":
+        responses[_fetch(9)] = b"* BYE server closing\r\n"
+        with pytest.raises(ValueError, match="imap_read_failed"):
+            sync()
+    else:
+        with monkeypatch.context() as patch:
+            patch.setattr("fyrr_connectors.imap.connector.MAX_REQUESTS", 7 if earlier else 6)
+            with pytest.raises(RuntimeError, match="request_limit"):
+                sync()
+    if gap == "overflow":
+        # Three deferred folders plus one new gap cannot share three slots.
+        assert ":*:" in cursors[-1]
+    responses.update(original)
+    sync()
+    sync()
+    assert not pending
+    commands.clear()
+    assert not sync()
     assert not any(b"BODY" in command for command in commands)
 
 

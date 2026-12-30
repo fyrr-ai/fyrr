@@ -460,6 +460,8 @@ def _pack(hashes: set[bytes]) -> str:
 
 
 def _unpack(saved: str) -> set[bytes]:
+    if len(saved) % 20:
+        raise ValueError("invalid fingerprint length")
     data = base64.b85decode(saved)
     return {data[i : i + 16] for i in range(0, len(data), 16)}
 
@@ -519,6 +521,7 @@ class IMAP(DelegatedSnapshot[config.Settings, config.Scope]):
         verified: dict[str, str] = {}
         resume = ""
         deferred: set[bytes] = set()
+        carry: set[bytes] = set()
         overflow = False
         incremental = not known
         large = False
@@ -530,7 +533,9 @@ class IMAP(DelegatedSnapshot[config.Settings, config.Scope]):
                 quarantined = _unpack(bad)
                 overflow = retry == "*"
                 if not overflow:
-                    deferred = _unpack(retry)
+                    current, _, following = retry.partition(",")
+                    deferred = _unpack(current)
+                    carry = _unpack(following)
                 large = proof == "-"
                 if proof == "all":
                     incremental = True
@@ -540,8 +545,10 @@ class IMAP(DelegatedSnapshot[config.Settings, config.Scope]):
                     incremental = verified == known and not resume
             except ValueError:
                 resume = ""
+                overflow = False
                 quarantined.clear()
                 deferred.clear()
+                carry.clear()
 
         self._prior = known
         self._quarantined = quarantined
@@ -577,17 +584,28 @@ class IMAP(DelegatedSnapshot[config.Settings, config.Scope]):
             retry = {_fingerprint(folder, "") for folder in islice(missing, _MAX_PROOFS + 1)}
             if not incremental or deferred:
                 retry.update(_fingerprint(folder, "") for folder in self._unread_parts)
-            large |= len(verified) + len(retry | deferred) > _MAX_PROOFS
-            if interrupted or (large and not incremental):
-                retry.update(deferred)
+            # On a retry pass, the remaining work and gaps behind the
+            # watermark have different lifetimes. Only the gaps survive
+            # completion, even if the same folder belongs to both sets.
+            following = set()
+            if incremental:
+                retry.update(carry)
+                if interrupted:
+                    retry, following = deferred, retry
+            else:
+                large |= len(verified) + len(retry | deferred) > _MAX_PROOFS
+                if interrupted or large:
+                    retry.update(deferred)
             # Finish the pass before restarting it. A recovered folder can
             # otherwise erase the evidence that earlier gaps did not fit.
-            if overflow or len(retry) > _MAX_PROOFS:
+            if overflow or len(retry) + len(following) > _MAX_PROOFS:
                 if not interrupted:
                     return f"{stamp}:{_pack(quarantined)}:::"
                 saved = "*"
             else:
                 saved = _pack(retry)
+                if following:
+                    saved += "," + _pack(following)
             if incremental or (large and not interrupted):
                 proof = "all"
             elif large:
@@ -648,8 +666,10 @@ class IMAP(DelegatedSnapshot[config.Settings, config.Scope]):
                         verified[root] = revision
                 sent = checkpoint(not complete)
                 yield replace(batch, cursor=sent)
-        except RuntimeError as error:
-            if str(error) == "request_limit":
+        except (RuntimeError, ValueError) as error:
+            if str(error) == "request_limit" or (
+                str(error) == "imap_read_failed" and last != resume
+            ):
                 # A prefix of unchanged rows or a second walk may have no batch.
                 yield from save_progress(True)
             raise
