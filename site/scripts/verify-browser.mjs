@@ -26,6 +26,7 @@ try {
         await page.waitForURL(base + path);
         await page.locator('h1').waitFor();
         await page.goBack();
+        await page.waitForURL(base + source);
       }
     }
     for (const [, entries] of navigation) for (const [file] of entries) {

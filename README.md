@@ -23,9 +23,11 @@ Lose the sandbox, [verify the failed check without a transcript](https://fyrr.de
 and see why a second reader can open the code but not the incident. For a separate Rust
 example, see [how identical call syntax can resolve to different functions](https://fyrr.dev/blog/proving-a-call).
 
-A worker can send a finding to the assigned reviewer. The runner requires an
-independent review and rechecks source access at pickup. The full workflow from
-restart in another installed client through review is still in development.
+With a v0.3.0 development build, a worker can send a finding to the assigned
+reviewer or a named worker. The runner rechecks source access at pickup and
+requires independent review for reviewers and for any finding sent with
+`--conclusion`. The full workflow from restart in another installed client
+through review is still in development.
 
 Use the same open source full-text and vector search in [your AI client](docs/connect.md)
 or [team chat](docs/team-chat.md). Neither needs a runner.
