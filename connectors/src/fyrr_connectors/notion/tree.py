@@ -16,7 +16,7 @@ from datetime import datetime
 from functools import partial
 from typing import Any
 
-from .client import ApiError, Client
+from .client import OLDEST_FIRST, ApiError, Client
 from .render import NESTING, Text
 
 #: A parent chain longer than this is treated as out of scope.
@@ -29,7 +29,6 @@ _PARENTS = {
     "data_source_id": "data_sources",
     "block_id": "blocks",
 }
-_OLDEST_FIRST = {"sorts": [{"timestamp": "created_time", "direction": "ascending"}]}
 
 
 def ident(value: object) -> str:
@@ -220,11 +219,15 @@ class Tree:
             self.incomplete.discard(page_id)
         return children
 
-    def _row(self, row: Mapping[str, Any], at: datetime) -> Ref | None:
+    def _row(self, row: Mapping[str, Any], at: datetime, seen: set[str]) -> Ref | None:
         """What a row of a query is: a page or, in a wiki, a database, which
         Notion gives as each of its data sources. None for one that is trashed,
-        gone or not shared."""
+        gone, not shared or already read in an overlapping query."""
         kind, row_id = row.get("object"), ident(row.get("id"))
+        if row_id in seen:
+            return None
+        seen.add(row_id)
+        self._take()
         if kind == "page":
             return None if trashed(row) else Ref("page", row_id, row, at)
         if kind != "data_source":
@@ -269,11 +272,10 @@ class Tree:
                 raise ValueError("notion_response_invalid")
             try:
                 query = f"data_sources/{ident(source.get('id'))}/query"
-                for rows in self._client.pages(query, _OLDEST_FIRST):
+                seen: set[str] = set()
+                for rows in self._client.pages(query, OLDEST_FIRST):
                     at = self._client.server_time
-                    for _ in rows:
-                        self._take()
-                    yield [ref for row in rows if (ref := self._row(row, at))]
+                    yield [ref for row in rows if (ref := self._row(row, at, seen))]
             except ApiError as error:
                 if not error.missing:
                     raise

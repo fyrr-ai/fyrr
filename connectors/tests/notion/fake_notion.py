@@ -88,6 +88,7 @@ def _error(status: int, code: str) -> tuple[int, dict[str, Any]]:
 class FakeNotion:
     def __init__(self, page_size: int = 2) -> None:
         self.page_size = page_size
+        self.query_limit: int | None = None
         self.token = TOKEN
         self.pages: dict[str, dict[str, Any]] = {}
         self.databases: dict[str, dict[str, Any]] = {}
@@ -559,7 +560,11 @@ class FakeNotion:
             ]
             if (arguments.get("sorts") or [{}])[0].get("direction") == "descending":
                 rows.reverse()
-            return 200, self._listed(rows, arguments)
+            if "filter" in arguments:
+                assert arguments["filter"]["timestamp"] == "created_time"
+                start = arguments["filter"]["created_time"]["on_or_after"]
+                rows = [row for row in rows if row["created_time"] >= start]
+            return 200, self._limited(rows, arguments)
         if call == ("GET", "users", None) and node:
             if not self.user_capability:
                 return _error(403, "restricted_resource")
@@ -581,7 +586,20 @@ class FakeNotion:
         newest_first = (arguments.get("sort") or {}).get("direction") != "ascending"
         found.sort(key=lambda page: page["id"])
         found.sort(key=lambda page: page["last_edited_time"], reverse=newest_first)
-        return self._listed(found, arguments)
+        return self._limited(found, arguments)
+
+    def _limited(self, rows: list[Any], arguments: dict[str, Any]) -> dict[str, Any]:
+        if self.query_limit is None:
+            return self._listed(rows, arguments)
+        body = self._listed(rows[: self.query_limit], arguments)
+        if len(rows) > self.query_limit:
+            body["request_status"] = {
+                "type": "incomplete",
+                "incomplete_reason": "query_result_limit_reached",
+            }
+        else:
+            body["request_status"] = {"type": "complete"}
+        return body
 
 
 def matcher(spec: Mapping[str, Any]) -> Match:

@@ -18,6 +18,7 @@ from .. import _http
 
 API_VERSION = "2025-09-03"
 PAGE_SIZE = 100
+OLDEST_FIRST = {"sorts": [{"timestamp": "created_time", "direction": "ascending"}]}
 MAX_WAIT_SECONDS = 60.0
 #: Connect, then read.
 TIMEOUT_SECONDS = (10, 60)
@@ -67,6 +68,15 @@ class ApiError(_http.ApiError):
         )
 
 
+def instant(value: object) -> datetime | None:
+    """A Notion timestamp; None for anything else."""
+    try:
+        parsed = datetime.fromisoformat(value) if isinstance(value, str) else None
+    except ValueError:
+        return None
+    return parsed if parsed is not None and parsed.tzinfo is not None else None
+
+
 def session(token: str) -> requests.Session:
     """A session of the integration. The tests replace this function."""
     opened = _http.session({"Authorization": f"Bearer {token}", "Notion-Version": API_VERSION})
@@ -81,6 +91,15 @@ def _code(data: bytes) -> str:
     except (ValueError, KeyError, TypeError):
         return ""
     return code if isinstance(code, str) and code in _CODES else ""
+
+
+def _incomplete(body: dict[str, Any]) -> bool:
+    if "request_status" not in body:
+        return False
+    status = body["request_status"]
+    if not isinstance(status, dict) or status.get("type") not in ("complete", "incomplete"):
+        raise ValueError("notion_response_invalid")
+    return status["type"] == "incomplete"
 
 
 class Client:
@@ -151,10 +170,14 @@ class Client:
     def pages(
         self, path: str, query: dict[str, Any] | None = None
     ) -> Iterator[list[dict[str, Any]]]:
-        """Every page of a list call, or an error: never a short list. With a
-        `query` the call is a POST (search, data-source query)."""
+        """Read blocks and database rows to the end or fail. Search only supplies
+        hints, so a capped search can still return the pages it found."""
         cursor: str | None = None
         seen: set[str] = set()
+        can_resume = query == OLDEST_FIRST
+        incomplete = False
+        start: datetime | None = None
+        last_created: object = None
         for _ in range(_http.MAX_PAGES):
             paging: dict[str, Any] = {"page_size": PAGE_SIZE}
             if cursor is not None:
@@ -162,13 +185,50 @@ class Client:
             if query is None:
                 body = self._request("GET", path, params=paging)
             else:
-                body = self._request("POST", path, body=query | paging)
+                try:
+                    body = self._request("POST", path, body=query | paging)
+                except ApiError as error:
+                    # A missing source normally ends its branch. After a cutoff
+                    # it cannot establish that the rest of the rows are gone.
+                    if error.missing and (incomplete or start is not None):
+                        raise ValueError("notion_paging_invalid") from error
+                    raise
             results = _http.entries(body.get("results"), ValueError("notion_response_invalid"))
             if not isinstance(body.get("has_more"), bool):
                 raise ValueError("notion_response_invalid")
+            # Any page can signal the 10,000-result cap, even before the last cursor.
+            if _incomplete(body) and path != "search":
+                if not can_resume:
+                    raise ValueError("notion_paging_invalid")
+                incomplete = True
+            if can_resume:
+                # A partial data source in a wiki may omit its creation time.
+                for row in reversed(results):
+                    if "created_time" in row or row.get("object") != "data_source":
+                        last_created = row.get("created_time")
+                        break
             yield results
             if not body["has_more"]:
-                return
+                if not incomplete:
+                    return
+                boundary = instant(last_created)
+                if boundary is None:
+                    raise ValueError("notion_response_invalid")
+                if start is not None and boundary <= start:
+                    raise ValueError("notion_paging_invalid")
+                # Include every row tied at the cutoff. Tree.rows skips repeats by ID.
+                query = OLDEST_FIRST | {
+                    "filter": {
+                        "timestamp": "created_time",
+                        "created_time": {"on_or_after": last_created},
+                    }
+                }
+                start = boundary
+                last_created = None
+                incomplete = False
+                cursor = None
+                seen.clear()
+                continue
             cursor = body.get("next_cursor")
             # A cursor that does not advance would page forever.
             if not isinstance(cursor, str) or not cursor or cursor in seen:

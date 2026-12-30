@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from ..validate import MAX_CURSOR_BYTES
-from .client import Client
+from .client import Client, instant
 from .tree import ident
 
 #: How far below the watermark search is read again: its index lags.
@@ -35,15 +35,6 @@ _SEARCH = {
     "filter": {"property": "object", "value": "page"},
     "sort": {"direction": "descending", "timestamp": "last_edited_time"},
 }
-
-
-def instant(value: object) -> datetime | None:
-    """A Notion timestamp; None for anything else."""
-    try:
-        parsed = datetime.fromisoformat(value) if isinstance(value, str) else None
-    except ValueError:
-        return None
-    return parsed if parsed is not None and parsed.tzinfo is not None else None
 
 
 def later(stamp: object, than: str) -> str:

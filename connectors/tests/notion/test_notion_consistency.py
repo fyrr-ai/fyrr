@@ -37,6 +37,9 @@ def test_ancestor_denial_is_out_of_scope_but_outage_raises(notion, index, status
         "missing_sources",
         "invalid_row",
         "row_without_database",
+        "unknown_status",
+        "null_status",
+        "invalid_boundary",
     ],
 )
 def test_malformed_data_never_completes_a_listing(notion, index, monkeypatch, corruption):
@@ -59,6 +62,13 @@ def test_malformed_data_never_completes_a_listing(notion, index, monkeypatch, co
             body["results"][0]["object"] = "not-a-page"
         if path.endswith("/query") and corruption == "row_without_database":
             body["results"][0] |= {"object": "data_source", "parent": {"type": "workspace"}}
+        if path.endswith("/query") and corruption == "unknown_status":
+            body["request_status"] = {"type": "unknown"}
+        if path.endswith("/query") and corruption == "null_status":
+            body["request_status"] = None
+        if path.endswith("/query") and corruption == "invalid_boundary":
+            body["request_status"] = {"type": "incomplete"}
+            body["results"][0]["created_time"] = "invalid"
         return status, body
 
     monkeypatch.setattr(notion, "_answer", answer)
@@ -67,6 +77,42 @@ def test_malformed_data_never_completes_a_listing(notion, index, monkeypatch, co
         for part in index.run("reconcile"):
             parts.append(part)
     assert not any(part.complete for part in parts)
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_a_stalled_query_never_authorizes_deletion(notion, index, monkeypatch, missing):
+    notion.database("tasks", "root")
+    rows = [notion.row(f"task-{i}", "tasks") for i in range(5)]
+    for row in rows:
+        notion.pages[row]["created"] = notion.pages[rows[0]]["created"]
+    notion.hidden.update(rows)
+    index.sync()
+    before = index.revisions.copy()
+    assert set(before) == set(rows)
+    notion.requests.clear()
+    notion.query_limit = 4
+    original = notion._answer
+
+    def answer(method, path, arguments):
+        status, body = original(method, path, arguments)
+        if path.endswith("/query") and not body["has_more"]:
+            # Only the first answer warns that this query is incomplete.
+            body.pop("request_status")
+        return status, body
+
+    monkeypatch.setattr(notion, "_answer", answer)
+    if missing:
+        notion.fail(lambda path, args: path.endswith("/query") and "filter" in args, 404, times=2)
+    index.limits["max_rows"] = 1
+    parts = []
+    with pytest.raises(ValueError, match="notion_paging_invalid"):
+        parts.extend(index.run("reconcile"))
+    assert parts and not any(part.last or part.complete for part in parts)
+    assert notion.count("/query$") == (3 if missing else 4)
+    index.cursor = None
+    with pytest.raises(ValueError, match="notion_paging_invalid"):
+        index.sync()
+    assert index.revisions == before
 
 
 @pytest.mark.parametrize("field", ["since", "roots", "walks", "path"])

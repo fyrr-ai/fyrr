@@ -85,6 +85,10 @@ dashes.
 - The connector makes about three requests a second. A complete listing reads every
   page, so a large workspace may need a longer `--timeout` for
   `fyrr writer sync --kind reconcile`.
+- When [Notion stops a query at 10,000 rows](https://developers.notion.com/guides/data-apis/query-large-data-sources),
+  the connector starts another query at the last row's creation time and skips
+  repeated IDs. If it cannot advance past that time, the sync fails. An incomplete
+  listing never authorizes deletions.
 - One listing counts every page, row and block, and fails above 100,000. Pages may be 100
   levels deep. Split a larger tree into several sources.
 - A page that is moved during a listing can disappear and come back with the next sync.
