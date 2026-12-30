@@ -35,7 +35,7 @@ def _counted_pages(api, path: str, params: dict, invalid: ValueError) -> Iterato
 
     # Count the whole collection before filtering out drafts or non-users.
     total = 0
-    limit = ValueError("document_limit") if path.endswith("/messages") else None
+    limit = ValueError("document_limit") if path.endswith(("/messages", "/calendarView")) else None
     for item in pages(api, path, params=params, get_page=get_page, entry_limit_error=limit):
         total += 1
         yield item
