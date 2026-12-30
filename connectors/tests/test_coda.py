@@ -428,6 +428,7 @@ def test_documents(documents):
 @pytest.mark.parametrize(
     "path,status,reason",
     [
+        (PAGES, 400, "transient_failure"),
         (PAGES, 403, "forbidden"),
         (PAGES, 404, "not_found"),
         (MORE_PAGES, 500, "transient_failure"),
@@ -449,11 +450,14 @@ def test_unread_document(documents, monkeypatch, path, status, reason):
     assert {d.root_id: d.readers for d in grants.documents} == {
         root: both if root == other else bob for root in known
     }
+    [members] = scan(known, DOCS).members(None)
+    assert [u.id for u in members.users] == ["profile:docs:alice", "profile:docs:bob"]
 
     data[path] = (status, {})
+    views["Bearer alice"][OTHER] = {"items": []}
     [grants] = scan(known, DOCS).permissions(None)
-    expected = {other: both}
-    if status < 500:
+    expected = {other: bob}
+    if reason != "transient_failure":
         expected.update({root: () for root in known if root != other})
     assert {d.root_id: d.readers for d in grants.documents} == expected
     data[OTHER_CONTENT]["items"] = [line(1, "Updated")]
@@ -468,6 +472,21 @@ def test_unread_document(documents, monkeypatch, path, status, reason):
     [deleted] = scan(known, DOCS).content(first.cursor)
     [row] = deleted.changes.to_pylist()
     assert (row["op"], row["root_id"]) == ("delete", other)
+
+
+def test_reader_revision(documents):
+    scan, views, _ = documents
+    data = views[PRIMARY]
+    [first] = scan({}, DOCS).content(None)
+    known = {r["root_id"]: r["source_revision"] for r in first.changes.to_pylist()}
+    views["Bearer bob"] = data
+    views["Bearer alice"] = {**data, OTHER_CONTENT: {**data[OTHER_CONTENT], "items": []}}
+    [grants] = scan(known, DOCS).permissions(None)
+    bob = ("usr:profile:docs:bob",)
+    assert {d.root_id: d.readers for d in grants.documents} == {
+        root: bob if root == "coda:other:canvas-A" else ("usr:profile:docs:alice", *bob)
+        for root in known
+    }
 
 
 def test_partial_listing(coda, monkeypatch):

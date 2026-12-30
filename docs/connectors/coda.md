@@ -54,7 +54,7 @@ account's documents. The multi-document tests use a stand-in for Coda.
 `doc_ids = ["*"]` is disabled until a live test confirms that `folderId`
 also lists documents the account has never opened.
 
-With `doc_ids`, if a document returns 403, 404 or a persistent 5xx error,
+With `doc_ids`, if a document returns 400, 403, 404 or a persistent 5xx error,
 fyrr reports it as unread, keeps its indexed pages and continues with the
 others. If a listed page disappears before its text arrives, fyrr keeps its
 previous revision until two walks omit the page. Remove a document ID from
@@ -95,8 +95,10 @@ and each reader profile.
 
 ## Limits
 
-- Right after an edit, Coda can answer that its copy is not up to date yet. The run then
-  fails; sync again a little later.
+- fyrr requests `X-Coda-Doc-Version: latest`. Right after an edit, Coda can
+  return HTTP 400 while its API catches up. With `doc_id`, the run fails.
+  Try again later. With `doc_ids`, fyrr keeps that document's indexed pages
+  and continues syncing the other documents.
 - A page may have up to 100,000 lines and 16 MiB of text.
 - **Needs v0.3.0.** A page goes into [quarantine](../architecture.md#terms) if it is
   larger, has no name, has an unknown content type or contains unreadable lines.

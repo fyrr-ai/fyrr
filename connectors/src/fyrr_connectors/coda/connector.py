@@ -242,7 +242,7 @@ class Coda(DelegatedSnapshot[Settings, Scope], ItemScan[Settings, Scope]):
                     status = getattr(error, "status", 0)
                     if status in (403, 404) and not getattr(error, "transient", False):
                         self._unread_parts[doc] = "forbidden" if status == 403 else "not_found"
-                    elif 500 <= status < 600:
+                    elif status == 400 or 500 <= status < 600:
                         self._unread_parts.setdefault(doc, "transient_failure")
                     else:
                         raise
