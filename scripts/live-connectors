@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import requests
+from live_accounts import confluence_identity
 from live_catalog import FIELDS, GROUPS, ISOLATED, PUBLIC, SIMULATED, SYNCED, TERMS
 
 from fyrr_connectors import testkit
@@ -28,6 +29,7 @@ CONFIG = Path.home() / ".config/fyrr"
 # These grant source groups. The members sync names who is in them, and only a
 # source account linked to the local user counts.
 GROUPED = {"jira"}
+CONFLUENCE_IDENTITY = "confluence-identity"
 OAUTH = {
     "servicenow": (
         r"https://[a-zA-Z0-9-]+\.service-now\.com",
@@ -122,6 +124,8 @@ def directory(key, account):
 
 
 def check(binary, name, case, credentials, work, endpoint):
+    if name == CONFLUENCE_IDENTITY:
+        return confluence_identity.observe(case, credentials)
     if name in SYNCED:
         module = importlib.import_module("live_accounts." + name.replace("-", "_"))
         query, root = case["expected"]["query"], case["expected"]["root_id"]
@@ -408,9 +412,13 @@ def isolated(binary, name, endpoint):
     return status.replace("PASS", "SIMULATED") if simulated else status
 
 
-def probe(binary, name, case, local, endpoint):
+def probe(binary, name, cases, local, endpoint):
     # Send just this account to the child via stdin. Never echo SDK or CLI output.
-    credentials = {key: credential(name, key, local) for key in SYNCED.get(name, ())}
+    provider = "confluence" if name == CONFLUENCE_IDENTITY else name
+    if provider not in cases:
+        raise MissingInput
+    case = cases[provider]
+    credentials = {key: credential(provider, key, local) for key in SYNCED.get(provider, ())}
     if name in FIELDS:
         credentials[FIELDS[name]] = access_token(name, case["settings"], local)
     with tempfile.TemporaryDirectory() as work:
@@ -425,6 +433,8 @@ def probe(binary, name, case, local, endpoint):
     if result.returncode:
         return "FAIL (probe)"
     status = json.loads(result.stdout)
+    if name == CONFLUENCE_IDENTITY:
+        return confluence_identity.Observation(status).value
     if status not in {
         "PASS (synced, revoked, restored)",
         "OBSERVED (public search)",
@@ -462,10 +472,13 @@ def main():
         help="run all disposable services or one group",
     )
     parser.add_argument("--local", action="store_true", help="use private Fyrr test files")
-    parser.add_argument("--only", help="run a single external probe")
+    parser.add_argument(
+        "--only",
+        help="run one probe, e.g. confluence-identity for read-only profile visibility",
+    )
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/fyrr")
     args = parser.parse_args()
-    binary = args.binary.resolve(strict=True)
+    binary = args.binary.resolve(strict=args.only != CONFLUENCE_IDENTITY)
     if not args.isolated:
         raw = (
             (CONFIG / "live-scopes.json").read_text()
@@ -495,7 +508,7 @@ def main():
         names = (
             GROUPS.get(args.isolated, ISOLATED)
             if args.isolated
-            else sorted(PUBLIC.keys() | FIELDS.keys() | SYNCED.keys())
+            else [*sorted(PUBLIC.keys() | FIELDS.keys() | SYNCED.keys()), CONFLUENCE_IDENTITY]
         )
         if args.only:
             names = [args.only]
@@ -507,9 +520,7 @@ def main():
                 if args.isolated:
                     status = isolated(binary, name, endpoint)
                 else:
-                    if name not in cases:
-                        raise MissingInput
-                    status = probe(binary, name, cases[name], args.local, endpoint)
+                    status = probe(binary, name, cases, args.local, endpoint)
                 failed |= status.startswith("FAIL")
             except MissingInput:
                 status = "MISSING (check test inputs)"
