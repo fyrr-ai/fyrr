@@ -155,7 +155,7 @@ def test_jira_membership_exception_never_reads_static_unsecured_issue(jira, jira
 @pytest.mark.parametrize(
     "scope", [{"projects": [1, 2]}, {"project_keys": ["*"]}, {"project_keys": ["OPS", "ENG"]}]
 )
-@pytest.mark.parametrize("change", ["removed", "archived", "team_managed", "public_browse"])
+@pytest.mark.parametrize("change", ["removed", "archived", "service", "public_browse"])
 def test_jira_project_is_emptied_without_failing_other_project(jira, jira_index, scope, change):
     jira_index.mode = "sync"
     jira.project(1, key="OPS")
@@ -176,8 +176,8 @@ def test_jira_project_is_emptied_without_failing_other_project(jira, jira_index,
             del jira.projects[1]
     elif change == "archived":
         jira.projects[1]["archived"] = True
-    elif change == "team_managed":
-        jira.projects[1]["simplified"] = True
+    elif change == "service":
+        jira.projects[1]["projectTypeKey"] = "service_desk"
     else:
         jira.browse(1, {"type": "public"})
     batches = list(jira_index.run("permissions", cursor))
@@ -190,7 +190,7 @@ def test_jira_project_is_emptied_without_failing_other_project(jira, jira_index,
 
 
 @pytest.mark.parametrize("scope", [{"projects": [1, 2]}, {"jql": "status != Closed"}])
-@pytest.mark.parametrize("change", ["team_managed", "public_browse"])
+@pytest.mark.parametrize("change", ["service", "public_browse"])
 @pytest.mark.parametrize("selection", ["present", "missing", "missing_full"])
 def test_jira_moved_issue_loses_direct_readers_before_content(
     jira, jira_index, scope, change, selection
@@ -214,8 +214,8 @@ def test_jira_moved_issue_loses_direct_readers_before_content(
             jira.edit(303, status={"name": "Closed"})
         else:
             jira.archive(303)
-    if change == "team_managed":
-        jira.projects[2]["simplified"] = True
+    if change == "service":
+        jira.projects[2]["projectTypeKey"] = "service_desk"
     else:
         jira.browse(2, {"type": "public"})
     jira.clock += 901
@@ -437,3 +437,197 @@ def test_jira_custom_field_holder_replacement_revisits_erased_dynamic_bindings(
     latest, _ = readers(jira_index, cursor)
     assert set(latest) == set(original)
     assert all(not any(t.startswith("usr:") for t in d.readers) for d in latest.values())
+
+
+def test_jira_team_and_company_projects_share_a_source(jira, jira_index):
+    jira_index.mode = "sync"
+    jira_index.scope = {"project_keys": ["*"]}
+    jira.user("U002")
+    jira.user("app", accountType="app")
+    jira.user("former", active=False)
+    jira.project(2, simplified=True)  # Open
+    jira.project(3, style="next-gen")  # Limited
+    jira.project(4, simplified=True)  # Private
+    jira.project(5, simplified=True, projectTypeKey="service_desk")
+    jira.project(6, simplified=True)
+    jira.anonymous.add(6)
+    for project in range(1, 7):
+        jira.issue(100 + project, project=project)
+    jira.issue(202, project=2)
+    jira.access = {
+        "U001": ({2, 3, 4}, {102, 202, 103, 104}),
+        # A returned issue without its project is insufficient, as is the reverse.
+        "U002": ({2, 3}, {102, 103, 104}),
+    }
+    jira.comment(102, 301, "Role", visibility={"type": "role", "identifier": "10"})
+    jira.comment(102, 302, "Unknown", visibility={"type": "other"})
+    jira.comment(102, 303, "Missing", visibility={"type": "group", "value": "missing"})
+    jira.group("g2", ["U001", "U002"])
+    jira.comment(202, 304, "Group", visibility={"type": "group", "identifier": "g2"})
+    root = f"jira:{jira.cloud}:issue:"
+    content = jira_index.sync()
+    assert (
+        set(content) == jira_index.listing() == {root + str(i) for i in (101, 102, 103, 104, 202)}
+    )
+    records, cursor = readers(jira_index)
+    assert json.loads(cursor)["skipped_projects"] == {
+        "team_managed": 0,
+        "public_browse": 1,
+        "service": 1,
+        "configuration_error": False,
+    }
+    groups = tokens(jira_index)
+    assert records[root + "101"].containers == (f"jira:{jira.cloud}:project:1",)
+    for user, expected in (("U001", {101, 102, 103, 104, 202}), ("U002", {102, 103})):
+        assert {
+            int(k.split(":")[-1])
+            for k, d in records.items()
+            if allowed(d, groups, jira.cloud, user)
+        } == expected
+        for i in ("102", "202"):
+            row = content[root + i]
+            for section in row["sections"]:
+                if section["location"]["kind"] != "comment":
+                    continue
+                own = set(section["readers"]) & set(records[root + i].readers)
+                visible = any(
+                    "usr:atlassian.net:" + jira.cloud + ":" + user in groups[t[4:]] for t in own
+                )
+                assert visible == (user == "U001" and section["text"].endswith(("Role", "Group")))
+    checks = [b for m, p, b in jira.requests if m == "POST" and p == "/permissions/check"]
+    assert [b["accountId"] for b in checks] == ["U001", "U002"] * 2
+    for check in checks:
+        assert check["projectPermissions"] == [
+            {
+                "permissions": ["BROWSE_PROJECTS"],
+                "projects": [2, 3, 4],
+                "issues": [102, 103, 104, 202],
+            }
+        ]
+    assert all(p.startswith("/project/1/") for _, p, _ in jira.requests if p.endswith("scheme"))
+
+
+@pytest.mark.parametrize("loss", ["issue", "project", "role"])
+def test_jira_team_revocation_with_the_other_snapshot_unchanged(jira, jira_index, loss):
+    jira_index.mode = "sync"
+    jira.project(1, simplified=True)
+    jira.user("U002")
+    for identity in (101, 102, 103):
+        jira.issue(identity)
+    jira.comment(103, 201, visibility={"type": "role", "identifier": "10"})
+    jira.access = {user: ({1}, {101, 102, 103}) for user in jira.users}
+    root = f"jira:{jira.cloud}:issue:103"
+    section = jira_index.sync()[root]["sections"][-1]
+    jira.clock += 901
+    old, cursor = readers(jira_index)
+    before = list(jira_index.run("members"))
+    groups = {g.id: g.members for b in before for g in b.groups}
+    assert allowed(old[root], groups, jira.cloud, "U001")
+    jira.clock += 901
+    if loss == "role":
+        jira.roles[1][10]["actors"].clear()
+    elif loss == "project":
+        jira.access["U001"][0].clear()
+    else:
+        jira.access["U001"][1].remove(103)
+    jira.requests.clear()
+    fresh, _ = readers(jira_index, cursor)
+    after = {
+        g.id: g.members for b in jira_index.run("members", before[-1].cursor) for g in b.groups
+    }
+    assert not any(p == "/issue/103" for _, p, _ in jira.requests)
+    for record, snapshot in ((old[root], after), (fresh[root], groups)):
+        assert allowed(record, snapshot, jira.cloud, "U001") == (loss == "role")
+        assert allowed(record, snapshot, jira.cloud, "U002")
+        assert not any(
+            "usr:atlassian.net:" + jira.cloud + ":U001" in snapshot.get(t[4:], ())
+            for t in set(section["readers"]) & set(record.readers)
+        )
+
+
+@pytest.mark.parametrize("kind", ["permissions", "members"])
+@pytest.mark.parametrize("fault", [403, 503, "network", "missing", "foreign", "boolean", "wrong"])
+def test_jira_team_failed_second_check_yields_nothing(jira, jira_index, kind, fault):
+    import requests
+
+    from fyrr_connectors.jira.client import ApiError
+
+    jira_index.mode = "sync"
+    jira.project(1, simplified=True)
+    jira.user("U002")
+    jira.issue(101)
+    jira.access = {user: ({1}, {101}) for user in jira.users}
+    jira_index.sync()
+    path = "/permissions/check"
+    answer = jira.answer
+
+    def broken(route, params, body):
+        response = answer(route, params, body)
+        if route == path and body["accountId"] == "U002":
+            if fault == "network":
+                raise requests.ConnectionError
+            row = response["projectPermissions"][0]
+            if fault == "missing":
+                del row["issues"]
+            elif fault == "wrong":
+                row["permission"] = "EDIT_ISSUES"
+            else:
+                row["projects"] = [True if fault == "boolean" else 999]
+        return response
+
+    if isinstance(fault, int):
+        jira.after(lambda m, p, *_: p == path, lambda: jira.fail(path, fault))
+    else:
+        jira.answer = broken
+    with pytest.raises((ApiError, ValueError)):
+        next(jira_index.run(kind))
+    assert sum(p == path for _, p, _ in jira.requests) == 2
+
+
+def test_jira_team_bulk_checks_across_project_and_issue_boundaries(jira, jira_index):
+    from fyrr_connectors.jira.client import Client
+    from fyrr_connectors.jira.config import Settings
+    from fyrr_connectors.jira.feeds import IssueBinding
+    from fyrr_connectors.jira.members import Directory
+    from fyrr_connectors.jira.permissions import PolicyGraph, team_readers
+
+    settings = Settings.parse(jira_index.settings)
+    graph = PolicyGraph(Client(settings), settings, Directory(jira.users))
+    projects = range(1, 1002)
+    bindings = {10000 + p: IssueBinding(p) for p in projects}
+    # Each project and its issue can be in different requests.
+    bindings[10001], bindings[11001] = bindings[11001], bindings[10001]
+    jira.access["U001"] = ({1001}, {10001, 11001})
+    granted = team_readers(graph, projects, bindings)
+    checks = [
+        b["projectPermissions"][0] for _, path, b in jira.requests if path == "/permissions/check"
+    ]
+    assert [(len(c["projects"]), len(c["issues"])) for c in checks] == [(1000, 1000), (1, 1)]
+    assert checks[-1]["issues"] == [11001] and checks[-1]["projects"] == [1001]
+    assert [i for i in granted if granted[i]] == [10001]
+
+
+def test_jira_team_rechecks_the_project_before_reusing_an_old_binding(jira, jira_index):
+    jira_index.mode = "sync"
+    jira_index.scope = {"projects": [1, 2]}
+    jira.project(1, simplified=True)
+    jira.project(2, simplified=True)
+    for i in range(101, 105):
+        jira.issue(i)
+    jira.access["U001"] = ({1}, {101, 102, 103, 104})
+    jira_index.sync()
+    jira.clock += 901
+    old, cursor = readers(jira_index)
+    before = list(jira_index.run("members"))
+    jira.clock += 901
+    jira.archive(103)
+    jira.issues[104]["fields"]["project"] = {"id": "2"}
+    fresh, _ = readers(jira_index, cursor)
+    after = {
+        g.id: g.members for b in jira_index.run("members", before[-1].cursor) for g in b.groups
+    }
+    for i in range(101, 105):
+        root = f"jira:{jira.cloud}:issue:{i}"
+        assert allowed(fresh[root], after, jira.cloud, "U001") == (i <= 102)
+        if i > 102:
+            assert not allowed(old[root], after, jira.cloud, "U001")

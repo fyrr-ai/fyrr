@@ -35,7 +35,7 @@ class Project:
             body["name"],
             body.get("archived", False),
             body["projectTypeKey"],
-            body.get("simplified", False),
+            body.get("simplified", False) or body.get("style") == "next-gen",
         )
 
 

@@ -72,10 +72,13 @@ def _run(jira, jira_index, kind):
 def test_jira_readers_match_the_reference(jira, jira_index):
     jira_index.mode = "sync"
     _workspace(jira, issues=30)
-    content, _ = _run(jira, jira_index, "content")
-    permissions, _ = _run(jira, jira_index, "permissions")
-    members, _ = _run(jira, jira_index, "members")
-    listing, _ = _run(jira, jira_index, "reconcile")
+    content, content_calls = _run(jira, jira_index, "content")
+    permissions, permissions_calls = _run(jira, jira_index, "permissions")
+    members, members_calls = _run(jira, jira_index, "members")
+    listing, listing_calls = _run(jira, jira_index, "reconcile")
+    assert [
+        c.total() for c in (content_calls, permissions_calls, members_calls, listing_calls)
+    ] == [152, 149, 149, 38]
     found = {
         "content": sorted(
             [

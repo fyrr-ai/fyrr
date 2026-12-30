@@ -102,18 +102,15 @@ def test_jira_incomplete_acl_reads_yield_nothing(jira, jira_index, path):
         next(iterator)
 
 
-@pytest.mark.parametrize(
-    ("attrs", "reason"),
-    [({"simplified": True}, "team_managed"), ({"projectTypeKey": "service_desk"}, "service")],
-)
-def test_jira_sync_skips_a_changed_project_but_fixed_keeps_it(jira, jira_index, attrs, reason):
+@pytest.mark.parametrize("simplified", [True, False])
+def test_jira_sync_skips_a_changed_project_but_fixed_keeps_it(jira, jira_index, simplified):
     jira_index.mode = "sync"
     jira.issue(101)
     jira_index.sync()
-    jira.projects[1].update(attrs)
+    jira.projects[1].update(projectTypeKey="service_desk", simplified=simplified)
     batch = next(jira_index.run("permissions"))
     skipped = json.loads(batch.cursor)["skipped_projects"]
-    assert skipped[reason] == 1 and skipped["configuration_error"]
+    assert skipped["service"] == 1 and skipped["configuration_error"]
     assert not batch.container_grants[0].readers
     assert not batch.documents[0].readers and not batch.documents[0].containers
     assert not jira_index.listing()
@@ -124,7 +121,7 @@ def test_jira_sync_skips_a_changed_project_but_fixed_keeps_it(jira, jira_index, 
 def test_jira_jql_skips_projects_only_after_a_successful_read(jira, jira_index):
     jira_index.mode = "sync"
     jira_index.scope = {"jql": "status != Closed"}
-    jira.project(2, simplified=True)
+    jira.project(2, projectTypeKey="service_desk")
     jira.project(3)
     jira.browse(3, {"type": "anyone"})
     jira.issue(101)
@@ -139,13 +136,13 @@ def test_jira_jql_skips_projects_only_after_a_successful_read(jira, jira_index):
     cursors = dict.fromkeys(("content", "permissions", "members"))
     for step in range(5):
         if step == 3:
-            jira.projects[1]["simplified"] = True
+            jira.projects[1]["projectTypeKey"] = "service_desk"
         for kind, cursor in cursors.items():
             batch = list(jira_index.run(kind, cursor))[-1]
             cursors[kind] = batch.cursor
             assert json.loads(batch.cursor)["skipped_projects"] == {
-                "team_managed": 1 + (step >= 3),
-                "service": 0,
+                "team_managed": 0,
+                "service": 1 + (step >= 3),
                 "public_browse": 1,
                 "configuration_error": step >= 3,
             }
@@ -158,7 +155,7 @@ def test_jira_skipped_scope_counts_only_current_projects(jira, jira_index, kind)
     jira.issue(101)
     jira.issue(303)
     jira_index.sync()
-    jira.project(2, simplified=True)
+    jira.project(2, projectTypeKey="service_desk")
     jira.issue(304, project=2, labels=["production"])
     if kind == "content":
         jira.project(9)
@@ -169,7 +166,7 @@ def test_jira_skipped_scope_counts_only_current_projects(jira, jira_index, kind)
     batch = list(jira_index.run(kind))[-1]
     skipped = json.loads(batch.cursor)["skipped_projects"]
     assert skipped["public_browse"] == int(kind == "content")
-    assert skipped["team_managed"] == 1 and skipped["configuration_error"]
+    assert skipped["service"] == 1 and skipped["configuration_error"]
     if kind == "permissions":
         revoked = {d.root_id for d in batch.documents if not d.readers and not d.containers}
         assert jira_index.published.keys() <= revoked

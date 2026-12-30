@@ -7,8 +7,9 @@
 > - **Leaves out** work logs and the content of linked issues.
 > - **Needs** the scoped API token of a service account.
 > - **Rights with `sync`** come from Jira: who may browse the project, the security level of
->   the issue, and the restriction of each comment. This works for company-managed
->   software and business projects. Others need `fixed`.
+>   the issue, and the restriction of each comment. Software and business projects
+>   can be company-managed or [team-managed](#team-managed-projects-needs-v030).
+>   Jira Service Management still needs `fixed`.
 
 For a server that you run yourself, use [Jira Data Center](jira-dc.md).
 
@@ -250,7 +251,7 @@ permission scheme names them.
 | Case | What fyrr does |
 | --- | --- |
 | Anybody on the internet may browse the project | Skips the project (needs v0.3.0) |
-| A team-managed project, or one of Jira Service Management | Skips the project (needs v0.3.0) |
+| A Jira Service Management project | Skips the project until access through the customer portal and internal notes can be checked separately |
 | A comment that somebody may read only as reporter, assignee or through a field of the issue | Leaves it out for everybody |
 | A kind of permission or restriction that fyrr does not know | Gives access to nobody |
 | An administrator, or the author of an issue or a comment | No special access |
@@ -261,7 +262,8 @@ If a project becomes unsupported, the next permissions run removes its readers
 when you commit. A temporary error still fails the read and leaves the last rights in force.
 
 Each run reports the projects it skipped under `skipped_projects`, counted once per
-project by reason (`team_managed`, `service`, `public_browse`). `writer status` shows
+project by reason (`service`, `public_browse`). Older cursors can still report
+`team_managed` until the next complete read. `writer status` shows
 the counts from the last permissions and members reads. Add `--sources` for content.
 Incremental reads update the counts from the last full read. A skipped project
 that becomes supported again is picked up on the next full read, normally within
@@ -284,6 +286,42 @@ the index. It comes back with the first version that can be.
 
 With `fixed`, everybody in `readers` reads every issue. Restricted comments and all
 comments of service desks are left out, and Jira is asked about no person.
+
+### Team-managed projects (needs v0.3.0)
+
+With `sync`, open, limited and private team-managed projects use Jira's
+[bulk permission check](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-permissions/#api-rest-api-3-permissions-check-post).
+For each active Atlassian account, Jira must return **both the project and
+the issue** for `BROWSE_PROJECTS`. This includes issues restricted to a role.
+A restricted comment also requires membership in its group or project role.
+An unresolved restriction gives nobody access to that comment.
+
+Both `permissions` and `members` check every issue, even without edits.
+A failed or malformed check stops the run and preserves the published rights.
+Either successful run removes access on commit. Run both together. When
+someone's set of readable issues changes, their other issues in that project
+can stay hidden until both runs agree. A person added to the directory can
+read restricted comments once content has refreshed the issue too.
+
+For **150 active people, 50 team-managed projects and 5,000 issues**, each
+`permissions` or `members` run adds the following requests on a stable site.
+
+| Check | Requests per run |
+| --- | ---: |
+| Anonymous Browse at the site, once per project | 50 |
+| Confirm each issue still belongs to the project and scope, 50 IDs per search | 100 |
+| `POST /rest/api/3/permissions/check`, 150 people × 5 batches | 750 |
+| Total for these checks | 900 |
+
+Each POST takes up to 1,000 projects and 1,000 issues. The first batch
+includes all 50 projects. Both runs together add 1,800 requests, including
+1,500 POSTs. This excludes the usual reads of issues, comments, projects,
+people, groups and roles. Content and reconciliation check anonymous Browse
+but make no per-person checks.
+
+**Live verification is pending.** The Jira account in `live-connectors.yml`
+uses a company-managed project. The team-managed access and revocation cases
+have been tested against a simulated Jira site.
 
 ### Connect people
 

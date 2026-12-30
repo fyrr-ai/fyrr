@@ -37,11 +37,13 @@ from .members import Directory, account_id, user_id
 from .permissions import (
     DYNAMIC,
     PolicyGraph,
+    anonymous_browse,
     browse_scheme,
     container,
     digest,
     field_id,
     policy_token,
+    team_readers,
 )
 from .projects import Project, browseable, lead
 
@@ -126,6 +128,7 @@ class Jira(Connector[Settings, Scope]):
         self.gone = set()
         self.skipped: dict[int, str] = {}
         self.schemes: dict[int, tuple] = {}
+        self.teams: set[int] = set()
         self.graph = None
         if self.context.next_revisions:
             while page := self.context.next_revisions():
@@ -207,10 +210,14 @@ class Jira(Connector[Settings, Scope]):
         ):
             self.skipped[identity] = "service"
         elif self.context.permissions == "sync":
-            if project.simplified:
-                self.skipped[identity] = "team_managed"
-            elif project.kind not in ("software", "business"):
+            if project.kind not in ("software", "business"):
                 raise ValueError("jira_sync_company_managed_only")
+            if project.simplified:
+                if identity not in self.teams and identity not in self.skipped:
+                    if anonymous_browse(self.client, identity):
+                        self.skipped[identity] = "public_browse"
+                    else:
+                        self.teams.add(identity)
             elif browse and identity not in self.schemes:
                 scheme = browse_scheme(self.client, identity)
                 self.schemes[identity] = scheme
@@ -235,7 +242,7 @@ class Jira(Connector[Settings, Scope]):
                 projects[project] = self.skipped[project]
             elif project in self.gone:
                 projects.pop(project, None)
-            elif project in self.schemes:
+            elif project in self.schemes or project in self.teams:
                 projects[project] = ""
             elif project in self.projects:
                 projects.setdefault(project, "")
@@ -280,6 +287,7 @@ class Jira(Connector[Settings, Scope]):
             self.gone.clear()
             self.skipped.clear()
             self.schemes.clear()
+            self.teams.clear()
         return held
 
     def _confirm(self):
@@ -341,9 +349,15 @@ class Jira(Connector[Settings, Scope]):
         if self.context.permissions == "sync":
             targets, dynamic, groups = self._content_binding(issue, comments)
         rendered = (self.identity, project, issue, comments, self.context)
+        accounts = ()
+        if project.id in self.teams and targets:
+            directory = self._graph().directory
+            accounts = tuple(sorted(u for u in directory.accounts if directory.active(u)))
         try:
             try:
-                revision, meta, sections = render.document(*rendered, targets, dynamic, groups)
+                revision, meta, sections = render.document(
+                    *rendered, targets, dynamic, groups, accounts
+                )
             except BindingRevisionLimit:
                 # Too many audiences for one revision: nobody reads the restricted comments.
                 revision, meta, sections = render.document(*rendered, (), dynamic, groups)
@@ -738,6 +752,14 @@ class Jira(Connector[Settings, Scope]):
     def _content_binding(self, issue, comments):
         graph = self._graph()
         project = number(issue["fields"]["project"]["id"])
+        if project in self.teams:
+            targets = []
+            for comment in comments:
+                if comment.restricted:
+                    target = graph.team_target(project, comment.body["visibility"])
+                    if target:
+                        targets.append((comment.id, *target))
+            return tuple(targets), False, ()
         graph.project(project, self.schemes[project])
         level = render.number_level(issue["fields"])
         holders = graph.rules[project] + graph.levels[project].get(level, [])
@@ -814,9 +836,23 @@ class Jira(Connector[Settings, Scope]):
         # A policy change must revoke direct users now, not on the next rotation.
         if self.state.policies != before_hash or self.state.holder_types != holder_types:
             self._access_revoked(graph, descriptors, projects, candidates, holder_types)
+        # Recheck the destination until content binds a move to or from a team project.
+        for identity, project in self.state.moves.items():
+            previous = descriptors.get(identity)
+            if project in self.teams or (previous and previous.project in self.teams):
+                candidates.setdefault(identity, None)
+        teams = {
+            i: b
+            for i, b in descriptors.items()
+            if b and b.project in self.teams and (members or not full)
+        }
         documents = self._access_documents(
-            graph, candidates, lower, due, {} if members else descriptors
+            graph, candidates, lower, due, descriptors, teams, members
         )
+        # A team comment's role change must not trigger company policy scans.
+        self.state.policies = graph.membership_hash()
+        if self.teams:
+            self._team_documents(graph, teams, documents)
         skipped = self._skipped()
         if not members:
             # A full read has no previous permission cursor to rely on.
@@ -841,7 +877,6 @@ class Jira(Connector[Settings, Scope]):
             self.state.full = upper
         self.state.marker = rotated[-1] if rotated else 0
         self.state.step = self.client.now
-        self.state.policies = graph.membership_hash()
         self.state.holder_types = (
             graph.holder_type_hash() if self.scope.project_keys else holder_types
         )
@@ -884,12 +919,12 @@ class Jira(Connector[Settings, Scope]):
             current = self._project(
                 project, known=project in bound or project in self.state.projects, browse=True
             )
-            if current is None:
+            if current is None or current.simplified:
                 continue
             graph.project(project, self.schemes[project])
             graph.audience(project)
         for binding in descriptors.values():
-            if not binding or binding.project not in projects or binding.project in self.gone:
+            if not binding or binding.project not in projects or binding.project not in graph.rules:
                 continue
             for group in binding.groups:
                 graph.group(group)
@@ -900,7 +935,7 @@ class Jira(Connector[Settings, Scope]):
     def _access_revoked(self, graph, descriptors, projects, candidates, holder_types):
         """Adds to `candidates` every issue a changed policy may revoke a reader
         of: a policy change must revoke direct users now, not on the next rotation."""
-        for project in sorted(projects - self.gone):
+        for project in sorted(projects - self.gone - self.teams):
             if self.state.holder_types != holder_types:
                 candidates.update(issues.candidates(self, extra=f"project = {project}"))
                 continue
@@ -957,7 +992,31 @@ class Jira(Connector[Settings, Scope]):
             containers=(),
         )
 
-    def _access_documents(self, graph, candidates, lower, due, descriptors):
+    def _team_documents(self, graph, teams, documents):
+        # A permission answer has no parent IDs. Reconcile each issue with its
+        # project and scope before pairing the two independent Browse answers.
+        ids = sorted(teams)
+        for start in range(0, len(ids), RECONCILE_IDS):
+            chunk = ids[start : start + RECONCILE_IDS]
+            query = issues.query(self, extra="id in (" + ",".join(map(str, chunk)) + ")")
+            parents = {
+                number(item["id"]): _binding(item)[0]
+                for item in self.client.search(query, reconcile=chunk)
+            }
+            for identity in chunk:
+                if parents.get(identity) != teams[identity].project:
+                    del teams[identity]
+                    documents[identity] = self._revoked(identity)
+        for identity, tokens in team_readers(graph, self.teams, teams).items():
+            readers = tuple(sorted(tokens))
+            documents[identity] = DocumentPermission(
+                root_id=self._root(identity),
+                permission_revision=digest(readers),
+                readers=readers,
+                containers=(),
+            )
+
+    def _access_documents(self, graph, candidates, lower, due, descriptors, teams, members):
         """The permissions of the issues of `candidates`, each read canonically,
         and of those changed meanwhile, until a read finds none changed."""
         observed: dict[int, str] = {}
@@ -968,6 +1027,7 @@ class Jira(Connector[Settings, Scope]):
                 candidates, lower, observed, expected
             ):
                 self.state.moves.pop(identity, None)
+                teams.pop(identity, None)
                 if issue:
                     if self._restrictions_changed(identity, comments):
                         if self.read_files:
@@ -985,8 +1045,22 @@ class Jira(Connector[Settings, Scope]):
                     # Content may still name the previous project when permissions
                     # follow a move. Its new readers belong to the destination.
                     binding = descriptors.get(identity)
-                    if identity in descriptors and (not binding or binding.project != project):
+                    if (
+                        identity in descriptors
+                        and (not binding or binding.project != project)
+                        and (
+                            not members
+                            or project in self.teams
+                            or (binding and binding.project in self.teams)
+                        )
+                    ):
                         self.state.moves[identity] = project
+                    if project in self.teams:
+                        teams[identity] = IssueBinding(
+                            project, targets=tuple(sorted({t[1:] for t in targets}))
+                        )
+                        documents.pop(identity, None)
+                        continue
                     level = render.number_level(issue["fields"])
                     graph.audience(project, level)
                     tokens = {policy_token(self.identity.cloud, project, level)}
@@ -1029,8 +1103,12 @@ class Jira(Connector[Settings, Scope]):
     def _access_grants(self, graph, projects):
         """The grant of each project: its policy, or nobody once it is gone."""
         grants = []
-        for project in sorted(projects | set(graph.rules)):
-            readers = () if project in self.gone else (policy_token(self.identity.cloud, project),)
+        for project in sorted(projects | set(graph.rules) | self.teams):
+            readers = (
+                ()
+                if project in self.gone or project in self.teams
+                else (policy_token(self.identity.cloud, project),)
+            )
             grants.append(
                 ContainerGrant(
                     container_id=container(self.identity.cloud, project),

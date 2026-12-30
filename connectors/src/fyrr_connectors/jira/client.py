@@ -152,6 +152,44 @@ class Client:
                     raise ApiError("rate_header_invalid") from None
             return body
 
+    def check_browse(self, account, projects, issues):
+        """One decision, with no retry or fallback to a different account."""
+        query = {"permissions": ["BROWSE_PROJECTS"], "projects": projects, "issues": issues}
+        body = {"accountId": account, "projectPermissions": [query]}
+        url = self.origin + "/rest/api/3/permissions/check"
+        try:
+            with self._turn():
+                if not hasattr(self.sessions, "opened"):
+                    self.sessions.opened = session()
+                with _http.response(self.sessions.opened, "POST", url, self.token, json=body) as r:
+                    if r.status_code != 200:
+                        raise ApiError("http_failure", r.status_code)
+                    raw = _http.read_body(r, _http.MAX_RESPONSE, ApiError("response_limit"))
+        except OSError:
+            raise ApiError("transport_failure") from None
+        answer = _http.strict_json(raw, ValueError("jira_response_invalid"))
+        rows = answer.get("projectPermissions") if isinstance(answer, dict) else None
+        if (
+            not isinstance(rows, list)
+            or len(rows) != 1
+            or not isinstance(rows[0], dict)
+            or rows[0].get("permission") != "BROWSE_PROJECTS"
+        ):
+            raise ValueError("jira_policy_catalog_invalid")
+
+        def granted(key):
+            values = rows[0].get(key)
+            if (
+                not isinstance(values, list)
+                or any(type(v) is not int for v in values)
+                or len(set(values)) != len(values)
+                or not set(values).issubset(query[key])
+            ):
+                raise ValueError("jira_policy_catalog_invalid")
+            return set(values)
+
+        return granted("projects"), granted("issues")
+
     def search(self, jql, *, reconcile=()):
         token = None
         seen_tokens = set()

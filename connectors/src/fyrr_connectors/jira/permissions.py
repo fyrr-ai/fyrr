@@ -290,6 +290,29 @@ class PolicyGraph:
             return ("role", str(number(match.group(1))))
         return None
 
+    def team_members(self, project, target):
+        kind, identity = target
+        try:
+            if kind == "group":
+                return self.group(identity)
+            if kind == "role":
+                return self.role(project, identity)
+        except ApiError as error:
+            if not error.gone:
+                raise
+        return set()
+
+    def team_target(self, project, visibility):
+        try:
+            return self.target(project, visibility)
+        except ApiError as error:
+            if not error.gone:
+                raise
+        except (ValueError, TypeError):
+            # A malformed or ambiguous target cannot authorize this comment.
+            return None
+        return None
+
     def audience(self, project, level=None, target=None):
         key = policy_id(self.settings.cloud_id, project, level, target)
         if key in self.audiences:
@@ -432,3 +455,66 @@ def _applications(answer):
             ids = None if known is None or ids is None else known | ids
         roles[key] = ids
     return roles
+
+
+def anonymous_browse(client, project):
+    answer = client.call(
+        "/rest/api/3/mypermissions",
+        public=True,
+        params={"projectId": project, "permissions": "BROWSE_PROJECTS"},
+    )
+    try:
+        allowed = answer["permissions"]["BROWSE_PROJECTS"]["havePermission"]
+    except (KeyError, TypeError):
+        raise ValueError("jira_policy_catalog_invalid") from None
+    if type(allowed) is not bool:
+        raise ValueError("jira_policy_catalog_invalid")
+    return allowed
+
+
+def team_comment(cloud, project, issue, target, account):
+    return f"atlassian.net:{cloud}:comment:" + digest([project, issue, target, account])
+
+
+def team_readers(graph, projects, bindings):
+    """Match both independent feeds to Jira's decisions, even without an issue edit."""
+    cloud = graph.settings.cloud_id
+    project_ids, issue_ids = sorted(projects), sorted(bindings)
+    readers: dict[int, list[str]] = {i: [] for i in issue_ids}
+    restrictions = {
+        i: [(t, graph.team_members(b.project, t)) for t in b.targets]
+        for i, b in bindings.items()
+        if b.targets
+    }
+    for account in sorted(graph.directory.accounts):
+        if not graph.directory.active(account):
+            continue
+        allowed_projects: set[int] = set()
+        allowed_issues: set[int] = set()
+        for start in range(0, max(len(project_ids), len(issue_ids)), 1000):
+            projects_page, issues_page = graph.client.check_browse(
+                account, project_ids[start : start + 1000], issue_ids[start : start + 1000]
+            )
+            allowed_projects.update(projects_page)
+            allowed_issues.update(issues_page)
+
+        by_project: dict[int, list[int]] = {}
+        for issue in sorted(allowed_issues):
+            project = bindings[issue].project
+            if project in allowed_projects:
+                by_project.setdefault(project, []).append(issue)
+        for project, visible in by_project.items():
+            # One token per person and project. A change to that person's issue
+            # set invalidates the old token on either feed independently.
+            key = f"atlassian.net:{cloud}:team:" + digest([project, account, visible])
+            graph.audiences[key] = {account}
+            for issue in visible:
+                readers[issue].append("grp:" + key)
+                for target, members in restrictions.get(issue, ()):
+                    if account in members:
+                        comment = team_comment(cloud, project, issue, target, account)
+                        graph.audiences[comment] = {account}
+                        readers[issue].append("grp:" + comment)
+            if len(graph.audiences) > MAX_ENTRIES:
+                raise ValueError("jira_policy_edge_limit")
+    return readers
