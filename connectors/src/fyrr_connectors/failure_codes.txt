@@ -33,6 +33,7 @@ bitbucket_pagination_invalid
 bitbucket_parent_mismatch
 bitbucket_pull_request_invalid
 bitbucket_repository_mismatch
+bitbucket_selection_invalid
 bitbucket_text_invalid
 bitbucket_timestamp_invalid
 bitbucket_visibility_invalid

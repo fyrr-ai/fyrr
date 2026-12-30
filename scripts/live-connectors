@@ -269,6 +269,11 @@ def exercise(
                 and found[0]["project"] == "Handbook"
                 and query in (found[0]["content"] or "")
             )
+        elif name == "bitbucket" and "repositories" in scope:
+            projects = {f"{scope['workspace']}/{slug}" for slug in scope["repositories"]}
+            ok = {hit["project"] for hit in found} == projects and any(
+                hit["root_id"] == root_id for hit in found
+            )
         elif name == "mattermost":
             ok = {hit["source_type"] for hit in found if query in (hit["content"] or "")} == {
                 "mattermost-thread",
@@ -314,6 +319,10 @@ def exercise(
                 raise AssertionError("Revoked Salesforce record visible")
             if not any(hit["root_id"] == user for hit in hits("IsActive")):
                 raise AssertionError("Missing second Salesforce object after revocation")
+        elif name == "bitbucket" and "repositories" in scope:
+            other = f"{scope['workspace']}/{scope['repositories'][1]}"
+            if {hit["project"] for hit in hits()} != {other}:
+                raise AssertionError("Expected only the second Bitbucket repository")
         elif hits():
             raise AssertionError("revoked document visible")
 

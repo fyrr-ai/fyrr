@@ -1,4 +1,6 @@
-"""One Bitbucket Cloud repository per source."""
+"""One repository or a selection from one Bitbucket Cloud workspace."""
+
+import re
 
 from .._profiles import Principal, profiles
 from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
@@ -31,14 +33,52 @@ class Settings(ConfigModel):
             raise ConfigError("settings.profiles", "use a dedicated token for each account")
 
 
+SLUG = r"^[a-z0-9_-][a-z0-9_.-]{0,99}$"
+_GLOB = r"^[a-z0-9_*?-][a-z0-9_.*?-]{0,99}$"
+
+
 class Scope(ConfigModel):
-    workspace: str = setting(description="Workspace ID", pattern=r"^[a-z0-9_-][a-z0-9_-]{0,99}$")
-    repository: str = setting(
-        description="Repository slug", pattern=r"^[a-z0-9_-][a-z0-9_.-]{0,99}$"
+    workspace: str = setting(description="Workspace ID", pattern=r"^[a-z0-9_-]{1,100}$")
+    repository: str | None = setting(description="Repository slug", pattern=SLUG, default=None)
+    repositories: tuple[str, ...] | None = setting(
+        description="Repository slugs or globs, * for all", min_items=1, default=None
+    )
+    exclude: tuple[str, ...] | None = setting(
+        description="Repository slugs or globs to omit", default=None
+    )
+    comments: bool | None = setting(
+        description="Read comments in repositories mode (off by default)", default=None
     )
 
+    @classmethod
+    def json_schema(cls) -> dict:
+        schema = super().json_schema()
+        props = schema["properties"]
+        for key in ("repositories", "exclude"):
+            props[key]["items"]["pattern"] = _GLOB
+        # A regex ending in $ can also match before a final newline.
+        for field in (
+            props["workspace"],
+            props["repository"],
+            props["repositories"]["items"],
+            props["exclude"]["items"],
+        ):
+            field["not"] = {"pattern": r"\n"}
+        return {
+            **schema,
+            "oneOf": [{"required": ["repository"]}, {"required": ["repositories"]}],
+            "dependentRequired": {"exclude": ["repositories"], "comments": ["repositories"]},
+        }
+
     def __post_init__(self):
+        if (self.repository is None) == (self.repositories is None):
+            raise ConfigError("scope", "set exactly one of repository or repositories")
         for key in ("workspace", "repository"):
             value = getattr(self, key)
-            if value != value.strip():
+            if value is not None and value != value.strip():
                 raise ConfigError(f"scope.{key}", "unexpected whitespace")
+        if self.repository is not None and (self.exclude is not None or self.comments is not None):
+            raise ConfigError("scope", "exclude and comments require repositories")
+        for key in ("repositories", "exclude"):
+            if any(not re.fullmatch(_GLOB, glob) for glob in getattr(self, key) or ()):
+                raise ConfigError(f"scope.{key}", "expected repository slugs or globs")
