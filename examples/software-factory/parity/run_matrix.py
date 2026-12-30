@@ -36,6 +36,7 @@ RETRIEVAL = protocol.fixture
 publication = import_module("code_publication")
 lookup = import_module("code_symbols.lookup")
 graph = import_module("code_scip.graph")
+excerpts = import_module("code_scip.excerpts")
 refs = import_module("refs.factory_refs")
 context = import_module("task_context")
 memory = import_module("memory_admin")
@@ -285,6 +286,25 @@ SCIP = FACTORY / "code_scip/fixtures"
 # Independent call token and definition byte spans. None requires uncertain dispatch.
 BINDING = ("generated.ts", (44, 49))
 CALLS = {
+    "a.c": ("meter.c", {(134, 139): ("meter.c", (36, 41)), (145, 151): None}),
+    "a.cpp": (
+        "orders.cpp",
+        {
+            (273, 278): ("orders.cpp", (169, 174)),
+            (293, 298): ("orders.cpp", (197, 202)),
+            (311, 316): None,
+            (327, 332): None,
+            (402, 407): None,
+        },
+    ),
+    "a.go": (
+        "client.go",
+        {
+            (152, 157): ("client.go", (76, 81)),
+            (239, 245): ("client.go", (116, 122)),
+            (258, 263): None,
+        },
+    ),
     "a.rs": (
         "src/lib.rs",
         {
@@ -309,8 +329,11 @@ CALLS = {
 }
 
 
-# Every non-call reference in the companion files, including module and parameter uses.
+# Non-call references in each excerpt. SCIP also covers module and parameter uses.
 USES = {
+    "a.c": {(109, 114): ("meter.c", (36, 41))},
+    "a.cpp": {(392, 397): ("orders.cpp", (197, 202))},
+    "a.go": {(208, 213): ("client.go", (76, 81))},
     "a.rs": {
         (4, 5): ("src/a.rs", (0, 44)),
         (11, 12): ("src/b.rs", (0, 18)),
@@ -408,8 +431,14 @@ def references(rows, files, read):
     rust, index = build("a", (".rs",))
     python, _ = build("py", (".py",))
     web, _ = build("ts", (".ts", ".tsx", ".js", ".jsx"))
-    for key, current in (("a.rs", rust), ("a.py", python), ("a.ts", web), ("a.tsx", web)):
-        path, gold = CALLS[key]
+    views = {"a.rs": rust, "a.py": python, "a.ts": web, "a.tsx": web}
+    for key, (path, gold) in CALLS.items():
+        if path in excerpts.EXCERPTS:
+            stamp = graph.Stamp(path, "matrix", "lock")
+            companion = excerpts.companion(path, stamp, hashes, read)
+            current = graph.View({PROJECT: companion}, {PROJECT: stamp}, lambda *_: True)
+        else:
+            current = views[key]
         rows[f"fyrr/{key}/call"] = calls(current, path, gold)
         covered = current.coverage[PROJECT, path].semantic_coverage
         resolved = calls(current, path, gold, USES[key])

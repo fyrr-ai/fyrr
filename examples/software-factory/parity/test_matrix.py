@@ -60,6 +60,7 @@ def test_reader(rows):
             "Dockerfile",
         }
     )
+    resolved = {"a.rs", "a.py", "a.ts", "a.tsx", "a.c", "a.cpp", "a.go"}
     for path, row, source, _ in matrix.fixtures(False):
         if row["language"] in {"C", "C++", "Scala", "Swift", "Ruby", "Lua", "Shell"}:
             added.add(path)
@@ -67,12 +68,19 @@ def test_reader(rows):
         for capability, paths in (
             ("syntax", original | added),
             ("freshness", original),
-            ("resolved", {"a.rs", "a.py", "a.ts", "a.tsx"}),
+            ("resolved", resolved),
         ):
             assert (rows[f"fyrr/{path}/{capability}"]["status"] == "passed") == (path in paths)
+        if "call" in row["edges"].split():
+            assert (rows[f"fyrr/{path}/call"]["status"] == "passed") == (path in resolved)
         if source is not None:
             for arm in ("native", "fyrr"):
                 assert rows[f"{arm}/{path}/text"]["status"] == "passed", path
+    for key, confirmed, sites in (("a.c", 1, 2), ("a.cpp", 2, 5), ("a.go", 2, 3)):
+        metrics = rows[f"fyrr/{key}/resolved"]["metrics"]
+        assert metrics["coverage"] == (confirmed, sites)
+        assert metrics["precision"] == metrics["recall"] == [confirmed + 1] * 2
+        assert metrics["incorrect_exact_edges"] == 0
     for key in (
         "fyrr/private/positive",
         "fyrr/private/denied",
