@@ -508,3 +508,62 @@ def test_object_permissions(hubspot, delegated):
         }
     views["Bearer test-token", "deals"] = (403, {})
     assert grants() == {"hubspot:deals:12": (), "hubspot:deals:34": (), "hubspot:tickets:12": alice}
+
+
+@pytest.mark.parametrize("kind", ["permissions", "members"])
+@pytest.mark.parametrize("failure", ["http_failure", "request_limit", "forbidden"])
+def test_object_view_failure(hubspot, delegated, monkeypatch, kind, failure):
+    from fyrr_connectors import _http
+
+    _, scope, views = hubspot
+    scope.clear()
+    scope["objects"] = [TICKETS]
+    ids = tuple(sorted(str(i) for i in range(1, 22)))
+    page = (200, {"results": [dict(TICKET, id=key) for key in ids]})
+    for token in ("Bearer test-token", "Bearer alice", "Bearer bob"):
+        views[token, "tickets"] = page
+    known = {
+        row["root_id"]: row["source_revision"]
+        for row in next(delegated({}).content(None)).changes.to_pylist()
+    }
+    views["0-5", ids[:20]] = (200, {"results": [{"userId": "101", "objectIds": ids[:20]}]})
+    views["0-5", ids[20:]] = (403 if failure == "forbidden" else 400, {})
+    if failure == "request_limit":
+        monkeypatch.setattr(_http, "MAX_PAGES", 1)
+    scan = delegated(known)
+    batches = getattr(scan, kind)(None)
+    if failure != "forbidden":
+        with pytest.raises(ValueError, match=f"^{failure}$"):
+            next(batches)
+        return
+    [batch] = batches
+    assert scan._unread_counts() == {"forbidden": 1}
+    if kind == "permissions":
+        assert len(batch.documents) == 21 and all(not g.readers for g in batch.documents)
+    else:
+        assert not batch.users
+
+
+@pytest.mark.parametrize("limited", ["list", "view"])
+def test_object_rate_limit(hubspot, delegated, monkeypatch, limited):
+    _, scope, views = hubspot
+    scope.clear()
+    scope["objects"] = [TICKETS]
+    for token in ("Bearer test-token", "Bearer alice", "Bearer bob"):
+        views[token, "tickets"] = (200, {"results": [TICKET]})
+    views["0-5", ("12",)] = (200, {"results": [{"userId": "101", "objectIds": ["12"]}]})
+    key = ("Bearer test-token", "tickets") if limited == "list" else ("0-5", ("12",))
+    success = views[key]
+    views[key] = (429, {})
+    waits = []
+
+    def retry(seconds):
+        waits.append(seconds)
+        views[key] = success
+
+    monkeypatch.setattr("time.sleep", retry)
+    [row] = next(delegated({}).content(None)).changes.to_pylist()
+    known = {row["root_id"]: row["source_revision"]}
+    [grant] = next(delegated(known).permissions(None)).documents
+    assert grant.readers == ("usr:profile:sales:101",)
+    assert waits == [10]

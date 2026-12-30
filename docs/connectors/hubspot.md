@@ -40,7 +40,7 @@ properties = ["dealname", "dealstage", "amount"]
 - **`record_ids`** holds 1 to 100 IDs. Keep the quotes.
 - **`properties`** holds 1 to 64 names. For companies, use names such as `name` and `domain`.
 
-Use one source for each HubSpot account, because record IDs can repeat between accounts.
+Keep each source within one HubSpot account. Record IDs can repeat between accounts.
 
 ## Read all records of a type (needs v0.3.0)
 
@@ -63,12 +63,16 @@ Choose each of `deals`, `companies`, `tickets` and `contacts` at most once.
 There is no wildcard. Notes stay out. Each type needs 1 to 64 property
 names. Do not combine `objects` with `record_ids` or other scope settings.
 
-Each run reads all pages, up to 100,000 records across the source. If HubSpot
-returns `403` on the first page of a type, fyrr keeps its indexed documents
-and continues with the other types. With `sync`, the next permissions run
-blocks access to the refused type. A failed later page stops the scan without
-deleting anything. A record leaves the index only when two complete walks
-miss it.
+Each run reads all pages. Above 100,000 records across the source, the run
+fails with `document_limit`. Split the types across separate sources with
+distinct source IDs. If one type alone exceeds the limit, use a smaller
+selection by ID for deals or companies.
+
+If HubSpot returns `403` on the first page of a type, fyrr keeps its indexed
+documents and continues with the other types. With `sync`, the next
+permissions run blocks access to the refused type. A failed later page
+stops the scan without deleting anything. A record leaves the index only
+when two complete walks miss it.
 
 ## Documents
 
@@ -125,9 +129,11 @@ token, and a property that is hidden from them. Both must be missing from HubSpo
 answer. The connector cannot tell a user's token from an account's token, and the `VIEW`
 right says nothing about hidden properties. If you cannot be sure, use `fixed`.
 
-A `403` on the `VIEW` check for a listed type blocks access to that type.
-If the rights check fails for the whole source in both passes, nobody can
-read it until a later run succeeds.
+With `objects`, a `403` on a `VIEW` check blocks access to that type, even
+for records checked earlier in the run. Other `VIEW` failures stop the run
+and leave the last published rights in force. With `record_ids`, if the
+rights check fails in both passes, nobody can read the source until a
+later run succeeds.
 
 ### Request count for object lists (needs v0.3.0)
 
@@ -145,3 +151,19 @@ one page of users per group of 20 records and no retries or deletions.
 Content and permissions alone take 33,000 requests. Confirming deletions
 takes another content walk. Each type starts a new page and a new group
 of `VIEW` checks, so partially filled pages or groups can cost more.
+
+Check [HubSpot's app and account limits](https://developers.hubspot.com/docs/developer-tooling/platform/usage-guidelines).
+Private apps get 100 or 190 requests per ten seconds. At that rate, 32,000
+requests through one app take about 28 to 53 minutes before network delays
+and retries. The default [`--timeout`](../cli.md#sync-sources) of `10m`
+can stop the worker before it finishes checking access. Raise it for
+`writer sync` or `writer serve` to cover all runs due together. Start with
+`--timeout 3h` for this example and measure a full sync.
+
+Private apps share a daily account quota of 250,000 requests on Free or
+Starter, 625,000 on Professional and 1,000,000 on Enterprise. Scheduling
+all three runs every `15m` would need 6,240,000 requests a day. Setting
+`content`, `permissions` and `members` to `"12h"` in `[sources.intervals]`
+uses 130,000 a day before reconciliation, retries and other apps. Longer
+intervals delay revocations. If access must change sooner, reduce the scope
+or the number of profiles and [monitor permission reads](../operations.md#alert-on-source-reads).

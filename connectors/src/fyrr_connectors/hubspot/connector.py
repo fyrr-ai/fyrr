@@ -106,7 +106,12 @@ def _after(paging, cursors: set[str], error: ValueError) -> str:
     return after
 
 
-def _viewers(api, kind: str, ids: list[str]) -> Iterator[tuple[str, list[str]]]:
+def _rolling_window(_headers) -> int:
+    # HubSpot can omit Retry-After when the app exceeds its ten-second limit.
+    return 10
+
+
+def _viewers(api, kind: str, ids: list[str], rate_limit_wait) -> Iterator[tuple[str, list[str]]]:
     params = {
         "objectTypeId": _TYPE_IDS[kind],
         "action": "VIEW",
@@ -118,7 +123,9 @@ def _viewers(api, kind: str, ids: list[str]) -> Iterator[tuple[str, list[str]]]:
     last = 0
     while True:
         page = api.post_read(
-            "/resource-permissions/2027-03-beta/permitted-users/search", json=params
+            "/resource-permissions/2027-03-beta/permitted-users/search",
+            json=params,
+            rate_limit_wait=rate_limit_wait,
         )
         if not isinstance(page, dict) or _has_errors(page):
             raise error
@@ -160,7 +167,9 @@ class HubSpot(DelegatedSnapshot[Settings, Scope]):
         cursors: set[str] = set()
         while True:
             try:
-                page = api.get(f"/crm/v3/objects/{kind}", params=params)
+                page = api.get(
+                    f"/crm/v3/objects/{kind}", params=params, rate_limit_wait=_rolling_window
+                )
             except ValueError as error:
                 # A refusal after any successful page invalidates the entire walk.
                 if cursors or getattr(error, "status", None) != 403:
@@ -256,6 +265,7 @@ class HubSpot(DelegatedSnapshot[Settings, Scope]):
             assert scope.object_type and scope.record_ids
             by_type[scope.object_type] = scope.record_ids
         allowed: dict[str, list[str]] = {}
+        wait = _rolling_window if scope.objects else None
         with client(
             settings.api_endpoint, {"Authorization": f"Bearer {settings.access_token.reveal()}"}
         ) as api:
@@ -263,18 +273,19 @@ class HubSpot(DelegatedSnapshot[Settings, Scope]):
                 try:
                     for start in range(0, len(keys), 20):
                         ids = keys[start : start + 20]
-                        for user, objects in _viewers(api, kind, ids):
+                        for user, objects in _viewers(api, kind, ids, wait):
                             reader = f"usr:profile:{self.context.source_id}:{user}"
                             for key in objects:
                                 root = f"hubspot:{kind}:{key}"
                                 if root in matched and reader in matched[root].readers:
                                     allowed.setdefault(root, []).append(reader)
                 except ValueError as error:
-                    if scope.objects and getattr(error, "status", None) == 403:
-                        # Both passes must discard even earlier grants for this type.
-                        self._unread_parts[kind] = "forbidden"
-                        continue
-                    return {}
+                    if not scope.objects:
+                        return {}
+                    if getattr(error, "status", None) != 403:
+                        raise
+                    # Both passes must discard even earlier grants for this type.
+                    self._unread_parts[kind] = "forbidden"
         return {
             root: Grant(matched[root].revision, tuple(sorted(readers)))
             for root, readers in allowed.items()

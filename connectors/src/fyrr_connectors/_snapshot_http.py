@@ -94,9 +94,9 @@ class _Client:
     def get_with_headers(self, path, *, params):
         return self._request("GET", path, params=params)
 
-    def post_read(self, path, *, json):
+    def post_read(self, path, *, json, rate_limit_wait=None):
         """Only for read-only operations safe to repeat after a lost response."""
-        return self._request("POST", path, json=json)[0]
+        return self._request("POST", path, json=json, rate_limit_wait=rate_limit_wait)[0]
 
     def response(self, method, path, retry, *, download=False, **kwargs):
         origin = self.content_origin if download else self.origin
