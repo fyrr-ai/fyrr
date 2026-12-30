@@ -469,14 +469,22 @@ job. On every recall, check the original and current audience, repository
 access and every cited source. If the incident grant lapses, withhold the
 whole finding, including its title, count and hints.
 
-For the payment ticket, the author can `remember` “Retry with the original
-key” with a reason and a reference to the review. Use `inspect` with the ID
-issued by the runner to get the current version. Send `correct` with that
-ID and version to limit the advice to retries of the same order. The new
-version keeps the citations and names the version it supersedes. Keep the
-version returned by `correct` for `withdraw`. If the author loses source
-access, `inspect` withholds the finding, but the author can still withdraw
-it with the latest version.
+The [worker commands](cli.md#fyrr-remember) are available in both the
+full and reader-only builds. They post only to the trusted runner's
+HTTP callback at `FYRR_HANDOFF`, using the worker's
+`FYRR_HANDOFF_KEY` as a bearer token. They open neither `fyrr.toml` nor
+local storage. The four reader MCP tools stay read-only.
+
+To save “Retry with the original key” privately, run `fyrr remember` with
+one JSON object on stdin. Include `text`, `reason` and `evidence_refs`
+citing the payment review. Use the returned ID with
+`fyrr remember --id ID --inspect` to get the current version.
+To limit the advice to retries of the same order, pipe just `text` and
+`reason` as JSON to `fyrr remember --id ID --replace VERSION`. This keeps
+the original citations and audience. If the author loses source access,
+`--inspect` withholds the finding. The author can still stop further
+pickup with `fyrr remember --id ID --withdraw VERSION` using the latest
+version.
 
 ### Shared activity
 
@@ -528,13 +536,21 @@ parties' access on recall.
 
 ## What survives review
 
-For a [directed review](../examples/software-factory/handoff/README.md),
-use the Python runner's `send reviewer` request to address the current
-reviewer. This example **needs v0.3.0** and has no Rust CLI command.
-Publication alone does not deliver the finding. The runner sends an opaque
-key to a private inbox. A notification accepted for later pickup is `pending`.
-After an independent pass, a successful authorized recall records
-`received`. Recheck the assignment and sources even after notification.
+For a [directed review](../examples/software-factory/handoff/README.md)
+(**needs v0.3.0**), use [`fyrr send reviewer`](cli.md#fyrr-send) to
+address the current reviewer. It reads the same JSON from stdin as
+`fyrr remember`.
+The runner requires an independent pass before the reviewer can read the
+finding. Use `fyrr send AGENT` for one allowed worker by name. Add
+`--conclusion` to require that pass even for a non-reviewer.
+
+The trusted runner stores the finding in the closed task namespace and
+tracks delivery in SQLite. It sends only an opaque ID to the recipient's
+private inbox. A notification accepted for later pickup is `pending`.
+When the recipient runs [`fyrr recall ID`](cli.md#fyrr-recall) without
+stdin, the runner rechecks the assignment, revision, deadline and source
+grants. A successful pickup returns the current text and reason and
+records `received`.
 
 Retire the temporary finding at task close. Keep the approved decision and
 regression test in their original sources under their own permissions.
