@@ -470,9 +470,37 @@ def test_collection_permissions(multi, monkeypatch):
     assert grants() == [("usr:profile:docs:alice",), ("usr:profile:docs:bob",)]
     primary[B] = 403
     assert grants() == [("usr:profile:docs:alice",), ()]
+    primary[B] = [OTHER]
+    bob[first] = CARD
+    assert grants() == [
+        ("usr:profile:docs:alice", "usr:profile:docs:bob"),
+        ("usr:profile:docs:bob",),
+    ]
+    bob[first] = 403
     primary[B] = 500
-    with pytest.raises(ValueError, match="transient_failure"):
-        grants()
+    walk = source(known, permissions="sync")
+    [grant] = next(walk.permissions(None)).documents
+    assert grant.root_id == f"guru:card:{CARD['id']}"
+    assert grant.readers == ("usr:profile:docs:alice",)
+    assert walk._unread_counts() == {"transient_failure": 1}
+    assert not list(source(known, permissions="sync").members(None))
     monkeypatch.setattr(_http, "MAX_PAGES", 2)
     with pytest.raises(ValueError, match="request_limit"):
         grants()
+
+
+@pytest.mark.parametrize("kind", ["permissions", "members"])
+def test_reader_request_limit(multi, monkeypatch, kind):
+    source, primary, alice, _, calls, _ = multi
+    monkeypatch.setattr(_http, "MAX_PAGES", 5)
+    primary[A] = [{**CARD, "id": f"22222222-2222-4222-8222-{i:012d}"} for i in range(7)]
+    for card in [*primary[A], OTHER]:
+        alice[f"/api/v1/cards/{card['id']}/extended"] = card
+    known = {row["root_id"]: row["source_revision"] for row in changes(source(permissions="sync"))}
+    assert len(known) == 8
+    calls.clear()
+    walk = source(known, permissions="sync")
+    with pytest.raises(ValueError, match=r"^request_limit$"):
+        next(walk.run(kind, None))
+    assert [path for _, path in calls[:3]] == [COLLECTIONS, A, B]
+    assert len(calls) == 3 + 5

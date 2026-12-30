@@ -165,6 +165,7 @@ def _personal_card(api, identity: str, *, _retry):
 class Guru(DelegatedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
+    _scan_failures = frozenset({"request_limit"})
 
     def __init__(self, context):
         super().__init__(context)
@@ -242,7 +243,7 @@ class Guru(DelegatedSnapshot[Settings, Scope]):
             status = getattr(error, "status", None)
             if status == 403 and not getattr(error, "transient", False):
                 self._unread_parts[collection] = "forbidden"
-            elif status == 500 and self.context.permissions == "fixed":
+            elif status == 500:
                 self._unread_parts.setdefault(collection, "transient_failure")
             else:
                 raise
