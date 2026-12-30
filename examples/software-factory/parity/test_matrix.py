@@ -60,7 +60,7 @@ def test_reader(rows):
             "Dockerfile",
         }
     )
-    resolved = {"a.rs", "a.py", "a.ts", "a.tsx", "a.c", "a.cpp", "a.go"}
+    resolved = {"a.rs", "a.py", "a.ts", "a.tsx", "a.js", "a.jsx", "a.c", "a.cpp", "a.go"}
     for path, row, source, _ in matrix.fixtures(False):
         if row["language"] in {"C", "C++", "Scala", "Swift", "Ruby", "Lua", "Shell"}:
             added.add(path)
@@ -76,8 +76,15 @@ def test_reader(rows):
         if source is not None:
             for arm in ("native", "fyrr"):
                 assert rows[f"{arm}/{path}/text"]["status"] == "passed", path
-    for key, confirmed, sites in (("a.c", 1, 2), ("a.cpp", 2, 5), ("a.go", 2, 3)):
+    for key, source, confirmed, sites in (
+        ("a.c", "meter.c", 1, 2),
+        ("a.cpp", "orders.cpp", 2, 5),
+        ("a.go", "client.go", 2, 3),
+        ("a.js", "worker.js", 1, 2),
+        ("a.jsx", "panel.jsx", 1, 2),
+    ):
         metrics = rows[f"fyrr/{key}/resolved"]["metrics"]
+        assert metrics["source"] == source
         assert metrics["coverage"] == (confirmed, sites)
         assert metrics["precision"] == metrics["recall"] == [confirmed + 1] * 2
         assert metrics["incorrect_exact_edges"] == 0

@@ -7,8 +7,8 @@ measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable | Exit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Offline | 513 | 0 | 2,578 | 357 | 2 |
-| With held-out files | 519 | 0 | 2,572 | 357 | 2 |
+| Offline | 517 | 0 | 2,574 | 357 | 2 |
+| With held-out files | 523 | 0 | 2,568 | 357 | 2 |
 
 ## Reproduce from the repository root
 
@@ -101,9 +101,11 @@ three windows have no structural labels. Null means unmeasured.
   generations. Strong admin fetches must also find all six renamed files
   absent from the original namespace after removal. The notebook definition
   and use spans are native Python AST controls only.
-- [Compiler fixtures](../code_scip/README.md) label every call site in seven
+- [Compiler fixtures](../code_scip/README.md) label every call site in nine
   files. Clang 21.1.8 and Go 1.27.3 excerpts cover function references.
-  SCIP fixtures also cover module and parameter references. Both readers
+  SCIP fixtures also cover module and parameter references. In JavaScript
+  and JSX, `scip-typescript` 0.6.2 resolves the import and call of `send` to
+  `retry` in `generated.ts`. The callback `f()` stays uncertain. Both readers
   return the source bytes used for scoring. The resolved rows include all exact edges,
   even at unexpected sites. Check the project, target file, byte spans and
   kind, including the renamed import in both Rust builds. Every unconfirmed
@@ -120,6 +122,8 @@ three windows have no structural labels. Null means unmeasured.
   | `a.py` | `service.py` | 1/3 | 6 | 7/7 | 7/7 |
   | `a.ts` | `app.ts` | 2/5 | 8 | 10/10 | 10/10 |
   | `a.tsx` | `form.tsx` | 1/2 | 1 | 2/2 | 2/2 |
+  | `a.js` | `worker.js` | 1/2 | 1 | 2/2 | 2/2 |
+  | `a.jsx` | `panel.jsx` | 1/2 | 1 | 2/2 | 2/2 |
 
 - [Tasks](tasks.tsv) require the opposite of the named failure. Replay
   shared overlap and unrelated questions, saved references after incident

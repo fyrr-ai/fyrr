@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from . import excerpts
 from .excerpts import EXCERPTS, MATRIX, companion, load_excerpt
 from .graph import Stamp, View, load
 from .syntax import GRAMMARS, parse
@@ -388,7 +389,54 @@ def test_matrix():
         assert not any(e.use[0] == project and e.target for e in mixed.edges)
 
 
-def test_untrusted_input():
+@pytest.mark.parametrize("path", ["meter.c", "orders.cpp", "client.go"])
+def test_excerpt_visibility(path):
+    hashes = json.loads((MATRIX / "sha256.json").read_bytes())
+    index = companion(path, A, hashes, lambda source: source)
+    # Keep another file readable so project-level filtering cannot hide a missed file check.
+    index = replace(index, syntax={**index.syntax, "README.md": None})
+    current = view(index)
+    assert current.coverage[APP, path].confirmed_calls > 0
+    assert any(e.kind == "reference" for e in current.edges)
+
+    hidden = View({APP: index}, {APP: A}, lambda _, name: name != path)
+    assert not hidden.edges and not hidden.definitions
+    assert hidden.coverage == {(APP, "README.md"): current.coverage[APP, "README.md"]}
+
+    # A changed build keeps syntax for unchanged bytes, but no exact targets.
+    for head in (replace(A, config="release"), replace(A, dependencies="new")):
+        stale = view(index, head)
+        coverage = stale.coverage[APP, path]
+        assert coverage.compiler == "stale" and coverage.semantic_coverage is None
+        assert not stale.definitions
+        assert len(stale.edges) == current.coverage[APP, path].syntax_calls
+        assert all(
+            e.kind == "possible_invocation" and not e.target and not e.caller for e in stale.edges
+        )
+    changed = view(index, replace(A, revision="new"))
+    assert changed.coverage[APP, path].compiler == "stale"
+    assert not changed.edges and not changed.definitions
+
+
+def test_excerpt_size(tmp_path, monkeypatch):
+    monkeypatch.setattr(excerpts, "MATRIX", tmp_path)
+    sources = {p: (MATRIX / p).read_bytes() for p in ("client.go", "go.mod")}
+    for path, source in sources.items():
+        (tmp_path / path).write_bytes(source)
+    # Pad the final row so it remains valid at either side of the byte limit.
+    data = (MATRIX / "client.types").read_bytes().rstrip().ljust(LIMIT + 1)
+    hashes = {p: digest(source) for p, source in sources.items()}
+    hashes["client.types"] = digest(data)
+    load_excerpt("client.go", A, sources, (A, hashes, digest(data[:-1]), data[:-1]))
+    with pytest.raises(ValueError):
+        load_excerpt("client.go", A, sources, (A, hashes, digest(data), data))
+    # Reject the file on disk before asking the reader for any source bytes.
+    (tmp_path / "client.types").write_bytes(data)
+    with pytest.raises(ValueError):
+        companion("client.go", A, hashes, lambda _: pytest.fail("unexpected read"))
+
+
+def test_untrusted_excerpts():
     hashes = json.loads((MATRIX / "sha256.json").read_bytes())
     for name, (_, artifact, deps) in EXCERPTS.items():
         data = (MATRIX / artifact).read_bytes()
@@ -400,6 +448,12 @@ def test_untrusted_input():
         for invalid_path in ("../" + name, "unknown.xyz"):
             with pytest.raises(ValueError):
                 load_excerpt(invalid_path, A, sources, build)
+            with pytest.raises(ValueError):
+                companion(invalid_path, A, hashes, lambda source: source)
+        for field in ("revision", "config", "dependencies"):
+            empty = replace(A, **{field: ""})
+            with pytest.raises(ValueError):
+                load_excerpt(name, empty, sources, (empty, *build[1:]))
         with pytest.raises(ValueError):
             load_excerpt(name, replace(A, config="changed"), sources, build)
         with pytest.raises(ValueError):
@@ -410,19 +464,75 @@ def test_untrusted_input():
             .replace(b"loc: 14:10", b"loc: 14:9")
         )
         wrong_role = data.replace(b"ref addr", b"ref call").replace(b"retry value", b"retry call")
-        assert shifted != data and wrong_role != data
-        invalid = [b"", data * (LIMIT // len(data) + 1), shifted, wrong_role, data + data]
+        invalid = [b"", shifted, wrong_role, data + data]
         if name == "meter.c":
+            header, *rows = data.splitlines(keepends=True)
             invalid.extend(
                 [
                     data.replace(b"./meter.h", b"../meter.h"),
                     data.replace(b"lang: C", b"lang: unknown"),
+                    data.replace(b"USR: c:@", b"USR: x:@"),
+                    # Same absolute offset, but beyond the end of line 6.
+                    data.replace(b"loc: 7:19", b"loc: 6:50"),
+                    data.replace(b"role: ref call", b"role: ref addr"),
+                    data.replace(b"indexEntityReference", b"unknown"),
+                    data.replace(b"isDef: 1", b"isDef: 0"),
+                    data.replace(b"isDef: 0", b"isDef: 1"),
+                    data.replace(b"./meter.h:1:5", b"./meter.h:1:6"),
+                    data.replace(b"c:@F@retry", b"c:@F@missing", 1),
+                    header + data,
+                    header,
+                    b"".join(rows),
+                    # The token is the right length and the symbol still resolves.
+                    data.replace(rows[-1], rows[-1].replace(b"name: retry", b"name: other")),
                 ]
             )
+        elif name == "orders.cpp":
+            invalid.extend(
+                [
+                    data.replace(b"c++-static-method", b"c++-unknown"),
+                    data.replace(b"ref call dyn", b"ref call"),
+                    # Distinct definition spans with the same name and USR.
+                    data.replace(b"Client@F@retry#d#", b"Client@F@retry#I#"),
+                ]
+            )
+        else:
+            invalid.extend(
+                [
+                    data + data.splitlines(keepends=True)[-1],
+                    data.replace(b"retry value", b"retry unknown"),
+                    data.replace(b"client.retry", b"client.other"),
+                    data.replace(b"client.retry value", b"missing.retry value"),
+                    b"71 func example.org/client.func def",
+                    b"152 retry example.org/client.retry def",
+                    b"-1 retry example.org/client.retry def",
+                    b"malformed",
+                ]
+            )
+            # Recompute digests for altered inputs so the parser and value checks see them.
+            source = sources[name]
+            definitions = b"".join(row for row in data.splitlines(True) if row.endswith(b" def\n"))
+            for changed, excerpt in (
+                (source + b"\nfunc broken(", definitions),
+                (source.replace(b"fn := retry", b"fn =  retry"), data),
+                (source.ljust(LIMIT), data),
+            ):
+                with pytest.raises(ValueError):
+                    load_excerpt(
+                        name,
+                        A,
+                        sources | {name: changed},
+                        (A, hashes | {name: digest(changed)}, digest(excerpt), excerpt),
+                    )
+            with pytest.raises(ValueError):
+                load_excerpt(name, A, {name: source}, build)
         for bad in invalid:
+            assert bad != data
             with pytest.raises(ValueError):
                 load_excerpt(name, A, sources, (A, hashes, digest(bad), bad))
 
+
+def test_untrusted_input():
     stamp, hashes, expected, raw = manifest("a", SRC)
     with pytest.raises(ValueError):
         load(replace(A, revision="b"), SRC, parse, artifact=(stamp, hashes, expected, raw))
