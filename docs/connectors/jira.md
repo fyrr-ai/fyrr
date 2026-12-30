@@ -92,11 +92,14 @@ with the existing token. If the list fails, ends early or is empty, the run
 stops before deleting anything or changing rights. The same applies if
 `["*"]` selects no projects after exclusions or if a named or excluded project
 changes its key. Update the key in the source before retrying.
+Before running `--full`, check whether any excluded project changed its key
+(changing `project_keys` or `exclude` automatically resets the cursors).
 
 The next content run finds recent issues in a newly visible project. Older
 issues wait for the next full read, up to 12 hours. To make them visible
 sooner, run `fyrr writer sync jira-eng --kind content --full` and commit.
-With `sync`, then run `fyrr writer sync jira-eng --kind permissions --full`
+With `sync`, then run
+`fyrr writer sync jira-eng --kind permissions --kind members --full`
 and commit again so readers get access.
 
 Leave `include_attachments` off for a whole account. It reads every issue on
