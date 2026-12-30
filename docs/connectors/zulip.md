@@ -41,10 +41,14 @@ A new matching channel appears on the next sync. Use quoted channel IDs, exact n
 or case-sensitive name patterns. `*` matches any number of characters and `?` matches
 one. Omit `exclude` to keep every match. An exclusion always wins.
 
-- **With `fixed`**, names and patterns select public channels only. To add a private
-  channel, name its exact ID, for example `include = ["ops-*", "42"]`. Everyone in
-  `readers` can read its indexed history, even after the bot loses access. Remove
-  access in fyrr before changing a channel's visibility.
+- **With `fixed`**, names and patterns such as `*` select public channels only.
+  If a channel selected only this way becomes private or is archived, fyrr removes
+  its documents after two complete lists omit it. To include a private channel,
+  name its ID, for example `include = ["ops-*", "42"]`. While the ID stays in
+  `include`, everyone in `readers` can still read its indexed history if the bot
+  loses access. Remove the ID to let the next two complete lists remove the
+  missing channel's documents. For immediate revocation, remove access in fyrr
+  before changing a channel's visibility.
 - **With `sync`**, `["*"]` also selects private channels the bot can read.
   A subscription to one channel gives no access to another.
 - A failed or empty channel list, an unmatched name or pattern, or an empty
@@ -91,8 +95,9 @@ channel and subscriber checks. On `document_limit` or `request_limit`,
 [split the channels across sources](README.md#what-every-connector-does)
 with distinct IDs and non-overlapping selections.
 
-With `include`, if the bot loses access to a channel, fyrr keeps its indexed
-documents and continues with the other channels. A permissions run revokes
+With `include`, if Zulip refuses a read of a selected channel, fyrr keeps its
+indexed documents and continues with the other channels. With `sync`, this also
+applies when a channel disappears from the list. A permissions run revokes
 access on a definite refusal. A temporary channel failure withholds new grants
 until a successful read. Check `unread_parts` in `writer status`. A refused API
 key, a rate limit or a restricted history from the server stops the run.

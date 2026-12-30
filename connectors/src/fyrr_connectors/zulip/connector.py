@@ -124,7 +124,7 @@ class _Topic:
                 self.parts.append(doc.text)
 
     def document(self, key, stream, channel):
-        digest = hashlib.sha256(key.encode()).hexdigest()
+        digest = hashlib.sha256(key.encode("utf-8", "replace")).hexdigest()
         return replace(
             self.first,
             root_id=f"zulip:{stream}:topic:{digest}",
@@ -142,7 +142,7 @@ def _topics(api, stream, limit):
         if key not in topics:
             if len(topics) >= _snapshot.MAX_ENTRIES:
                 raise ValueError("document_limit")
-            topics[key] = _Topic(doc, size=len(subject.encode()))
+            topics[key] = _Topic(doc, size=len(subject.encode("utf-8", "replace")))
         topics[key].add(doc, limit)
     return topics
 
@@ -299,6 +299,8 @@ class Zulip(SyncedSnapshot[Settings, Scope]):
             r.split(":", 2)[1] for r in self._known if r.startswith("zulip:") and ":topic:" in r
         }
         missing = previous - set(map(str, channels))
+        if self.context.permissions == "fixed":
+            missing &= set(scope.include or ())
         for key in missing:
             if key not in (scope.exclude or ()):
                 self._unread_parts[key] = "not_found"

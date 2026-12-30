@@ -353,8 +353,10 @@ def test_stream_selection_and_topics(zulip, monkeypatch):
     assert "other" in other["sections"][0]["text"]
     known = {r["root_id"]: r["source_revision"] for r in (topic, other)}
     api.add(46, "News")
+    api.histories[46][0]["subject"] = "Dnes\ud800"
     [new] = rows(api, known)
     assert new["project"] == "46"
+    assert new["sections"][0]["text"] == "Dnes?\n\nNews"
     api.scope.update(include=["Vývoj*", "43", "News"], exclude=["42", "News"])
     [private] = rows(api, {})
     assert private["project"] == "43"
@@ -375,6 +377,32 @@ def test_stream_selection_and_topics(zulip, monkeypatch):
     history[-1]["type"] = "private"
     with pytest.raises(ValueError, match="zulip_scope_mismatch"):
         run(api, {})
+
+
+@pytest.mark.parametrize("private", [False, True], ids=["made-private", "removed-id"])
+def test_fixed_missing_channel(zulip, private):
+    _, api = zulip
+    api.add(42, "Ops")
+    api.add(43, "Staff", private=private)
+    if private:
+        api.scope["include"].append("43")
+    else:
+        api.members[43] = []
+    known = {r["root_id"]: r["source_revision"] for r in rows(api, {})}
+    ops, staff = known
+
+    # Unsubscribing or making an unsubscribed channel private hides it from /streams.
+    del api.streams[43]
+    if private:
+        assert rows(api, known) == []
+        assert api.connector._unread_counts() == {"not_found": 1}
+        api.scope["include"].remove("43")
+    api.calls.clear()
+    [deleted] = rows(api, known)
+    assert api.calls.count("/api/v1/streams") == 2
+    assert (deleted["op"], deleted["root_id"]) == ("delete", staff)
+    [listing] = run(api, known, "reconcile")
+    assert listing.complete and list(listing.root_ids) == [ops]
 
 
 def test_stream_selection_fails_closed(zulip):
