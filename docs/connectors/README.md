@@ -148,7 +148,7 @@ supports `fixed`.
 | [Asana](asana.md) | `asana` | Tasks in one project | Profiles | Daily |
 | [Azure DevOps](azure-devops.md) | `azure-devops` | Work items, wiki pages or files in one project | Profiles | Simulated |
 | [Bitbucket Cloud](bitbucket.md) | `bitbucket` | Pull requests and comments in one repository | Profiles | Daily |
-| [ClickUp](clickup.md) | `clickup` | Tasks and subtasks in one List | Profiles | Daily |
+| [ClickUp](clickup.md) | `clickup` | Tasks and subtasks in one List or selected Spaces | Profiles | Daily |
 | [Forgejo](forgejo.md) (needs v0.3.0) | `forgejo` | Issues, pull requests, comments, reviews and repository files | Fixed readers only | Reads daily |
 | [Gitea](gitea.md) (needs v0.3.0) | `gitea` | Issues, pull requests, comments, reviews and repository files | Fixed readers only | Reads daily |
 | [GitHub](github.md) | `github` | Issues, pull requests and docs, and code if you ask for it | Imported, private repositories only | Daily |

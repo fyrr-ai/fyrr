@@ -173,7 +173,7 @@ pick up changes and deletions.
 | Box | [`box`](connectors/box.md) | Profiles | Choose a folder or tree. Turn on PDF and Office files separately. |
 | Braintrust | `jsonl` | Fixed only | Export prompts, datasets and experiment summaries. Onyx includes experiment rows for the last 30 days by default. The script refuses tables that Onyx marks as truncated at 10,000 rows. |
 | Canvas | `jsonl` | Fixed only | Keep course content in Onyx if it syncs Canvas permissions. |
-| ClickUp | [`clickup`](connectors/clickup.md) | Profiles | Tasks and subtasks in one List, without comments. |
+| ClickUp | [`clickup`](connectors/clickup.md) | Profiles | Tasks and subtasks in one List or selected Spaces, without comments. |
 | Cloudflare R2 | [`s3`](connectors/s3.md#compatible-services) | Profiles | Use the R2 endpoint and region `auto`. |
 | Coda | [`coda`](connectors/coda.md) | Profiles | Visible pages of one document. Tables stay out. |
 | Confluence | [`confluence`](connectors/confluence.md) or [`confluence-dc`](connectors/confluence-dc.md) | Listed accounts on Cloud, profiles on Data Center | Cloud can include footer comments and attachments. Data Center can follow all current global spaces or a list of keys (needs v0.3.0). |

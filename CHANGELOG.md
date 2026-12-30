@@ -79,6 +79,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [GitLab issues and merge requests](docs/connectors/gitlab.md#issues-and-merge-requests) can include searchable comments and replies with links back to GitLab when you set `comments = true`.
 - [Slack](docs/connectors/slack.md#attachments-needs-v030) can search attached files with the readers of each channel where they are shared.
 - [Jira Cloud](docs/connectors/jira.md#attachments-needs-v030) can search attached files with the issue's readers and omit files mentioned only in restricted comments.
+- [ClickUp](docs/connectors/clickup.md#choose-spaces-needs-v030) can read all public, active Spaces in a Workspace or a list of Space IDs, with optional exclusions (needs v0.3.0).
 - [Confluence Data Center](docs/connectors/confluence-dc.md#choose-spaces-needs-v030) can follow all current global spaces or a list of space keys, with optional exclusions (needs v0.3.0).
 - [Confluence Cloud](docs/connectors/confluence.md#attachments-needs-v030) can index attached files with their page's readers and report why it skipped a file.
 - [Confluence Cloud](docs/connectors/confluence.md#footer-comments-needs-v030) can index footer comments and replies with their page.
