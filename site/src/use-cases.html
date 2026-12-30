@@ -3,9 +3,9 @@
 <head>
 <!--HEAD-->
 <title>Use cases · fyrr</title>
-<meta name="description" content="What you can do with fyrr: search the whole company, give coding agents context, run a software factory, chat with your documents and add search to your own app.">
+<meta name="description" content="Give software factories the history behind a ticket, connect your AI client, set up team chat or add search to your app.">
 <meta property="og:title" content="Use cases · fyrr">
-<meta property="og:description" content="One search over all your company's apps, for people and AI agents.">
+<meta property="og:description" content="Context for software factories and search for people across your apps.">
 <style>
 /*BASE*/
   /* ===== six uses, each a link to its docs page ===== */
@@ -88,15 +88,17 @@
 <main>
 <section class="screen cases">
   <canvas class="bottom" data-seed="12" aria-hidden="true"></canvas>
-  <h1><small>Use cases</small> One search. All your apps. <span>For people and AI agents.</span></h1>
+  <h1><small>Use cases</small> Context for software factories. <span>Search for everyone.</span></h1>
   <ul class="cards">
+    <li><a href="/docs/software-factory"><img class="face" src="/art/icons/factory.png" width="48" height="48" alt=""><h2>Try the payment ticket</h2><p>Start with the incident review and the exact line that changed the retry key. Run the local exercise with a v0.3.0 development build.</p></a></li>
+    <li><a href="/docs/connect"><img class="face" src="/art/agent.png" width="48" height="48" alt=""><h2>Connect your AI client</h2><p>Search your notes and tickets from Claude Code, Codex or Cursor. No factory runner needed.</p></a></li>
+    <li><a href="/docs/team-chat"><img class="face" src="/art/icons/chat.png" width="48" height="48" alt=""><h2>Set up team chat</h2><p>Put a chat app such as Open WebUI on top. With company login, everyone finds only what they may open.</p></a></li>
     <li><a href="/docs/connectors"><img class="face" src="/art/icons/search.png" width="48" height="48" alt=""><h2>Search the whole company</h2><p>Ask your AI app one question across Slack, Jira, Google Drive and your wiki.</p></a></li>
-    <li><a href="/docs/connect"><img class="face" src="/art/agent.png" width="48" height="48" alt=""><h2>Give coding agents context</h2><p>Claude Code, Codex and Cursor read the ticket, the decision and the last fix before they change your code.</p></a></li>
-    <li><a href="/docs/software-factory"><img class="face" src="/art/icons/factory.png" width="48" height="48" alt=""><h2>Run a software factory</h2><p>Your agents turn tickets into pull requests on their own. What they would ask a colleague, they ask fyrr.</p></a></li>
-    <li><a href="/docs/team-chat"><img class="face" src="/art/icons/chat.png" width="48" height="48" alt=""><h2>Chat with your documents</h2><p>Put a chat app such as Open WebUI on top. With company login, everyone finds only what they may open.</p></a></li>
     <li><a href="/docs/http-api"><img class="face" src="/art/icons/braces.png" width="48" height="48" alt=""><h2>Add search to your app</h2><p>Send your documents to the HTTP API and search them by words and by meaning. No database to run.</p></a></li>
     <li><a href="/docs/network"><img class="face" src="/art/icons/house.png" width="48" height="48" alt=""><h2>Keep documents in-house</h2><p>fyrr runs on your own servers. With local AI models, no document ever leaves them.</p></a></li>
   </ul>
+  <p class="more">After the sandbox disappears, <a href="/blog/recover-a-check">verify the failed check without a transcript</a>. Before review, see <a href="/blog/proving-a-call">which function a call resolves to</a> in an offline example with identical syntax.</p>
+  <p class="more">The runner rechecks the reviewer’s assignment and source access at pickup. Recovery and handoff between installed clients are still in development.</p>
 </section>
 
 <section class="screen examples">
@@ -141,7 +143,7 @@
     <li><a href="/docs/network"><b>Your documents have to stay with you</b>fyrr runs on your laptop, on your servers or in your own cloud.</a></li>
     <li><a href="/docs/architecture"><b>You do not want another database</b>The index is files in a folder or an S3 bucket. Stop any server, nothing is lost.</a></li>
     <li><a href="/docs/guides/hybrid-search"><b>You search by words and by meaning</b>Error 4012 and &ldquo;customers cannot log in&rdquo; lead to the same ticket.</a></li>
-    <li><a href="/#numbers"><b>Your agents ask all day long</b>fyrr searches a million documents in ~13&nbsp;ms, and each agent can run its own fyrr.</a></li>
+    <li><a href="/#numbers"><b>Your agents ask all day long</b>Compare search latency and throughput at the size of your index. Ticket completion time depends on the work that follows.</a></li>
     <li><a href="/docs/alternatives"><b>You do not want to pay per person</b>fyrr is open source. You pay for servers, storage and AI models.</a></li>
     <li><a href="/docs/connectors/authoring"><b>You also have apps of your own</b>Write a connector for them in Python, like the ones that come with fyrr.</a></li>
   </ul>
