@@ -730,3 +730,93 @@ def test_jira_a_lost_scope_project_does_not_stop_the_others(jira, jira_index):
     jira_index.cursor = None
     with pytest.raises(ApiError, match="jira_http_failure"):
         jira_index.sync()
+
+
+def test_jira_browseable_projects_by_key(jira, jira_index):
+    for identity, key in enumerate(("ENG", "HR", "OPS", "HELP", "OLD", "BIN"), 1):
+        jira.project(identity, key=key)
+        jira.issue(identity, project=identity)
+    jira.projects[4]["projectTypeKey"] = "service_desk"
+    jira.projects[5]["archived"] = True
+    jira.projects[6]["deleted"] = True
+    jira_index.scope = {"project_keys": ["*"], "exclude": ["HR"]}
+    roots = {f"jira:{jira.cloud}:issue:{i}" for i in (1, 3)}
+    assert set(jira_index.sync()) == roots
+    assert [
+        params
+        for method, path, params in jira.requests
+        if path == "/project/search" and method == "GET"
+    ] == [
+        {"action": "browse", "status": "live", "maxResults": "100", "startAt": str(offset)}
+        for offset in (0, 2, 4, 0)
+    ]
+    assert jira_index.listing() == roots
+    # Project search can omit the type. The detail still identifies a service desk.
+    search = jira.project_search
+    jira.project_search = lambda params: jira.page(
+        [{"id": p["id"], "key": p["key"]} for p in list(jira.projects.values())[:4]], params
+    )
+    assert jira_index.listing() == roots
+    jira.project_search = search
+    jira_index.mode = "sync"
+    assert jira_index.listing() == roots
+    jira_index.sync()
+    skipped = json.loads(jira_index.cursor)["skipped_projects"]
+    assert skipped["service"] == 1 and not skipped["configuration_error"]
+    del jira.projects[4]
+    jira_index.sync()
+    assert "skipped_projects" not in json.loads(jira_index.cursor)
+    jira_index.mode = "fixed"
+    jira_index.scope = {"project_keys": ["ENG", "OPS"]}
+    assert jira_index.listing() == roots
+    jira.project(4, key="HELP", projectTypeKey="service_desk")
+    jira_index.scope = {"project_keys": ["HELP"]}
+    assert jira_index.listing() == {f"jira:{jira.cloud}:issue:4"}
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        {"project_keys": ["P1", "UNKNOWN"]},
+        {"project_keys": ["*"], "exclude": ["UNKNOWN"]},
+    ],
+)
+def test_jira_unknown_project_key_stops_the_first_read(jira_index, scope):
+    jira_index.scope = scope
+    with pytest.raises(ValueError, match="jira_project_key_unknown"):
+        next(jira_index.run())
+
+
+@pytest.mark.parametrize(
+    "failure,error",
+    [
+        ("failed", "jira_http_failure"),
+        ("truncated", "jira_snapshot_changed"),
+        ("empty", "jira_project_list_empty"),
+        ("duplicate", "jira_project_invalid"),
+        ("unpaged", "jira_snapshot_invalid"),
+    ],
+)
+def test_jira_incomplete_project_list_hands_over_nothing(jira, jira_index, failure, error):
+    jira_index.scope = {"project_keys": ["*"]}
+    jira_index.mode = "sync"
+    for project in range(1, 4):
+        jira.project(project)
+        jira.issue(project, project=project)
+    jira_index.sync()
+    cursors = {kind: list(jira_index.run(kind))[-1].cursor for kind in ("permissions", "members")}
+    cursors.update(content=jira_index.cursor, reconcile=None)
+    search = jira.project_search
+    if failure == "failed":
+        jira.fail("/project/search", 403, times=len(cursors))
+    elif failure == "empty":
+        jira.projects.clear()
+    elif failure == "duplicate":
+        jira.projects[3] = jira.projects[2]
+    elif failure == "unpaged":
+        jira.project_search = lambda params: search(params)["values"]
+    else:
+        jira.project_search = lambda params: dict(search(params), isLast=True)
+    for kind, cursor in cursors.items():
+        with pytest.raises((ApiError, ValueError), match=error):
+            next(jira_index.run(kind, cursor))

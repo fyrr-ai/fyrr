@@ -74,10 +74,14 @@ class Settings(ConfigModel):
 
 class Scope(ConfigModel):
     projects: list[int] = setting(
-        description="Stable project IDs, mutually exclusive with jql",
+        description="Stable project IDs",
         default_factory=list,
         max_items=256,
     )
+    project_keys: tuple[str, ...] = setting(
+        description="Project keys or * for all browseable projects", default=(), min_items=1
+    )
+    exclude: tuple[str, ...] = setting(description="Project keys to omit from *", default=())
     jql: str = setting(description="Bounded static JQL expression without ORDER BY", default="")
     issue_types: list[int] = setting(
         description="Issue type IDs, empty includes all", default_factory=list, max_items=256
@@ -98,8 +102,17 @@ class Scope(ConfigModel):
     )
 
     def __post_init__(self):
-        if bool(self.projects) == bool(self.jql):
-            raise ConfigError("scope", "exactly one of projects or jql is required")
+        if sum(map(bool, (self.projects, self.project_keys, self.jql))) != 1:
+            raise ConfigError("scope", "exactly one of projects, project_keys or jql is required")
+        if self.exclude and self.project_keys != ("*",):
+            raise ConfigError("scope.exclude", 'requires project_keys = ["*"]')
+        for field, keys in (("project_keys", self.project_keys), ("exclude", self.exclude)):
+            if field == "project_keys" and keys == ("*",):
+                continue
+            if len(set(keys)) != len(keys) or any(
+                not re.fullmatch(r"[A-Z][A-Z0-9_]{0,255}", key) for key in keys
+            ):
+                raise ConfigError("scope." + field, "expected unique Jira project keys")
         if any(
             type(v) is not int or not 0 < v < 10**18 for v in (*self.projects, *self.issue_types)
         ) or len(set(self.projects)) != len(self.projects):
@@ -118,10 +131,10 @@ class Scope(ConfigModel):
         ) != len(self.fields):
             raise ConfigError("scope.fields", "must be unique custom field IDs")
 
-    def query(self):
-        return self.jql or "project in (" + ",".join(map(str, self.projects)) + ")"
+    def query(self, projects):
+        return self.jql or "project in (" + ",".join(map(str, projects)) + ")"
 
-    def matches(self, issue):
+    def matches(self, issue, projects):
         fields = issue["fields"]
         if self.labels:
             raw = fields.get("labels")
@@ -134,7 +147,7 @@ class Scope(ConfigModel):
         else:
             labels = ()
         return (
-            (not self.projects or int(fields["project"]["id"]) in self.projects)
+            (self.jql or int(fields["project"]["id"]) in projects)
             and (not self.issue_types or int(fields["issuetype"]["id"]) in self.issue_types)
             and (not self.labels or bool(set(labels) & set(self.labels)))
         )

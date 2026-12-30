@@ -52,7 +52,7 @@ def fingerprint(settings, scope):
     described = {
         key: value
         for key, value in asdict(scope).items()
-        if value or key not in ("fields", "include_attachments")
+        if value or key not in ("fields", "include_attachments", "project_keys", "exclude")
     }
     return hashlib.sha256(
         json.dumps(["jira-1", settings.cloud_id, described], sort_keys=True).encode()

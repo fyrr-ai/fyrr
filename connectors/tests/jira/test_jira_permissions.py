@@ -152,20 +152,29 @@ def test_jira_membership_exception_never_reads_static_unsecured_issue(jira, jira
     assert not any(path == "/issue/202" for _, path, _ in jira.requests)
 
 
-@pytest.mark.parametrize("change", ["removed", "team_managed", "public_browse"])
-def test_jira_project_is_emptied_without_failing_other_project(jira, jira_index, change):
+@pytest.mark.parametrize(
+    "scope", [{"projects": [1, 2]}, {"project_keys": ["*"]}, {"project_keys": ["P1", "P2"]}]
+)
+@pytest.mark.parametrize("change", ["removed", "archived", "team_managed", "public_browse"])
+def test_jira_project_is_emptied_without_failing_other_project(jira, jira_index, scope, change):
     jira_index.mode = "sync"
     jira.project(2)
     jira.browse(1, {"type": "reporter"})
     jira.issue(101)
     jira.issue(202, project=2)
-    jira_index.scope = {"projects": [1, 2]}
+    jira_index.scope = scope
     jira_index.sync()
     first, cursor = readers(jira_index)
     assert any(t.startswith("usr:") for t in first[f"jira:{jira.cloud}:issue:101"].readers)
     jira.clock += 900
     if change == "removed":
-        del jira.projects[1]
+        if "project_keys" in scope:
+            # Browse is gone even when an administrator can still see the project.
+            jira.project_search = lambda params: jira.page([jira.projects[2]], params)
+        else:
+            del jira.projects[1]
+    elif change == "archived":
+        jira.projects[1]["archived"] = True
     elif change == "team_managed":
         jira.projects[1]["simplified"] = True
     else:
@@ -176,6 +185,7 @@ def test_jira_project_is_emptied_without_failing_other_project(jira, jira_index,
     assert grants["jira:" + jira.cloud + ":project:2"]
     old = next(d for b in batches for d in b.documents if d.root_id.endswith(":101"))
     assert not old.readers and not old.containers
+    assert jira_index.listing() == {f"jira:{jira.cloud}:issue:202"}
 
 
 @pytest.mark.parametrize("scope", [{"projects": [1, 2]}, {"jql": "status != Closed"}])
@@ -403,8 +413,12 @@ def test_jira_permission_cursor_without_holder_type_evidence_is_refused(jira, ji
         readers(jira_index, json.dumps(incomplete))
 
 
-def test_jira_custom_field_holder_replacement_revisits_erased_dynamic_bindings(jira, jira_index):
+@pytest.mark.parametrize("scope", [{"projects": [1]}, {"project_keys": ["*"]}])
+def test_jira_custom_field_holder_replacement_revisits_erased_dynamic_bindings(
+    jira, jira_index, scope
+):
     jira_index.mode = "sync"
+    jira_index.scope = scope
     holder = {"type": "groupCF", "value": "customfield_10000"}
     jira.schemes[1] = [{"permission": "BROWSE_PROJECTS", "holder": holder}]
     for identity in range(101, 111):
@@ -415,6 +429,8 @@ def test_jira_custom_field_holder_replacement_revisits_erased_dynamic_bindings(j
     jira.clock += 1500
     _, cursor = readers(jira_index, cursor)
     jira.clock += 1500
+    # A new project must not hide a policy change in an existing one.
+    jira.project(2)
     holder["value"] = "customfield_10001"
     jira_index.sync()
     latest, _ = readers(jira_index, cursor)

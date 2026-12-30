@@ -528,3 +528,80 @@ def test_jira_content_refuses_a_browse_role_permissions_refuse(jira, jira_index,
     for kind in ("content", "permissions"):
         with pytest.raises(ValueError, match=refusal):
             next(jira_index.run(kind))
+
+
+def test_jira_project_key_uses_the_numeric_issue_path(jira, jira_index):
+    jira.project(1, key="ENG")
+    for identity in range(101, 104):
+        jira.issue(identity)
+    numeric, requests = _run(jira, jira_index, "content")
+    jira_index.scope = {"project_keys": ["ENG"]}
+    keyed, counts = _run(jira, jira_index, "content")
+    assert counts.pop("/project/search") == 2
+    assert counts == requests
+    assert counts["/issue/N"] == counts["/issue/N/comment"] == 6
+    assert rows_to_json(keyed[0].changes) == rows_to_json(numeric[0].changes)
+    # A configured change resets the cursor even when the IDs stay the same.
+    jira.clock += 901
+    jira.project(2, key="HR")
+    jira_index.scope = {"project_keys": ["*"], "exclude": ["HR"]}
+    _, end = _issues_read(jira, jira_index, "content", keyed[-1].cursor)
+    assert json.loads(end)["full"] == jira.clock
+    jira.clock += 901
+    jira_index.scope.pop("exclude")
+    _, end = _issues_read(jira, jira_index, "content", end)
+    assert json.loads(end)["full"] == jira.clock
+
+
+@pytest.mark.parametrize(
+    "scope,key,searches",
+    [
+        ({"projects": [1]}, "7b61708410c1154e559fde3f4dcdaa88274b6cb7ff7d4160dc91f70d28e3e7da", 3),
+        (
+            {"jql": "project = 1"},
+            "34f9e7bcc468e70a18eb656d5be178e67fa5602f0ce1028b0313d40b02a24b26",
+            5,
+        ),
+    ],
+)
+def test_jira_pre_project_keys_cursor_and_requests(jira, jira_index, scope, key, searches):
+    jira_index.scope = scope
+    jira.project(1, key="ENG")
+    for identity in range(101, 104):
+        jira.issue(identity)
+    jira.clock += 901
+    assert set(jira_index.sync()) == {f"jira:{jira.cloud}:issue:{i}" for i in range(101, 104)}
+    # Captured from the last build before project discovery.
+    cursor = Cursor("2:" + key, full=jira.clock, step=jira.clock, updated=jira.clock).encode()
+    assert jira_index.cursor == cursor
+    jira.clock += 901
+    read, _ = _issues_read(jira, jira_index, "content", cursor)
+    assert read == {101}
+    assert _counts(jira) == {
+        "/_edge/tenant_info": 1,
+        "/serverInfo": 1,
+        "/project/N": 2,
+        "/issue/N": 2,
+        "/issue/N/comment": 2,
+        "/search/jql": searches,
+    }
+
+
+@pytest.mark.parametrize("kind", ["content", "permissions", "members"])
+def test_jira_new_project_keeps_the_search_window(jira, jira_index, kind):
+    jira_index.mode = "sync"
+    jira_index.scope = {"project_keys": ["*"]}
+    for identity in range(101, 106):
+        jira.issue(identity)
+    jira.clock += 901
+    jira_index.sync()
+    cursor = list(jira_index.run(kind))[-1].cursor
+    jira.clock += 901
+    jira.project(2)
+    jira.issue(201, project=2)
+    jira.issue(202, project=2, updated=jira.issues[101]["fields"]["updated"])
+    read, end = _issues_read(jira, jira_index, kind, cursor)
+    assert read == {102, 201}
+    assert json.loads(end)["full"] == json.loads(cursor)["full"]
+    jira.clock += 43200
+    assert 202 in _issues_read(jira, jira_index, kind, end)[0]
