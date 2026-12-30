@@ -33,8 +33,10 @@ class Settings(ConfigModel):
             raise ConfigError("settings.profiles", "use a dedicated token for each account")
 
 
-SLUG = r"^[a-z0-9_-][a-z0-9_.-]{0,99}$"
-_GLOB = r"^[a-z0-9_*?-][a-z0-9_.*?-]{0,99}$"
+SLUG = r"^[a-z0-9_.-]{1,100}$"
+_GLOB = r"^[a-z0-9_.*?-]{1,100}$"
+# Reject path traversal and the final newline that a regex ending in $ can miss.
+INVALID_SEGMENT = re.compile(r"\n|^\.{1,2}$")
 
 
 class Scope(ConfigModel):
@@ -56,14 +58,13 @@ class Scope(ConfigModel):
         props = schema["properties"]
         for key in ("repositories", "exclude"):
             props[key]["items"]["pattern"] = _GLOB
-        # A regex ending in $ can also match before a final newline.
         for field in (
             props["workspace"],
             props["repository"],
             props["repositories"]["items"],
             props["exclude"]["items"],
         ):
-            field["not"] = {"pattern": r"\n"}
+            field["not"] = {"pattern": INVALID_SEGMENT.pattern}
         return {
             **schema,
             "oneOf": [{"required": ["repository"]}, {"required": ["repositories"]}],
@@ -75,10 +76,13 @@ class Scope(ConfigModel):
             raise ConfigError("scope", "set exactly one of repository or repositories")
         for key in ("workspace", "repository"):
             value = getattr(self, key)
-            if value is not None and value != value.strip():
-                raise ConfigError(f"scope.{key}", "unexpected whitespace")
+            if value is not None and INVALID_SEGMENT.search(value):
+                raise ConfigError(f"scope.{key}", "invalid path segment")
         if self.repository is not None and (self.exclude is not None or self.comments is not None):
             raise ConfigError("scope", "exclude and comments require repositories")
         for key in ("repositories", "exclude"):
-            if any(not re.fullmatch(_GLOB, glob) for glob in getattr(self, key) or ()):
+            if any(
+                INVALID_SEGMENT.search(glob) or not re.fullmatch(_GLOB, glob)
+                for glob in getattr(self, key) or ()
+            ):
                 raise ConfigError(f"scope.{key}", "expected repository slugs or globs")

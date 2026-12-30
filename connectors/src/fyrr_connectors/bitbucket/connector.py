@@ -12,7 +12,7 @@ from .._profiles import Principal
 from .._snapshot import Document, Grant
 from .._snapshot_http import client
 from ..connector import ListingBatch
-from .config import SLUG, Scope, Settings
+from .config import INVALID_SEGMENT, SLUG, Scope, Settings
 
 _STATES = ["OPEN", "MERGED", "DECLINED", "SUPERSEDED"]
 
@@ -112,6 +112,7 @@ class Bitbucket(DelegatedSnapshot[Settings, Scope]):
             slug = repo.get("slug")
             if (
                 not isinstance(slug, str)
+                or INVALID_SEGMENT.search(slug)
                 or not re.fullmatch(SLUG, slug)
                 or repo.get("full_name") != f"{scope.workspace}/{slug}"
                 or slug in seen
@@ -129,8 +130,15 @@ class Bitbucket(DelegatedSnapshot[Settings, Scope]):
     def access(self) -> dict[str, Grant]:
         if self.context.scope.repositories:
             self._scan_failures = FILE_SCAN_FAILURES | {
+                "bitbucket_draft_invalid",
                 "bitbucket_pagination_invalid",
+                "bitbucket_parent_mismatch",
+                "bitbucket_pull_request_invalid",
                 "bitbucket_repository_mismatch",
+                "bitbucket_selection_invalid",
+                "bitbucket_text_invalid",
+                "bitbucket_timestamp_invalid",
+                "bitbucket_visibility_invalid",
                 "response_invalid",
             }
             # DelegatedSnapshot otherwise clears all grants without reading the workspace.

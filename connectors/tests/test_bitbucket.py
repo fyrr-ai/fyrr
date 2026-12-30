@@ -249,10 +249,13 @@ def test_account_and_scope_validation(bitbucket, monkeypatch):
     schema = Draft202012Validator(Scope.json_schema())
     for fields in (
         {"repository": "docs"},
+        {"repository": ".github"},
+        {"repositories": [".git*"], "exclude": [".github"]},
         {"repositories": ["*", "docs-?"], "exclude": ["secret-*"], "comments": True},
     ):
         data = {"workspace": "fyrr", **fields}
         schema.validate(data)
+        testkit.check_config(testkit.check_provider("bitbucket"), settings, data)
         Scope.parse(data)
     for fields in (
         {},
@@ -262,7 +265,10 @@ def test_account_and_scope_validation(bitbucket, monkeypatch):
         {"repository": "docs", "comments": False},
         {"repositories": ["*"], "comments": 1},
         {"repositories": ["*"], "exclude": ["../x"]},
-        *({"repositories": [bad]} for bad in ("", "a/b", ".foo", "a\n", "[a]", "A", "a" * 101)),
+        {"repository": "."},
+        {"repository": ".."},
+        {"repositories": ["*"], "exclude": [".."]},
+        *({"repositories": [bad]} for bad in ("", "a/b", ".", "..", "a\n", "[a]", "A", "a" * 101)),
     ):
         data = {"workspace": "fyrr", **fields}
         assert not schema.is_valid(data)
@@ -293,6 +299,7 @@ def test_account_and_scope_validation(bitbucket, monkeypatch):
 _LIST = "/2.0/repositories/fyrr?pagelen=50"
 _DOCS = f"{_PATH}?{_QUERY}"
 _GUIDE = _DOCS.replace("/docs/", "/docs-guide/")
+_COMMENTS = _PATH + "/7/comments?pagelen=50"
 
 
 def _repo(n, slug):
@@ -319,7 +326,7 @@ def workspace(bitbucket, monkeypatch):
         _LIST: _page(docs, guide),
         _DOCS: _page({**items["pr"], "destination": {"repository": docs}}),
         _GUIDE: _page({**items["pr"], "destination": {"repository": guide}}),
-        _PATH + "/7/comments?pagelen=50": items["comments"],
+        _COMMENTS: items["comments"],
     }
     routes = items["routes"]
     routes["test-token"] = main
@@ -357,6 +364,34 @@ def _changes(source):
 
 def _grants(source):
     return {g.root_id: g.readers for b in source.permissions(None) for g in b.documents}
+
+
+@pytest.mark.parametrize(
+    ("include", "exclude", "selected"),
+    [
+        (["*"], [], ["docs", ".github"]),
+        ([".github"], [], [".github"]),
+        (["*"], [".github"], ["docs"]),
+        (["docs"], [], ["docs"]),
+    ],
+)
+def test_dot_repository(workspace, include, exclude, selected):
+    scan, main, routes, scope, _, _ = workspace
+    docs, dot = main[_LIST]["values"]
+    dot.update(slug=".github", full_name="fyrr/.github")
+    for view in routes.values():
+        view[_DOCS.replace("/docs/", "/.github/")] = view.pop(_GUIDE)
+    scope.update(repositories=include, exclude=exclude)
+    known = _changes(scan())
+    assert list(known) == [
+        f"bitbucket:{repo['uuid']}:pr:7" for repo in (docs, dot) if repo["slug"] in selected
+    ]
+    # The reader can list .github even when the main account only sees docs.
+    if include == ["docs"]:
+        main[_LIST] = _page(docs)
+    assert _grants(scan(known, users=("alice",))) == dict.fromkeys(
+        known, ("usr:profile:docs:alice",)
+    )
 
 
 def test_workspace_walks(workspace):
@@ -398,7 +433,7 @@ def test_workspace_walks(workspace):
     changes = _changes(scan(known))
     assert set(changes) == {root + ":comment:1", new}
     assert changes[new] is None
-    assert [path for _, path in calls] == [_LIST, _DOCS, _PATH + "/7/comments?pagelen=50"] * 2
+    assert [path for _, path in calls] == [_LIST, _DOCS, _COMMENTS] * 2
     docs.update(slug="renamed", full_name="fyrr/renamed")
     main[_DOCS.replace("/docs/", "/renamed/")] = main[_DOCS]
     scope["comments"] = False
@@ -471,22 +506,39 @@ def test_unread_repository(workspace, status, code, suffix):
     assert _changes(scan(known)) == {last: None, gone: None}
 
 
-@pytest.mark.parametrize("status", [401, 403, 404, 500, 429, "request_limit", "document_limit"])
+_INVALID_ROWS = {
+    "bitbucket_draft_invalid": (_DOCS, {"draft": None}),
+    "bitbucket_pull_request_invalid": (_DOCS, {"title": ""}),
+    "bitbucket_text_invalid": (_DOCS, {"summary": {}}),
+    "bitbucket_timestamp_invalid": (_DOCS, {"updated_on": "invalid"}),
+    "bitbucket_parent_mismatch": (_COMMENTS, {"pullrequest": {"id": 8}}),
+    "bitbucket_visibility_invalid": (_COMMENTS, {"pending": None}),
+}
+
+
+@pytest.mark.parametrize(
+    "status", [401, 403, 404, 500, 429, "request_limit", "document_limit", *_INVALID_ROWS]
+)
 def test_reader_failure(workspace, status, monkeypatch):
     scan, _, routes, scope, _, endpoint = workspace
-    known = _changes(scan())
-    docs, guide = known
     alice = routes["alice"]
-    routes["bob"][_GUIDE] = _page()
-    _two_pages(alice, endpoint)
+    if status in _INVALID_ROWS:
+        scope.update(repositories=["docs"], comments=True)
+        path, change = _INVALID_ROWS[status]
+        alice[path] = _page({**alice[path]["values"][0], **change})
+    else:
+        routes["bob"][_GUIDE] = _page()
+        _two_pages(alice, endpoint)
+    known = _changes(scan())
     if status == "request_limit":
         monkeypatch.setattr("fyrr_connectors._http.MAX_PAGES", 3)
     elif status == "document_limit":
         monkeypatch.setattr("fyrr_connectors._snapshot.MAX_ENTRIES", 2)
-    else:
+    elif isinstance(status, int):
         alice[_DOCS + "&page=2"] = status
     bob = ("usr:profile:docs:bob",)
     if status in (401, 403, 404):
+        docs, guide = known
         assert _grants(scan(known)) == {
             docs: bob,
             guide: () if status == 401 else ("usr:profile:docs:alice",),
