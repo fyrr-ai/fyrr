@@ -178,6 +178,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [Dropbox](docs/connectors/dropbox.md#synchronized-access) matches mounted folders by `shared_folder_id` and finds shared folders below private parents without granting access to the parents' files (needs v0.3.0).
 - S3, Google Cloud Storage, Azure Blob Storage, Nextcloud and SMB quarantine unreadable files and retry them on the next content sync. Unsafe names are never requested, including SMB names with characters U+007F through U+009F (needs v0.3.0).
 - [S3](docs/connectors/s3.md#synchronized-access) syncs permissions and members for the rest of the bucket while an archived object awaits restoration (needs v0.3.0).
+- [HubSpot](docs/connectors/hubspot.md#read-all-records-of-a-type-needs-v030) reads all records of several selected types in one source and picks up new records on the next run (needs v0.3.0).
 - HubSpot, Azure DevOps, Discourse, MediaWiki and ServiceNow quarantine unreadable items and retry them on the next scan (needs v0.3.0).
 - [GitHub](docs/connectors/github.md#documents) indexes issues with plain string labels and files whose tree entry omits the size or whose blob reports a null size.
 - For repositories selected by numeric ID, the [GitHub connector](docs/connectors/github.md#permissions) clears permissions for removed files and excluded issues and pull requests on the next permissions sync.
