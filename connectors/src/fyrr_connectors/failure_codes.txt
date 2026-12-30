@@ -2,6 +2,7 @@ airtable_cell_invalid
 airtable_page_invalid
 airtable_pagination_invalid
 airtable_record_invalid
+airtable_table_missing
 asana_offset_invalid
 asana_page_invalid
 asana_project_mismatch

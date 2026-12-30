@@ -53,6 +53,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [Azure Blob Storage](docs/connectors/azure-blob.md#renew-the-content-token) can renew its content token during a scan with a Microsoft Entra app (needs v0.3.0).
 - [Azure DevOps](docs/connectors/azure-devops.md#renew-the-content-token) can renew its content token during a scan with a Microsoft Entra service principal (needs v0.3.0).
 - `writer status` distinguishes a [Miro content token](docs/connectors/miro.md#if-the-content-token-fails) that Miro refused from a malformed token and explains how to replace it (needs v0.3.0).
+- [Airtable](docs/connectors/airtable.md) can read a whole base and pick up new tables and fields on the next sync (needs v0.3.0).
 - [Salesforce](docs/connectors/salesforce.md#renew-the-content-token) can renew its content token during a scan with OAuth client credentials (needs v0.3.0).
 - [ServiceNow](docs/connectors/servicenow.md#renew-the-content-token) can renew its content token during a scan with OAuth client credentials (needs v0.3.0).
 - [Zoom](docs/connectors/zoom.md#renew-the-content-token) can renew its content token during a scan with a Server-to-Server OAuth app (needs v0.3.0).
