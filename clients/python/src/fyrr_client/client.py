@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
 from copy import deepcopy
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from ipaddress import ip_address
 from typing import Any, NamedTuple, cast
 from urllib.parse import quote
 
@@ -100,6 +101,8 @@ class _Base:
             "reader": _checked_url("reader_url", reader_url),
             "writer": None if writer_url is None else _checked_url("writer_url", writer_url),
         }
+        # A None mount selects the client's own transport ahead of environment proxies.
+        self._mounts = {url: None for url in self._urls.values() if url and _loopback_http(url)}
         self._headers = {"Authorization": f"Bearer {_checked_key(api_key)}"}
         if isinstance(timeout, int | float):
             timeout = _checked_number("timeout", timeout, positive=True)
@@ -257,6 +260,14 @@ def _checked_url(name: str, value: str) -> str:
     if url.userinfo or "?" in value or "#" in value:
         raise ValueError(f"{name} must be a base URL without credentials, query or fragment")
     return value.rstrip("/")
+
+
+def _loopback_http(value: str) -> bool:
+    url = httpx.URL(value)
+    try:
+        return url.scheme == "http" and ip_address(url.host).is_loopback
+    except ValueError:
+        return False
 
 
 def _checked_key(api_key: str) -> str:
@@ -440,7 +451,9 @@ class Client(_Base):
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         super().__init__(reader_url, writer_url, api_key, timeout, max_retries, backoff)
-        self._http = httpx.Client(headers=self._headers, timeout=self._timeout, transport=transport)
+        self._http = httpx.Client(
+            headers=self._headers, timeout=self._timeout, transport=transport, mounts=self._mounts
+        )
 
     def __enter__(self) -> Client:
         return self
@@ -570,7 +583,7 @@ class AsyncClient(_Base):
     ) -> None:
         super().__init__(reader_url, writer_url, api_key, timeout, max_retries, backoff)
         self._http = httpx.AsyncClient(
-            headers=self._headers, timeout=self._timeout, transport=transport
+            headers=self._headers, timeout=self._timeout, transport=transport, mounts=self._mounts
         )
 
     async def __aenter__(self) -> AsyncClient:
