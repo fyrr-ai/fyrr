@@ -4,9 +4,11 @@ import math
 import re
 import time
 from collections.abc import Iterator
+from typing import Self
 
 from .._delegated import DelegatedSnapshot
 from .._http import entries
+from .._profiles import Principal
 from .._snapshot import Document, Grant
 from .._snapshot_http import client
 from .config import FIELD_ID, TABLE_ID, Scope, Settings
@@ -47,7 +49,7 @@ def _get(api, path, params):
     return api.get(path, params=params, rate_limit_wait=lambda _: 30)
 
 
-def _tables(api, scope: Scope) -> list[tuple[str, Columns]]:
+def _tables(api, scope: Scope, *, strict: bool = True) -> list[tuple[str, Columns]]:
     if scope.table_id is not None:
         assert scope.fields
         return [(scope.table_id, {f.id: (f.label, "") for f in scope.fields})]
@@ -86,7 +88,7 @@ def _tables(api, scope: Scope) -> list[tuple[str, Columns]]:
                 raise ValueError("airtable_page_invalid")
             columns[fid] = label, kind
         selected.append((key, columns))
-    if not selected or (wanted - {"*"}) - seen or excluded - seen:
+    if strict and (not selected or (wanted - {"*"}) - seen or excluded - seen):
         raise ValueError("airtable_table_missing")
     return selected
 
@@ -158,6 +160,13 @@ def _page(data, seen: set[str]):
 class Airtable(DelegatedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
+    _strict = True
+
+    def _delegate(self, profile: Principal) -> Self:
+        # A reader's schema can omit tables that the indexer selected or excluded.
+        delegate = super()._delegate(profile)
+        delegate._strict = False
+        return delegate
 
     def _unread_reason(self, root: str) -> str | None:
         prefix = f"airtable:{self.context.scope.base_id}:"
@@ -179,7 +188,7 @@ class Airtable(DelegatedSnapshot[Settings, Scope]):
     def documents(self) -> Iterator[Document]:
         scope = self.context.scope
         with self._client() as api:
-            for table, columns in _tables(api, scope):
+            for table, columns in _tables(api, scope, strict=self._strict):
                 path = f"/v0/{scope.base_id}/{table}"
                 params: dict[str, object] = {
                     "fields[]": list(columns),

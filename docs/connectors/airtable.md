@@ -56,7 +56,7 @@ exclude_fields = ["fld00000000000007"]
 
 You can list table IDs in `tables` instead of `"*"`. Both exclusions are optional.
 Use `exclude` to skip tables and `exclude_fields` to skip columns across the base.
-Every table ID in `tables` and `exclude` must exist in the base. If an ID is
+The indexer's token must see every table ID in `tables` and `exclude`. If an ID is
 missing, the schema is empty or no tables remain selected, the run stops with
 `airtable_table_missing`. Check the token's access and correct any stale IDs.
 Review hidden columns before the first sync. Anyone in `readers` can see every
@@ -111,7 +111,8 @@ a retry time, fyrr waits 30 seconds before retrying the same page.
 
 First [set up `sync`](access.md#set-it-up). Each person needs a personal access token of
 their own, with `data.records:read` for the base and `schema.bases:read` only with
-`tables`. A reader gets a record only when their token returns the same indexed
+`tables`. A reader can see fewer tables than the indexer and still search the
+ones they can open. They get a record only when their token returns the same indexed
 content. If it hides a populated field, the reader loses access to that record.
 
 ```toml

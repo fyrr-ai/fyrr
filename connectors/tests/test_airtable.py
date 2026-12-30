@@ -259,7 +259,7 @@ def base(monkeypatch):
             calls.append((user, key, query.get("fields[]", [])))
             if url.path == SCHEMA and not query:
                 schema = [{"id": t, "fields": fields} for t, fields in tables.items()]
-                return self.send_json(200, {"tables": schema})
+                return self.send_json(200, pages.get((user, SCHEMA), {"tables": schema}))
             if "offset" in query:
                 return self.send_json(403, {})
             page = pages.get((user, key), pages.get(key, 404))
@@ -437,3 +437,17 @@ def test_discovered_reader_access(base):
     pages[TABLE] = 403
     [revoked] = scan(known, sync=True).permissions(None)
     assert [d.readers for d in revoked.documents] == [(), (), (bob,)]
+
+
+@pytest.mark.parametrize("scope", [{"tables": [TABLE, OTHER]}, {"tables": ["*"], "exclude": [NEW]}])
+def test_reader_sees_only_one_table(base, scope):
+    scan, tables, pages, calls = base
+    tables[NEW] = [field()]
+    pages["alice", SCHEMA] = {"tables": [{"id": TABLE, "fields": tables[TABLE]}]}
+    [batch] = scan(sync=True, **scope).content(None)
+    known = {r["root_id"]: r["source_revision"] for r in batch.changes.to_pylist()}
+    [grants] = scan(known, sync=True, users=("alice",), **scope).permissions(None)
+    [members] = scan(known, sync=True, users=("alice",), **scope).members(None)
+    assert [d.readers for d in grants.documents] == [("usr:profile:inventory:alice",), ()]
+    assert [u.id for u in members.users] == ["profile:inventory:alice"]
+    assert {key for user, key, _ in calls if user == "alice"} == {SCHEMA, TABLE}
