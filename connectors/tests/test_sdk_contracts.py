@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import time
+import tomllib
 from importlib.metadata import EntryPoint
 from pathlib import Path
 
@@ -14,6 +15,13 @@ import sample_provider
 
 from fyrr_connectors import runtime, testkit, validate
 from fyrr_connectors.config import SECRET_MARK
+
+
+def test_remote_providers_have_matching_extras():
+    project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())["project"]
+    remote = project["entry-points"]["fyrr.connectors"].keys() - {"local-files"}
+    missing = remote - project["optional-dependencies"].keys()
+    assert not missing
 
 
 def test_semantic_limits_match_the_worker():

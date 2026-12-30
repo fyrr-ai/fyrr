@@ -67,6 +67,7 @@ BUNDLED = [
     "local-files",
     "mattermost",
     "mediawiki",
+    "mediawiki-bot",
     "miro",
     "monday",
     "nextcloud",
@@ -132,6 +133,7 @@ def test_bundled_connectors_are_installed_providers() -> None:
         "granola",
         "jsonl",
         "mattermost",
+        "mediawiki-bot",
         "paperless-ngx",
         "shortcut",
     }

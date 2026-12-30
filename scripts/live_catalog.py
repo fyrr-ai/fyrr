@@ -11,7 +11,7 @@ SIMULATED = tuple(
 )
 GROUPS = {
     "storage": ("imap", "local-files", "nextcloud", "postgresql", "rss", "s3", "smb", "web"),
-    "knowledge": ("bookstack", "mediawiki", "outline"),
+    "knowledge": ("bookstack", "mediawiki", "mediawiki-bot", "outline"),
     "gitlab": ("gitlab",),
     "gitea-forgejo": ("gitea", "forgejo"),
     "mattermost": ("mattermost",),

@@ -72,6 +72,7 @@ Only allow the hosts of the sources you configure.
 | [ServiceNow app](connectors/servicenow.md#renew-the-content-token) (needs v0.3.0) | `POST /oauth_token.do` on your ServiceNow instance | Client ID and client secret | `app`, HTTPS `<instance>.service-now.com` `api_endpoint` only |
 | Dynamics 365, Salesforce, ServiceNow, Zendesk, Snowflake | Your instance | Record filters, fields, knowledge base and ticket IDs or SQL for the selected view | `api_endpoint` |
 | Discourse, MediaWiki, RSS, Web | Your site | Public topic, page or feed paths | `api_endpoint` |
+| [Private MediaWiki](connectors/mediawiki.md#private-wikis-needs-v030) (needs v0.3.0) | Your wiki | Bot login form, session cookies, namespace and page IDs | `api_endpoint` and `script_path` |
 | IMAP, PostgreSQL, SMB | Your mail, database or file server | Mailbox and message IDs, read-only SQL or share and file paths | `settings.host` and `settings.port` |
 | Local files | No source connection | Local reads. Account lookup can use the host's directory service. | `scope.paths` and configured profiles |
 

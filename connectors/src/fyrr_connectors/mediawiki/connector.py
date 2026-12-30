@@ -4,12 +4,14 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 from http.cookiejar import DefaultCookiePolicy
 
+from .. import _http
 from .._delegated import PublicSnapshot
 from .._http import entries
-from .._snapshot import MAX_ENTRIES, Document, Grant
+from .._snapshot import MAX_ENTRIES, Document, Grant, Snapshot
 from .._snapshot_http import client
+from ..config import ConfigError
 from ..versions import SDK_VERSION
-from .config import Scope, Settings
+from .config import BotSettings, Scope, Settings
 
 # Leave room for three full 2 MiB articles below the usual 8 MiB API result limit.
 BATCH_SIZE = 3
@@ -25,18 +27,9 @@ INCOMPLETE = {"error", "errors", "warnings", "continue", "query-continue", "part
 HIDDEN = {"texthidden", "contenthidden", "suppressed"}
 
 
-class MediaWiki(PublicSnapshot[Settings, Scope]):
-    Settings = Settings
+class _Wiki(Snapshot[Settings, Scope]):
     Scope = Scope
     _scan_error: ValueError | None = None
-
-    def access(self) -> dict[str, Grant]:
-        # Neither an incomplete listing nor a request limit proves loss of public access.
-        self._scan_error = None
-        grants = super().access()
-        if self._scan_error:
-            raise self._scan_error
-        return grants
 
     def documents(self) -> Iterator[Document]:
         settings = self.context.settings
@@ -44,13 +37,18 @@ class MediaWiki(PublicSnapshot[Settings, Scope]):
         path = settings.script_path + "/api.php"
         agent = f"FyrrBot/{SDK_VERSION} ({settings.contact_email})"
         with client(settings.api_endpoint, {"User-Agent": agent}) as api:
-            # Even a session cookie set by a previous batch would change the reader.
-            api.session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=()))
+            query = QUERY
+            if isinstance(settings, BotSettings):
+                _login(api, path, settings)
+                query = {**QUERY, "assert": "user"}
+            else:
+                # Even a session cookie set by a previous batch would change the reader.
+                api.session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=()))
             ids = scope.page_ids
             if ids is None:
                 assert scope.namespaces is not None
                 try:
-                    ids = _allpages(api, path, scope.namespaces)
+                    ids = _allpages(api, path, scope.namespaces, query)
                 except ValueError as exc:
                     if (
                         getattr(exc, "status", None) not in (401, 403, 404)
@@ -62,7 +60,7 @@ class MediaWiki(PublicSnapshot[Settings, Scope]):
             for start in range(0, len(ids), BATCH_SIZE):
                 batch = ids[start : start + BATCH_SIZE]
                 params = {
-                    **QUERY,
+                    **query,
                     "prop": "revisions",
                     "rvslots": "main",
                     "rvprop": "timestamp|contentmodel|content",
@@ -90,13 +88,63 @@ class MediaWiki(PublicSnapshot[Settings, Scope]):
                 raise ValueError("mediawiki_revision_invalid")
 
 
-def _allpages(api, path: str, namespaces: list[int]) -> list[int]:
+class MediaWiki(_Wiki, PublicSnapshot[Settings, Scope]):
+    Settings = Settings
+
+    def access(self) -> dict[str, Grant]:
+        # Neither an incomplete listing nor a request limit proves loss of public access.
+        self._scan_error = None
+        grants = super().access()
+        if self._scan_error:
+            raise self._scan_error
+        return grants
+
+
+class MediaWikiBot(_Wiki):
+    Settings = BotSettings
+
+    def __init__(self, context):
+        if context.permissions != "fixed":
+            raise ConfigError("permissions", 'a bot password requires permissions = "fixed"')
+        super().__init__(context)
+
+
+def _login(api, path: str, settings: BotSettings) -> None:
+    # Keep both requests on the same origin and never retry a submitted password.
+    def request(method, **kwargs):
+        api.count_request()
+        invalid = ValueError("mediawiki_login_failed")
+        try:
+            with _http.response(api.session, method, api.origin + path, **kwargs) as response:
+                if response.status_code != 200:
+                    raise invalid
+                data = _http.strict_json(_http.read_body(response, 64 << 10, invalid), invalid)
+        except (OSError, ValueError):
+            raise ValueError("mediawiki_login_failed") from None
+        if not isinstance(data, dict) or data.keys() & INCOMPLETE:
+            raise invalid
+        return data
+
+    params = {"action": "query", "meta": "tokens", "type": "login", "format": "json"}
+    match request("GET", params=params):
+        case {"query": {"tokens": {"logintoken": str(token)}}} if token.strip():
+            pass
+        case _:
+            raise ValueError("mediawiki_login_failed")
+    form = {"lgname": settings.username, "lgpassword": settings.password.reveal(), "lgtoken": token}
+    match request("POST", params={"action": "login", "format": "json"}, data=form):
+        case {"login": {"result": "Success"}}:
+            return
+    raise ValueError("mediawiki_login_failed")
+
+
+def _allpages(api, path: str, namespaces: list[int], common: dict[str, str]) -> list[int]:
     # Finish every namespace before the first revision request or upsert.
     pages: dict[int, str] = {}
     error = ValueError("invalid_page")
     for namespace in namespaces:
         params = {
-            **QUERY,
+            **common,
             "list": "allpages",
             "apnamespace": str(namespace),
             "apfilterredir": "nonredirects",
@@ -107,7 +155,7 @@ def _allpages(api, path: str, namespaces: list[int]) -> list[int]:
             data = api.get(path, params=params)
             match data:
                 case {"error": {"code": "readapidenied"}}:
-                    # The wiki explicitly refused anonymous access, as with HTTP 403.
+                    # The wiki explicitly refused access, as with HTTP 403.
                     raise ValueError("mediawiki_batch_invalid")
                 case {"batchcomplete": True, "query": {"allpages": rows} as query}:
                     items = entries(rows, error)

@@ -390,6 +390,7 @@ mattermost_public_channel_required
 mattermost_team_invalid
 mattermost_thread_incomplete
 mediawiki_batch_invalid
+mediawiki_login_failed
 mediawiki_revision_invalid
 miro_item_invalid
 miro_page_invalid

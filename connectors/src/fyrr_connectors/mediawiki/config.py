@@ -1,6 +1,6 @@
-"""One wiki and an explicit set of public pages or namespaces."""
+"""One wiki and an explicit set of pages or namespaces."""
 
-from ..config import ORIGIN, ConfigError, ConfigModel, setting
+from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 
 class Settings(ConfigModel):
@@ -17,6 +17,14 @@ class Settings(ConfigModel):
         description="Public operator email sent in the bot's User-Agent",
         pattern=r"^[A-Za-z0-9_.+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$",
     )
+
+
+class BotSettings(Settings):
+    username: str = setting(
+        description="Login name from Special:BotPasswords, e.g. Reader@fyrr",
+        pattern=r"^[^@\r\n]+@[^@\r\n]+$",
+    )
+    password: Secret = secret(description="MediaWiki bot password")
 
 
 class Scope(ConfigModel):

@@ -3,7 +3,7 @@
 > **In short**
 >
 > - A connector copies documents, and who may read them, from one service into
->   fyrr. There are 64 of them, listed [below](#all-connectors).
+>   fyrr. There are 65 of them, listed [below](#all-connectors).
 > - To add one, install it, give it a read-only credential, describe it in
 >   `fyrr.toml`, then sync and commit.
 > - For other services, [import a JSON Lines file](jsonl.md) (needs v0.3.0) or
@@ -134,7 +134,8 @@ supports `fixed`.
 | [Confluence Data Center](confluence-dc.md) | `confluence-dc` | Pages in one global space or several (needs v0.3.0) | Profiles | Daily |
 | [GitBook](gitbook.md) | `gitbook` | Pages in one space | Profiles | Reads daily |
 | [Guru](guru.md) | `guru` | Published cards in one collection | Profiles | Simulated |
-| [MediaWiki and Wikipedia](mediawiki.md) | `mediawiki` | The public pages you select | Public | Daily |
+| [MediaWiki and Wikipedia](mediawiki.md) | `mediawiki` | Public pages or namespaces | Public | Daily |
+| [Private MediaWiki](mediawiki.md#private-wikis-needs-v030) (needs v0.3.0) | `mediawiki-bot` | Pages or namespaces the bot can read | Fixed readers only | Reads daily |
 | [Miro](miro.md) | `miro` | Text on one board | Profiles | Simulated |
 | [Notion](notion.md) | `notion` | Pages and database rows under the pages you select | Profiles | Daily |
 | [OneNote](onenote.md) | `onenote` | Pages in one section | Profiles | Simulated |

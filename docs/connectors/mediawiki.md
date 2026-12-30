@@ -2,14 +2,14 @@
 
 > **In short**
 >
-> - **Reads** selected pages or whole namespaces (needs v0.3.0) on one public MediaWiki site.
+> - **Reads** selected pages or whole namespaces (needs v0.3.0) on one MediaWiki site.
 > - **Never follows** links or categories, and leaves out old versions and files.
-> - **Needs** no credential, only a contact e-mail address.
-> - **Rights with `sync`** come from [public pages](#synchronized-access).
+> - **Needs** a contact e-mail address and, for a [private wiki](#private-wikis-needs-v030), a bot password.
+> - **Rights with `sync`** come from [public pages](#synchronized-access) only.
 
 ## Setup
 
-1. Check that the wiki runs MediaWiki 1.35 or newer and lets anonymous visitors use its API.
+1. Check that the wiki runs MediaWiki 1.35 or newer. For a public source, check that anonymous visitors can use its API.
 2. Choose the namespaces to read, or open **Page information** on each page and copy its **Page ID**.
 3. Add the source, then [try it and publish it](README.md#add-a-source).
 
@@ -51,6 +51,44 @@ Choose exactly one scope. Neither has a default.
   namespace with [`list=allpages`](https://www.mediawiki.org/wiki/API:Allpages),
   skipping redirects. New pages appear on the next run.
 
+## Private wikis (needs v0.3.0)
+
+**Everyone in `readers` can see everything the bot account can open within the
+selected pages or namespaces.** fyrr does not check each reader's wiki permissions.
+Use a dedicated account that can read only what you want to share.
+
+1. Give the account `read` access to the pages. Open `Special:BotPasswords` on
+   your wiki and [create a bot password](https://www.mediawiki.org/wiki/Manual:Bot_passwords)
+   named `fyrr`. The default **Basic rights** include `read`. Leave **High-volume
+   editing** and all other optional grants unchecked.
+2. Set `FYRR_MEDIAWIKI_PASSWORD` in the writer's environment to the generated
+   bot password. Copy the full login name, including `@fyrr`, into `username`.
+3. Use `type = "mediawiki-bot"` with `permissions = "fixed"`. Both scopes work.
+   This example reads the articles.
+
+```toml
+[[sources]]
+id = "handbook"
+type = "mediawiki-bot"
+permissions = "fixed"
+readers = ["grp:research"]
+
+[sources.settings]
+api_endpoint = "https://wiki.example.org"
+contact_email = "ops@example.org"
+username = "Reader@fyrr"
+password = { env = "FYRR_MEDIAWIKI_PASSWORD" }
+
+[sources.scope]
+namespaces = [0]
+```
+
+`fyrr config check --no-env` refuses `sync` for this source. If a run reports
+`mediawiki_login_failed`, check the API path, the full login name and the bot
+password. A failed login stops the walk without confirming deletions.
+Login timeouts, HTTP 429 and 5xx responses also cause `mediawiki_login_failed`
+without a retry, and MediaWiki temporarily throttles repeated wrong passwords.
+
 ## Documents
 
 Each page is one document with the ID `mediawiki:page:<id>`. It holds the title and the
@@ -71,7 +109,8 @@ fyrr lists all selected namespaces before fetching any page text. If they contai
 more than 100,000 non-redirect pages in total, the run fails with `document_limit`
 before sending or deleting any document.
 
-The limit of 10,000 requests per walk usually matters first. With one namespace,
+The limit of 10,000 requests per walk usually matters first. A bot login uses two
+requests per walk. With anonymous access to one namespace,
 full listing batches of 500 and no retries, 29,820 pages take 60 requests to list
 and 9,940 to read the text, three pages at a time. Page 29,821 triggers
 `request_limit`. [Split the source](README.md#what-every-connector-does) by
