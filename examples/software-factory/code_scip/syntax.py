@@ -3,6 +3,12 @@
 from collections import Counter
 from pathlib import Path
 
+import tree_sitter_c as c
+import tree_sitter_c_sharp as csharp
+import tree_sitter_cpp as cpp
+import tree_sitter_go as go
+import tree_sitter_java as java
+import tree_sitter_php as php
 import tree_sitter_python as python
 import tree_sitter_rust as rust
 import tree_sitter_typescript as ts
@@ -15,8 +21,34 @@ _RUST = Language(rust.language())
 _PYTHON = Language(python.language())
 _TS = Language(ts.language_typescript())
 _TSX = Language(ts.language_tsx())
-GRAMMARS = {".rs": _RUST, ".py": _PYTHON, ".ts": _TS, ".js": _TS, ".tsx": _TSX, ".jsx": _TSX}
+_GO = Language(go.language())
+_JAVA = Language(java.language())
+_CS = Language(csharp.language())
+_C = Language(c.language())
+_CPP = Language(cpp.language())
+_PHP = Language(php.language_php())
+GRAMMARS = {
+    ".rs": _RUST,
+    ".py": _PYTHON,
+    ".ts": _TS,
+    ".js": _TS,
+    ".tsx": _TSX,
+    ".jsx": _TSX,
+    ".go": _GO,
+    ".java": _JAVA,
+    ".cs": _CS,
+    ".c": _C,
+    ".php": _PHP,
+    **dict.fromkeys((".cpp", ".cc", ".cxx", ".hpp", ".hxx", ".ipp", ".inl"), _CPP),
+}
+assert csharp.TAGS_QUERY is not None
 _TAGS = {
+    _GO: Query(_GO, go.TAGS_QUERY),
+    _JAVA: Query(_JAVA, java.TAGS_QUERY),
+    _CS: Query(_CS, csharp.TAGS_QUERY),
+    _C: Query(_C, c.TAGS_QUERY),
+    _CPP: Query(_CPP, cpp.TAGS_QUERY),
+    _PHP: Query(_PHP, php.TAGS_QUERY),
     _RUST: Query(_RUST, rust.TAGS_QUERY),
     _PYTHON: Query(_PYTHON, python.TAGS_QUERY),
     _TS: Query(_TS, ts.TAGS_QUERY),
@@ -126,22 +158,101 @@ def parse(path, data):
     return Parser(grammar).parse(data).root_node if grammar else None
 
 
+def _callee(node, grammar):
+    if node.type in (
+        "method_invocation",
+        "scoped_call_expression",
+        "member_call_expression",
+        "nullsafe_member_call_expression",
+    ):
+        return node.child_by_field_name("name"), False
+    if node.type == "type_conversion_expression" and grammar == _GO:
+        # Go parses f[T](x) like a type conversion. It may also index a function table.
+        generic = node.child_by_field_name("type")
+        if not generic or generic.type != "generic_type":
+            return None, False
+        target = generic.child_by_field_name("type")
+        if target and target.type == "qualified_type":
+            target = target.child_by_field_name("name")
+        return target, False
+    if node.type not in (
+        "call",
+        "call_expression",
+        "invocation_expression",
+        "function_call_expression",
+    ):
+        return None, False
+    target = node.child_by_field_name("function")
+    if target and target.type == "generic_function":
+        target = target.child_by_field_name("function")
+    if target and target.type == "scoped_identifier":
+        target = target.child_by_field_name("name")
+    indexed = grammar == _GO and target and target.type == "index_expression"
+    if indexed:
+        target = target.child_by_field_name("operand")
+    while target and target.type in ("qualified_identifier", "template_function"):
+        target = target.child_by_field_name("name")
+    # The C++ grammar parses named casts as template calls.
+    if (
+        grammar == _CPP
+        and target
+        and target.type == "identifier"
+        and target.text in (b"static_cast", b"dynamic_cast", b"reinterpret_cast", b"const_cast")
+    ):
+        return None, False
+    direct = bool(target and target.type == "identifier" and not indexed)
+    if target and target.type in (
+        "field_expression",
+        "member_expression",
+        "attribute",
+        "selector_expression",
+    ):
+        target = (
+            target.child_by_field_name("field")
+            or target.child_by_field_name("property")
+            or target.child_by_field_name("attribute")
+        )
+    if target and target.type in (
+        "member_access_expression",
+        "member_binding_expression",
+        "template_method",
+    ):
+        target = target.child_by_field_name("name")
+    if target and target.type == "generic_name":
+        target = target.named_child(0)
+    if grammar == _PHP and target and target.type == "qualified_name":
+        target = next((child for child in target.named_children if child.type == "name"), None)
+    return target, direct
+
+
 def syntax(path, root):
     if root is None:
         return None
     path = Path(path)
     suffix = path.suffix
-    tags = QueryCursor(_TAGS[GRAMMARS[suffix]]).captures(root)
+    grammar = GRAMMARS[suffix]
+    tags = QueryCursor(_TAGS[grammar]).captures(root)
     rebound, imports = _bindings(root, path)
     stable = not root.has_error and rebound is not None
     imported_calls = {}
     tagged_definitions = {
-        node.byte_range
+        # C and C++ tag the declarator inside a function definition.
+        (
+            node.parent
+            if node.type == "function_declarator"
+            and node.parent
+            and node.parent.type == "function_definition"
+            else node
+        ).byte_range
         for kind in ("definition.function", "definition.method")
         for node in tags.get(kind, ())
     }
     # Compare whole expressions first. SCIP references cover just the callee token.
-    expressions = {node.byte_range for node in tags.get("reference.call", ())}
+    # Java tags the arguments. C# calls a member invocation a send.
+    expressions = {
+        (node.parent if grammar == _JAVA and node.parent else node).byte_range
+        for node in tags.get("reference.send" if grammar == _CS else "reference.call", ())
+    }
     definitions, calls = {}, {}
     functions, tagged = set(), set()
     pending = [root]
@@ -153,13 +264,18 @@ def syntax(path, root):
             "function_definition",
             "function_declaration",
             "method_definition",
+            "method_declaration",
             "function_signature",
             "method_signature",
         ):
             parent = node.parent
-            method = node.type.startswith("method") or (
-                parent.type in ("declaration_list", "block")
-                and parent.parent.type in ("impl_item", "trait_item", "class_definition")
+            method = (
+                node.type.startswith("method")
+                or parent.type == "field_declaration_list"
+                or (
+                    parent.type in ("declaration_list", "block")
+                    and parent.parent.type in ("impl_item", "trait_item", "class_definition")
+                )
             )
             definitions[node.byte_range] = "method" if method else "function"
             name = node.child_by_field_name("name")
@@ -170,32 +286,20 @@ def syntax(path, root):
                 and (suffix != ".py" or parent.type == "module")
             ):
                 functions.add(name.byte_range)
-        if node.type not in ("call", "call_expression"):
-            continue
-        target = node.child_by_field_name("function")
-        if target and target.type == "generic_function":
-            target = target.child_by_field_name("function")
-        if target and target.type == "scoped_identifier":
-            target = target.child_by_field_name("name")
-        direct = target and target.type == "identifier" and stable and target.text not in rebound
-        if target and target.type in ("field_expression", "member_expression", "attribute"):
-            target = (
-                target.child_by_field_name("field")
-                or target.child_by_field_name("property")
-                or target.child_by_field_name("attribute")
-            )
+        target, direct = _callee(node, grammar)
         if target:
+            direct = direct and stable and target.text not in rebound
             calls[target.byte_range] = direct
             if direct and target.text in imports:
                 imported_calls[target.byte_range] = imports[target.text]
             if node.byte_range in expressions:
                 tagged.add(target.byte_range)
-    # The locked TypeScript wheel omits the inherited JavaScript call query.
+    # C, C++ and the pinned TypeScript wheels have no call query.
     return Syntax(
         definitions,
         calls,
         tagged_definitions,
-        tagged if suffix in (".rs", ".py") else None,
+        None if grammar in (_TS, _TSX, _C, _CPP) else tagged,
         functions,
         imported_calls,
     )

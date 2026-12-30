@@ -16,8 +16,11 @@ uv run --locked pytest -q tests/test_factory_code_scip.py
 ```
 
 The replay checks the bytes each identity can fetch at one publication.
-It revokes access to the schema first, then to the middle repository
-and the Python files, repeating the traversal after each change.
+It removes access to the schema, the generated client and the Python
+service in turn. Each new view must lose the binding immediately.
+Set `FYRR_READER_BIN` to the reader-only executable to test both readers.
+The retrieval evaluation runs these two suites and checks for HTTP 429s
+and reader writes.
 
 The tests use real SCIP protobufs. The Rust fixtures come from rust-analyzer
 1.100.1 with the adjacent project manifests. For `b.scip` only the import in
@@ -32,15 +35,40 @@ The [matrix](fixtures/matrix) pairs scip-typescript 0.6.2 and scip-python
 0.6.8 output with [source and artifact hashes](fixtures/matrix/sha256.json).
 Python output lacks a position encoding, so this example accepts only ASCII
 for that compiler. Syntax alone accepts UTF-8. JavaScript and JSX use the
-TypeScript and TSX grammars on their shared syntax. Other languages in the
-[declaration matrix](../code_symbols/labelled_sources.py) have unknown coverage.
+TypeScript and TSX grammars on their shared syntax. The TypeScript index
+resolves the re-export `retry as send` and the import `send as rerun`.
+It gives the overloads on each type the same identity. Neither the interface
+call nor the inherited method call proves which implementation will run.
+
+The [C++ example](fixtures/matrix/orders.cpp) has a separate
+[Clang index excerpt](fixtures/matrix/orders.clang). To reproduce it with
+LLVM 21.1.8 on x86-64 Linux, run from the repository root with LLVM's
+`c-index-test` on PATH.
+
+```sh
+cd examples/software-factory/code_scip/fixtures/matrix
+c-index-test -index-file -std=c++17 orders.cpp | grep -E '^[^|]+[|] name: (retry|run) ' | diff - orders.clang
+```
+
+The test checks both hashes and maps the excerpt's one-based byte positions
+to the source. Clang's unified symbol references (USRs) distinguish the
+`int` and `double` overloads even through a type alias. Taking an address
+gives a reference. Both virtual calls and the function pointer call keep
+unknown targets. This fixture uses no SCIP protobuf. Only the test reads
+this specific Clang excerpt.
 
 - **Syntax** costs one local Tree-sitter parse per file. A possible invocation has
   a byte span and an unknown target (`None`). `syntax_coverage` reports
   (calls also found by default tags, calls found by walking the tree).
   Rust tags find two of the four calls in [calls.rs](fixtures/matrix/calls.rs).
   The pinned TypeScript wheel lacks the inherited JavaScript call query.
-  For TS, TSX, JS and JSX the pair is `(None, walked calls)`.
+  For TS, TSX, JS, JSX, C and C++ the pair is `(None, walked calls)`.
+  The [hand-labelled probes](test_graph.py) also cover Go, Java, C# and PHP.
+  Java tags arguments and C# tags member sends. Go can parse `f[T](x)` as
+  a conversion, so it counts only as a possible invocation. All six
+  probes use CRLF and UTF-8. Equal names across languages give no edges.
+  Other languages in the [declaration matrix](../code_symbols/labelled_sources.py)
+  have unknown coverage.
 - **Compiler evidence** costs an isolated build plus hashing and decoding.
   Supply `load` with immutable sources and a trusted manifest binding the build
   stamp, source SHA-256 digests and artifact SHA-256 to the approved bytes.
