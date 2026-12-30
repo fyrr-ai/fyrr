@@ -24,11 +24,16 @@ submodules are skipped. Only changed, selected blobs within the size
 limit need reading when the tree advertises sizes.
 
 For `.h`, the first 1,024 bytes select C++ if they contain the word
-`namespace`, `template` or `class`, even in a comment. Other headers with
-that suffix default to C. Use `language_overrides` with `c` or `cpp` for
+`namespace`, `template` or `class`, even in a comment. If the first such
+word comes later or is absent, the header defaults to C.
+Use `language_overrides` with `c` or `cpp` for
 ambiguous files. The Bash grammar handles `.sh`, `.bash`, `.bats`, `.bashrc`
 and scripts identified by a shell shebang. Ruby includes `Gemfile` and
 `Rakefile`.
+
+Some declarations remain searchable only as text. These include the alias
+in C's `typedef struct { ... } Name;`, Swift `init`, `deinit` and `subscript`,
+Lua assignments such as `M.f = function() end`, and Scala `given` and `type`.
 
 ## Read the result
 

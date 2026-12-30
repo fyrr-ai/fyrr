@@ -205,6 +205,8 @@ def _c_function_name(node: Node) -> Node | None:
         "qualified_identifier",
         "destructor_name",
         "operator_name",
+        "operator_cast",
+        "template_function",
     }:
         if node.type in {"reference_declarator", "parenthesized_declarator"}:
             child = next((c for c in node.named_children if not c.is_extra), None)
@@ -217,6 +219,15 @@ def _c_function_name(node: Node) -> Node | None:
 
 
 def _scoped_name(data: bytes, node: Node) -> str:
+    if node.type == "operator_cast":
+        # Keep pointer and reference qualifiers on the target type, but not () const.
+        declarator = node.child_by_field_name("declarator")
+        while declarator:
+            if declarator.type == "abstract_function_declarator":
+                return data[node.start_byte : declarator.start_byte].decode().rstrip()
+            declarator = next(
+                (c for c in declarator.named_children if c.type.startswith("abstract_")), None
+            )
     # Preserve the signature verbatim but omit spaces and comments around ::, . and :.
     if node.type in {
         "qualified_identifier",

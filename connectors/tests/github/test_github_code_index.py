@@ -231,7 +231,9 @@ def test_abstract_class_and_named_scopes(github, index):
                 "\nmodule Tea { class Leaf {} }"
             ),
             "src/cup.c": "/* void ghost() {} */ struct TeaC { int x; };",
-            "src/cup.cpp": "namespace Hot { class Pot { void pour() {} }; } // class ghost {}",
+            "src/cup.cpp": (
+                "namespace Hot { namespace Tea { class Pot { void pour() {} }; } } // class ghost;"
+            ),
             "src/tea.cc": "void Hot :: steep() {}",
             "src/cup.scala": "trait Pour { def serve(): Unit } // def ghost() = 1",
             "src/cup.swift": "protocol Brew { func steep() } // func ghost() {}",
@@ -255,8 +257,9 @@ def test_abstract_class_and_named_scopes(github, index):
         "TeaC": ("struct", None),
         "Hot": ("module", None),
         "Hot.steep": ("function", "Hot"),
-        "Hot.Pot": ("class", "Hot"),
-        "Hot.Pot.pour": ("method", "Hot.Pot"),
+        "Hot.Tea": ("module", "Hot"),
+        "Hot.Tea.Pot": ("class", "Hot.Tea"),
+        "Hot.Tea.Pot.pour": ("method", "Hot.Tea.Pot"),
         "Pour": ("trait", None),
         "Pour.serve": ("method", "Pour"),
         "Brew": ("protocol", None),
@@ -281,6 +284,46 @@ def test_abstract_class_and_named_scopes(github, index):
         "Size": ("enum", None),
         "Label": ("type", None),
     }
+
+
+def test_cpp_conversion_operators_and_specialization(github, index):
+    index.scope["repositories"][0].update(code=True, code_paths=["src/*"])
+    data = (
+        "// 茶\r\n"
+        "class Tea { explicit operator bool() const { return true; } };\r\n"
+        "struct A { operator bool() const; operator const char*() const; };\r\n"
+        "A::operator bool() const { return false; }\r\n"
+        "template <typename T> void f(T) {}\r\n"
+        "template <> void f<int>(int) {}\r\n"
+        "void sibling() {}\r\n"
+        "A::operator const char*() const { return nullptr; }"
+    ).encode()
+    github.branch(1, {"src/tea.cpp": data})
+    [doc] = index.sync().values()
+    meta = doc["metadata"]["connector_map"]
+    assert meta["extraction_status"] == "parsed"
+    symbols = [s["code_symbol"] for s in meta["sections"] if "code_symbol" in s]
+    expected = [
+        ("Tea", "class Tea", " { explicit operator bool() const { return true; } }", 2),
+        ("Tea.operator bool", "explicit operator bool() const", " { return true; }", 2),
+        ("A", "struct A", " { operator bool() const; operator const char*() const; }", 3),
+        ("A.operator bool", "A::operator bool() const", " { return false; }", 4),
+        ("f", "void f(T)", " {}", 5),
+        ("f<int>", "void f<int>(int)", " {}", 6),
+        ("sibling", "void sibling()", " {}", 7),
+        ("A.operator const char*", "A::operator const char*() const", " { return nullptr; }", 8),
+    ]
+    for symbol, (name, signature, body, line) in zip(symbols, expected, strict=True):
+        assert symbol["qualified_name"] == name
+        assert symbol["signature"] == signature
+        source = (signature + body).encode()
+        start = data.index(source)
+        assert symbol["source_span"] == {
+            "start_byte": start,
+            "end_byte": start + len(source),
+            "start_line": line,
+            "end_line": line,
+        }
 
 
 def test_large_fallback_keeps_original_reason(github, index):
