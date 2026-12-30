@@ -13,7 +13,7 @@
 ## Setup
 
 `fyrr writer check handbook` [checks the connection](../cli.md#check-a-source) and counts
-root pages after you add the source below (needs v0.3.0).
+roots after you add the source below (needs v0.3.0).
 On v0.2.1, [run `fyrr writer sync handbook --dry-run`](../cli.md#sync-sources).
 With `permissions = "sync"`, add `--kind content` to skip the permission proof
 that requires an index. A dry run can read the entire source. Neither command
@@ -64,12 +64,20 @@ exclude = ["https://app.notion.com/p/HR-11111111222233334444555555555555"]
 Use `"*"` alone with `permissions = "fixed"`. It does not support
 `permissions = "sync"`. The optional `exclude` list takes page IDs or links
 only with `"*"`. It skips each listed page and everything beneath it,
-including database rows.
+including database rows. Changing the list makes the next content sync walk
+the roots again, even if the pages have no recent edits.
 
-Each run searches for shared pages. The highest page the integration can open
-is the root. The next content sync reads a newly shared root once it appears
-in search. **A new root that Notion's search never lists is not found** unless
-search finds one of its descendants. List the root explicitly to read it reliably.
+With any exclusions, the connector must be able to trace every page's parents
+up to the workspace. It skips a shared subpage if an ancestor is inaccessible
+or its parent type is unknown. The next complete listing removes any such
+page already in the index.
+
+Each run searches for shared pages and database sources. The highest page
+or database the integration can open is the root. A top-level database counts
+as one root. The connector queries its rows, including those absent from search.
+The next content sync reads a newly shared root once it appears in search.
+**A new root that Notion's search never lists is not found** unless search
+finds one of its descendants. For a page, you can list its ID explicitly.
 
 Search can also miss a page that fyrr already indexed. A complete listing
 checks each missing page by ID and keeps it if it is still readable and in
@@ -83,7 +91,7 @@ dashes.
 | Field | Value |
 | --- | --- |
 | `source_type` | `notion-page` or `notion-row` |
-| `project` | The title of its root page |
+| `project` | The title of its root page or database |
 | `author` | The name of the person who created it, if Notion gives it |
 | `created_at`, `updated_at` | When it was created and last edited |
 
@@ -109,6 +117,9 @@ dashes.
 
 ## Limits
 
+- Plan for about 500 roots per source. The cursor holds the root IDs
+  and progress through unfinished trees. If it overflows, split the roots
+  across sources.
 - At about three requests a second, reading 10,000 pages takes about two hours
   for one page request and one block request per page. Nested blocks, extra
   result pages and retries add time. Allow a longer `--timeout` for

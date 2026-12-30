@@ -76,7 +76,8 @@ class Cursor:
     #: began; empty when it showed nothing; None before the first pass.
     since: str | None = None
     #: The roots whose walk was queued; a root added later is walked then.
-    roots: list[str] = field(default_factory=list)
+    roots: list[tuple[str, str]] = field(default_factory=list)
+    exclude: str = ""
     #: `(kind, ID)` of the subtrees still to walk, and how far the first got.
     walks: list[tuple[str, str]] = field(default_factory=list)
     path: list[str] = field(default_factory=list)
@@ -92,8 +93,17 @@ class Cursor:
             state = json.loads(text)
             if not isinstance(state, dict) or state.get("v") not in (1, 2):
                 raise ValueError
+            databases: list[str] = []
+            exclude = ""
             if state["v"] == 2:
                 state["roots"] = _unpack(state["roots"])
+                databases = _unpack(state.get("databases", ""))
+                exclude = state.get("exclude", "")
+                if not isinstance(exclude, str) or (
+                    exclude
+                    and (len(exclude) != 16 or any(c not in "0123456789abcdef" for c in exclude))
+                ):
+                    raise ValueError
                 state["path"] = _unpack(state["path"])
                 state["root_revisions"] = {}
             since = state["since"]
@@ -113,10 +123,12 @@ class Cursor:
             ):
                 raise ValueError
             root_revisions = {ident(key): value for key, value in root_revisions.items()}
+            roots = [("page", ident(root)) for root in state["roots"]]
+            roots.extend(("database", node) for node in databases)
             walks = []
             for entry in state["walks"]:
-                if state["v"] == 2 and type(entry) is int and 0 <= entry < len(state["roots"]):
-                    walks.append(("page", state["roots"][entry]))
+                if state["v"] == 2 and type(entry) is int and 0 <= entry < len(roots):
+                    walks.append(roots[entry])
                     continue
                 if (
                     not isinstance(entry, list)
@@ -129,7 +141,8 @@ class Cursor:
                 raise ValueError
             return cls(
                 since=since,
-                roots=[ident(root) for root in state["roots"]],
+                roots=roots,
+                exclude=exclude,
                 walks=walks,
                 path=[ident(node) for node in state["path"]],
                 root_revisions=root_revisions,
@@ -138,30 +151,33 @@ class Cursor:
             raise ValueError("notion_cursor_invalid") from None
 
     def encode(self) -> str:
-        state = {
-            "v": 1,
-            "since": self.since,
-            "roots": self.roots,
-            "walks": self.walks,
-            "path": self.path,
-            "root_revisions": self.root_revisions,
-        }
-        text = json.dumps(state, separators=(",", ":"), sort_keys=True)
-        if len(text) > MAX_CURSOR_BYTES:
-            # Keep v1 byte-for-byte wherever it fits. The revision cache only
-            # saves reads. Pack UUIDs once and reference queued roots by index.
-            indices = {root: i for i, root in enumerate(self.roots)}
-            compact = {
-                "v": 2,
+        pages = [node for kind, node in self.roots if kind == "page"]
+        databases = [node for kind, node in self.roots if kind == "database"]
+        if not databases and not self.exclude:
+            state = {
+                "v": 1,
                 "since": self.since,
-                "roots": _pack(self.roots),
-                "walks": [
-                    indices[node] if kind == "page" and node in indices else (kind, node)
-                    for kind, node in self.walks
-                ],
-                "path": _pack(self.path),
+                "roots": pages,
+                "walks": self.walks,
+                "path": self.path,
+                "root_revisions": self.root_revisions,
             }
-            text = json.dumps(compact, separators=(",", ":"), sort_keys=True)
+            text = json.dumps(state, separators=(",", ":"), sort_keys=True)
+            if len(text) <= MAX_CURSOR_BYTES:
+                return text
+        # The revision cache only saves reads. Index queued walks in the
+        # packed page IDs followed by the packed database IDs.
+        indices = {node: i for i, node in enumerate(pages + databases)}
+        compact = {
+            "v": 2,
+            "since": self.since,
+            "roots": _pack(pages),
+            "databases": _pack(databases),
+            "exclude": self.exclude,
+            "walks": [indices.get(node, (kind, node)) for kind, node in self.walks],
+            "path": _pack(self.path),
+        }
+        text = json.dumps(compact, separators=(",", ":"), sort_keys=True)
         if len(text) > MAX_CURSOR_BYTES:
             # Never a truncated list: a dropped root would never be walked.
             raise ValueError("notion_cursor_too_large")

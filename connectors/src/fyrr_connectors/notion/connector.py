@@ -37,7 +37,7 @@ from .changes import (
 )
 from .client import ApiError, Client, instant
 from .config import Profile, ident
-from .render import InvalidText, Oversized, Text, clean, title
+from .render import InvalidText, Oversized, Text, clean, plain, title
 from .tree import Ref, Tree, trashed
 
 #: Bumped when the rendered text of an unchanged page would differ.
@@ -64,17 +64,25 @@ class Notion(SyncedSnapshot[config.Settings, config.Scope]):
         if context.scope.workspace and context.permissions != "fixed":
             raise ValueError("fixed_readers_required")
 
-    def _discover(self) -> list[str]:
+    def _discover(self) -> list[Ref]:
         """Finish search before handing over any changes. Keep only the
         fields needed for incremental checks, never trust hints for scope."""
         self._hints: list[list[dict[str, Any]]] = []
-        for hints in self._client.pages("search", SEARCH):
+        # A data source can be the only hint for a shared database.
+        seeds: dict[str, str] = {}
+        for hints in self._client.pages("search", {"sort": SEARCH["sort"]}):
             batch = []
             for page in hints:
+                if page.get("object") == "data_source":
+                    seeds[ident(page.get("id"))] = "data_sources"
+                    if "parent" in page:
+                        self._tree.learn(page)
+                    continue
                 if page.get("object") != "page" or instant(page.get("last_edited_time")) is None:
                     raise ValueError("notion_response_invalid")
                 page_id = ident(page.get("id"))
                 self._tree.learn(page)
+                seeds[page_id] = "pages"
                 batch.append(
                     {
                         "object": "page",
@@ -86,39 +94,43 @@ class Notion(SyncedSnapshot[config.Settings, config.Scope]):
             self._hints.append(batch)
         roots = {
             root
-            for batch in self._hints
-            for hint in batch
-            if (root := self._tree.root_of(hint["id"]))
+            for node, endpoint in seeds.items()
+            if (root := self._tree.root_ref(node, endpoint))
         }
         self._tree.refresh()
         self._tree.ancestors.clear()
-        return sorted(roots)
+        return sorted(roots, key=lambda root: root.id)
 
-    def _root_pages(self, access: bool = False) -> Iterator[Ref]:
+    def _read_roots(self, access: bool = False) -> Iterator[tuple[Ref, Mapping[str, Any]]]:
         scope = self.context.scope
         exclude = frozenset(scope.exclude or ()) if scope.workspace else None
         self._tree = Tree(self._client, exclude)
-        roots = self._discover() if scope.workspace else scope.root_pages
+        roots = (
+            self._discover()
+            if scope.workspace
+            else [Ref("page", node) for node in scope.root_pages]
+        )
         for root in roots:
-            ref = self._tree.page(root)
-            if ref is None or ref.page is None:
+            resource = self._tree.read(root.kind, root.id)
+            if resource is None:
                 if access or scope.workspace:
                     continue
                 raise ValueError("notion_root_unreadable")
-            if scope.workspace and self._tree.scope(ref) != root:
-                continue
-            yield ref
+            if scope.workspace:
+                self._tree.learn(resource)
+                if self._tree.root_ref(root.id, root.kind + "s") != root:
+                    continue
+            yield root, resource
 
     def _check(self) -> Iterator[int]:
         settings = self.context.settings
         self._client = Client(settings.token.reveal(), settings.api_endpoint)
         count = 0
-        for ref in self._root_pages():
-            assert ref.page is not None
-            count += not trashed(ref.page)
+        for _, resource in self._read_roots():
+            count += not trashed(resource)
             yield count
 
-    def _open(self, *, access: bool = False, profile: Profile | None = None) -> list[str]:
+    def _open(self, *, access: bool = False, profile: Profile | None = None) -> list[Ref]:
         """Read the live roots. Only an explicitly configured missing root
         fails content and reconcile. Access checks revoke its subtree."""
         settings = self.context.settings
@@ -152,12 +164,13 @@ class Notion(SyncedSnapshot[config.Settings, config.Scope]):
         self._projects: dict[str, str | None] = {}
         self._unsettled: str | None = None
         live = []
-        for ref in self._root_pages(access):
-            assert ref.page is not None
-            self._projects[ref.id] = title(ref.page)
-            if not trashed(ref.page):
-                live.append(ref.id)
-        self._tree.roots = frozenset(live)
+        for root, resource in self._read_roots(access):
+            self._projects[root.id] = (
+                title(resource) if root.kind == "page" else clean(plain(resource.get("title")))
+            )
+            if not trashed(resource):
+                live.append(root)
+        self._tree.roots = frozenset(root.id for root in live)
         return live
 
     def _visible(self, profile: Profile | None = None) -> dict[str, str]:
@@ -168,7 +181,7 @@ class Notion(SyncedSnapshot[config.Settings, config.Scope]):
         visible = {}
         batcher = ContentBatcher(self.context.limits)
         for start in live:
-            for visit in self._tree.walk(Ref("page", start), visited=visited):
+            for visit in self._tree.walk(start, visited=visited):
                 ref = visit.ref if visit.ref.page is not None else self._tree.page(visit.ref.id)
                 root = self._tree.scope(ref) if ref is not None else None
                 if ref is None or root is None:
@@ -348,14 +361,20 @@ class Notion(SyncedSnapshot[config.Settings, config.Scope]):
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
         live = self._open()
         state = Cursor.decode(cursor)
+        if self._tree.workspace:
+            excluded = "".join(sorted(self._tree.excluded))
+            digest = hashlib.sha256(excluded.encode()).hexdigest()[:16] if excluded else ""
+            if state.exclude != digest:
+                # A child becoming eligible need not have a recent edit.
+                state = Cursor(exclude=digest)
         state.root_revisions = {
             key: value for key, value in state.root_revisions.items() if key in self._tree.roots
         }
         self._root_revisions = state.root_revisions
         # A root that was not walked yet: the first sync, or a root added since.
         previous = set(state.roots)
-        state.walks += [("page", root) for root in live if root not in previous]
-        state.roots = live
+        state.roots = [(root.kind, root.id) for root in live]
+        state.walks += [root for root in state.roots if root not in previous]
         if state.since is None:
             # Before the first walk, so no edit made during it is missed.
             state.since = "" if self._tree.workspace else newest(self._client)
@@ -567,8 +586,8 @@ class Notion(SyncedSnapshot[config.Settings, config.Scope]):
         included: set[str] = set()
         converged = False
 
-        def scan(start: str, visited: set[str]) -> Iterator[str]:
-            for visit in self._tree.walk(Ref("page", start), visited=visited):
+        def scan(start: Ref, visited: set[str]) -> Iterator[str]:
+            for visit in self._tree.walk(start, visited=visited):
                 ref = visit.ref if visit.ref.page is not None else self._tree.page(visit.ref.id)
                 if ref is None or self._tree.scope(ref) is None:
                     continue
@@ -605,7 +624,7 @@ class Notion(SyncedSnapshot[config.Settings, config.Scope]):
                         if stamp < started:
                             continue
                         self._tree.refresh()
-                        yield from scan(ident(hint.get("id")), set())
+                        yield from scan(Ref("page", ident(hint.get("id"))), set())
                 if len(included) == before:
                     converged = True
                     break
@@ -619,7 +638,7 @@ class Notion(SyncedSnapshot[config.Settings, config.Scope]):
                         if page_id not in included:
                             self._tree.refresh()
                             if not self._tree.workspace:
-                                yield from scan(ident(page_id), set())
+                                yield from scan(Ref("page", ident(page_id)), set())
                                 continue
                             # A readable page survives even if both search and
                             # the block listing missed it. Check descendants
