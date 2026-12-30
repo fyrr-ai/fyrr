@@ -1,9 +1,9 @@
 """One stable topic across branch, review, source and access changes."""
 
-import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 from time import time
@@ -19,11 +19,22 @@ from .conftest import ROOT, WRITE_TIMEOUT, Deployment
 from .test_factory_refs import context
 
 sys.path.insert(0, str(ROOT / "examples/software-factory"))
+from code_memory import replay  # type: ignore[import-not-found]
 from decisions.reviewed import Decisions, Review, Scope  # type: ignore[import-not-found]
 from refs import factory_refs as refs  # type: ignore[import-not-found]
 from task_memory import Job, TaskMemory  # type: ignore[import-not-found]
 
 sys.path.pop(0)
+
+FULL = Path(shutil.which("fyrr") or "fyrr")
+BINARIES = replay.readers(FULL)
+
+
+@pytest.fixture(params=BINARIES)
+def deployment(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Deployment]:
+    # Only explicit writes may advance the publication between review and evidence reads.
+    with replay.deployment(FULL, request.param, tmp_path, "decisions") as instance:
+        yield instance
 
 
 def test_reviewed_decision(deployment: Deployment, tmp_path: Path) -> None:
@@ -58,15 +69,6 @@ def test_reviewed_decision(deployment: Deployment, tmp_path: Path) -> None:
     (tmp_path / path).write_text("def send(): return 2")
     git("commit", "-am", "Try a retry")
     branch = checkout()
-
-    full = shutil.which("fyrr")
-    assert full
-    binaries = [Path(full)]
-    sibling = Path(full).parent.parent / "reader/fyrr"
-    if reader := os.getenv("FYRR_READER_BIN"):
-        binaries.append(Path(reader))
-    elif Path(full).parent.name == "full" and sibling.is_file():
-        binaries.append(sibling)
 
     operations: list[str] = []
 
@@ -195,7 +197,7 @@ def test_reviewed_decision(deployment: Deployment, tmp_path: Path) -> None:
         def replay(status: str) -> None:
             assert runner.read(ann, evidence_ref=token) == ((original,) if status == "ok" else ())
             assert runner.read(bob, evidence_ref=token) == ()
-            for binary in binaries:
+            for binary in BINARIES:
                 for key, expected in (
                     (deployment.read_key, status),
                     (deployment.bob_key, "unavailable"),
