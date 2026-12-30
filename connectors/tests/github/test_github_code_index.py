@@ -16,10 +16,12 @@ def test_missing_grammar_is_isolated(github, index, monkeypatch):
         1,
         {
             "a.rs": "fn f() {}",
-            "a.py": "def f(): pass",
+            "a.py": 'def f(): db.execute("SELECT * FROM tea")',
             "a.php": "<?php function f() {}",
             "a.c": "void f(void) {}",
             "a.cpp": "void f() {}",
+            "a.md": "# Heading",
+            "a.yml": "test: 1",
             "a.sql": "CREATE TABLE f (id INT);",
             "a.vue": "<script>function f() {}</script>",
             "a.astro": "---\nfunction f() {}\n---",
@@ -30,7 +32,7 @@ def test_missing_grammar_is_isolated(github, index, monkeypatch):
         docs = [d["metadata"]["connector_map"] for d in index.sync().values()]
         return {d["language"]: d for d in docs}
 
-    for lang in ("php", "cpp", "sql", "javascript", "typescript"):
+    for lang in ("php", "cpp", "sql", "yaml", "markdown", "javascript", "typescript"):
         with monkeypatch.context() as missing:
             missing.setitem(sys.modules, f"tree_sitter_{lang}", None)
             render.code_extract._grammars.cache_clear()
@@ -39,10 +41,20 @@ def test_missing_grammar_is_isolated(github, index, monkeypatch):
             finally:
                 render.code_extract._grammars.cache_clear()
         lang = {"javascript": "vue", "typescript": "astro"}.get(lang, lang)
-        for other in {"rust", "python", "c", "cpp", "php", "sql", "vue", "astro"} - {lang}:
+        expected = {"rust", "python", "c", "cpp", "php", "sql", "yaml", "markdown", "vue", "astro"}
+        assert docs.keys() == expected
+        for other in expected - {lang}:
             assert docs[other]["extraction_status"] == "parsed"
+        assert [
+            s["code_symbol"]["qualified_name"]
+            for s in docs["python"]["sections"]
+            if "code_symbol" in s
+        ] == (["f"] if lang == "sql" else ["f", "tea"])
         assert docs[lang]["extraction_status"] == "text_fallback"
         assert docs[lang]["reason"] == "missing_extra"
+        assert docs[lang]["extractor_version"].startswith(
+            render.code_extract.EXTRACTOR_VERSION + "-"
+        )
         assert sync()[lang]["extraction_status"] == "parsed"
 
 
@@ -78,6 +90,118 @@ def test_component_scan_budget(monkeypatch):
     meta = {}
     render.code_extract.extract("a.astro", source, "", meta)
     assert meta["reason"] == "parse_limit"
+
+
+def test_yaml_and_markdown(github, index):
+    index.scope["repositories"][0].update(code=True, code_paths=["*"])
+    files = {
+        "ci.yml": (
+            "# 🍵\r\nname: build\r\njobs: &all\r\n"
+            "  'test.it': &job {run: " + "x" * 1000 + "} # comment\r\n"
+            "  copy: *job\r\n---\r\n{jobs: {second: {uses: run}}}"
+        ),
+        "deploy.yaml": (
+            "kind: ConfigMap\napiVersion: v1\nmetadata:\n  name: tea.pot\n"
+            "  labels: {id: ghost}\n---\nsettings: &s\n"
+            + "".join(f"  key{i}: value\n" for i in range(100))
+            + "copy: *s\n"
+        ),
+        "a.md": (
+            "# Čaj\r\n## C# ###\r\n\r\nSetext\r\n" + "=" * 900 + "\r\n\r\n"
+            "# " + "茶" * 400 + "\r\n# Last\r\n~~~\r\n# ghost"
+        ),
+    }
+    github.branch(1, files)
+    expected = {
+        "ci.yml": [
+            ("test.it", "job", "'test.it'"),
+            ("copy", "job", "copy"),
+            ("second", "job", "second"),
+        ],
+        "deploy.yaml": [
+            ("tea.pot", "resource", "name: tea.pot"),
+            ("settings", "key", "settings"),
+            ("copy", "key", "copy"),
+        ],
+        "a.md": [
+            ("Čaj", "heading", "# Čaj"),
+            ("C#", "heading", "## C# ###"),
+            ("Setext", "heading", "Setext"),
+            ("Last", "heading", "# Last"),
+        ],
+    }
+    for doc in index.sync().values():
+        meta = doc["metadata"]["connector_map"]
+        assert meta["extraction_status"] == "parsed"
+        symbols = [s["code_symbol"] for s in meta["sections"] if "code_symbol" in s]
+        assert all(s["enclosing_symbol"] is None for s in symbols)
+        if meta["language"] == "markdown":
+            start = files["a.md"].encode().index(b"Setext")
+            assert symbols[2]["source_span"] == dict(
+                start_byte=start,
+                end_byte=start + len(b"Setext\r\n") + 902,
+                start_line=4,
+                end_line=5,
+            )
+        assert [(s["qualified_name"], s["kind"], s["signature"]) for s in symbols] == expected.pop(
+            meta["path"]
+        )
+    assert not expected
+
+
+def test_embedded_sql(github, index):
+    index.scope["repositories"][0].update(code=True, code_paths=["*"])
+    files = {
+        "a.py": (
+            'def read():\r\n    db.execute("""SELECT \'茶\'\r\nFROM "a.b"."t.x" WHERE x = 1""")\r\n'
+            '    db.execute("SELECT * FROM ghost" " WHERE x")\r\n'
+            '    db.execute("SELECT * FROM ghost" + suffix)\r\n'
+            '    db.execute(f"SELECT * FROM ghost")\r\n'
+            '    db.execute(f"SELECT * FROM ghost WHERE x = {x}")\r\n'
+            '    db.execute("SELECT * FROM ghost\\n")\r\n'
+            '    db.execute("SELECT * FROM ")\r\n'
+            '    print("SELECT * FROM ghost")\r\n'
+            '    db.execute("CREATE TABLE ' + " " * 900 + 'new_data AS SELECT * FROM old_data")\r\n'
+            "def after(): pass"
+        ),
+        "a.sh": (
+            'read() {\r\n  psql -c \'SELECT /* 茶 */ *\r\nFROM "a.b"."t.x"\'\r\n'
+            '  psql -c "SELECT * FROM ghost"\\\n"tail"\n'
+            '  psql -c "SELECT * FROM ghost $x"\r\n'
+            '  psql -c "SELECT * FROM ghost $(id)"\r\n'
+            "  psql -c 'SELECT * FROM ghost'\"$x\"\r\n"
+            '  psql -c "CREATE TABLE new_data AS SELECT * FROM old_data"\r\n'
+            '  echo -c "SELECT * FROM ghost"\r\n}\r\nafter() { :; }'
+        ),
+    }
+    github.branch(1, files)
+    for doc in index.sync().values():
+        meta = doc["metadata"]["connector_map"]
+        data = files.pop(meta["path"]).encode()
+        assert meta["extraction_status"] == "parsed"
+        symbols = [s["code_symbol"] for s in meta["sections"] if "code_symbol" in s]
+        assert [s["qualified_name"] for s in symbols] == [
+            "read",
+            '"a.b"."t.x"',
+            "new_data",
+            "old_data",
+            "after",
+        ]
+        assert symbols[2]["signature"] == (
+            "new_data" if meta["language"] == "python" else "CREATE TABLE new_data"
+        )
+        name = '"a.b"."t.x"'
+        start = data.index(name.encode())
+        assert symbols[1] == dict(
+            qualified_name=name,
+            enclosing_symbol='"a.b"',
+            kind="table_reference",
+            signature=name,
+            source_span=dict(
+                start_byte=start, end_byte=start + len(name), start_line=3, end_line=3
+            ),
+        )
+    assert not files
 
 
 def test_selected_code(github, index, monkeypatch):
@@ -142,6 +266,7 @@ def test_selected_code(github, index, monkeypatch):
         "src/.bashrc": ("shell", "# 茶\r\nfunction brew { :; }", "brew"),
         "src/build": ("shell", "#!/usr/bin/env bash\nbrew() { :; }", "brew"),
         "src/check": ("shell", "#!/bin/sh\nbrew() { :; }", "brew"),
+        "src/broken.yaml": ("yaml", "jobs: {brew: [", None),
         "src/broken.py": ("python", "def unfinished(:\n", None),
         "src/broken.vue": (
             "vue",

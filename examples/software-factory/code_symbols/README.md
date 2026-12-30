@@ -54,12 +54,15 @@ TSX, JavaScript, JSX, Go, Java, C#, Kotlin, PHP, C, C++, Scala, Swift,
 Ruby, Lua and shell publish syntax. Vue, Svelte and Astro fixtures check
 nested symbols in separate script blocks, including a literal `</script>`.
 SQL, Terraform, HCL, Make and Docker fixtures check named declarations.
-Each case includes a duplicate path, CRLF, Unicode, decoys and an incomplete
-edit. Incomplete edits keep the text and drop the symbols. Zig exercises
-text fallback. The interpolated SQL example uses manual labels only.
+YAML and Markdown check a workflow job and a heading outside a code fence.
+Python and shell check SQL table names inside literal arguments. The
+interpolated SQL example uses manual labels only. Each case includes a
+duplicate path, CRLF, Unicode, decoys and an unfinished edit. Syntax errors
+drop symbols but keep the text. An open Markdown fence hides headings
+through the end of the file. Zig exercises text fallback.
 
-The [matrix](../parity/MATRIX.md) checks 49 definition paths. Both builds
-agree on 502 passes offline and 508 with held-out files, with zero failures
+The [matrix](../parity/MATRIX.md) checks 54 syntax paths. Both builds
+agree on 507 passes offline and 513 with held-out files, with zero failures
 and the release still open. The lookup replay checks the hand labels on
 the full reader and a clean reader-only deployment.
 

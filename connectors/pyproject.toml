@@ -41,6 +41,8 @@ code = [
     "tree-sitter-sql==0.3.13",
     "tree-sitter-hcl==1.2.0",
     "tree-sitter-make==1.1.1",
+    "tree-sitter-yaml==0.7.2",
+    "tree-sitter-markdown==0.5.4",
     # Upstream publishes only these two wheels and no source distribution.
     "tree-sitter-dockerfile==0.2.0; (sys_platform == 'linux' and platform_machine == 'x86_64') or (sys_platform == 'darwin' and platform_machine == 'arm64')",
 ]

@@ -47,9 +47,23 @@ stages from `FROM … AS` on Linux x86-64 and Apple silicon, the platforms
 with wheels. SQL, Make and Docker syntax that the grammar rejects remains
 searchable as text with `partial` status.
 
-The [matrix](../parity/MATRIX.md) verifies
-49 definition paths with both readers. It reports 502 passes offline and
-508 with held-out files, zero failures and an open release.
+For `.yaml` and `.yml`, each document publishes top-level keys. A `jobs`
+mapping publishes only its job IDs. A manifest with `apiVersion`, `kind`
+and a `metadata` mapping publishes only the `name` entry as a resource.
+Labels stay text. Block and flow mappings work without expanding aliases.
+Markdown (`.md`) publishes ATX and setext headings outside code fences.
+These names are flat. Long names over the 256-byte capture limit stay text.
+
+A direct Python `.execute("…")` call or shell `psql -c '…'` command can
+publish SQL `CREATE TABLE` definitions and `table_reference` spans inside
+the host file. A reference covers just the relation name, including any
+schema. It does not resolve a target. Only a literal first argument with
+plain quotes qualifies. Escapes, concatenation, interpolation and queries
+the SQL grammar rejects stay text. Host definitions remain available.
+
+The [matrix](../parity/MATRIX.md) verifies 54 syntax paths with both readers.
+It reports 507 passes offline and 513 with held-out files, zero failures
+and an open release.
 
 Some declarations remain searchable only as text. These include the alias
 in C's `typedef struct { ... } Name;`, Swift `init`, `deinit` and `subscript`,

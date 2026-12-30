@@ -7,8 +7,8 @@ measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable | Exit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Offline | 502 | 0 | 2,589 | 357 | 2 |
-| With held-out files | 508 | 0 | 2,583 | 357 | 2 |
+| Offline | 507 | 0 | 2,584 | 357 | 2 |
+| With held-out files | 513 | 0 | 2,578 | 357 | 2 |
 
 ## Reproduce from the repository root
 
@@ -43,7 +43,7 @@ for coverage, and `readers` for timings and storage operations.
 ## Frozen inputs and integrations
 
 - [fyrr CI binaries](https://github.com/fyrr-ai/fyrr/actions/runs/52568707534),
-  full and reader-only 0.2.1, extractor `ts-5`, Python 3.13.15, ripgrep 16.0.0.
+  full and reader-only 0.2.1, extractor `ts-6`, Python 3.13.15, ripgrep 16.0.0.
   Each disposable local deployment uses a full writer with background
   maintenance disabled, two synthetic readers and a trusted administrator.
   Both runs had zero HTTP 429s and zero reader object-store writes. The
@@ -74,21 +74,25 @@ fixed-string line lookup runs first. Both identities must find the literal
 and fetch its revision-checked excerpt (two hits, 512 characters, lexical
 only). A private duplicate tests search and fetch denial including metadata.
 
-Of 138 offline texts, 51 parse and 87 fall back to text. Adding the
-three windows gives 52 parses and two partial files (Click and TypeScript).
+Of 138 offline texts, 55 parse and 83 fall back to text. Adding the
+three windows gives 56 parses and two partial files (Click and TypeScript).
 Unsupported grammar fallback has a reason and earns no syntax or resolution
-credit. The hosts in `query.py` and `query.sh` parse, but neither the embedded
-SQL nor the three windows have structural labels. Null means unmeasured.
+credit. The Helm fixture parses as YAML. Its template expression and the
+three windows have no structural labels. Null means unmeasured.
 
-- Forty-nine paths round-trip through [code publication](../code_publication/README.md)
+- Fifty-four paths round-trip through [code publication](../code_publication/README.md)
   with a multibyte comment before the declaration. Both versions must match
   the qualified name, signature, kind, UTF-8 bytes and lines. Syntax alone
   is scored beyond discovery and text for `a.js`, `a.mjs`, `a.cjs`, `a.jsx`,
   `a.go`, `A.java`, `A.cs`, `A.kt`, `A.kts`, `a.php`, all 24 C, C++, Scala,
-  Swift, Ruby, Lua and shell paths, and nine more paths. These cover functions
+  Swift, Ruby, Lua and shell paths, and fourteen more paths. These cover functions
   in Vue, Svelte and Astro, a SQL table, a Terraform variable, two HCL
   assignments, a Make target and a Docker stage. The expected component
-  ranges exclude tags and fences. The frozen `include/a.h` contains only
+  ranges exclude tags and fences. Also check a Markdown heading, a workflow
+  job and the Kubernetes resource `job`. Its label value `Needle` tests text
+  lookup only. In `query.py` and `query.sh`, check the SQL relation name
+  inside the literal. Neither table reference earns resolution credit.
+  The frozen `include/a.h` contains only
   `int Needle() { return 1; }`. Both passes use a `cpp` language override
   for that path. The plain `a.h` uses automatic detection.
 - Rename and edit `a.rs`, `a.py`, `a.pyi`, `py-script`, `a.ts` and `a.tsx`
