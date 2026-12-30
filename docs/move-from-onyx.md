@@ -221,7 +221,7 @@ pick up changes and deletions.
 | Web | [`web`](connectors/web.md) | Public | Without a sitemap, list the pages in `paths`. fyrr never follows links. |
 | Wikipedia | [`mediawiki`](connectors/mediawiki.md) | Public | List pages in one language per source. |
 | XenForo | `jsonl` | Fixed only | Export forum threads. |
-| YouTrack | [`youtrack`](connectors/youtrack.md) | Profiles | One project. fyrr skips restricted issues and all comments. |
+| YouTrack | [`youtrack`](connectors/youtrack.md) | Profiles | One or more projects (needs v0.3.0 for multiple projects). Skips restricted issues and comments. |
 | Zendesk | [`zendesk`](connectors/zendesk.md) | Public articles, profiles for tickets | Use separate sources for Help Center articles and tickets with public replies. |
 | Zoom | [`zoom`](connectors/zoom.md) | Profiles | Cloud recording transcripts for one host within one month. |
 | Zulip | [`zulip`](connectors/zulip.md) | Imported | One channel per source. Subscribe the bot to it. |

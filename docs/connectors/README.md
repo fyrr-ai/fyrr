@@ -159,7 +159,7 @@ supports `fixed`.
 | [monday.com](monday.md) | `monday` | Items on one board | Profiles | Daily |
 | [Shortcut](shortcut.md) (needs v0.3.0) | `shortcut` | Stories and epics of one workspace with comments | Fixed readers only | Simulated |
 | [Trello](trello.md) | `trello` | Open cards on one board | Profiles | Daily |
-| [YouTrack](youtrack.md) | `youtrack` | Unrestricted issues in one project | Profiles | Daily |
+| [YouTrack](youtrack.md) | `youtrack` | Unrestricted issues across projects (needs v0.3.0 for multiple projects) | Profiles | Daily |
 
 ### Chat, mail, calendars and meetings
 

@@ -297,6 +297,11 @@ texts = ["30 seconds before retrying the same page."]
 doc = "docs/connectors/confluence-dc.md"
 texts = ["16 MiB, the connector retries the same offset with half as many pages"]
 
+[[derived]]
+doc = "docs/connectors/youtrack.md"
+text = "At {} ms per request, allow {} seconds for HTTP"
+values = ["100", { expr = "(2 + 50000 / 100 + 1) * 100 / 1000", format = ".1f" }]
+
 [[limit]]
 doc = "docs/connectors/jira.md"
 texts = ["the 16 KiB cursor limit", "`writer.document_max_bytes` or 16 MiB"]
