@@ -92,6 +92,7 @@ from benchlib import (
     Diagnostics,
     Server,
     free_address,
+    free_addresses,
     machine,
     peak_rss_mib,
     percentile,
@@ -355,7 +356,7 @@ class Work:
         self.env = dict(os.environ, VIRTUAL_ENV=str(ROOT / "connectors/.venv"))
         self.env.update(json.loads((self.path / "secrets.json").read_text()))
         self.env.pop("FYRR_OBJECT_STORE_DIAGNOSTICS", None)
-        self.reader_address, self.metrics_address = free_address(), free_address()
+        self.reader_address, self.metrics_address = free_addresses(2)
         self.config = self.path / "fyrr.toml"
         self.children = []
         self.write_config()

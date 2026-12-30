@@ -72,6 +72,7 @@ from benchlib import (
     Diagnostics,
     Server,
     free_address,
+    free_addresses,
     machine,
     peak_rss_mib,
     percentile,
@@ -450,7 +451,7 @@ def main():
     work.chmod(0o700)
     write_key = "fyrr_key_" + secrets.token_hex(32)
     read_key = "fyrr_key_" + secrets.token_hex(32)
-    writer_address, reader_address = free_address(), free_address()
+    writer_address, reader_address = free_addresses(2)
     config = work / "fyrr.toml"
     config.write_text(
         '[namespace]\nname = "bench-1"\n[storage]\n%s'

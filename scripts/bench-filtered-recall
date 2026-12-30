@@ -46,7 +46,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # python3 -I omits it
-from benchlib import Server, free_address, machine
+from benchlib import Server, free_addresses, machine
 
 DIMENSIONS = 128
 CLUSTERS = 200
@@ -124,7 +124,7 @@ def main():
     work.chmod(0o700)
     write_key = "fyrr_key_" + secrets.token_hex(32)
     read_key = "fyrr_key_" + secrets.token_hex(32)
-    writer_address, reader_address = free_address(), free_address()
+    writer_address, reader_address = free_addresses(2)
     config = work / "fyrr.toml"
     # The vector index build uses at most 2 threads: more hard-reset the host.
     config.write_text(
