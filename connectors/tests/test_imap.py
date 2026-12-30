@@ -128,9 +128,13 @@ def _mailbox(context, commands=None):
                 if commands is not None:
                     commands.append(command if not command.startswith(b"LOGIN ") else b"LOGIN")
                 if command in views:
-                    view = views[command]
+                    account = view = views[command]
                     self.wfile.write(tag + b" OK logged in\r\n")
                     continue
+                if command.startswith(b"EXAMINE "):
+                    view = account
+                    if isinstance(account.get(command), dict):
+                        view = account[command]
                 if view.get(command) in (b"[AUTHENTICATIONFAILED]", b"[LIMIT]"):
                     self.wfile.write(tag + b" NO " + view[command] + b" refused\r\n")
                     continue
@@ -494,7 +498,9 @@ def test_unsolicited_flags(mailbox, commands, scope):
     assert commands.count(FETCH_FLAGS) == 2 and not any(b"BODY" in c for c in commands)
 
 
-@pytest.mark.parametrize("refusal", [b"[AUTHENTICATIONFAILED]", b"[LIMIT]", b"missing"])
+@pytest.mark.parametrize(
+    "refusal", [b"[AUTHENTICATIONFAILED]", b"[LIMIT]", b"missing", b"non-ascii", b"disconnect"]
+)
 def test_profile_refusal(mailbox, monkeypatch, refusal):
     settings, views, responses = mailbox
     scope = SCOPE
@@ -512,6 +518,10 @@ def test_profile_refusal(mailbox, monkeypatch, refusal):
     bob = views[b'LOGIN ops "bob"'] = responses.copy()
     if refusal == b"missing":
         bob[listing] = b'* LIST () "/" "Ops Team"\r\n'
+    elif refusal == b"non-ascii":
+        monkeypatch.setenv("FYRR_IMAP_BOB", "heslo-ž")
+    elif refusal == b"disconnect":
+        bob[b'EXAMINE "Ops Team"'] = b"* BYE server closing\r\n"
     else:
         bob[b'EXAMINE "Ops Team"'] = refusal
     [first] = _scan(settings, scope, {}, permissions="sync").content(None)
@@ -528,7 +538,7 @@ def test_profile_refusal(mailbox, monkeypatch, refusal):
 
 
 @pytest.mark.parametrize("limited", [True, False], ids=["budget", "quarantine"])
-def test_refresh(mailbox, monkeypatch, limited):
+def test_refresh(mailbox, monkeypatch, limited, commands):
     settings, _, responses = mailbox
     scope = {"mailboxes": ["Ops Team"]}
     responses[b'LIST "" "*"'] = b'* LIST () "/" "Ops Team"\r\n'
@@ -548,6 +558,7 @@ def test_refresh(mailbox, monkeypatch, limited):
         )
     pending = set(known)
     for attempt, left in enumerate([2, 1, 0] if limited else [1, 0]):
+        commands.clear()
         try:
             for batch in _scan(settings, scope, known, reader="grp:new").content(cursor):
                 cursor = batch.cursor
@@ -565,7 +576,51 @@ def test_refresh(mailbox, monkeypatch, limited):
         except RuntimeError as error:
             assert limited and left and str(error) == "request_limit"
         assert len(pending) == left
+        if not limited and attempt:
+            assert [c for c in commands if b"BODY" in c] == [_fetch(7)]
     assert not list(_scan(settings, scope, known, reader="grp:new").content(cursor))
+
+
+def test_unreadable_during_refresh(mailbox, monkeypatch, commands):
+    settings, _, responses = mailbox
+    scope = {"mailboxes": ["Ops Team", "Reports"]}
+    responses[b'LIST "" "*"'] = b'* LIST () "/" "Ops Team"\r\n* LIST () "/" Reports\r\n'
+    reports = responses.copy()
+    reports[b'EXAMINE "Reports"'] = responses[b'EXAMINE "Ops Team"']
+    responses[b'EXAMINE "Reports"'] = reports
+    [first] = _scan(settings, scope, {}).content(None)
+    known = {row["root_id"]: row["source_revision"] for row in first.changes.to_pylist()}
+    cursor = first.cursor
+    # The writer has no revision for a new, malformed message. The two
+    # complete walks needed to delete an older message cost 12 requests.
+    for uid in range(12, 19):
+        responses[FETCH_FLAGS] += b"* %d FETCH (UID %d FLAGS ())\r\n" % (uid - 7, uid)
+        body = b"\r\n\xff" if uid == 12 else b"\r\nBody"
+        responses[_fetch(uid)] = _literal(b"UID %d FLAGS () " % uid, body, seq=uid - 7)
+    responses[b'EXAMINE "Ops Team"'] = b"* 11 EXISTS\r\n* OK [UIDVALIDITY 13] epoch\r\n"
+    reports[FETCH_FLAGS] = reports[FETCH_FLAGS].replace(
+        b"UID 7 FLAGS ()", b"UID 7 FLAGS (\\Deleted)"
+    )
+    monkeypatch.setattr("fyrr_connectors.imap.connector.MAX_REQUESTS", 12)
+    deleted = []
+    for attempt in range(4):
+        commands.clear()
+        try:
+            for batch in _scan(settings, scope, known, reader="grp:new").content(cursor):
+                cursor = batch.cursor
+                for row in batch.changes.to_pylist():
+                    root = row["root_id"]
+                    if row["op"] == "delete":
+                        del known[root]
+                        deleted.append(root)
+                    elif row["sections"][0]["text"] != "\0":
+                        known[root] = row["source_revision"]
+        except RuntimeError as error:
+            assert str(error) == "request_limit" and attempt < 2
+        if attempt >= 2:
+            assert not any(b"BODY" in c for c in commands)
+    assert len(known) == 9
+    assert len(deleted) == 1 and deleted[0].endswith(":Reports:13:7")
 
 
 def test_folders(mailbox, commands):

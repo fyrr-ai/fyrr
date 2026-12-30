@@ -136,9 +136,13 @@ After the first scan, only new or unknown UIDs need a body download. A change
 of `UIDVALIDITY` makes every UID in that folder new. A full read (`--full`),
 an old or missing cursor or a change to the scope or readers also triggers a
 fresh read. If a reader change takes several runs, fyrr checks the stored
-revisions before skipping messages it has already updated. It retries
-replacements that went into quarantine. Access checks still verify the
-content for each login.
+revisions before skipping messages it has already updated. A replacement
+refused by the writer is retried on the next run. On large refreshes, the
+other messages in its verification block may be read again too.
+
+The cursor remembers up to 16 unreadable messages separately so that a bad
+message cannot restart the refresh. A full read retries them. Access checks
+still verify the content for each login.
 
 Two walks in the same run confirm messages that disappeared or acquired
 `\Deleted` or `\Draft`. Mail that arrives during a run is picked up by the next one.
