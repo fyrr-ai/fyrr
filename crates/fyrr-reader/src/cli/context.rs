@@ -135,10 +135,14 @@ async fn post<T: serde::de::DeserializeOwned>(
     key: &str,
     request: &impl Serialize,
 ) -> Result<T, Error> {
-    let response = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(15));
+    if url.scheme() == "http" {
+        builder = builder.no_proxy();
+    }
+    let response = builder
         .build()
         .map_err(|_| Error::Reader)?
         .post(url)

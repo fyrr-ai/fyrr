@@ -414,6 +414,91 @@ fn context_validates_queries_and_the_trusted_reader_separately() {
     }
 }
 
+async fn check_cli_proxy(
+    path: &str,
+    reply: &'static str,
+    configure: impl Fn(&mut std::process::Command, &str),
+) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = target.local_addr().unwrap();
+    let (received, requests) = std::sync::mpsc::channel();
+    let app = axum::Router::new().route(
+        path,
+        axum::routing::post(move || async move {
+            received.send(()).unwrap();
+            reply
+        }),
+    );
+    tokio::spawn(async move { axum::serve(target, app).await.unwrap() });
+
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let run = |scheme: &str| {
+        let mut command = common::fyrr();
+        command.env_clear();
+        for name in ["http_proxy", "HTTP_PROXY", "ALL_PROXY", "HTTPS_PROXY"] {
+            command.env(name, &proxy_url);
+        }
+        configure(&mut command, &format!("{scheme}://{address}"));
+        tokio::task::spawn_blocking(move || command.output().unwrap())
+    };
+    let output = tokio::select! {
+        biased;
+        Ok(_) = proxy.accept() => panic!("loopback HTTP connected to the proxy"),
+        result = run("http") => result.unwrap(),
+    };
+    assert!(output.status.success(), "{}", text(&output).1);
+    requests.try_recv().expect("target received the POST");
+
+    let mut https = run("https");
+    let (stream, _) = tokio::select! {
+        result = proxy.accept() => result.unwrap(),
+        _ = &mut https => panic!("HTTPS bypassed the proxy"),
+    };
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).await.unwrap();
+    assert_eq!(line, format!("CONNECT {address} HTTP/1.1\r\n"));
+    assert!(!https.await.unwrap().status.success());
+}
+
+#[tokio::test]
+async fn context_proxy_routing() {
+    let sandbox = common::Sandbox::new("context-proxy");
+    let input = sandbox.input("request.json", r#"{"question":"záloha"}"#);
+    check_cli_proxy(
+        "/v1/namespaces/notes/query",
+        include_str!("../../../fixtures/mcp/examples/search-output.json"),
+        |command, url| {
+            command
+                .arg("context")
+                .env("FYRR_READER", url)
+                .env("FYRR_NAMESPACE", "notes")
+                .env("FYRR_API_KEY", format!("fyrr_key_{:064}", 1))
+                .stdin(std::fs::File::open(&input).unwrap());
+        },
+    )
+    .await;
+}
+
+#[cfg(feature = "writer")]
+#[tokio::test]
+async fn writer_note_proxy_routing() {
+    check_cli_proxy(
+        "/mcp",
+        r#"{"jsonrpc":"2.0","id":1,"result":{"isError":false}}"#,
+        |command, url| {
+            let endpoint = format!("{url}/mcp");
+            command
+                .args(["writer", "note", "--url", &endpoint, "1", "--remove"])
+                .env("FYRR_NOTE_KEY", format!("fyrr_key_{:064}", 1));
+        },
+    )
+    .await;
+}
+
 #[cfg(feature = "writer")]
 #[test]
 fn context_reads_only_visible_evidence_within_the_encoded_budget() {
