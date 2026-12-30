@@ -99,6 +99,22 @@ def test_reader(rows):
     ):
         assert rows[key]["status"] == "passed"
     expected = [
+        "ask",
+        "verify_citations",
+        "cursor",
+        "turn",
+        "compaction",
+        "resume",
+        "branch-primer",
+        "brief-save",
+        "brief-history",
+        "concurrency",
+        "impact",
+        "edit_context",
+        "tests_for",
+        "coverage_claim",
+        "caller-lessons",
+        "linked-memory",
         "repos",
         "repo.remove",
         "repo.set_access",
@@ -377,7 +393,7 @@ def test_replay_faults(monkeypatch):
 
     def latest_only(admin, token, job, request):
         result = export(admin, token, job, request)
-        if request["op"] == "export" and len(result.get("history", [])) == 2:
+        if request["op"] == "export" and len(result.get("history", [])) >= 2:
             result["history"].pop(0)
         return result
 
@@ -394,6 +410,63 @@ def test_replay_faults(monkeypatch):
                 return dict(id=key, status="received", version=2, text="withdrawn")
         return result
 
+    cli = matrix.cli
+    resume = matrix.brief.Branch.resume
+    checkpoint = matrix.brief.Branch.checkpoint
+    impact = matrix.impact.impact
+    hints = matrix.code_memory.Memory.recall
+
+    def cached_answer(*args, **body):
+        items = cli(*args, **body)
+        if not items or items[0].get("status") in ("changed", "stale_cursor"):
+            return [dict(status="ok", text="cached")]
+        return items
+
+    def wrong_note(branch, client, principal, version=None):
+        result = resume(branch, client, principal, version)
+        if principal == "ben" and version == 2:
+            return None
+        if result and branch.branch == "alternative":
+            result["goal"]["text"] = "Bound retries"
+        elif result and result["version"] == 1:
+            result["verified_outcomes"] = None
+        return result
+
+    def overwrite(branch, client, version, name, seq, changes, pins):
+        if name == "late":
+            return version + 1
+        if name == "merge":
+            changes = {}
+        return checkpoint(branch, client, version, name, seq, changes, pins)
+
+    def wrong_impact(*args, **kwargs):
+        result = impact(*args, **kwargs)
+        tests = result["post_edit"]["tests"]
+        if "access_limited" in result["gaps"]:
+            result["gaps"].append("bridge.rs:forward")
+        elif tests and "historical_cochange" in tests[0]["reasons"]:
+            tests[0]["coverage"] = "measured_coverage"
+        elif tests:
+            tests.append(dict(target=matrix.impact.CONTROL))
+            result["pre_edit"][1]["evidence_ref"] = result["pre_edit"][2]["evidence_ref"]
+        return result
+
+    def stale_lesson(store, reader, target=None):
+        result = hints(store, reader, target)
+        if reader == "ben" and not result:
+            return hints(store, "ann", target)
+        if target == ("batch.py", "send") and not result:
+            return hints(store, reader)
+        return [
+            replace(hint, actionable=True) if hint.state in ("changed", "ambiguous") else hint
+            for hint in result
+        ]
+
+    monkeypatch.setattr(matrix, "cli", cached_answer)
+    monkeypatch.setattr(matrix.brief.Branch, "resume", wrong_note)
+    monkeypatch.setattr(matrix.brief.Branch, "checkpoint", overwrite)
+    monkeypatch.setattr(matrix.impact, "impact", wrong_impact)
+    monkeypatch.setattr(matrix.code_memory.Memory, "recall", stale_lesson)
     monkeypatch.setattr(matrix.events, "run_check", leave_log)
     monkeypatch.setattr(matrix.memory.Runner, "run", bypass_gate)
     monkeypatch.setattr(matrix.review.Decisions, "promote", accept_proposal)
@@ -412,6 +485,25 @@ def test_replay_faults(monkeypatch):
     # Share the deployments, but require each fault to block release independently.
     clean = {key: {"status": "passed"} for key in report["rows"]}
     for name, metric in (
+        ("ask", "revoked"),
+        ("verify_citations", "changed"),
+        ("cursor", "stale"),
+        ("turn", "confirmed"),
+        ("compaction", "preserved"),
+        ("resume", "restored"),
+        ("branch-primer", "isolated"),
+        ("brief-save", "retained"),
+        ("brief-history", "complete"),
+        ("brief-history", "pinned"),
+        ("concurrency", "stale"),
+        ("impact", "hidden"),
+        ("edit_context", "exact"),
+        ("tests_for", "selected"),
+        ("coverage_claim", "cochange"),
+        ("caller-lessons", "revoked"),
+        ("linked-memory", "moved"),
+        ("linked-memory", "dependency"),
+        ("linked-memory", "replacement"),
         ("repo.remove", "deleted"),
         ("interrupted-check", "started"),
         ("private-learning", "merged"),

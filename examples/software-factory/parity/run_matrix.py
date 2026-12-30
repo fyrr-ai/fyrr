@@ -16,6 +16,7 @@ import tempfile
 import time
 import urllib.request
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import replace
@@ -43,6 +44,8 @@ lookup = import_module("code_symbols.lookup")
 graph = import_module("code_scip.graph")
 excerpts = import_module("code_scip.excerpts")
 refs = import_module("refs.factory_refs")
+impact = import_module("code_impact.replay")
+code_memory = import_module("code_memory")
 context = import_module("task_context")
 memory = import_module("memory_admin")
 recovery = import_module("cross_client_recovery")
@@ -50,6 +53,7 @@ review = import_module("memory_review")
 lessons = import_module("learning.lessons")
 auto = import_module("auto_learning")
 handoff = import_module("handoff")
+brief = import_module("working_brief")
 quality = import_module("recall_quality")
 recall = import_module("error_recall")
 events = import_module("recovery.check_event")
@@ -483,23 +487,24 @@ def references(rows, files, read):
     )
 
 
+def publish(writer, repo, event, data):
+    blobs = {p: lookup.blob_sha(b) for p, b in data.items()}
+    repo.publish(
+        writer,
+        event,
+        str(event) * 40 if data else None,
+        blobs,
+        {p: publication.File(blobs[p], (b.decode(),)) for p, b in data.items()},
+    )
+    return repo.status()[0]
+
+
 def revisions(rows, files, docs, work, writer, ann, ben):
     upstream = publication.Source(work / "upstream")
     fork = publication.Source(work / "fork")
     for repo in (upstream, fork):
         repo.initialize(writer)
         repo.access(writer, 1, ["usr:ann", "usr:ben"], minimum=1)
-
-    def publish(repo, event, data):
-        blobs = {p: lookup.blob_sha(b) for p, b in data.items()}
-        repo.publish(
-            writer,
-            event,
-            str(event) * 40 if data else None,
-            blobs,
-            {p: publication.File(blobs[p], (b.decode(),)) for p, b in data.items()},
-        )
-        return repo.status()[0]
 
     def read(repo, user, version, path):
         try:
@@ -528,8 +533,8 @@ def revisions(rows, files, docs, work, writer, ann, ben):
         else:
             comment = "// π"
         original[p] = docs[p]["text"].replace(sig, comment + "\r\n" + sig).encode()
-    first = publish(upstream, 1, original)
-    other = publish(fork, 1, {"a.rs": b"fn fork() {}"})
+    first = publish(writer, upstream, 1, original)
+    other = publish(writer, fork, 1, {"a.rs": b"fn fork() {}"})
     for path, data in original.items():
         info: dict = {}
         fetched = read(upstream, ben, first, path)
@@ -558,7 +563,7 @@ def revisions(rows, files, docs, work, writer, ann, ben):
         fork=read(fork, ben, other, "a.rs") == [b"fn fork() {}"],
     )
     moved = {"č/" + p: original[p].replace(b"Needle", b"Moved") for p in FRESHNESS}
-    new = publish(upstream, 2, moved)
+    new = publish(writer, upstream, 2, moved)
     for p in FRESHNESS:
         target = "č/" + p
         result = check(
@@ -571,7 +576,7 @@ def revisions(rows, files, docs, work, writer, ann, ben):
             result["status"] = "failed"
         rows[f"fyrr/{p}/freshness"] = result
         files[p]["freshness"] = result["status"]
-    removed = publish(upstream, 3, {})
+    removed = publish(writer, upstream, 3, {})
 
     def gone(path):
         # The adapter rejects a removed generation before it reaches the reader.
@@ -597,7 +602,7 @@ def revisions(rows, files, docs, work, writer, ann, ben):
     )
 
     def verified(source):
-        version = publish(fork, fork.status()[0].event + 1, source)
+        version = publish(writer, fork, fork.status()[0].event + 1, source)
         return {p: read(fork, ben, version, p)[0] for p in source}
 
     references(rows, files, verified)
@@ -612,6 +617,167 @@ def pin(client, root):
 
 REV = "a" * 40
 TEAM = ["usr:ann", "usr:ben"]
+
+
+def cli(reader, url, key, namespace, **body):
+    search = "question" in body
+    output = subprocess.check_output(
+        [str(reader), "context", *([] if search else ["read"])],
+        env=dict(FYRR_READER=url, FYRR_NAMESPACE=namespace, FYRR_API_KEY=key),
+        input=json.dumps(body).encode(),
+        timeout=20,
+    )
+    return json.loads(output)["hits" if search else "items"]
+
+
+def citations(rows, writer, ann, reader, url, key):
+    def ask(**body):
+        return cli(reader, url, key, "task", **body)
+
+    question = "Backups"
+    text = "Backups require one check."
+    doc = dict(id="policy", text=text, readers=TEAM)
+    writer.write("task", dict(upserts=[doc]))
+    (source,) = pin(ann, doc["id"]).references("task")
+    hits = ask(question=question)
+    expected = source.location("task").encode()
+    cited = len(hits) == 1 and hits[0].get("evidence_ref") == expected
+    ref = hits[0]["evidence_ref"] if cited else expected
+    opened = ask(evidence_ref=ref)
+    edited = "Backups require two checks."
+    writer.write("task", dict(upserts=[dict(doc, text=edited)]))
+    changed = ask(evidence_ref=ref)
+    updated = ask(question=question)
+    writer.write("task", dict(patches=[dict(id=doc["id"], readers=["usr:ben"])]))
+    # A strong read observes the published revocation before the default-consistency query.
+    revoked = ask(evidence_ref=ref)
+    task(
+        rows,
+        "ask",
+        cited=cited and hits[0].get("excerpt") == text,
+        updated=len(updated) == 1 and updated[0].get("excerpt") == edited,
+        revoked=ask(question=question) == [],
+    )
+    task(
+        rows,
+        "verify_citations",
+        opened=cited
+        and len(opened) == 1
+        and opened[0].get("status") == "ok"
+        and opened[0].get("text") == text
+        and opened[0].get("record_id") == source.record
+        and opened[0].get("revision") == source.revision,
+        changed=changed == [dict(status="changed")],
+        revoked=revoked == [dict(status="unavailable")],
+    )
+
+    path = "č/návrh.md"
+    lines = "".join(f"Line {i} 🧪\n" for i in range(200))
+    writer.write("task", dict(upserts=[dict(id=path, text=lines, readers=TEAM)]))
+    (first,) = ask(evidence_ref=pin(ann, path).tokens[0])
+    cursor = first.get("next_cursor")
+    (second,) = ask(cursor=cursor) if cursor else [{}]
+    renamed = dict(id="č/plán.md", text="New revision", readers=TEAM)
+    writer.write("task", dict(deletes=[path], upserts=[renamed]))
+    task(
+        rows,
+        "cursor",
+        joined=first.get("status") == second.get("status") == "ok"
+        and first.get("truncated") is True
+        and second.get("truncated") is False
+        and first.get("text", "") + second.get("text", "") == lines,
+        stale=bool(cursor) and ask(cursor=cursor) == [dict(status="stale_cursor")],
+    )
+
+
+def impact_checks(rows, writer, server, reader, url, key):
+    build, _ = impact.fixture()
+    docs = [
+        dict(id=r.root_id, text=r.data.decode(), readers=TEAM, vector=RETRIEVAL["axis"](0))
+        for r in build.records.values()
+    ]
+    writer.write("eval", dict(upserts=docs))
+    records = impact.grants(server, key, build)
+    result = impact.report(build, records)
+    tests = result["post_edit"]["tests"]
+    task(rows, "tests_for", selected=[t["target"] for t in tests] == [impact.MODULE])
+
+    note = records[impact.BRIDGE, impact.NOTES]
+    expected = []
+    text = note.data.decode()
+    for kind, excerpt in (("constraint", impact.CONSTRAINT), ("prior_decision", impact.DECISION)):
+        start = text.index(excerpt)
+        expected.append((kind, excerpt, refs.Location(*note[:5], start).encode()))
+    actual = [(c["kind"], c["excerpt"], c["evidence_ref"]) for c in result["pre_edit"][1:]]
+    tokens = [ref for _, _, ref in actual]
+    opened = cli(reader, url, key, "eval", evidence_refs=tokens) if actual == expected else []
+    task(
+        rows,
+        "edit_context",
+        exact=actual == expected,
+        reopened=[(item.get("status"), item.get("text")) for item in opened]
+        == [("ok", text[refs.Location.decode(ref).start :]) for _, _, ref in expected],
+    )
+    cochange = impact.Link("historical_cochange", impact.TEST)
+    hit = impact.Link("coverage", impact.TEST, impact.REVISION, impact.BUILD)
+
+    def coverage(*links, measured=False):
+        report = impact.report(build, records, cochange, *links)
+        selected = report["post_edit"]["tests"]
+        if len(selected) != 1 or selected[0]["target"] != impact.MODULE:
+            return False
+        test = selected[0]
+        if measured:
+            return (
+                test["coverage"] == "measured_coverage"
+                and test.get("source_revision") == impact.REVISION
+                and test.get("build_id") == impact.BUILD
+                and not report["gaps"]
+            )
+        return (
+            test["coverage"] == "unknown_coverage"
+            and "historical_cochange" in test["reasons"]
+            and "measured_coverage" not in test["reasons"]
+            and "unknown_coverage" in report["gaps"]
+            and ("stale_coverage" in report["gaps"]) == bool(links)
+        )
+
+    task(
+        rows,
+        "coverage_claim",
+        absent=len(tests) == 1 and tests[0]["coverage"] == "unknown_coverage",
+        measured=coverage(hit, measured=True),
+        cochange=coverage(),
+        revision=coverage(hit._replace(source_revision="old")),
+        build=coverage(hit._replace(build_id="other")),
+    )
+    patches = [
+        dict(id=r.root_id, readers=["usr:ben"])
+        for (project, _), r in records.items()
+        if project == impact.BRIDGE
+    ]
+    writer.write("eval", dict(patches=patches))
+    hidden = impact.report(build, impact.grants(server, key, build))
+    output = json.dumps(hidden, ensure_ascii=False)
+    affected = result["post_edit"]["affected"]
+    paths = [[h["file"] for h in row["path"]] for row in affected]
+    task(
+        rows,
+        "impact",
+        dependent=paths
+        == [
+            ["service.rs", "bridge.rs"],
+            ["service.rs", "shop.rs"],
+            ["service.rs", "bridge.rs", "app.rs"],
+        ],
+        limited="access_limited" in hidden["gaps"],
+        hidden=hidden["pre_edit"] == result["pre_edit"][:1]
+        and hidden["post_edit"] == dict(affected=affected[1:2], tests=[])
+        and all(
+            s not in output
+            for s in ("bridge", "forward", impact.NOTES, impact.CONSTRAINT, impact.DECISION)
+        ),
+    )
 
 
 def feedback(rows, work, writer, ann, url, key, notes, root):
@@ -798,6 +964,149 @@ run_check(command, store=Path({str(store)!r}), principal="ann",
         and event.get("last_verified_stage") == "check_exited",
         identity=all(event.get(k) == v for k, v in dict(job, event_seq=2).items()),
     )
+    return event
+
+
+def briefs(rows, store, plan, policy, readers, event):
+    job = plan.job
+    ann, ben = readers["ann"], readers["ben"]
+    (ref,) = plan.check()["evidence_refs"]
+    (source,) = plan.sources
+    until = int(time.time()) + 300
+    pins = {ref: (source.record, source.revision, until)}
+    branch = brief.Branch(
+        store,
+        job.tenant,
+        job.task,
+        plan.run,
+        job.branch,
+        job.author,
+        plan.attempt,
+        until,
+        {ref: source},
+    )
+    other = replace(branch, branch="alternative", attempt=3)
+    assignments = [
+        dict(id=b.assignment(user), text="assigned", readers=["usr:" + user])
+        for b in (branch, other)
+        for user in readers
+    ]
+    policy.client.write(job.tenant, dict(upserts=assignments))
+    delivery = handoff.Handoff(policy, None, lambda *_: False, lambda _: None)
+    fallback = branch.pickup(plan, delivery, readers, "ann", current_patch=None) or {}
+
+    def entry(text, **extra):
+        return dict(text=text, state="reported", evidence_refs=[ref], **extra)
+
+    goal = entry("Bound retries")
+    alternate = entry("Stream batches")
+    version = branch.checkpoint(ann, 0, "start", 1, dict(goal=goal), pins)
+    other.checkpoint(ann, 0, "start", 1, dict(goal=alternate), pins)
+    first = branch.resume(ann, "ann")
+    task(
+        rows,
+        "turn",
+        saved=version == 1 and first.get("goal") == goal,
+        confirmed=first.get("verified_outcomes") == event and event.get("status") == "failed",
+    )
+    task(
+        rows,
+        "branch-primer",
+        isolated=other.resume(ann, "ann")
+        == dict(
+            goal=alternate, version=1, verified_outcomes=None, uncommitted_patch_retained=False
+        ),
+    )
+    # Reconstruct the runner from its assignment alone after dropping the worker context.
+    branch = replace(branch)
+    resumed = branch.resume(ann, "ann") or {}
+    task(
+        rows, "compaction", preserved=resumed == first and resumed.get("verified_outcomes") == event
+    )
+    pickup = branch.pickup(plan, delivery, readers, "ann", current_patch=None) or {}
+    task(
+        rows,
+        "resume",
+        missing=fallback.get("status") == "failed"
+        and "brief" not in fallback
+        and fallback.get("next_action") == "restore_patch_then_rerun",
+        restored=pickup.get("brief", {}).get("goal", {}).get("text") == goal["text"]
+        and pickup.get("status") == "failed"
+        and pickup.get("last_verified_stage") == "check_exited",
+    )
+
+    # Branch keeps only its head. The existing authorized ledger keeps approved versions.
+    admin = memory.Admin(
+        policy, (job.tenant, job.repo), {u: u for u in readers}.get, lambda _: False, {}
+    )
+
+    def archive(snapshot):
+        v = snapshot["version"]
+        request = (
+            dict(op="remember", evidence_refs=[ref])
+            if v == 1
+            else dict(op="correct", version=v - 1)
+        )
+        admin.run(
+            "ann", job, dict(request, id="brief", text=json.dumps(snapshot), reason="checkpoint")
+        )
+
+    archive(first)
+    attempts = {"double": "Eight timed out", "skip": "Zero lost work"}
+
+    def save(name):
+        dead = entry(name, counterexample=attempts[name])
+        try:
+            return branch.checkpoint(ann, 1, name, 2, dict(dead_ends=dead), pins)
+        except ValueError as error:
+            if str(error) != "stale_version":
+                raise
+            return None
+
+    with ThreadPoolExecutor(2) as pool:
+        results = dict(zip(attempts, pool.map(save, attempts), strict=True))
+    second = branch.resume(ann, "ann")
+    archive(second)
+    branch.handoff(ann, 2, "ben", until)
+    pinned = branch.resume(ben, "ben", 2)
+    # Retry the losing edit against the reloaded head, retaining both counterexamples.
+    dead = second["dead_ends"]
+    loser = next(name for name in attempts if name != dead["text"])
+    merged = entry(
+        dead["text"] + "/" + loser, counterexample=dead["counterexample"] + "/" + attempts[loser]
+    )
+    third = branch.checkpoint(ann, 2, "merge", 3, dict(dead_ends=merged), pins)
+    final = branch.resume(ann, "ann")
+    archive(final)
+    try:
+        branch.checkpoint(ann, 2, "late", 4, dict(goal=alternate), pins)
+        stale = False
+    except ValueError as error:
+        stale = str(error) == "stale_version"
+    task(
+        rows,
+        "concurrency",
+        conflict=list(results.values()).count(None) == 1 and results[dead["text"]] == 2,
+        stale=stale and branch.resume(ann, "ann") == final,
+    )
+    task(
+        rows,
+        "brief-save",
+        version=third == 3,
+        retained=final.get("dead_ends") == merged
+        and set(merged["counterexample"].split("/")) == set(attempts.values()),
+    )
+    chain = admin.run("ben", job, dict(op="export", id="brief")).get("history", [])
+    history = [(r["version"], json.loads(r["text"])) for r in chain]
+    task(
+        rows,
+        "brief-history",
+        complete=history == [(1, first), (2, second), (3, final)],
+        pinned=pinned == second
+        and (2, pinned) in history
+        and branch.resume(ben, "ben", 2) is None
+        and branch.resume(ben, "ben", 3) is None,
+    )
 
 
 def recover(rows, work, state, job, ann, ben):
@@ -817,7 +1126,8 @@ def recover(rows, work, state, job, ann, ben):
     policy = replace(state, current=lambda j: j == active, can_read=granted)
     store = work / "checks"
     approved = plan.approve(policy)
-    check_events(rows, store, plan)
+    event = check_events(rows, store, plan)
+    briefs(rows, store, plan, policy, readers, event)
 
     def resume(attempt):
         return attempt.resume(store, policy, readers, "ben", current_patch=None)
@@ -862,6 +1172,79 @@ def recover(rows, work, state, job, ann, ben):
     )
 
 
+def linked_lessons(rows, work, writer, ann, ben, book, rule):
+    book = replace(book, readers={**book.readers, book.owner_id: writer})
+    source = publication.Source(work / "lessons")
+    source.initialize(writer)
+    source.access(writer, 1, [book.owner_id, *TEAM], minimum=1)
+    links = code_memory.Memory(source, book)
+    original, moved = "batch.py", "č/send.py"
+    signature = "def send():"
+    prefix = b"from limits import limit\n"
+    body = prefix + (signature + " return limit()").encode()
+    digest = hashlib.sha256(b"limits.limit").hexdigest()
+
+    def update(event, path, limit, identity="send"):
+        data = {path: body, "limits.py": f"def limit(): return {limit}".encode()}
+        version = publish(writer, source, event, data)
+        symbol = code_memory.Definition(
+            identity, path, "send", signature, len(prefix), len(body), digest
+        )
+        links.update("main", data, code_memory.Build(version.revision, (symbol,)))
+        return version.revision
+
+    first = update(1, original, 4)
+    scope = review.Scope("main", first, [original, "limits.py"], ["send"], [])
+    lesson = replace(rule, scope=scope)
+    book.promote("limit", lesson, scope, audience=list(book.readers), approved=True)
+    links.bind("retry", "limit", lesson)
+    expected = review.Advice(lesson, [lesson.reason])
+
+    def current(path, state):
+        result = links.lookup("ann", (path, "send"))
+        if not result or len(result[1]) != 1:
+            return False
+        page, (hint,) = result
+        return (
+            page["documents"][0]["records"][0]["text"].encode() == body
+            and hint.state == state
+            and hint.actionable
+            and hint.advice == expected
+            and hint.observed.target == (path, "send")
+        )
+
+    visible = links.recall("ben") == links.recall("ann") != []
+    source.access(writer, 2, [book.owner_id, "usr:ann"], minimum=1)
+    task(
+        rows,
+        "caller-lessons",
+        current=current(original, "current"),
+        revoked=visible
+        and links.recall("ben") == []
+        and links.lookup("ben", (original, "send")) is None,
+    )
+    update(2, moved, 4)
+    relocated = current(moved, "moved") and links.recall("ann", (original, "send")) == []
+
+    def stale(path, state, revision):
+        hints = links.recall("ann")
+        result = links.lookup("ann", (path, "send"))
+        return (
+            len(hints) == 1
+            and result is not None
+            and result[1] == (hints if state == "changed" else [])
+            and hints[0].state == state
+            and not hints[0].actionable
+            and hints[0].advice is None
+            and hints[0].observed_revision == revision
+        )
+
+    changed = stale(moved, "changed", update(3, moved, 8))
+    # Identical text at a new path without verified continuity cannot inherit the advice.
+    replaced = stale("other.py", "ambiguous", update(4, "other.py", 4, "replacement"))
+    task(rows, "linked-memory", moved=relocated, dependency=changed, replacement=replaced)
+
+
 def review_findings(rows, work, writer, ann, ben):
     topic = "batch-size"
     sources = {"guide": "Keep size at four", "counter": "Four timed out. Use two"}
@@ -893,6 +1276,7 @@ def review_findings(rows, work, writer, ann, ben):
         )
 
     rule = claim("guide")
+    linked_lessons(rows, work, writer, ann, ben, book, rule)
     submission = (topic, "ann", "save", rule, ["ann", "ben"], 90, 200)
     first = journal.submit(*submission)
     replayed = journal.submit(*submission)
@@ -1425,7 +1809,7 @@ def lifecycle(rows, work, writer, ann, ben):
         hidden=all(closed(k) and state._fetch(k) is None for k in ("note", "delete")),
     )
     handoffs(rows, admin, extended)
-    recover(rows, work, state, replace(extended, assignment="restart"), ann, ben)
+    recover(rows, work, state, replace(extended, tenant="task", assignment="restart"), ann, ben)
 
 
 def combined(rows, work, writer, ann, ben, url, key):
@@ -1709,6 +2093,8 @@ def replay(binary, reader, work, rows, files, docs, queries):
             )
             revisions(rows, files, docs, work, writer, ann, ben)
             combined(rows, work, writer, ann, ben, url, keys["ann"])
+            citations(rows, writer, ann, reader, url, keys["ann"])
+            impact_checks(rows, writer, server, reader, url, keys["ann"])
             workers = {"ann": ann, "ben": ben}
             extraction(rows, writer, workers)
             candidates(rows, work, writer, workers)

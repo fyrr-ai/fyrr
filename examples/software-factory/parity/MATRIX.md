@@ -7,8 +7,8 @@ measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable | Exit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Offline | 545 | 0 | 2,546 | 357 | 2 |
-| With held-out files | 551 | 0 | 2,540 | 357 | 2 |
+| Offline | 561 | 0 | 2,530 | 357 | 2 |
+| With held-out files | 567 | 0 | 2,524 | 357 | 2 |
 
 ## Reproduce from the repository root
 
@@ -42,8 +42,8 @@ for coverage, and `readers` for timings and storage operations.
 
 ## Frozen inputs and integrations
 
-- [fyrr CI binaries](https://github.com/fyrr-ai/fyrr/actions/runs/52568707534),
-  full and reader-only 0.2.1, extractor `ts-7`, Python 3.13.15, ripgrep 16.0.0.
+- [fyrr CI binaries](https://github.com/fyrr-ai/fyrr/actions/runs/52748432229)
+  for `61f106d93`, full and reader-only 0.2.1, extractor `ts-7`, Python 3.13.15, ripgrep 16.0.0.
   Each main deployment uses a full writer with background
   maintenance disabled, two synthetic readers and a trusted administrator.
   Both builds recorded zero reader HTTP 429s and zero reader object-store
@@ -134,6 +134,25 @@ three windows have no structural labels. Null means unmeasured.
   revocation, correction and withdrawal. A [private finding](../task_memory/README.md)
   remains readable by Ann alone even when Ben joins the assignment.
   On `main` after a simulated merge, neither Ann nor Ben can read it.
+- Each active reader executable runs [`fyrr context`](../../../docs/cli.md#fyrr-context)
+  against its own HTTP service. `ask` checks the exact excerpt and reference.
+  For `verify_citations`, `context read` returns the original passage, then
+  `changed` after an edit and `unavailable` after revocation. Once the strong
+  read sees the revocation, the same question must return no hits. For
+  `cursor`, join both pages of `č/návrh.md` exactly and reject the saved
+  cursor after renaming the document to `č/plán.md`.
+- [Impact](../code_impact/README.md) follows `service` through `bridge` to
+  `app`. Revoking the bridge leaves only the direct `shop` path and reports
+  `access_limited`. `edit_context` reopens the exact constraint and prior
+  decision through the CLI. `tests_for` selects the app suite alone.
+  For `coverage_claim`, only a synthetic execution hit matching both revision
+  and build counts. Co-change alone and either stale pin leave coverage unknown.
+  Diagram, test gate, test home and rename planning remain untested.
+- [Code memory](../code_memory/README.md) binds a reviewed limit to `send`.
+  `caller-lessons` checks the advice and denies lookup and startup recall
+  after access is revoked. `linked-memory` follows a verified move only at
+  the new path. Changing the dependency or replacing the function without
+  verified continuity withholds the advice. Spec links and drafts remain untested.
 - A [decision](../decisions/README.md) needs explicit approval. Reject a
   proposal and rank the approved guide above a newer finished task with
   the same context. Removing the task leaves the decision available.
@@ -166,6 +185,16 @@ three windows have no structural labels. Null means unmeasured.
   [Recovery](../cross_client_recovery/README.md) gives Ben the confirmed
   failure and citation without an authored note, flags the missing dirty
   patch and refuses both an unapproved attempt and a stale assignment.
+- The [working brief](../working_brief/README.md) checks `turn`, `branch-primer`,
+  `compaction` and `resume` against two branch goals and the confirmed failure.
+  Reconstruct the runner from its assignment. Without a checkpoint, pickup
+  still gives the failed check and recovery action. For `concurrency` and
+  `brief-save`, race two writes, reconcile both dead ends after the conflict
+  and reject a late edit. For `brief-history`, the runner records all three
+  approved checkpoints in the [authorized history](../memory_admin/README.md).
+  The recipient can identify the exact handed-off second version there.
+  Branch itself keeps only the head and cancels delivery on the next save.
+  Workstream listing, switching, forking, closing and reopening remain untested.
 - [Review](../memory_review/README.md) counts a repeated submission once.
   Scoped recall returns the approved claim with its exact passage, withholds
   pending advice and drops the finding after source access is revoked.
