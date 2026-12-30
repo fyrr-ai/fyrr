@@ -820,3 +820,82 @@ def test_jira_incomplete_project_list_hands_over_nothing(jira, jira_index, failu
     for kind, cursor in cursors.items():
         with pytest.raises((ApiError, ValueError), match=error):
             next(jira_index.run(kind, cursor))
+
+
+@pytest.mark.parametrize("kind", ["content", "permissions", "members", "reconcile"])
+@pytest.mark.parametrize("change", ["excluded", "named", "typo", "reused"])
+def test_jira_unproven_key_yields_nothing(jira, jira_index, change, kind):
+    jira.project(1, key="ENG")
+    jira.project(2, key="HR")
+    jira.issue(101)
+    jira.issue(202, project=2)
+    if change in ("excluded", "reused"):
+        jira_index.scope = {"project_keys": ["*"], "exclude": ["HR"]}
+    else:
+        jira_index.scope = {"project_keys": ["ENG", "HR"]}
+    if kind in ("permissions", "members"):
+        jira_index.mode = "sync"
+    jira_index.sync()
+    cursor = jira_index.cursor if kind == "content" else list(jira_index.run(kind))[-1].cursor
+    if change == "typo":
+        jira_index.scope = {"project_keys": ["EGN"]}
+    elif change == "named":
+        jira.project(1, key="ENGX")
+    else:
+        jira.project(2, key="PEOPLE")
+        jira.edit(202, summary="Salary review")
+        if change == "reused":
+            jira.project(3, key="HR")
+    jira.requests.clear()
+    with pytest.raises(ValueError, match="jira_project_key_unknown"):
+        next(jira_index.run(kind, cursor))
+    assert not any(path == "/search/jql" for _, path, _ in jira.requests)
+
+
+@pytest.mark.parametrize("change", ["excluded", "service", "missing_type"])
+def test_jira_empty_wildcard_selection_keeps_published_issues(jira, jira_index, change):
+    jira_index.scope = {"project_keys": ["*"]}
+    jira.issue(101)
+    jira_index.sync()
+    if change == "excluded":
+        jira_index.scope["exclude"] = ["P1"]
+    else:
+        jira.project(1, projectTypeKey="service_desk")
+        if change == "missing_type":
+            jira.project_search = lambda params: jira.page([{"id": "1", "key": "P1"}], params)
+    for kind in ("content", "reconcile"):
+        with pytest.raises(ValueError, match="jira_project_list_empty"):
+            next(jira_index.run(kind, jira_index.cursor if kind == "content" else None))
+
+
+@pytest.mark.parametrize("kind", ["content", "permissions", "members", "reconcile"])
+def test_jira_remembers_a_lost_exclusion_when_it_returns_renamed(jira, jira_index, kind):
+    jira_index.mode = "sync"
+    jira_index.scope = {"project_keys": ["*"], "exclude": ["HR"]}
+    jira.project(2, key="HR")
+    jira.issue(101)
+    cursor = list(jira_index.run(kind))[-1].cursor
+    del jira.projects[2]
+    cursor = list(jira_index.run(kind, cursor))[-1].cursor
+    jira.project(2, key="PEOPLE")
+    jira.issue(202, project=2)
+    with pytest.raises(ValueError, match="jira_project_key_unknown"):
+        next(jira_index.run(kind, cursor))
+
+
+def test_jira_a_project_missing_from_one_catalog_keeps_its_readers(jira, jira_index):
+    jira_index.mode = "sync"
+    jira_index.scope = {"project_keys": ["ENG", "OPS"]}
+    jira.project(1, key="ENG")
+    jira.project(2, key="OPS")
+    jira.issue(202, project=2)
+    jira_index.sync()
+    cursor = list(jira_index.run("permissions"))[-1].cursor
+    # The first snapshot and its boundary check agree, but Browse has returned.
+    project = jira.projects.pop(2)
+    jira.after(lambda m, p, a, b: p == "/project/search", lambda: None)
+    jira.after(
+        lambda m, p, a, b: p == "/project/search", lambda: jira.projects.update({2: project})
+    )
+    with pytest.raises(ValueError, match="jira_project_changed_during_read"):
+        next(jira_index.run("permissions", cursor))

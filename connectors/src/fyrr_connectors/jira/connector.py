@@ -88,7 +88,7 @@ class Jira(Connector[Settings, Scope]):
     lock: threading.Lock
     pool: ThreadPoolExecutor
 
-    def _open(self, cursor=None, content=False, *, defer_projects=False):
+    def _open(self, cursor=None, content=False, *, listing=False):
         self.settings, self.scope = self.context.settings, self.context.scope
         self.read_files = self.scope.include_attachments
         if self.read_files:
@@ -108,13 +108,21 @@ class Jira(Connector[Settings, Scope]):
                 )
             ).encode()
         ).hexdigest()
+        if listing:
+            # Earlier listing cursors carry only an ID, part and optional skip counts.
+            parts = cursor.split(":", 2) if cursor and self.scope.project_keys else []
+            cursor = (
+                parts[2]
+                if len(parts) == 3 and not parts[2].startswith('{"skipped_projects"')
+                else None
+            )
         self.state = Cursor.decode(cursor, key)
         self.client = Client(self.settings)
         self.identity = Identity.read(self.client, self.settings)
         self.known: dict[str, str] = {}
         #: Each project as the run read it, archived ones too, with its lead; read once.
         self.read_projects = ConfirmedFacts(error="jira_project_changed_during_read")
-        self.projects = {}
+        self.projects: dict[int, Project] = {}
         self.gone = set()
         self.skipped: dict[int, str] = {}
         self.schemes: dict[int, tuple] = {}
@@ -138,13 +146,14 @@ class Jira(Connector[Settings, Scope]):
                 self.client,
                 self.scope,
                 self.context.permissions,
-                known=bool(self.state.full or (not content and self.known)),
+                self.state,
+                self.ids.values(),
             )
             self.state.projects = {
                 p: reason for p, reason in self.state.projects.items() if p in self.project_ids
             }
         self.in_scope = set(self.project_ids)
-        if defer_projects:
+        if listing and self.context.permissions == "sync":
             return
         # A project lost later must not stop the others. Until a content sync has read
         # everything once, one that Jira does not show can also be a wrong ID, unless a
@@ -162,6 +171,12 @@ class Jira(Connector[Settings, Scope]):
         if not content or self.context.permissions == "fixed":
             for identity in self.project_ids:
                 self._project(identity, known=identity in bound)
+            if (
+                self.scope.project_keys == ("*",)
+                and self.context.permissions == "fixed"
+                and not self.projects
+            ):
+                raise ValueError("jira_project_list_empty")
 
     def _root(self, identity):
         return f"jira:{self.identity.cloud}:issue:{identity}"
@@ -455,7 +470,7 @@ class Jira(Connector[Settings, Scope]):
     def content(self, cursor):
         self._open(cursor, content=True)
         state = self.state
-        durable = cursor or Cursor(state.scope).encode()
+        durable = cursor or Cursor(state.scope, pins=state.pins).encode()
         upper = self.client.now
         # An unfinished pass goes on behind the last issue it handed over.
         began, reached = (state.start, state.position) if state.position else (upper, 0)
@@ -605,7 +620,7 @@ class Jira(Connector[Settings, Scope]):
     @_pooled
     def listing(self, cursor):
         synced = self.context.permissions == "sync"
-        self._open(defer_projects=synced)
+        self._open(cursor, listing=True)
         previous = None
         # What the pass before read for each issue, by the search hint it read it for.
         before: dict[int, tuple[tuple, tuple]] = {}
@@ -682,11 +697,14 @@ class Jira(Connector[Settings, Scope]):
         self.in_scope.update(self.projects)
         self.in_scope.update(self.skipped)
         skipped = self._skipped()
+        suffix = ":" + json.dumps({"skipped_projects": skipped}) if skipped else ""
+        if self.state.pins:
+            suffix = ":" + Cursor(self.state.scope, pins=self.state.pins).encode(skipped)
         yield from self.listing_batches(
             cursor,
             sorted(roots),
             lambda: self.context.next_revisions is not None,
-            suffix=":" + json.dumps({"skipped_projects": skipped}) if skipped else "",
+            suffix=suffix,
         )
 
     def _unlisted(self, identity):
@@ -1038,7 +1056,7 @@ class Jira(Connector[Settings, Scope]):
                     files.append(replace(parent, root_id=root, permission_revision=proof))
                 else:
                     files.append(replace(self._revoked(identity), root_id=root))
-        safe, end = cursor or Cursor(self.state.scope).encode(), self.end
+        safe, end = cursor or Cursor(self.state.scope, pins=self.state.pins).encode(), self.end
 
         def part(entries, number, last):
             return PermissionBatch(

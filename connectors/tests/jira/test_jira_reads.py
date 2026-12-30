@@ -8,6 +8,7 @@ import os
 import re
 import threading
 from collections import Counter
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -15,7 +16,7 @@ import pytest
 
 from fyrr_connectors.arrow import rows_to_json
 from fyrr_connectors.jira.client import ApiError
-from fyrr_connectors.jira.feeds import Cursor
+from fyrr_connectors.jira.feeds import Cursor, IssueBinding
 
 GOLDEN = Path(__file__).parent / "golden/readers.json"
 
@@ -540,7 +541,15 @@ def test_jira_project_key_uses_the_numeric_issue_path(jira, jira_index):
     assert counts.pop("/project/search") == 2
     assert counts == requests
     assert counts["/issue/N"] == counts["/issue/N/comment"] == 6
-    assert rows_to_json(keyed[0].changes) == rows_to_json(numeric[0].changes)
+    for row, original in zip(
+        rows_to_json(keyed[0].changes), rows_to_json(numeric[0].changes), strict=True
+    ):
+        # The named revision also proves the key to a first listing.
+        binding = IssueBinding.from_revision(row["source_revision"])
+        assert binding.project_key == "ENG"
+        digest = row["source_revision"].split(":")[0]
+        row["source_revision"] = replace(binding, project_key=None).revision(digest)
+        assert row == original
     # A configured change resets the cursor even when the IDs stay the same.
     jira.clock += 901
     jira.project(2, key="HR")

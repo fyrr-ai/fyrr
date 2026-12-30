@@ -168,6 +168,9 @@ def document(identity, project, issue, comments, context, targets=(), dynamic=Fa
         tuple(sorted({tuple(item[1:]) for item in targets})),
         groups,
         visibility_signature(comments) if context.permissions == "sync" else None,
+        project.key
+        if context.scope.project_keys and context.scope.project_keys != ("*",)
+        else None,
     )
     canonical = [
         FORMAT,

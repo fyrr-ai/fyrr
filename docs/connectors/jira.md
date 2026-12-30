@@ -89,9 +89,15 @@ With `sync`, these projects are [skipped and counted](#permissions).
 
 Each run [lists the projects](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-projects/#api-rest-api-3-project-search-get)
 with the existing token. If the list fails, ends early or is empty, the run
-stops before deleting anything or changing rights. The next content run
-finds recent issues in a newly visible project. Older issues wait for the next
-full read, up to 12 hours. To read them sooner, use `writer sync --kind content --full`.
+stops before deleting anything or changing rights. The same applies if
+`["*"]` selects no projects after exclusions or if a named or excluded project
+changes its key. Update the key in the source before retrying.
+
+The next content run finds recent issues in a newly visible project. Older
+issues wait for the next full read, up to 12 hours. To make them visible
+sooner, run `fyrr writer sync jira-eng --kind content --full` and commit.
+With `sync`, then run `fyrr writer sync jira-eng --kind permissions --full`
+and commit again so readers get access.
 
 Leave `include_attachments` off for a whole account. It reads every issue on
 every content and permissions run.
@@ -308,8 +314,8 @@ A sync [names the error](README.md#when-a-connector-fails) after `provider_failu
 | Error | What it means and what to do |
 | --- | --- |
 | `jira_tenant_identity_mismatch` | `site_url` and `cloud_id` do not belong together |
-| `jira_project_key_unknown` | Check the spelling of each project key and the account's Browse Projects permission |
-| `jira_project_list_empty` | Jira returned no live projects. Check the service account's access |
+| `jira_project_key_unknown` | Check for renamed or mistyped keys in `project_keys` and `exclude` and verify Browse Projects |
+| `jira_project_list_empty` | Check the account's access and whether exclusions or service desk filtering left any live projects |
 | `jira_sync_company_managed_only` | Jira returned an unknown project type. Check the projects in scope |
 | `jira_project_changed_during_read`, `jira_policy_catalog_changed` | Somebody changed the project or its rights during the run. The next run reads them again |
 | `jira_listing_membership_unproven` | An issue changed while the listing checked it. Nothing was deleted, and the next listing tries again |

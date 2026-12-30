@@ -5,7 +5,7 @@ import hashlib
 import json
 import zlib
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 
 from .._http import MAX_ENTRIES
@@ -14,7 +14,7 @@ from ..validate import MAX_CURSOR_BYTES, MAX_REVISION_BYTES
 REASONS = ("", "team_managed", "service", "public_browse")
 
 
-def _cursor_map(entries, *, moves):
+def _cursor_map(entries, *, numeric):
     if isinstance(entries, str):
         stream = zlib.decompressobj()
         # Two numeric IDs and JSON punctuation per entry.
@@ -27,7 +27,7 @@ def _cursor_map(entries, *, moves):
     for key, value in entries.items():
         if not key.isascii() or not key.isdecimal() or len(key) > 18 or key.startswith("0"):
             raise ValueError
-        if moves:
+        if numeric:
             if type(value) is not int or not 0 < value < 10**18:
                 raise ValueError
         elif value not in REASONS:
@@ -72,6 +72,8 @@ class Cursor:
     holder_types: str = ""
     #: The last issue the unfinished pass handed over; 0, and not written, when there is none.
     position: int = 0
+    #: One-based position in project_keys or exclude to stable project ID.
+    pins: dict[int, int] = field(default_factory=dict)
     #: Projects seen in scope since the full read. An empty reason means supported.
     projects: dict[int, str] = field(default_factory=dict)
     counts: dict[str, int] = field(default_factory=dict)
@@ -83,7 +85,8 @@ class Cursor:
         body = {
             key: value
             for key, value in self.__dict__.items()
-            if value or key not in ("position", "projects", "counts", "moves", "refresh_moves")
+            if value
+            or key not in ("position", "pins", "projects", "counts", "moves", "refresh_moves")
         }
         if skipped:
             body["skipped_projects"] = skipped
@@ -93,7 +96,7 @@ class Cursor:
 
         # Compress the maps independently so counts remain readable to the writer.
         value = dump(body)
-        for key in ("projects", "moves"):
+        for key in ("projects", "moves", "pins"):
             if key in body and len(value) > MAX_CURSOR_BYTES:
                 body[key] = base64.b64encode(zlib.compress(dump(body[key]).encode())).decode()
                 value = dump(body)
@@ -118,8 +121,9 @@ class Cursor:
             body = json.loads(value)
             if isinstance(body, dict):
                 body.setdefault("position", 0)
-                body["projects"] = _cursor_map(body.get("projects", {}), moves=False)
-                body["moves"] = _cursor_map(body.get("moves", {}), moves=True)
+                body["projects"] = _cursor_map(body.get("projects", {}), numeric=False)
+                for name in ("moves", "pins"):
+                    body[name] = _cursor_map(body.get(name, {}), numeric=True)
                 counts = body.setdefault("counts", {})
                 if (
                     type(body.setdefault("refresh_moves", False)) is not bool
@@ -177,6 +181,7 @@ class IssueBinding:
     targets: tuple = field(default_factory=tuple)
     groups: tuple = field(default_factory=tuple)
     visibility: str | None = None
+    project_key: str | None = None
 
     def suffix(self):
         descriptor: list[object] = [
@@ -186,8 +191,10 @@ class IssueBinding:
             self.targets,
             self.groups,
         ]
-        if self.visibility is not None:
+        if self.visibility is not None or self.project_key is not None:
             descriptor.append(self.visibility)
+        if self.project_key is not None:
+            descriptor.append(self.project_key)
         raw = json.dumps(
             descriptor,
             separators=(",", ":"),
@@ -197,6 +204,9 @@ class IssueBinding:
     def revision(self, digest):
         value = digest + ":" + self.suffix()
         if len(value.encode()) > MAX_REVISION_BYTES:
+            # A key is extra evidence for another feed. Never displace a comment audience.
+            if self.project_key is not None:
+                return replace(self, project_key=None).revision(digest)
             raise BindingRevisionLimit("jira_binding_revision_limit")
         return value
 
@@ -211,8 +221,11 @@ class IssueBinding:
             decoded = json.loads(body)
             p, level, d, t = decoded[:4]
             groups = decoded[4] if len(decoded) >= 5 else []
-            visibility = decoded[5] if len(decoded) == 6 else None
-            if len(decoded) not in (4, 5, 6):
+            visibility = decoded[5] if len(decoded) >= 6 else None
+            key = decoded[6] if len(decoded) == 7 else None
+            if key is not None and (not isinstance(key, str) or not key or len(key) > 256):
+                raise ValueError
+            if len(decoded) not in (4, 5, 6, 7):
                 raise ValueError
             if (
                 type(p) is not int
@@ -232,6 +245,6 @@ class IssueBinding:
                 or any(c not in "0123456789abcdef" for c in visibility)
             ):
                 raise ValueError
-            return cls(p, level, d, tuple(tuple(v) for v in t), tuple(groups), visibility)
+            return cls(p, level, d, tuple(tuple(v) for v in t), tuple(groups), visibility, key)
         except (ValueError, TypeError, IndexError, zlib.error):
             return None

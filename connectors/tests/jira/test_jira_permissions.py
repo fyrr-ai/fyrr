@@ -153,12 +153,13 @@ def test_jira_membership_exception_never_reads_static_unsecured_issue(jira, jira
 
 
 @pytest.mark.parametrize(
-    "scope", [{"projects": [1, 2]}, {"project_keys": ["*"]}, {"project_keys": ["P1", "P2"]}]
+    "scope", [{"projects": [1, 2]}, {"project_keys": ["*"]}, {"project_keys": ["OPS", "ENG"]}]
 )
 @pytest.mark.parametrize("change", ["removed", "archived", "team_managed", "public_browse"])
 def test_jira_project_is_emptied_without_failing_other_project(jira, jira_index, scope, change):
     jira_index.mode = "sync"
-    jira.project(2)
+    jira.project(1, key="OPS")
+    jira.project(2, key="ENG")
     jira.browse(1, {"type": "reporter"})
     jira.issue(101)
     jira.issue(202, project=2)
