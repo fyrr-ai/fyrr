@@ -2,7 +2,7 @@
 
 > **In short**
 >
-> - **Reads** the pages you list on one public MediaWiki site, such as one language of Wikipedia.
+> - **Reads** selected pages or whole namespaces (needs v0.3.0) on one public MediaWiki site.
 > - **Never follows** links or categories, and leaves out old versions and files.
 > - **Needs** no credential, only a contact e-mail address.
 > - **Rights with `sync`** come from [public pages](#synchronized-access).
@@ -10,7 +10,7 @@
 ## Setup
 
 1. Check that the wiki runs MediaWiki 1.35 or newer and lets anonymous visitors use its API.
-2. On each page, open **Page information** and copy the **Page ID**.
+2. Choose the namespaces to read, or open **Page information** on each page and copy its **Page ID**.
 3. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
@@ -35,7 +35,21 @@ page_ids = [15580374]
 - **`api_endpoint`** is the HTTPS address of the site, without a trailing slash.
 - **`script_path`** is the path of `api.php`, by default `/w`. For
   `https://wiki.example.org/api.php` set it to `""`.
-- **`page_ids`** holds 1 to 256 pages.
+
+Choose exactly one scope. Neither has a default.
+
+- **`page_ids`** holds 1 to 256 page IDs.
+- **`namespaces`** (needs v0.3.0) takes one or more distinct, non-negative namespace
+  IDs. To read all articles on a small wiki, replace the scope above with
+
+  ```toml
+  [sources.scope]
+  namespaces = [0]
+  ```
+
+  Use `[0, 1]` to include article talk pages too. Every run lists the pages in each
+  namespace with [`list=allpages`](https://www.mediawiki.org/wiki/API:Allpages),
+  skipping redirects. New pages appear on the next run.
 
 ## Documents
 
@@ -48,15 +62,23 @@ stays when the page is renamed.
 | `source_type` | `mediawiki-page` |
 | `updated_at` | When the current version was saved |
 
-A page that the wiki reports as missing is removed.
+Both scopes use the same document ID. A page is removed only after two complete
+walks miss it. An incomplete listing deletes nothing.
 
 ## Limits
+
+fyrr lists all selected namespaces before fetching any page text. If they contain
+more than 100,000 non-redirect pages in total, the run fails with `document_limit`
+before sending or deleting any document. The separate limit of 10,000 requests
+per walk can stop a smaller scan, since each request for text reads at most three
+pages. [Split the source](README.md#what-every-connector-does) by namespace or
+select specific pages with `page_ids`.
 
 A hidden, unsupported or unreadable page goes into quarantine (needs v0.3.0). The
 next run retries it even if it has not changed. A failed request for one page does
 not count as confirmation that the page is missing.
 
-The connector requests up to three pages at a time. The scan fails if every page
+The scan fails if every page
 goes into quarantine. This includes pages whose text exceeds
 `writer.document_max_bytes` or that cannot fit in `writer.commit.group_max_bytes`
 after encoding and allowing space for each chunk and its vectors.
