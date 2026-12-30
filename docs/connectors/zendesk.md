@@ -117,18 +117,27 @@ A commit publishes the result. A quiet run between scheduled checks makes one ex
 request and no comment requests.
 
 We have not confirmed whether Zendesk always exports a ticket when a reply is redacted
-or made private. After the initial export, every 15 minutes the next content sync also
-checks up to 1,000 indexed tickets in ID order, continuing after the last ID checked.
-For 100,000 tickets this takes **25 hours** if a sync catches up and completes every
-15 minutes. A full group adds up to 10 ticket lookups and 1,000 comment requests with
-one page each, plus a second lookup for missing IDs. Slower or failed runs extend that
-window. Until the check and commit, readers may still see the previous text.
+or made private. After the initial export, the connector rechecks up to 1,000 indexed
+tickets at most once every 15 minutes, continuing after the last ID checked. A full
+group adds up to 10 ticket lookups and, with one page per ticket, 1,000 comment
+requests. Missing IDs need a second lookup.
+
+At 400 requests per minute, each group takes about 2.5 minutes. The scheduler waits
+another 15 minutes by default (`intervals.content`) after each run finishes. For
+100,000 tickets, 100 runs at about 17.5 minutes each take **about 29 hours**.
+Slower or failed runs extend that window. Until the check and commit, readers may
+still see the previous text.
 
 ## Documents
 
 With `tickets = ["*"]`, one ticket is one `zendesk:ticket:<id>` document. Its first
 section is the subject, followed by one section per nonempty public reply. A ticket
-with no public comments is left out. The table shows articles and `ticket_ids`.
+with no public comments is left out. If the subject or a public reply contains a NUL
+character, or the ticket exceeds the writer's size limits, the next commit removes
+the whole ticket so that old replies do not stay searchable. The ticket can return
+when the export includes it again and it fits the limits.
+
+The table shows articles and `ticket_ids`.
 
 | | Article | Ticket | Public reply |
 | --- | --- | --- | --- |

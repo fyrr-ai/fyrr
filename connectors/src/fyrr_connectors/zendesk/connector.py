@@ -358,18 +358,22 @@ class Zendesk(DelegatedSnapshot[Settings, Scope]):
             return None
         limit = self.context.limits.document_max_bytes
         change = doc.upsert(self.context.readers, limit)
+        # Document.upsert already replaces lone surrogates in the subject.
+        subject = change.sections[0].text
+        if subject == "\0":
+            return None
         digest = hashlib.sha256(change.source_revision.encode())
         sections = list(change.sections)
-        if change.sections[0].text == "\0":
-            raise ValueError("response_limit")
-        size = len(change.sections[0].text.encode())
+        size = len(subject.encode())
         public = False
         for cid, body in _comments(api, ticket["id"]):
             public = True
             if body.strip():
-                size += len(body.encode())
+                encoded = body.encode("utf-8", "replace")
+                size += len(encoded)
                 if size > limit or "\0" in body:
-                    raise ValueError("response_limit")
+                    return None
+                body = encoded.decode()
                 digest.update(json.dumps([cid, body]).encode())
                 sections.append(
                     Section(text=body, location=Location(kind="message", label=str(cid)))
@@ -408,20 +412,22 @@ class Zendesk(DelegatedSnapshot[Settings, Scope]):
                 root = f"zendesk:ticket:{identity}"
                 previous.discard(root)
                 change = self._thread(api, ticket, prefix)
-                if change is None:
-                    if known.pop(root, None) is not None or not ctx.next_revisions:
-                        yield Delete(root_id=root)
-                elif known.get(root) != change.source_revision:
-                    known[root] = change.source_revision
-                    if len(known) - len(previous) > MAX_ENTRIES:
-                        raise ValueError("document_limit")
-                    yield change
+                if change is not None:
+                    if known.get(root) == change.source_revision:
+                        continue
+                    row = batcher.encode(change)
+                    if not batcher.oversized(row) and self._fits_preparation(row, known):
+                        known[root] = change.source_revision
+                        if len(known) - len(previous) > MAX_ENTRIES:
+                            raise ValueError("document_limit")
+                        yield row
+                        continue
+                # Quarantine would keep newly private replies visible to fixed readers.
+                if known.pop(root, None) is not None or not ctx.next_revisions:
+                    yield batcher.encode(Delete(root_id=root))
 
         def send(rows):
-            for change in rows:
-                row = batcher.encode(change)
-                if batcher.oversized(row) or not self._fits_preparation(row):
-                    raise ValueError("response_limit")
+            for row in rows:
                 if batcher.full or not batcher.fits(row):
                     yield ContentBatch(changes=batcher.take()[1], cursor=durable)
                 batcher.add(row)
@@ -446,7 +452,7 @@ class Zendesk(DelegatedSnapshot[Settings, Scope]):
                 if end and not due:
                     # Drop documents from an earlier scope or the per-reply layout
                     # only after the new export has reached the end, even across runs.
-                    yield from send(Delete(root_id=k) for k in sorted(previous))
+                    yield from send(batcher.encode(Delete(root_id=k)) for k in sorted(previous))
                     due = int(time()) + _REFRESH_SECONDS
                 if batcher or checkpoint() != durable:
                     durable = checkpoint()
