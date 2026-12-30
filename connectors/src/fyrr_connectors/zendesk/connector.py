@@ -104,11 +104,15 @@ def _published(article) -> bool:
     return not draft and segment is None and not segments
 
 
-def _document(article, origin: str, locale: str, section: int, seen: set[int]) -> Document | None:
+def _document(
+    article, origin: str, locale: str, expected_section: int | None, seen: set[int]
+) -> Document | None:
+    section = article.get("section_id")
     if (
         article.get("locale") != locale
-        or type(article.get("section_id")) is not int
-        or article["section_id"] != section
+        or type(section) is not int
+        or not 0 < section < 1 << 63
+        or (expected_section is not None and section != expected_section)
     ):
         raise ValueError("zendesk_scope_mismatch")
     # A restricted duplicate must invalidate an earlier public copy.
@@ -129,7 +133,8 @@ def _document(article, origin: str, locale: str, section: int, seen: set[int]) -
     if (
         not isinstance(title, str)
         or not title.strip()
-        or not isinstance(body, str)
+        or "body" not in article
+        or not isinstance(body, str | None)
         or updated.tzinfo is None
     ):
         raise ValueError("zendesk_article_invalid")
@@ -138,7 +143,7 @@ def _document(article, origin: str, locale: str, section: int, seen: set[int]) -
         "zendesk-article",
         f"{origin}/hc/{locale}/articles/{identity}",
         title,
-        text(body),
+        text(body or ""),
         project=str(section),
         updated_at=updated,
     )
@@ -244,14 +249,19 @@ class Zendesk(DelegatedSnapshot[Settings, Scope]):
             with client(settings.api_endpoint, {"Authorization": f"Bearer {bearer}"}) as api:
                 yield from _tickets(api, scope.ticket_ids)
             return
-        assert scope.section_ids is not None and scope.locale is not None
+        sections = (None,) if scope.sections is not None else scope.section_ids
+        assert sections is not None and scope.locale is not None
         seen: set[int] = set()
+        base = f"/api/v2/help_center/{scope.locale}"
         with client(settings.api_endpoint, {}) as api:
-            for section in scope.section_ids:
-                path = f"/api/v2/help_center/{scope.locale}/sections/{section}/articles.json"
-                # A deleted section takes its articles with it. The others go on.
-                if (first := _section(api, path)) is None:
-                    continue
+            for section in sections:
+                if section is None:
+                    path, first = f"{base}/articles", None
+                else:
+                    path = f"{base}/sections/{section}/articles.json"
+                    # Only a specific section can disappear without failing the scan.
+                    if (first := _section(api, path)) is None:
+                        continue
                 for article in _items(api, path, "articles", first):
                     if doc := _document(article, api.origin, scope.locale, section, seen):
                         yield doc

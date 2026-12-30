@@ -2,8 +2,8 @@
 
 > **In short**
 >
-> - **Reads** either the public articles of the Help Center sections you select, or the public
->   replies of the support tickets you select.
+> - **Reads** public Help Center articles in one language, from all or selected sections,
+>   or the public replies of selected support tickets.
 > - **Leaves out** drafts, articles limited to certain users, internal notes, private tickets
 >   and attachments.
 > - **Needs** nothing for articles, and an agent's OAuth token for tickets.
@@ -18,8 +18,7 @@ Articles and tickets have different readers, so each needs a source of its own.
 
 1. Check that anonymous visitors can open the Help Center.
 2. Open a section and look at its address. In `/hc/en-us/sections/123456-Getting-started`, the
-   language is `en-us` and the section's ID is `123456`. List subsections too: they are not
-   read by themselves.
+   language is `en-us` and the section's ID is `123456`.
 3. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
@@ -34,11 +33,17 @@ api_endpoint = "https://example.zendesk.com"
 
 [sources.scope]
 locale = "en-us"
-section_ids = [123456, 789012]
+sections = ["*"]
 ```
 
-`section_ids` holds 1 to 64 sections. **A wrong section ID gives no error**, because Zendesk
-answers in the same way for a section that was deleted. Check that the articles arrive.
+`sections = ["*"]` (needs v0.3.0) reads every public article in the chosen `locale`.
+The next content sync picks up articles in new sections and subsections. A scan reads up
+to 100 articles per request, so 5,000 articles take about 50 requests. If an article is
+missing, a second scan confirms the deletion. A failed or incomplete scan deletes nothing.
+
+To select 1 to 64 sections, replace `sections = ["*"]` with `section_ids = [123456, 789012]`.
+List each subsection you want to include. **A wrong section ID gives no error**, because
+Zendesk answers in the same way for a section that was deleted. Check that the articles arrive.
 
 ### Support tickets
 
@@ -63,7 +68,8 @@ access_token = { env = "FYRR_ZENDESK_ACCESS_TOKEN" }
 ticket_ids = [42, 43]
 ```
 
-`ticket_ids` holds 1 to 64 tickets.
+`ticket_ids` holds 1 to 64 tickets. The daily check reads public Help Center articles.
+Ticket reads have only been tested with simulated responses.
 
 **A public reply can contain a customer's data.** In Zendesk, *public* means that the
 customer sees it, not that everybody may. With `fixed`, everybody in `readers` finds the
