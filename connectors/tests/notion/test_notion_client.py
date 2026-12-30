@@ -10,7 +10,7 @@ from requests.adapters import BaseAdapter
 
 from fyrr_connectors._http import RetryPolicy
 from fyrr_connectors.notion import client
-from fyrr_connectors.notion.client import ApiError, Client
+from fyrr_connectors.notion.client import OLDEST_FIRST, ApiError, Client
 
 ROOT = f"pages/{ident('root')}"
 
@@ -180,6 +180,34 @@ def test_a_list_cursor_that_does_not_advance_is_an_error(monkeypatch: pytest.Mon
     _scripted(monkeypatch, json.dumps({"results": "none"}).encode())
     with pytest.raises(ValueError, match="notion_response_invalid"):
         list(_client().pages("search", {}))
+
+
+def test_incomplete_blocks_and_invalid_search_status_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+    _scripted(
+        monkeypatch, b'{"results":[],"has_more":false,"request_status":{"type":"incomplete"}}'
+    )
+    with pytest.raises(ValueError, match="notion_paging_invalid"):
+        list(_client().pages(f"blocks/{ident('root')}/children"))
+    _scripted(monkeypatch, b'{"results":[],"has_more":false,"request_status":{"type":"unknown"}}')
+    with pytest.raises(ValueError, match="notion_response_invalid"):
+        list(_client().pages("search", {}))
+
+
+def test_partial_wiki_row_keeps_the_last_known_creation_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(client, "MIN_INTERVAL_SECONDS", 0.0)
+    stamp = "2026-01-01T00:00:00.000Z"
+    rows = [
+        {"object": "page", "id": ident("first"), "created_time": stamp},
+        {"object": "data_source", "id": ident("inner")},
+    ]
+    capped = {"results": rows, "has_more": False, "request_status": {"type": "incomplete"}}
+    adapter = _scripted(
+        monkeypatch, json.dumps(capped).encode(), b'{"results":[],"has_more":false}'
+    )
+    list(_client().pages(f"data_sources/{ident('wiki')}/query", OLDEST_FIRST))
+    assert adapter.sent[1]["filter"]["created_time"] == {"on_or_after": stamp}
 
 
 def test_an_answer_that_is_not_json_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:

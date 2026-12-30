@@ -64,11 +64,14 @@ def test_a_sync_runs_over_http_with_the_connectors_own_session(
     assert remote.sync() == {}
 
 
-def test_query_windows_keep_every_row_at_the_cutoff(server: FakeServer, remote: Index) -> None:
+@pytest.mark.parametrize("capped_search", [False, True])
+def test_query_windows_keep_every_row_at_the_cutoff(
+    server: FakeServer, remote: Index, capped_search: bool
+) -> None:
     world = server.world
     world.database("tasks", "root")
     rows = [world.row(f"task-{i}", "tasks") for i in range(9)]
-    world.hidden.update(world.pages)  # Search cannot supply a missing row.
+    world.hidden.update(world.pages)
     for i in (3, 6):
         world.pages[rows[i + 1]]["created"] = world.pages[rows[i]]["created"]
 
@@ -83,14 +86,19 @@ def test_query_windows_keep_every_row_at_the_cutoff(server: FakeServer, remote: 
         *(query | {"start_cursor": str(i)} for i in (2, 4, 6, 8)),
     ]
     world.requests.clear()
+    if capped_search:
+        # Search sees only four hints, in opposite orders for content and reconcile.
+        world.hidden.clear()
     world.query_limit = 4
     remote.limits["max_rows"] = 1
     remote.sync()
     assert [change["root_id"] for batch in remote.batches for change in batch.values()] == rows
     assert remote.revisions == reference.revisions
     assert world.count("/query$") == 6
+    assert world.count("/search$") == (3 if capped_search else 2)
     world.requests.clear()
     assert remote.listing() == ["root", *(f"task-{i}" for i in range(9))]
+    assert world.count("/search$") == (2 if capped_search else 1)
     assert world.count("/pages/") == 2  # Only the root needed a lookup by ID.
 
 

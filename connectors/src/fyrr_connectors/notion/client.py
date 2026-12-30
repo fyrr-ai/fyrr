@@ -170,8 +170,8 @@ class Client:
     def pages(
         self, path: str, query: dict[str, Any] | None = None
     ) -> Iterator[list[dict[str, Any]]]:
-        """Every page of a list call, or an error: never a short list. With a
-        `query` the call is a POST (search, data-source query)."""
+        """Read blocks and database rows to the end or fail. Search only supplies
+        hints, so a capped search can still return the pages it found."""
         cursor: str | None = None
         seen: set[str] = set()
         can_resume = query == OLDEST_FIRST
@@ -197,12 +197,16 @@ class Client:
             if not isinstance(body.get("has_more"), bool):
                 raise ValueError("notion_response_invalid")
             # Any page can signal the 10,000-result cap, even before the last cursor.
-            if _incomplete(body):
+            if _incomplete(body) and path != "search":
                 if not can_resume:
                     raise ValueError("notion_paging_invalid")
                 incomplete = True
-            if can_resume and results:
-                last_created = results[-1].get("created_time")
+            if can_resume:
+                # A partial data source in a wiki may omit its creation time.
+                for row in reversed(results):
+                    if "created_time" in row or row.get("object") != "data_source":
+                        last_created = row.get("created_time")
+                        break
             yield results
             if not body["has_more"]:
                 if not incomplete:
