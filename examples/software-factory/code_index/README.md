@@ -51,6 +51,7 @@ For `.yaml` and `.yml`, each document publishes top-level keys. A `jobs`
 mapping publishes only its job IDs. A manifest with `apiVersion`, `kind`
 and a `metadata` mapping publishes only the `name` entry as a resource.
 Labels stay text. Block and flow mappings work without expanding aliases.
+A conservative depth check sends deeply nested YAML to text with `parse_limit`.
 Markdown (`.md`) publishes ATX and setext headings outside code fences.
 These names are flat. Long names over the 256-byte capture limit stay text.
 
@@ -59,7 +60,9 @@ publish SQL `CREATE TABLE` definitions and `table_reference` spans inside
 the host file. A reference covers just the relation name, including any
 schema. It does not resolve a target. Only a literal first argument with
 plain quotes qualifies. Escapes, concatenation, interpolation and queries
-the SQL grammar rejects stay text. Host definitions remain available.
+the SQL grammar rejects stay text. Embedded SQL uses only the time and
+metadata space left after host definitions. A file can be `parsed` with
+some or all SQL references omitted.
 
 The [matrix](../parity/MATRIX.md) verifies 54 syntax paths with both readers.
 It reports 507 passes offline and 513 with held-out files, zero failures

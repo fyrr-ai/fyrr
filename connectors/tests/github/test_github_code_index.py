@@ -149,6 +149,61 @@ def test_yaml_and_markdown(github, index):
     assert not expected
 
 
+def test_deep_yaml_keeps_sibling(github, index):
+    index.scope["repositories"][0].update(code=True, code_paths=["*"])
+    files = {
+        "sequence.yml": b"- " * 254 + b"x\n",
+        "explicit.yaml": b"? " * 254 + b"x\n",
+        "keys.yml": b"".join(b" " * i + b"x:\n" for i in range(254)),
+        "list.yml": b"[" * 254 + b"x" + b"]" * 254,
+        "map.yml": b"{x: " * 254 + b"x" + b"}" * 254,
+        "ok.py": b"def ok(): pass",
+    }
+    github.branch(1, files)
+    for doc in index.sync().values():
+        meta = doc["metadata"]["connector_map"]
+        assert "".join(s["text"] for s in doc["sections"]).encode() == files.pop(meta["path"])
+        if meta["language"] == "python":
+            assert meta["extraction_status"] == "parsed"
+            assert meta["sections"][0]["code_symbol"]["qualified_name"] == "ok"
+        else:
+            assert (meta["extraction_status"], meta["reason"]) == ("text_fallback", "parse_limit")
+    assert not files
+
+
+@pytest.mark.parametrize(
+    ("path", "source", "expected"),
+    [
+        (
+            "many.py",
+            "".join(f'def f{i}(): db.execute("SELECT * FROM users")\n' for i in range(40)),
+            [f"f{i}" for i in range(40)],
+        ),
+        ("calls.py", "def run():\n" + '    c.execute("ls -la")\n' * 512, ["run"]),
+        ("calls.sh", "run() { :; }\n" + "psql -c 'SELECT 1'\n" * 600, ["run"]),
+        (
+            "bulk.py",
+            'def run(): db.execute("'
+            + "INSERT INTO users VALUES (1);" * 600
+            + '")\ndef after(): pass',
+            ["run", "after"],
+        ),
+    ],
+    ids=["map", "non-sql", "shell", "statements"],
+)
+def test_embedded_sql_keeps_host(github, index, path, source, expected):
+    index.scope["repositories"][0].update(code=True, code_paths=["*"])
+    github.branch(1, {path: source})
+    [doc] = index.sync().values()
+    meta = doc["metadata"]["connector_map"]
+    assert meta["extraction_status"] == "parsed"
+    assert "".join(section["text"] for section in doc["sections"]) == source
+    symbols = [s["code_symbol"] for s in meta["sections"] if "code_symbol" in s]
+    assert [s["qualified_name"] for s in symbols if s["kind"] == "function"] == expected
+    if path == "many.py":
+        assert 0 < sum(s["kind"] == "table_reference" for s in symbols) < len(expected)
+
+
 def test_embedded_sql(github, index):
     index.scope["repositories"][0].update(code=True, code_paths=["*"])
     files = {
@@ -158,6 +213,7 @@ def test_embedded_sql(github, index):
             '    db.execute("SELECT * FROM ghost" + suffix)\r\n'
             '    db.execute(f"SELECT * FROM ghost")\r\n'
             '    db.execute(f"SELECT * FROM ghost WHERE x = {x}")\r\n'
+            "    db.execute(\"SELECT * FROM ghost WHERE x = 'a\\tb'\")\r\n"
             '    db.execute("SELECT * FROM ghost\\n")\r\n'
             '    db.execute("SELECT * FROM ")\r\n'
             '    print("SELECT * FROM ghost")\r\n'
@@ -167,6 +223,7 @@ def test_embedded_sql(github, index):
         "a.sh": (
             'read() {\r\n  psql -c \'SELECT /* 茶 */ *\r\nFROM "a.b"."t.x"\'\r\n'
             '  psql -c "SELECT * FROM ghost"\\\n"tail"\n'
+            '  psql -c "SELECT * FROM t_$x"\r\n'
             '  psql -c "SELECT * FROM ghost $x"\r\n'
             '  psql -c "SELECT * FROM ghost $(id)"\r\n'
             "  psql -c 'SELECT * FROM ghost'\"$x\"\r\n"
