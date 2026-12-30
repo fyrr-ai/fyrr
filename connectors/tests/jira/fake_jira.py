@@ -105,6 +105,9 @@ class FakeJira:
     def browse(self, project, holder):
         self.schemes[project] = [{"permission": "BROWSE_PROJECTS", "holder": holder}]
 
+    def set_access(self, account, projects, issues):
+        self.access[account] = (set(projects), set(issues))
+
     def issue(self, identity, project=1, **fields):
         self.clock += 1
         self.issues[identity] = {
@@ -398,6 +401,8 @@ class FakeJira:
             assert auth is None and method == "GET"
         elif path != "/_edge/tenant_info" and auth != "Bearer " + self.token:
             return 401, {}, {}
+        if path == "/permissions/check":
+            assert method == "POST"
         fault = next((v for v in self.faults if v[0] == path and v[2]), None)
         if fault:
             fault[2] -= 1

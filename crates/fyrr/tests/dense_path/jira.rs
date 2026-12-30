@@ -46,6 +46,38 @@ fn synced(worker: &Path, args: &[&str]) -> Value {
     super::synthetic::synced(&sync(worker, args))
 }
 
+async fn link_readers(worker: &Path) -> (fyrr_core::directory::DirectorySnapshot, PathBuf) {
+    let config = fyrr_core::config::load(worker).unwrap().config;
+    let mut directory = super::directory::snapshot(&config, "jira-test-directory");
+    for (subject, id) in [("fixture-subject", "U001"), ("other-subject", "U002")] {
+        let user = super::directory::user(&config, subject);
+        directory.links.push(fyrr_core::directory::AccountLink {
+            source: "jira".into(),
+            user: principal_hash(
+                &config,
+                "key",
+                &format!("atlassian.net:11111111-1111-4111-8111-111111111111:{id}"),
+            ),
+            principal: user.key.clone(),
+        });
+        directory.users.push(user);
+    }
+    super::directory::publish_held(worker, &directory)
+        .await
+        .unwrap();
+    let other = worker.with_file_name("other.toml");
+    std::fs::write(
+        &other,
+        std::fs::read_to_string(worker).unwrap().replace_exactly(
+            "fixture-subject",
+            "other-subject",
+            1,
+        ),
+    )
+    .unwrap();
+    (directory, other)
+}
+
 /// The published texts of the issue `id`.
 async fn texts(worker: &Path, id: u32) -> Vec<String> {
     let batch = source_rows(worker, "jira").await;
@@ -267,24 +299,7 @@ async fn jira_sync_silent_content_restricted_sections_and_revoke_on_storage() {
         fixture.embedding.vector("fixture document 1"),
     );
     fake.call("comment",json!({"issue":101,"identity":987654321,"body":format!("{first}violetdecision"),"visibility":{"type":"group","identifier":"g2"}}));
-    let config = fyrr_core::config::load(&worker).unwrap().config;
-    let mut directory = super::directory::snapshot(&config, "jira-test-directory");
-    for (subject, id) in [("fixture-subject", "U001"), ("other-subject", "U002")] {
-        let user = super::directory::user(&config, subject);
-        directory.links.push(fyrr_core::directory::AccountLink {
-            source: "jira".into(),
-            user: principal_hash(
-                &config,
-                "key",
-                &format!("atlassian.net:11111111-1111-4111-8111-111111111111:{id}"),
-            ),
-            principal: user.key.clone(),
-        });
-        directory.users.push(user);
-    }
-    super::directory::publish_held(&worker, &directory)
-        .await
-        .unwrap();
+    let (mut directory, other) = link_readers(&worker).await;
     synced(
         &worker,
         &[
@@ -299,16 +314,6 @@ async fn jira_sync_silent_content_restricted_sections_and_revoke_on_storage() {
     publish(&commit);
     let root = "jira:11111111-1111-4111-8111-111111111111:issue:101";
     let mut reader = super::mcp::Mcp::open(&worker);
-    let other = worker.with_file_name("other.toml");
-    std::fs::write(
-        &other,
-        std::fs::read_to_string(&worker).unwrap().replace_exactly(
-            "fixture-subject",
-            "other-subject",
-            1,
-        ),
-    )
-    .unwrap();
     let mut second = super::mcp::Mcp::open(&other);
     for (client, authored, assigned) in [(&mut reader, 101, 102), (&mut second, 102, 101)] {
         let visible = super::mcp::body(
@@ -519,29 +524,58 @@ async fn jira_sync_archived_issue_is_deleted_and_returns_hidden_until_its_rights
 
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
-async fn jira_sync_skips_unsupported_projects_and_revokes_their_readers_on_storage() {
+async fn jira_sync_mixed_projects_restricts_issues_and_revokes_access_on_storage() {
     let fake = Fake::start("jira/fake_jira.py");
-    let (worker, commit, _root) = fixture(&fake, SYNC);
+    let (worker, commit, fixture) = fixture(&fake, SYNC);
     for path in [&worker, &commit] {
         let config = std::fs::read_to_string(path).unwrap();
         std::fs::write(
             path,
-            config.replace_exactly("projects=[1]", "projects=[1,2,3]", 1),
+            config.replace_exactly("projects=[1]", "projects=[1,2,3,4,5,6]", 1),
         )
         .unwrap();
     }
+    fake.call("user", json!({"identity":"U002"}));
+    let (_, other) = link_readers(&worker).await;
+    // Company-managed P1 shares the source with open, limited and private team projects.
     fake.call("project", json!({"identity":2,"simplified":true}));
-    fake.call("project", json!({"identity":3}));
-    fake.call("browse", json!({"project":3,"holder":{"type":"anyone"}}));
-    for project in 1..=3 {
-        fake.call("issue", json!({"identity":100+project,"project":project,"summary":"fixture document 0","description":null,"status":null,"issuetype":{"id":"1"},"reporter":null}));
+    fake.call(
+        "project",
+        json!({"identity":3,"style":"next-gen","projectTypeKey":"business"}),
+    );
+    fake.call("project", json!({"identity":4,"simplified":true}));
+    fake.call(
+        "project",
+        json!({"identity":5,"projectTypeKey":"service_desk"}),
+    );
+    fake.call("project", json!({"identity":6}));
+    fake.call("browse", json!({"project":6,"holder":{"type":"anyone"}}));
+    let summary = "fixture document 0";
+    for (project, id) in [
+        (1, 101),
+        (2, 102),
+        (2, 202),
+        (3, 103),
+        (4, 104),
+        (5, 105),
+        (6, 106),
+    ] {
+        fake.call("issue", json!({"identity":id,"project":project,"summary":summary,"description":null,"status":null,"issuetype":{"id":"1"},"reporter":null}));
+        fixture.embedding.insert_both(
+            &format!("P{project}-{id} {summary}"),
+            fixture.embedding.vector(summary),
+        );
     }
-    super::directory::link_account(
-        &worker,
-        "jira",
-        "atlassian.net:11111111-1111-4111-8111-111111111111:U001",
-    )
-    .await;
+    // Both can browse P2, but only U001 can open its restricted issue 202.
+    fake.call(
+        "set_access",
+        json!({"account":"U001","projects":[2,3,4],"issues":[102,103,104,202]}),
+    );
+    // An issue grant for 104 without its private project must not grant access.
+    fake.call(
+        "set_access",
+        json!({"account":"U002","projects":[2,3],"issues":[102,103,104]}),
+    );
     let report = synced(
         &worker,
         &[
@@ -555,50 +589,78 @@ async fn jira_sync_skips_unsupported_projects_and_revokes_their_readers_on_stora
             "reconcile",
         ],
     );
-    let mut skipped =
-        json!({"team_managed":1,"service":0,"public_browse":1,"configuration_error":false});
+    let skipped =
+        json!({"team_managed":0,"service":1,"public_browse":1,"configuration_error":false});
     for kind in ["content", "permissions", "members", "reconcile"] {
         assert_eq!(
             super::synthetic::kind_stats(&report, kind)["skipped_projects"],
-            skipped
+            skipped,
+            "{kind}"
         );
     }
     publish(&commit);
-    assert_eq!(source_roots(&worker, "jira").await.len(), 1);
-    let readable = || {
-        let mut reader = super::mcp::Mcp::open(&worker);
-        let result = reader.call("fetch", json!({"source_id":"jira","root_id":"jira:11111111-1111-4111-8111-111111111111:issue:101"}));
-        !super::mcp::body(result)["documents"]
-            .as_array()
-            .unwrap()
-            .is_empty()
+    let root = |id| format!("jira:11111111-1111-4111-8111-111111111111:issue:{id}");
+    let published = [101, 102, 103, 104, 202].map(root);
+    assert_eq!(source_roots(&worker, "jira").await, published);
+    // Read the new publication after each commit. A session pinned before a
+    // row permission change can refuse all requests until its version check.
+    let visible = |config: &Path| {
+        let mut reader = Mcp::open(config);
+        published
+            .iter()
+            .filter(|id| {
+                let result = body(reader.call("fetch", json!({"source_id":"jira","root_id":id})));
+                !result["documents"].as_array().unwrap().is_empty()
+            })
+            .cloned()
+            .collect::<Vec<_>>()
     };
-    assert!(readable());
+    assert_eq!(visible(&worker), published);
+    assert_eq!(visible(&other), [102, 103].map(root));
     let permissions = &["--kind", "permissions"];
     fake.call(
         "fail",
-        json!({"path":"/project/3/permissionscheme","status":429,"headers":{"Retry-After":"301"}}),
+        json!({"path":"/project/6/permissionscheme","status":429,"headers":{"Retry-After":"301"}}),
     );
     assert!(!sync(&worker, permissions).status.success());
     publish(&commit);
-    assert!(readable());
+    assert_eq!(visible(&worker), published);
 
+    // Remove U001 from P4 and issue 202. A failed check must publish neither change.
     fake.call(
-        "project",
-        json!({"identity":1,"projectTypeKey":"service_desk"}),
+        "set_access",
+        json!({"account":"U001","projects":[2,3],"issues":[102,103]}),
     );
+    fake.call("fail", json!({"path":"/permissions/check","status":503}));
+    assert!(!sync(&worker, permissions).status.success());
+    publish(&commit);
+    assert_eq!(visible(&worker), published);
+    assert_eq!(visible(&other), [102, 103].map(root));
+
+    synced(&worker, &["--kind", "permissions", "--kind", "members"]);
+    publish(&commit);
+    assert_eq!(visible(&worker), [101, 102, 103].map(root));
+    assert_eq!(visible(&other), [102, 103].map(root));
+
+    for project in 1..=4 {
+        fake.call(
+            "project",
+            json!({"identity":project,"projectTypeKey":"service_desk"}),
+        );
+    }
     let output = sync(&worker, permissions);
     let report = super::synthetic::synced(&output);
-    skipped["service"] = json!(1);
-    skipped["configuration_error"] = json!(true);
+    let skipped =
+        json!({"team_managed":0,"service":5,"public_browse":1,"configuration_error":true});
     assert_eq!(
         super::synthetic::kind_stats(&report, "permissions")["skipped_projects"],
         skipped
     );
     assert!(String::from_utf8_lossy(&output.stderr).contains("no supported Jira project"));
     publish(&commit);
-    assert!(!readable());
-    assert_eq!(source_roots(&worker, "jira").await.len(), 1);
+    assert!(visible(&worker).is_empty());
+    assert!(visible(&other).is_empty());
+    assert_eq!(source_roots(&worker, "jira").await, published);
     let status = super::hosts::command(&worker, &["writer", "status", "--sources"]);
     let read = status["source_reads"]
         .as_array()
