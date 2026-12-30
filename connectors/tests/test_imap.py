@@ -22,6 +22,7 @@ from mail_parts import bodies, check_repair, wire_headers
 from fyrr_connectors import runtime, testkit
 from fyrr_connectors.config import ConfigError
 from fyrr_connectors.imap.config import Scope
+from fyrr_connectors.validate import MAX_CURSOR_BYTES, check_cursor
 
 
 @pytest.fixture(scope="module")
@@ -71,6 +72,9 @@ def _fetch(uid):
     return b"UID FETCH %d (UID FLAGS INTERNALDATE BODY.PEEK[]<0.16777217>)" % uid
 
 
+FETCH_FLAGS = b"UID FETCH 1:* (UID FLAGS)"
+
+
 def _mailbox(context, commands=None):
     message = EmailMessage(policy=policy.SMTP)
     message["Subject"] = "Přehled"
@@ -88,6 +92,10 @@ def _mailbox(context, commands=None):
         b"CAPABILITY": b"* CAPABILITY IMAP4rev1\r\n",
         b'EXAMINE "Ops Team"': b"* 4 EXISTS\r\n* OK [UIDVALIDITY 13] epoch\r\n",
         b"UID SEARCH ALL": b"* SEARCH 7 9 10 11\r\n",
+        FETCH_FLAGS: (
+            b"* 1 FETCH (UID 7 FLAGS ())\r\n* 2 FETCH (FLAGS (\\Seen) UID 9)\r\n"
+            b"* 3 FETCH (UID 10 FLAGS (\\Draft))\r\n* 4 FETCH (UID 11 FLAGS (\\Deleted))\r\n"
+        ),
         _fetch(7): _literal(b"UID 7 FLAGS () ", message.as_bytes()),
         _fetch(9): _literal(b"", html, b" FLAGS (\\Seen) UID 9", 2),
         _fetch(10): _literal(b"UID 10 FLAGS (\\Draft) ", html, seq=3),
@@ -121,8 +129,15 @@ def _mailbox(context, commands=None):
                 if commands is not None:
                     commands.append(command if not command.startswith(b"LOGIN ") else b"LOGIN")
                 if command in views:
-                    view = views[command]
+                    account = view = views[command]
                     self.wfile.write(tag + b" OK logged in\r\n")
+                    continue
+                if command.startswith(b"EXAMINE "):
+                    view = account
+                    if isinstance(account.get(command), dict):
+                        view = account[command]
+                if view.get(command) in (b"[AUTHENTICATIONFAILED]", b"[LIMIT]"):
+                    self.wfile.write(tag + b" NO " + view[command] + b" refused\r\n")
                     continue
                 if view.get(command) is None:
                     self.wfile.write(tag + b" NO test-token\r\n")
@@ -405,6 +420,582 @@ def test_read_only_folder(mailbox, monkeypatch):
             Scope.parse({"mailbox": folder})
 
 
+def _scan(settings, scope, known, *, reader="grp:ops", permissions="fixed"):
+    pages = iter([list(known.items())])
+    return runtime.open_connector(
+        dict(
+            source_id="ops",
+            provider="imap",
+            settings=settings,
+            scope=scope,
+            permissions=permissions,
+            readers=[reader] if permissions == "fixed" else [],
+            limits=asdict(testkit.DEFAULT_LIMITS),
+        ),
+        revision_view=(
+            lambda roots: {r: known[r] for r in roots if r in known},
+            lambda: next(pages, []),
+        ),
+    )
+
+
+def test_incremental(mailbox, commands):
+    settings, _, responses = mailbox
+    select = b'EXAMINE "Ops Team"'
+    [first] = _scan(settings, SCOPE, {}).content(None)
+    known = {row["root_id"]: row["source_revision"] for row in first.changes.to_pylist()}
+    one, two = known
+
+    def walk():
+        commands.clear()
+        rows = [
+            r
+            for b in _scan(settings, SCOPE, known).content(first.cursor)
+            for r in b.changes.to_pylist()
+        ]
+        return [(r["op"], r["root_id"]) for r in rows], [c for c in commands if b"BODY" in c]
+
+    assert walk() == ([], [])
+    assert commands.count(select) == commands.count(FETCH_FLAGS) == 1
+    # A corrupt proof invalidates the entire cursor, including its overflow marker.
+    corrupt = first.cursor.replace(":all::", ":" + "/" * 20 + ":*:")
+    [repaired] = _scan(settings, SCOPE, known).content(corrupt)
+    commands.clear()
+    assert not list(_scan(settings, SCOPE, known).content(repaired.cursor))
+    assert not any(b"BODY" in c for c in commands)
+    # Even with no pending upserts, a dropped connection saves the last
+    # checked UID. Resume at the failed fetch without reading UID 7 again.
+    original = responses[_fetch(9)]
+    responses[_fetch(9)] = b"* BYE server closing\r\n"
+    interrupted = _scan(settings, SCOPE, known).content(None)
+    saved = next(interrupted)
+    with pytest.raises(ValueError, match="imap_read_failed"):
+        next(interrupted)
+    responses[_fetch(9)] = original
+    commands.clear()
+    list(_scan(settings, SCOPE, known).content(saved.cursor))
+    assert [c for c in commands if b"BODY" in c] == [_fetch(9)]
+    flags = responses[FETCH_FLAGS]
+    for damaged in (
+        flags.split(b"* 4")[0],
+        flags.split(b"* 4")[0] + FLAGS,
+        flags + b"* 5 FETCH (UID 12)\r\n",
+    ):
+        responses[FETCH_FLAGS] = damaged
+        with pytest.raises(ValueError, match=r"imap_(fetch|search)_invalid"):
+            walk()
+    responses[FETCH_FLAGS] = flags
+    known[two] = "unknown"
+    assert walk() == ([("upsert", two)], [_fetch(9)])
+    responses[select] = responses[select].replace(b"13", b"14")
+    assert walk() == (
+        [("upsert", root.replace(":13:", ":14:")) for root in known]
+        + [("delete", one), ("delete", two)],
+        [_fetch(7), _fetch(9)],
+    )
+    responses[select] = b"* 1 EXISTS\r\n* OK [UIDVALIDITY 13] epoch\r\n"
+    responses[FETCH_FLAGS] = b"* 1 FETCH (FLAGS (\\deleted) UID 9)\r\n"
+    assert walk() == ([("delete", one), ("delete", two)], [])
+    assert commands.count(FETCH_FLAGS) == 2
+
+
+@pytest.mark.parametrize("scope", [SCOPE, {"mailboxes": ["Ops Team"]}])
+def test_unsolicited_flags(mailbox, commands, scope):
+    settings, _, responses = mailbox
+    responses[b'LIST "" "*"'] = b'* LIST () "/" "Ops Team"\r\n'
+    [first] = _scan(settings, scope, {}).content(None)
+    known = {row["root_id"]: row["source_revision"] for row in first.changes.to_pylist()}
+    commands.clear()
+    responses[FETCH_FLAGS] = (
+        b"* 2 FETCH (FLAGS (\\Seen))\r\n"
+        + responses[FETCH_FLAGS]
+        + b"* 2 FETCH (UID 9 FLAGS (\\Deleted))\r\n"
+    )
+    [batch] = _scan(settings, scope, known).content(first.cursor)
+    [row] = batch.changes.to_pylist()
+    assert row["op"] == "delete" and row["root_id"] == list(known)[1]
+    assert commands.count(FETCH_FLAGS) == 2 and not any(b"BODY" in c for c in commands)
+
+
+@pytest.mark.parametrize(
+    "refusal", [b"[AUTHENTICATIONFAILED]", b"[LIMIT]", b"missing", b"non-ascii", b"disconnect"]
+)
+def test_profile_refusal(mailbox, monkeypatch, refusal):
+    settings, views, responses = mailbox
+    scope = SCOPE
+    listing = b'LIST "" "*"'
+    if refusal == b"missing":
+        scope = {"mailboxes": ["Ops Team", "Projects/*"]}
+        responses[listing] = b'* LIST () "/" "Ops Team"\r\n* LIST () "/" Projects/A\r\n'
+        responses[b'EXAMINE "Projects/A"'] = responses[b'EXAMINE "Ops Team"']
+    settings["profiles"] = []
+    for user in ("alice", "bob"):
+        env = "FYRR_IMAP_" + user.upper()
+        monkeypatch.setenv(env, user)
+        settings["profiles"].append({"user_id": user, "username": "ops", "password": {"env": env}})
+        views[f'LOGIN ops "{user}"'.encode()] = responses
+    bob = views[b'LOGIN ops "bob"'] = responses.copy()
+    if refusal == b"missing":
+        bob[listing] = b'* LIST () "/" "Ops Team"\r\n'
+    elif refusal == b"non-ascii":
+        monkeypatch.setenv("FYRR_IMAP_BOB", "heslo-ž")
+    elif refusal == b"disconnect":
+        bob[b'EXAMINE "Ops Team"'] = b"* BYE server closing\r\n"
+    else:
+        bob[b'EXAMINE "Ops Team"'] = refusal
+    [first] = _scan(settings, scope, {}, permissions="sync").content(None)
+    known = {row["root_id"]: row["source_revision"] for row in first.changes.to_pylist()}
+    [grants] = _scan(settings, scope, known, permissions="sync").permissions(None)
+    assert len(grants.documents) == len(known) > 0
+    assert all(g.readers == ("usr:profile:ops:alice",) for g in grants.documents)
+    [members] = _scan(settings, scope, known, permissions="sync").members(None)
+    assert [u.id for u in members.users] == ["profile:ops:alice"]
+    if refusal == b"missing":
+        bob[listing] = None
+        with pytest.raises(ValueError, match="imap_list_invalid"):
+            next(_scan(settings, scope, known, permissions="sync").permissions(None))
+
+
+@pytest.mark.parametrize("limited", [True, False], ids=["budget", "quarantine"])
+def test_refresh(mailbox, monkeypatch, limited, commands):
+    settings, _, responses = mailbox
+    scope = {"mailboxes": ["Ops Team"]}
+    responses[b'LIST "" "*"'] = b'* LIST () "/" "Ops Team"\r\n'
+    if limited:
+        for uid in range(12, 16):
+            responses[FETCH_FLAGS] += b"* %d FETCH (UID %d FLAGS ())\r\n" % (uid - 7, uid)
+            responses[_fetch(uid)] = _literal(b"UID %d FLAGS () " % uid, b"\r\nBody", seq=uid - 7)
+        responses[b'EXAMINE "Ops Team"'] = b"* 8 EXISTS\r\n* OK [UIDVALIDITY 13] epoch\r\n"
+    [first] = _scan(settings, scope, {}).content(None)
+    known = {row["root_id"]: row["source_revision"] for row in first.changes.to_pylist()}
+    cursor = first.cursor
+    if limited:
+        # Two complete lists fit, but only four bodies after the first list.
+        monkeypatch.setattr("fyrr_connectors.imap.connector.MAX_REQUESTS", 8)
+        responses[FETCH_FLAGS] = responses[FETCH_FLAGS].replace(
+            b"UID 15 FLAGS ()", b"UID 15 FLAGS (\\Deleted)"
+        )
+    pending = set(known)
+    for attempt, left in enumerate([2, 1, 0] if limited else [1, 0]):
+        commands.clear()
+        try:
+            for batch in _scan(settings, scope, known, reader="grp:new").content(cursor):
+                cursor = batch.cursor
+                for row in batch.changes.to_pylist():
+                    root = row["root_id"]
+                    if row["op"] == "delete":
+                        assert limited and root.endswith(":15")
+                        del known[root]
+                    else:
+                        assert row["readers"] == ["grp:new"]
+                        if not limited and not attempt and root == next(iter(known)):
+                            continue  # Quarantine kept the previous revision.
+                        known[root] = row["source_revision"]
+                    pending.remove(root)
+        except RuntimeError as error:
+            assert limited and left and str(error) == "request_limit"
+        assert len(pending) == left
+        if not limited and attempt:
+            assert [c for c in commands if b"BODY" in c] == [_fetch(7)]
+    assert not list(_scan(settings, scope, known, reader="grp:new").content(cursor))
+
+
+def test_unreadable_during_refresh(mailbox, monkeypatch, commands):
+    settings, _, responses = mailbox
+    scope = {"mailboxes": ["Ops Team", "Reports"]}
+    responses[b'LIST "" "*"'] = b'* LIST () "/" "Ops Team"\r\n* LIST () "/" Reports\r\n'
+    reports = responses.copy()
+    reports[b'EXAMINE "Reports"'] = responses[b'EXAMINE "Ops Team"']
+    responses[b'EXAMINE "Reports"'] = reports
+    [first] = _scan(settings, scope, {}).content(None)
+    known = {row["root_id"]: row["source_revision"] for row in first.changes.to_pylist()}
+    cursor = first.cursor
+    # The writer has no revision for a new, malformed message. The two
+    # complete walks needed to delete an older message cost 12 requests.
+    for uid in range(12, 19):
+        responses[FETCH_FLAGS] += b"* %d FETCH (UID %d FLAGS ())\r\n" % (uid - 7, uid)
+        body = b"\r\n\xff" if uid == 12 else b"\r\nBody"
+        responses[_fetch(uid)] = _literal(b"UID %d FLAGS () " % uid, body, seq=uid - 7)
+    responses[b'EXAMINE "Ops Team"'] = b"* 11 EXISTS\r\n* OK [UIDVALIDITY 13] epoch\r\n"
+    reports[FETCH_FLAGS] = reports[FETCH_FLAGS].replace(
+        b"UID 7 FLAGS ()", b"UID 7 FLAGS (\\Deleted)"
+    )
+    monkeypatch.setattr("fyrr_connectors.imap.connector.MAX_REQUESTS", 12)
+    deleted = []
+    for attempt in range(4):
+        commands.clear()
+        try:
+            for batch in _scan(settings, scope, known, reader="grp:new").content(cursor):
+                cursor = batch.cursor
+                for row in batch.changes.to_pylist():
+                    root = row["root_id"]
+                    if row["op"] == "delete":
+                        del known[root]
+                        deleted.append(root)
+                    elif row["sections"][0]["text"] != "\0":
+                        known[root] = row["source_revision"]
+        except RuntimeError as error:
+            assert str(error) == "request_limit" and attempt < 2
+        if attempt >= 2:
+            assert not any(b"BODY" in c for c in commands)
+    assert len(known) == 9
+    assert len(deleted) == 1 and deleted[0].endswith(":Reports:13:7")
+
+
+@pytest.mark.parametrize("switch", [False, True], ids=["refused", "scope-switch"])
+def test_large_refresh(mailbox, monkeypatch, commands, switch):
+    settings, _, responses = mailbox
+    scope = {"mailboxes": ["Archive", "Ops Team", "Reports"]}
+    listing = b'LIST "" "*"'
+    folders = [
+        b'* LIST () "/" Archive\r\n',
+        b'* LIST () "/" "Ops Team"\r\n',
+        b'* LIST () "/" Reports\r\n',
+    ]
+    responses[listing] = b"".join(folders)
+    reports = responses.copy()
+    reports[b'EXAMINE "Reports"'] = reports[b'EXAMINE "Ops Team"']
+    responses[b'EXAMINE "Reports"'] = reports
+    # The first run reaches the end of Ops Team, beyond the exact proof budget.
+    monkeypatch.setattr("fyrr_connectors.imap.connector.MAX_REQUESTS", 811)
+    monkeypatch.setattr("fyrr_connectors.imap.connector.MAX_ENTRIES", 900)
+    responses[b'EXAMINE "Ops Team"'] = b"* 805 EXISTS\r\n* OK [UIDVALIDITY 13] epoch\r\n"
+    responses[FETCH_FLAGS] = b""
+    prefix = f"imap:ops@127.0.0.1:{settings['port']}:Ops%20Team:13:"
+    old = "a" * 64
+    known = {f"old:{i}": old for i in range(500 if switch else 1)}
+    archive = prefix.replace("Ops%20Team", "Archive")
+    known[archive + "7"] = known[archive + "9"] = old
+    refused = set()
+    for uid in range(1, 806):
+        responses[FETCH_FLAGS] += b"* %d FETCH (UID %d FLAGS ())\r\n" % (uid, uid)
+        responses[_fetch(uid)] = _literal(b"UID %d FLAGS () " % uid, b"\r\nBody", seq=uid)
+        if not switch:
+            if uid > 3:
+                known[prefix + str(uid)] = old
+            if uid <= 6:
+                refused.add(prefix + str(uid))
+
+    cursor = None
+    for attempt in range(3):
+        commands.clear()
+        if attempt:
+            responses[listing] = b"".join(reversed(folders))
+        if attempt == 2:
+            # Archive was inaccessible before the saved position. It still
+            # needs the new readers when the server lets us back in.
+            reports[b'EXAMINE "Archive"'] = reports[b'EXAMINE "Reports"']
+            responses[b'EXAMINE "Archive"'] = reports
+        try:
+            for batch in _scan(settings, scope, known, reader="grp:new").content(cursor):
+                cursor = batch.cursor
+                assert len(cursor.encode()) <= MAX_CURSOR_BYTES
+                for row in batch.changes.to_pylist():
+                    root = row["root_id"]
+                    if row["op"] == "delete":
+                        del known[root]
+                    elif root not in refused:
+                        known[root] = row["source_revision"]
+        except RuntimeError as error:
+            assert not attempt and str(error) == "request_limit"
+        bodies = [c for c in commands if b"BODY" in c]
+        if attempt == 1:
+            assert bodies == [_fetch(7), _fetch(9)]
+            assert sum(":Reports:" in root for root in known) == 2
+            assert not any(root.startswith("old:") for root in known)
+        if attempt == 2:
+            assert bodies[:2] == [_fetch(7), _fetch(9)]
+            assert bodies[2:] == ([] if switch else [_fetch(1), _fetch(2), _fetch(3)])
+    assert len(known) == (809 if switch else 806)
+    assert {root for root, revision in known.items() if revision == old} == {
+        prefix + str(uid) for uid in (() if switch else (4, 5, 6))
+    }
+
+
+def _refresh_mailbox(mailbox, monkeypatch, scope, earlier, count=6):
+    settings, _, responses = mailbox
+    monkeypatch.setattr("fyrr_connectors.imap.connector._MAX_PROOFS", 3)
+    listing = b'LIST "" "*"'
+    responses[listing] = b'* LIST (\\Trash) "/" Trash\r\n* LIST () "/" Z\r\n'
+    select = b"* %d EXISTS\r\n* OK [UIDVALIDITY 13] epoch\r\n" % count
+    responses[b'EXAMINE "Ops Team"'] = responses[b'EXAMINE "Z"'] = select
+    for folder in earlier:
+        responses[listing] += f'* LIST () "/" {folder}\r\n'.encode()
+        responses[f'EXAMINE "{folder}"'.encode()] = select
+    ids = range(5, 5 + count)
+    responses[b"UID SEARCH ALL"] = b"* SEARCH " + b" ".join(str(i).encode() for i in ids) + b"\r\n"
+    responses[FETCH_FLAGS] = b""
+    for uid in ids:
+        responses[FETCH_FLAGS] += b"* %d FETCH (UID %d FLAGS ())\r\n" % (uid - 4, uid)
+        responses[_fetch(uid)] = _literal(b"UID %d FLAGS () " % uid, b"\r\nBody", seq=uid - 4)
+
+    [first] = _scan(settings, scope, {}, reader="grp:old").content(None)
+    known = {row["root_id"]: row["source_revision"] for row in first.changes.to_pylist()}
+    pending = set(known)
+    cursors = [first.cursor]
+
+    def sync(*expected_deletes):
+        deleted = set()
+        before = len(cursors)
+        for batch in _scan(settings, scope, known, reader="grp:new").content(cursors[-1]):
+            check_cursor("cursor", batch.cursor)
+            cursors.append(batch.cursor)
+            for row in batch.changes.to_pylist():
+                if row["op"] == "delete":
+                    root = row["root_id"]
+                    deleted.add(int(root.rsplit(":", 1)[1]))
+                    pending.discard(root)
+                    del known[root]
+                    continue
+                assert row["op"] == "upsert" and row["readers"] == ["grp:new"]
+                pending.remove(row["root_id"])
+                known[row["root_id"]] = row["source_revision"]
+        assert deleted == set(expected_deletes)
+        return len(cursors) - before
+
+    return responses, pending, cursors, sync
+
+
+@pytest.mark.parametrize("gap", ["unflagged", "relisted", "legacy", "overflow"])
+def test_refresh_gaps(mailbox, monkeypatch, commands, gap):
+    scope = SCOPE if gap == "legacy" else {"mailboxes": ["*"]}
+    earlier = {"relisted": ["Archive"], "overflow": ["F1", "F2", "F3", "F4"]}.get(gap, [])
+    responses, pending, _, sync = _refresh_mailbox(mailbox, monkeypatch, scope, earlier)
+    listing = b'LIST "" "*"'
+    original = responses.copy()
+    if gap == "legacy":
+        # The body fetch hides UID 5, but confirmation already sees it again.
+        responses[_fetch(5)] = _literal(b"UID 5 FLAGS (\\Deleted) ", b"\r\nBody")
+    elif gap == "unflagged":
+        responses[FETCH_FLAGS] = responses[FETCH_FLAGS].replace(
+            b"UID 5 FLAGS ()", b"UID 5 FLAGS (\\Deleted)"
+        )
+    elif gap == "relisted":
+        responses[listing] = responses[listing].split(b'* LIST () "/" Archive')[0]
+    else:
+        for folder in earlier:
+            responses[f'EXAMINE "{folder}"'.encode()] = None
+
+    # Four bodies in Z fit after LIST and folder checks. Interrupt the
+    # overflow case once more after all four earlier folders have returned.
+    budgets = {"legacy": [], "overflow": [12, 13]}.get(gap, [8])
+    for attempt in range(len(budgets) + 2):
+        with monkeypatch.context() as patch:
+            if attempt < len(budgets):
+                patch.setattr("fyrr_connectors.imap.connector.MAX_REQUESTS", budgets[attempt])
+            try:
+                sync()
+            except RuntimeError as error:
+                assert attempt < len(budgets) and str(error) == "request_limit"
+            else:
+                assert attempt >= len(budgets)
+        responses.update(original)
+    assert not pending
+    commands.clear()
+    assert not sync()
+    assert not any(b"BODY" in command for command in commands)
+
+
+def test_expunges_during_retry(mailbox, monkeypatch, commands):
+    responses, pending, _, sync = _refresh_mailbox(
+        mailbox, monkeypatch, {"mailboxes": ["*"]}, ["Archive"], count=18
+    )
+    select = b'EXAMINE "Archive"'
+    archive = responses.copy()
+    responses[select] = None
+    sync()  # The reader change reached Z. Archive still needs a full pass.
+    responses[select] = archive
+    monkeypatch.setattr("fyrr_connectors.imap.connector._MAX_PROOFS", 8)
+    monkeypatch.setattr("fyrr_connectors.imap.connector.MAX_REQUESTS", 12)
+    # Eight bodies fit before the next request fails. Expunge one UID
+    # behind each saved position, but restore UID 6 after the first run.
+    live = list(range(5, 23))
+    for removed in (5, 7, 15):
+        live.remove(removed)
+        archive[select] = b"* %d EXISTS\r\n* OK [UIDVALIDITY 13] epoch\r\n" % len(live)
+        archive[FETCH_FLAGS] = b"".join(
+            b"* %d FETCH (UID %d FLAGS (%s))\r\n"
+            % (seq, uid, b"\\Deleted" if removed == 5 and uid == 6 else b"")
+            for seq, uid in enumerate(live, 1)
+        )
+        if removed != 15:
+            with pytest.raises(RuntimeError, match="request_limit"):
+                sync()
+    sync(5, 7, 15)
+    commands.clear()
+    sync()
+    assert not pending
+    assert [c for c in commands if b"BODY" in c] == [_fetch(6)]
+    commands.clear()
+    assert not sync()
+    assert not any(b"BODY" in c for c in commands)
+
+
+@pytest.mark.parametrize("gap", ["folder", "unflagged", "legacy", "overflow"])
+def test_interrupted_retry(mailbox, monkeypatch, commands, gap):
+    scope = SCOPE if gap == "legacy" else {"mailboxes": ["*"]}
+    earlier = {"folder": ["Archive", "F2"], "overflow": ["Archive", "F2", "F3"]}.get(gap, [])
+    responses, pending, cursors, sync = _refresh_mailbox(mailbox, monkeypatch, scope, earlier)
+    original = responses.copy()
+
+    # Finish a refresh with folders to retry. The UID flags in the second
+    # walk already show the messages hidden in the first walk.
+    if earlier:
+        for folder in earlier:
+            responses[f'EXAMINE "{folder}"'.encode()] = None
+    else:
+        monkeypatch.setattr("fyrr_connectors.imap.connector._MAX_PROOFS", 4)
+        for uid in (5, 6, 9):
+            responses[_fetch(uid)] = _literal(
+                b"UID %d FLAGS (\\Deleted) " % uid, b"\r\nBody", seq=uid - 4
+            )
+    sync()
+    assert pending
+
+    # Miss Archive or UID 5 again, then stop after advancing beyond it.
+    responses.update(original)
+    if earlier:
+        responses[b'EXAMINE "Archive"'] = None
+    else:
+        responses[FETCH_FLAGS] = responses[FETCH_FLAGS].replace(
+            b"UID 5 FLAGS ()", b"UID 5 FLAGS (\\Deleted)"
+        )
+    if gap == "legacy":
+        responses[_fetch(9)] = b"* BYE server closing\r\n"
+        with pytest.raises(ValueError, match="imap_read_failed"):
+            sync()
+    else:
+        with monkeypatch.context() as patch:
+            patch.setattr("fyrr_connectors.imap.connector.MAX_REQUESTS", 7 if earlier else 5)
+            with pytest.raises(RuntimeError, match="request_limit"):
+                sync()
+    if gap == "overflow":
+        # Three deferred folders plus one new gap cannot share three slots.
+        assert ":*:" in cursors[-1]
+    responses.update(original)
+    commands.clear()
+    sync()
+    if not earlier:
+        # The interrupted pass saved UID 6 even when the connection dropped.
+        assert [c for c in commands if b"BODY" in c] == [_fetch(9)]
+    sync()
+    assert not pending
+    commands.clear()
+    assert not sync()
+    assert not any(b"BODY" in command for command in commands)
+
+
+def test_folders(mailbox, commands):
+    settings, _, responses = mailbox
+    scope = {"mailboxes": ["*"], "exclude": ["Private/*"]}
+    select = responses[b'EXAMINE "Ops Team"']
+    listing = b'LIST "" "*" RETURN (SPECIAL-USE)'
+    responses[b"CAPABILITY"] = b"* CAPABILITY IMAP4rev1 SPECIAL-USE\r\n"
+    responses[listing] = (
+        b'* LIST () "/" "Ops Team"\r\n* LIST (\\Sent) "/" Sent\r\n'
+        b'* LIST () "/" "Private/Notes"\r\n'
+        b'* LIST () "/" "Other trash/HR/Salaries"\r\n'
+        b'* LIST () "/" "Other Junk/2024"\r\n* LIST () "/" "Other Drafts/x"\r\n'
+        b'* LIST () "." "Bin.mail"\r\n* LIST (\\Trash) "." Bin\r\n'
+        + b"".join(
+            b'* LIST (\\HasNoChildren \\%s) "/" "Other %s"\r\n' % (flag, flag)
+            for flag in (
+                b"trash",
+                b"Junk",
+                b"Drafts",
+                b"All",
+                b"Flagged",
+                b"Important",
+                b"Noselect",
+            )
+        )
+    )
+    responses[b'EXAMINE "Sent"'] = select
+    [first] = _scan(settings, scope, {}).content(None)
+    rows = first.changes.to_pylist()
+    known = {row["root_id"]: row["source_revision"] for row in rows}
+    assert [c for c in commands if c.startswith(b"EXAMINE")] == [
+        b'EXAMINE "Ops Team"',
+        b'EXAMINE "Sent"',
+    ]
+    assert len(known) == 4
+    [legacy] = _scan(settings, SCOPE, {}).content(None)
+    assert rows[:2] == legacy.changes.to_pylist()
+
+    # An unread folder survives both walks while a sibling disappears and a new one arrives.
+    responses[b'EXAMINE "Ops Team"'] = None
+    original = responses[listing]
+    responses[listing] = original.replace(b'(\\Sent) "/" Sent', b'() "/" Projects/A')
+    responses[b'EXAMINE "Projects/A"'] = select
+    # A folder missing only from the first LIST must not be deleted.
+    pending = _scan(settings, scope, known).content(first.cursor)
+    assert next(pending).changes.num_rows == 2
+    new_listing = responses[listing]
+    responses[listing] = original
+    assert not list(pending)
+    responses[listing] = new_listing
+    commands.clear()
+    source = _scan(settings, scope, known)
+    changes = [r for batch in source.content(first.cursor) for r in batch.changes.to_pylist()]
+    assert commands.count(listing) == 2
+    assert source._unread_counts() == {"transient_failure": 1}
+    assert [(r["op"], r["root_id"].rsplit(":", 3)[1]) for r in changes] == [
+        ("upsert", "Projects%2FA"),
+        ("upsert", "Projects%2FA"),
+        ("delete", "Sent"),
+        ("delete", "Sent"),
+    ]
+    assert [c for c in commands if b"BODY" in c] == [_fetch(7), _fetch(9)]
+    [page] = _scan(settings, scope, known).listing(None)
+    assert page.complete and set(page.root_ids) == {r["root_id"] for r in rows[:2] + changes[:2]}
+
+    responses[b'EXAMINE "Ops Team"'] = select
+    scope = {"mailboxes": ["Ops Team", "Projects/*"], "exclude": ["Ops Team"]}
+    [page] = _scan(settings, scope, known).listing(None)
+    assert page.root_ids == [r["root_id"] for r in changes[:2]]
+
+
+def test_folder_selection(mailbox, commands):
+    settings, _, responses = mailbox
+    all_folders = {"mailboxes": ["*"]}
+    for invalid in (
+        {},
+        {**SCOPE, **all_folders},
+        {**SCOPE, "exclude": ["A"]},
+        {"mailboxes": []},
+        {**all_folders, "exclude": []},
+        *(
+            {**all_folders, key: [bad]}
+            for key in ("mailboxes", "exclude")
+            for bad in ("", "a\n", "a\x00", 'a"', "a\\", "[bad")
+        ),
+    ):
+        with pytest.raises(ConfigError):
+            Scope.parse(invalid)
+        with pytest.raises(AssertionError):
+            testkit.check_config(testkit.check_provider("imap"), settings, invalid)
+
+    listing = b'LIST "" "*"'
+    folders = b'* LIST () "/" "Ops Team"\r\n* LIST () "/" Private\r\n'
+    for reply, selection, code in (
+        (None, all_folders, "list_invalid"),
+        (b"", all_folders, "list_invalid"),
+        (folders + b"* LIST broken\r\n", all_folders, "list_invalid"),
+        (folders, all_folders, "exclude_required"),
+        (folders, {**all_folders, "exclude": ["*"]}, "selection_empty"),
+        (folders, {**all_folders, "exclude": ["Missing*"]}, "selection_empty"),
+        (folders, {"mailboxes": ["Ops Team", "Missing"]}, "selection_empty"),
+        (folders, {"mailboxes": ["Ops Team", "Projects/*"]}, "selection_empty"),
+    ):
+        responses[listing] = reply
+        with pytest.raises(ValueError, match=f"^imap_{code}$"):
+            next(_scan(settings, selection, {"previous": "revision"}).content(None))
+    assert not any(c.startswith(b"EXAMINE") for c in commands)
+    safe = {**all_folders, "exclude": ["Private"]}
+    [page] = _scan(settings, safe, {}).listing(None)
+    assert len(page.root_ids) == 2
+
+
 def _mixed_parts(disposition, count):
     part = b"--x\r\nContent-Disposition: " + disposition + b"\r\n\r\nhi\r\n"
     return b"Content-Type: multipart/mixed; boundary=x\r\n\r\n" + part * count + b"--x--\r\n"
@@ -497,7 +1088,7 @@ def test_incomplete_listing(mailbox, command, response, error):
     settings, _, responses = mailbox
     responses[command] = response
     with pytest.raises(ValueError, match=f"^imap_{error}$"):
-        testkit.run_sync("imap", "reconcile", settings=settings, scope=SCOPE)
+        testkit.run_sync("imap", "content", settings=settings, scope=SCOPE)
 
 
 FLAGS = b"* 2 FETCH (UID 9 FLAGS (\\Seen))\r\n"
@@ -533,10 +1124,9 @@ FLAGS = b"* 2 FETCH (UID 9 FLAGS (\\Seen))\r\n"
 def test_mailbox_in_use(mailbox, changes, uids):
     settings, _, responses = mailbox
     responses.update(changes)
-    reconcile = testkit.run_sync("imap", "reconcile", settings=settings, scope=SCOPE)
-    listing = reconcile.documents[-1]["body"]
-    assert listing["complete"]
-    assert sorted(int(root.rpartition(":")[2]) for root in listing["root_ids"]) == uids
+    content = testkit.run_sync("imap", "content", settings=settings, scope=SCOPE)
+    changes = content.documents[0]["body"]["changes"]
+    assert sorted(int(row["root_id"].rpartition(":")[2]) for row in changes) == uids
 
 
 def test_size_limit(mailbox):
@@ -668,7 +1258,13 @@ def test_delegated_mailbox(mailbox, monkeypatch):
             [row] = next(scan(indexed).content(None)).changes.to_pylist()
             assert row["root_id"] == one and row["source_revision"] != indexed[one]
             assert all("secondonly" not in s["text"] for s in row["sections"])
-        views[primary] = {**original, first: _literal(b"UID 7 FLAGS (\\Deleted) ", b"\r\n")}
+        views[primary] = {
+            **original,
+            first: _literal(b"UID 7 FLAGS (\\Deleted) ", b"\r\n"),
+            FETCH_FLAGS: original[FETCH_FLAGS].replace(
+                b"UID 7 FLAGS ()", b"UID 7 FLAGS (\\Deleted)"
+            ),
+        }
         [row] = next(scan(indexed).content(None)).changes.to_pylist()
         assert row["op"] == "delete" and row["root_id"] == one
         views[bob] = original

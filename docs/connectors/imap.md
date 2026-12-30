@@ -2,10 +2,16 @@
 
 > **In short**
 >
-> - **Reads** the messages of one folder on an IMAP server, without marking them as read.
+> - **Reads** one folder or [several folders](#choose-folders-needs-v030) of one
+>   login without marking messages as read.
+> - **Check for private folders.** IMAP has no standard privacy mark. A personal
+>   login can open private mail. With `fixed`, everyone in `readers` can read
+>   every message you select, including mail in new folders.
+> - **For team mail**, use [Gmail](gmail.md#team-mailboxes-needs-v030) or
+>   [Outlook](outlook.md#team-mailboxes-needs-v030) for access by mailbox owner.
 > - **Indexes** the subject and body. You can also search for senders, recipients
 >   and sent dates, and opt into attachment text (needs v0.3.0).
-> - **Leaves out** drafts, messages flagged as deleted, subfolders and, by default, attachments.
+> - **Leaves out** drafts, messages flagged as deleted and, by default, attachments.
 > - **Needs** a login and a password. OAuth and STARTTLS are not supported.
 > - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles), all for the same login.
 
@@ -37,9 +43,43 @@ mailbox = "INBOX"
 - **`host`** must match the server's certificate. The port is 993. For another one, set
   `port` in `settings`.
 - **`mailbox`** is the exact name of the folder, in ASCII or modified UTF-7. Names with
-  double quotes or backslashes do not work. Use one source for each folder.
+  double quotes or backslashes do not work. This option reads only that folder.
+  Existing sources keep their document IDs and revisions.
 
 Readers also get the replies and forwarded mail quoted in a message.
+
+## Choose folders (needs v0.3.0)
+
+Replace `mailbox` with `mailboxes` to discover folders on every run.
+
+```toml
+[sources.scope]
+mailboxes = ["*"]
+exclude = ["Private/*"]
+```
+
+To select just the inbox and folders below Projects, use
+`mailboxes = ["INBOX", "Projects/*"]`. Use the names and separator the server
+returns in `LIST`. Patterns are case-sensitive. `*` matches any number of
+characters, including separators, and `?` matches one. Character classes are
+unsupported. `exclude` wins. To omit the parent folder too, list it separately.
+
+Discovery skips unselectable folders. It also skips folders marked `\Trash`,
+`\Junk`, `\Drafts`, `\All`, `\Flagged` or `\Important` and every folder below
+them, even if a mail client moved a whole folder into Trash without marking
+its children. The last three marks can repeat mail
+from other folders. Sent mail and archives stay in scope. If the server
+returns none of the marks used to skip mail, `*` fails with
+`imap_exclude_required`. Use explicit folders or set `exclude` to the actual
+names of unwanted folders. Check the server's
+[RFC 6154 marks](https://www.rfc-editor.org/rfc/rfc6154.html#section-2).
+fyrr cannot identify unmarked trash, junk or drafts by name.
+
+Every pattern must match a listed folder, including those in `exclude`.
+A failed or empty list or an empty selection stops the read. A folder that
+cannot be read keeps its indexed messages while other folders continue.
+Two complete walks must miss a folder before fyrr removes its messages.
+Renaming a folder changes its document IDs.
 
 ## Documents
 
@@ -90,13 +130,40 @@ The ID contains the login, the server and the folder, so readers can see them. W
 server creates the folder anew, its messages get new IDs. A message that cannot be decoded
 or has an invalid `INTERNALDATE` goes into quarantine. The scan continues.
 
-Mail that arrives during a run is picked up by the next one.
+On every content run, fyrr checks each folder's `UIDVALIDITY`, message numbers
+(UIDs) and flags. A UID identifies the same message while `UIDVALIDITY` holds.
+After the first scan, only new or unknown UIDs need a body download. A change
+of `UIDVALIDITY` makes every UID in that folder new. A full read (`--full`),
+an old or missing cursor or a change to the scope or readers also triggers a
+fresh read.
+
+If a refresh reaches the request limit, run content sync again without
+`--full`. Each run checks UIDs and flags in every folder it reaches. Downloads
+resume in folder and UID order. A refused write cannot send the next run
+back to the start. Once the walk finishes, the next run retries new messages
+that the writer did not index.
+
+During a reader change, fyrr tracks up to 16 missing messages per folder
+individually. It retries any that return before deletion is confirmed.
+If more messages disappear or the folder cannot be read, fyrr rechecks
+the whole folder. If the retry list exceeds the cursor limit, the next
+run repeats the refresh after the current pass finishes.
+
+For a small refresh, the cursor also records individual revisions. If the
+writer kept the old version of a message, the next run retries that
+replacement. When the revisions no longer fit in the cursor, run
+`--full` after fixing a rejected replacement to retry it.
+The cursor remembers up to 16 unreadable messages separately. A full
+read retries them too. Access checks still verify the content for each login.
+
+Two walks in the same run confirm messages that disappeared or acquired
+`\Deleted` or `\Draft`. Mail that arrives during a run is picked up by the next one.
 
 ## Search attachments (needs v0.3.0)
 
 To find a message by words in its attachments, install the `documents` extra
 in the writer's Python environment. Set `include_attachments = true` next to
-`mailbox` under `[sources.scope]`. Run a content sync and, with synchronized
+`mailbox` or `mailboxes` under `[sources.scope]`. Run a content sync and, with synchronized
 access, a permissions sync. Commit both together.
 
 fyrr reads named UTF-8 `.txt` and `.md` files and
@@ -106,7 +173,7 @@ MIME part number and filename, for example `Attachment 3 · report.docx`.
 Two files with the same name have different numbers. A nested part can
 have a number like `2.1`.
 
-- Each scan uses the same read-only fetch for the message and all its parts.
+- Each download uses one read-only fetch for the message and all its parts.
   With `permissions = "sync"` and `include_attachments = true`, each access
   check extracts attachments again for each reader profile. If the folder
   has many PDF or Office files, you may need to raise
@@ -132,9 +199,12 @@ sync. Turning the option off removes attachment text the same way.
 
 ## Limits
 
-- **Every scan downloads every message whole**, attachments included. Use a small folder.
 - A message over 16 MiB with its attachments goes into quarantine.
-- A folder can have up to 100,000 messages.
+- The limit is 100,000 documents (`document_limit`). With `mailboxes`, a read
+  can make up to 10,000 IMAP requests after login (`request_limit`), including
+  checks for reader profiles. The first import needs one download per message.
+  [Split large sources](README.md#what-every-connector-does) by folder or use
+  `mailbox` for one large folder.
 
 ## Synchronized access
 

@@ -280,6 +280,10 @@ def exercise(
             ok = {hit["project"] for hit in found} == projects and any(
                 hit["root_id"] == root_id for hit in found
             )
+        elif name == "imap":
+            ok = {
+                hit["root_id"].rsplit(":", 3)[1] for hit in found if query in (hit["content"] or "")
+            } == {"INBOX", "Projects%2FReports"}
         elif name == "mattermost":
             ok = {(hit["project"], hit["source_type"]) for hit in found} == {
                 ("ops", "mattermost-thread"),
