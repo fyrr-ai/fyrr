@@ -974,6 +974,7 @@ mod tests {
             ("gitlab", "project_id", false),
             ("outlook", "group_id", false),
             ("gmail", "group", false),
+            ("google-calendar", "group", false),
         ] {
             let source = serde_json::from_value(serde_json::json!({
                 "id": "docs", "type": provider, "permissions": "sync", "scope": {(key): 1}

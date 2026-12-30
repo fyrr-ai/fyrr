@@ -507,13 +507,17 @@ old text. Add a text layer with OCR, then sync and commit again.
 also report **too large** and **unsupported type** (needs v0.3.0). JSON includes
 `stats.too_large` and `stats.unsupported_type` when positive.
 
-**Unread parts** (needs v0.3.0) counts distinct GitLab projects or team mailboxes
-that a sync kind could not read. JSON includes `stats.unread_parts` only when
-positive. For example, `{"forbidden": 2}` means two projects returned `403`.
-A `404` gives `not_found`, a repeated `500` gives `transient_failure`.
-Team mail reports `document_limit` for an oversized mailbox and `unreadable`
-for other mailbox list failures. No names appear. Do not add counts across
-sync kinds, as the same project can fail in each one.
+**Unread parts** (needs v0.3.0) counts the GitLab projects, team mailboxes or
+team calendars that a sync kind could not read. JSON includes `stats.unread_parts`
+only when positive. No names appear. Do not add counts across sync kinds,
+as the same part can fail in each one.
+
+- GitLab and Google Calendar report `forbidden` for a denied request (`403`)
+  and `not_found` for a `404`. GitLab reports `transient_failure` for a repeated `500`.
+- Google Calendar reports `unreadable` for other failures, including a temporary
+  quota refusal (`403`) or an invalid event.
+- Team mail reports `document_limit` for an oversized mailbox and `unreadable`
+  for other mailbox list failures.
 
 The namespace must exist: run [`writer namespace create`](#create-freeze-and-list-namespaces)
 once before the first sync. A dry run works without it.

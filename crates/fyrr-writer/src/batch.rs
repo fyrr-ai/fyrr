@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 pub(crate) fn group_listing(source: &fyrr_core::config::SourceConfig) -> bool {
     match source.provider.as_str() {
         "gitlab" | "outlook" => source.scope.contains_key("group_id"),
-        "gmail" => source.scope.contains_key("group"),
+        "gmail" | "google-calendar" => source.scope.contains_key("group"),
         _ => false,
     }
 }

@@ -23,8 +23,8 @@ from .connector import Gmail, _document, _ids, _read, _verify
 _BODY_ONLY = "body:"
 
 
-def _members(api, group: str) -> dict[str, str]:
-    invalid = ValueError("gmail_group_invalid")
+def _members(api, group: str, prefix: str) -> dict[str, str]:
+    invalid = ValueError(f"{prefix}_group_invalid")
     path = f"/admin/directory/v1/groups/{quote(group)}/members"
     params = {"maxResults": "200", "includeDerivedMembership": "false"}
     seen: set[str] = set()
@@ -68,12 +68,14 @@ def _members(api, group: str) -> dict[str, str]:
         params["pageToken"] = token
 
 
-def group_members(key: Secret, group: str, admin: str) -> tuple[dict[str, str], int]:
+def group_members(
+    key: Secret, group: str, admin: str, *, prefix: str = "gmail"
+) -> tuple[dict[str, str], int]:
     """Return the agreed Directory IDs and addresses, and requests spent on both lists."""
     token = ServiceToken(key, ("admin.directory.group.member.readonly",), admin)
     with client("https://admin.googleapis.com", {}, token=token) as api:
         accounts = consistent_read(
-            lambda: _members(api, group), attempts=2, error="gmail_group_changed"
+            lambda: _members(api, group, prefix), attempts=2, error=f"{prefix}_group_changed"
         )
         return accounts, api.pages
 

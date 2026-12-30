@@ -237,6 +237,8 @@ gmail_part_invalid
 gmail_timestamp_invalid
 gmail_token_invalid
 google_calendar_event_invalid
+google_calendar_group_changed
+google_calendar_group_invalid
 google_calendar_page_invalid
 google_calendar_time_invalid
 google_chat_message_invalid

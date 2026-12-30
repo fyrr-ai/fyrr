@@ -518,12 +518,17 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
                     "use the default API with service_account",
                 ));
             }
-            if source.provider == "gmail" {
+            let group_scope = match source.provider.as_str() {
+                "gmail" => Some(("account", "team mail")),
+                "google-calendar" => Some(("calendar_id", "a calendar group")),
+                _ => None,
+            };
+            if let Some((single, name)) = group_scope {
                 let team = source.scope.contains_key("group");
-                if team == source.scope.contains_key("account") {
+                if team == source.scope.contains_key(single) {
                     issues.push(Issue::error(
                         at("scope"),
-                        "set exactly one of account or group",
+                        format!("set exactly one of {single} or group"),
                     ));
                 }
                 if team {
@@ -531,13 +536,16 @@ pub(crate) fn check_use(config: &Config, discovery: &Discovery) -> Vec<Issue> {
                         issues.push(Issue::error(at("scope.admin"), "required with group"));
                     }
                     if !sync {
-                        issues.push(Issue::error(at("permissions"), "team mail requires sync"));
+                        issues.push(Issue::error(
+                            at("permissions"),
+                            format!("{name} requires sync"),
+                        ));
                     }
                     let profiles = source.settings.get("profiles").and_then(Value::as_array);
                     if !account || profiles.is_some_and(|p| !p.is_empty()) {
                         issues.push(Issue::error(
                             at("settings"),
-                            "team mail requires service_account without profiles",
+                            format!("{name} requires service_account without profiles"),
                         ));
                     }
                 } else if source.scope.contains_key("admin")
@@ -1291,6 +1299,38 @@ mod tests {
                 .message
                 .contains("no installed connector provider")
         );
+        let key = json!({"service_account": {"env": "KEY"}});
+        let token = json!({"access_token": {"env": "TOKEN"}});
+        let single = json!({"calendar_id": "team@example.org"});
+        let group = json!({"group": "team@example.org", "admin": "admin@example.org"});
+        let mut profiles = key.clone();
+        profiles["profiles"] = json!([{"user_id": "reader", "access_token": {"env": "TOKEN"}}]);
+        let mut both = group.clone();
+        both["calendar_id"] = single["calendar_id"].clone();
+        let mut window = single.clone();
+        window["since_days"] = json!(7);
+        let mut admin = single.clone();
+        admin["admin"] = group["admin"].clone();
+        for (settings, scope, mode, valid) in [
+            (&token, &single, "fixed", true),
+            (&key, &group, "sync", true),
+            (&key, &json!({}), "sync", false),
+            (&key, &group, "fixed", false),
+            (&key, &json!({"group": "team@example.org"}), "sync", false),
+            (&key, &both, "sync", false),
+            (&token, &group, "sync", false),
+            (&profiles, &group, "sync", false),
+            (&key, &window, "sync", false),
+            (&key, &admin, "sync", false),
+        ] {
+            let mut config = source(settings.clone(), scope.clone(), mode);
+            config.sources[0].provider = "google-calendar".into();
+            let issues = check_use(&config, &found);
+            let error = issues
+                .iter()
+                .any(|i| i.severity == fyrr_core::config::Severity::Error);
+            assert_eq!(!error, valid, "{scope} {mode} {issues:?}");
+        }
     }
 
     #[test]

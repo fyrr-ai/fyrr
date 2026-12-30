@@ -12,6 +12,7 @@ from uuid import uuid4
 
 import idna
 
+from .. import _http
 from .._delegated import DelegatedSnapshot
 from .._html import text
 from .._http import MAX_ENTRIES, entries
@@ -153,7 +154,9 @@ class GoogleCalendar(DelegatedSnapshot[Settings, Scope]):
 
         key, scope = self.context.settings.service_account, self.context.scope
         assert key and scope.group and scope.admin
-        accounts, self._pages = group_members(key, scope.group, scope.admin)
+        accounts, self._pages = group_members(
+            key, scope.group, scope.admin, prefix="google_calendar"
+        )
         self._sessions: dict = {}
         cutoff = datetime.now(UTC) - timedelta(days=scope.since_days or 90)
         self._since = cutoff.isoformat(timespec="seconds")
@@ -203,17 +206,22 @@ class GoogleCalendar(DelegatedSnapshot[Settings, Scope]):
             yield from self._events(self._client, calendar)
             return
         for uid, account in self._accounts.items():
-            if uid not in self._sessions:
-                self._sessions[uid] = self.context.settings.sessions(
-                    "calendar.events.readonly", subject=account
-                )
             try:
+                if uid not in self._sessions:
+                    self._sessions[uid] = self.context.settings.sessions(
+                        "calendar.events.readonly", subject=account
+                    )
                 yield from self._events(self._sessions[uid], account, uid)
-            except ValueError as error:
-                status = getattr(error, "status", None)
-                if status not in (403, 404) or getattr(error, "transient", False):
+            except (ValueError, _http.ApiError) as error:
+                if str(error) in ("request_limit", "document_limit"):
                     raise
-                self._unread_parts[uid] = "forbidden" if status == 403 else "not_found"
+                status = getattr(error, "status", None)
+                if status == 403 and not getattr(error, "transient", False):
+                    self._unread_parts[uid] = "forbidden"
+                elif status == 404:
+                    self._unread_parts[uid] = "not_found"
+                else:
+                    self._unread_parts.setdefault(uid, "unreadable")
 
     def _events(self, session, calendar: str, uid: str | None = None) -> Iterator[Document]:
         path = f"/calendar/v3/calendars/{quote(calendar, safe='')}/events"

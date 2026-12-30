@@ -76,7 +76,7 @@ checks sharing on one calendar. Team access has only been tested with a simulate
      as each member on their primary calendar.
 3. [Set up synchronized rights](access.md#set-it-up) on a new source.
    Omit `calendar_id`, `profiles`, `access_token` and fixed readers.
-   The connector refuses a group with `permissions = "fixed"` at sync time.
+   `fyrr config check` exits with code `78` for a group with `permissions = "fixed"`.
 
 ```toml
 [[sources]]
@@ -97,9 +97,12 @@ since_days = 90
 [Connect](access.md#connect-accounts-to-people) `usr:google-calendar:calendars:<Directory user ID>`
 to the owner. Each run reads the group twice and stops if the lists disagree.
 When someone leaves or their account is suspended or archived, the next
-permissions sync and commit withdraw access. If a calendar returns `403` or
-`404`, fyrr retains its documents without readers and continues with the
-others. Restoring access requires a successful permissions sync and commit.
+permissions sync and commit withdraw access. If Google refuses a member's
+token, a calendar request fails or an event is invalid, fyrr keeps that
+calendar's documents and continues with the others. The next permissions
+sync and commit hide those documents from everyone. Access returns only
+when both reads of an event match its indexed revision and the writer
+commits the grant.
 
 `since_days` sets a rolling window of 1–365 days back (default 90) with no
 future cutoff. Google filters by event end time, so ongoing events stay in

@@ -334,7 +334,9 @@ def test_team_calendars(monkeypatch):
     known = {}
     calls = []
     directory = iter(())
-    refused = {"c@example.org": 404}
+    failure = None
+    versions = iter(())
+    monkeypatch.setattr("time.sleep", lambda _: None)
     late_refusal = False
     end = datetime.fromisoformat(EVENT["end"]["date"]).replace(tzinfo=UTC)
     now = end + timedelta(days=89)
@@ -353,6 +355,11 @@ def test_team_calendars(monkeypatch):
             status, data = login.token(
                 {k: v[0] for k, v in parse_qs(request.body.decode()).items()}
             )
+            if (
+                failure in ("token400", "token403")
+                and login._tokens[data["access_token"]][0] == "a@example.org"
+            ):
+                return int(failure[-3:]), {}, {}
             return status, data, {}
         url = urlsplit(request.url)
         query = parse_qs(url.query)
@@ -377,9 +384,16 @@ def test_team_calendars(monkeypatch):
         cutoff = datetime.fromisoformat(query["timeMin"][0])
         days = timedelta(days=scope.get("since_days", 90))
         assert cutoff == now - days
-        if account in refused:
-            return refused[account], {}, {}
-        items = [EVENT] if end > cutoff else []
+        event = EVENT
+        if account == "a@example.org":
+            if isinstance(failure, int):
+                return failure, {}, {}
+            if failure == "quota":
+                return 403, {"error": {"errors": [{"reason": "rateLimitExceeded"}]}}, {}
+            event = next(versions, EVENT)
+            if failure == "invalid":
+                event = EVENT | {"visibility": "unknown"}
+        items = [event] if end > cutoff else []
         items.extend(EVENT | {"id": v, "visibility": v} for v in ("private", "confidential"))
         if late_refusal and account == "a@example.org":
             if "pageToken" in query:
@@ -426,11 +440,11 @@ def test_team_calendars(monkeypatch):
             assert not row["readers"] and row["permission_revision"] == "fyrr:require-proof:v1"
             known[row["root_id"]] = row["source_revision"]
         assert len(calls) == 5 and len(login._tokens) == 4
-        a, b = ("google-calendar:a:event123", "google-calendar:b:event123")
+        a, b, c = (f"google-calendar:{uid}:event123" for uid in "abc")
         alice, bob = ("usr:google-calendar:docs:a",), ("usr:google-calendar:docs:b",)
-        assert known.keys() == {a, b}
+        assert known.keys() == {a, b, c}
         calls.clear()
-        assert grants() == {a: alice, b: bob}
+        assert grants() == {a: alice, b: bob, c: ("usr:google-calendar:docs:c",)}
         assert len(calls) == 8 and len(login._tokens) == 8
         calls.clear()
         assert {u.id for batch in source().members(None) for u in batch.users} == {
@@ -439,25 +453,57 @@ def test_team_calendars(monkeypatch):
         assert len(calls) == 2 and len(login._tokens) == 9
         for kind in ("content", "reconcile", "permissions", "members"):
             directory = iter([members, members[1:]])
-            with pytest.raises(ValueError, match="group_changed"):
+            with pytest.raises(ValueError, match="google_calendar_group_changed"):
                 next(source().run(kind, None))
+        directory = iter([[members[0], members[0]]])
+        with pytest.raises(ValueError, match="google_calendar_group_invalid"):
+            grants()
+        with monkeypatch.context() as patch:
+            patch.setattr(_http, "MAX_PAGES", 7)
+            with pytest.raises(ValueError, match="request_limit"):
+                grants()
+        with monkeypatch.context() as patch:
+            patch.setattr(connector, "MAX_ENTRIES", 8)
+            with pytest.raises(ValueError, match="document_limit"):
+                changes()
+
+        members.pop()
+        for failure, reason in (
+            ("token400", "unreadable"),
+            ("token403", "forbidden"),
+            (500, "unreadable"),
+            (401, "unreadable"),
+            ("invalid", "unreadable"),
+            ("quota", "unreadable"),
+            (404, "not_found"),
+            (403, "forbidden"),
+        ):
+            assert grants() == {a: (), b: bob, c: ()}, failure
+            [gone] = changes()
+            assert gone["op"] == "delete" and gone["root_id"] == c
+            listing = source()
+            assert set(next(listing.listing(None)).root_ids) == {a, b}
+            assert listing._unread_counts() == {reason: 1}
+        failure = None
+        del known[c]
+        edited = EVENT | {"location": "Praha"}
+        for pair in ((edited, EVENT), (EVENT, edited)):
+            versions = iter(pair)
+            assert grants() == {a: (), b: bob}
         with monkeypatch.context() as patch:
             patch.setitem(known, a, "previous")
             assert grants() == {a: (), b: bob}
         late_refusal = True
         assert grants() == {a: (), b: bob}
         late_refusal = False
-        refused["a@example.org"] = 403
-        assert grants() == {a: (), b: bob}
-        assert not changes()
-        assert set(next(source().listing(None)).root_ids) == {a, b}
+        failure = 403
         now += timedelta(days=1)
         assert grants() == {a: (), b: ()}
         [gone] = changes()
         assert gone["op"] == "delete" and gone["root_id"] == b
         assert next(source().listing(None)).root_ids == [a]
         scope["since_days"] = 91
-        del refused["a@example.org"]
+        failure = None
         members.pop(0)
         assert grants() == {a: (), b: bob}
         members[0]["status"] = "SUSPENDED"
