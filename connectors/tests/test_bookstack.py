@@ -127,6 +127,7 @@ def test_selected_pages(bookstack):
         (("42", "0"), {"total": True}, "pagination_invalid"),
         (("42", "0"), {"errors": ["partial"]}, "pagination_invalid"),
         (("42", "0"), {"total": 3}, "pagination_invalid"),
+        (("42", "0"), {"data": [{**DRAFT, "id": i} for i in range(1, 102)]}, "pagination_invalid"),
         (("42", "100"), {"data": []}, "pagination_invalid"),
         (("42", "100"), {"data": [DRAFT]}, "pagination_invalid"),
         (("42", "100"), {"data": [{**PAGE, "book_id": 51}]}, "book_mismatch"),
@@ -413,7 +414,7 @@ def test_incomplete_discovery(delegated):
         next(scan(known, {"books": ["unknown"]}).permissions(None))
 
 
-def test_deleted_during_walk(delegated):
+def test_deleted_during_walk(delegated, subtests):
     scan, _, views, _ = delegated
     primary = views[PRIMARY]
     primary[BOOKS] = listing(HANDBOOK, HR)
@@ -426,6 +427,20 @@ def test_deleted_during_walk(delegated):
     [page] = next(scan({}, ALL).content(None)).changes.to_pylist()
     assert page["root_id"] == "bookstack:page:501"
     known = {page["root_id"]: page["source_revision"]}
+    # Losing two pages puts the requested offset beyond the new total.
+    shrunk = listing(*drafts[2:], last)
+    primary["/api/pages", "500"] = {"total": 499, "data": []}
+    with subtests.test("content"):
+        primary[PAGES] = [first, shrunk]
+        [recovered] = next(scan({}, ALL).content(None)).changes.to_pylist()
+        assert recovered == page
+    with subtests.test("permissions"):
+        primary[PAGES] = shrunk
+        views[ALICE] = {**primary, PAGES: [first, shrunk, shrunk]}
+        [grant] = next(scan(known, ALL).permissions(None)).documents
+        assert grant.root_id == page["root_id"] and grant.readers == ("usr:profile:docs:alice",)
+
+    primary["/api/pages", "500"] = {"total": 500, "data": []}
     primary[PAGES] = [listing(), first, {"total": 500, "data": drafts[1:]}]
     primary["/api/pages", "499"] = {"total": 500, "data": []}
     with pytest.raises(ValueError, match="bookstack_pagination_invalid"):

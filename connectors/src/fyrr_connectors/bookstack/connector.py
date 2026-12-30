@@ -56,7 +56,9 @@ def _rows(api, path: str, book: int | None = None) -> Iterator[dict]:
         if size > MAX_ENTRIES:
             raise ValueError("document_limit")
         # API_MAX_ITEM_COUNT can be lower than the requested count.
-        if len(rows) > count or offset + len(rows) > size or (not rows and offset < size):
+        if len(rows) > count or (
+            size >= total and (offset + len(rows) > size or (not rows and offset < size))
+        ):
             raise error
         for row in rows:
             identity = _page_id(row, book) if path == "/api/pages" else row.get("id")
