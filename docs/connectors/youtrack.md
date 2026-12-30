@@ -58,8 +58,12 @@ exclude = ["HR"]
 - To select projects by their exact `shortName` (the `ENG` in `ENG-8`), use
   `projects = ["ENG", "OPS"]`. The optional `exclude` works with either selection.
   Use each name only once per list. Use `*` alone.
-- If an explicit project is missing or archived, or no projects remain, the scan fails
-  with `youtrack_project_mismatch`. Check the short names and the token's access.
+- Every name in `exclude` must match a project exactly, including case. An archived
+  project can stay on the list. A typo or a renamed project stops the scan before
+  it reads any issues. Update `exclude` to the current short name and retry.
+- If a name is missing, a project in `projects` is archived or no projects remain,
+  the scan fails with `youtrack_project_mismatch`. Check the short names and the
+  service token's access.
 - Keep `project_id` for the original single-project requests. It cannot be combined
   with `projects` or `exclude`. The same issue keeps its ID and revision across both modes.
 
@@ -80,10 +84,10 @@ drops out of `["*"]`. A failed page cannot confirm a deletion.
 
 ## Scan cost
 
-With `projects`, fyrr lists projects, then reads [all issues](https://www.jetbrains.com/help/youtrack/devportal/resource-api-issues.html)
+With `projects`, the service account lists projects, then reads [all issues](https://www.jetbrains.com/help/youtrack/devportal/resource-api-issues.html)
 in [creation order](https://www.jetbrains.com/help/youtrack/cloud/search-and-command-attributes.html#sort-attributes)
 so an edit does not move an issue between pages. The 100,000 issue limit counts
-everything the token can list, including issues filtered out. With `project_id` it
+everything the service token can list, including issues filtered out. With `project_id` it
 counts only that project.
 
 For **50,000 issues** in two projects, one content scan takes **503 requests** if
@@ -96,6 +100,11 @@ alone (calculated). A missing issue triggers a second scan to confirm deletions.
 A person who can open only one selected project keeps access to its issues
 when their token returns the indexed revision. Each permissions check reads the issues
 twice with the service token and twice with each personal token.
+
+With `projects`, each personal token searches one selected project at a time.
+Readers need no access to excluded projects. Only issues in selected projects
+count toward a reader's limit. If a reader hits the issue or request limit,
+the permissions or membership check fails without publishing a partial result.
 
 First [set up `sync`](access.md#set-it-up). Each person needs a personal permanent token:
 

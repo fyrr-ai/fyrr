@@ -3,7 +3,6 @@
 import re
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
-from typing import Self
 from urllib.parse import quote
 
 from .._delegated import DelegatedSnapshot
@@ -41,7 +40,7 @@ def _items(api, path: str, fields: str, **filters: str) -> Iterator[dict]:
             yield item
 
 
-def _issue(item, origin: str, projects: str | set[str]) -> Document | None:
+def _issue(item, origin: str, projects: str | dict[str, str]) -> Document | None:
     project = item.get("project")
     project_id = project.get("id") if isinstance(project, dict) else None
     if isinstance(projects, str):
@@ -92,8 +91,6 @@ class YouTrack(DelegatedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
-    _reader_projects: set[str] | None = None
-
     def _client(self):
         settings = self.context.settings
         headers = {
@@ -102,7 +99,7 @@ class YouTrack(DelegatedSnapshot[Settings, Scope]):
         }
         return client(settings.api_endpoint, headers)
 
-    def _projects(self, api) -> set[str]:
+    def _projects(self, api) -> dict[str, str]:
         scope = self.context.scope
         wanted = set(scope.projects or ())
         excluded = set(scope.exclude or ())
@@ -112,7 +109,7 @@ class YouTrack(DelegatedSnapshot[Settings, Scope]):
             name, archived = project.get("shortName"), project.get("archived")
             if (
                 not isinstance(name, str)
-                or not short_name(name)
+                or not name.strip()
                 or name in names
                 or not isinstance(archived, bool)
             ):
@@ -123,29 +120,56 @@ class YouTrack(DelegatedSnapshot[Settings, Scope]):
         if "*" in wanted:
             wanted = set(active)
         selected = wanted - excluded
-        if not selected or not wanted <= active.keys():
+        if not selected or not wanted <= active.keys() or not excluded <= names:
             raise ValueError("youtrack_project_mismatch")
-        return {active[name] for name in selected}
+        if not all(map(short_name, selected)):
+            raise ValueError("youtrack_page_invalid")
+        return {project: name for name, project in active.items() if name in selected}
 
     def access(self) -> dict[str, Grant]:
-        # Even with no profiles, clearing all grants requires a valid selection.
-        if self.context.scope.projects and not self.context.settings.profiles:
-            with self._client() as api:
-                self._projects(api)
+        if self.context.scope.projects:
+            self._scan_failures = frozenset({"document_limit", "request_limit"})
+            # Even with no profiles, clearing all grants requires a valid selection.
+            if not self.context.settings.profiles:
+                with self._client() as api:
+                    self._projects(api)
         return super().access()
 
-    def _delegate(self, profile: Principal) -> Self:
-        reader = super()._delegate(profile)
-        # Only the primary needs to list every named project.
-        if self.context.scope.projects:
-            reader._reader_projects = self._selected
-        return reader
+    def _visible(self, profile: Principal, current: dict[str, str]) -> set[str]:
+        if self.context.scope.project_id is not None:
+            return super()._visible(profile, current)
+        # A reader need not see all named projects and may see many unrelated issues.
+        reader = self._delegate(profile)
+        visible: set[str] = set()
+        scanned = 0
+        with reader._client() as api:
+            for project, name in self._selected.items():
+                query = f"project: {{{name}}} sort by: created asc"
+                matches = set()
+                try:
+                    for item in _items(api, "/api/issues", _FIELDS, query=query):
+                        scanned += 1
+                        if scanned > MAX_ENTRIES:
+                            raise ValueError("document_limit")
+                        doc = _issue(item, api.origin, project)
+                        if doc is None or doc.root_id not in current:
+                            continue
+                        if reader._document_change(doc).source_revision == current[doc.root_id]:
+                            matches.add(doc.root_id)
+                except ValueError as error:
+                    # An invisible project can also be an unknown search term.
+                    # Discard any earlier pages of this project alone.
+                    if getattr(error, "status", None) in (400, 403, 404):
+                        continue
+                    raise
+                visible.update(matches)
+        return visible
 
     def documents(self) -> Iterator[Document]:
         project = self.context.scope.project_id
         with self._client() as api:
             if project is None:
-                self._selected = self._reader_projects or self._projects(api)
+                self._selected = self._projects(api)
                 issues = _items(api, "/api/issues", _FIELDS, query="sort by: created asc")
             else:
                 issues = _items(api, f"/api/admin/projects/{project}/issues", _FIELDS)

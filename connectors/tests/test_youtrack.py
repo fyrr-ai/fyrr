@@ -56,12 +56,17 @@ def youtrack(monkeypatch):
                 pages = pages.get("projects", {})
                 fields = "id,shortName,archived"
             elif url.path == "/api/issues":
-                pages = pages.get("issues", {})
                 order = query.pop("query", None)
-                if callable(pages):
-                    return self.send_json(200, pages(int(skip[0]), order))
-                if order != ["sort by: created asc"]:
-                    return self.send_json(400, {})
+                if order == ["project: {ENG} sort by: created asc"]:
+                    pages = pages["ENG"]
+                elif order == ["project: {OPS} sort by: created asc"]:
+                    pages = pages["OPS"]
+                else:
+                    pages = pages.get("issues", {})
+                    if callable(pages):
+                        return self.send_json(200, pages(int(skip[0]), order))
+                    if order != ["sort by: created asc"]:
+                        return self.send_json(400, {})
             elif url.path != "/api/admin/projects/0-7/issues":
                 return self.send_json(400, {})
             if (
@@ -71,6 +76,8 @@ def youtrack(monkeypatch):
             ):
                 return self.send_json(400, {})
             page = pages[skip[0]]
+            if isinstance(page, int):
+                return self.send_json(page, {})
             self.send_json(200, page() if callable(page) else page)
 
     with Serving(Handler) as server:
@@ -212,12 +219,12 @@ def test_discovery(youtrack):
 
 
 def test_project_selection_fails_closed(youtrack):
-    sync, views, settings, _ = youtrack
+    sync, views, settings, calls = youtrack
     pages = views["Bearer primary"]
     pages.update(projects={"0": [ENG, OLD], "2": []}, issues={"0": []})
     for keys, excluded in (
-        (["ENG", "UNKNOWN"], ["HR"]),
-        (["ENG", "OLD"], ["HR"]),
+        (["ENG", "UNKNOWN"], ["OLD"]),
+        (["ENG", "OLD"], ["OLD"]),
         (["*"], ["ENG"]),
     ):
         with pytest.raises(ValueError, match="youtrack_project_mismatch"):
@@ -234,6 +241,25 @@ def test_project_selection_fails_closed(youtrack):
         pages["projects"]["2"] = page
         with pytest.raises(ValueError, match="youtrack_page_invalid"):
             sync("content", projects=["*"])
+
+    for project, excluded in ((HR, "HRR"), (HR, "hr"), ({**HR, "shortName": "PEOPLE"}, "HR")):
+        calls.clear()
+        pages.update(
+            projects={"0": [ENG, project], "2": []}, issues={"0": [issue(project, 3)], "1": []}
+        )
+        with pytest.raises(ValueError, match="youtrack_project_mismatch"):
+            sync("content", projects=["*"], exclude=[excluded])
+        assert len(calls) == 2  # Stop before the issue listing.
+
+
+def test_archived_exclusion(youtrack):
+    sync, views, *_ = youtrack
+    views["Bearer primary"].update(
+        projects={"0": [ENG, {**HR, "archived": True}, {**OLD, "shortName": "R & D"}], "3": []},
+        issues={"0": [ISSUE, issue(HR, 3)], "2": []},
+    )
+    [row] = sync("content", projects=["*"], exclude=["HR"]).documents[0]["body"]["changes"]
+    assert row["root_id"] == "youtrack:issue:2-8"
 
 
 def test_edit_between_pages(youtrack):
@@ -257,7 +283,8 @@ def test_edit_between_pages(youtrack):
     assert second["metadata"]["updated_at"] == "2023-11-14T22:13:20.124Z"
 
 
-def test_workspace_permissions_and_deletes(youtrack, monkeypatch):
+@pytest.fixture
+def workspace(youtrack, monkeypatch):
     _, views, settings, _ = youtrack
     monkeypatch.setenv("FYRR_TEST_YOUTRACK_ALICE", "alice")
     settings["profiles"] = [{"user_id": "alice", "token": {"env": "FYRR_TEST_YOUTRACK_ALICE"}}]
@@ -271,8 +298,7 @@ def test_workspace_permissions_and_deletes(youtrack, monkeypatch):
     }
     pages = views["Bearer primary"]
     ops = issue(OPS, 9)
-    pages.update(projects={"0": [ENG, OPS], "2": []}, issues={"0": [ISSUE, ops], "2": []})
-    views["Bearer alice"] = {"issues": {"0": [ISSUE], "1": []}}
+    pages.update(projects={"0": [ENG, OPS, HR], "3": []}, issues={"0": [ISSUE, ops], "2": []})
     [content] = runtime.open_connector(source).content(None)
     known = {row["root_id"]: row["source_revision"] for row in content.changes.to_pylist()}
 
@@ -282,16 +308,51 @@ def test_workspace_permissions_and_deletes(youtrack, monkeypatch):
             source, revision_view=(lambda roots: known, lambda: next(revisions, []))
         )
 
+    return source, scan, content, known
+
+
+@pytest.mark.parametrize("kind", ["permissions", "members"])
+@pytest.mark.parametrize("limit", ["document_limit", "request_limit"])
+def test_selected_reader_limit(youtrack, workspace, monkeypatch, kind, limit):
+    _, views, *_ = youtrack
+    source, scan, *_ = workspace
+    source["scope"] = {"projects": ["ENG"]}
+    # Four one-issue pages and an empty page. The primary needs only four requests.
+    pages = {str(i): [issue(ENG, i)] for i in range(4)}
+    pages["4"] = []
+    views["Bearer alice"] = {"ENG": pages, "issues": pages}
+    if limit == "document_limit":
+        monkeypatch.setattr("fyrr_connectors.youtrack.connector.MAX_ENTRIES", 3)
+    else:
+        monkeypatch.setattr("fyrr_connectors._http.MAX_PAGES", 4)
+    with pytest.raises(ValueError, match=f"^{limit}$"):
+        next(getattr(scan(), kind)(None))
+
+
+def test_workspace_permissions_and_deletes(youtrack, workspace, monkeypatch):
+    _, views, _, calls = youtrack
+    source, scan, content, known = workspace
+    monkeypatch.setattr("fyrr_connectors.youtrack.connector.MAX_ENTRIES", 3)
+    pages = views["Bearer primary"]
+    ops = issue(OPS, 9)
+    # Alice can read many unrelated issues. OPS denies access even after a partial page.
+    views["Bearer alice"] = {
+        "issues": {"0": [ISSUE, *(issue(HR, i) for i in range(4))], "5": []},
+        "ENG": {"0": [ISSUE], "1": []},
+        "OPS": {"0": [ops], "1": 403},
+    }
     for keys in (["ENG", "OPS"], ["*"]):
-        source["scope"] = {"projects": keys}
+        calls.clear()
+        source["scope"] = {"projects": keys, "exclude": ["HR"]}
         grants = next(scan().permissions(None)).documents
         assert {grant.root_id: grant.readers for grant in grants} == {
             "youtrack:issue:2-8": ("usr:profile:work:alice",),
             "youtrack:issue:2-9": (),
         }
+        assert calls.count("Bearer alice") == 8  # Two pages per project per pass.
 
     # The issue is gone and OPS disappears. A failed confirmation cannot delete either.
-    pages["projects"] = {"0": [ENG], "1": []}
+    pages["projects"] = {"0": [ENG, HR], "2": []}
     for confirmation in ({"error": "partial"}, [ISSUE], []):
         # Even a stale search hit for OPS no longer belongs to the source.
         walks = iter([[], confirmation])
