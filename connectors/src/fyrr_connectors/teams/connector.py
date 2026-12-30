@@ -4,18 +4,21 @@ import hashlib
 import json
 import re
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
+from fnmatch import fnmatchcase
 from typing import Self
 from urllib.parse import unquote, urlsplit
 
-from .._graph import pages
+from .._graph import GUID, pages
 from .._graph_access import GraphSnapshot
 from .._html import text
 from .._profiles import Principal
-from .._snapshot import Document
+from .._snapshot import MAX_KNOWN, Document
 from ..arrow import Location, Section, Upsert
 from ..config import ConfigError
+from ..connector import ListingBatch
 from ..local_files import _fit
 from ..validate import MAX_METADATA_VALUE_BYTES
 from .config import Scope, Settings
@@ -111,6 +114,7 @@ def _optional(value, kind):
 
 
 def _message(item: dict, scope: Scope, parent: str | None = None) -> _Message | None:
+    assert scope.team_id is not None
     identity = item.get("id")
     if not isinstance(identity, str) or not identity.isascii() or not identity.isdecimal():
         raise ValueError("teams_message_invalid")
@@ -307,6 +311,7 @@ def _thread(api, path, scope: Scope, post: dict, expanded: bool, limit: int) -> 
                 location=Location(kind="message", label=message.label, index=index),
             )
         )
+    assert scope.team_id is not None
     channel = scope.channel_id
     root = f"teams:{scope.team_id.lower()}:{channel}:{parent}"
     return _Thread(
@@ -339,10 +344,109 @@ class Teams(GraphSnapshot[Scope]):
 
     def __init__(self, context):
         super().__init__(context)
+        self._empty_channels: set[str] = set()
+        if context.scope.teams and context.permissions != "fixed":
+            raise ConfigError("scope.teams", 'requires permissions = "fixed"')
         if context.scope.channel_id is None and context.permissions != "fixed":
             raise ConfigError("scope.channel_id", 'required with permissions = "sync"')
 
-    def _channels(self, api, path: str):
+    def _teams(self, api) -> list[str]:
+        scope = self.context.scope
+        if scope.team_id is not None:
+            return [scope.team_id.lower()]
+        assert scope.teams
+        # The shared pager checks counts below /teams/, but not on /teams itself.
+        expected = 0
+
+        def get_page(target, *, params):
+            nonlocal expected
+            data = api.get(target, params=params)
+            if isinstance(data, dict) and "@odata.count" in data:
+                count = data["@odata.count"]
+                values = data.get("value")
+                if type(count) is not int or not isinstance(values, list) or count < len(values):
+                    raise ValueError("graph_response_invalid")
+                expected = max(expected, count)
+            return data
+
+        unmatched = set(scope.teams)
+        selected = []
+        seen = set()
+        for item in pages(
+            api, "/v1.0/teams", params={"$select": "id,displayName,visibility"}, get_page=get_page
+        ):
+            team, name = item.get("id"), item.get("displayName")
+            if (
+                not isinstance(team, str)
+                or not re.fullmatch(GUID, team)
+                or team.lower() in seen
+                or not isinstance(name, str)
+                or not name.strip()
+            ):
+                raise ValueError("graph_response_invalid")
+            seen.add(team.lower())
+            matches = {pattern for pattern in scope.teams if fnmatchcase(name, pattern)}
+            unmatched -= matches
+            visibility = item.get("visibility")
+            if (
+                matches
+                and isinstance(visibility, str)
+                and visibility.lower() == "public"
+                and not any(fnmatchcase(name, pattern) for pattern in scope.exclude or ())
+            ):
+                selected.append(team.lower())
+        if len(seen) < expected:
+            raise ValueError("graph_response_invalid")
+        if unmatched:
+            raise ValueError("teams_scope_mismatch")
+        return selected
+
+    @contextmanager
+    def _part(self, key: str) -> Iterator[None]:
+        try:
+            yield
+        except ValueError as error:
+            reasons = {403: "forbidden", 404: "not_found", 500: "transient_failure"}
+            reason = reasons.get(getattr(error, "status", 0))
+            if not self.context.scope.teams or reason is None:
+                raise
+            self._unread_parts[key] = reason
+
+    def _unread_reason(self, root: str) -> str | None:
+        # A channel ID contains a colon. Only the last colon separates the post.
+        channel = root.rpartition(":")[0]
+        team = root.removeprefix("teams:").partition(":")[0]
+        return self._unread_parts.get(channel) or self._unread_parts.get(team)
+
+    def _protect_empty(self, known: dict[str, str]) -> None:
+        # A newly created channel can legitimately have no posts.
+        if not self._empty_channels:
+            return
+        for root in known:
+            channel = root.rpartition(":")[0]
+            if channel in self._empty_channels:
+                self._unread_parts.setdefault(channel, "transient_failure")
+
+    def _confirm_roots(self, known: dict[str, str], missing: set[str]) -> set[str]:
+        confirmed = super()._confirm_roots(known, missing)
+        self._protect_empty(known)
+        return confirmed
+
+    def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
+        if not self.context.scope.teams:
+            yield from super().listing(cursor)
+            return
+        roots = self._roots({}) | self._roots({})
+        if self._unread_parts or self._empty_channels:
+            known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
+            self._protect_empty(known)
+            roots.update(root for root in known if self._unread_reason(root))
+        complete = self.context.next_revisions is not None or not (
+            self._unread_parts or self._empty_channels
+        )
+        yield from self.listing_batches(cursor, sorted(roots), lambda: complete)
+
+    def _channels(self, api, team: str, path: str):
         scope = self.context.scope
         if scope.channel_id is not None:
             yield scope
@@ -363,23 +467,36 @@ class Teams(GraphSnapshot[Scope]):
             seen.add(channel)
             if kind == "standard":
                 found = True
-                yield Scope.parse({"team_id": scope.team_id, "channel_id": channel})
-        if not found:
+                yield Scope.parse({"team_id": team, "channel_id": channel})
+        if not found and not scope.teams:
             raise ValueError("teams_channel_invalid")
+        if not seen:
+            self._unread_parts[team] = "transient_failure"
+
+    def _threads(self, api, team: str) -> Iterator[_Thread]:
+        base = f"/v1.0/teams/{team}/channels"
+        with self._part(team):
+            for scope in self._channels(api, team, base):
+                path = f"{base}/{scope.channel_id}/messages"
+                key = f"teams:{team}:{scope.channel_id}"
+                with self._part(key):
+                    empty = True
+                    for post, expanded in _posts(api, path):
+                        empty = False
+                        thread = _thread(
+                            api, path, scope, post, expanded, self.context.limits.document_max_bytes
+                        )
+                        if thread is not None:
+                            yield thread
+                    if empty and self.context.scope.teams:
+                        self._empty_channels.add(key)
 
     def documents(self) -> Iterator[Document]:
-        base = f"/v1.0/teams/{self.context.scope.team_id.lower()}/channels"
         waiting: list[_Thread] = []
         shown: set[str] = set()
         with self._client() as api:
-            for scope in self._channels(api, base):
-                path = f"{base}/{scope.channel_id}/messages"
-                for post, expanded in _posts(api, path):
-                    thread = _thread(
-                        api, path, scope, post, expanded, self.context.limits.document_max_bytes
-                    )
-                    if thread is None:
-                        continue
+            for team in self._teams(api):
+                for thread in self._threads(api, team):
                     if thread.shown - shown:
                         shown |= thread.shown
                         yield from [t for t in waiting if t.lacking <= shown]
@@ -396,6 +513,7 @@ class Teams(GraphSnapshot[Scope]):
         delegate = super()._delegate(profile)
         delegate._known = self._known
         scope = self.context.scope
+        assert scope.team_id is not None
         path = f"/v1.0/teams/{scope.team_id.lower()}/channels/{scope.channel_id}"
         with delegate._client() as api:
             # An enabled account can still be a guest in the hosting tenant.

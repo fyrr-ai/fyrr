@@ -6,9 +6,10 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
 from fake_http import JsonHandler, Serving
+from file_scans import scan as open_scan
 from test_onedrive import graph_object
 
-from fyrr_connectors import _http, runtime, testkit
+from fyrr_connectors import _http, _snapshot, runtime, testkit
 from fyrr_connectors.config import ConfigError
 
 TEAM = "c5016ea0-d0a7-42db-aa67-463aea143149"
@@ -22,11 +23,11 @@ ROOT = f"teams:{TEAM}:{CHANNEL}"
 STAMP = "2026-03-01T10:00:00Z"
 
 
-def message(identity, parent=None, channel=CHANNEL):
+def message(identity, parent=None, channel=CHANNEL, team=TEAM):
     return {
         "@odata.type": "#microsoft.graph.chatMessage",
         "id": identity,
-        "channelIdentity": graph_object("channelIdentity", teamId=TEAM, channelId=channel),
+        "channelIdentity": graph_object("channelIdentity", teamId=team, channelId=channel),
         "replyToId": parent,
         "messageType": "message",
         "deletedDateTime": None,
@@ -366,6 +367,167 @@ def test_whole_team(monkeypatch):
         assert {r["root_id"] for r in changes if r["op"] == "upsert"} == {
             f"teams:{TEAM}:{channels[0]}:{i}" for i in range(50)
         }
+
+
+TEAMS = "/v1.0/teams"
+OTHER = "aa016ea0-d0a7-42db-aa67-463aea143149"
+SECOND = "19:xyz@thread.tacv2"
+
+
+@pytest.fixture
+def organization(monkeypatch):
+    monkeypatch.setenv("FYRR_TEAMS_PRIMARY", "primary")
+    monkeypatch.setattr(_http.time, "sleep", lambda _: None)
+    calls = []
+    answers = {
+        TEAMS: {"value": [{"id": TEAM, "displayName": "Engineering ČR", "visibility": "Public"}]},
+        f"{TEAMS}/{TEAM}/channels": {"value": [listed_channel(CHANNEL, "standard")]},
+        PATH: {"value": [dict(message("7"), replies=[])]},
+    }
+
+    class Handler(JsonHandler):
+        def do_GET(self):
+            url = urlsplit(self.path)
+            key = self.path if "$skiptoken" in url.query else url.path
+            calls.append(key)
+            data = answers.get(key, 400)
+            if isinstance(data, list):
+                data = data.pop(0)
+            if isinstance(data, int):
+                return self.send_json(data, {})
+            self.send_json(200, data)
+
+    with Serving(Handler) as server:
+        settings = {
+            "api_endpoint": server.endpoint,
+            "access_token": {"env": "FYRR_TEAMS_PRIMARY"},
+        }
+        yield settings, answers, calls
+
+
+def changes(connector):
+    return [row for batch in connector.content(None) for row in batch.changes.to_pylist()]
+
+
+def test_public_teams(organization):
+    settings, answers, calls = organization
+    first = answers[TEAMS]
+    next_page = TEAMS + "?$skiptoken=next%2B"
+    first["@odata.nextLink"] = settings["api_endpoint"] + next_page
+    teams = answers[next_page] = {"value": []}
+    for i, visibility in enumerate(("private", "hiddenMembership", None, "unknown", "public ")):
+        team = {"id": f"{i:08d}" + TEAM[8:], "displayName": f"Engineering {i}"}
+        if visibility is not None:
+            team["visibility"] = visibility
+        teams["value"].append(team)
+    teams["value"].append({"id": TENANT, "displayName": "Social Club", "visibility": "public"})
+    channels = f"{TEAMS}/{TEAM}/channels"
+    answers[channels]["value"].extend(
+        [
+            listed_channel("19:p@thread.tacv2", "private"),
+            listed_channel("19:s@thread.tacv2", "shared"),
+            {"id": "19:u@thread.tacv2"},
+        ]
+    )
+    answers[PATH]["value"][0]["body"]["content"] = "<p>明日\ud83e!</p>"
+    [legacy] = changes(open_scan("teams", settings, {"team_id": TEAM.upper()}, {}))
+    assert calls == [channels, PATH]
+    assert legacy["root_id"] == f"{ROOT}:7"
+    assert legacy["source_revision"] == (
+        "dd2ac4cecfe67c752ef033adcdad7fee74b6d6ee9638884e1dd94646c791ecaa"
+    )
+    assert legacy["sections"][0]["text"].endswith("明日?!")
+    scope = {"teams": ["*"], "exclude": ["Social*"]}
+    calls.clear()
+    assert changes(open_scan("teams", settings, scope, {})) == [legacy]
+    assert calls == [TEAMS, next_page, channels, PATH]
+    known = {legacy["root_id"]: legacy["source_revision"]}
+    teams["value"].append({"id": OTHER, "displayName": "Operations", "visibility": "public"})
+    answers[channels]["value"].append(listed_channel(SECOND, "standard"))
+    answers[PATH.replace(CHANNEL, SECOND)] = {
+        "value": [dict(message("8", channel=SECOND), replies=[])]
+    }
+    answers[channels.replace(TEAM, OTHER)] = {"value": [listed_channel(CHANNEL, "standard")]}
+    answers[PATH.replace(TEAM, OTHER)] = {"value": [dict(message("7", team=OTHER), replies=[])]}
+    new = changes(open_scan("teams", settings, scope, known))
+    assert {row["root_id"] for row in new} == {
+        f"teams:{TEAM}:{SECOND}:8",
+        f"teams:{OTHER}:{CHANNEL}:7",
+    }
+    for pattern in ("Engineering*", "Engineering ČR"):
+        assert changes(open_scan("teams", settings, {"teams": [pattern]}, known)) == new[:1]
+    known.update((row["root_id"], row["source_revision"]) for row in new)
+    # A team absent from just one complete list still owns both threads.
+    answers[TEAMS] = [dict(first, value=[]), first]
+    assert not changes(open_scan("teams", settings, scope, known))
+    answers[TEAMS] = first
+    first["value"][0]["visibility"] = "private"
+    calls.clear()
+    rows = changes(open_scan("teams", settings, scope, known))
+    assert calls.count(TEAMS) == calls.count(next_page) == 2 and channels not in calls
+    assert {(row["op"], row["root_id"]) for row in rows} == {
+        ("delete", f"{ROOT}:7"),
+        ("delete", f"teams:{TEAM}:{SECOND}:8"),
+    }
+    first["value"].clear()
+    assert changes(open_scan("teams", settings, scope, known)) == rows
+    teams["@odata.count"] = 20
+    with pytest.raises(ValueError, match="graph_response_invalid"):
+        changes(open_scan("teams", settings, scope, known))
+    answers[next_page] = 403
+    with pytest.raises(ValueError, match="http_failure"):
+        changes(open_scan("teams", settings, scope, known))
+
+
+@pytest.mark.parametrize(("team_error", "channel_error"), [(403, 500), (500, 403)])
+def test_unread_teams_and_channels(organization, team_error, channel_error):
+    settings, answers, _ = organization
+    scope = {"teams": ["*"]}
+    answers[TEAMS]["value"].append({"id": OTHER, "displayName": "Sales", "visibility": "public"})
+    answers[f"{TEAMS}/{OTHER}/channels"] = team_error
+    empty = "19:empty@thread.tacv2"
+    for channel, answer in ((SECOND, channel_error), (empty, {"value": []})):
+        answers[f"{TEAMS}/{TEAM}/channels"]["value"].append(listed_channel(channel, "standard"))
+        answers[PATH.replace(CHANNEL, channel)] = answer
+    held = {f"teams:{OTHER}:{CHANNEL}:7", f"teams:{TEAM}:{SECOND}:7", f"teams:{TEAM}:{empty}:7"}
+    known = dict.fromkeys(held | {f"{ROOT}:8"}, "old")
+    connector = open_scan("teams", settings, scope, known)
+    assert [(row["op"], row["root_id"]) for row in changes(connector)] == [
+        ("upsert", f"{ROOT}:7"),
+        ("delete", f"{ROOT}:8"),
+    ]
+    assert connector._unread_counts() == {"forbidden": 1, "transient_failure": 2}
+    [listing] = open_scan("teams", settings, scope, known).listing(None)
+    assert listing.complete and set(listing.root_ids) == held | {f"{ROOT}:7"}
+    result = testkit.run_sync("teams", "reconcile", settings=settings, scope=scope)
+    assert not result.documents[-1]["body"]["complete"]
+
+
+def test_team_selection_and_limits(organization, monkeypatch):
+    settings, answers, _ = organization
+    scope = {"teams": ["*"]}
+    for invalid in (
+        {},
+        {"teams": []},
+        {"teams": [" "]},
+        dict(scope, team_id=TEAM),
+        dict(scope, channel_id=CHANNEL),
+        {"team_id": TEAM, "exclude": ["*"]},
+    ):
+        with pytest.raises(ConfigError):
+            open_scan("teams", settings, invalid, {})
+    with pytest.raises(ConfigError, match="fixed"):
+        open_scan("teams", settings, scope, {}, readers=())
+    with pytest.raises(ValueError, match="teams_scope_mismatch"):
+        changes(open_scan("teams", settings, {"teams": ["Typo"]}, {}))
+    with monkeypatch.context() as patch:
+        patch.setattr(_http, "MAX_PAGES", 2)
+        with pytest.raises(ValueError, match="request_limit"):
+            changes(open_scan("teams", settings, scope, {}))
+    monkeypatch.setattr(_snapshot, "MAX_ENTRIES", 1)
+    answers[PATH]["value"].append(dict(message("8"), replies=[]))
+    with pytest.raises(ValueError, match="document_limit"):
+        changes(open_scan("teams", settings, scope, {}))
 
 
 def test_thread_quarantine_and_deletion(teams):
