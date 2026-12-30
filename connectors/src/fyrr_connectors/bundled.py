@@ -45,7 +45,7 @@ MediaWiki reads selected public pages.
 Zulip reads channel messages.
 IMAP reads messages from one mailbox.
 Intercom reads public Help Center articles.
-ClickUp reads List tasks. Linear reads team issues. monday.com reads board items.
+ClickUp reads List or Space tasks. Linear reads team issues. monday.com reads board items.
 YouTrack reads unrestricted project issues. Jira Data Center skips issues with security levels.
 """
 
@@ -168,7 +168,9 @@ def box() -> dict[str, Any]:
 
 
 def clickup() -> dict[str, Any]:
-    return _cloud_info("clickup", "ClickUp", "ClickUp List tasks", fixed_first=True) | {
+    return _cloud_info(
+        "clickup", "ClickUp", "ClickUp tasks in one List or selected Spaces", fixed_first=True
+    ) | {
         "min_sdk_version": "0.1.4",
     }
 

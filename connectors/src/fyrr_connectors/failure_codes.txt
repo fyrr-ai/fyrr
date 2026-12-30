@@ -50,6 +50,7 @@ box_token_refused
 box_tree_limit
 clickup_page_invalid
 clickup_scope_mismatch
+clickup_spaces_invalid
 clickup_task_invalid
 coda_content_limit
 coda_id_invalid

@@ -280,7 +280,7 @@ export const navigation = [
       [
         "connectors/clickup.md",
         "ClickUp",
-        "Tasks and subtasks in one List."
+        "Tasks and subtasks in one List or selected Spaces."
       ],
       [
         "connectors/coda.md",

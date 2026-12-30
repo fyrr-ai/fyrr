@@ -1,12 +1,14 @@
-"""ClickUp List reads over HTTP through the installed provider and Arrow contract."""
+"""ClickUp reads over HTTP through the installed provider and Arrow contract."""
 
 from dataclasses import asdict
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fake_http import JsonHandler, Serving
+from jsonschema import Draft202012Validator
 
-from fyrr_connectors import runtime, testkit
+from fyrr_connectors import ConfigError, _http, _snapshot, runtime, testkit
+from fyrr_connectors.clickup.config import Scope
 
 TASK = {
     "id": "9hx",
@@ -91,6 +93,10 @@ def test_list_tasks(clickup, monkeypatch):
             clickup("content", *pages, reset=reset)
     assert waits == [9.5]
     assert first["root_id"] == "clickup:task:9hx"
+    assert (
+        first["source_revision"]
+        == "8e93ee39d88113e2fd759c119f4570a843065191fd71dd7b4b59c037dbe862f3"
+    )
     assert first["readers"] == second["readers"] == empty_desc["readers"] == ["grp:ops"]
     assert first["sections"][0]["text"] == "Přehled\n\n**修正**"
     assert second["sections"][0]["text"] == "Přehled\n\n修正"
@@ -218,3 +224,288 @@ def test_delegated_tasks(monkeypatch):
         with pytest.raises(ValueError, match="duplicate user ID"):
             scan()
         assert not seen
+
+
+WORKSPACE = {"workspace_id": "9", "spaces": ["*"], "exclude": ["3"]}
+PUBLIC = [{"id": "1", "private": False}, {"id": "2", "private": False}]
+ONE = {**TASK, "id": "one", "space": {"id": "1"}}
+TWO = {**TASK, "id": "two", "space": {"id": "2"}, "list": {"id": "43", "access": True}}
+
+
+def test_workspace_scope():
+    schema = Draft202012Validator(Scope.json_schema())
+    for scope in ({"list_id": 42}, WORKSPACE, {**WORKSPACE, "spaces": ["1", "2"]}):
+        schema.validate(scope)
+        Scope.parse(scope)
+    for scope in (
+        {},
+        {"list_id": 42, "exclude": ["3"]},
+        {"list_id": 42, "workspace_id": "9"},
+        {"list_id": 42, "spaces": ["*"]},
+        {"list_id": 42, **WORKSPACE},
+        {"workspace_id": "9"},
+        {"spaces": ["1"]},
+        {**WORKSPACE, "workspace_id": "0"},
+        {**WORKSPACE, "workspace_id": "9\n"},
+        {**WORKSPACE, "spaces": []},
+        {**WORKSPACE, "spaces": ["*", "2"]},
+        {**WORKSPACE, "spaces": ["1", "1"]},
+        {**WORKSPACE, "spaces": ["abc"]},
+        {**WORKSPACE, "exclude": ["*"]},
+        {**WORKSPACE, "exclude": ["-1"]},
+    ):
+        assert not schema.is_valid(scope)
+        with pytest.raises(ConfigError):
+            Scope.parse(scope)
+    with pytest.raises(ConfigError, match="overlap"):
+        Scope.parse({**WORKSPACE, "spaces": ["1", "3"]})
+
+
+@pytest.fixture
+def workspace(monkeypatch):
+    monkeypatch.setenv("FYRR_TEST_CLICKUP", "primary")
+    monkeypatch.setenv("FYRR_TEST_READER", "alice")
+    spaces = {
+        "primary": {"spaces": [*PUBLIC, {"id": "3", "private": False}]},
+        "alice": {"spaces": PUBLIC[:1]},
+    }
+    pages = {
+        "primary": [{"tasks": [ONE, TWO], "last_page": True}],
+        "alice": [{"tasks": [ONE, TWO], "last_page": True}],
+    }
+    requests = []
+
+    class Handler(JsonHandler):
+        def do_GET(self):
+            auth = self.headers["Authorization"]
+            url = urlsplit(self.path)
+            query = parse_qs(url.query)
+            if url.path == "/api/v2/team/9/space" and query == {"archived": ["false"]}:
+                response = spaces[auth]
+            elif url.path == "/api/v2/list/42/task" and query["page"] == ["0"]:
+                response = pages[auth][0]
+            elif url.path == "/api/v2/team/9/task":
+                page = int(query.pop("page")[0])
+                requests.append((auth, page, query.pop("space_ids[]")))
+                if query != {
+                    "subtasks": ["true"],
+                    "include_closed": ["true"],
+                    "include_markdown_description": ["true"],
+                    "order_by": ["id"],
+                } or page >= len(pages[auth]):
+                    return self.send_json(400, {})
+                response = pages[auth][page]
+            else:
+                return self.send_json(400, {})
+            if isinstance(response, tuple):
+                return self.send_json(*response)
+            if isinstance(response, int):
+                return self.send_json(response, {})
+            self.send_json(200, response)
+
+    with Serving(Handler) as server:
+        source = {
+            "source_id": "ops",
+            "provider": "clickup",
+            "permissions": "sync",
+            "settings": {
+                "api_endpoint": server.endpoint,
+                "profiles": [{"user_id": "alice", "token": {"env": "FYRR_TEST_READER"}}],
+                "token": {"env": "FYRR_TEST_CLICKUP"},
+            },
+            "scope": dict(WORKSPACE),
+            "limits": asdict(testkit.DEFAULT_LIMITS),
+        }
+
+        def scan(known=None):
+            revisions = iter([known or {}])
+            return runtime.open_connector(
+                source, revision_view=(lambda roots: known, lambda: next(revisions, []))
+            )
+
+        yield source, spaces, pages, requests, scan
+
+
+def test_workspace_tasks(workspace):
+    source, spaces, pages, requests, _ = workspace
+    spaces["primary"]["spaces"].extend(
+        [{"id": "4", "private": True}, {"id": "5", "private": False, "archived": True}]
+    )
+    visible = dict(ONE)
+    del visible["archived"]
+    pages["primary"] = [
+        {
+            "tasks": [
+                {**ONE, "id": "mismatch", "list_id": "43"},
+                {**ONE, "id": "other", "list": {**ONE["list"], "space_id": "4"}},
+                {**ONE, "id": "denied", "list": {"id": "42", "access": False}},
+                {**ONE, "id": "archived", "archived": True},
+                *({**ONE, "id": s, "space": {"id": s}} for s in ("3", "4", "5", "7")),
+            ],
+            "last_page": False,
+        },
+        {"tasks": [visible]},
+        {"tasks": [TWO]},
+        {"tasks": []},
+    ]
+
+    def read():
+        result = testkit.run_sync(
+            "clickup", "content", settings=source["settings"], scope=source["scope"]
+        )
+        return [
+            (r["root_id"], r["metadata"]["project"]) for r in result.documents[0]["body"]["changes"]
+        ]
+
+    both = [("clickup:task:one", "42"), ("clickup:task:two", "43")]
+    assert read() == both
+    assert requests == [("primary", n, ["1", "2"]) for n in range(4)]
+    spaces["primary"]["spaces"].append({"id": "6", "private": False})
+    pages["primary"][-1] = {
+        "tasks": [{**ONE, "id": "six", "space": {"id": "6"}}],
+        "last_page": True,
+    }
+    assert read() == [*both, ("clickup:task:six", "42")]
+    assert requests[-1] == ("primary", 3, ["1", "2", "6"])
+    source["scope"]["spaces"] = ["1", "2", "4", "5"]
+    assert read() == both
+    assert requests[-1] == ("primary", 3, ["1", "2"])
+
+
+def test_uncertain_workspace(workspace):
+    source, spaces, _, requests, scan = workspace
+    source["settings"]["profiles"] = []
+    complete = spaces["primary"]
+    for response, reason in (
+        (403, "http_failure"),
+        ((200, complete, {"Content-Range": "items 0-2/4"}), "clickup_page_invalid"),
+    ):
+        spaces["primary"] = response
+        with pytest.raises(ValueError, match=reason):
+            next(scan().permissions(None))
+    for response in (
+        {"spaces": []},
+        {"spaces": PUBLIC},  # The excluded ID disappeared.
+        {"spaces": [{"id": "3", "private": False}]},
+        {"spaces": [*PUBLIC, {"id": "3"}]},
+        {**complete, "last_page": False},
+        {**complete, "next": "more"},
+        {**complete, "err": "denied"},
+        {"spaces": [*complete["spaces"], PUBLIC[0]]},
+        complete,
+    ):
+        if response is complete:
+            source["scope"]["spaces"] = ["1", "99"]
+        spaces["primary"] = response
+        for kind in ("content", "listing", "permissions", "members"):
+            with pytest.raises(ValueError, match="clickup_spaces_invalid"):
+                next(getattr(scan({"clickup:task:old": "rev"}), kind)(None))
+    assert not requests
+
+
+@pytest.mark.parametrize(
+    "task",
+    [
+        TASK,
+        {k: v for k, v in ONE.items() if k != "list"},
+        {**ONE, "list": None},
+        {**ONE, "list": {"access": True}},
+        {**ONE, "space": {"id": 1}},
+    ],
+)
+def test_damaged_workspace_task(workspace, task):
+    _, _, pages, _, scan = workspace
+    pages["primary"] = [{"tasks": [task], "last_page": True}]
+    for kind in ("content", "listing"):
+        with pytest.raises(ValueError, match="clickup_task_invalid"):
+            next(getattr(scan({"clickup:task:old": "rev"}), kind)(None))
+
+
+def test_failed_workspace_page(workspace):
+    _, _, pages, _, scan = workspace
+    known = {"clickup:task:old": "rev"}
+    for failure, reason in ((403, "http_failure"), ({"tasks": []}, "clickup_page_invalid")):
+        pages["primary"] = [{"tasks": [ONE], "last_page": False}, failure]
+        batches = scan(known).content(None)
+        [upsert] = next(batches).changes.to_pylist()
+        assert upsert["op"] == "upsert"
+        with pytest.raises(ValueError, match=reason):
+            next(batches)
+        with pytest.raises(ValueError, match=reason):
+            next(scan(known).listing(None))
+
+
+@pytest.mark.parametrize("scope", [WORKSPACE, {"list_id": 42}], ids=["workspace", "list"])
+@pytest.mark.parametrize("status", [401, 404])
+@pytest.mark.parametrize("kind", ["permissions", "members"])
+def test_reader_denial(workspace, monkeypatch, scope, status, kind):
+    source, spaces, pages, _, scan = workspace
+    source["scope"] = scope
+    monkeypatch.setenv("FYRR_TEST_BOB", "bob")
+    source["settings"]["profiles"].append({"user_id": "bob", "token": {"env": "FYRR_TEST_BOB"}})
+    spaces["bob"] = spaces["alice"]
+    for account in ("primary", "alice", "bob"):
+        pages[account] = [{"tasks": [ONE], "last_page": True}]
+    [batch] = scan().content(None)
+    [row] = batch.changes.to_pylist()
+    known = {row["root_id"]: row["source_revision"]}
+
+    def readers():
+        connector = scan(known)
+        if kind == "members":
+            return [user.id for user in next(connector.members(None)).users]
+        [grant] = next(connector.permissions(None)).documents
+        assert grant.root_id == row["root_id"]
+        return [reader.removeprefix("usr:") for reader in grant.readers]
+
+    assert readers() == ["profile:ops:alice", "profile:ops:bob"]
+    if "workspace_id" in scope:
+        spaces["bob"] = status
+    else:
+        pages["bob"] = [status]
+    assert readers() == ["profile:ops:alice"]
+    pages["primary"] = [status]
+    with pytest.raises(ValueError, match="http_failure"):
+        readers()
+
+
+def test_workspace_reader(workspace, monkeypatch):
+    source, spaces, pages, requests, scan = workspace
+    source["scope"]["spaces"] = ["1", "2"]
+    [batch] = scan().content(None)
+    known = {row["root_id"]: row["source_revision"] for row in batch.changes.to_pylist()}
+    grants = next(scan(known).permissions(None)).documents
+    assert {g.root_id: g.readers for g in grants} == {
+        "clickup:task:one": ("usr:profile:ops:alice",),
+        "clickup:task:two": (),
+    }
+    assert requests[-1] == ("alice", 0, ["1"])
+    assert [u.id for u in next(scan(known).members(None)).users] == ["profile:ops:alice"]
+
+    spaces["alice"] = {"spaces": []}
+    assert not next(scan(known).members(None)).users
+    assert requests[-1][0] == "primary"
+    spaces["alice"] = {"spaces": PUBLIC[:1]}
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    for kind in ("permissions", "members"):
+        for failure, reason in (
+            (400, "http_failure"),
+            ({"tasks": [TASK], "last_page": True}, "clickup_task_invalid"),
+            (500, "transient_failure"),
+            (429, "rate_header_invalid"),
+            ((429, {}, {"X-RateLimit-Reset": "0"}), "rate_limited"),
+        ):
+            pages["alice"] = [failure]
+            with pytest.raises(ValueError, match=reason):
+                next(getattr(scan(known), kind)(None))
+        extra = {**ONE, "id": "extra"}
+        with monkeypatch.context() as patch:
+            patch.setattr(_snapshot, "MAX_ENTRIES", 2)
+            pages["alice"] = [{"tasks": [ONE, extra, {**extra, "id": "third"}], "last_page": True}]
+            with pytest.raises(ValueError, match="document_limit"):
+                next(getattr(scan(known), kind)(None))
+        with monkeypatch.context() as patch:
+            patch.setattr(_http, "MAX_PAGES", 2)
+            pages["alice"] = [{"tasks": [ONE], "last_page": False}, {"tasks": [extra]}]
+            with pytest.raises(ValueError, match="request_limit"):
+                next(getattr(scan(known), kind)(None))
