@@ -1,6 +1,10 @@
 """Resolve only the frozen source bytes a caller can fetch in one publication."""
 
+import shutil
+import sys
+from collections.abc import Iterator
 from importlib import import_module
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -10,6 +14,20 @@ from fyrr_client import Client
 from fyrr_client.models import FetchDocument, WriteRow
 
 from .conftest import ROOT, WRITE_TIMEOUT, Deployment
+
+sys.path.insert(0, str(ROOT / "examples/software-factory"))
+from code_memory import replay  # type: ignore[import-not-found]
+
+sys.path.pop(0)
+
+FULL = Path(shutil.which("fyrr") or "fyrr")
+
+
+@pytest.fixture(params=replay.readers(FULL))
+def deployment(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Deployment]:
+    # Only explicit writes may advance the publication between fetch pages.
+    with replay.deployment(FULL, request.param, tmp_path, "code_scip") as instance:
+        yield instance
 
 
 def test_scip(deployment: Deployment, monkeypatch: pytest.MonkeyPatch) -> None:
