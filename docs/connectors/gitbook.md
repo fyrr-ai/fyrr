@@ -52,6 +52,10 @@ exclude = ["sp_hr"]
 `spaces = ["sp_1", "sp_2"]`. Both forms omit style-guide spaces and any ID in
 the optional `exclude` list. Keep `space_id` on its own to read just one space.
 
+The main account must be able to list every ID in `spaces` and `exclude`. If an
+ID is missing or no spaces remain after filtering, the run stops before reading
+pages. Check the IDs and the account's access. Reader profiles can see fewer spaces.
+
 Each content run lists the organization again. It skips the tree and pages of an
 unchanged space when the saved revision and indexed pages still match. A new or
 changed space gets a full read. The cursor holds up to 494 space revisions.
@@ -81,16 +85,17 @@ space for its tree and one per document page. With `space_id`, two requests plus
 one per page leave room for 9,998 pages under the [10,000-request limit](README.md#what-every-connector-does).
 
 For **10,000 pages** in 100 spaces of 100 pages each, 10,101 requests exceed that
-limit. Split the spaces into four sources of 25 explicit IDs each. The first
-read takes 4 × 2,526 = 10,104 requests, about 2 hours and 1 minute at
+limit. Split the spaces into five sources of 20 explicit IDs each. The first
+read takes 5 × 2,021 = 10,105 requests, about 2 hours and 1 minute at
 [GitBook's rate of 5,000 requests per hour](https://gitbook.com/docs/developers/gitbook-api/rate-limiting).
 That is the request time at a steady rate, excluding retries, embedding and commit.
-If you run each source in one burst, start one per hourly quota window. With no
-changes, the next content run takes four requests in total.
+With no changes, the next content run takes five requests in total.
 
-Reconciliation walks twice and keeps its own cursor. With `sync`, permissions and
-members each make two fresh walks for the main account and each reader profile.
-Include these reads when sizing a source.
+Reconciliation walks twice and keeps its own cursor. The first reconciliation
+takes 4,042 requests per source. Schedule it in a separate hourly quota window
+from the first content run. With `sync`, permissions and members each make two
+fresh walks for the main account and each reader profile. Include these reads
+when sizing a source.
 
 ## Synchronized access
 

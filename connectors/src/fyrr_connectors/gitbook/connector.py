@@ -10,7 +10,7 @@ from datetime import datetime
 from .._delegated import DelegatedSnapshot
 from .._http import MAX_ENTRIES, entries
 from .._profiles import Principal
-from .._snapshot import MAX_KNOWN, Document
+from .._snapshot import MAX_KNOWN, Document, Grant
 from .._snapshot_http import client
 from ..arrow import Upsert, document_changes
 from ..config import ConfigError
@@ -106,7 +106,7 @@ def _document(page, detail, space: str, revision: str) -> Document:
     )
 
 
-def _spaces(api, scope: Scope) -> Iterator[dict]:
+def _spaces(api, scope: Scope, *, personal: bool = False) -> list[dict]:
     if scope.space_id is not None:
         info = api.get(f"/v1/spaces/{scope.space_id}", params={})
         if (
@@ -115,14 +115,15 @@ def _spaces(api, scope: Scope) -> Iterator[dict]:
             or info.get("id") != scope.space_id
         ):
             raise ValueError("gitbook_space_invalid")
-        yield info
-        return
+        return [info]
 
     path = f"/v1/orgs/{scope.organization_id}/spaces"
     params: dict = {"limit": 1000}
     cursors: set[str] = set()
     seen: set[str] = set()
     wanted, excluded = set(scope.spaces or ()), set(scope.exclude or ())
+    # Validate the whole selection before any page can reach a content batch.
+    selected = []
     total = None
     while True:
         data, headers = api.get_with_headers(path, params=params)
@@ -153,11 +154,13 @@ def _spaces(api, scope: Scope) -> Iterator[dict]:
             if info.get("type") == "styleguide" or space in excluded:
                 continue
             if "*" in wanted or space in wanted:
-                yield info
+                selected.append(info)
         if "next" not in data:
             if total is not None and len(seen) != total:
                 raise ValueError("invalid_page")
-            return
+            if not personal and (not selected or (wanted - {"*"}) - seen or excluded - seen):
+                raise ValueError("gitbook_space_invalid")
+            return selected
         link = data["next"]
         page = link.get("page") if isinstance(link, dict) else None
         if not items or not isinstance(page, str) or not page.strip() or page in cursors:
@@ -188,6 +191,7 @@ class GitBook(DelegatedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
     _saved: set[str] | None = None
+    _personal = False
 
     def _unread_reason(self, root: str) -> str | None:
         return self._unread_parts.get(_space(root))
@@ -272,23 +276,34 @@ class GitBook(DelegatedSnapshot[Settings, Scope]):
         self._saved = None
         return super()._access_revisions()
 
+    def access(self) -> dict[str, Grant]:
+        # Clearing all profiles still requires a valid organization selection.
+        if self.context.scope.organization_id and not self.context.settings.profiles:
+            with self._client() as api:
+                _spaces(api, self.context.scope)
+        return super().access()
+
     def _visible(self, profile: Principal, current: dict[str, str]) -> set[str]:
         if self.context.scope.space_id is not None:
             return super()._visible(profile, current)
         reader = self._delegate(profile)
+        reader._personal = True
         return {
             root
             for root, revision in reader._access_revisions().items()
             if current.get(root) == revision and not reader._unread_reason(root)
         }
 
-    def documents(self) -> Iterator[Document]:
+    def _client(self):
         settings = self.context.settings
         token = settings.access_token.reveal()
         if not token.isascii() or not token.isprintable() or " " in token:
             raise ConfigError("settings.access_token", "invalid GitBook token")
-        with client(settings.api_endpoint, {"Authorization": f"Bearer {token}"}) as api:
-            for info in _spaces(api, self.context.scope):
+        return client(settings.api_endpoint, {"Authorization": f"Bearer {token}"})
+
+    def documents(self) -> Iterator[Document]:
+        with self._client() as api:
+            for info in _spaces(api, self.context.scope, personal=self._personal):
                 space = info["id"]
                 revision = _identity(info.get("revision"))
                 _validate(info, space, revision)

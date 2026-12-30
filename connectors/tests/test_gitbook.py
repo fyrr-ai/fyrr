@@ -345,10 +345,10 @@ def test_organization(organization):
     rows, cursor = read(None)
     assert [path for _, path in calls] == [
         FIRST,
+        NEXT,
         TREE,
         PAGE,
         CHILD,
-        NEXT,
         OTHER + "/pages",
         OTHER_PAGE,
     ]
@@ -359,6 +359,12 @@ def test_organization(organization):
     }
     legacy = next(scan({}).content(None)).changes.to_pylist()
     assert all(known[r["root_id"]] == r["source_revision"] for r in legacy)
+    views[ALICE] = {**data, FIRST: {"items": [data[SPACE]]}}
+    [grants] = scan(known, {**ORG, "spaces": ["-s_1", "other"]}).permissions(None)
+    assert {g.root_id for g in grants.documents if "usr:profile:docs:alice" in g.readers} == {
+        "gitbook:-s_1:intro",
+        "gitbook:-s_1:setup",
+    }
     assert read(cursor) == ({}, cursor)
     assert calls == [(PRIMARY, FIRST), (PRIMARY, NEXT)]
     [listing] = scan(known, ORG).listing(None)
@@ -379,8 +385,8 @@ def test_organization(organization):
     assert list(changes) == ["gitbook:-s_1:setup"]
     assert [p for _, p in calls] == [
         FIRST,
-        *(p.replace("rev1", "rev2") for p in (TREE, PAGE, CHILD)),
         NEXT,
+        *(p.replace("rev1", "rev2") for p in (TREE, PAGE, CHILD)),
     ]
     del known["gitbook:other:intro"]
     changes, cursor = read(cursor)
@@ -459,7 +465,34 @@ def test_unread_space(organization, status, reason, monkeypatch):
     assert deleted["root_id"] == "gitbook:-s_1:intro"
 
 
-def test_incomplete_organization(organization):
+@pytest.mark.parametrize(
+    "scope, empty",
+    [
+        ({**ORG, "spaces": ["-s_1", "typo"]}, False),
+        ({**ORG, "spaces": ["typo"]}, False),
+        ({**ORG, "exclude": ["typo"]}, False),
+        ({**ORG, "exclude": ["-s_1", "other", "hr"]}, False),
+        ({"organization_id": "org", "spaces": ["*"]}, True),
+    ],
+    ids=["missing-space", "unknown-space", "unknown-exclusion", "empty-selection", "empty-list"],
+)
+def test_incomplete_organization(organization, scope, empty):
+    scan, settings, views, calls = organization
+    if empty:
+        views[PRIMARY][FIRST] = {"items": []}
+    known = {"gitbook:other:intro": "old"}
+    # Even a pending upsert can be published before a later listing error.
+    with pytest.raises(ValueError, match=r"^gitbook_space_invalid$"):
+        next(scan(known, scope, permissions="fixed", readers=["grp:docs"]).content(None))
+    with pytest.raises(ValueError, match=r"^gitbook_space_invalid$"):
+        next(scan(known, scope).listing(None))
+    settings["profiles"].clear()
+    with pytest.raises(ValueError, match=r"^gitbook_space_invalid$"):
+        next(scan(known, scope).permissions(None))
+    assert all(path in (FIRST, NEXT) for _, path in calls)
+
+
+def test_incomplete_organization_page(organization):
     scan, _, views, _ = organization
     data = views[PRIMARY]
     for last, code in (
