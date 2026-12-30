@@ -72,6 +72,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [Microsoft 365 sources](docs/connectors/README.md#microsoft-365-app-registration-needs-v030) with fixed readers can renew Graph tokens during a scan using an app registration, except for OneNote.
 - [Outlook](docs/connectors/outlook.md#search-attachments-needs-v030) can search text in attachments with the message’s permissions when you set `include_attachments = true` (needs v0.3.0).
 - [Outlook](docs/connectors/outlook.md#team-mailboxes-needs-v030) can index an Entra group with one app. Only the mailbox owner can search each copy (needs v0.3.0).
+- [Outlook Calendar](docs/connectors/outlook-calendar.md#team-calendars-needs-v030) can read the default calendars of an Entra group. Each owner finds only their own copy of a meeting (needs v0.3.0).
 - [Gmail](docs/connectors/gmail.md#team-mailboxes-needs-v030) can index one Workspace group with a single service account. Only each mailbox owner can search their copy (needs v0.3.0).
 - [Gmail](docs/connectors/gmail.md#search-attachments-needs-v030) can search attachment text with the message’s permissions when you set `include_attachments = true` (needs v0.3.0).
 - The [JSON Lines connector](docs/connectors/jsonl.md) imports exported documents from one file with fixed readers and links hits to the original pages.

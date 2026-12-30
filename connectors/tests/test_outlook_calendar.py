@@ -6,7 +6,8 @@ from itertools import product
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from fake_http import JsonHandler, Serving, WorldAdapter
+import requests
+from fake_http import JsonHandler, Serving
 from file_scans import scan
 from test_onedrive import graph_object
 
@@ -264,7 +265,7 @@ def test_calendar_access(graph):
         assert grant.permission_revision.startswith(f"fyrr:proof:v1:{revision}:") == bool(expected)
 
 
-def test_team_calendars(monkeypatch):
+def test_team_calendars(monkeypatch, request):
     from test_graph_access import APP
 
     scope = {"group_id": OWNER}
@@ -292,38 +293,57 @@ def test_team_calendars(monkeypatch):
         "body": {"content": "Zlín\udfff"},
     }
 
-    def answer(request):
-        url = urlsplit(request.url)
+    class Graph(JsonHandler):
+        def do_POST(self):
+            self.send_json(200, {"access_token": "app", "expires_in": 3600})
+
+        def do_GET(self):
+            url = urlsplit(self.path)
+            if url.path == f"/v1.0/groups/{OWNER}/members":
+                return self.send_json(200, {"value": next(groups, members)})
+            uid = url.path.split("/")[3]
+            if "$skip" in parse_qs(url.query):
+                return self.send_json(403, {})
+            view = views.get(uid, {"value": [event]})
+            if isinstance(view, list):
+                view = view.pop(0)
+            if isinstance(view, int):
+                return self.send_json(view, {})
+            self.send_json(200, view)
+
+    server = Serving(Graph)
+    request.addfinalizer(server.close)
+    send = requests.Session.send
+
+    def loopback(session, req, **kwargs):
+        url = urlsplit(req.url)
         calls.append(url.path)
-        if request.method == "POST":
-            return 200, {"access_token": "app", "expires_in": 3600}, {}
-        assert request.headers["Authorization"] == "Bearer app"
-        if url.path == f"/v1.0/groups/{OWNER}/members":
-            return 200, {"value": next(groups, members)}, {}
-        uid = url.path.split("/")[3]
-        assert url.path == f"/v1.0/users/{uid}/calendar/calendarView"
-        query = parse_qs(url.query)
-        if "$skip" in query:
-            return 403, {}, {}
-        for field, days in [
-            ("startDateTime", -scope.get("since_days", 90)),
-            ("endDateTime", 365),
-        ]:
-            expected = datetime.now(UTC) + timedelta(days=days)
-            assert abs((datetime.fromisoformat(query[field][0]) - expected).total_seconds()) < 10
-        view = views.get(uid, {"value": [event]})
-        if isinstance(view, int):
-            return view, {}, {}
-        return 200, view, {}
+        if req.method == "POST":
+            assert (
+                req.url == f"https://login.microsoftonline.com/{APP['tenant_id']}/oauth2/v2.0/token"
+            )
+            assert "Authorization" not in req.headers
+        else:
+            assert (
+                url.netloc == "graph.microsoft.com" and req.headers["Authorization"] == "Bearer app"
+            )
+            if url.path != f"/v1.0/groups/{OWNER}/members":
+                uid = url.path.split("/")[3]
+                assert url.path == f"/v1.0/users/{uid}/calendar/calendarView"
+                query = parse_qs(url.query)
+                if "$skip" not in query:
+                    for field, days in [
+                        ("startDateTime", -scope.get("since_days", 90)),
+                        ("endDateTime", 365),
+                    ]:
+                        expected = datetime.now(UTC) + timedelta(days=days)
+                        actual = datetime.fromisoformat(query[field][0])
+                        assert abs((actual - expected).total_seconds()) < 10
+        req.url = server.endpoint + req.path_url
+        kwargs["proxies"] = {}
+        return send(session, req, **kwargs)
 
-    original = _http.session
-
-    def session(headers=None):
-        opened = original(headers)
-        opened.mount("https://", WorldAdapter(answer))
-        return opened
-
-    monkeypatch.setattr(_http, "session", session)
+    monkeypatch.setattr(requests.Session, "send", loopback)
     monkeypatch.setattr(_http.time, "sleep", lambda _: None)
     monkeypatch.setenv("FYRR_TEST_APP", "synthetic")
 
@@ -370,6 +390,10 @@ def test_team_calendars(monkeypatch):
     calls.clear()
     assert grants() == {a: ar, b: br} and len(calls) == 7
     assert not changes()
+    # One successful walk cannot prove access after a refusal on the other.
+    for pair in ([403, {"value": [event]}], [{"value": [event]}, 403]):
+        views[alice] = pair
+        assert grants() == {a: (), b: br}
     views[alice] = {"value": [event | {"changeKey": "v2"}]}
     assert grants() == {a: (), b: br}
     assert [r["root_id"] for r in changes()] == [a]

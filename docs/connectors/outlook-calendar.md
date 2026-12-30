@@ -68,7 +68,7 @@ with admin consent and restrict access to the intended mailbox in Exchange.
 
 Each person finds only their own copy of a meeting. The group gets no rights.
 Team calendars have been tested only against a local Microsoft Graph stand-in.
-Testing with a live Microsoft 365 tenant is still open.
+These tests used synthetic accounts and events without a Microsoft 365 tenant.
 
 1. Add people directly to an Entra group. Copy its object ID into `group_id`.
    fyrr skips guests, disabled users, nested groups, devices, contacts and service principals.
@@ -113,7 +113,9 @@ and commit remove the copy after two reads miss it.
 Two group lists must agree before any calendar is read. A failed group read
 preserves the published rights and documents. When one calendar cannot be read
 or an account's status is unknown, its copies stay indexed without readers.
-The other calendars continue syncing.
+The other calendars continue syncing. Check [`fyrr writer status --sources`](../cli.md#status)
+for `unread_parts` and `reconcile_unread_parts`. The `unreadable` count clears
+after the next complete read of that kind.
 
 **Calculated requests for 100 people** with one group page, one page of up to
 25 events per person and no retries. The first content sync takes 2 group
