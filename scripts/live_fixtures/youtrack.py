@@ -1,4 +1,4 @@
-"""One YouTrack issue in a project whose team includes a reader."""
+"""Two YouTrack projects, only one of which the reader can open."""
 
 import os
 import secrets
@@ -77,20 +77,25 @@ def fixture(work: Path, marker: str):
         # YouTrack user IDs differ from the Hub ones.
         member = sign_in("FYRR_YOUTRACK_ALICE")
         admin = sign_in("FYRR_YOUTRACK_TOKEN")
-        project = api(
-            "POST", "/api/admin/projects?fields=id", name="Handbook", shortName="HB", leader=admin
-        )["id"]
-        issue = api(
-            "POST",
-            "/api/issues?fields=id",
-            project={"id": project},
-            summary="Test",
-            description=marker,
-        )["id"]
-        path = f"/api/issues/{issue}?fields=updated,description"
-        original = api("GET", path)
 
-        def check_access(allowed):
+        def create(name, key):
+            project = api(
+                "POST", "/api/admin/projects?fields=id", name=name, shortName=key, leader=admin
+            )["id"]
+            issue = api(
+                "POST",
+                "/api/issues?fields=id",
+                project={"id": project},
+                summary="Test",
+                description=marker,
+            )["id"]
+            path = f"/api/issues/{issue}?fields=updated,description"
+            return project, path, api("GET", path)
+
+        project, path, original = create("Handbook", "HB")
+        _, other, hidden = create("Operations", "OPS")
+
+        def check_access(path, original, allowed):
             if api("GET", path) != original:
                 raise AssertionError("Indexed issue changed")
             response = session.get(
@@ -109,11 +114,12 @@ def fixture(work: Path, marker: str):
         # Changing the issue's own visibility would also change its indexed revision.
         def revoke():
             api("DELETE", f"{team}/{member['id']}")
-            check_access(False)
+            check_access(path, original, False)
 
         def restore():
             api("POST", team, **member)
-            check_access(True)
+            check_access(path, original, True)
+            check_access(other, hidden, False)
 
         restore()
         settings = {
@@ -121,5 +127,5 @@ def fixture(work: Path, marker: str):
             "token": {"env": "FYRR_YOUTRACK_TOKEN"},
             "profiles": [{"user_id": "alice", "token": {"env": "FYRR_YOUTRACK_ALICE"}}],
         }
-        scope = {"project_id": project}
+        scope = {"projects": ["*"]}
         yield settings, scope, env, "usr:profile:live:alice", revoke, restore
