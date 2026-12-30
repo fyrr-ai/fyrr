@@ -1,8 +1,32 @@
 """Code selection, exact Git byte coordinates and incremental publication."""
 
+import sys
 from dataclasses import replace
 
 from fyrr_connectors.github import render
+
+
+def test_missing_grammar_is_isolated(github, index, monkeypatch):
+    index.scope["repositories"][0].update(code=True, code_paths=["*"])
+    github.branch(
+        1, {"a.rs": "fn f() {}", "a.py": "def f(): pass", "a.php": "<?php function f() {}"}
+    )
+
+    def sync():
+        docs = [d["metadata"]["connector_map"] for d in index.sync().values()]
+        return {d["language"]: d for d in docs}
+
+    with monkeypatch.context() as missing:
+        missing.setitem(sys.modules, "tree_sitter_php", None)
+        render.code_extract._grammars.cache_clear()
+        try:
+            docs = sync()
+        finally:
+            render.code_extract._grammars.cache_clear()
+    assert docs["rust"]["extraction_status"] == docs["python"]["extraction_status"] == "parsed"
+    assert docs["php"]["extraction_status"] == "text_fallback"
+    assert docs["php"]["reason"] == "missing_extra"
+    assert sync()["php"]["extraction_status"] == "parsed"
 
 
 def test_selected_code(github, index, monkeypatch):

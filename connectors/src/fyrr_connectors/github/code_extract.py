@@ -6,6 +6,7 @@ import json
 import re
 import time
 from functools import cache
+from importlib import import_module
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -102,41 +103,43 @@ def identify(path: str, prefix: bytes) -> str:
 
 
 @cache
-def _grammars() -> dict[str, tuple[Language, Query]]:
+def _grammars() -> dict[str, tuple[Language, Query] | None]:
     try:
-        import tree_sitter_c_sharp
-        import tree_sitter_go
-        import tree_sitter_java
-        import tree_sitter_javascript
-        import tree_sitter_kotlin
-        import tree_sitter_php
-        import tree_sitter_python
-        import tree_sitter_rust
-        import tree_sitter_typescript
         from tree_sitter import Language, Query
     except ImportError:
         return {}
-    result = {}
-    for key, capsule in (
-        ("rust", tree_sitter_rust.language()),
-        ("python", tree_sitter_python.language()),
-        ("typescript", tree_sitter_typescript.language_typescript()),
-        ("tsx", tree_sitter_typescript.language_tsx()),
-        ("javascript", tree_sitter_javascript.language()),
-        ("go", tree_sitter_go.language()),
-        ("java", tree_sitter_java.language()),
-        ("csharp", tree_sitter_c_sharp.language()),
-        ("kotlin", tree_sitter_kotlin.language()),
-        ("php", tree_sitter_php.language_php()),
+    # Cache each language independently, including missing optional packages.
+    result: dict[str, tuple[Language, Query] | None] = {}
+    for key, module, factory in (
+        ("rust", "tree_sitter_rust", "language"),
+        ("python", "tree_sitter_python", "language"),
+        ("typescript", "tree_sitter_typescript", "language_typescript"),
+        ("tsx", "tree_sitter_typescript", "language_tsx"),
+        ("javascript", "tree_sitter_javascript", "language"),
+        ("go", "tree_sitter_go", "language"),
+        ("java", "tree_sitter_java", "language"),
+        ("csharp", "tree_sitter_c_sharp", "language"),
+        ("kotlin", "tree_sitter_kotlin", "language"),
+        ("php", "tree_sitter_php", "language_php"),
     ):
-        language = Language(capsule)
+        try:
+            binding = import_module(module)
+        except ImportError:
+            result[key] = None
+            continue
+        language = Language(getattr(binding, factory)())
         result[key] = language, Query(language, _TAGS["typescript" if key == "tsx" else key])
     result["jsx"] = result["javascript"]
     return result
 
 
 def version() -> str:
-    return EXTRACTOR_VERSION if _grammars() else "text-" + EXTRACTOR_VERSION
+    grammars = _grammars()
+    if not grammars:
+        return "text-" + EXTRACTOR_VERSION
+    # Invalidate fallback records when an installation gains a grammar.
+    missing = sum(1 << i for i, grammar in enumerate(grammars.values()) if grammar is None)
+    return f"{EXTRACTOR_VERSION}-{missing:x}" if missing else EXTRACTOR_VERSION
 
 
 def _go_receiver(node: Node) -> Node | None:
@@ -155,13 +158,16 @@ def _go_receiver(node: Node) -> Node | None:
 
 def _definitions(data: bytes, language: str) -> tuple[dict[int, dict[str, Any]], str | None]:
     grammars = _grammars()
-    if language not in grammars:
-        return {}, "unsupported_grammar" if grammars else "missing_extra"
+    if grammars and language not in grammars:
+        return {}, "unsupported_grammar"
+    parser = grammars.get(language)
+    if parser is None:
+        return {}, "missing_extra"
     if len(data) > PARSE_BYTES:
         return {}, "parse_limit"
     from tree_sitter import Parser, QueryCursor
 
-    grammar, query = grammars[language]
+    grammar, query = parser
     deadline = time.monotonic() + 0.25
     try:
         root = (
