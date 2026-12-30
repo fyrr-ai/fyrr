@@ -2,12 +2,14 @@
 
 import json
 from dataclasses import asdict
+from datetime import datetime
 from itertools import product
 
 import pytest
 from fake_http import JsonHandler, Serving
 
 from fyrr_connectors import _http, runtime, testkit
+from fyrr_connectors._snapshot import Document
 from fyrr_connectors.config import ConfigError
 from fyrr_connectors.outline.config import Scope, Settings
 
@@ -35,6 +37,13 @@ FIRST = [
 ]
 
 
+PUBLIC = {"id": COLLECTION, "ownerId": None, "permission": "read"}
+PRIVATE = {**PUBLIC, "id": FIRST[0]["id"], "permission": None}
+PERSONAL = {**PUBLIC, "id": FIRST[1]["id"], "ownerId": DOCUMENT["id"]}
+EXCLUDED = {**PUBLIC, "id": FIRST[2]["id"]}
+ALL = {"collections": ["*"], "exclude": [EXCLUDED["id"]]}
+
+
 def page(rows, offset=0, total=1, limit=25):
     return {
         "ok": True,
@@ -44,7 +53,7 @@ def page(rows, offset=0, total=1, limit=25):
             "offset": offset,
             "limit": limit,
             "total": total,
-            "nextPath": f"/api/documents.list?limit=25&offset={offset + 25}",
+            "nextPath": f"/api/documents.list?limit={limit}&offset={offset + limit}",
         },
     }
 
@@ -67,11 +76,12 @@ def outline(monkeypatch):
 
     with Serving(Handler) as server:
 
-        def run(kind, *pages, known=None):
+        def run(kind, *pages, known=None, scope=None):
             assert not replies
             replies.extend(pages)
             settings = {"api_endpoint": server.endpoint, "api_key": {"env": "OUTLINE_KEY"}}
-            scope = {"collection_id": COLLECTION}
+            if scope is None:
+                scope = {"collection_id": COLLECTION}
             if known is not None:
                 chunks = iter([list(known.items())])
                 source = dict(
@@ -100,8 +110,18 @@ def outline(monkeypatch):
 def test_collection_scope():
     with pytest.raises(ConfigError, match="api_endpoint"):
         Settings.parse({"api_endpoint": "https://outline.example.org\n", "api_key": {"env": "KEY"}})
-    with pytest.raises(ConfigError, match="collection_id"):
-        Scope.parse({"collection_id": COLLECTION + "\n"})
+    for scope in (
+        {},
+        {"collection_id": COLLECTION + "\n"},
+        {"collection_id": COLLECTION, "collections": ["*"]},
+        {"collection_id": COLLECTION, "exclude": [COLLECTION]},
+        {"collections": []},
+        {"collections": ["*", COLLECTION]},
+        {"collections": ["slug"]},
+        {"collections": ["*"], "exclude": ["*"]},
+    ):
+        with pytest.raises(ConfigError):
+            Scope.parse(scope)
 
 
 def test_published_collection(outline):
@@ -129,6 +149,16 @@ def test_published_collection(outline):
     doc = rows[-1]
     assert doc["root_id"] == "outline:document:" + DOCUMENT["id"]
     assert doc["readers"] == ["grp:handbook"]
+    legacy = Document(
+        doc["root_id"],
+        "outline-document",
+        origin + DOCUMENT["url"],
+        DOCUMENT["title"],
+        DOCUMENT["text"],
+        project=COLLECTION,
+        updated_at=datetime.fromisoformat(DOCUMENT["updatedAt"]),
+    )
+    assert doc["source_revision"] == legacy.upsert(("grp:handbook",), 1024).source_revision
     assert doc["sections"][0]["text"] == "Příručka\n\n## 修正\n\n**Krok 1**"
     assert doc["metadata"] == {
         "source_type": "outline-document",
@@ -147,6 +177,130 @@ def test_published_collection(outline):
     assert listing["complete"] and listing["root_ids"] == [doc["root_id"]]
     empty = page([], total=0)
     assert run("reconcile", empty, empty).documents[-1]["body"]["root_ids"] == []
+
+
+def workspace(*collections):
+    documents = [DOCUMENT] + [
+        {**row, "collectionId": collection["id"]}
+        for row, collection in zip(FIRST, collections, strict=False)
+    ]
+    return [
+        page([PUBLIC, *collections], total=len(documents), limit=100),
+        page(documents, total=len(documents), limit=100),
+    ]
+
+
+def test_workspace_collections(outline):
+    run, calls, _ = outline
+    later = {**PUBLIC, "id": FIRST[3]["id"]}
+    pages = workspace(PRIVATE, PERSONAL, EXCLUDED)
+    first = run("content", *pages, scope=ALL)
+    [doc] = first.documents[0]["body"]["changes"]
+    assert doc["metadata"]["project"] == COLLECTION
+    assert [(path, body) for path, _, body in calls] == [
+        ("/api/collections.list", {"limit": 100, "offset": 0}),
+        (
+            "/api/documents.list",
+            {
+                "limit": 100,
+                "offset": 0,
+                "statusFilter": ["published"],
+                "sort": "createdAt",
+                "direction": "ASC",
+            },
+        ),
+    ]
+    pages = workspace(PRIVATE, PERSONAL, EXCLUDED, later)
+    result = run("content", *pages, scope=ALL)
+    assert [r["metadata"]["project"] for r in result.documents[0]["body"]["changes"]] == [
+        COLLECTION,
+        later["id"],
+    ]
+    explicit = {**ALL, "collections": [PRIVATE["id"], EXCLUDED["id"]]}
+    result = run("content", *pages, scope=explicit)
+    [named] = result.documents[0]["body"]["changes"]
+    assert named["metadata"]["project"] == PRIVATE["id"]
+
+
+def test_workspace_pagination(outline):
+    run, calls, _ = outline
+    other = [{**PUBLIC, "id": f"55555555-5555-4555-8555-{i:012d}"} for i in range(100)]
+    docs = [{**DOCUMENT, "id": c["id"], "collectionId": c["id"]} for c in other]
+    result = run(
+        "content",
+        page(other, total=101, limit=100),
+        page([PUBLIC], 100, 101, 100),
+        page(docs, total=101, limit=100),
+        page([DOCUMENT], 100, 101, 100),
+        scope=ALL,
+    )
+    assert [(path, body["offset"]) for path, _, body in calls] == [
+        (f"/api/{name}.list", offset)
+        for name in ("collections", "documents")
+        for offset in (0, 100)
+    ]
+    assert sum(batch.num_rows for batch in result.record_batches) == 101
+
+
+def test_older_draft_published_during_walk(outline):
+    run, calls, _ = outline
+    docs = [{**DOCUMENT, "id": f"55555555-5555-4555-8555-{i:012d}"} for i in range(111)]
+    collections = page([PUBLIC], limit=100)
+    first = page(docs[:100], total=111, limit=100)
+    # Publishing the oldest draft pushes the last row of page one onto page two.
+    shifted = page(docs[99:], 100, 112, 100)
+    result = run(
+        "content",
+        collections,
+        first,
+        shifted,
+        page([DOCUMENT, *docs[:99]], total=112, limit=100),
+        shifted,
+        scope=ALL,
+    )
+    assert [body["offset"] for _, _, body in calls] == [0, 0, 100, 0, 100]
+    roots = [root for batch in result.record_batches for root in batch["root_id"].to_pylist()]
+    assert sorted(roots) == sorted("outline:document:" + row["id"] for row in [DOCUMENT, *docs])
+    with pytest.raises(ValueError, match="outline_document_invalid"):
+        run("content", collections, first, page(docs[99:110], 100, 111, 100), scope=ALL)
+
+
+def test_unsafe_workspace_listing(outline):
+    run, calls, _ = outline
+    for field in ("ownerId", "permission"):
+        partial = dict(PUBLIC)
+        del partial[field]
+        with pytest.raises(ValueError, match="outline_visibility_invalid"):
+            run("content", page([partial], limit=100), scope=ALL)
+    with pytest.raises(ValueError, match="outline_visibility_invalid"):
+        run("content", page([{**PUBLIC, "permission": "unknown"}], limit=100), scope=ALL)
+    assert all(path == "/api/collections.list" for path, _, _ in calls)
+    known = {"outline:document:" + DOCUMENT["id"]: "indexed"}
+    empty = page([], total=0, limit=100)
+    collections = page([PUBLIC], limit=100)
+    for failed in (
+        [page([PUBLIC], total=2, limit=100)],
+        [page([PUBLIC, PUBLIC], total=2, limit=100)],
+        [collections, {**empty, "ok": False}],
+        [collections, empty, collections, page([], total=1, limit=100)],
+    ):
+        with pytest.raises(ValueError, match=r"outline_(pagination|response)_invalid"):
+            next(run("content", *failed, scope=ALL, known=known))
+
+
+def test_deleted_during_walk(outline):
+    run, _, _ = outline
+    # Deleting the first document moves the last one behind the requested offset.
+    shifted = [page(FIRST, total=26), page([], 25, 25)]
+    stable = page([*FIRST[1:], DOCUMENT], total=25)
+    result = run("content", *shifted, stable)
+    rows = result.documents[0]["body"]["changes"]
+    assert len(rows) == 26
+    assert rows[-1]["root_id"] == "outline:document:" + DOCUMENT["id"]
+    known = {rows[-1]["root_id"]: "indexed"}
+    # A truncated restart must never confirm a pending deletion.
+    with pytest.raises(ValueError, match="outline_pagination_invalid"):
+        next(run("content", page([], total=0), *shifted, page(FIRST[1:], total=25), known=known))
 
 
 @pytest.mark.parametrize(
@@ -184,7 +338,7 @@ def test_invalid_document_aborts_listing(outline, changes, error):
         ([page([DOCUMENT], total=True)], "pagination"),
         ([page([DOCUMENT], total=2)], "pagination"),
         ([page([DOCUMENT], offset=1)], "pagination"),
-        ([page(FIRST, total=27), page([DOCUMENT], offset=25, total=26)], "pagination"),
+        ([page(FIRST, total=28), page([DOCUMENT], offset=25, total=27)], "pagination"),
     ],
 )
 def test_incomplete_listing_fails(outline, pages, error):
@@ -202,6 +356,19 @@ def test_per_document_readers(outline, monkeypatch):
         "deletedAt": None,
         "lastActiveAt": DOCUMENT["updatedAt"],
     }
+    pages = workspace(PRIVATE, PERSONAL, EXCLUDED)
+    [batch] = run("content", *pages, scope=ALL, known={})
+    public, private = batch.changes.to_pylist()
+    assert private["project"] == PRIVATE["id"]
+    known = {row["root_id"]: row["source_revision"] for row in (public, private)}
+    passes = [*pages, page([active]), page([], total=0)]
+    [grants] = run("permissions", *passes, *passes, scope=ALL, known=known)
+    reader = f"usr:outline:{origin.split('://')[1]}:{active['id']}"
+    assert {g.root_id: g.readers for g in grants.documents} == {
+        public["root_id"]: (reader,),
+        private["root_id"]: (),
+    }
+    calls.clear()
     hidden = [{**active, "id": row["id"], "isSuspended": True} for row in FIRST]
     hidden[0].update(isSuspended=False, lastActiveAt=None)
     hidden[1].update(isSuspended=False, deletedAt=DOCUMENT["updatedAt"])
@@ -223,7 +390,6 @@ def test_per_document_readers(outline, monkeypatch):
     known = {row["root_id"]: row["source_revision"] for row in rows}
     [grants] = run("permissions", *responses, *responses, known=known)
     one, two = grants.documents
-    reader = f"usr:outline:{origin.split('://')[1]}:{active['id']}"
     assert one.root_id == "outline:document:" + DOCUMENT["id"]
     assert one.readers == (reader,)
     assert two.root_id == "outline:document:" + FIRST[0]["id"]
