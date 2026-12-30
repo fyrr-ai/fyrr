@@ -1,40 +1,71 @@
 """Zoom cloud recording audio transcripts."""
 
+import hashlib
 import re
+from calendar import monthrange
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from functools import cached_property, partial
 from http.cookiejar import DefaultCookiePolicy
+from urllib.parse import quote
 
 from .. import _http
-from .._delegated import DelegatedSnapshot
+from .._delegated import FILE_SCAN_FAILURES, DelegatedSnapshot
 from .._http import MAX_ENTRIES, MAX_RESPONSE, entries
 from .._item_scan import ItemError, ItemScan
-from .._snapshot import Document
+from .._profiles import Principal
+from .._snapshot import MAX_KNOWN, Document
 from .._snapshot_http import OAuthToken, client
-from .config import Scope, Settings
+from ..arrow import Upsert
+from ..connector import ListingBatch, SourceContext
+from . import config
 
 
-def _meetings(client, scan: "Zoom") -> Iterator[dict]:
-    scope = scan.context.scope
-    params = {
-        "from": scope.from_date,
-        "to": scope.to_date,
-        "recording_source_type": "cloud_recording_only",
-    }
+def _windows(scope: config.Scope) -> Iterator[tuple[str, str]]:
+    if scope.since_days is None:
+        assert scope.from_date and scope.to_date
+        yield scope.from_date, scope.to_date
+        return
+    today = datetime.now(UTC).date()
+    first = today - timedelta(days=scope.since_days - 1)
+    while first <= today:
+        last = min(today, first.replace(day=monthrange(first.year, first.month)[1]))
+        yield first.isoformat(), last.isoformat()
+        first = last + timedelta(days=1)
+
+
+def _part(host: str) -> str:
+    # An email lookup can fail before Zoom returns its stable user ID.
+    return "@" + hashlib.sha256(host.lower().encode()).hexdigest() if "@" in host else host
+
+
+@dataclass(frozen=True)
+class _Transcript(Document):
+    part: str
+
+    def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
+        change = super().upsert(readers, limit)
+        if self.part.startswith("@"):
+            return replace(change, source_revision=f"{self.part}-{change.source_revision}")
+        return change
+
+
+def _meetings(client, scan: "Zoom", host: str, first: str, last: str) -> Iterator[dict]:
+    params = {"from": first, "to": last, "recording_source_type": "cloud_recording_only"}
     tokens: set[str] = set()
     seen: set[str] = set()
     counts = None
     received = 0
     while True:
-        page = client.get(f"/v2/users/{scope.host_id}/recordings", params=params)
+        page = client.get(f"/v2/users/{quote(host, safe='')}/recordings", params=params)
         error = ValueError("zoom_page_invalid")
         if (
             not isinstance(page, dict)
             or "code" in page
             or page.keys() & {"error", "errors", "partial", "truncated"}
-            or page.get("from") != scope.from_date
-            or page.get("to") != scope.to_date
+            or page.get("from") != first
+            or page.get("to") != last
         ):
             raise error
         meetings = entries(page.get("meetings"), error)
@@ -144,10 +175,9 @@ def _download(client, file: dict) -> str:
     return _transcript(data)
 
 
-def _documents(client, scan: "Zoom", meeting: dict) -> Iterator[Document]:
-    scope = scan.context.scope
-    if str(meeting.get("type")) == "99":  # A file uploaded in the web portal, not a meeting.
-        return
+def _documents(
+    client, scan: "Zoom", meeting: dict, part: str, first: str, last: str
+) -> Iterator[Document]:
     error = ValueError("zoom_meeting_invalid")
     try:
         start = datetime.fromisoformat(meeting["start_time"])
@@ -161,9 +191,8 @@ def _documents(client, scan: "Zoom", meeting: dict) -> Iterator[Document]:
     files = entries(meeting.get("recording_files"), error)
     audio = entries(meeting.get("participant_audio_files", []), error)
     if (
-        meeting.get("host_id") != scope.host_id
-        or not re.fullmatch("[1-9]", str(meeting.get("type")))
-        or not scope.from_date <= start.date().isoformat() <= scope.to_date
+        not re.fullmatch("[1-9]", str(meeting.get("type")))
+        or not first <= start.date().isoformat() <= last
         or "deleted_time" in meeting
         or type(meeting.get("recording_count")) is not int
         or meeting["recording_count"] != len(files) + len(audio)
@@ -207,20 +236,49 @@ def _documents(client, scan: "Zoom", meeting: dict) -> Iterator[Document]:
         except ItemError as invalid:
             scan._failure = invalid.with_traceback(None)
             body = "\0"
-        yield Document(
-            root_id=f"zoom:{scope.host_id}:{uuid}:{identity}",
+        yield _Transcript(
+            part=part,
+            root_id=f"zoom:{meeting['host_id']}:{uuid}:{identity}",
             source_type="zoom-transcript",
             source_uri="https://zoom.us/recording",
             title=topic if isinstance(topic, str) else "",
             text=body,
-            project=scope.host_id,
+            project=meeting["host_id"],
             updated_at=start,
         )
 
 
-class Zoom(DelegatedSnapshot[Settings, Scope], ItemScan[Settings, Scope]):
-    Settings = Settings
-    Scope = Scope
+class Zoom(
+    DelegatedSnapshot[config.Settings, config.Scope], ItemScan[config.Settings, config.Scope]
+):
+    Settings = config.Settings
+    Scope = config.Scope
+    _primary_unread: dict[str, str] | None = None
+
+    def __init__(self, context: SourceContext[config.Settings, config.Scope]) -> None:
+        super().__init__(context)
+        self._legacy = context.scope.host_id is not None and context.scope.since_days is None
+        if not self._legacy:
+            self._scan_failures = FILE_SCAN_FAILURES | {
+                "http_failure",
+                "response_invalid",
+                "zoom_page_invalid",
+                "zoom_meeting_invalid",
+                "zoom_file_invalid",
+            }
+
+    @cached_property
+    def _hosts(self) -> dict[str, str]:
+        scope = self.context.scope
+        if scope.host_id:
+            return {scope.host_id: scope.host_id}
+        assert scope.hosts
+        return {_part(host): host for host in scope.hosts}
+
+    @cached_property
+    def _ranges(self) -> tuple[tuple[str, str], ...]:
+        # Keep both deletion walks and all reader proofs on the same UTC day.
+        return tuple(_windows(self.context.scope))
 
     @cached_property
     def _client(self):
@@ -238,9 +296,89 @@ class Zoom(DelegatedSnapshot[Settings, Scope], ItemScan[Settings, Scope]):
         headers = {"Authorization": f"Bearer {settings.access_token.reveal()}"}
         return partial(client, settings.api_endpoint, headers)
 
+    def _host(self, api, host: str, part: str) -> Iterator[Document]:
+        # An email identifies one stable user across every page and month.
+        identity = None if "@" in host else host
+        # The root already holds the ID. Repeating it can overflow a permission proof.
+        tag = "@id" if self.context.scope.hosts and identity is not None else part
+        for first, last in self._ranges:
+            for meeting in _meetings(api, self, host, first, last):
+                if str(meeting.get("type")) == "99":  # A web portal upload.
+                    continue
+                if identity is None:
+                    identity = meeting.get("host_id")
+                    if not isinstance(identity, str) or not re.fullmatch(config.HOST_ID, identity):
+                        raise ValueError("zoom_meeting_invalid")
+                if meeting.get("host_id") != identity:
+                    raise ValueError("zoom_meeting_invalid")
+                yield from _documents(api, self, meeting, tag, first, last)
+
     def _items(self) -> Iterator[Document]:
         with self._client() as api:
             if self.context.settings.app:
                 api.session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=()))
-            for meeting in _meetings(api, self):
-                yield from _documents(api, self, meeting)
+            for part, host in self._hosts.items():
+                if self._primary_unread and part in self._primary_unread:
+                    continue
+                try:
+                    yield from self._host(api, host, part)
+                except ValueError as error:
+                    status = getattr(error, "status", None)
+                    if self._legacy or getattr(error, "transient", False):
+                        raise
+                    if status in (403, 404):
+                        self._unread_parts[part] = "forbidden" if status == 403 else "not_found"
+                    elif status == 500 and self._primary_unread is None:
+                        self._unread_parts.setdefault(part, "transient_failure")
+                    else:
+                        raise
+
+    def _unread_reason(self, root: str) -> str | None:
+        if not self._unread_parts or not root.startswith("zoom:"):
+            return None
+        host = root.split(":", 2)[1]
+        if host in self._hosts:
+            return self._unread_parts.get(host)
+        part = self._known.get(root, "").partition("-")[0]
+        if part.startswith("@"):
+            return self._unread_parts.get(part)
+        # Only untagged revisions can have an unknown email owner. A tagged
+        # host removed from the scope must disappear even during an outage.
+        reasons = {v for k, v in self._unread_parts.items() if k.startswith("@")}
+        return next(
+            (v for v in ("forbidden", "not_found", "transient_failure") if v in reasons), None
+        )
+
+    def _confirm_roots(self, known: dict[str, str], missing: set[str]) -> set[str]:
+        self._known = known
+        return super()._confirm_roots(known, missing)
+
+    def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
+        roots = self._roots({}) | self._roots({})
+        if self._unread_parts:
+            self._known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
+            roots.update(root for root in self._known if self._unread_reason(root))
+        complete = not self._unread_parts or self.context.next_revisions is not None
+        yield from self.listing_batches(cursor, sorted(roots), lambda: complete)
+
+    def _visible(self, profile: Principal, current: dict[str, str]) -> set[str]:
+        if self._legacy:
+            return super()._visible(profile, current)
+        reader = self._delegate(profile)
+        reader._primary_unread = self._unread_parts
+        reader._ranges = self._ranges
+        reader._known = current
+        try:
+            visible = {
+                doc.root_id
+                for doc in reader._scan(set())
+                if doc.root_id in current
+                and reader._document_change(doc).source_revision == current[doc.root_id]
+            }
+        except ValueError as error:
+            # A missing personal scope or expired token rules out this reader alone.
+            if getattr(error, "status", None) in (400, 401):
+                return set()
+            raise
+        # A refusal on a later page invalidates the whole personal host walk.
+        return {root for root in visible if not reader._unread_reason(root)}
