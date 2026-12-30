@@ -15,10 +15,11 @@ release artifacts are available.
 
 ## Try the payment ticket locally
 
-This exercise **needs v0.3.0**. Use a Linux checkout and the matching full
-[development build](../CONTRIBUTING.md#building) on `PATH`. The 0.2 CLI
-lacks `context`. Run the exercise through cleanup from the repository root in one
-fresh Bash shell with curl, jq, OpenSSL and Python 3.11 or later.
+This exercise **needs v0.3.0**. The published 0.2 CLI lacks `context`.
+Use a Linux checkout with curl, jq, OpenSSL and Python 3.11 or later.
+[Run all steps from a package](#run-all-steps-from-a-package) or put the
+matching full [development build](../CONTRIBUTING.md#building) on `PATH`
+and follow the steps below in one fresh Bash shell from the repository root.
 
 You play the trusted runner. The [local fixture](guides/testing.md) starts
 a writer, a reader and a toy word matcher on loopback. All data is synthetic.
@@ -230,6 +231,39 @@ event, logs and mirror. The test vectors remain in the writer's
 [embedding cache](configuration.md#the-vector-cache), by default in
 `~/.cache/fyrr/writer-embeddings`. A production delete has a separate
 [retention policy](backup.md) for old publications and backups.
+
+### Run all steps from a package
+
+On Linux x86-64, use the full [binary](deployment.md#downloadable-binaries).
+The reader-only build cannot start the writer. For a pre-release check,
+download `platform-linux-x86_64.zip` from a trusted release workflow run
+into the root of a checkout of that run's commit. Verify the ZIP against
+the artifact digest shown by GitHub. Run this in Bash with `unzip` installed.
+
+```bash
+(
+  set -euo pipefail
+  dir=$(mktemp -d)
+  trap 'rm -rf "$dir"' EXIT
+  version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+  file=fyrr-$version-linux-x86_64
+  unzip -p platform-linux-x86_64.zip "fyrr-$version/SHA256SUMS" > "$dir/SHA256SUMS"
+  unzip -p platform-linux-x86_64.zip "fyrr-$version/$file" > "$dir/$file"
+  (cd "$dir" && sha256sum --check --ignore-missing SHA256SUMS)
+  install -m 0755 "$dir/$file" "$dir/fyrr"
+  env -i HOME="$dir" TMPDIR="$dir" PATH="$PATH" \
+    FYRR_CI_PREBUILT=1 FYRR_CI_BINARY_DIR="$dir" examples/guides/run ../software-factory
+)
+```
+
+Once v0.3.0 ships, use its source tree and download `SHA256SUMS` and
+`fyrr-0.3.0-linux-x86_64` into its root. Replace the two `unzip` lines
+with `cp SHA256SUMS "$file" "$dir/"`.
+
+Expect `OK` for the binary and `guides passed` at the end. If verification
+fails, check that the source and downloads come from the same build.
+The script skips the Rust build and removes the temporary installation
+and embedding cache on exit. The downloads stay in place.
 
 ## Connect a runner
 
