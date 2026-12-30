@@ -214,6 +214,15 @@ SIGNATURES = {
     "a.bats": "Needle()",
     ".bashrc": "Needle()",
     "sh-script": "Needle()",
+    "a.vue": "function Needle()",
+    "a.svelte": "function Needle()",
+    "a.astro": "function Needle()",
+    "a.sql": "CREATE TABLE Needle",
+    "a.tf": 'variable "Needle"',
+    "a.tfvars": "Needle",
+    "a.hcl": "Needle",
+    "Makefile": "Needle:",
+    "Dockerfile": "FROM scratch AS Needle",
 }
 
 
@@ -226,8 +235,17 @@ def extract(path, data, info):
 def syntax(path, data, info):
     """Match the declaration in the original UTF-8 blob, including its line bounds."""
     start = data.index(SIGNATURES[path].encode())
-    gold = lookup.location(data, start, len(data))
+    suffix = {"a.vue": b"</script>", "a.svelte": b"</script>", "a.astro": b"\n---", "a.sql": b";"}
+    gold = lookup.location(data, start, len(data.removesuffix(suffix.get(path, b""))))
     kind = "class" if SIGNATURES[path] == "class Needle" else "function"
+    kind = {
+        "a.sql": "table",
+        "a.tf": "variable",
+        "a.tfvars": "attribute",
+        "a.hcl": "attribute",
+        "Makefile": "target",
+        "Dockerfile": "stage",
+    }.get(path, kind)
     expected = ("Needle", SIGNATURES[path], kind, *gold.values())
     symbols = [s["code_symbol"] for s in info["sections"] if "code_symbol" in s]
     found = [
@@ -426,9 +444,9 @@ def revisions(rows, files, docs, work, writer, ann, ben):
     original = {}
     for p, sig in SIGNATURES.items():
         language = files[p]["language"]
-        if language in {"Python", "Shell", "Ruby"}:
+        if language in {"Python", "Shell", "Ruby", "Make", "Docker", "Terraform", "HCL"}:
             comment = "# π"
-        elif language == "Lua":
+        elif language in {"Lua", "SQL"}:
             comment = "-- π"
         else:
             comment = "// π"

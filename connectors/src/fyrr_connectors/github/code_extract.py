@@ -14,10 +14,10 @@ from ..arrow import Location, Section
 from ..validate import MAX_CONNECTOR_MAP_BYTES
 
 if TYPE_CHECKING:
-    from tree_sitter import Language, Node, Query
+    from tree_sitter import Language, Node, Query, Range
 
 # Bump for grammar pins, detection, queries or section layout changes.
-EXTRACTOR_VERSION = "ts-4"
+EXTRACTOR_VERSION = "ts-5"
 PARSE_BYTES = 256 * 1024
 SECTION_BYTES = 4096
 _LANGUAGES = {
@@ -31,6 +31,11 @@ _LANGUAGES = {
     ".cs": "csharp",
     ".php": "php",
     ".vue": "vue",
+    ".svelte": "svelte",
+    ".astro": "astro",
+    ".tf": "hcl",
+    ".tfvars": "hcl",
+    ".hcl": "hcl",
     ".js": "javascript",
     ".mjs": "javascript",
     ".cjs": "javascript",
@@ -81,6 +86,12 @@ _TAGS = {
     "ruby": """(class) @class (module) @module (method) @method (singleton_method) @method""",
     "lua": "(function_declaration) @function",
     "shell": "(function_definition) @function",
+    "sql": "(create_table (object_reference)) @table",
+    "hcl": """(config_file (body (attribute) @attribute))
+        ((config_file (body (block (identifier) @_kind . (string_lit) . (block_start)) @variable))
+         (#eq? @_kind "variable"))""",
+    "dockerfile": "(from_instruction as: (image_alias)) @stage",
+    "make": "(rule (targets . (word) .)) @target",
     "rust": """(function_item) @function (function_signature_item) @method
         (impl_item) @impl (struct_item) @struct (trait_item) @trait (mod_item) @module
         (union_item) @union (enum_item) @enum (type_item) @type (macro_definition) @macro""",
@@ -116,6 +127,8 @@ _TAGS = {
 
 def identify(path: str, prefix: bytes) -> str:
     name = PurePosixPath(path)
+    if name.name == "Makefile":
+        return "make"
     if name.name == "Dockerfile":
         return "dockerfile"
     if name.name in {"Gemfile", "Rakefile"}:
@@ -136,10 +149,20 @@ def identify(path: str, prefix: bytes) -> str:
     return "unknown"
 
 
+def _load_grammar(key: str, module: str, factory: str) -> tuple[Language, Query] | None:
+    from tree_sitter import Language, Query
+
+    try:
+        language = Language(getattr(import_module(module), factory)())
+    except (ImportError, AttributeError, TypeError, ValueError):
+        return None
+    return language, Query(language, _TAGS["typescript" if key == "tsx" else key])
+
+
 @cache
 def _grammars() -> dict[str, tuple[Language, Query] | None]:
     try:
-        from tree_sitter import Language, Query
+        import_module("tree_sitter")
     except ImportError:
         return {}
     # Cache each language independently, including missing optional packages.
@@ -162,14 +185,12 @@ def _grammars() -> dict[str, tuple[Language, Query] | None]:
         ("ruby", "tree_sitter_ruby", "language"),
         ("lua", "tree_sitter_lua", "language"),
         ("shell", "tree_sitter_bash", "language"),
+        ("sql", "tree_sitter_sql", "language"),
+        ("hcl", "tree_sitter_hcl", "language"),
+        ("make", "tree_sitter_make", "language"),
+        ("dockerfile", "tree_sitter_dockerfile", "language"),
     ):
-        try:
-            binding = import_module(module)
-        except ImportError:
-            result[key] = None
-            continue
-        language = Language(getattr(binding, factory)())
-        result[key] = language, Query(language, _TAGS["typescript" if key == "tsx" else key])
+        result[key] = _load_grammar(key, module, factory)
     result["jsx"] = result["javascript"]
     return result
 
@@ -231,6 +252,7 @@ def _scoped_name(data: bytes, node: Node) -> list[str]:
     # Preserve the signature verbatim but omit spaces and comments around ::, . and :.
     if node.type in {
         "qualified_identifier",
+        "object_reference",
         "nested_namespace_specifier",
         "scope_resolution",
         "method_index_expression",
@@ -242,34 +264,163 @@ def _scoped_name(data: bytes, node: Node) -> list[str]:
     return [data[node.start_byte : node.end_byte].decode()]
 
 
+# Scan the original bytes. Quoted attributes can contain '>' or even a complete tag.
+_TAG = re.compile(
+    rb"""\{|<!--.*?(?:-->|\Z)|<(/?[a-z][\w:.-]*)(?=[\s/>])((?:[^<>"']|"[^"]*"|'[^']*')*+)>""",
+    re.I | re.S,
+)
+_ATTR = re.compile(rb"""([\w:.-]+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s>]+))?""")
+# A closing tag in a string or comment belongs to the script.
+_LITERAL = rb"""//[^\n]*|/\*.*?(?:\*/|\Z)|(["'`])(?:\\.|(?!\1)[^\\])*+(?:\1|\Z)"""
+_SCRIPT = re.compile(_LITERAL + rb"|</script\s*>", re.I | re.S)
+_EXPRESSION = re.compile(_LITERAL + rb"|[{}]", re.S)
+_FINAL_SCRIPT = re.compile(rb"</script\s*>\s*\Z", re.I)
+_STYLE = re.compile(rb"</style\s*>", re.I)
+_FENCE = re.compile(rb"^---[ \t]*\r?$", re.M)
+
+
+def _script_end(data: bytes, pos: int) -> re.Match[bytes] | None:
+    for token in _SCRIPT.finditer(data, pos):
+        if token[0].startswith(b"<"):
+            return token
+        if token[0].startswith(b"/") and b"</script" in token[0].lower():
+            # A trailing comment can swallow the boundary between two blocks.
+            # Never complete an unfinished declaration with bytes from the next one.
+            if b"<script" in token[0].lower():
+                return None
+            if token[0].startswith(b"//") and re.compile(rb"\s*\Z").match(data, token.end()):
+                return _FINAL_SCRIPT.search(data, token.start())
+    return None
+
+
+def _component_blocks(data: bytes, language: str) -> list[tuple[int, int, str]] | None:
+    blocks = []
+    pos = depth = 0
+    if language == "astro" and (opening := _FENCE.match(data)):
+        closing = _FENCE.search(data, opening.end())
+        if not closing:
+            return None
+        blocks.append((opening.end(), closing.start(), "typescript"))
+        pos = closing.end()
+    while tag := _TAG.search(data, pos):
+        pos = tag.end()
+        if tag[0] == b"{":
+            # A template expression can itself contain a string of HTML.
+            braces = 1
+            for token in _EXPRESSION.finditer(data, pos):
+                braces += (token[0] == b"{") - (token[0] == b"}")
+                if not braces:
+                    pos = token.end()
+                    break
+            else:
+                return None
+            continue
+        if not tag[1] or tag[2].endswith(b"/"):
+            continue
+        name = tag[1].lower()
+        if name == b"template":
+            depth += 1
+        elif name == b"/template":
+            depth = max(0, depth - 1)
+        elif name == b"style":
+            end = _STYLE.search(data, pos)
+            if not end:
+                return None
+            pos = end.end()
+        elif name == b"script":
+            end = _script_end(data, pos)
+            if not end:
+                return None
+            if not depth:
+                attrs = {k.lower(): v.strip(b"\"'").lower() for k, v in _ATTR.findall(tag[2])}
+                lang = attrs.get(b"lang", b"ts" if language == "astro" else b"js")
+                if lang in {b"js", b"ts"} and attrs.get(b"type", b"module") in {
+                    b"module",
+                    b"text/javascript",
+                    b"application/javascript",
+                }:
+                    blocks.append(
+                        (pos, end.start(), "typescript" if lang == b"ts" else "javascript")
+                    )
+            pos = end.end()
+    return blocks
+
+
 def _definitions(data: bytes, language: str) -> tuple[dict[int, dict[str, Any]], str | None]:
     grammars = _grammars()
-    if grammars and language not in grammars:
-        return {}, "unsupported_grammar"
-    parser = grammars.get(language)
-    if parser is None:
+    if not grammars:
         return {}, "missing_extra"
+    component = language in {"vue", "svelte", "astro"}
+    if not component and language not in grammars:
+        return {}, "unsupported_grammar"
     if len(data) > PARSE_BYTES:
         return {}, "parse_limit"
+    deadline = time.monotonic() + 0.25
+    if not component:
+        return _parse(data, language, deadline)
+    blocks = _component_blocks(data, language)
+    if blocks is None:
+        return {}, "incomplete_parse"
+    if not blocks:
+        return {}, "unsupported_grammar"
+
+    from tree_sitter import Range
+
+    previous = row = line_start = 0
+
+    def point(offset: int) -> tuple[int, int]:
+        nonlocal previous, row, line_start
+        if lines := data.count(b"\n", previous, offset):
+            row += lines
+            line_start = data.rfind(b"\n", previous, offset) + 1
+        previous = offset
+        return row, offset - line_start
+
+    symbols = {}
+    for start, end, lang in blocks:
+        if time.monotonic() >= deadline:
+            return {}, "parse_limit"
+        if start == end:
+            continue
+        # A separate parser per range keeps scopes and syntax errors local to one script.
+        region = Range(point(start), point(end), start, end)
+        found, reason = _parse(data, lang, deadline, region)
+        if reason:
+            return {}, reason
+        symbols.update(found)
+        if len(symbols) > 512:
+            return {}, "parse_limit"
+    return symbols, None
+
+
+def _parse(
+    data: bytes, language: str, deadline: float, region: Range | None = None
+) -> tuple[dict[int, dict[str, Any]], str | None]:
+    parser = _grammars().get(language)
+    if parser is None:
+        return {}, "missing_extra"
     from tree_sitter import Parser, QueryCursor
 
     grammar, query = parser
-    deadline = time.monotonic() + 0.25
+    # Both line grammars require a final LF. Never publish that sentinel.
+    source = data
+    if language in {"make", "dockerfile"} and not data.endswith(b"\n"):
+        source += b"\n"
+    engine = Parser(grammar)
+    if region:
+        engine.included_ranges = [region]
     try:
-        root = (
-            Parser(grammar)
-            .parse(
-                lambda offset, _: data[offset : offset + 4096],
-                progress_callback=lambda *_: time.monotonic() >= deadline,
-            )
-            .root_node
-        )
+        root = engine.parse(
+            lambda offset, _: source[offset : offset + 4096],
+            progress_callback=lambda *_: time.monotonic() >= deadline,
+        ).root_node
     except ValueError:
         return {}, "parse_limit"
     if root.has_error:
         return {}, "incomplete_parse"
     cursor = QueryCursor(query, match_limit=1024)
     captures = cursor.captures(root, progress_callback=lambda _: time.monotonic() >= deadline)
+    captures.pop("_kind", None)
     if (
         cursor.did_exceed_match_limit
         or time.monotonic() >= deadline
@@ -287,10 +438,22 @@ def _definitions(data: bytes, language: str) -> tuple[dict[int, dict[str, Any]],
         name = node.child_by_field_name("type" if type_name else "name")
         if language in {"c", "cpp"} and kind == "function":
             name = _c_function_name(node)
+        elif language == "sql":
+            name = next(c for c in node.named_children if c.type == "object_reference")
+        elif language == "hcl":
+            name = (
+                node.named_child(0)
+                if kind == "attribute"
+                else next(c for c in node.named_children if c.type == "string_lit")
+            )
+        elif language == "dockerfile":
+            name = node.child_by_field_name("as")
+        elif language == "make":
+            name = node.named_child(0).named_child(0)
         if not name or name.end_byte - name.start_byte > 256 or len(parents) >= 16:
             return {}, "symbol_limit"
         parent = parents[-1][1] if parents else namespace
-        if language in {"cpp", "lua", "ruby"}:
+        if language in {"cpp", "lua", "ruby", "sql"}:
             # A local name can contain dots, as in f<1.5> or S<Ts...>.
             parts = _scoped_name(data, name)
             if not parts:
@@ -302,7 +465,16 @@ def _definitions(data: bytes, language: str) -> tuple[dict[int, dict[str, Any]],
         else:
             local = data[name.start_byte : name.end_byte].decode()
         body = node.child_by_field_name("body")
-        if language == "swift" and kind == "class":
+        if language == "sql":
+            body = name.next_sibling
+        elif language == "hcl":
+            local = local.removeprefix('"').removesuffix('"')
+            if not local:
+                continue
+            body = name.next_sibling
+        elif language == "make":
+            body = next((c for c in node.named_children if c.type == "recipe"), None)
+        elif language == "swift" and kind == "class":
             declaration = node.child_by_field_name("declaration_kind")
             if declaration:
                 kind = declaration.type
@@ -377,7 +549,7 @@ def _definitions(data: bytes, language: str) -> tuple[dict[int, dict[str, Any]],
             enclosing_symbol=parent,
             source_span=dict(
                 start_byte=start,
-                end_byte=node.end_byte,
+                end_byte=min(node.end_byte, len(data)),
                 start_line=node.start_point.row + 1,
                 end_line=node.end_point.row + int(node.end_point.column > 0),
             ),

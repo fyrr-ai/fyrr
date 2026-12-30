@@ -51,11 +51,17 @@ to check routing. It does not measure compiler resolution or model quality.
 GitHub fixture. It runs `writer sync` and `writer commit`, then compares every
 symbol in the HTTP response with the hand labels. Rust, Python, TypeScript,
 TSX, JavaScript, JSX, Go, Java, C#, Kotlin, PHP, C, C++, Scala, Swift,
-Ruby, Lua and shell publish syntax. Each case checks nested declarations,
-a second path with identical names, CRLF, Unicode and fake declarations
-in comments and strings. Incomplete edits keep the text and drop the
-symbols. Zig and Vue exercise text fallback. The lookup replay checks
-the hand labels on the full reader and a clean reader-only deployment.
+Ruby, Lua and shell publish syntax. Vue, Svelte and Astro fixtures check
+nested symbols in separate script blocks, including a literal `</script>`.
+SQL, Terraform, HCL, Make and Docker fixtures check named declarations.
+Each case includes a duplicate path, CRLF, Unicode, decoys and an incomplete
+edit. Incomplete edits keep the text and drop the symbols. Zig exercises
+text fallback. The interpolated SQL example uses manual labels only.
+
+The [matrix](../parity/MATRIX.md) checks 49 definition paths. Both builds
+agree on 502 passes offline and 508 with held-out files, with zero failures
+and the release still open. The lookup replay checks the hand labels on
+the full reader and a clean reader-only deployment.
 
 Both CLI builds reopen `v1.` citations with `fyrr context read`. A citation
 ends at the record boundary. A source URI lets the test follow cursors

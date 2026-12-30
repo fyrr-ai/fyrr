@@ -15,6 +15,7 @@ def rows():
     parsed = {p for p, f in report["files"].items() if f.get("extraction") == "parsed"}
     assert parsed == {*matrix.SIGNATURES, "query.py", "query.sh"}
     expected = {"C++": "cpp", "C#": "csharp", "PythonSQL": "python", "ShellSQL": "shell"}
+    expected.update({"Terraform": "hcl", "Docker": "dockerfile"})
     for path in parsed:
         file = report["files"][path]
         assert file["grammar"] == expected.get(file["language"], file["language"].lower())
@@ -33,6 +34,19 @@ def rows():
 def test_reader(rows):
     original = {"a.rs", "a.py", "a.pyi", "py-script", "a.ts", "a.tsx"}
     added = {"a.js", "a.mjs", "a.cjs", "a.jsx", "a.go", "A.java", "A.cs", "A.kt", "A.kts", "a.php"}
+    added.update(
+        {
+            "a.vue",
+            "a.svelte",
+            "a.astro",
+            "a.sql",
+            "a.tf",
+            "a.tfvars",
+            "a.hcl",
+            "Makefile",
+            "Dockerfile",
+        }
+    )
     for path, row, source, _ in matrix.fixtures(False):
         if row["language"] in {"C", "C++", "Scala", "Swift", "Ruby", "Lua", "Shell"}:
             added.add(path)
@@ -81,7 +95,7 @@ def test_reader(rows):
         for k, r in rows.items()
         if k.startswith(("Engram/", "Loom/")) or k.split("/")[1] in matrix.CLIENTS
     )
-    for path in ("a.ipynb", "a.vue", "a.sql", "query.sh", "Dockerfile"):
+    for path in ("a.ipynb", "a.graphql", "a.proto", "query.sh", "CMakeLists.txt"):
         assert rows[f"fyrr/{path}/syntax"]["status"] == "untested"
     assert rows["Engram/Codex/startup"]["status"] == "untested"
     for arm in ("native", "fyrr", "Loom"):
