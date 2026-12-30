@@ -1,5 +1,6 @@
 """Read Salesforce records by ID or by object query."""
 
+import json
 import math
 import re
 from collections.abc import Iterator
@@ -18,20 +19,39 @@ QUERY = "/services/data/v64.0/query"
 _FORBIDDEN = object()
 
 
+def _error_codes(response) -> list[object]:
+    body = _http.read_body(response, _http.MAX_RESPONSE, ValueError("response_limit"))
+    try:
+        errors = json.loads(body)
+    except (ValueError, RecursionError):
+        # UserInfo can return plain text (Bad_OAuth_Token) with HTTP 403.
+        return []
+    if not isinstance(errors, list):
+        return []
+    return [e.get("errorCode") if isinstance(e, dict) else None for e in errors]
+
+
 @_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
-def _request(api, method, path, *, _retry, first_page=False, **kwargs):
+def _request(api, method, path, *, _retry, first_page=False, personal_object=False, **kwargs):
     with api.response(method, path, _retry, **kwargs) as response:
-        if response.status_code == 403:
-            body = _http.read_body(response, _http.MAX_RESPONSE, ValueError("response_limit"))
-            errors = _http.decode_json(body, ValueError("response_invalid"))
-            if isinstance(errors, list) and any(
-                isinstance(e, dict) and e.get("errorCode") == "REQUEST_LIMIT_EXCEEDED"
-                for e in errors
-            ):
+        status = response.status_code
+        if status == 403:
+            if "REQUEST_LIMIT_EXCEEDED" in _error_codes(response):
                 raise ValueError("salesforce_daily_rate_limited")
-            if first_page:
+            if first_page or personal_object:
                 return _FORBIDDEN
             raise _http.ApiError("http_failure", status=403)
+        # Only a personal collection or initial query can prove a denial.
+        # A failed continuation must invalidate the entire access pass.
+        if personal_object:
+            if status == 401:
+                raise _http.ApiError("http_failure", status=401)
+            if status == 404:
+                return _FORBIDDEN
+            if status == 400:
+                codes = _error_codes(response)
+                if codes and all(code in ("INVALID_FIELD", "INVALID_TYPE") for code in codes):
+                    return _FORBIDDEN
         return _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE)
 
 
@@ -64,6 +84,7 @@ class Salesforce(DelegatedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
     _requests = 0
+    _personal = False
     _scan_failures = FILE_SCAN_FAILURES | {
         "http_failure",
         "response_invalid",
@@ -113,12 +134,13 @@ class Salesforce(DelegatedSnapshot[Settings, Scope]):
             with self._client(profile) as api:
                 org, user = _identity(api)
         except (ValueError, _http.ApiError) as error:
-            if getattr(error, "status", None) == 401:
+            if getattr(error, "status", None) in (401, 403, 404):
                 return set()
             raise
         if org != self._primary[0] or user == self._primary[1] or user != profile.user_id:
             return set()
         reader = self._delegate(profile)
+        reader._personal = True
         # Charge personal queries and retries to the same run as the primary walk.
         reader._requests = self._requests
         try:
@@ -129,7 +151,7 @@ class Salesforce(DelegatedSnapshot[Settings, Scope]):
                 and reader._document_change(doc).source_revision == current[doc.root_id]
             }
         except _http.ApiError as error:
-            if error.status == 403 and self.context.scope.record_ids:
+            if error.status == 401:
                 return set()
             raise
         finally:
@@ -152,7 +174,9 @@ class Salesforce(DelegatedSnapshot[Settings, Scope]):
             assert scope.object_name and scope.fields and scope.record_ids
             path = f"/services/data/v64.0/composite/sobjects/{scope.object_name}"
             body = {"ids": scope.record_ids, "fields": ["Id", *scope.fields]}
-            records = _request(api, "POST", path, json=body)
+            records = _request(api, "POST", path, personal_object=self._personal, json=body)
+            if records is _FORBIDDEN:
+                return
         if not isinstance(records, list) or len(records) != len(scope.record_ids):
             raise ValueError("salesforce_collection_invalid")
         # Validate the whole collection before handing over even one row.
@@ -169,7 +193,9 @@ class Salesforce(DelegatedSnapshot[Settings, Scope]):
         query = f"SELECT Id, {', '.join(obj.fields)} FROM {obj.object_name}"
         if obj.where:
             query += " WHERE " + obj.where
-        page = _request(api, "GET", QUERY, first_page=True, params={"q": query})
+        page = _request(
+            api, "GET", QUERY, first_page=True, personal_object=self._personal, params={"q": query}
+        )
         if page is _FORBIDDEN:
             self._unread_parts[obj.object_name] = "forbidden"
             return

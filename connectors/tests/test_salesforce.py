@@ -70,7 +70,8 @@ def salesforce(monkeypatch):
 
         def do_GET(self):
             if self.path == INFO:
-                return self.send_json(200, identities[self.user()])
+                user = self.user()
+                return self.send_json(*views.get((user, INFO), (200, identities[user])))
             path, _, query = self.path.partition("?")
             if path == "/services/data/v64.0/query":
                 [path] = parse_qs(query)["q"]
@@ -293,15 +294,49 @@ def test_incomplete_query(queries, salesforce):
         assert changes and all(row["op"] == "upsert" for row in changes)
 
 
-def test_query_readers(queries):
+def check_reader_denials(scan, known, views, account, monkeypatch, subtests):
+    # Bob lost the first record. Alice's failure must not block that revocation.
+    alice, bob = (f"usr:profile:sales:{USERS[user]}" for user in ("alice", "bob"))
+    info = ("alice", INFO)
+    for key, response in (
+        (info, (403, b"Bad_OAuth_Token")),
+        (info, (403, [{"errorCode": "API_DISABLED_FOR_ORG"}])),
+        (info, (404, {})),
+        (account, (400, [{"errorCode": "INVALID_FIELD"}])),
+        (account, (400, [{"errorCode": "INVALID_TYPE"}])),
+        (account, (401, {})),
+        (account, (403, b"<html>Forbidden</html>")),
+        (account, (404, {})),
+    ):
+        with subtests.test(key=key, response=response), monkeypatch.context() as patch:
+            patch.setitem(views, key, response)
+            expected = {FIRST_ROOT: (), SECOND_ROOT: (bob,)}
+            if TICKET_ROOT in known:
+                expected[TICKET_ROOT] = (alice,) if key == account and response[0] != 401 else ()
+            grants = next(scan(known).permissions(None)).documents
+            assert {g.root_id: g.readers for g in grants} == expected
+            users = next(scan(known).members(None)).users
+            assert [u.id for u in users] == (
+                [alice[4:], bob[4:]] if expected.get(TICKET_ROOT) else [bob[4:]]
+            )
+    for key in (info, account):
+        with monkeypatch.context() as patch:
+            patch.setitem(views, key, LIMIT)
+            for kind in ("permissions", "members"):
+                with pytest.raises(ValueError, match="salesforce_daily_rate_limited"):
+                    next(scan(known).run(kind, None))
+
+
+def test_query_readers(queries, monkeypatch, subtests):
     scan, views = queries
     known = {
         r["root_id"]: r["source_revision"] for r in next(scan().content(None)).changes.to_pylist()
     }
     alice, bob = (f"usr:profile:sales:{USERS[user]}" for user in ("alice", "bob"))
-    views["alice", ACCOUNTS] = DENIED
     views["bob", ACCOUNTS] = page(RECORD | {"Score__c": None}, SECOND)
     views["bob", CASES] = page()
+    check_reader_denials(scan, known, views, ("alice", ACCOUNTS), monkeypatch, subtests)
+    views["alice", ACCOUNTS] = DENIED
     grants = next(scan(known).permissions(None)).documents
     assert {g.root_id: g.readers for g in grants} == {
         FIRST_ROOT: (),
@@ -321,7 +356,7 @@ def test_query_failure_aborts(queries, kind, monkeypatch):
 
     def fails(code):
         batches = []
-        with pytest.raises(ValueError, match=f"^{code}$"):
+        with pytest.raises((ValueError, _http.ApiError), match=f"^{code}$"):
             for batch in scan(known).run(kind, None):
                 batches.append(batch)
         assert not batches
@@ -331,11 +366,17 @@ def test_query_failure_aborts(queries, kind, monkeypatch):
     assert views["calls"] == [("primary", ACCOUNTS)]
     if kind in ("permissions", "members"):
         views["primary", ACCOUNTS] = page()
-        views["alice", ACCOUNTS] = LIMIT
-        fails("salesforce_daily_rate_limited")
+        monkeypatch.setattr(_http.time, "sleep", lambda _: None)
+        for response, code in (
+            ((400, [{"errorCode": "MALFORMED_QUERY"}]), "http_failure"),
+            ((429, {}, {"Retry-After": "0"}), "rate_limited"),
+            ((503, {}), "transient_failure"),
+        ):
+            views["alice", ACCOUNTS] = response
+            fails(code)
         views["alice", ACCOUNTS] = START
-        for status in (400, 401):
-            views["alice", MORE] = (status, {})
+        for response in ((400, [{"errorCode": "INVALID_FIELD"}]), (401, {}), DENIED, (404, {})):
+            views["alice", MORE] = response
             fails("http_failure")
         views["alice", MORE] = END
         monkeypatch.setattr(_snapshot, "MAX_ENTRIES", 1)
@@ -344,7 +385,7 @@ def test_query_failure_aborts(queries, kind, monkeypatch):
         fails("request_limit")
 
 
-def test_personal_records_and_fields(salesforce, monkeypatch):
+def test_personal_records_and_fields(salesforce, monkeypatch, subtests):
     settings, views, identities = salesforce
     profiles = [
         {"user_id": USERS[name], "access_token": {"env": "FYRR_TEST_" + name.upper()}}
@@ -411,12 +452,12 @@ def test_personal_records_and_fields(salesforce, monkeypatch):
         (states["short"], "salesforce_collection_invalid"),
         (states["partial"], "http_failure"),
         (states["missing field"], "salesforce_record_invalid"),
-        (LIMIT, "salesforce_daily_rate_limited"),
     ):
         views["alice"] = response
         with pytest.raises(ValueError, match=code):
             next(scan(known).permissions(None))
     views["alice"] = states["full"]
+    check_reader_denials(scan, known, views, "alice", monkeypatch, subtests)
     for change in (
         {"user_id": USERS["primary"]},
         {"user_id": USERS["bob"]},
@@ -643,11 +684,13 @@ def test_app_failures(app, subtests):
         calls.clear()
         logins.append((login, FIRST if api else {"error": "marker-login"}))
         if api:
-            replies.append((api, {"error": "marker-api"}))
+            replies.append((api, b"marker-api"))
         with pytest.raises((_http.ApiError, ValueError)) as failure:
             list(runtime.open_connector(source).listing(None))
         report = host._failure(failure.value)
         assert len(calls) == (2 if api else 1) and report["cause"] == cause
+        if api == 403:
+            assert report["code"] == "http_failure" and failure.value.status == 403
         assert (report["code"] == "salesforce_token_refused") == (login in (400, 401))
         assert "marker-" not in str((failure.value, report))
     for body in (

@@ -137,8 +137,14 @@ Each reader needs a separate personal OAuth token from the same organization.
 A refused personal token excludes that reader. Each permissions or members run
 reads the selection twice with the integration token and each reader's own token.
 A reader must see the same record and selected field values as the indexed
-revision. A different value hides the whole document. An ordinary HTTP 403 on
-one object leaves the reader's access to other objects intact.
+revision. A different value hides the whole document.
+
+If Salesforce refuses a reader's identity check (HTTP 401, 403 or 404) or
+returns 401 on an initial object request, only that reader loses access.
+On the first request for an object, HTTP 403 or 404 or a 400 with
+`INVALID_FIELD` or `INVALID_TYPE` hides just that object from the reader.
+Quota errors, service failures and failed continuations stop the run and
+leave published rights in place.
 
 In a live test organization we verified two filtered objects, revocation and
 restoration of one private record, and continued access to the other object.
