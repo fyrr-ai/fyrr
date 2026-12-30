@@ -20,6 +20,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Added
 
+- Both builds support [`fyrr remember`, `fyrr send` and `fyrr recall`](docs/cli.md#fyrr-remember) for private task notes and delivery to one assigned worker through a trusted runner (needs v0.3.0).
 - [Compare alternatives](docs/alternatives.md) covers permissions, hosting, prices and a side-by-side trial.
 - [HTTP reader auditing](docs/configuration.md#http-audit-log) optionally records returned document IDs. Look up people and API keys with `writer audit` (needs v0.3.0).
 - [API keys](docs/http-users.md#api-keys) can expire at a set time and read only selected sources (needs v0.3.0).

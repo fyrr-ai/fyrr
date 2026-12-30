@@ -3,9 +3,13 @@
 import importlib
 import inspect
 import json
+import os
 import sqlite3
+import subprocess
+import threading
 from contextlib import closing
 from dataclasses import replace
+from functools import partial
 from io import StringIO
 from pathlib import Path
 from typing import Any
@@ -109,8 +113,11 @@ def test_factory_handoff(
             if mode == "stop":
                 raise SystemExit
             wakes.append(key)
-            if mode == "direct":
-                received.append(run("ann", key, "recall"))
+            if mode in ("direct", "cli"):
+                if mode == "cli":
+                    received.append(worker("ann", "recall", key))
+                else:
+                    received.append(run("ann", key, "recall"))
                 raise TimeoutError("lost ack")
             if mode == "failed":
                 raise OSError("private routing details")
@@ -293,3 +300,103 @@ def test_factory_handoff(
         assert run("bob", key, "inspect") == unavailable
         with closing(sqlite3.connect(database)) as db:
             assert db.execute("SELECT count(*) FROM handoffs").fetchone() == (9,)
+
+        tokens = {actor: uuid4().hex for actor in ("ann", "bob", "eve")}
+        identities = {token: (job, actor) for actor, token in tokens.items()}
+        runner = handoff.Handoff(restart(), None, lambda *_: passed, {"ann": wake}.__getitem__)
+        server = handoff.callback(runner, identities.get)
+        url = f"http://127.0.0.1:{server.server_port}"
+
+        def invoke(
+            binary: str, actor: str, *args: str, body: object = None, code: int = 0
+        ) -> dict[str, Any]:
+            result = subprocess.run(
+                [binary, *args],
+                env={
+                    "FYRR_HANDOFF": url,
+                    "FYRR_HANDOFF_KEY": tokens[actor],
+                    "PATH": os.environ["PATH"],
+                },
+                input=json.dumps(body, ensure_ascii=False).encode() if body else b"",
+                capture_output=True,
+                timeout=20,
+            )
+            assert result.returncode == code
+            assert not (result.stdout if code else result.stderr)
+            reply: dict[str, Any] = json.loads(result.stderr if code else result.stdout)
+            return reply
+
+        with server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                with httpx.Client(trust_env=False) as client:
+                    for auth in ({}, {"Authorization": "Bearer unknown"}):
+                        response = client.post(url, headers=auth, json={})
+                        assert response.status_code == 401 and response.json() == denied
+                    auth = {"Authorization": f"Bearer {tokens['bob']}"}
+                    envelope = {"argv": ["remember"], "body": note, "id": None}
+                    for bad in ({"actor": "ann"}, {"argv": ["recall"]}, {"id": 42}):
+                        response = client.post(url, headers=auth, json=envelope | bad)
+                        assert response.status_code == 400 and response.json() == invalid
+                binaries = ["fyrr"]
+                if reader_bin := os.getenv("FYRR_READER_BIN"):
+                    binaries.append(reader_bin)
+                for binary in binaries:
+                    worker = partial(invoke, binary)
+                    live, now, reviewer, passed = job, 100, None, False
+                    runner.reviewer = None
+                    bad_note = note | {"text": ""}
+                    assert worker("bob", "remember", body=bad_note, code=2) == invalid
+                    saved = worker("bob", "remember", body=note)
+                    assert saved["status"] == "saved"
+                    assert worker("bob", "remember", "--id", saved["id"], body=note) == saved
+                    assert worker("bob", "recall", saved["id"]) == saved | original
+                    assert worker("ann", "recall", saved["id"], code=1) == denied
+
+                    # The inbox picks up synchronously, then loses the acknowledgement.
+                    mode = "cli"
+                    key = uuid4().hex
+                    for _ in range(2):
+                        assert worker("bob", "send", "ann", "--id", key, body=note) == {
+                            "id": key,
+                            "status": "received",
+                            "version": 1,
+                        }
+                    assert wakes.count(key) == 1
+                    assert worker("bob", "remember", "--id", key, "--inspect") == received[-1]
+                    for ref in (saved["id"], key, uuid4().hex):
+                        assert worker("eve", "recall", ref, code=1) == denied
+                    mode = "deferred"
+                    change = ("remember", "--id", key)
+                    assert worker("bob", *change, "--replace", "1", body=edit)["version"] == 2
+                    assert worker("bob", *change, "--withdraw", "1", code=1) == stale
+                    assert worker("ann", "recall", key)["text"] == edit["text"]
+                    assert worker("bob", *change, "--withdraw", "2")["status"] == "withdrawn"
+                    assert worker("ann", "recall", key, code=1) == denied
+
+                    mode = "failed"
+                    failed_send = worker("bob", "send", "ann", body=note)
+                    assert failed_send["status"] == "unavailable"
+                    mode = "deferred"
+                    runner.reviewer = "ann"
+                    sent = worker("bob", "send", "reviewer", "--conclusion", body=note)
+                    key = sent["id"]
+                    assert sent["status"] == "pending"
+                    assert worker("ann", "recall", key, code=1) == denied
+                    passed = True
+                    assert worker("ann", "recall", key)["text"] == "Čaj 📦"
+                    for event in ("reassign", "revoke", "expire"):
+                        key = worker("bob", "send", "ann", body=note)["id"]
+                        if event == "reassign":
+                            live = replace(job, assignment="a2", readers=("eve",))
+                        elif event == "revoke":
+                            identities[tokens["ann"]] = (replace(job, readers=()), "ann")
+                        else:
+                            now = 200
+                        assert worker("ann", "recall", key, code=1) == denied
+                        live = job
+                        identities[tokens["ann"]] = (job, "ann")
+            finally:
+                server.shutdown()
+                thread.join()

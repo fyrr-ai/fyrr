@@ -614,6 +614,9 @@ texts = ["At their next version check, within 60 seconds,"]
 [[limit]]
 doc = "docs/cli.md"
 texts = [
+  "on stdin, at most 16 KiB",
+  "a JSON object of at most 32 KiB",
+  "at most 128 bytes in UTF-8",
   "within 60 seconds",
   "`writer.commit.coalescing_timer` (default 60 s)",
   "over about 3.7 TiB on S3, or 16 GiB on local storage",

@@ -1,15 +1,15 @@
 //! Read only through the trusted HTTP reader. Never open local storage.
 mod read;
+use super::fail;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use fyrr_core::config::{is_api_key_secret, is_namespace_name, secure_url};
 use fyrr_core::exit;
-use fyrr_core::http_api::{Object, QueryRequest};
+use fyrr_core::http_api::QueryRequest;
 use fyrr_core::limits::{Json, json_len};
 use fyrr_core::mcp::{Lane, McpTime, SearchHit, SearchInput, SearchOutput};
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::process::ExitCode;
-use std::time::Duration;
 
 const MAX_REPLY: usize = 8192;
 // Room for two 4096-byte queries even with every ASCII byte escaped as \uXXXX.
@@ -39,21 +39,8 @@ enum Input {
     Ticket { title: String, excerpt: String },
 }
 
-fn input<T: serde::de::DeserializeOwned>() -> Option<T> {
-    let mut bytes = Vec::new();
-    std::io::stdin()
-        .take(MAX_INPUT + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_INPUT {
-        return None;
-    }
-    let Object(input) = serde_json::from_slice(&bytes).ok()?;
-    Some(input)
-}
-
 fn request(expand: bool) -> Option<QueryRequest> {
-    let (query, queries) = match input()? {
+    let (query, queries) = match super::input(MAX_INPUT)? {
         Input::Question { question } => (Some(question), None),
         Input::Ticket { title, excerpt } => (None, Some(vec![title, excerpt])),
     };
@@ -70,12 +57,7 @@ fn request(expand: bool) -> Option<QueryRequest> {
     Some(request)
 }
 
-#[allow(clippy::print_stderr)]
 pub fn run(args: &ContextArgs) -> ExitCode {
-    let fail = |code, message: &str| {
-        eprintln!("{{\"error\":\"{message}\"}}");
-        ExitCode::from(code)
-    };
     match execute(args) {
         Ok(bytes) if std::io::stdout().write_all(&bytes).is_ok() => ExitCode::SUCCESS,
         Ok(_) => ExitCode::from(exit::FAILURE),
@@ -117,7 +99,7 @@ fn execute(args: &ContextArgs) -> Result<Vec<u8>, Error> {
     } else {
         url.set_path(&format!("/v1/namespaces/{namespace}/fetch"));
         let reply = runtime.block_on(read::run(
-            input().ok_or(Error::Invalid)?,
+            super::input(MAX_INPUT).ok_or(Error::Invalid)?,
             &namespace,
             url,
             &key,
@@ -135,20 +117,7 @@ async fn post<T: serde::de::DeserializeOwned>(
     key: &str,
     request: &impl Serialize,
 ) -> Result<T, Error> {
-    let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .timeout(Duration::from_secs(15));
-    if url.scheme() == "http" {
-        builder = builder.no_proxy();
-    }
-    let response = builder
-        .build()
-        .map_err(|_| Error::Reader)?
-        .post(url)
-        .bearer_auth(key)
-        .json(request)
-        .send()
+    let response = super::post(url, key, request)
         .await
         .map_err(|_| Error::Reader)?;
     let status = response.status();

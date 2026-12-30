@@ -1,4 +1,4 @@
-//! The `fyrr` binary: `context`, `search`, `reader`, `writer` and `config` subcommands.
+//! The `fyrr` binary provides retrieval, worker handoffs and deployment commands.
 //!
 //! Built twice: the full build (default feature `writer`) for the `fyrr`
 //! image, and the reader-only build (`--no-default-features`) for the
@@ -88,6 +88,8 @@ enum Command {
     /// Set FYRR_READER, FYRR_NAMESPACE and FYRR_API_KEY in the trusted environment.
     /// Send {"question":"..."} or {"title":"...","excerpt":"..."} on stdin.
     Context(fyrr_reader::cli::context::ContextArgs),
+    #[command(flatten)]
+    Handoff(fyrr_reader::cli::handoff::Command),
     /// Search as `identity.stdio_user`, the same as `fyrr reader search`.
     /// On a terminal, leave out the query to search as you type.
     #[command(visible_alias = "s")]
@@ -145,6 +147,7 @@ fn main() -> ExitCode {
     };
     match &cli.command {
         Command::Context(args) => fyrr_reader::cli::context::run(args),
+        Command::Handoff(command) => command.run(),
         Command::Search(args) => {
             apply_reader_environment();
             fyrr_reader::cli::run(&ReaderCommand::Search(args.clone()), &cli.config)

@@ -464,6 +464,226 @@ async fn check_cli_proxy(
     assert!(!https.await.unwrap().status.success());
 }
 
+const HANDOFF_ID: &str = "0123456789abcdef0123456789abcdef";
+const FINDING: &str = r#"{"text":"Čaj 📦","reason":"timeout","evidence_refs":["košík"]}"#;
+
+#[tokio::test]
+async fn handoff_proxy_routing() {
+    let sandbox = common::Sandbox::new("handoff-proxy");
+    let input = sandbox.input("finding.json", FINDING);
+    for args in [&["remember"][..], &["send", "ann"], &["recall", HANDOFF_ID]] {
+        check_cli_proxy("/callback", "{}", |command, url| {
+            command
+                .args(args)
+                .env("FYRR_HANDOFF", format!("{url}/callback"))
+                .env("FYRR_HANDOFF_KEY", SENTINEL)
+                .stdin(std::fs::File::open(&input).unwrap());
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn handoff_rejects_bad_input_and_configuration_before_connecting() {
+    let sandbox = common::Sandbox::new("handoff-input");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let check = tokio::task::spawn_blocking(move || {
+        let path = sandbox.input("request.json", FINDING);
+        let run = |args: &[&str], endpoint: Option<&str>, key: Option<&str>| {
+            common::fyrr()
+                .env_clear()
+                .args(args)
+                .env("http_proxy", &url)
+                .envs(endpoint.map(|v| ("FYRR_HANDOFF", v)))
+                .envs(key.map(|v| ("FYRR_HANDOFF_KEY", v)))
+                .stdin(std::fs::File::open(&path).unwrap())
+                .output()
+                .unwrap()
+        };
+        for (endpoint, key) in [
+            (None, Some(SENTINEL)),
+            (Some("http://example.com"), Some(SENTINEL)),
+            (Some("http://localhost"), Some(SENTINEL)),
+            (Some(url.as_str()), None),
+            (Some(&url), Some("")),
+            (Some(&url), Some("secret\r\n")),
+        ] {
+            let out = run(&["remember"], endpoint, key);
+            assert_eq!(out.status.code(), Some(EXIT_CONFIG));
+            assert_eq!(
+                text(&out),
+                (
+                    String::new(),
+                    "{\"error\":\"configuration_invalid\"}\n".into()
+                )
+            );
+        }
+        let invalid = |args: &[&str], bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            let out = run(args, Some(&url), Some(SENTINEL));
+            assert_eq!(out.status.code(), Some(2));
+            assert_eq!(
+                text(&out),
+                (String::new(), "{\"error\":\"invalid_input\"}\n".into())
+            );
+        };
+        for bytes in [
+            b"not-json".as_slice(),
+            b"\xff",
+            br#"["a","b",[]]"#,
+            br#"{"text":"a","reason":"b","evidence_refs":["c"],"actor":"ann"}"#,
+            format!("{FINDING}{}", " ".repeat(16384)).as_bytes(),
+        ] {
+            invalid(&["remember"], bytes);
+        }
+        for args in [
+            &["send", ""][..],
+            &["send", "  "],
+            &["send", &"x".repeat(129)],
+            &["recall", "bad id"],
+            &["remember", "--id", ""],
+            &["remember", "--id", HANDOFF_ID, "--replace", "1"],
+            &["remember", "--id", HANDOFF_ID, "--withdraw", "0"],
+        ] {
+            invalid(args, FINDING.as_bytes());
+        }
+        for args in [
+            &["remember", "--inspect"][..],
+            &[
+                "remember",
+                "--id",
+                HANDOFF_ID,
+                "--inspect",
+                "--replace",
+                "1",
+            ],
+            &["remember", "--id", HANDOFF_ID, "--replace", SENTINEL],
+        ] {
+            let out = run(args, Some(&url), Some(SENTINEL));
+            assert_eq!(out.status.code(), Some(2));
+            assert!(text(&out).0.is_empty());
+        }
+    });
+    tokio::select! {
+        biased;
+        Ok(_) = listener.accept() => panic!("invalid input or configuration opened a connection"),
+        result = check => result.unwrap(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handoff_posts_worker_fields_and_redacts_runner_errors() {
+    use axum::{
+        Json, Router,
+        http::{HeaderMap, StatusCode},
+        routing::post,
+    };
+    use serde_json::{Value, json};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let mut app = Router::new().route(
+        "/",
+        post(|headers: HeaderMap, body: Json<Value>| async move {
+            assert_eq!(headers["authorization"], format!("Bearer {SENTINEL}"));
+            body
+        }),
+    );
+    let errors = [
+        (
+            200,
+            r#"{"error":"withheld","detail":"private"}"#,
+            1,
+            "withheld",
+        ),
+        (200, r#"{"error":"invalid_input"}"#, 2, "invalid_input"),
+        (400, r#"{"error":"invalid_request"}"#, 2, "invalid_request"),
+        (409, r#"{"error":"stale_edit"}"#, 1, "stale_edit"),
+        (503, r#"{"error":"unavailable"}"#, 1, "unavailable"),
+        (500, "{}", 1, "runner_unavailable"),
+        (200, r#"{"error":"private"}"#, 1, "runner_unavailable"),
+        (200, "[]", 1, "runner_unavailable"),
+        (200, "bad", 1, "runner_unavailable"),
+        (
+            200,
+            &format!("{{}}{}", " ".repeat(32768)),
+            1,
+            "runner_unavailable",
+        ),
+        (307, "{}", 1, "runner_unavailable"),
+    ];
+    for (i, (status, reply, ..)) in errors.iter().enumerate() {
+        let response = (
+            StatusCode::from_u16(*status).unwrap(),
+            [("location", "/")],
+            reply.to_string(),
+        );
+        app = app.route(&format!("/{i}"), post(move || async move { response }));
+    }
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let sandbox = common::Sandbox::new("handoff-cli");
+    let run = |args: &[&str], body: &str, path: &str| {
+        let input = sandbox.input("input.json", body);
+        common::fyrr()
+            .env_clear()
+            .args(args)
+            .env("FYRR_CONFIG", "missing.toml")
+            .env("FYRR_HANDOFF", format!("{url}/{path}"))
+            .env("FYRR_HANDOFF_KEY", SENTINEL)
+            .stdin(std::fs::File::open(input).unwrap())
+            .output()
+            .unwrap()
+    };
+    let id = HANDOFF_ID;
+    let edit = r#"{"text":"oprava","reason":"retry"}"#;
+    for (args, argv, input) in [
+        (&["remember", "--id", id][..], json!(["remember"]), FINDING),
+        (
+            &["send", "ann", "--id", id],
+            json!(["send", "ann"]),
+            FINDING,
+        ),
+        (
+            &["send", "reviewer", "--conclusion", "--id", id],
+            json!(["send", "reviewer", "--conclusion"]),
+            FINDING,
+        ),
+        (&["recall", id], json!(["recall"]), "null"),
+        (
+            &["remember", "--id", id, "--inspect"],
+            json!(["inspect"]),
+            "null",
+        ),
+        (
+            &["remember", "--id", id, "--replace", "1"],
+            json!(["replace", "1"]),
+            edit,
+        ),
+        (
+            &["remember", "--id", id, "--withdraw", "2"],
+            json!(["withdraw", "2"]),
+            "null",
+        ),
+    ] {
+        let out = run(args, input, "");
+        let body: Value = serde_json::from_str(input).unwrap();
+        assert!(out.status.success() && out.stderr.is_empty());
+        assert!(out.stdout.ends_with(b"\n"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+            json!({"id":id,"argv":argv,"body":body})
+        );
+    }
+    for (i, (_, _, code, error)) in errors.iter().enumerate() {
+        let out = run(&["recall", id], "", &i.to_string());
+        assert_eq!(out.status.code(), Some(*code));
+        assert_eq!(
+            text(&out),
+            (String::new(), format!("{{\"error\":\"{error}\"}}\n"))
+        );
+    }
+}
+
 #[tokio::test]
 async fn context_proxy_routing() {
     let sandbox = common::Sandbox::new("context-proxy");
