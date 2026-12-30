@@ -14,9 +14,21 @@
   <a href="https://github.com/fyrr-ai/fyrr/discussions"><img src="https://img.shields.io/badge/-Discussions-ffea5d?style=for-the-badge" alt="Discussions"></a>
 </p>
 
-fyrr is open source full-text and vector search for teams and their agents: blazing fast, scalable
-and cheap. Connect your apps, index them in your own S3 bucket and get the right context from a
-million documents in [~13&nbsp;ms](https://fyrr.dev/#numbers).
+**fyrr gives software factories the history behind a ticket.** Before a worker adds
+payment retries, it can find the review that explains a double charge and open the
+exact line in `gateway.py` that changes the key.
+
+[Try the payment ticket locally](docs/software-factory.md) with a v0.3.0 development build.
+Lose the sandbox, [verify the failed check without a transcript](https://fyrr.dev/blog/recover-a-check)
+and see why a second reader can open the code but not the incident. For a separate Rust
+example, see [how identical call syntax can resolve to different functions](https://fyrr.dev/blog/proving-a-call).
+
+A worker can send a finding to the assigned reviewer. The runner requires an
+independent review and rechecks source access at pickup. The full workflow from
+restart in another installed client through review is still in development.
+
+Use the same open source full-text and vector search in [your AI client](docs/connect.md)
+or [team chat](docs/team-chat.md). Neither needs a runner.
 
 ![A terminal. fyrr search finds the right files among 20,000 while the words are typed. Then Claude Code asks fyrr why GPUs ran out in us-east and answers with the ticket IDs INC-2025-0112 and INT-517.](docs/assets/demo.gif)
 
