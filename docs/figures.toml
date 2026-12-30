@@ -355,6 +355,11 @@ doc = "docs/connectors/linear.md"
 text = "50,000 issues take {} requests, or {} seconds at 100 ms per request."
 values = ["50000 / 50", "50000 / 50 * 0.1"]
 
+[[derived]]
+doc = "docs/connectors/linear.md"
+text = "{} requests, or {} seconds at the same rate."
+values = ["1 + 50000 / 50", { expr = "(1 + 50000 / 50) * 0.1", format = ".1f" }]
+
 [[limit]]
 doc = "docs/connectors/web.md"
 texts = [

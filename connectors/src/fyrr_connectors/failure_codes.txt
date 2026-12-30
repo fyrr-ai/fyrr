@@ -380,6 +380,7 @@ linear_issue_team_mismatch
 linear_page_invalid
 linear_pagination_invalid
 linear_team_ids_invalid
+linear_workspace_mismatch
 local_files_revision_view_unavailable
 local_files_root_empty
 local_permissions_require_linux

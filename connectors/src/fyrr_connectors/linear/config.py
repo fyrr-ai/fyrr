@@ -1,4 +1,4 @@
-"""Linear personal API key and explicit team scope."""
+"""Linear personal API key and team selection."""
 
 import re
 
@@ -38,14 +38,41 @@ class Settings(ConfigModel):
 
 
 class Scope(ConfigModel):
-    team_ids: list[str] = setting(
-        description="Unique Linear team UUIDs or keys", min_items=1, max_items=64
+    team_ids: tuple[str, ...] = setting(
+        description="Unique Linear team UUIDs or keys, or * for all public teams",
+        min_items=1,
+        max_items=64,
+    )
+    exclude: tuple[str, ...] | None = setting(
+        description="Team UUIDs or keys to omit from *", min_items=1, default=None
     )
 
+    @classmethod
+    def json_schema(cls) -> dict:
+        schema = super().json_schema()
+        team = {
+            "type": "string",
+            "pattern": f"^({KEY.pattern}|{UUID.pattern})$",
+            "not": {"pattern": "\n"},
+        }
+        ids = {"items": team, "uniqueItems": True}
+        schema["properties"]["exclude"].update(ids)
+        schema["oneOf"] = [
+            {"properties": {"team_ids": {"const": ["*"]}}},
+            {"properties": {"team_ids": ids}, "not": {"required": ["exclude"]}},
+        ]
+        return schema
+
     def __post_init__(self):
-        if len(set(self.team_ids)) != len(self.team_ids) or not all(
-            UUID.fullmatch(team) or KEY.fullmatch(team) for team in self.team_ids
+        if self.team_ids == ("*",):
+            teams = self.exclude or ()
+            field = "scope.exclude"
+        else:
+            if self.exclude is not None:
+                raise ConfigError("scope.exclude", 'requires team_ids = ["*"]')
+            teams = self.team_ids
+            field = "scope.team_ids"
+        if len(set(teams)) != len(teams) or not all(
+            UUID.fullmatch(team) or KEY.fullmatch(team) for team in teams
         ):
-            raise ConfigError(
-                "scope.team_ids", "must be unique lowercase dashed UUIDs or uppercase team keys"
-            )
+            raise ConfigError(field, "must be unique lowercase dashed UUIDs or uppercase team keys")
