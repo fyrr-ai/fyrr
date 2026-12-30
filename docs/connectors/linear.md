@@ -78,21 +78,49 @@ the next issue edit. Access checks use their account IDs.
 
 ## Limits
 
-One request reads up to 50 issues. To stay within Linear's query limit, fyrr reads
-the 30 newest comments per issue by creation time, including replies and comments
-on the description. Older comments fall out of the index as new ones arrive.
-Editing an older comment does not bring it back.
+fyrr keeps the 30 newest comments per issue by creation time, including replies
+and comments on the description. Older comments fall out of the index as new
+ones arrive. Editing an older comment does not bring it back.
 
-If a response exceeds 16 MiB, fyrr retries the same page with half as many issues.
-It keeps the smaller page size for the rest of that team. If one issue still exceeds
+One request reads up to 50 issues and the two newest comments on each. If any
+have more, one extra request rereads just those issues with up to 30 comments
+each. A missing issue in that response fails the read. If either response
+exceeds 16 MiB, fyrr retries the same page with half as many issues. It keeps
+the smaller page size for the rest of that team. If one issue still exceeds
 the limit, the run fails with `response_limit`.
 
-Under [Linear's rate limits](https://linear.app/developers/rate-limiting), a request
-for 50 issues costs about 7,353 complexity points with comments, up from 248 without
-them. On Free and Basic plans, that allows about 407 such requests per hour across
-all of a user's keys. When Linear refuses a request without saying how long to wait,
-the run fails.
-With the key of a person, only that person loses access until a later run succeeds.
+### Planning a content sync
+
+[Linear's complexity formula](https://linear.app/developers/rate-limiting)
+counts the comments requested even on an empty discussion. For a team UUID,
+a page of 50 costs 903 points. The extra request for `n` issues costs
+`2.3 + 149.6 × n` points, rounded up. Requesting 30 comments on all 50
+issues up front would cost 7,483 points per page, or 149,660 for 1,000 issues.
+
+These are calculated costs for one walk of one team by UUID, with full pages
+and no retries. Time assumes 100 ms per request and excludes rate limit waits,
+embedding and commit.
+
+| Issues with more than two comments per page | Points for 1,000 issues | Points for 50,000 | Requests for 50,000 | Time for 50,000 |
+| --- | ---: | ---: | ---: | ---: |
+| 0 | 18,060 | 903,000 | 1,000 | 100 s |
+| 5 | 33,080 | 1,654,000 | 2,000 | 200 s |
+| 50 | 167,720 | 8,386,000 | 2,000 | 200 s |
+
+Free and Basic plans share 2,500 requests and 3,000,000 points per hour
+across a person's keys. Even the first row needs 24 minutes of request quota
+for 50,000 issues, more than the default 15-minute interval. The last row
+needs almost three hours of point quota. Check actual charges in Linear's
+`X-Complexity` header.
+
+The source account resolves up to 50 team keys per lookup. Confirming
+deletions and reconciling each take two walks. With `sync`, permissions and
+members each make two walks with the source key and two with each reader's key.
+
+When Linear refuses a request without saying how long to wait, the source
+read fails. If that happens to a reader's key, only that reader loses access
+until a later run succeeds. Hitting fyrr's request or document limit fails
+the whole read.
 
 ## Synchronized access
 

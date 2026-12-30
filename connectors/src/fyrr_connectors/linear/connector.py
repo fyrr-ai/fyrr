@@ -20,13 +20,17 @@ from ..arrow import Upsert, document_changes
 from ..connector import ContentBatch, ListingBatch, PermissionBatch, PrincipalBatch
 from .config import KEY, UUID, Profile, Scope, Settings
 
-# Linear multiplies the cost of the nested connection by 50 issues. Keep
-# the newest 30 comments (including replies) within one GraphQL request.
+# Linear charges for the requested comment count on every issue, even empty ones.
+_PREVIEW = 2
+_WINDOW = 30
 _QUERY = """
-query TeamIssues($team: String!, $after: String, $first: Int!) {
+query TeamIssues($team: String!, $after: String, $first: Int!, $filter: IssueFilter) {
   team(id: $team) {
     id%s
-    issues(first: $first, after: $after, includeArchived: false, includeSubTeams: false) {
+    issues(
+      first: $first, after: $after, includeArchived: false, includeSubTeams: false
+      filter: $filter
+    ) {
       nodes {
         id identifier title description url updatedAt
         creator { id displayName }
@@ -35,7 +39,7 @@ query TeamIssues($team: String!, $after: String, $first: Int!) {
         team { id }
         project { name }
         state { name }
-        comments(first: 30, orderBy: createdAt, includeArchived: false) {
+        comments(first: %d, orderBy: createdAt, includeArchived: false) {
           nodes {
             issueId url createdAt body
             user { displayName }
@@ -95,13 +99,13 @@ def _author(comment) -> str:
             raise ValueError("linear_issue_invalid")
 
 
-def _comments(connection, issue: str) -> Iterator[str]:
+def _comments(connection, issue: str, limit: int) -> Iterator[str]:
     match connection:
         case {"nodes": raw, "pageInfo": {"hasNextPage": bool(more)}}:
             nodes = entries(raw, ValueError("linear_issue_invalid"))
         case _:
             raise ValueError("linear_issue_invalid")
-    if len(nodes) > 30 or (more and len(nodes) != 30):
+    if len(nodes) > limit or (more and len(nodes) != limit):
         raise ValueError("linear_pagination_invalid")
     seen = set()
     for comment in reversed(nodes):
@@ -137,7 +141,7 @@ class _Issue(Document):
         return replace(change, source_revision=revision)
 
 
-def _issue(node, team: str, binding: str, known: dict[str, str]) -> _Issue:
+def _issue(node, team: str, binding: str, known: dict[str, str], limit: int) -> _Issue:
     if _field(node.get("team"), "id") != team:
         raise ValueError("linear_issue_team_mismatch")
     identity, url = _field(node, "id"), _field(node, "url")
@@ -152,7 +156,7 @@ def _issue(node, team: str, binding: str, known: dict[str, str]) -> _Issue:
     # The snapshot hashes the complete text for both content and reader
     # proofs. Comment changes need not advance the issue's updatedAt.
     parts = [node["description"]] if node["description"] else []
-    parts.extend(_comments(node.get("comments"), identity))
+    parts.extend(_comments(node.get("comments"), identity, limit))
     return _Issue(
         binding=binding,
         known=known.get(f"linear:issue:{identity}"),
@@ -213,7 +217,50 @@ def _page(connection, seen: set[str], first: int):
             raise ValueError("linear_pagination_invalid")
 
 
+def _issue_page(api, team, key, binding, known, first, after, seen):
+    def read(ids=None):
+        count = len(ids) if ids else first
+        variables = {"team": team, "after": None if ids else after, "first": count}
+        if ids:
+            variables["filter"] = {"id": {"in": ids}}
+        query = _QUERY % (" key" if binding else "", _WINDOW if ids else _PREVIEW)
+        response = api.post_read("/graphql", json={"query": query, "variables": variables})
+        match _data(response):
+            case {"team": {"id": actual, "issues": issues} as result} if actual == team:
+                if binding and result.get("key") != key:
+                    raise ValueError("linear_team_ids_invalid")
+                return _page(issues, set() if ids else seen, count)
+            case _:
+                raise ValueError("linear_page_invalid")
+
+    nodes, following = read()
+    page: dict[str, _Issue] = {}
+    pending = []
+    for node in nodes:
+        issue = _issue(node, team, binding, known, _PREVIEW)
+        if node["id"] in page:
+            raise ValueError("invalid_snapshot")
+        page[node["id"]] = issue
+        if node["comments"]["pageInfo"]["hasNextPage"]:
+            pending.append(node["id"])
+    if pending:
+        # Replace the whole issue so a concurrent edit cannot splice together
+        # two versions. The filtered response may arrive in a different order.
+        full, extra = read(pending)
+        if extra is not None or len(full) != len(pending):
+            raise ValueError("linear_page_invalid")
+        missing = set(pending)
+        for node in full:
+            issue = _issue(node, team, binding, known, _WINDOW)
+            if node["id"] not in missing:
+                raise ValueError("linear_page_invalid")
+            missing.remove(node["id"])
+            page[node["id"]] = issue
+    return page.values(), following
+
+
 class Linear(DelegatedSnapshot[Settings, Scope]):
+    _scan_failures = frozenset({"request_limit", "document_limit"})
     Settings = Settings
     Scope = Scope
 
@@ -372,30 +419,21 @@ class Linear(DelegatedSnapshot[Settings, Scope]):
             for selected in self.context.scope.team_ids:
                 team = resolved.get(selected, selected)
                 binding = f"{stamps[selected]}:{team}:" if selected in resolved else ""
-                query = _QUERY % (" key" if binding else "")
+                known = getattr(self, "_known", {})
                 seen: set[str] = set()
                 after = None
                 first = 50
                 while True:
-                    variables = {"team": team, "after": after, "first": first}
                     try:
-                        response = api.post_read(
-                            "/graphql", json={"query": query, "variables": variables}
+                        issues, after = _issue_page(
+                            api, team, selected, binding, known, first, after, seen
                         )
                     except ValueError as exc:
                         if exc.args != ("response_limit",) or first == 1:
                             raise
                         first //= 2
                         continue
-                    match _data(response):
-                        case {"team": {"id": actual, "issues": issues} as result} if actual == team:
-                            if binding and result.get("key") != selected:
-                                raise ValueError("linear_team_ids_invalid")
-                            nodes, after = _page(issues, seen, first)
-                        case _:
-                            raise ValueError("linear_page_invalid")
-                    for node in nodes:
-                        issue = _issue(node, team, binding, getattr(self, "_known", {}))
+                    for issue in issues:
                         yield replace(
                             issue,
                             author_account=linked.get(issue.proof[0] or ""),
