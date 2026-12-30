@@ -14,6 +14,7 @@ from test_onedrive import graph_object
 from fyrr_connectors import _http, runtime, testkit
 from fyrr_connectors.config import ConfigError
 from fyrr_connectors.outlook_calendar.config import Scope
+from fyrr_connectors.validate import MAX_ID_BYTES, MAX_URI_BYTES
 
 OWNER = "33333333-3333-4333-8333-333333333333"
 USERS = {
@@ -295,7 +296,7 @@ def test_team_calendars(monkeypatch, request):
 
     class Graph(JsonHandler):
         def do_POST(self):
-            self.send_json(200, {"access_token": "app", "expires_in": 3600})
+            self.send_json(views.pop("login", 200), {"access_token": "app", "expires_in": 3600})
 
         def do_GET(self):
             url = urlsplit(self.path)
@@ -307,6 +308,9 @@ def test_team_calendars(monkeypatch, request):
             view = views.get(uid, {"value": [event]})
             if isinstance(view, list):
                 view = view.pop(0)
+            if view == "refuse_refresh":
+                views["login"] = 400
+                return self.send_json(401, {})
             if isinstance(view, int):
                 return self.send_json(view, {})
             self.send_json(200, view)
@@ -424,12 +428,13 @@ def test_team_calendars(monkeypatch, request):
         patch.setattr(_http, "MAX_PAGES", 5)
         with pytest.raises(ValueError, match="request_limit"):
             grants()
+    with monkeypatch.context() as patch:
         patch.setattr(_http, "MAX_ENTRIES", len(members))
-        patch.setitem(
-            views, alice, {"value": [event | {"id": str(i)} for i in range(len(members))]}
-        )
-        with pytest.raises(ValueError, match="document_limit"):
-            changes()
+        # Exceed the shared limit on Bob's calendar, then on Alice's first page alone.
+        for count in (len(members), len(members) + 1):
+            patch.setitem(views, alice, {"value": [event | {"id": str(i)} for i in range(count)]})
+            with pytest.raises(ValueError, match="document_limit"):
+                changes()
     departed = f"outlook-calendar:{OWNER}:primary:E1"
     known[departed] = "old"
 
@@ -437,13 +442,19 @@ def test_team_calendars(monkeypatch, request):
         link = f"https://graph.microsoft.com/v1.0/users/{uid}/calendar/calendarView?$skip=1"
         return {"value": [event], "@odata.nextLink": link}
 
+    bad = event | {"id": "bad"}
     for failure in (
         401,
         403,
         404,
         500,
-        {"value": [event, event | {"id": "bad", "isDraft": 0}]},
-        {"value": [event, event | {"id": "bad", "sensitivity": None}]},
+        "refuse_refresh",
+        {"value": [event, bad | {"webLink": None}]},
+        {"value": [event, bad | {"subject": "bad\0title"}]},
+        {"value": [event, event | {"id": "x" * MAX_ID_BYTES}]},
+        {"value": [event, bad | {"webLink": event["webLink"] + "x" * MAX_URI_BYTES}]},
+        {"value": [event, bad | {"isDraft": 0}]},
+        {"value": [event, bad | {"sensitivity": None}]},
         {"value": [event | {"changeKey": "\ud800"}]},
         {"value": [event], "@odata.count": 2},
         partial(alice),

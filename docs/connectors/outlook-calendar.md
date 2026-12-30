@@ -151,7 +151,13 @@ and their rights together.
 
 ### Incomplete events (needs v0.3.0)
 
-For one calendar, Microsoft Graph may leave out details of an event. The other events keep syncing:
+For [team calendars](#team-calendars-needs-v030), one incomplete event, such as a
+meeting without a link, can make the owner's entire calendar `unreadable`.
+Even complete events stay hidden until a successful permissions sync and commit
+restore access.
+
+For a single calendar, other events keep syncing when Microsoft Graph leaves out
+these details:
 
 | Missing | Result |
 | --- | --- |
