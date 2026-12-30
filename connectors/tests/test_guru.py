@@ -1,5 +1,6 @@
 """Guru collection reads through the installed provider, loopback HTTP and Arrow."""
 
+import json
 from base64 import b64encode
 from dataclasses import asdict
 from itertools import product
@@ -7,7 +8,8 @@ from itertools import product
 import pytest
 from fake_http import JsonHandler, Serving
 
-from fyrr_connectors import runtime, testkit
+from fyrr_connectors import _http, runtime, testkit
+from fyrr_connectors.arrow import rows_to_json
 from fyrr_connectors.config import ConfigError
 from fyrr_connectors.guru.config import Scope
 
@@ -74,6 +76,11 @@ def test_collection_cards(guru):
     team, public = result.documents[0]["body"]["changes"]
     assert team["root_id"] == f"guru:card:{CARD['id']}"
     assert public["root_id"] == f"guru:card:{PUBLIC['id']}"
+    assert (
+        team["source_revision"]
+        == public["source_revision"]
+        == "6a3f98188348ea0debc02ad2e77c7ffe7371e04e3620dd468b283e0633bb72f5"
+    )
     assert team["readers"] == ["grp:docs"]
     assert team["sections"][0]["text"] == "Příručka\n\nnastavení & 修正\n🎯"
     assert team["metadata"] == {
@@ -150,6 +157,22 @@ def test_collection_scope():
         with pytest.raises(ConfigError, match="collection_id"):
             Scope.parse({"collection_id": invalid})
 
+    for scope in (
+        {},
+        {"collection_id": COLLECTION, "collections": ["*"]},
+        {"collection_id": COLLECTION, "exclude": [COLLECTION]},
+        {"exclude": [COLLECTION]},
+        {"collections": []},
+        {"collections": ["*", COLLECTION]},
+        {"collections": [COLLECTION, COLLECTION]},
+        {"collections": [""]},
+        {"collections": ["../other"]},
+        {"collections": ["*"], "exclude": ["*"]},
+        {"collections": ["*"], "exclude": [COLLECTION, COLLECTION]},
+    ):
+        with pytest.raises(ConfigError):
+            Scope.parse(scope)
+
 
 @pytest.fixture
 def delegated(monkeypatch):
@@ -171,12 +194,29 @@ def delegated(monkeypatch):
         }
 
     class Handler(JsonHandler):
+        def do_POST(self):
+            query = json.loads(self.read_body())
+            [identity] = query["collectionIds"]
+            if query != {
+                "collectionIds": [identity],
+                "queryType": "cards",
+                "showArchived": False,
+                "maxResults": 50,
+            }:
+                return self.send_json(400, {})
+            self.answer((identity, self.path))
+
         def do_GET(self):
+            self.answer(self.path)
+
+        def answer(self, key):
             auth = self.headers["Authorization"]
-            calls.append((auth, self.path))
-            data = views.get(auth, {}).get(self.path, 401)
+            calls.append((auth, key))
+            data = views.get(auth, {}).get(key, 401)
             if isinstance(data, int):
                 return self.send_json(data, {})
+            if isinstance(data, tuple):
+                return self.send_json(200, *data)
             self.send_json(200, data)
 
     with Serving(Handler) as server:
@@ -194,10 +234,10 @@ def delegated(monkeypatch):
             "limits": asdict(testkit.DEFAULT_LIMITS),
         }
 
-        def scan(known):
+        def scan(known, **options):
             chunks = iter([list(known.items())])
             return runtime.open_connector(
-                source, revision_view=(lambda roots: known, lambda: next(chunks, []))
+                {**source, **options}, revision_view=(lambda roots: known, lambda: next(chunks, []))
             )
 
         yield scan, settings, views, calls
@@ -292,3 +332,147 @@ def test_personal_credentials(delegated, monkeypatch):
     }
     grants = next(scan(known).permissions(None)).documents
     assert [g.readers for g in grants] == [("usr:profile:docs:bob",)] * 2
+
+
+COLLECTIONS = "/api/v1/collections"
+MANAGER = "/api/v1/search/cardmgr"
+OTHER = {**CARD, "id": "66666666-6666-4666-8666-666666666666", "collection": {"id": "col_2"}}
+ALL = {"collections": ["*"]}
+A = (COLLECTION, MANAGER)
+B = ("col_2", MANAGER)
+
+
+@pytest.fixture
+def multi(delegated, monkeypatch):
+    scan, settings, views, calls = delegated
+    monkeypatch.setattr(_http.time, "sleep", lambda _: None)
+    with pytest.raises(ConfigError):
+        scan({}, scope=ALL)
+    settings["username"] = "reader@example.org"
+    settings["user_token"] = settings.pop("collection_token")
+    primary = {COLLECTIONS: [CARD["collection"], OTHER["collection"]], A: [CARD], B: [OTHER]}
+    del views[next(iter(views))]
+    views["Basic " + b64encode(b"reader@example.org:primary").decode()] = primary
+    alice, bob, _ = views.values()
+
+    def source(known=None, scope=ALL, permissions="fixed"):
+        return scan(known or {}, scope=scope, permissions=permissions)
+
+    return source, primary, alice, bob, calls, settings
+
+
+def changes(connector):
+    return [row for batch in connector.content(None) for row in rows_to_json(batch.changes)]
+
+
+def test_discovery(multi):
+    source, primary, _, _, calls, settings = multi
+    primary[A] += [PRIVATE, PUBLIC, ARCHIVED]
+    primary[COLLECTIONS].append({"id": "col_hr"})
+    scope = {**ALL, "exclude": ["col_hr"]}
+    rows = changes(source(scope=scope))
+    assert [(r["root_id"], r["metadata"]["project"]) for r in rows] == [
+        (f"guru:card:{CARD['id']}", COLLECTION),
+        (f"guru:card:{OTHER['id']}", "col_2"),
+    ]
+    assert [path for _, path in calls] == [COLLECTIONS, A, B]
+    primary[COLLECTIONS] = (
+        primary[COLLECTIONS],
+        {"Link": f'<{settings["api_endpoint"]}{COLLECTIONS}?token=more>; rel="next"'},
+    )
+    primary[COLLECTIONS + "?token=more"] = [{"id": "col_3"}]
+    primary["col_3", MANAGER] = [{**CARD, "id": COLLECTION, "collection": {"id": "col_3"}}]
+    known = {row["root_id"]: row["source_revision"] for row in rows}
+    [added] = changes(source(known, scope))
+    assert added["metadata"]["project"] == "col_3"
+    named = {"collections": [COLLECTION, "col_2", "col_hr"], "exclude": ["col_hr"]}
+    assert [r["root_id"] for r in changes(source(scope=named))] == [
+        rows[0]["root_id"],
+        f"guru:card:{PUBLIC['id']}",
+        rows[1]["root_id"],
+    ]
+
+
+def test_uncertain_collections(multi):
+    source, primary, _, _, calls, settings = multi
+    known = {f"guru:card:{CARD['id']}": "published"}
+    live = primary[COLLECTIONS]
+    for listing, scope in (
+        ([], ALL),
+        (live, {"collections": [COLLECTION, "col_missing"]}),
+        (live, {**ALL, "exclude": ["col_missing"]}),
+        (live, {"collections": [COLLECTION], "exclude": [COLLECTION]}),
+        (live * 2, ALL),
+        ([{"id": None}], ALL),
+        ([{**live[0], "partial": True}], ALL),
+        ((live, {"Link": "<https://elsewhere.invalid/>"}), ALL),
+        ((live, {"X-Total-Count": "3"}), ALL),
+        ({"results": live}, ALL),
+        (403, ALL),
+    ):
+        primary[COLLECTIONS] = listing
+        for walk in (
+            source(known, scope).content,
+            source(known, scope).listing,
+            source(known, scope, "sync").permissions,
+        ):
+            with pytest.raises(
+                ValueError, match=r"guru_collection_mismatch|guru_pagination_invalid|http_failure"
+            ):
+                next(walk(None))
+    assert {path for _, path in calls} == {COLLECTIONS}
+    settings["profiles"].clear()
+    with pytest.raises(ValueError, match="http_failure"):
+        next(source(known, permissions="sync").permissions(None))
+
+
+def test_partial_collection(multi):
+    source, primary, _, _, calls, settings = multi
+    known = {row["root_id"]: row["source_revision"] for row in changes(source())}
+    first, second = known
+    primary[B] = [{**OTHER, "id": COLLECTION}]
+    for status, reason in ((403, "forbidden"), (500, "transient_failure")):
+        primary[A] = status
+        walk = source(known)
+        added, removed = changes(walk)
+        assert added["metadata"]["project"] == "col_2"
+        assert removed["op"] == "delete" and removed["root_id"] == second
+        assert walk._unread_counts() == {reason: 1}
+        listing = next(source(known).listing(None))
+        assert listing.complete and set(listing.root_ids) == {first, added["root_id"]}
+    more = MANAGER + "?token=more"
+    primary[A] = ([PRIVATE], {"Link": f'<{settings["api_endpoint"]}{more}>; rel="next"'})
+    primary[COLLECTION, more] = 500
+    with pytest.raises(ValueError, match="transient_failure"):
+        next(source(known).content(None))
+    primary[COLLECTIONS] = [OTHER["collection"]]
+    primary[B] = []
+    calls.clear()
+    assert [row["root_id"] for row in changes(source(known)) if row["op"] == "delete"] == [
+        first,
+        second,
+    ]
+    assert [path for _, path in calls] == [COLLECTIONS, B] * 2
+
+
+def test_collection_permissions(multi, monkeypatch):
+    source, primary, alice, bob, _, _ = multi
+    known = {row["root_id"]: row["source_revision"] for row in changes(source(permissions="sync"))}
+    first = next(iter(alice))
+    second = f"/api/v1/cards/{OTHER['id']}/extended"
+    alice[second] = bob[first] = 403
+    bob[second] = OTHER
+
+    def grants():
+        scope = {"collections": [COLLECTION, "col_2"]}
+        return [g.readers for g in next(source(known, scope, "sync").permissions(None)).documents]
+
+    assert grants() == [("usr:profile:docs:alice",), ("usr:profile:docs:bob",)]
+    primary[B] = 403
+    assert grants() == [("usr:profile:docs:alice",), ()]
+    primary[B] = 500
+    with pytest.raises(ValueError, match="transient_failure"):
+        grants()
+    monkeypatch.setattr(_http, "MAX_PAGES", 2)
+    with pytest.raises(ValueError, match="request_limit"):
+        grants()

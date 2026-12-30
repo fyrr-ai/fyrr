@@ -195,7 +195,7 @@ pick up changes and deletions.
 | Google Cloud Storage | [`gcs`](connectors/gcs.md) | Profiles | Choose one bucket prefix and a Google service account or access token. |
 | Google Drive | [`google-drive`](connectors/google-drive.md) | Imported | `sync` needs domain-wide delegation. Sharing a folder with the service account alone needs `fixed`. |
 | Google Sites | `jsonl` | Fixed only | Export pages from the Google Takeout copy in Onyx. |
-| Guru | [`guru`](connectors/guru.md) | Profiles | Published cards in one collection. Private cards stay out. |
+| Guru | [`guru`](connectors/guru.md) | Profiles | Published cards in one or more collections (multiple need v0.3.0). Private cards stay out. |
 | Highspot | `jsonl` | Fixed only | Export items from Spots. |
 | HubSpot | [`hubspot`](connectors/hubspot.md) | Profiles | Select deals or companies by ID, or read all records of selected types (needs v0.3.0). Notes stay out. |
 | IMAP | [`imap`](connectors/imap.md) | Profiles | One folder per source. Use a password over TLS. |

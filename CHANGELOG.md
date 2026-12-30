@@ -83,6 +83,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [Asana](docs/connectors/asana.md#select-workspace-projects-needs-v030) can follow new workspace projects from one source and index each shared task once (needs v0.3.0).
 - [Jira Cloud](docs/connectors/jira.md#attachments-needs-v030) can search attached files with the issue's readers and omit files mentioned only in restricted comments.
 - [ClickUp](docs/connectors/clickup.md#choose-spaces-needs-v030) can read all public, active Spaces in a Workspace or a list of Space IDs, with optional exclusions (needs v0.3.0).
+- One [Guru](docs/connectors/guru.md#multiple-collections-needs-v030) source can follow new collections or read a list of collection IDs (needs v0.3.0).
 - [Confluence Data Center](docs/connectors/confluence-dc.md#choose-spaces-needs-v030) can follow all current global spaces or a list of space keys, with optional exclusions (needs v0.3.0).
 - [Confluence Cloud](docs/connectors/confluence.md#attachments-needs-v030) can index attached files with their page's readers and report why it skipped a file.
 - [Confluence Cloud](docs/connectors/confluence.md#footer-comments-needs-v030) can index footer comments and replies with their page.

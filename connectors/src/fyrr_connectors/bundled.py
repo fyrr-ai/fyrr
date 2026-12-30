@@ -273,7 +273,7 @@ def google_chat() -> dict[str, Any]:
 
 def guru() -> dict[str, Any]:
     return _cloud_info(
-        "guru", "Guru", "Published cards in one Guru collection", fixed_first=True
+        "guru", "Guru", "Published cards in selected Guru collections", fixed_first=True
     ) | {
         "min_sdk_version": "0.1.4",
     }
