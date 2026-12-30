@@ -233,6 +233,10 @@ def test_confluence_scope(sync):
         {"space_keys": ["*"], "exclude": ["*"]},
         {"space_keys": ["*"], "exclude": ["HR", "HR"]},
         {"space_keys": ["ENG\n"]},
+        {"space_keys": [""]},
+        {"space_keys": ["../OPS"]},
+        {"space_keys": ["~jane\n"]},
+        {"space_keys": ["*"], "exclude": ["~a\x7fb"]},
     ):
         with pytest.raises(ConfigError):
             Scope.parse(scope)
@@ -282,6 +286,8 @@ def test_space_discovery(sync):
             OPS,
             dict(ENG, id="11", key="S", type="sample"),
             dict(ENG, id="12", key="F", type="future"),
+            dict(ENG, id="14", key="TRASH", status="trashed"),
+            dict(ENG, id="15", key="OTHER", status="future"),
         ],
         {},
         {},
@@ -329,6 +335,26 @@ def test_space_discovery(sync):
     assert deleted["op"] == "delete" and deleted["root_id"] == added["root_id"]
 
 
+@pytest.mark.parametrize(
+    ("scope", "space"),
+    [
+        ({"space_keys": ["*"]}, 73),
+        ({"space_keys": ["OPS"]}, 73),
+        ({"space_keys": ["~jane@example.com"]}, 1),
+        ({"space_keys": ["OPS", "~jane@example.com"], "exclude": ["~jane@example.com"]}, 73),
+    ],
+)
+def test_personal_space_keys(sync, scope, space):
+    settings, replies, requests, _ = sync
+    keys = ["~jane@example.com", "~john smith", "~a+b", "~žofie", "*"]
+    personal = [dict(ENG, id=str(i), key=k, type="personal") for i, k in enumerate(keys, 1)]
+    replies.extend([([*personal, OPS], {}, {}), ([page(1, space)], {}, {})])
+    [batch] = source_for(settings, scope, {}).content(None)
+    [row] = rows_to_json(batch.changes)
+    assert row["metadata"]["project"] == str(space)
+    assert [r[0] for r in requests] == [GATEWAY + SPACES, f"{GATEWAY}{SPACES}/{space}/pages"]
+
+
 def test_incomplete_space_list(sync):
     settings, replies, _, _ = sync
     for response in (
@@ -339,12 +365,17 @@ def test_incomplete_space_list(sync):
         ([ENG, dict(OPS, id="42")], {}, {}),
         ([dict(ENG, id="../42")], {}, {}),
         ([dict(ENG, type=None)], {}, {}),
+        ([ENG, dict(OPS, type="")], {}, {}),
+        ([ENG, dict(OPS, status=None)], {}, {}),
+        ([ENG, dict(OPS, status="")], {}, {}),
+        ([ENG, dict(OPS, key="../OPS")], {}, {}),
+        ([ENG, dict(OPS, type="personal", key="")], {}, {}),
+        ([ENG, dict(OPS, type="personal", key="~a\nb")], {}, {}),
         ([ENG], {"next": SPACES + "?limit=25&cursor=more"}, {}),
     ):
         replies.append(response)
-        with pytest.raises(
-            ValueError, match=r"^(http_failure|invalid_page|confluence_link_invalid)$"
-        ):
+        error = "http_failure" if response == 403 else "invalid_page|confluence_link_invalid"
+        with pytest.raises(ValueError, match=f"^({error})$"):
             list(source_for(settings, {"space_keys": ["*"]}, {}).listing(None))
         assert not replies
 

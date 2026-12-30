@@ -59,9 +59,11 @@ exclude = ["HR"]
 ```
 
 - `["*"]` selects only current spaces of type `global`, `collaboration` or
-  `knowledge_base`. It skips personal, archived, sample and unknown space types.
+  `knowledge_base`. It skips personal, sample and unknown space types.
+  Selection by key always skips archived, trashed and other non-current spaces.
 - For specific spaces, use `space_keys = ["ENG", "OPS"]`. To include a current
-  personal space, name its exact key, for example `space_keys = ["ENG", "~alice"]`.
+  personal space, name its exact key, for example `space_keys = ["ENG", "~jane@example.com"]`.
+  Preserve spaces, punctuation and Unicode characters in `space_keys` and `exclude`.
   Use `*` on its own. The optional `exclude` wins over either selection.
 - Match the case of each key. If the account cannot list a named key, including an
   exclusion, or the selection is empty, the run fails. Check the keys and access.

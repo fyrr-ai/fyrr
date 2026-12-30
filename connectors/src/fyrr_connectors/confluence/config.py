@@ -5,7 +5,14 @@ import re
 from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 from ..jira.members import account_id
 
-SPACE_KEY = re.compile(r"~?[a-zA-Z0-9_.:-]{1,255}")
+_SPACE_KEY = re.compile(r"~?[a-zA-Z0-9_.:-]{1,255}")
+
+
+def valid_space_key(key: str, *, personal: bool) -> bool:
+    # Migrated personal keys can contain email addresses, spaces and Unicode.
+    if personal:
+        return bool(key) and key.isprintable()
+    return _SPACE_KEY.fullmatch(key) is not None
 
 
 class Settings(ConfigModel):
@@ -75,7 +82,9 @@ class Scope(ConfigModel):
         for field, keys in (("space_keys", self.space_keys), ("exclude", self.exclude)):
             if not keys or (field == "space_keys" and keys == ("*",)):
                 continue
-            if len(keys) != len(set(keys)) or any(not SPACE_KEY.fullmatch(k) for k in keys):
+            if len(keys) != len(set(keys)) or any(
+                not valid_space_key(k, personal=k.startswith("~")) for k in keys
+            ):
                 raise ConfigError(f"scope.{field}", "expected unique space keys")
         if self.space_keys and not set(self.space_keys) - set(self.exclude or ()):
             raise ConfigError("scope.exclude", "must leave at least one space")

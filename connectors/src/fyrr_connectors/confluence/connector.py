@@ -20,7 +20,7 @@ from ..connector import ListingBatch
 from ..jira import adf
 from ..jira.members import account_id, actor_id, user_id
 from .attachments import attachment
-from .config import SPACE_KEY, Scope, Settings
+from .config import Scope, Settings, valid_space_key
 
 _SPACES = "/wiki/api/v2/spaces"
 _PARAMS = {"status": "current", "body-format": "atlas_doc_format", "limit": "25"}
@@ -116,6 +116,8 @@ def _spaces(api, settings: Settings, scope: Scope) -> list[int]:
     if scope.spaces:
         return scope.spaces
     wanted, excluded = set(scope.space_keys or ()), set(scope.exclude or ())
+    wildcard = "*" in wanted
+    wanted.discard("*")
     keys: set[str] = set()
     ids: set[str] = set()
     selected = []
@@ -124,7 +126,7 @@ def _spaces(api, settings: Settings, scope: Scope) -> list[int]:
         kind, status = row.get("type"), row.get("status")
         if (
             not isinstance(key, str)
-            or not SPACE_KEY.fullmatch(key)
+            or not valid_space_key(key, personal=kind == "personal")
             or key in keys
             or not isinstance(identity, str)
             or not re.fullmatch(r"[1-9][0-9]{0,18}", identity)
@@ -132,7 +134,8 @@ def _spaces(api, settings: Settings, scope: Scope) -> list[int]:
             or identity in ids
             or not isinstance(kind, str)
             or not kind
-            or status not in ("current", "archived")
+            or not isinstance(status, str)
+            or not status
         ):
             raise ValueError("invalid_page")
         if len(keys) >= MAX_ENTRIES:
@@ -142,9 +145,9 @@ def _spaces(api, settings: Settings, scope: Scope) -> list[int]:
         if status != "current" or key in excluded:
             continue
         team = kind in ("global", "collaboration", "knowledge_base")
-        if (team and ("*" in wanted or key in wanted)) or (kind == "personal" and key in wanted):
+        if (team and (wildcard or key in wanted)) or (kind == "personal" and key in wanted):
             selected.append(int(identity))
-    if not selected or (wanted - {"*"}) - keys or excluded - keys:
+    if not selected or wanted - keys or excluded - keys:
         raise ValueError("invalid_page")
     return selected
 
