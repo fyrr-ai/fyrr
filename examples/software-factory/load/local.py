@@ -17,13 +17,22 @@ HUMAN, WRITER = 5, 6
 
 
 class Local:
-    def __init__(self, work: Path, stack: ExitStack) -> None:
+    def __init__(
+        self,
+        work: Path,
+        stack: ExitStack,
+        binary: str | Path = "fyrr",
+        reader: str | Path | None = None,
+    ) -> None:
         # Drain blocking calls before tearing down the reader on a cancelled wave.
         self.stack = stack.enter_context(ExitStack())
         self.pool = stack.enter_context(ThreadPoolExecutor(max_workers=HUMAN + 1))
         self.config = work / "fyrr.toml"
-        self.base = ["fyrr", "--config", str(self.config)]
+        self.base = [str(binary), "--config", str(self.config)]
+        self.reader_base = [str(reader or binary), *self.base[1:]]
         self.log = bench["Diagnostics"](work / "operations")
+        self.reader_log = bench["Diagnostics"](work / "reader.jsonl")
+        self.statuses: list[int] = []
         self.env = dict(
             os.environ,
             FYRR_OBJECT_STORE_DIAGNOSTICS=str(self.log.path),
@@ -94,8 +103,9 @@ group_requests_per_minute = 120
             if status != 200 or body["upserted"] != len(rows):
                 raise RuntimeError(f"incomplete publication (HTTP {status})")
         if self.server is None:
+            env = dict(self.env, FYRR_OBJECT_STORE_DIAGNOSTICS=str(self.reader_log.path))
             self.server = self.stack.enter_context(
-                fixture["serve"](self.base, self.env, "reader", self.reader)
+                fixture["serve"](self.reader_base, env, "reader", self.reader)
             )
 
     def query(self, scope: int) -> dict[str, str]:
@@ -114,6 +124,7 @@ group_requests_per_minute = 120
             json.dumps(body).encode(),
             timeout=10,
         )
+        self.statuses.append(status)
         if status != 200 or data["metadata"]["stale_version"] or data["metadata"]["degraded"]:
             raise RuntimeError(f"invalid evidence (HTTP {status})")
         return {hit["root_id"]: hit["excerpt"]["text"] for hit in data["hits"]}

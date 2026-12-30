@@ -146,6 +146,11 @@ def test_notebook_sources(github, index):
         (b'{"cells":{}}', "incomplete_parse"),
         (b'{"cells":[],"metadata":{"x":' + b"[" * 1000 + b"]" * 1000 + b"}}", "incomplete_parse"),
         (b'{"cells":[],"cells":[]}', "incomplete_parse"),
+        (
+            b'{"cells":[{"cell_type":"code","execution_count":NaN,'
+            b'"source":["def f(): return 1"]}]}',
+            "incomplete_parse",
+        ),
         (b'{"cells":[{"cell_type":"code","source":[42]}]}', "incomplete_parse"),
         (
             rb'{"cells":[{"cell_type":"code","source":["def f():\n","    pass"]}]}',
@@ -153,6 +158,10 @@ def test_notebook_sources(github, index):
         ),
         (rb'{"cells":[{"cell_type":"code","source":"def f(): return \"x\""}]}', "incomplete_parse"),
         (rb'{"cells":[{"cell_type":"code","source":"def \u03c0(): pass"}]}', "incomplete_parse"),
+        (
+            rb'{"cells":[{"cell_type":"code","source":"def f(): return 1 # \\"}]}',
+            "incomplete_parse",
+        ),
         (
             b'{"cells":[{"cell_type":"code","source":"def f(): pass"},'
             b'{"cell_type":"code","source":"def broken("}]}',
@@ -175,10 +184,12 @@ def test_notebook_sources(github, index):
         "cells",
         "nested",
         "duplicate",
+        "nan",
         "source",
         "split",
         "quoted",
         "escaped",
+        "trailing-escape",
         "syntax",
         "r",
         "julia",

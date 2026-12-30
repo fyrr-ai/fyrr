@@ -2,6 +2,7 @@
 
 import argparse
 import ast
+import asyncio
 import csv
 import hashlib
 import json
@@ -14,6 +15,7 @@ import tempfile
 import time
 import urllib.request
 from collections import Counter
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import replace
 from importlib import import_module
@@ -32,6 +34,7 @@ code_extract = import_module("fyrr_connectors.github.code_extract")
 eligible = import_module("fyrr_connectors.github.tree").eligible
 
 protocol = import_module("eval.replay")
+load = import_module("load.replay")
 RETRIEVAL = protocol.fixture
 publication = import_module("code_publication")
 lookup = import_module("code_symbols.lookup")
@@ -883,9 +886,8 @@ def combined(rows, work, writer, ann, ben, url, key):
     )
 
     # Exhaust the local source allowance before requesting the combined brief.
-    source = import_module("load.replay").Source()
-    for _ in range(20):
-        source.sync("idle_sync")
+    source = load.Source()
+    exhaust(source)
     try:
         source.sync("cold_import")
         quota = ()
@@ -937,6 +939,85 @@ def combined(rows, work, writer, ann, ben, url, key):
         and "Forbidden" not in str(result)
         and not answer(ben, token=pin(ann, "ForbiddenRepo").tokens[0])["items"],
     )
+
+
+def exhaust(source):
+    for _ in range(20):
+        source.sync("idle_sync")
+
+
+def native_exhausted():
+    # Native prefetch uses one permission check and one page per distinct principal.
+    source = load.Source()
+    scopes = list(range(30))
+    source.grants.update({i: ["all"] for i in scopes})
+    try:
+        dict(source.native_pages("cold_import", scopes))
+    except RuntimeError as error:
+        return str(error) == "REST allowance exhausted" and source.rest.total() == 40
+    return False
+
+
+async def quota(local):
+    scopes = [i % load.HUMAN for i in range(30)] + [load.HUMAN]
+    report = await load.Run("fyrr", scopes, local).measure()
+    phases = report["phases"]
+    update = phases["content_updates"]
+
+    empty = load.Run("fyrr", scopes, local)
+    exhaust(empty.source)
+    stopped = False
+    # Rejected attempts do not increment the REST counter. Count them separately.
+    with patch.object(empty.source, "sync", wraps=empty.source.sync) as sync:
+        try:
+            await empty.wave("cold_import")
+        except* RuntimeError as errors:
+            # TaskGroup can repeat the shared publication error for every caller.
+            stopped = not errors.subgroup(
+                lambda e: isinstance(e, RuntimeError) and str(e) != "REST allowance exhausted"
+            )
+    return dict(
+        quality=report["quality"] and all(p["forbidden"] == 0 for p in phases.values()),
+        revoked=update["misses"] == 6 and report["accepted"] == 174,
+        bulk=report["source_requests"] == 8 and report["repeated_source"] == 6,
+        coalesced=report["http_reader_calls"] == 18 and local.statuses.count(200) == 18,
+        backoff=update["retry_wait_s"] >= 2
+        and update["human_during_backoff"]
+        and update["progress"] > 0,
+        storage=report["object_store_requests"] > 0,
+        exhausted=stopped
+        and sync.call_count == 1
+        and empty.source.rest.total() == 40
+        and not empty.costs["http_reader_calls"],
+        native_exhausted=native_exhausted(),
+    )
+
+
+def reader_writes(counts):
+    return sum(n for method, n in counts.items() if method not in ("GET", "HEAD", "LIST"))
+
+
+def check_quota(rows, work, binary, reader):
+    with ExitStack() as stack:
+        local = load.Local(work, stack, binary, reader)
+        try:
+            checks = asyncio.run(quota(local))
+        except* RuntimeError as errors:
+            if 429 not in local.statuses and not errors.subgroup(
+                lambda e: str(e) == "forbidden evidence"
+            ):
+                raise
+            checks = dict(quality=False)
+    # The load replay consumes both logs per wave. Count only the reader here.
+    counts = protocol.Diagnostics(local.reader_log.path).take()
+    task(
+        rows,
+        "quota",
+        **checks,
+        read_only=bool(counts) and not reader_writes(counts),
+        admitted=429 not in local.statuses,
+    )
+    return counts, local.statuses
 
 
 def readers(binary):
@@ -1028,8 +1109,14 @@ def replay(binary, reader, work, rows, files, docs, queries):
             combined(rows, work, writer, ann, ben, url, keys["ann"])
             done = time.monotonic()
     counts = log.take()
-    writes = sum(n for method, n in counts.items() if method not in ("GET", "HEAD", "LIST"))
-    valid = bool(counts and statuses[200] and not writes and not statuses[429])
+    measured = bool(counts and statuses[200])
+    directory = work / "quota"
+    directory.mkdir()
+    quota_counts, quota_statuses = check_quota(rows, directory, binary, reader)
+    counts.update(quota_counts)
+    statuses.update(quota_statuses)
+    writes = reader_writes(counts)
+    valid = bool(measured and quota_counts and not writes and not statuses[429])
     return dict(
         binary=subprocess.check_output([reader, "--version"], text=True).strip(),
         storage=counts,

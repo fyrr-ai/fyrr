@@ -117,6 +117,7 @@ def test_reader(rows):
         "passive-overlap",
         "unanswered-question",
         "combined-answer",
+        "quota",
     ]
     assert {k for k, r in rows.items() if "/shared/" in k and r["status"] == "passed"} == {
         "fyrr/shared/" + task for task in expected
@@ -166,10 +167,29 @@ def test_reader_paths(monkeypatch, tmp_path):
             matrix.readers(full)
 
 
-def test_release_controls(rows, monkeypatch):
+def test_release_controls(rows, monkeypatch, tmp_path):
     # Isolate each fault against an otherwise perfect inventory, never against existing failures.
     clean = {key: {"status": "passed"} for key in rows}
     assert matrix.release(clean) == "passed"
+    wave = matrix.load.Run.wave
+
+    async def hide_exhaustion(run, phase):
+        try:
+            return await wave(run, phase)
+        except ExceptionGroup:
+            if run.source.rest.total() != 40:
+                raise
+            return {}
+
+    monkeypatch.setattr(matrix.load.Run, "wave", hide_exhaustion)
+    binary = Path(os.environ["FYRR_BINARY"])
+    changed = matrix.task_rows()
+    matrix.check_quota(changed, tmp_path, binary, binary)
+    quota = "fyrr/shared/quota"
+    assert rows[quota]["status"] == "passed"
+    assert changed[quota]["status"] == "failed" and not changed[quota]["metrics"]["exhausted"]
+    assert matrix.release(clean | {quota: changed[quota]}) == "blocked"
+
     source = next(text for path, _, text, _ in matrix.fixtures(False) if path == matrix.NOTEBOOK)
     definitions, references = matrix.notebook_control(source)
     syntax = "native/a.ipynb/syntax"

@@ -7,8 +7,8 @@ measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable | Exit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Offline | 519 | 0 | 2,572 | 357 | 2 |
-| With held-out files | 525 | 0 | 2,566 | 357 | 2 |
+| Offline | 520 | 0 | 2,571 | 357 | 2 |
+| With held-out files | 526 | 0 | 2,565 | 357 | 2 |
 
 ## Reproduce from the repository root
 
@@ -44,10 +44,11 @@ for coverage, and `readers` for timings and storage operations.
 
 - [fyrr CI binaries](https://github.com/fyrr-ai/fyrr/actions/runs/52568707534),
   full and reader-only 0.2.1, extractor `ts-7`, Python 3.13.15, ripgrep 16.0.0.
-  Each disposable local deployment uses a full writer with background
+  Each main deployment uses a full writer with background
   maintenance disabled, two synthetic readers and a trusted administrator.
-  Both runs had zero HTTP 429s and zero reader object-store writes. The
-  report includes the full binary digest, text corpus bytes and elapsed
+  Both builds recorded zero reader HTTP 429s and zero reader object-store
+  writes, including the separate quota deployments. The report
+  includes the full binary digest, text corpus bytes and elapsed
   seconds. There is no model. Ongoing costs remain unknown.
 - [Loom code index](https://github.com/ClickHouse/loom/blob/8b39da867e4d47e8aa159c38d716a8bdaf17ac18/docs/features/code-index/overview.md),
   [operations](https://github.com/ClickHouse/loom/blob/8b39da867e4d47e8aa159c38d716a8bdaf17ac18/docs/features/code-index/operations.md)
@@ -140,7 +141,16 @@ three windows have no structural labels. Null means unmeasured.
   must preserve exact code and confirmed progress with reopenable references,
   omit the old attempt, deleted incident, draft and private evidence, report
   stale and exhausted sources, and signal truncation at 128 bytes.
-  The separate 30-worker quota task remains open.
+- The [quota replay](../load/README.md) runs 30 workers on five keys and
+  one human on a sixth key against each reader build. Cold import, idle
+  sync and a content update take 18 reader queries and eight simulated
+  source requests, six after import. All authorized evidence must match.
+  Revoking `team0` removes one result for each of six workers. The human
+  and other workers make progress during the simulated CI HTTP 429
+  backoff (`Retry-After: 2`). With all 40 REST requests already spent,
+  one rejected bulk import must fail the wave explicitly without another
+  REST request or reader query. In the native control, cold import
+  exhausts the allowance after fetching 20 of 30 distinct principals.
 
 Loom, Engram, live Claude Code, Codex and Gemini CLI, unsupported grammars
 and the human pilot remain untested or unavailable. No planning, scheduling

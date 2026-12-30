@@ -4,6 +4,7 @@ import asyncio
 import json
 import tempfile
 from collections import Counter
+from collections.abc import Iterator
 from contextlib import ExitStack
 from pathlib import Path
 from time import monotonic
@@ -47,6 +48,10 @@ class Source:
             return {k: self.rows[k] for k in self.grants[scope]}
         return self.rows.copy() if phase == "cold_import" else {"all": self.rows["all"]}
 
+    def native_pages(self, phase: str, scopes: list[int]) -> Iterator[tuple[int, Rows]]:
+        for scope in sorted(set(scopes)):
+            yield scope, self.sync(phase, scope)
+
     async def confirm(self, peers_done: asyncio.Event) -> float:
         # Only the release task needs this independently metered check.
         started = monotonic()
@@ -79,8 +84,7 @@ class Run:
 
     async def refresh(self, phase: str) -> None:
         if self.arm == "native":
-            for scope in sorted(set(self.scopes)):
-                page = self.source.sync(phase, scope)
+            for scope, page in self.source.native_pages(phase, self.scopes):
                 if page:
                     self.cache[scope] = page
                     self.costs["local_ops"] += 1
@@ -153,7 +157,9 @@ class Run:
                     peers.create_task(work(i, scope))
             peers_done.set()
         if self.local:
-            self.costs["object_store_requests"] += sum(self.local.log.take().values())
+            self.costs["object_store_requests"] += (
+                self.local.log.take().total() + self.local.reader_log.take().total()
+            )
         batch["source_requests"] = self.source.rest.total() + self.source.ci.total() - prior
         return {**batch, **(self.costs - before)}
 
