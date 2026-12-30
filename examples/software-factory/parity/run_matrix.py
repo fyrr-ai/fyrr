@@ -7,6 +7,7 @@ import csv
 import hashlib
 import json
 import os
+import signal
 import site
 import subprocess
 import sys
@@ -43,6 +44,8 @@ excerpts = import_module("code_scip.excerpts")
 refs = import_module("refs.factory_refs")
 context = import_module("task_context")
 memory = import_module("memory_admin")
+recovery = import_module("cross_client_recovery")
+review = import_module("memory_review")
 quality = import_module("recall_quality")
 recall = import_module("error_recall")
 events = import_module("recovery.check_event")
@@ -713,13 +716,230 @@ def feedback(rows, work, writer, ann, url, key, notes, root):
         notes[name] = f"attempt {attempt}: {event['status']}"
 
 
+def check_events(rows, store, plan):
+    store.mkdir(mode=0o700)
+    job = plan.check()
+    canary = "transcript-canary"
+    command = [sys.executable, "-c", f"print({canary!r}); raise SystemExit(7)"]
+    code = events.run_check(command, store=store, principal="ann", job=dict(job, attempt=3))
+    task(rows, "consent", ran=code == 7, empty=not any(store.iterdir()))
+
+    def rejected(**fields):
+        try:
+            events.run_check(
+                command, store=store, principal="ann", job=job | fields, retry_seconds=600
+            )
+        except ValueError:
+            return True
+        return False
+
+    extra = rejected(attempt=4, transcript=canary)
+    secret = rejected(attempt=5, check_id="secret")
+    clean = not any(store.iterdir())
+    code = events.run_check(command, store=store, principal="ann", job=job, retry_seconds=600)
+    saved = next((path.read_bytes() for path in store.glob("*.json")), b"")
+    try:
+        event = events.validate_event(json.loads(saved))
+    except ValueError:
+        event = {}
+    task(
+        rows,
+        "sanitization",
+        extra=extra,
+        secret=secret,
+        rejected_without_write=clean,
+        transcript=bool(saved) and canary.encode() not in saved,
+    )
+
+    # Kill the child runner after it persisted the start but before it can acknowledge exit.
+    interrupted = dict(job, attempt=2)
+    launch = f"""
+import os, sys
+from pathlib import Path
+from recovery.check_event import run_check
+command = [sys.executable, "-c", f"import os, signal; os.kill({{os.getpid()}}, signal.SIGKILL)"]
+run_check(command, store=Path({str(store)!r}), principal="ann",
+          job={interrupted!r}, retry_seconds=600)
+"""
+    stopped = subprocess.run([sys.executable, "-c", launch], cwd=FACTORY, timeout=10)
+    start = (
+        events.latest(
+            store,
+            principal="ann",
+            tenant=job["tenant"],
+            task=job["task"],
+            run=job["run"],
+            attempt=2,
+        )
+        or {}
+    )
+    started = (
+        start.get("status") == "started" and start.get("last_verified_stage") == "check_started"
+    )
+    task(
+        rows,
+        "interrupted-check",
+        killed=stopped.returncode == -signal.SIGKILL,
+        started=started,
+        unacknowledged=start.get("event_seq") == 1,
+    )
+    task(
+        rows,
+        "capture",
+        bounded=0 < len(saved) <= 4096,
+        started=started,
+        exited=code == 7
+        and event.get("status") == "failed"
+        and event.get("last_verified_stage") == "check_exited",
+        identity=all(event.get(k) == v for k, v in dict(job, event_seq=2).items()),
+    )
+
+
+def recover(rows, work, state, job, ann, ben):
+    batch = pin(ann, "code")
+    plan = recovery.Recovery(
+        job, "retry", 1, 1, "batch", "task", batch.references("task"), dirty=True
+    )
+    readers = {"ann": ann, "ben": ben}
+    (opaque,) = plan.check()["evidence_refs"]
+
+    def granted(current, actor, ref):
+        if ref == opaque:
+            return pin(readers[actor], "code").tokens == batch.tokens
+        return state.can_read(current, actor, ref)
+
+    active = job
+    policy = replace(state, current=lambda j: j == active, can_read=granted)
+    store = work / "checks"
+    approved = plan.approve(policy)
+    check_events(rows, store, plan)
+
+    def resume(attempt):
+        return attempt.resume(store, policy, readers, "ben", current_patch=None)
+
+    result = resume(plan) or {}
+    unapproved = resume(replace(plan, attempt=2))
+    active = replace(job, assignment="next-attempt")
+    task(
+        rows,
+        "recovery",
+        approved=approved,
+        confirmed=result.get("status") == "failed"
+        and result.get("check_id") == plan.check_id
+        and result.get("last_verified_stage") == "check_exited"
+        and result.get("lost_result") is False,
+        cited=result.get("evidence_refs") == list(batch.tokens),
+        missing=result.get("missing_patch") is True
+        and result.get("patch_id") is None
+        and result.get("next_action") == "restore_patch_then_rerun",
+        unapproved=unapproved is None,
+        stale=resume(plan) is None,
+    )
+
+    active = replace(job, branch="fix/batch", assignment="private", readers=())
+    saved = policy.run(
+        active,
+        "ann",
+        dict(op="remember", id="private", text="limit", reason="CI", evidence_refs=["code"]),
+    )
+    request = dict(op="recall", id="private")
+    owner = policy.run(active, "ann", request)
+    active = replace(active, readers=("ben",))
+    widened = policy.run(active, "ben", request)
+    active = replace(active, branch="main")
+    task(
+        rows,
+        "private-learning",
+        private=saved.get("readers") == ["ann"] and owner == saved,
+        audience=widened == memory.DENIED,
+        merged=policy.run(active, "ben", request) == memory.DENIED,
+    )
+
+
+def review_findings(rows, work, writer, ann, ben):
+    topic = "batch-size"
+    sources = {"guide": "Keep size at four", "counter": "Four timed out. Use two"}
+    writer.write(
+        "task",
+        {"upserts": [dict(id=k, text=v, readers=[*TEAM, "usr:admin"]) for k, v in sources.items()]},
+    )
+    book = review.Decisions(
+        "task",
+        "main",
+        "usr:admin",
+        writer,
+        {"ann": ann, "ben": ben},
+        {("_api", key) for key in sources},
+    )
+    journal = review.Journal(book, work / "reviews", lambda: 100)
+    scope = review.Scope("main", REV, [], [], ["batch"])
+
+    def claim(root):
+        (citation,) = pin(ann, root).references("task")
+        return review.Review(
+            scope,
+            "constraint",
+            "confirmed_outcome",
+            "2026-12-24",
+            [citation.document()],
+            sources[root],
+            "When capacity changes",
+        )
+
+    rule = claim("guide")
+    submission = (topic, "ann", "save", rule, ["ann", "ben"], 90, 200)
+    first = journal.submit(*submission)
+    replayed = journal.submit(*submission)
+    pending = journal.view(topic, "ben", current=scope)
+    journal.review(topic, *replayed, "confirm", current=scope)
+    facts = journal.view(topic, "ben", current=scope)
+    key = first[0]
+    supports = facts[key].supports if key in facts else []
+    task(
+        rows,
+        "deduplication",
+        receipt=first == replayed == (key, 1),
+        single=list(facts) == [key] and len(supports) == 1,
+    )
+    writer.write("task", {"patches": [dict(id="guide", readers=["usr:admin", "usr:ann"])]})
+    task(
+        rows,
+        "review",
+        pending=pending == {},
+        verified=bool(supports) and supports[0].evidence == review.Advice(rule, [sources["guide"]]),
+        revoked=journal.view(topic, "ben", current=scope) == {},
+    )
+    contrary = claim("counter")
+    other = journal.submit(
+        topic, "ben", "counter", contrary, ["ann"], 90, 200, relation="contradiction", target=key
+    )
+    journal.review(topic, *other, "confirm", current=scope)
+    pair = journal.view(topic, "ann")
+    task(
+        rows,
+        "contradiction",
+        separate=key != other[0] and set(pair) == {key, other[0]},
+        visible=all(
+            k in pair
+            and pair[k].uncertain
+            and [s.evidence for s in pair[k].supports]
+            == [review.Advice(expected, [expected.reason])]
+            for k, expected in ((key, rule), (other[0], contrary))
+        ),
+        related=other[0] in pair and pair[other[0]].related == {key: "contradiction"},
+        withheld=journal.view(topic, "ann", current=scope) == {},
+    )
+
+
 def lifecycle(rows, work, writer, ann, ben):
     now = 100
     job = memory.Job("team", "repo", "main", REV, "batch", "change", "ann", 200, ("ben",))
+    extended = replace(job, expires_at=400)
+    removal = replace(job, assignment="removal", readers=("operator",))
 
     def granted(current, actor, ref):
         return bool(
-            {"ann": ann, "ben": ben}[actor].fetch(
+            {"ann": ann, "ben": ben, "operator": writer}[actor].fetch(
                 "task", dict(source_id="_api", root_id=ref, consistency="strong")
             )["documents"]
         )
@@ -729,13 +949,29 @@ def lifecycle(rows, work, writer, ann, ben):
         "task-memory-demo",
         "usr:admin",
         work / "ledger",
-        lambda j: j == job,
+        lambda j: j in (job, removal, extended),
         granted,
         lambda: now,
     )
-    admin = memory.Admin(
-        state, ("team", "repo"), {"owner": "ann", "ops": "operator"}.get, lambda a: a == "ann", {}
-    )
+    cache = work / "cache"
+    cache.mkdir()
+
+    def copies(key, purge):
+        path = cache / key
+        if purge:
+            path.unlink(missing_ok=True)
+        return int(path.exists())
+
+    def restart():
+        return memory.Admin(
+            replace(state),
+            ("team", "repo"),
+            {"owner": "ann", "ops": "operator", "worker": "ben"}.get,
+            lambda a: a == "ann",
+            {"caches": memory.Store(copies)},
+        )
+
+    admin = restart()
     admin.setup()
     activity = import_module("shared_activity").Activity(state, work, job, enabled=True)
     activity.publish(
@@ -760,16 +996,18 @@ def lifecycle(rows, work, writer, ann, ben):
     active = state._fetch(job.assignment)
     activity.withdraw()
 
-    def save(key):
+    def save(key, assignment=job):
         return admin.run(
             "owner",
-            job,
+            assignment,
             dict(op="remember", id=key, text="old", reason="retry", evidence_refs=["code"]),
         )
 
-    admin.control("ops", "pause", "project")
+    denied_pause = admin.control("owner", "pause", "project")
+    pause = admin.control("ops", "pause", "project")
+    denied_resume = admin.control("owner", "resume", "project")
     paused = save("note")
-    admin.control("ops", "resume", "project")
+    resume = admin.control("ops", "resume", "project")
     first = save("note")
     task(rows, "disable", paused=paused == memory.DENIED, resumed=first.get("version") == 1)
     cursor = admin.runner.save_page(job, "ben", "note")
@@ -783,11 +1021,47 @@ def lifecycle(rows, work, writer, ann, ben):
         and admin.run("owner", job, dict(op="recall", id="note")) == corrected,
         stale=bool(cursor) and admin.runner.brief(job, "ben", cursor) == memory.DENIED,
     )
-    deleted = save("delete")
+    deleted = save("delete", removal)
+    inspect = dict(op="inspect", id="delete")
+    denied_delete = admin.control("owner", "delete", "record", "delete")
+    denied_inspect = admin.run("worker", removal, inspect)
+    inspected = admin.run("ops", removal, inspect)
+    derived = cache / "delete"
+    derived.write_text(deleted["text"])
     receipt = admin.control("ops", "delete", "record", "delete")
-    denied = admin.run("owner", job, dict(op="recall", id="delete")) == memory.DENIED
-    state.cleanup("delete")
+    denied = admin.run("owner", removal, dict(op="recall", id="delete")) == memory.DENIED
+    before = admin.audit("ops")["delete"]["stores"]
+    task(
+        rows,
+        "admin",
+        denied=all(
+            r == memory.DENIED
+            for r in (
+                denied_pause,
+                denied_resume,
+                denied_delete,
+                denied_inspect,
+                admin.audit("owner"),
+            )
+        ),
+        inspected=inspected.get("history") == [deleted],
+        pause=pause == {"requested": "pause", "confirmed": True} and paused == memory.DENIED,
+        resume=resume == {"requested": "resume", "confirmed": True} and first.get("version") == 1,
+        delete=receipt == {"requested": "delete", "confirmed": True} and denied,
+    )
+    audit = admin.audit("ops", retry=True)["delete"]["stores"]
     purged = state._fetch("delete") is None
+    task(
+        rows,
+        "purge",
+        present=before["active"]["copies"] == before["caches"]["copies"] == 1,
+        primary=purged,
+        derived=not derived.exists(),
+        confirmed=all(
+            audit[k]["copies"] == 0 and audit[k]["outcome"] == "purged"
+            for k in ("active", "history", "caches")
+        ),
+    )
     expiring = save("expire")
     backup = [
         dict(id=r["id"], version=r["version"], readers=["usr:admin"], text=json.dumps(r))
@@ -796,7 +1070,8 @@ def lifecycle(rows, work, writer, ann, ben):
     after = admin.run("owner", job, dict(op="withdraw", id="note", version=2))
 
     def closed(key):
-        return admin.run("owner", job, dict(op="recall", id=key)) == memory.DENIED
+        assignment = removal if key == "delete" else job
+        return admin.run("owner", assignment, dict(op="recall", id=key)) == memory.DENIED
 
     task(
         rows,
@@ -806,18 +1081,23 @@ def lifecycle(rows, work, writer, ann, ben):
     )
     now = 201
     expired = closed("expire")
+    removed = state._fetch("expire") is None
     # Restore the retired rows over HTTP, keeping the tombstone ledger outside the backup.
     admin.runner.begin_restore([])
     writer.write(state.namespace, {"upserts": backup})
     restored = all(state._fetch(k) for k in ("note", "expire", "delete"))
+    admin = restart()
     gated = closed("expire") and closed("note")
     admin.runner.purge_restored()
+    hidden = closed("expire") and state._fetch("expire") is None
+    task(rows, "expiry", expired=expired, restored=restored and gated, hidden=hidden)
     task(
         rows,
-        "expiry",
-        expired=expired,
-        restored=restored and gated,
-        hidden=closed("expire") and state._fetch("expire") is None,
+        "retention",
+        live=expiring.get("expires_at") == 200,
+        expired=expired and removed,
+        restarted=restored and gated and hidden,
+        retired=save("expire", extended) == memory.DENIED,
     )
     task(
         rows,
@@ -828,6 +1108,7 @@ def lifecycle(rows, work, writer, ann, ben):
         restored=restored,
         hidden=all(closed(k) and state._fetch(k) is None for k in ("note", "delete")),
     )
+    recover(rows, work, state, replace(extended, assignment="restart"), ann, ben)
 
 
 def combined(rows, work, writer, ann, ben, url, key):
@@ -844,6 +1125,9 @@ def combined(rows, work, writer, ann, ben, url, key):
     }
 
     def record(k):
+        readers = ["usr:ann"] if k == "ForbiddenRepo" else TEAM
+        if k in ("code", "repo"):
+            readers = [*TEAM, "usr:admin"]
         return dict(
             id=k,
             text=notes[k],
@@ -856,7 +1140,7 @@ def combined(rows, work, writer, ann, ben, url, key):
             topic="",
             stance="",
             approved=False,
-            readers=["usr:ann"] if k == "ForbiddenRepo" else TEAM,
+            readers=readers,
         )
 
     attributes = dict.fromkeys(("task_key", "kind", "rev_group", "topic", "stance"), "string")
@@ -871,6 +1155,7 @@ def combined(rows, work, writer, ann, ben, url, key):
     feedback(rows, work, writer, ann, url, key, notes, root)
     writer.write("task", {"upserts": [record("old"), record("progress")]})
     lifecycle(rows, work, writer, ann, ben)
+    review_findings(rows, work, writer, ann, ben)
     scope = refs.Scope("team", "repo", "batch", REV, 0, time.time() + 600)
     transfer = refs.Handoff(scope, {"task": 2}, assignment=lambda _: scope, live=None)
     incident = pin(ben, "incident").tokens[0]

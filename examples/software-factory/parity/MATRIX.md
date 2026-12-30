@@ -7,8 +7,8 @@ measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable | Exit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Offline | 520 | 0 | 2,571 | 357 | 2 |
-| With held-out files | 526 | 0 | 2,565 | 357 | 2 |
+| Offline | 532 | 0 | 2,559 | 357 | 2 |
+| With held-out files | 538 | 0 | 2,553 | 357 | 2 |
 
 ## Reproduce from the repository root
 
@@ -131,9 +131,30 @@ three windows have no structural labels. Null means unmeasured.
 
 - [Tasks](tasks.tsv) require the opposite of the named failure. Replay
   shared overlap and unrelated questions, saved references after incident
-  revocation, paused capture, correction, withdrawal, admin deletion and expiry. Restore
-  retired rows through HTTP and purge them against the surviving ledger.
-  Storage snapshots, external copies and cross-site retention remain open.
+  revocation, correction and withdrawal. A [private finding](../task_memory/README.md)
+  remains readable by Ann alone even when Ben joins the assignment.
+  Checking it from `main` after a simulated merge gives Ben no metadata or text.
+- [Check capture](../recovery/README.md) defaults to off. Reject extra
+  fields and secret markers. The approved check exits with code 7 and
+  leaves a validated failure within 4 KiB, without the transcript canary.
+  In a separate attempt the check kills its runner with `SIGKILL` before
+  acknowledgment. Only `started` and `check_started` survive.
+  [Recovery](../cross_client_recovery/README.md) gives Ben the confirmed
+  failure and citation without an authored note, flags the missing dirty
+  patch and refuses both an unapproved attempt and a stale assignment.
+- [Review](../memory_review/README.md) counts a repeated submission once.
+  Scoped recall returns the approved claim with its exact passage, withholds
+  pending advice and drops the finding after source access is revoked.
+  Inspection shows both contradictory claims with their citations and marks
+  both uncertain. Neither passes scoped recall.
+- An [operator](../memory_admin/README.md) with source and audience grants
+  inspects a finding, pauses and resumes capture, then deletes the finding.
+  Check denied controls and inspection separately. Audit the primary record,
+  history and a registered file cache, and check that the cached copy is gone.
+  Restore retired rows through HTTP, reopen the runner on the surviving
+  ledger and purge before resuming. Extending the deadline cannot revive an
+  expired finding. Storage snapshots, external copies and cross-site
+  retention remain open.
 - The [evaluation protocol](../eval/PROTOCOL.md) supplies the frozen batch
   assignment and independent grader. Check a failed job, changed action,
   successful retry, unrelated error, duplicate feedback, ranking rollback,
