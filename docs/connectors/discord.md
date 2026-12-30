@@ -2,8 +2,10 @@
 
 > **In short**
 >
-> - **Reads** the messages and inline replies of one text channel on one server.
-> - **Leaves out** direct messages, threads, attachments, embeds and system messages.
+> - **Reads** one text channel or a selection of text, announcement and forum
+>   channels on one server. With `include`, this covers active and archived
+>   public threads (needs v0.3.0).
+> - **Leaves out** direct messages, private threads, attachments, embeds and system messages.
 > - **Needs** a bot with **Message Content Intent**.
 > - **Rights with `sync`** come from the channel, for
 >   [the accounts you list](#synchronized-access).
@@ -13,7 +15,7 @@
 1. Create a bot in the [Discord Developer Portal](https://discord.com/developers/applications).
    Turn on **Message Content Intent** on its Bot page, and get Discord's approval if it asks
    for one.
-2. Add the bot to the server. In the channel, allow it **View Channel** and **Read Message
+2. Add the bot to the server. In each selected channel, allow it **View Channel** and **Read Message
    History**.
 3. Put the bot's token into `FYRR_DISCORD_TOKEN` in the writer's environment, without the
    word `Bot`.
@@ -36,26 +38,77 @@ guild_id = "123456789012345678"
 channel_id = "234567890123456789"
 ```
 
-With `fixed`, every reader gets the whole history of the channel.
+## Select channels (needs v0.3.0)
+
+To discover channels on each run, replace the scope above with
+
+```toml
+[sources.scope]
+guild_id = "123456789012345678"
+include = ["*"]
+exclude = ["random", "social-*"]
+```
+
+Each list takes up to 64 channel IDs, case-sensitive names or patterns.
+Use `*` for any number of characters and `?` for one. Exclusions win.
+The next run picks up a new matching channel. An empty selection or an
+entry matching no eligible channel fails the run. Use `channel_id` alone
+for the original single-channel behavior.
+
+- With `fixed`, names and patterns select channels where `@everyone` has
+  **View Channel** after channel overrides. To add a private channel, name
+  its exact ID, for example `include = ["ops-*", "234567890123456789"]`.
+  Every configured reader can search every indexed document, including
+  private history. Remove access in fyrr before changing channel visibility.
+- With `sync`, names and patterns also select private channels the bot can
+  read. Each account needs access to the individual parent channel, including
+  for [public threads and forum posts](https://docs.discord.com/developers/topics/threads).
+  Keep `user_ids` in the scope as in [Synchronized access](#synchronized-access).
+- Direct messages and private threads stay out even if the bot belongs to them.
 
 ## Documents
 
-Each message with text is one document with the ID
-`discord:<guild-id>:<channel-id>:<message-id>`. Its title is `Discord message <id>`.
+With `channel_id`, each message or inline reply with text keeps its original
+ID `discord:<guild-id>:<channel-id>:<message-id>`, type `discord-message`,
+revision and requests. The title is `Discord message <id>`.
 
-| Field | Value |
-| --- | --- |
-| `source_type` | `discord-message` |
-| `project` | The channel ID |
-| `updated_at` | When the message was last edited, or else sent |
+With `include`, a forum post or public thread is one `discord-thread` document
+with its opening message and replies in chronological order. Other messages
+share a `discord-window` until a gap exceeds five minutes or the next message
+would exceed the window size below. A larger message stands alone.
+A result opens the thread or the first message of the conversation.
+
+The ID is `discord:<guild-id>:<channel-id>:thread:<thread-id>` or
+`discord:<guild-id>:<channel-id>:window:<first-message-id>`. Switching from
+`channel_id` to `include` reindexes the history. In both modes `project` is the
+parent channel ID and `updated_at` is the latest send or edit time.
 
 ## Limits
 
-- If Discord returns an empty history, fyrr checks one previously indexed message
-  before removing any (needs v0.3.0). Only Discord's **Unknown Message** response
-  confirms the deletion. Otherwise the sync fails with `discord_history_unverified`
-  and keeps all indexed messages. Check that the bot has **Read Message History**
-  in the channel, then retry the sync.
+| Limit | Maximum |
+| --- | ---: |
+| Documents per pass (`document_limit`) | 100,000 |
+| Requests per run with `include` (`request_limit`) | 10,000 |
+| Conversation window (KiB of UTF-8 text) | 16 |
+
+At four messages per document, 100,000 documents hold about 400,000 messages.
+Isolated messages can each use a document. The request limit can come first.
+A pass reads up to 100 messages per request and checks for an empty final
+page in each channel and thread. It also lists active threads once and archived threads
+per channel. With `fixed`, it rechecks the channel and public visibility
+before publishing. Allow for two passes when checking deletions or permissions.
+Split a large server across sources with separate IDs and non-overlapping
+channel selections.
+
+- With `include`, if the bot loses **Read Message History**, Discord can return
+  an empty page. A suddenly empty history or HTTP 403 or 404 keeps the
+  channel's indexed documents while other channels sync. Check `unread_parts`
+  and restore the bot's access. Fixed readers retain access to old text.
+  With `sync`, a refusal revokes access until the connector can verify it again.
+- With `channel_id`, if Discord returns an empty history, fyrr checks one
+  previously indexed message before removing any (needs v0.3.0). Only Discord's
+  **Unknown Message** response confirms the deletion. Otherwise the sync fails
+  with `discord_history_unverified` and keeps all indexed messages.
 - Without Message Content Intent, Discord hides the text of messages. The scan then fails
   and removes nothing. [The reason](README.md#when-a-connector-fails) is
   `discord_message_content_required`.
@@ -96,3 +149,11 @@ rules](https://docs.discord.com/developers/topics/permissions#permission-overwri
 the owner, administrators, roles and single members. It refuses bots, voice guests,
 members who have not finished joining, and channels or servers with an age limit, because
 a bot cannot check a member's age.
+
+## Check a forum on a live server
+
+Give the bot access to a test forum. List the forum ID in `include` and
+publish a post containing a unique word. Reply with a second word. Run
+`fyrr writer sync discord-ops && fyrr writer commit` and search for each
+word with the configured reader. Both should open the same thread.
+Archive the post, repeat the sync and commit, and check both searches again.

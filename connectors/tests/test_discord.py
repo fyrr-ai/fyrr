@@ -3,10 +3,11 @@
 from dataclasses import asdict
 from urllib.parse import parse_qs, urlsplit
 
+import jsonschema
 import pytest
 from fake_http import JsonHandler, Serving
 
-from fyrr_connectors import runtime, testkit
+from fyrr_connectors import _http, _snapshot, runtime, testkit
 from fyrr_connectors.config import ConfigError
 from fyrr_connectors.discord.config import Scope
 
@@ -31,7 +32,12 @@ REPLY = {
 
 
 @pytest.fixture
-def discord(monkeypatch):
+def calls():
+    return []
+
+
+@pytest.fixture
+def discord(monkeypatch, calls):
     monkeypatch.setenv("FYRR_DISCORD_TOKEN", "test-token")
     probes = []
     responses = {
@@ -53,6 +59,7 @@ def discord(monkeypatch):
                 "User-Agent", ""
             ).startswith("DiscordBot ("):
                 return self.send_json(401, {})
+            calls.append(self.path)
             url = urlsplit(self.path)
             key: str | None = url.path
             if key == f"{PATH}/messages":
@@ -62,6 +69,15 @@ def discord(monkeypatch):
                 key = query.get("before", [None])[0]
             elif key.startswith(f"{PATH}/messages/"):
                 probes.append(key)
+            elif key.endswith("/messages"):
+                query = parse_qs(url.query)
+                assert query.pop("limit") == ["100"]
+                if before := query.get("before"):
+                    return self.send_json(200, responses.get((key, before[0]), []))
+            elif key.endswith("/threads/archived/public"):
+                query = parse_qs(url.query)
+                if cursor := query.get("before"):
+                    return self.send_json(200, responses[key, cursor[0]])
             if key not in responses:
                 return self.send_json(404, {})
             result = responses[key]
@@ -71,15 +87,19 @@ def discord(monkeypatch):
 
     with Serving(Handler) as server:
 
-        def sync(kind, user_ids=None, known=None):
+        def sync(kind, user_ids=None, known=None, **selection):
             settings = {"bot_token": {"env": "FYRR_DISCORD_TOKEN"}, "api_endpoint": server.endpoint}
             scope = {"guild_id": "123", "channel_id": "456", "user_ids": user_ids or []}
+            if selection:
+                scope.pop("channel_id")
+                scope.update(selection)
             if known is not None:
                 chunks = iter([list(known.items())])
                 source = dict(
                     source_id="chat",
                     provider="discord",
-                    permissions="sync",
+                    permissions="fixed" if user_ids is None else "sync",
+                    readers=["grp:ops"] if user_ids is None else [],
                     settings=settings,
                     scope=scope,
                     limits=asdict(testkit.DEFAULT_LIMITS),
@@ -112,10 +132,36 @@ def test_discord_scope():
         with pytest.raises(ConfigError):
             Scope.parse({**scope, **invalid})
 
+    for invalid in (
+        {},
+        {"exclude": ["*"]},
+        {"include": []},
+        {"include": [""]},
+        {"channel_id": "456", "include": ["*"]},
+        {"channel_id": "456", "exclude": []},
+        {"include": ["*"], "exclude": ["x[0]"]},
+    ):
+        data = {"guild_id": "123", **invalid}
+        with pytest.raises(ConfigError):
+            Scope.parse(data)
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(data, Scope.json_schema())
 
-def test_channel_messages(discord):
+
+def test_channel_messages(discord, calls):
     sync, responses, probes = discord
     first, reply = sync("content").documents[0]["body"]["changes"]
+    assert calls == [
+        PATH,
+        f"{PATH}/messages?limit=100",
+        "/api/v10/applications/@me",
+        f"{PATH}/messages?limit=100&before=100",
+        f"{PATH}/messages?limit=100&before=9",
+    ]
+    assert [first["source_revision"], reply["source_revision"]] == [
+        "ee298d33098f5234e30c198c998f817399f95786a128f091f8587b507b4881fc",
+        "06d3053aedaa54ec9da20738b0d1acc86dde4aa41f5db6b58665b0437036d060",
+    ]
     roots = ["discord:123:456:103", "discord:123:456:9"]
     assert [first["root_id"], reply["root_id"]] == roots
     assert first["readers"] == reply["readers"] == ["grp:ops"]
@@ -328,3 +374,221 @@ def test_effective_channel_history(discord):
     responses[PATH]["permission_overwrites"][0]["deny"] = "-1"
     with pytest.raises(ValueError, match="discord_permission_invalid"):
         grants()
+
+
+GUILD = "/api/v10/guilds/123"
+ACTIVE = GUILD + "/threads/active"
+VIEW = 1 << 10
+HISTORY = 1 << 16
+
+
+def overwrite(key, *, allow=0, deny=0, kind=0):
+    return dict(id=key, type=kind, allow=str(allow), deny=str(deny))
+
+
+def messages(key):
+    return f"/api/v10/channels/{key}/messages"
+
+
+def archive(key):
+    return f"/api/v10/channels/{key}/threads/archived/public"
+
+
+@pytest.fixture
+def guild(discord):
+    sync, responses, _ = discord
+    channels = []
+    responses[GUILD] = dict(
+        id="123",
+        owner_id="99",
+        nsfw_level=0,
+        roles=[
+            dict(id="123", permissions=str(HISTORY)),
+            dict(id="77", permissions=str(VIEW | HISTORY)),
+        ],
+    )
+    responses["/api/v10/users/@me"] = {"id": "88", "bot": True}
+    for user in ("1", "2", "88"):
+        responses[GUILD + "/members/" + user] = dict(
+            user=dict(id=user, bot=user == "88"),
+            roles=["77"] if user == "88" else [],
+            pending=False,
+            flags=0,
+        )
+    responses[GUILD + "/channels"] = channels
+    responses[ACTIVE] = {"threads": []}
+
+    def add(key, name, kind=0, private=None):
+        rules = [overwrite("123", allow=VIEW)]
+        if private:
+            rules = [overwrite(private, allow=VIEW, kind=1)]
+        channel = dict(
+            id=key, guild_id="123", type=kind, name=name, nsfw=False, permission_overwrites=rules
+        )
+        channels.append(channel)
+        responses[f"/api/v10/channels/{key}"] = channel
+        responses[archive(key)] = dict(threads=[], has_more=False)
+        if kind == 0:
+            responses[messages(key)] = [dict(POST, channel_id=key, content=name)]
+        return channel
+
+    add("500", "ops")
+    add("501", "ops-secret", private="1")
+    add("502", "other", private="2")["permission_overwrites"].extend(
+        [overwrite("123", deny=VIEW), overwrite("77", allow=VIEW)]
+    )
+    return sync, responses, add
+
+
+def test_discovery(guild, calls, monkeypatch):
+    sync, responses, add = guild
+    add("503", "social-games")
+    add("504", "dm", 1)
+    add("505", "private-thread", 12)
+    add("506", "group-dm", 3)
+    selection = dict(include=["*"], exclude=["social-*"])
+    (first,) = sync("content", **selection).documents[0]["body"]["changes"]
+    assert first["metadata"]["project"] == "500"
+    assert not any(f"/channels/{i}/" in path for i in range(501, 507) for path in calls)
+    add("507", "ops-new")
+    known = {first["root_id"]: first["source_revision"]}
+    (batch,) = sync("content", known=known, **selection)
+    assert [row["root_id"] for row in batch.changes.to_pylist()] == ["discord:123:507:window:103"]
+    rows = sync("content", include=["ops*", "501"], exclude=["507"]).documents[0]["body"]["changes"]
+    assert {row["metadata"]["project"] for row in rows} == {"500", "501"}
+    with pytest.raises(ValueError, match="discord_scope_mismatch"):
+        sync("content", include=["ops-secret"])
+    with monkeypatch.context() as patch:
+        patch.setattr(_snapshot, "MAX_ENTRIES", 1)
+        with pytest.raises(ValueError, match=r"^document_limit$"):
+            sync("content", **selection)
+    # A public channel can become private while its history is being read.
+    original = responses["/api/v10/channels/500"]
+    responses["/api/v10/channels/500"] = dict(original, permission_overwrites=[])
+    rows = sync("content", **selection).documents[0]["body"]["changes"]
+    assert [row["metadata"]["project"] for row in rows] == ["507"]
+    responses["/api/v10/channels/500"] = original
+    calls.clear()
+    sync("content", **selection)
+    # A single pass fits but the second pass must share its request budget.
+    monkeypatch.setattr(_http, "MAX_PAGES", len(calls))
+    with pytest.raises(ValueError, match=r"^request_limit$"):
+        sync("reconcile", **selection)
+
+
+def test_threads_and_windows(guild, calls):
+    sync, responses, add = guild
+    add("600", "help", 15)
+    thread = dict(type=11, guild_id="123", parent_id="600", id="610", name="Install")
+    responses[ACTIVE]["threads"] = [
+        thread,
+        dict(thread, id="611", type=12, parent_id="500"),
+        dict(thread, id="612", parent_id="501"),
+    ]
+    responses[messages("610")] = [
+        dict(POST, id="620", channel_id="610", content="yes"),
+        dict(POST, id="610", channel_id="610", content="works?"),
+    ]
+    stamp = "2026-03-03T00:00:00+00:00"
+    responses[archive("500")] = dict(
+        threads=[
+            dict(thread, id="103", parent_id="500", thread_metadata=dict(archive_timestamp=stamp))
+        ],
+        has_more=True,
+    )
+    responses[archive("500"), stamp] = dict(
+        threads=[dict(thread, id="101", parent_id="500")], has_more=False
+    )
+    responses[messages("103")] = [dict(REPLY, id="104", channel_id="103")]
+    responses[messages("101")] = [dict(POST, id="102", channel_id="101", content="archived")]
+    large = "🦊" * 2048
+    responses[messages("500")] = [
+        dict(POST, channel_id="500"),
+        dict(POST, id="100", channel_id="500", content="second"),
+        dict(POST, id="90", channel_id="500", timestamp="2026-03-01T09:55:00Z", content="first"),
+        dict(POST, id="80", channel_id="500", timestamp="2026-03-01T09:49:59Z", content="earlier"),
+        dict(POST, id="70", channel_id="500", timestamp="2026-03-01T09:30:01Z", content=large),
+        dict(POST, id="60", channel_id="500", timestamp="2026-03-01T09:30:00Z", content=large),
+    ]
+    rows = sync("content", include=["*"]).documents[0]["body"]["changes"]
+    bodies = {r["root_id"]: r["sections"][0]["text"].split("\n\n", 1)[1] for r in rows}
+    assert bodies == {
+        "discord:123:600:thread:610": "works?\n\nyes",
+        "discord:123:500:thread:103": "Přehled 修正 🦊\n\nOK",
+        "discord:123:500:thread:101": "archived",
+        "discord:123:500:window:90": "first\n\nsecond",
+        "discord:123:500:window:80": "earlier",
+        "discord:123:500:window:70": large,
+        "discord:123:500:window:60": large,
+    }
+    assert not any(messages(key) in path for key in ("600", "611", "612") for path in calls)
+    known = {row["root_id"]: row["source_revision"] for row in rows}
+    responses[messages("610")] = []
+    responses[messages("500")][0]["content"] = "new starter"
+    responses[messages("103")] = 403, {}
+    assert not list(sync("content", known=known, include=["*"]))
+    responses[ACTIVE]["threads"] = []
+    (listing,) = sync("reconcile", known=known, include=["*"])
+    assert set(listing.root_ids) == set(known)
+
+
+@pytest.mark.parametrize("loss", ["empty", "permission", "missing", 403, 404])
+def test_unread_channel(guild, loss):
+    sync, responses, add = guild
+    add("503", "ops-healthy")
+    selection = dict(include=["ops*"] if loss == "missing" else ["*"])
+    rows = sync("content", **selection).documents[0]["body"]["changes"]
+    known = {row["root_id"]: row["source_revision"] for row in rows}
+    if loss == "missing":
+        responses[GUILD + "/channels"].pop(0)
+        responses["/api/v10/channels/500"] = 403, {}
+    elif loss == "permission":
+        responses[GUILD + "/channels"][0]["permission_overwrites"].append(
+            overwrite("88", deny=HISTORY, kind=1)
+        )
+        responses[messages("500")][0]["content"] = "inaccessible"
+    else:
+        responses[messages("500")] = [] if loss == "empty" else (loss, {})
+    responses[messages("503")][0].update(id="200", content="new")
+    changes = [r for b in sync("content", known=known, **selection) for r in b.changes.to_pylist()]
+    assert [(r["op"], r["root_id"]) for r in changes] == [
+        ("upsert", "discord:123:503:window:200"),
+        ("delete", "discord:123:503:window:103"),
+    ]
+    (listing,) = sync("reconcile", known=known, **selection)
+    assert listing.complete and set(listing.root_ids) == {
+        "discord:123:500:window:103",
+        "discord:123:503:window:200",
+    }
+
+
+def test_private_grants(guild):
+    sync, responses, _ = guild
+    responses[ACTIVE]["threads"] = [
+        dict(type=11, guild_id="123", parent_id="501", id="700", name="staff")
+    ]
+    responses[messages("700")] = [dict(POST, channel_id="700")]
+    selection = dict(include=["*"], user_ids=["1", "2"])
+    rows = sync("content", **selection).documents[0]["body"]["changes"]
+    assert all(not row["readers"] for row in rows)
+    known = {row["root_id"]: row["source_revision"] for row in rows}
+
+    def grants():
+        (batch,) = sync("permissions", known=known, **selection)
+        return {
+            ":".join(doc.root_id.split(":")[2:4]): [r.split(":")[-1] for r in doc.readers]
+            for doc in batch.documents
+        }
+
+    expected = {
+        "500:window": ["1", "2"],
+        "501:window": ["1"],
+        "501:thread": ["1"],
+        "502:window": ["2"],
+    }
+    assert grants() == expected
+    expected.update({"501:window": [], "501:thread": []})
+    responses[messages("501")] = []
+    assert grants() == expected
+    responses[messages("501")] = 403, {}
+    assert grants() == expected
