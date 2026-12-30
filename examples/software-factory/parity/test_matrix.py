@@ -178,6 +178,7 @@ def test_reader(rows):
     assert {k for k, r in rows.items() if "/shared/" in k and r["status"] == "passed"} == {
         "fyrr/shared/" + task for task in expected
     }
+    assert rows["fyrr/shared/why"]["metrics"]["moved"] is True
     assert rows["fyrr/shared/revalidation"]["metrics"]["renamed"] is True
     assert not any(
         r["status"] == "passed"
@@ -458,9 +459,8 @@ def test_replay_faults(monkeypatch):
         result = impact(*args, **kwargs)
         tests = result["post_edit"]["tests"]
         if "access_limited" in result["gaps"]:
-            result["evidence_ref"] = matrix.refs.Location(
-                "eval", "_api", "bridge.rs", "hop", "revision", 0
-            ).encode()
+            ref = matrix.refs.Location("eval", "_api", "bridge.rs", "hop", "revision", 0).encode()
+            result["gaps"].append("access_limited: " + ref)
         elif tests and "historical_cochange" in tests[0]["reasons"]:
             tests[0]["coverage"] = "measured_coverage"
         elif tests:
@@ -505,6 +505,8 @@ def test_replay_faults(monkeypatch):
         result = trace(*args, **kwargs)
         result["incident"] = "INC-782"
         for event in result["timeline"]:
+            if event["root_id"] == "move":
+                event["applicability"] = "release"
             if event["root_id"] == "related":
                 event["possible_duplicate"] = True
             if event["root_id"] == "stable":
@@ -578,6 +580,7 @@ def test_replay_faults(monkeypatch):
         ("history", "cutoff"),
         ("symbol_history", "hidden"),
         ("catch_up", "cutoff"),
+        ("why", "moved"),
         ("why", "hidden"),
         ("pr_check", "related"),
         ("backport_gap", "unfixed"),

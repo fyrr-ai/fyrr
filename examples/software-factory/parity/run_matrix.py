@@ -979,6 +979,7 @@ def history_checks(rows, writer, ann, ben):
     task(
         rows,
         "why",
+        moved=moved,
         closed=closed and related.get("path") == old and related.get("text") == reason,
         uncertain="Cause unknown" in public["uncertainty"],
         hidden=hidden,
@@ -1148,7 +1149,7 @@ def impact_checks(rows, writer, server, reader, url, key):
     writer.write("eval", dict(patches=patches))
     hidden = impact.report(build, impact.grants(server, key, build))
     output = json.dumps(hidden, ensure_ascii=False)
-    for ref in re.findall(r'"(v1\.[A-Za-z0-9_-]+)"', output):
+    for ref in re.findall(r"v1\.[A-Za-z0-9_-]+", output):
         output += json.dumps(impact.fields(ref), ensure_ascii=False)
     affected = result["post_edit"]["affected"]
     paths = [[h["file"] for h in row["path"]] for row in affected]
