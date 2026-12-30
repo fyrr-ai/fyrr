@@ -89,6 +89,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [Confluence Data Center](docs/connectors/confluence-dc.md#choose-spaces-needs-v030) can follow all current global spaces or a list of space keys, with optional exclusions (needs v0.3.0).
 - [Confluence Cloud](docs/connectors/confluence.md#attachments-needs-v030) can index attached files with their page's readers and report why it skipped a file.
 - [Confluence Cloud](docs/connectors/confluence.md#footer-comments-needs-v030) can index footer comments and replies with their page.
+- Find [Python definitions](examples/software-factory/code_index/README.md) in selected GitHub `.pyw` files and Jupyter `.ipynb` code cells with the optional `code` extra. Notebook spans must match the original JSON bytes (needs v0.3.0).
 - Find [YAML keys, workflow jobs, Kubernetes resources, Markdown headings and embedded SQL tables](examples/software-factory/code_index/README.md) in selected GitHub files with the optional `code` extra (needs v0.3.0).
 - Find [definitions in GitHub files](examples/software-factory/code_index/README.md) in Vue, Svelte, Astro, SQL, Terraform, HCL, Makefiles and Dockerfiles with the optional `code` extra (needs v0.3.0).
 - Find [GitHub code definitions](examples/software-factory/code_index/README.md) in C, C++, Scala, Swift, Ruby, Lua and shell scripts with the optional `code` extra (needs v0.3.0).

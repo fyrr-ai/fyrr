@@ -406,7 +406,7 @@ def test_grammar_upgrade_reindexes_an_unchanged_blob_once(github, index, monkeyp
     [after] = index.sync().values()
     meta = after["metadata"]["connector_map"]
     assert meta["blob_sha"] == before["metadata"]["connector_map"]["blob_sha"]
-    assert meta["extractor_version"] == "ts-6"
+    assert meta["extractor_version"] == "ts-7"
     assert meta["sections"][1]["code_symbol"]["qualified_name"] == "brew"
     assert not index.sync()
     assert sum("/git/blobs/" in path for _, path, _ in github.requests) == 1

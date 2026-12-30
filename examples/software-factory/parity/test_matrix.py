@@ -26,7 +26,8 @@ def rows():
     )
     for path in parsed:
         file = report["files"][path]
-        assert file["grammar"] == expected.get(file["language"], file["language"].lower())
+        grammar = expected.get(file["language"], file["language"].lower())
+        assert file["grammar"] == ("ipynb" if path == "a.ipynb" else grammar)
     for path, file in report["files"].items():
         if file.get("extraction") and path not in parsed:
             assert (file["extraction"], file["reason"]) == ("text_fallback", "unsupported_grammar")
@@ -44,6 +45,8 @@ def test_reader(rows):
     added = {"a.js", "a.mjs", "a.cjs", "a.jsx", "a.go", "A.java", "A.cs", "A.kt", "A.kts", "a.php"}
     added.update(
         {
+            "a.pyw",
+            "a.ipynb",
             "a.vue",
             "a.svelte",
             "a.astro",
@@ -123,7 +126,7 @@ def test_reader(rows):
         for k, r in rows.items()
         if k.startswith(("Engram/", "Loom/")) or k.split("/")[1] in matrix.CLIENTS
     )
-    for path in ("a.ipynb", "a.graphql", "a.proto", "templates/job.yaml", "CMakeLists.txt"):
+    for path in ("a.graphql", "a.proto", "templates/job.yaml", "CMakeLists.txt"):
         assert rows[f"fyrr/{path}/syntax"]["status"] == "untested"
     assert rows["Engram/Codex/startup"]["status"] == "untested"
     for arm in ("native", "fyrr", "Loom"):

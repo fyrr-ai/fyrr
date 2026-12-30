@@ -17,12 +17,14 @@ if TYPE_CHECKING:
     from tree_sitter import Language, Node, Query, Range
 
 # Bump for grammar pins, detection, queries or section layout changes.
-EXTRACTOR_VERSION = "ts-6"
+EXTRACTOR_VERSION = "ts-7"
 PARSE_BYTES = 256 * 1024
 SECTION_BYTES = 4096
 _LANGUAGES = {
     ".rs": "rust",
     ".py": "python",
+    ".pyw": "python",
+    ".ipynb": "ipynb",
     ".pyi": "python",
     ".ts": "typescript",
     ".tsx": "tsx",
@@ -414,16 +416,152 @@ def _deep_yaml(data: bytes, deadline: float) -> bool:
 _Symbols = dict[int, dict[str, Any]]
 
 
+def _cell_source(data: bytes, parts: Any, starts: Any, deadline: float) -> tuple[bytes, list[int]]:
+    if isinstance(parts, str):
+        parts, starts = [parts], [starts]
+    if not isinstance(parts, list):
+        raise ValueError
+
+    # Escaped bytes have no verbatim location. Each token starts a new
+    # run, so a span crossing even two adjacent strings has a gap.
+    locations: list[int] = []
+    for part, raw in zip(parts, starts, strict=True):
+        if not isinstance(part, str):
+            raise ValueError
+        for i, char in enumerate(part):
+            if i % 4096 == 0 and time.monotonic() >= deadline:
+                raise TimeoutError
+            width = len(char.encode())
+            if data[raw] == ord("\\"):
+                locations.extend([-1] * width)
+                if data[raw + 1] == ord("u"):
+                    raw += 12 if width == 4 else 6  # A surrogate pair uses two escapes.
+                else:
+                    raw += 2
+            else:
+                locations.extend(range(raw, raw + width))
+                raw += width
+    return "".join(parts).encode(), locations
+
+
+# After validation, pair keys and values with tokens in document order. Reject
+# duplicate keys because a dict would silently discard one of the source offsets.
+_PYTHON_KERNELS = {"python", "python3", "ipython"}
+_JSON_STRING = re.compile(rb'"(?:[^"\\]++|\\.)*+"')
+
+
+def _notebook(data: bytes, deadline: float) -> tuple[_Symbols, str | None]:
+    def check_time() -> None:
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        check_time()
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError
+        return obj
+
+    def invalid_constant(_: str) -> None:
+        raise ValueError
+
+    tokens = _JSON_STRING.finditer(data)
+
+    def offsets(value: Any, depth: int = 0) -> Any:
+        check_time()
+        if depth > 64:
+            raise ValueError
+        if isinstance(value, str):
+            return next(tokens).start() + 1
+        if isinstance(value, list):
+            return [offsets(item, depth + 1) for item in value]
+        if isinstance(value, dict):
+            result = {}
+            for key, item in value.items():
+                next(tokens)  # key
+                result[key] = offsets(item, depth + 1)
+            return result
+        return None
+
+    try:
+        check_time()
+        book = json.loads(data, object_pairs_hook=unique, parse_constant=invalid_constant)
+        check_time()
+        if not isinstance(book, dict) or not isinstance(book.get("cells"), list):
+            raise ValueError
+        metadata = book.get("metadata", {})
+        if not isinstance(metadata, dict):
+            raise ValueError
+        for field, key in (("kernelspec", "language"), ("language_info", "name")):
+            info = metadata.get(field, {})
+            if not isinstance(info, dict):
+                raise ValueError
+            language = info.get(key, "python")
+            if not isinstance(language, str) or language.lower() not in _PYTHON_KERNELS:
+                return {}, "unsupported_grammar"
+
+        positions = offsets(book)["cells"]
+        symbols: _Symbols = {}
+        partial = None
+        previous = total = 0
+        line = 1
+        for cell, position in zip(book["cells"], positions, strict=True):
+            check_time()
+            if not isinstance(cell, dict):
+                raise ValueError
+            if cell.get("cell_type") != "code":
+                continue
+            source, locations = _cell_source(
+                data, cell.get("source"), position.get("source"), deadline
+            )
+            check_time()
+            if not source:
+                continue
+            found, reason = _parse(source, "python", deadline)
+            if reason:
+                return {}, reason
+            total += len(found)
+            if total > 512:
+                return {}, "parse_limit"
+            for start, symbol in found.items():
+                check_time()
+                span = symbol["source_span"]
+                end = span["end_byte"]
+                original = locations[start]
+                stop = original + end - start
+                # Python signatures are prefixes of their definition.
+                if (
+                    original < 0
+                    or locations[end - 1] != stop - 1
+                    or data[original:stop] != source[start:end]
+                ):
+                    partial = "incomplete_parse"
+                    continue
+                # A verbatim JSON string cannot contain a physical newline.
+                line += data.count(b"\n", previous, original)
+                previous = original
+                span.update(start_byte=original, end_byte=stop, start_line=line, end_line=line)
+                symbols[original] = symbol
+        check_time()
+        return symbols, partial
+    except (ValueError, RecursionError):
+        return {}, "incomplete_parse"
+    except TimeoutError:
+        return {}, "parse_limit"
+
+
 def _definitions(data: bytes, language: str, embedded: _Symbols) -> tuple[_Symbols, str | None]:
     grammars = _grammars()
     if not grammars:
         return {}, "missing_extra"
     component = language in {"vue", "svelte", "astro"}
-    if not component and language not in grammars:
+    if not component and language != "ipynb" and language not in grammars:
         return {}, "unsupported_grammar"
     if len(data) > PARSE_BYTES:
         return {}, "parse_limit"
     deadline = time.monotonic() + 0.25
+    if language == "ipynb":
+        return _notebook(data, deadline)
     if language == "yaml" and _deep_yaml(data, deadline):
         return {}, "parse_limit"
     if not component:
