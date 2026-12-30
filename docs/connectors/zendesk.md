@@ -89,8 +89,8 @@ tickets = ["*"]
 ```
 
 An ordinary agent cannot run the [incremental ticket export](https://developer.zendesk.com/api-reference/ticketing/ticket-management/incremental_exports/).
-The connector refuses `sync` before making a request. The standalone `fyrr config check`
-does not check this combination. Use `fyrr writer sync support-tickets --dry-run` to test it.
+In the full build, `fyrr config check` rejects `tickets = ["*"]` with `permissions = "sync"`.
+The connector also rejects this combination before making a request.
 
 The export includes closed and archived tickets and tickets handled by AI agents.
 If you have more than 100,000 tickets, start with `since_days = 30` and shorten the period until the result fits.

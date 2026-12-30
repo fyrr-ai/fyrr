@@ -1364,6 +1364,10 @@ mod providers {
     fn config_check_validates_sources_against_their_providers() {
         let sandbox = Sandbox::new("cli-provider-config");
         let fixture = sandbox.input("docs.json", "{}");
+        let zendesk =
+            "type = \"zendesk\"\nsettings = { api_endpoint = \"https://acme.zendesk.com\"";
+        let support = format!("{zendesk}, access_token = {{ env = \"KEY\" }} }}");
+        let export = format!("{support}\nscope.tickets = [\"*\"]");
         let confluence = |names: &str| {
             (
                 format!(
@@ -1390,6 +1394,11 @@ space_names = [{names}]
             confluence("{id=42,name=' '}"),
             confluence("{id=42,name='A'}, {id=42,name='B'}"),
             confluence("{id=43,name='A'}"),
+            (
+                format!("\n[[sources]]\nid = \"x\"\npermissions = \"sync\"\nintervals.permissions = \"30m\"\n{export}\n"),
+                "sources[0].scope.tickets",
+                "requires permissions = \"fixed\"",
+            ),
             (
                 "\n[[sources]]\nid = \"x\"\ntype = \"no-such-provider\"\npermissions = \"fixed\"\nreaders = [\"grp:x\"]\n".to_owned(),
                 "sources[0].type",
@@ -1914,16 +1923,13 @@ folder_id = "guides""#;
 [sources.settings]
 service_account = { env = "KEY" }"#;
         let web = "type = \"web\"\nsettings = { api_endpoint = \"https://example.com\" }\nscope = { paths = [\"/\"] }";
-        let zendesk =
-            "type = \"zendesk\"\nsettings = { api_endpoint = \"https://acme.zendesk.com\"";
         let articles = format!("{zendesk} }}\nscope = {{ locale = \"en-us\", section_ids = [1] }}");
-        let tickets = format!(
-            "{zendesk}, access_token = {{ env = \"KEY\" }} }}\nscope = {{ ticket_ids = [1] }}"
-        );
+        let tickets = format!("{support}\nscope.ticket_ids = [1]");
         for (oidc, mode, provider, expected) in [
             (oidc, sync, web, true),
             (oidc, sync, &articles, true),
             (oidc, sync, &tickets, false),
+            (oidc, fixed, &export, false),
             (oidc, fixed, web, false),
             ("", sync, web, false),
             ("", fixed, drive, false),
