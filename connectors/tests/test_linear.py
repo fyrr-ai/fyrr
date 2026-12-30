@@ -202,12 +202,17 @@ def test_team_issues(linear):
         and "assignee { id displayName }" in req["query"]
         and "priority priorityLabel" in req["query"]
         and "team(id: $team)" in req["query"]
-        and "comments(first: 2, orderBy: createdAt, includeArchived: false)" in req["query"]
+        and "comments(first: 30, orderBy: createdAt, includeArchived: false)" in req["query"]
         and "first: $first, after: $after, includeArchived: false, includeSubTeams: false"
         in req["query"]
         for _, _, req in calls
     )
+    calls.clear()
     listing = run("reconcile", *pages, *pages, teams=(TEAM, OTHER))
+    assert len(calls) == 6
+    for _, _, req in calls:
+        assert "priorityLabel" not in req["query"]
+        assert "creator { id }" in req["query"] and "assignee { id }" in req["query"]
     body = listing.documents[-1]["body"]
     assert body["complete"] and body["root_ids"] == [first["root_id"], second["root_id"]]
 
@@ -216,29 +221,22 @@ def test_large_response_retries_the_same_cursor(linear, monkeypatch):
     run, calls, *_ = linear
     monkeypatch.setattr(_http, "MAX_RESPONSE", 2048)
     second = {**SECOND, "description": "x" * 1400}
-    preview = {**ISSUE, "comments": comments(REPLY, COMMENT, more=True)}
     third = {**SECOND, "id": "55555555-5555-4555-8555-555555555555"}
     result = run(
         "content",
-        page(third, more=True, cursor="a"),
-        page(second, preview),
-        page(preview, more=True, cursor="discard"),
-        page({**ISSUE, "description": "x" * 2048}),
-        page(preview, more=True, cursor="b"),
-        page(ISSUE),
-        page(second),
+        page(ISSUE, more=True, cursor="a"),
+        page(second, third),
+        page(second, more=True, cursor="b"),
+        page(third),
     )
     assert [row["root_id"] for row in result.documents[0]["body"]["changes"]] == [
-        "linear:issue:" + issue["id"] for issue in (third, ISSUE, second)
+        "linear:issue:" + issue["id"] for issue in (ISSUE, second, third)
     ]
     assert [(req["variables"]["after"], req["variables"]["first"]) for _, _, req in calls] == [
         (None, 50),
         ("a", 50),
         ("a", 25),
-        (None, 1),
-        ("a", 12),
-        (None, 1),
-        ("b", 12),
+        ("b", 25),
     ]
 
     calls.clear()
@@ -249,48 +247,18 @@ def test_large_response_retries_the_same_cursor(linear, monkeypatch):
 
 
 def test_comment_window(linear):
-    run, calls, *_ = linear
+    run, *_ = linear
     nodes = [{**COMMENT, "url": f"{ISSUE['url']}#comment-{i}", "user": None} for i in range(30)]
     nodes[0]["externalUser"] = {"displayName": "外部"}
     nodes[1]["user"] = {"displayName": "  "}
     nodes[2]["botActor"] = {"name": ""}
-    preview = {**ISSUE, "description": "old", "comments": comments(REPLY, COMMENT, more=True)}
-    other = {
-        **SECOND,
-        "comments": comments({**REPLY, "issueId": None}, {**COMMENT, "issueId": None}, more=True),
-    }
-    full = {**ISSUE, "comments": comments(*nodes, more=True)}
-    third = {**SECOND, "id": OTHER}
-    result = run("content", page(preview, third, other), page(SECOND, full))
-    row, middle, last = result.documents[0]["body"]["changes"]
-    assert middle["root_id"] == "linear:issue:" + OTHER
-    assert last["sections"][0]["text"] == "ENG-8 Hledání"
-    assert (
-        row["source_revision"] == "c1ade786d924ce12523cb0757781c432d0eefe050dc90ac47b28c25e5c636b06"
-    )
-    [_, (_, _, follow)] = calls
-    assert "comments(first: 30, orderBy: createdAt, includeArchived: false)" in follow["query"]
-    assert "filter: $filter" in follow["query"]
-    assert follow["variables"] == {
-        "team": TEAM,
-        "first": 2,
-        "after": None,
-        "filter": {"id": {"in": [ISSUE["id"], SECOND["id"]]}},
-    }
+    result = run("content", page({**ISSUE, "comments": comments(*nodes, more=True)}))
+    [row] = result.documents[0]["body"]["changes"]
     text = row["sections"][0]["text"]
     assert text.count("#comment-") == 30
     assert text.count("unknown (") == 29
     assert text.index("unknown (") < text.index("外部 (")
     assert nodes[0]["url"] in text
-
-    for incomplete in (
-        page(full),
-        page(full, full),
-        page(full, third),
-        page(full, SECOND, more=True, cursor="a"),
-    ):
-        with pytest.raises(ValueError, match="linear_page_invalid"):
-            run("reconcile", page(preview, other), incomplete)
 
 
 @pytest.mark.parametrize(
@@ -341,7 +309,7 @@ def test_team_scope():
 
 @pytest.mark.parametrize("mode", ["fixed", "sync"])
 def test_display_rename_keeps_index_and_grants(linear, monkeypatch, mode):
-    _, _, settings, replies = linear
+    _, calls, settings, replies = linear
     source = {
         "source_id": "eng",
         "provider": "linear",
@@ -359,6 +327,8 @@ def test_display_rename_keeps_index_and_grants(linear, monkeypatch, mode):
         ]
     issue = {
         **ISSUE,
+        "priority": 1,
+        "priorityLabel": "Urgent",
         "creator": {"id": TEAM, "displayName": "Creator"},
         "assignee": {"id": OTHER, "displayName": "Assignee"},
     }
@@ -377,9 +347,21 @@ def test_display_rename_keeps_index_and_grants(linear, monkeypatch, mode):
     issue["creator"]["displayName"] = "New name"
     issue["assignee"]["displayName"] = "New assignee name"
     if mode == "sync":
-        replies.extend([page(issue)] * 4)
+        reader = {**ISSUE, "creator": {"id": TEAM}, "assignee": {"id": OTHER}, "priority": 1}
+        calls.clear()
+        replies.extend([page(issue), page(reader)] * 2)
         [grant] = next(scan().permissions(None)).documents
         assert grant.readers == ("usr:profile:eng:alice",)
+        for _, auth, req in calls:
+            query = req["query"]
+            if auth == "personal":
+                assert "creator { id }" in query and "assignee { id }" in query
+                assert "priority" in query and "priorityLabel" not in query
+                assert "user { displayName }" in query
+            else:
+                assert "priorityLabel" in query
+        replies.extend([page(issue), page({**reader, "priority": 2})] * 2)
+        assert not next(scan().permissions(None)).documents[0].readers
     replies.append(page(issue))
     assert not list(scan().content(initial.cursor))
 
@@ -414,18 +396,18 @@ def test_delegated_issues(linear, monkeypatch):
         pages = iter([[(row["root_id"], published)]])
         return runtime.open_connector(source, revision_view=(None, lambda: next(pages, [])))
 
-    preview = page({**ISSUE, "comments": comments(REPLY, COMMENT, more=True)})
-    for kind in ("permissions", "members"):
+    for limit, personal, error in (
+        ("_http.MAX_PAGES", page(ISSUE, more=True, cursor="a"), "request_limit"),
+        ("_snapshot.MAX_ENTRIES", page(ISSUE, SECOND), "document_limit"),
+    ):
         with monkeypatch.context() as patch:
-            patch.setattr(_http, "MAX_PAGES", 1)
-            replies.extend([page(ISSUE), preview])
-            with pytest.raises(ValueError, match=r"^request_limit$"):
-                next(scan().run(kind, None))
-        with monkeypatch.context() as patch:
-            patch.setattr("fyrr_connectors._snapshot.MAX_ENTRIES", 1)
-            replies.extend([page(ISSUE), page(ISSUE, SECOND)])
-            with pytest.raises(ValueError, match=r"^document_limit$"):
-                next(scan().run(kind, None))
+            patch.setattr(f"fyrr_connectors.{limit}", 1)
+            for kind in ("permissions", "members"):
+                # Both passes would otherwise agree on an empty set of readers.
+                replies.extend([page(ISSUE), personal, personal] * 2)
+                with pytest.raises(ValueError, match=f"^{error}$"):
+                    next(scan().run(kind, None))
+                replies.clear()
 
     previous = revision
     cursor = content.cursor
@@ -461,7 +443,6 @@ def test_delegated_issues(linear, monkeypatch):
         "absent": [page()],
         "different_assignee": [page({**ISSUE, "assignee": {"id": OTHER, "displayName": "Eve"}})],
         "hidden_reply": [page({**ISSUE, "comments": comments(COMMENT)})],
-        "changed_discussion": [preview, page({**ISSUE, "comments": comments()})],
         "changed": [page({**ISSUE, "description": "redacted"})],
         "partial": [
             page(ISSUE, more=True, cursor="next"),

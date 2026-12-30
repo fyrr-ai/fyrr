@@ -78,49 +78,49 @@ the next issue edit. Access checks use their account IDs.
 
 ## Limits
 
-fyrr keeps the 30 newest comments per issue by creation time, including replies
-and comments on the description. Older comments fall out of the index as new
-ones arrive. Editing an older comment does not bring it back.
+One request reads up to 50 issues and the 30 newest comments on each by
+creation time, including replies and comments on the description. Older
+comments fall out of the index as new ones arrive. Editing an older comment
+does not bring it back.
 
-One request reads up to 50 issues and the two newest comments on each. If any
-have more, one extra request rereads just those issues with up to 30 comments
-each. A missing issue in that response fails the read. If either response
-exceeds 16 MiB, fyrr retries the same page with half as many issues. It keeps
-the smaller page size for the rest of that team. If one issue still exceeds
+If a response exceeds 16 MiB, fyrr retries the same page with half as many issues.
+It keeps the smaller page size for the rest of that team. If one issue still exceeds
 the limit, the run fails with `response_limit`.
 
-### Planning a content sync
+### Planning a sync
 
-[Linear's complexity formula](https://linear.app/developers/rate-limiting)
-counts the comments requested even on an empty discussion. For a team UUID,
-a page of 50 costs 903 points. The extra request for `n` issues costs
-`2.3 + 149.6 × n` points, rounded up. Requesting 30 comments on all 50
-issues up front would cost 7,483 points per page, or 149,660 for 1,000 issues.
+Linear's [`X-Complexity` header](https://linear.app/developers/rate-limiting)
+reported 732 points for a content request and 627 for a reader request.
+The [measurements](../assets/linear-complexity.json) used one team with one
+issue. Both queries requested 50 issues and up to 30 comments each. The
+charges were the same with zero and with three comments. Requesting only
+two comments also cost 732 points for the content query.
 
-These are calculated costs for one walk of one team by UUID, with full pages
-and no retries. Time assumes 100 ms per request and excludes rate limit waits,
-embedding and commit.
+A reader's key verifies the issue, discussion, creator and assignee IDs and
+numeric priority. It skips the creator's and assignee's display names and the
+priority label. The source key needs those fields to check that the indexed
+row fits before granting access.
 
-| Issues with more than two comments per page | Points for 1,000 issues | Points for 50,000 | Requests for 50,000 | Time for 50,000 |
-| --- | ---: | ---: | ---: | ---: |
-| 0 | 18,060 | 903,000 | 1,000 | 100 s |
-| 5 | 33,080 | 1,654,000 | 2,000 | 200 s |
-| 50 | 167,720 | 8,386,000 | 2,000 | 200 s |
+| One walk of a team by UUID | Estimated points for 1,000 issues | Estimated points for 50,000 |
+| --- | ---: | ---: |
+| Content or source access check | 14,640 | 732,000 |
+| Deletion check, reconciliation or reader access check | 12,540 | 627,000 |
+
+These estimates assume the same charge for every page. At 50 issues per
+page, 50,000 issues take 1,000 requests, or 100 seconds at 100 ms per request.
+This excludes retries, rate limit waits, embedding and commit. Selecting
+teams by key adds one lookup per 50 keys on the source account.
+
+Content makes a second walk to confirm deletions. Reconciliation always
+makes two walks. With `sync`, permissions and members each make two walks
+with the source key and two with each reader's key.
 
 Free and Basic plans share 2,500 requests and 3,000,000 points per hour
-across a person's keys. Even the first row needs 24 minutes of request quota
-for 50,000 issues, more than the default 15-minute interval. The last row
-needs almost three hours of point quota. Check actual charges in Linear's
-`X-Complexity` header.
-
-The source account resolves up to 50 team keys per lookup. Confirming
-deletions and reconciling each take two walks. With `sync`, permissions and
-members each make two walks with the source key and two with each reader's key.
-
-When Linear refuses a request without saying how long to wait, the source
-read fails. If that happens to a reader's key, only that reader loses access
-until a later run succeeds. Hitting fyrr's request or document limit fails
-the whole read.
+across a person's keys. Even one walk of 50,000 issues every 15 minutes
+exceeds the request limit. When Linear refuses a request without saying
+how long to wait, the source read fails. If that happens to a reader's key,
+only that reader loses access until a later run succeeds. Hitting fyrr's
+request or document limit fails the whole read and preserves published rights.
 
 ## Synchronized access
 

@@ -2,7 +2,7 @@
 [fixture]
 documents = 0
 publish = false
-env = { FYRR_TEST_LINEAR = "synthetic-personal-key" }
+env = { FYRR_TEST_LINEAR = "synthetic-personal-key", FYRR_LINEAR_READER = "personal" }
 
 [fixture.fake]
 script = "test_linear.py"
@@ -17,6 +17,18 @@ api_key = { env = "FYRR_TEST_LINEAR" }
 api_endpoint = "{endpoint}"
 [sources.scope]
 team_ids = ["11111111-1111-4111-8111-111111111111"]
+
+[[sources]]
+id = "linear-sync"
+type = "linear"
+permissions = "sync"
+intervals = { permissions = "5m", members = "5m" }
+scope.team_ids = ["11111111-1111-4111-8111-111111111111"]
+settings.api_key = { env = "FYRR_TEST_LINEAR" }
+settings.api_endpoint = "{endpoint}"
+[[sources.settings.profiles]]
+user_id = "alice"
+api_key = { env = "FYRR_LINEAR_READER" }
 """
 
 [[step]]
@@ -57,3 +69,14 @@ why = "The comment and reply add 173 bytes to the first issue."
 [[expect]]
 match = '^(publish both issues|rescan unchanged issues) \| state\.rows\.linear/linear:issue:33333333-3333-4333-8333-333333333333: \["sha256:.* -> \["sha256:'
 why = "Only the issue with comments has a new revision and text."
+
+[[step]]
+name = "verify the discussion with a reader key"
+run = ["writer", "sync", "linear-sync", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+want = 0
+
+[[step]]
+name = "publish the verified discussion"
+host = "commit"
+run = ["writer", "commit"]
+want = 0

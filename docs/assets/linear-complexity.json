@@ -1,0 +1,16 @@
+{
+  "date": "2026-12-30",
+  "commit": "b277cef13b085c53f3e0b43c560a9b1504be6be8",
+  "hardware": "Linux x86_64 client",
+  "storage": "Linear GraphQL API",
+  "corpus": "One team selected by UUID, one issue, first with zero comments and then with three.",
+  "method": "Read X-Complexity for TeamIssues with first: 50 and no cursor. For the reduced selection, omit creator.displayName, assignee.displayName and priorityLabel. Keep the comment author fields.",
+  "points": {
+    "full": { "value": 732, "n": 2 },
+    "reduced": { "value": 627, "n": 2 }
+  },
+  "samples": [
+    { "comments": 0, "full": 732, "reduced": 627, "firstTwoComments": 732, "withoutComments": 392 },
+    { "comments": 3, "full": 732, "reduced": 627, "firstTwoComments": 732, "withoutComments": 392 }
+  ]
+}
