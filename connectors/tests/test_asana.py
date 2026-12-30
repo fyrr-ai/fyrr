@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from fake_http import JsonHandler, Serving
 
-from fyrr_connectors import SourceContext, _http, runtime, testkit
+from fyrr_connectors import SourceContext, _http, _snapshot, runtime, testkit
 from fyrr_connectors.config import ConfigError
 
 TASK = {
@@ -296,8 +296,10 @@ def workspace(monkeypatch):
                 path = "reader/" + path
             calls.append(path)
             reply = replies.get(path, 400)
+            if isinstance(reply, tuple):
+                reply = reply[calls.count(PROJECTS) - 1]
             if isinstance(reply, int):
-                return self.send_json(reply, {})
+                return self.send_json(reply, {}, {"Retry-After": "0"} if reply == 429 else {})
             self.send_json(200, reply)
 
     with Serving(Handler) as server:
@@ -398,14 +400,15 @@ def test_workspace_personal_access(workspace, monkeypatch):
     source, replies, _ = workspace
     scope = {**ALL, "projects": ["42", "13"]}
     known = {r["root_id"]: r["source_revision"] for r in changes(source(scope, sync=True))}
-    replies["reader/projects/42/tasks"] = 403
     replies["reader/projects/13/tasks"] = page({**TASK, "projects": [{"gid": "13"}]}, ONLY_13)
-    for denial in ("reader", "continuation", "main"):
+    for denial in (403, 404, "continuation", "main"):
         if denial == "continuation":
             replies["reader/projects/42/tasks"] = page(ONLY_42, more=True)
             replies["reader/projects/42/tasks+"] = 403
-        if denial == "main":
+        elif denial == "main":
             replies["projects/42/tasks"] = 403
+        else:
+            replies["reader/projects/42/tasks"] = denial
         grants = next(source(scope, known, sync=True).permissions(None)).documents
         reader = ("usr:profile:docs:alice",)
         assert {g.root_id: g.readers for g in grants} == {
@@ -413,13 +416,83 @@ def test_workspace_personal_access(workspace, monkeypatch):
             "asana:task:82": (),
             "asana:task:83": reader,
         }
-    for status in (401, 404, 500):
+    replies["projects/42/tasks"] = 500
+    grants = next(source(scope, known, sync=True).permissions(None)).documents
+    assert {g.root_id: g.readers for g in grants} == {
+        "asana:task:81": reader,
+        "asana:task:83": reader,
+    }
+    for status in (401, 503):
         replies["projects/42/tasks"] = status
         with pytest.raises(ValueError, match=r"http_failure|transient_failure"):
             next(source(scope, known, sync=True).permissions(None))
     monkeypatch.setattr(_http, "MAX_PAGES", 1)
     with pytest.raises(ValueError, match="request_limit"):
         next(source(scope, known, sync=True).permissions(None))
+
+
+@pytest.mark.parametrize(
+    ("status", "reason"),
+    [(404, "not_found"), (500, "transient_failure"), ((500, 404), "not_found")],
+)
+def test_workspace_primary_failure_keeps_other_revocations(workspace, status, reason):
+    source, replies, calls = workspace
+    known = {r["root_id"]: r["source_revision"] for r in changes(source(sync=True))}
+    for project in ("42", "13"):
+        replies[f"reader/projects/{project}/tasks"] = replies[f"projects/{project}/tasks"]
+    assert all(g.readers for g in next(source(ALL, known, sync=True).permissions(None)).documents)
+    calls.clear()
+    replies["projects/42/tasks"] = status
+    replies["reader/projects/13/tasks"] = 403
+    scan = source(ALL, known, sync=True)
+    grants = next(scan.permissions(None)).documents
+    expected = {"asana:task:81": (), "asana:task:83": ()}
+    if reason == "not_found":
+        expected["asana:task:82"] = ()
+    assert {g.root_id: g.readers for g in grants} == expected
+    assert scan._unread_counts() == {reason: 1}
+    calls.clear()
+    members = list(source(ALL, known, sync=True).members(None))
+    if reason == "transient_failure":
+        assert not members
+    else:
+        assert not members[0].users
+
+
+@pytest.mark.parametrize("method", ["permissions", "members"])
+@pytest.mark.parametrize(
+    ("failure", "code"),
+    [
+        ("first_pass", "transient_failure"),
+        (500, "transient_failure"),
+        (503, "transient_failure"),
+        (429, "rate_limited"),
+        ("requests", "request_limit"),
+        ("documents", "document_limit"),
+    ],
+)
+def test_workspace_reader_failure_stops_publication(workspace, monkeypatch, method, failure, code):
+    source, replies, calls = workspace
+    known = {r["root_id"]: r["source_revision"] for r in changes(source(sync=True))}
+    calls.clear()
+    replies["reader/projects/13/tasks"] = page(TASK, ONLY_13)
+    path = "reader/projects/42/tasks"
+    if failure == "first_pass":
+        replies[path] = (500, page(TASK, ONLY_42))
+    elif failure == "requests":
+        monkeypatch.setattr(_http, "MAX_PAGES", 3)
+        replies[path] = page(TASK, more=True)
+        replies[path + "+"] = page(ONLY_42)
+        replies["reader/projects/13/tasks"] = page(TASK, more=True)
+        replies["reader/projects/13/tasks+"] = page(ONLY_13)
+    elif failure == "documents":
+        monkeypatch.setattr(_snapshot, "MAX_ENTRIES", 3)
+        replies[path] = page(TASK, ONLY_42, {**ONLY_42, "gid": "84"})
+    else:
+        replies[path] = failure
+    with pytest.raises(ValueError, match=code):
+        next(getattr(source(ALL, known, sync=True), method)(None))
+    assert path in calls
 
 
 def test_workspace_partial_and_confirmed_deletes(workspace):

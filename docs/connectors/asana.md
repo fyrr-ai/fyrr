@@ -48,6 +48,8 @@ exclude = ["1200123456789012"]
 - Use `projects = ["123", "456"]` to name projects instead. This can include
   private or archived projects. Use each numeric GID once per list, in quotes.
 - Omit `exclude` to skip no additional projects. An exclusion always wins.
+  A task shared with a skipped private or excluded project is still indexed
+  through a selected project, without requesting the skipped project's tasks.
   Keep `project_gid` on its own for a single project.
 - If the indexing account cannot list the workspace, a named or excluded GID
   is missing, or no projects remain selected, the run stops. Check the GIDs
@@ -93,8 +95,13 @@ Split large sources by project GID before reaching 100,000 tasks per scan or
 
 A reader who can open one selected project can find its tasks, including tasks
 shared with another project. Each profile must read the same task revision.
-An HTTP 403 on a project denies access through that project. Other errors on
-the indexing account stop the permissions run.
+An HTTP 403 or 404 denies access through that project. If the indexing account
+gets HTTP 500 on a project's first task page, permissions still change for tasks
+found in readable projects. Tasks missing from that walk keep their published
+permissions and get no new readers. The member list waits for a complete run.
+
+A temporary outage, rate limit or scan limit on a reader profile stops the
+permissions or members run before it publishes any changes.
 
 First [set up `sync`](access.md#set-it-up). Each person needs a personal access token of
 their own:

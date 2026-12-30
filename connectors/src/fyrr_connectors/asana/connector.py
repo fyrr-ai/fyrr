@@ -4,6 +4,7 @@ import re
 from collections.abc import Iterator
 from datetime import datetime
 
+from .. import _snapshot
 from .._delegated import DelegatedSnapshot
 from .._http import entries
 from .._profiles import Principal
@@ -95,7 +96,17 @@ def _public(item: dict) -> bool:
 class Asana(DelegatedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
-    _checking_access = False
+    _scan_failures = frozenset(
+        {
+            "document_limit",
+            "request_limit",
+            "transient_failure",
+            "rate_limited",
+            "rate_header_invalid",
+            "transport_failure",
+        }
+    )
+    _unverified: set[str] | None = None
 
     def _client(self):
         settings = self.context.settings
@@ -124,11 +135,16 @@ class Asana(DelegatedSnapshot[Settings, Scope]):
         if self.context.scope.projects and not self.context.settings.profiles:
             with self._client() as api:
                 self._projects(api)
-        self._checking_access = True
-        try:
-            return super().access()
-        finally:
-            self._checking_access = False
+        return super().access()
+
+    def _confirmed_access(self) -> tuple[set[str], dict[str, Grant]]:
+        self._unverified = set()
+        return super()._confirmed_access()
+
+    def _unread_reason(self, root: str) -> str | None:
+        if self._unverified and root in self._unverified:
+            return "transient_failure"
+        return None
 
     def _visible(self, profile: Principal, current: dict[str, str]) -> set[str]:
         if self.context.scope.project_gid:
@@ -137,14 +153,21 @@ class Asana(DelegatedSnapshot[Settings, Scope]):
         # project read can prove access, including for a task shared elsewhere.
         reader = self._delegate(profile)
         visible = set()
+        seen = set()
         with reader._client() as api:
             for project in self._selected:
-                matches = {
-                    doc.root_id
-                    for doc in reader._tasks(api, project, personal=True)
-                    if doc.root_id in current
-                    and reader._document_change(doc).source_revision == current[doc.root_id]
-                }
+                if project in self._unread_parts:
+                    continue
+                matches = set()
+                for doc in reader._tasks(api, project, personal=True):
+                    seen.add(doc.root_id)
+                    if len(seen) > _snapshot.MAX_ENTRIES:
+                        raise ValueError("document_limit")
+                    if (
+                        doc.root_id in current
+                        and reader._document_change(doc).source_revision == current[doc.root_id]
+                    ):
+                        matches.add(doc.root_id)
                 if project not in reader._unread_parts:
                     visible.update(matches)
         return visible
@@ -161,6 +184,14 @@ class Asana(DelegatedSnapshot[Settings, Scope]):
                     if doc.root_id not in emitted:
                         emitted.add(doc.root_id)
                         yield doc
+            # A shared task found through a healthy project still has a
+            # definitive reader check. Silence protects only missing roots.
+            if self._unverified is not None:
+                if "transient_failure" in self._unread_parts.values():
+                    self._unverified.update(self._known.keys() - emitted)
+                else:
+                    # An explicit denial on the second pass supersedes a 500.
+                    self._unverified.clear()
 
     def _tasks(self, api, project: str, *, personal: bool = False) -> Iterator[Document]:
         path = f"/api/1.0/projects/{project}/tasks"
@@ -179,9 +210,9 @@ class Asana(DelegatedSnapshot[Settings, Scope]):
             status = getattr(error, "status", None)
             if not workspace or status not in (403, 404, 500):
                 raise
-            # A lost continuation cannot confirm deletions. Only an explicit
-            # refusal on the primary account can establish a revocation.
-            if not personal and (seen or (self._checking_access and status != 403)):
+            # A lost continuation cannot confirm deletions. A personal
+            # outage cannot prove that the reader lost access.
+            if (not personal and seen) or (personal and status == 500):
                 raise
             if status == 500:
                 self._unread_parts.setdefault(project, "transient_failure")
