@@ -51,12 +51,14 @@ exclude = ["random", "social-*"]
 
 Each list takes up to 64 channel IDs, case-sensitive names or patterns.
 Use `*` for any number of characters and `?` for one. Exclusions win.
-The next run picks up a new matching channel. An empty selection or an
-entry matching no eligible channel fails the run. An indexed channel ID
-still matches if the channel disappears from the list. You can put that ID
-in `exclude` to remove its documents even if the bot has lost access.
-Remove the ID from both lists once the channel is gone from the index
-and the server's channel list.
+The next run picks up a new matching channel. The run fails if any `include`
+entry matches no eligible channel or if the final selection is empty.
+Unmatched `exclude` entries are ignored.
+
+An indexed channel ID still matches if the channel disappears from the
+server's channel list. To remove its documents after the bot loses access,
+remove the ID from `include` and add it to `exclude`. You can leave it in
+`exclude` after the documents are gone.
 Use `channel_id` alone for the original single-channel behavior.
 
 - With `fixed`, names and patterns select channels where `@everyone` has

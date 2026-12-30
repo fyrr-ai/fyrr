@@ -237,7 +237,7 @@ def _probe_missing(client, key, *, _retry):
         return _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE)
 
 
-def _select(patterns, channels, missing, *, public_only):
+def _select(patterns, channels, missing, *, public_only, required=True):
     selected = set()
     for pattern in patterns:
         matches = {
@@ -250,7 +250,7 @@ def _select(patterns, channels, missing, *, public_only):
             matches.add(pattern)
         elif pattern == "*":
             matches.update(missing)
-        if not matches:
+        if required and not matches:
             raise ValueError("discord_scope_mismatch")
         selected.update(matches)
     return selected
@@ -539,7 +539,9 @@ class Discord(SyncedSnapshot[Settings, Scope]):
         wanted = _select(
             include, channels, missing, public_only=self.context.permissions == "fixed"
         )
-        excluded = _select(scope.exclude or (), channels, missing, public_only=False)
+        excluded = _select(
+            scope.exclude or (), channels, missing, public_only=False, required=False
+        )
         selected = wanted - excluded
         if not selected:
             raise ValueError("discord_scope_mismatch")

@@ -459,7 +459,7 @@ def test_discovery(guild, calls, monkeypatch):
     rows = sync("content", include=["ops*", "501"], exclude=["507"]).documents[0]["body"]["changes"]
     assert {row["metadata"]["project"] for row in rows} == {"500", "501"}
     with pytest.raises(ValueError, match="discord_scope_mismatch"):
-        sync("content", include=["ops-secret"])
+        sync("content", include=["ops", "ops-secret"])
     with monkeypatch.context() as patch:
         patch.setattr(_snapshot, "MAX_ENTRIES", 1)
         with pytest.raises(ValueError, match=r"^document_limit$"):
@@ -566,8 +566,42 @@ def test_missing_channel(guild, calls, case):
     assert (change["op"], change["root_id"]) == ("delete", "discord:123:501:window:103")
     assert calls.count(GUILD + "/channels") == 2
     assert calls.count(probe) == (0 if case == "excluded" else 2)
+    remaining = known.keys() - {change["root_id"]}
+    if case == "excluded":
+        del known[change["root_id"]]
     (listing,) = sync("reconcile", known=known, **selection)
-    assert listing.complete and set(listing.root_ids) == known.keys() - {change["root_id"]}
+    assert listing.complete and set(listing.root_ids) == remaining
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+def test_exclude_missing_channel(guild, indexed):
+    sync, responses, _ = guild
+    selection = dict(include=["ops*"], user_ids=["1"], exclude=[] if indexed else ["501"])
+    channels = responses[GUILD + "/channels"]
+    if not indexed:
+        channels.pop(1)
+        responses["/api/v10/channels/501"] = 404, {"code": 10003}
+    rows = sync("content", **selection).documents[0]["body"]["changes"]
+    known = {row["root_id"]: row["source_revision"] for row in rows}
+    root = "discord:123:500:window:103"
+    (before,) = sync("permissions", known=known, **selection)
+    assert any(doc.root_id == root and doc.readers for doc in before.documents)
+    channels[0]["permission_overwrites"].append(overwrite("1", deny=VIEW, kind=1))
+    if indexed:
+        channels.pop(1)
+        responses["/api/v10/channels/501"] = 403, {}
+        selection["exclude"] = ["501"]
+        (batch,) = sync("content", known=known, **selection)
+        (change,) = batch.changes.to_pylist()
+        assert (change["op"], change["root_id"]) == ("delete", "discord:123:501:window:103")
+        del known[change["root_id"]]
+    (permissions,) = sync("permissions", known=known, **selection)
+    (grant,) = permissions.documents
+    assert grant.root_id == root and not grant.readers
+    (members,) = sync("members", known=known, **selection)
+    assert not members.users
+    (listing,) = sync("reconcile", known=known, **selection)
+    assert listing.complete and set(listing.root_ids) == set(known)
 
 
 @pytest.mark.parametrize(
