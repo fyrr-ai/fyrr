@@ -1,4 +1,4 @@
-"""One Confluence Data Center page in a private space shared with a reader."""
+"""Two private Confluence Data Center spaces, one shared with a reader."""
 
 import re
 import secrets
@@ -94,28 +94,36 @@ def fixture(work: Path, marker: str):
         poll(lambda: api("GET", "/status")["state"] == "RUNNING")
         index_token, index = account("index")
         alice_token, alice = account("alice")
-        api("POST", "/rest/api/space/_private", {"key": "HB", "name": "Handbook"})
-        page = api(
-            "POST",
-            "/rest/api/content",
-            {
-                "type": "page",
-                "title": "Sample page",
-                "space": {"key": "HB"},
-                "body": {"storage": {"value": f"<p>{marker}</p>", "representation": "storage"}},
-            },
-        )["id"]
-        path = f"/rest/api/content/{page}?expand=version,body.view"
 
-        def permission(user, change):
+        def private_page(key, name):
+            api("POST", "/rest/api/space/_private", {"key": key, "name": name})
+            page = api(
+                "POST",
+                "/rest/api/content",
+                {
+                    "type": "page",
+                    "title": "Sample page",
+                    "space": {"key": key},
+                    "body": {"storage": {"value": f"<p>{marker}</p>", "representation": "storage"}},
+                },
+            )["id"]
+            return f"/rest/api/content/{page}?expand=version,body.view"
+
+        def permission(key, user, change):
             grant = [{"targetType": "space", "operationKey": "read"}]
-            api("PUT", f"/rest/api/space/HB/permissions/user/{user}/{change}", grant)
+            api("PUT", f"/rest/api/space/{key}/permissions/user/{user}/{change}", grant)
+
+        path = private_page("HB", "Handbook")
+        other = private_page("OPS", "Operations")
+        permission("OPS", index, "grant")
+        api("GET", other, token=index_token)
+        api("GET", other, token=alice_token, status=404)
 
         def revision(token):
             content = api("GET", path, token=token)
             return content["version"]["number"], content["body"]["view"]["value"]
 
-        permission(index, "grant")
+        permission("HB", index, "grant")
         original = revision(index_token)
         if marker not in original[1]:
             raise AssertionError("Indexed page lacks the marker")
@@ -130,11 +138,11 @@ def fixture(work: Path, marker: str):
                 raise AssertionError("Reader sees another page revision")
 
         def revoke():
-            permission(alice, "revoke")
+            permission("HB", alice, "revoke")
             check_access(False)
 
         def restore():
-            permission(alice, "grant")
+            permission("HB", alice, "grant")
             check_access(True)
 
         check_access(False)
@@ -145,4 +153,4 @@ def fixture(work: Path, marker: str):
             "profiles": [{"user_id": "alice", "api_token": {"env": "FYRR_CONFLUENCE_DC_ALICE"}}],
         }
         env = {"FYRR_CONFLUENCE_DC_TOKEN": index_token, "FYRR_CONFLUENCE_DC_ALICE": alice_token}
-        yield settings, {"space_key": "HB"}, env, "usr:profile:live:alice", revoke, restore
+        yield settings, {"space_keys": ["*"]}, env, "usr:profile:live:alice", revoke, restore
