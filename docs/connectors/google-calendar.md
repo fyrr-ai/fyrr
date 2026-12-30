@@ -185,7 +185,7 @@ for someone who left the group.
 2. Retry permissions on the original source and commit. For the example above,
    run `fyrr writer sync calendars --kind permissions && fyrr writer commit`.
    Sync and commit each new source too.
-3. Check the time of the last permissions read in `fyrr writer status --sources`.
+3. In `fyrr writer status`, check the time in your source's `permissions` row.
    Once the reader has [seen the commit](../security.md#revocation), check that
    a test account removed from the group can no longer find its events.
 
