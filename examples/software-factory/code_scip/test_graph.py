@@ -7,7 +7,7 @@ import pytest
 
 from .graph import Stamp, View, load
 from .syntax import GRAMMARS, parse
-from .wire import LIMIT, _positions, decode
+from .wire import LIMIT, Occurrence, _positions, decode
 
 FIX = Path(__file__).parent / "fixtures"
 APP, BRIDGE, SERVICE = ("app", "main"), ("bridge", "release"), ("service", "main")
@@ -145,6 +145,82 @@ WEB, API = ("client", "main"), ("api", "release")
 SCHEMA = (MATRIX / "openapi.json").read_bytes()
 SHA = "21144481a361ce9f4ad649fa9262dabac12ae8c771ae44acba4c19a6a2be970e"
 CONTRACT = ((WEB, A), (API, A), "openapi.json", "/orders/retry", "post", SHA, SCHEMA)
+CPP = ("orders", "main")
+SYNTAX = ("syntax", "main")
+# Source fragments with hand-labelled callee tokens. Preserve original byte offsets.
+PROBES = {
+    "retry.go": (
+        2,
+        'package demo\nimport rpc "orders"\nfunc (s Service) run() {\n'
+        "rpc.«Retry»[int](1); «retry»[int](); s.«retry»(); f := retry; «f»(); }",
+    ),
+    "Retry.java": (
+        3,
+        "interface Service { void retry(int x); }\n"
+        "class Retry extends Base { void run(Service svc) {\n"
+        "svc.«retry»(1); super.«retry»(2); Client.<String>«retry»(null); } }",
+    ),
+    "Retry.cs": (
+        2,
+        "class Retry : Base { void Run(Service svc) {\n"
+        "svc?.«retry»(1); base.«retry»(2); Client.«retry»<int>(3); «retry»<int>(4); } }",
+    ),
+    "retry.c": (
+        None,
+        "void run(struct service *svc, void (*f)(void)) {\n«retry»(); svc->«retry»(); «f»(); }",
+    ),
+    "retry.cpp": (
+        None,
+        "void run(Service &svc) {\n"
+        "api::v1::«retry»<int>(1); svc.«retry»<int>(2); «retry»(«next»()); }",
+    ),
+    "retry.php": (
+        4,
+        "<?php\nfunction run($svc, $f) {\n"
+        "api\\«retry»(); Client::«retry»(); $svc->«retry»(); $svc?->«retry»(); «$f»(); }",
+    ),
+}
+
+
+def probes():
+    for path, (tagged, text) in PROBES.items():
+        prefix, calls = text.rsplit("\n", 1)
+        data = (prefix + "\n/* Příliš 🧪 retry() */ ").replace("\n", "\r\n").encode()
+        spans = []
+        first, *parts = calls.split("«")
+        data += first.encode()
+        for part in parts:
+            name, rest = part.split("»")
+            spans.append((len(data), len(data) + len(name.encode())))
+            data += (name + rest).encode()
+        yield path, data, tagged, spans
+
+
+def clang_index(hashes):
+    # Only the pinned c-index-test excerpt for this translation unit.
+    path = "orders.cpp"
+    source = (MATRIX / path).read_bytes()
+    raw = (MATRIX / "orders.clang").read_bytes()
+    assert digest(source) == hashes[path] and digest(raw) == hashes["orders.clang"]
+    index = load(A, {path: source}, parse)
+    lines = source.splitlines(keepends=True)
+    occurrences = []
+    for row in raw.decode().splitlines():
+        kind, name, usr, _, _, loc, *_ = row.split(" | ")
+        line, column = map(int, loc.removeprefix("loc: ").split(":"))
+        start = sum(map(len, lines[: line - 1])) + column - 1
+        token = name.removeprefix("name: ").encode()
+        span = start, start + len(token)
+        assert source[slice(*span)] == token
+        definition = kind.startswith("[indexDeclaration]")
+        enclosing = None
+        if definition:
+            (enclosing,) = [s for s in index.syntax[path].definitions if s[0] <= start < s[1]]
+        direct = kind.endswith(("function", "c++-static-method"))
+        occurrences.append(
+            Occurrence(span, usr.removeprefix("USR: "), definition, enclosing, direct)
+        )
+    return replace(index, producer=("clang", "21.1.8"), documents={path: ("cpp", occurrences)})
 
 
 def matrix():
@@ -157,6 +233,10 @@ def matrix():
         sources = {p: (MATRIX / p).read_bytes() for p in hashes if p.endswith(suffixes)}
         build = A, hashes, hashes[artifact], (MATRIX / artifact).read_bytes()
         indexes[project] = load(A, sources, parse, artifact=build)
+    indexes[CPP] = clang_index(hashes)
+    sources = {path: data for path, data, _, _ in probes()}
+    sources["calls.rs"] = (MATRIX / "calls.rs").read_bytes()
+    indexes[SYNTAX] = load(A, sources, parse, pins=dict.fromkeys(indexes, A))
     return indexes
 
 
@@ -167,13 +247,25 @@ def test_syntax():
     sources.update({f.path: f.data for f in symbols()})
     sources["alias.py"] = b"def retry(): pass\ntype retry = int\nretry()\n"
     sources["generic.py"] = b"def retry(): pass\ntype retry[T] = list[T]\nretry()\n"
+    sources.update({path: data for path, data, _, _ in probes()})
     index = load(A, sources, parse)
     graph = view(index)
-    supported = {"rust", "python", "typescript", "javascript", "jsx", "tsx"}
+    tagged_languages = {"rust", "python", "go", "java", "csharp", "c", "cpp", "php"}
+    supported = tagged_languages | {"typescript", "javascript", "jsx", "tsx"}
+    for path, data, tagged, spans in probes():
+        assert not parse(path, data).has_error
+        assert sorted(index.syntax[path].calls) == spans
+        assert graph.coverage[APP, path].syntax_coverage == (tagged, len(spans))
     for file in symbols():
         coverage = graph.coverage[APP, file.path]
-        assert (coverage.syntax_coverage is not None) == (file.facts[0]["language"] in supported)
+        fact = file.facts[-1]
+        assert (coverage.syntax_coverage is not None) == (fact["language"] in supported)
         assert coverage.semantic_coverage is None
+        if fact["language"] in supported:
+            tree = index.syntax[file.path]
+            assert tree.definitions == {fact["ranges"][0]: fact["kind"]}
+            if fact["language"] in tagged_languages:
+                assert tree.tagged_definitions == set(tree.definitions)
     for path, tagged, names in [
         ("calls.rs", 2, ["retry", "retry", "retry", "f"]),
         ("service.py", 3, ["retry", "run", "f"]),
@@ -202,9 +294,21 @@ def test_matrix():
 
     graph = query()
     assert all(e.target is None or e.use[0] == e.target[0] for e in graph.edges)
+    run = site(graph, "c:@F@run#&$@S@Service#")
+    integer = site(graph, "c:@S@Client@F@retry#I#S")
+    double = site(graph, "c:@S@Client@F@retry#d#S")
+    assert [e.target for e in graph.walk(run)] == [integer, double]
+    assert [e.kind for e in graph.walk(double, incoming=True, references=True)] == [
+        "confirmed_call",
+        "reference",
+    ]
+    assert graph.coverage[CPP, "orders.cpp"].semantic_coverage == (2, 5)
+    assert not graph.walk(site(graph, "c:@S@Child@F@retry#I#"), incoming=True, references=True)
     binding = site(graph, "`generated.ts`/retry().")
     handler = site(graph, "service/retry().")
-    assert graph.walk(site(graph, "`app.ts`/start()."))[0].target == binding
+    (alias,) = graph.walk(site(graph, "`app.ts`/start()."))
+    assert alias.target == binding
+    assert (MATRIX / "app.ts").read_bytes()[slice(*alias.use[2])] == b"rerun"
     assert graph.walk(site(graph, "service/Service#run()."))[0].target == handler
     assert graph.coverage[WEB, "app.ts"].semantic_coverage == (2, 5)
     assert graph.coverage[API, "service.py"].semantic_coverage == (1, 3)
@@ -212,7 +316,12 @@ def test_matrix():
         site(graph, "`api.x`/direct()."),
         site(graph, " api/local()."),
     ]
-    assert any(e.use[1] == "public.ts" and e.target == binding for e in graph.edges)
+    public = (MATRIX / "public.ts").read_bytes()
+    assert [
+        public[slice(*e.use[2])]
+        for e in graph.edges
+        if e.use[1] == "public.ts" and e.target == binding and e.kind == "reference"
+    ] == [b"retry", b"send"]
     for path in ("worker.js", "form.tsx", "panel.jsx"):
         assert graph.coverage[WEB, path].syntax_coverage == (None, 2)
         assert graph.coverage[WEB, path].semantic_coverage == (1, 2)
@@ -227,6 +336,7 @@ def test_matrix():
         graph, "`app.ts`/Base#"
     )
     for project, path, names in [
+        (CPP, "orders.cpp", [b"retry", b"retry", b"saved"]),
         (WEB, "app.ts", [b"retry", b"retry", b"f"]),
         (API, "service.py", [b"run", b"f"]),
         (WEB, "rebound.js", [b"retry"]),
@@ -252,6 +362,7 @@ def test_matrix():
     assert not linked.walk(binding)
     (edge,) = [e for e in linked.walk(binding, references=True) if e.kind == "service_contract"]
     assert edge.target == handler
+    assert linked.edges == [*graph.edges, edge]
     assert vars(query(CONTRACT, (WEB, "openapi.json"))) == vars(graph)
     schema = json.loads(SCHEMA)
     schema["paths"][route][method]["x-scip-handler"] = None

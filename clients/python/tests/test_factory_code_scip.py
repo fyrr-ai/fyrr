@@ -45,6 +45,7 @@ def test_scip(deployment: Deployment, monkeypatch: pytest.MonkeyPatch) -> None:
         for p in folder.rglob("*")
         if p.suffix in scip.GRAMMARS
     }
+    files.update({path: data for path, data, _, _ in scip.probes()})
     files["openapi.json"] = scip.SCHEMA
     private = {"bridge.rs", *(path for path in files if path.endswith(".py"))}
     with (
@@ -67,9 +68,8 @@ def test_scip(deployment: Deployment, monkeypatch: pytest.MonkeyPatch) -> None:
         ]
         writer.write(namespace, {"settings": {"write_api": {"open": False}}, "upserts": rows})
         indexes = scip.matrix() | scip.chain()
-        indexes["syntax", "main"] = scip.load(scip.A, {"calls.rs": files["calls.rs"]}, scip.parse)
 
-        def query(user: Client) -> Any:
+        def query(user: Client, denied: set[str]) -> Any:
             lookups: list[FetchDocument] = [
                 {"source_id": "_api", "root_id": path} for path in files
             ]
@@ -87,6 +87,7 @@ def test_scip(deployment: Deployment, monkeypatch: pytest.MonkeyPatch) -> None:
                 for page in pages
                 for doc in page["documents"]
             }
+            assert visible == {path: data for path, data in files.items() if path not in denied}
             return scip.View(
                 indexes,
                 dict.fromkeys(indexes, scip.A),
@@ -94,25 +95,64 @@ def test_scip(deployment: Deployment, monkeypatch: pytest.MonkeyPatch) -> None:
                 contract=scip.CONTRACT,
             )
 
-        graph = query(ann)
+        graph = query(ann, set())
         start = scip.site(graph, " start().")
         end = scip.site(graph, " retry().")
         assert [e.target for e in graph.walk(start, depth=2)] == [
             scip.site(graph, " forward()."),
             end,
         ]
-        assert graph.coverage[("syntax", "main"), "calls.rs"].syntax_coverage == (2, 4)
+        assert graph.coverage[scip.SYNTAX, "calls.rs"].syntax_coverage == (2, 4)
         assert graph.coverage[scip.WEB, "app.ts"].semantic_coverage == (2, 5)
         assert graph.coverage[scip.API, "service.py"].semantic_coverage == (1, 3)
         assert graph.coverage[scip.API, "api/m.py"].semantic_coverage == (2, 3)
-        assert any(e.kind == "service_contract" for e in graph.edges)
+        for path, _, _, spans in scip.probes():
+            uses = [e for e in graph.edges if e.use[:2] == (scip.SYNTAX, path)]
+            assert [e.use[2] for e in uses] == spans
+            assert all(e.target is None and e.kind == "possible_invocation" for e in uses)
+        run = scip.site(graph, "c:@F@run#&$@S@Service#")
+        assert [graph.definitions[e.target].symbol for e in graph.walk(run)] == [
+            "c:@S@Client@F@retry#I#S",
+            "c:@S@Client@F@retry#d#S",
+        ]
+        binding = scip.site(graph, "`generated.ts`/retry().")
+        handler = scip.site(graph, "service/retry().")
+        (contract,) = [e for e in graph.edges if e.kind == "service_contract"]
+        assert (contract.caller, contract.target) == (binding, handler)
+        assert contract in graph.walk(handler, incoming=True, references=True)
+
+        # Remove each grant separately, keeping the other two available.
         writer.write(namespace, {"patches": [{"id": "openapi.json", "readers": []}]})
-        assert query(ann).edges == [e for e in graph.edges if e.kind != "service_contract"]
-        hidden = query(bob)
+        no_schema = query(ann, {"openapi.json"})
+        baseline = scip.View(indexes, dict.fromkeys(indexes, scip.A), lambda p, path: True)
+        assert vars(no_schema) == vars(baseline)
+        writer.write(
+            namespace,
+            {
+                "patches": [
+                    {"id": "openapi.json", "readers": ["usr:ann", "usr:bob"]},
+                    {"id": "generated.ts", "readers": []},
+                ]
+            },
+        )
+        no_client = query(ann, {"generated.ts"})
+        assert "generated.ts" not in repr(vars(no_client))
+        assert not any(e.kind == "service_contract" for e in no_client.edges)
+        writer.write(
+            namespace,
+            {
+                "patches": [
+                    {"id": "generated.ts", "readers": ["usr:ann", "usr:bob"]},
+                ]
+            },
+        )
+        assert vars(query(ann, set())) == vars(graph)
+        hidden = query(bob, private)
+        assert not any(e.kind == "service_contract" for e in hidden.edges)
         assert not hidden.walk(start, depth=2, references=True)
         assert not hidden.walk(end, depth=2, incoming=True, references=True)
         assert all(
             word not in repr(vars(hidden)) for word in ("bridge", "service.py", "scip-python")
         )
         writer.write(namespace, {"patches": [{"id": path, "readers": []} for path in private]})
-        assert vars(query(ann)) == vars(hidden)
+        assert vars(query(ann, private)) == vars(hidden)

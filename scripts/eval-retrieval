@@ -522,6 +522,13 @@ def main():
     factory = ROOT / "examples/software-factory"
     subprocess.run([sys.executable, factory / "eval/test_replay.py"], env=env, check=True)
     subprocess.run([sys.executable, "-m", "code_impact.replay"], cwd=factory, env=env, check=True)
+    subprocess.run(
+        ["uv", "run", "--locked", "--all-extras", "pytest", "-q", factory / "code_scip"],
+        cwd=ROOT / "connectors",
+        env=env,
+        stdout=sys.stderr,
+        check=True,
+    )
     client = ["uv", "run", "--locked", "--project", str(ROOT / "clients/python"), "python"]
     # The client fixtures invoke fyrr by name, including when --binary has a custom name.
     with tempfile.TemporaryDirectory(dir=ROOT / "target") as directory:
@@ -530,6 +537,13 @@ def main():
             commands = Path(directory)
             (commands / "fyrr").symlink_to(full)
         env["PATH"] = str(commands) + os.pathsep + os.environ["PATH"]
+        subprocess.run(
+            [*client, "-m", "pytest", "-q", "-s", "tests/test_factory_code_scip.py"],
+            cwd=ROOT / "clients/python",
+            env=env,
+            stdout=sys.stderr,
+            check=True,
+        )
         subprocess.run(
             [*client, "-m", "code_memory.replay"],
             cwd=factory,
