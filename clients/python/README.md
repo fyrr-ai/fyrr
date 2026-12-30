@@ -428,8 +428,9 @@ an earlier attempt may have been applied.
   applied.
 - **`delete_namespace`** waits at least 150 seconds for its answer, also with a shorter
   `timeout`.
-- **Proxies.** Without a `transport` of your own, the client uses `HTTP_PROXY`,
-  `HTTPS_PROXY` and `NO_PROXY`.
+- **Proxies.** By default, the client connects directly to `http://` URLs with a loopback
+  IP address. Other URLs, including `https://`, use the environment proxy settings
+  (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`). A custom `transport` handles all requests.
 
 ## Work on the client
 
