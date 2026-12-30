@@ -2,16 +2,17 @@
 
 > **In short**
 >
-> - **Reads** the opening post and the replies of the public topics you select on one
->   Discourse forum.
-> - **Leaves out** hidden and deleted posts, whispers, moderation notes and attachments.
+> - **Reads** posts and replies in selected topics, selected categories or a whole
+>   public Discourse forum.
+> - **Leaves out** private messages, hidden and deleted posts, whispers, moderation
+>   notes and attachments.
 > - **Needs** no credential: it reads as an anonymous visitor.
 > - **Rights with `sync`** come from [public pages](#synchronized-access).
 
 ## Setup
 
-1. Choose topics that you can open while signed out.
-2. Copy the topic ID from the URL. In
+1. Choose topics or [categories](#categories) that you can open while signed out.
+2. For individual topics, copy the topic ID from the URL. In
    `https://meta.discourse.org/t/fetch-all-posts-from-a-topic-using-the-api/260886/5` it is
    `260886`; the `5` is a post in the topic.
 3. Add the source, then [try it and publish it](README.md#add-a-source).
@@ -31,7 +32,41 @@ topic_ids = [260886]
 ```
 
 - **`api_endpoint`** is the HTTPS address of the forum, without a trailing slash.
-- **`topic_ids`** holds 1 to 256 topics.
+- **`topic_ids`** holds 1 to 256 topics. Set exactly one of `topic_ids` and `categories`.
+
+## Categories
+
+To pick up new topics on every run, replace the scope above with one of these
+choices (needs v0.3.0).
+
+```toml
+[sources.scope]
+categories = ["*"]  # all public categories
+```
+
+```toml
+[sources.scope]
+categories = ["support", "docs/internal"]
+```
+
+Use up to 256 unique paths. Copy the slugs between `/c/` and the category number
+in the URL. For example, `/c/docs/internal/42` gives `docs/internal`. Copy each
+segment exactly as it appears in the URL. Discourse can percent-encode non-ASCII
+text (`%E6%B5%8B`) or use `<id>-category` for an empty slug (`5-category`).
+
+A named category includes its subcategories. The wildcard includes public posts
+in Uncategorized even when it is absent from the category list. It skips any category marked
+`read_restricted`. To include one, name its full path. Naming only its parent
+does not include it. The category must still be visible while signed out.
+If any path is unknown or a category lacks a valid
+`read_restricted` flag, the scan fails.
+
+Each walk reads the category tree and pages through all posts the forum lists,
+even for a single category. At 50 posts per page, 18,000 posts take about 360
+requests plus the category list and a final empty page. A post that leaves the
+selection, for example when its topic moves to a restricted category, is removed
+only after two complete walks miss it. A failed, truncated or unexpectedly empty
+listing deletes nothing.
 
 ## Documents
 
@@ -52,8 +87,8 @@ fit in `writer.commit.group_max_bytes` after encoding and allowing space for eac
 and its vectors. A truncated or contradictory list also stops the scan, even for a
 hidden topic.
 
-When a whole topic is unavailable, fyrr can still publish posts from other topics.
-It cannot tell which old posts belong to the unavailable topic from their IDs alone,
+With `topic_ids`, fyrr can still publish posts from other topics when a whole topic
+is unavailable. It cannot tell which posts belong to that topic from their IDs alone,
 so it waits to delete posts until it can list every topic. Remove private or deleted
 topics from `topic_ids` to let deletions resume.
 

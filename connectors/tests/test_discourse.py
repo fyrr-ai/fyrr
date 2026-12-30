@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fake_http import JsonHandler, Serving
+from jsonschema import Draft202012Validator
 from snapshot_cases import SMALL_GROUP, oversized
 
 from fyrr_connectors import ConfigError, runtime, testkit
@@ -66,13 +67,15 @@ def forum():
 
     with Serving(Handler) as server:
 
-        def run(kind, *responses, ids=(7,)):
+        def run(kind, *responses, ids=(7,), categories=None):
             replies[:] = responses
             return testkit.run_sync(
                 "discourse",
                 kind,
                 settings={"api_endpoint": server.endpoint},
-                scope={"topic_ids": list(ids)},
+                scope={"topic_ids": list(ids)}
+                if categories is None
+                else {"categories": categories},
                 limits=SMALL_GROUP,
                 readers=["grp:research"],
             )
@@ -209,27 +212,42 @@ def test_configuration():
         with pytest.raises(ConfigError, match="topic_ids"):
             Scope.parse({"topic_ids": ids})
 
+    schema = Draft202012Validator(Scope.json_schema())
+    assert schema.is_valid({"topic_ids": [7]}) and schema.is_valid({"categories": ["*"]})
+    for scope in ({}, {"topic_ids": [7], "categories": ["*"]}):
+        assert not schema.is_valid(scope)
+        with pytest.raises(ConfigError, match="exactly one"):
+            Scope.parse(scope)
+    for paths in ([], [""], ["a", "a"], ["*", "a"], ["docs/*"], ["/a"], ["a//b"], ["a "], [1]):
+        with pytest.raises(ConfigError, match="categories"):
+            Scope.parse({"categories": paths})
+
+
+def _source(forum, pages, known, scope):
+    _, _, origin, replies = forum
+    replies[:] = pages
+    chunks = iter([list(known.items())])
+    return runtime.open_connector(
+        {
+            "source_id": "forum",
+            "provider": "discourse",
+            "permissions": "sync",
+            "settings": {"api_endpoint": origin},
+            "scope": scope,
+            "limits": asdict(testkit.DEFAULT_LIMITS),
+        },
+        revision_view=(
+            lambda roots: {key: known[key] for key in roots},
+            lambda: next(chunks, []),
+        ),
+    )
+
 
 def test_public_revisions(forum):
-    _, calls, origin, replies = forum
+    _, calls, _, replies = forum
 
     def source(pages, known, ids=(7,)):
-        replies[:] = pages
-        chunks = iter([list(known.items())])
-        return runtime.open_connector(
-            {
-                "source_id": "forum",
-                "provider": "discourse",
-                "permissions": "sync",
-                "settings": {"api_endpoint": origin},
-                "scope": {"topic_ids": list(ids)},
-                "limits": asdict(testkit.DEFAULT_LIMITS),
-            },
-            revision_view=(
-                lambda roots: {key: known[key] for key in roots},
-                lambda: next(chunks, []),
-            ),
-        )
+        return _source(forum, pages, known, {"topic_ids": list(ids)})
 
     first = topic([11, 12])
     views = {
@@ -284,3 +302,173 @@ def test_public_revisions(forum):
     assert held["sections"][0]["text"] == "\0"
     [change] = next(source([topic(), topic()], known).content(None)).changes.to_pylist()
     assert (change["op"], change["root_id"]) == ("delete", reply)
+
+
+def category(identity, slug, **extra):
+    return {"id": identity, "slug": slug, "read_restricted": False, **extra}
+
+
+def catalog(*rows):
+    return {"category_list": {"categories": rows}}
+
+
+def latest(identity, category_id=1, **extra):
+    return post(identity, category_id=category_id, topic_title="Úvod", truncated=True) | extra
+
+
+def page(*posts):
+    return {"latest_posts": posts}
+
+
+ALL = {"categories": ["*"]}
+FORUM = [catalog(category(1, "support"), category(2, "staff", read_restricted=True)), catalog()]
+
+
+def test_forum_posts(forum):
+    _, calls, _, replies = forum
+
+    def changes(pages, known, scope=ALL):
+        scan = _source(forum, pages, known, scope)
+        return [row for part in scan.content(None) for row in part.changes.to_pylist()]
+
+    [opening] = changes([topic()], {}, {"topic_ids": [7]})
+    assert calls.pop() == ("/t/7.json", {}, False)
+    first = page(
+        latest(61, 2),
+        latest(60, archetype="private_message"),
+        latest(59, topic_archetype="private_message"),
+        *(latest(i, hidden=True) for i in range(58, 11, -1)),
+    )
+    original = [*FORUM, first, page(latest(11)), page()]
+    assert changes(original, {}) == [opening]
+    assert calls == [
+        ("/categories.json", {"include_subcategories": ["true"]}, False),
+        ("/categories.json", {"include_subcategories": ["true"], "page": ["2"]}, False),
+        ("/posts.json", {}, False),
+        ("/posts.json", {"before": ["12"]}, False),
+        ("/posts.json", {"before": ["11"]}, False),
+    ]
+
+    known = {opening["root_id"]: opening["source_revision"]}
+    new = latest(72, topic_id=9, topic_title="新しい")
+    added = [*FORUM, page(new, latest(11)), page()]
+    [change] = changes(added, known)
+    assert change["root_id"] == "discourse:post:72" and change["title"] == "新しい"
+    known[change["root_id"]] = change["source_revision"]
+
+    moved = [*FORUM, page(new, latest(11, 2)), page()]
+    assert not changes(moved + added, known)
+    [deleted] = changes(moved * 2, known)
+    assert (deleted["op"], deleted["root_id"]) == ("delete", opening["root_id"])
+    assert not replies
+    listing = next(_source(forum, moved * 2, known, ALL).listing(None))
+    assert listing.complete and list(listing.root_ids) == [change["root_id"]]
+
+
+def test_category_paths(forum):
+    run, calls, _, _ = forum
+    tree = catalog(
+        category(1, "support", subcategory_ids=[2, 3], subcategory_list=[category(2, "help")]),
+        *(category(i, f"category-{i}") for i in range(10, 28)),
+    )
+    more = catalog(
+        category(5, "docs", subcategory_list=[category(6, "internal", read_restricted=True)]),
+    )
+    children = catalog(
+        category(2, "help", parent_category_id=1, subcategory_list=[category(4, "návody")]),
+        category(3, "staff", parent_category_id=1, read_restricted=True),
+    )
+    posts = page(*(latest(i + 10, i) for i in range(6, 0, -1)))
+    pages = [tree, more, catalog(), children, catalog(), posts, page()]
+    for paths, expected in (
+        (["support", "docs/internal"], [6, 4, 2, 1]),
+        (["support/help"], [4, 2]),
+        (["*"], [5, 4, 2, 1]),
+    ):
+        result = run("content", *pages, categories=paths)
+        rows = result.documents[0]["body"]["changes"]
+        assert [row["root_id"] for row in rows] == [f"discourse:post:{i + 10}" for i in expected]
+    assert calls[1][1]["page"] == ["2"]
+    assert calls[2][1]["page"] == ["3"]
+    assert calls[3][1]["parent_category_id"] == ["1"]
+    with pytest.raises(ConfigError, match="unknown category"):
+        run("content", *pages, categories=["support", "docs/typo"])
+
+
+def test_unlisted_uncategorized(forum):
+    _, calls, _, replies = forum
+    site = {"uncategorized_category_id": 8}
+    uncategorized = category(8, "uncategorized")
+    feed = [
+        catalog(category(3, "general")),
+        catalog(),
+        page(latest(13, 8), latest(12, 3), latest(11, 8)),
+    ]
+    pages = [*feed, site | {"categories": [uncategorized]}, page()]
+    for scope, expected in ((ALL, [13, 12, 11]), ({"categories": ["general"]}, [12])):
+        scan = _source(forum, pages, {}, scope)
+        rows = next(scan.content(None)).changes.to_pylist()
+        assert [row["root_id"] for row in rows] == [f"discourse:post:{i}" for i in expected]
+        assert calls[-2] == ("/site.json", {}, False)
+        assert not replies
+        known = {row["root_id"]: row["source_revision"] for row in rows}
+        grants = next(_source(forum, pages * 2, known, scope).permissions(None)).documents
+        assert {grant.root_id for grant in grants if grant.readers} == known.keys()
+
+    for restricted in (False, True):
+        detail = {"category": uncategorized | {"read_restricted": restricted}}
+        scan = _source(forum, [*feed, site, detail, page()], {}, ALL)
+        rows = next(scan.content(None)).changes.to_pylist()
+        assert calls[-2] == ("/c/8/show.json", {}, False)
+        assert len(rows) == (1 if restricted else 3)
+
+
+def test_empty_slug(forum):
+    run, _, _, _ = forum
+    pages = [
+        catalog(category(3, "general"), category(5, "")),
+        catalog(),
+        page(latest(12, 5), latest(11, 3)),
+        page(),
+    ]
+    for path, expected in (("*", [12, 11]), ("general", [11]), ("5-category", [12])):
+        result = run("content", *pages, categories=[path])
+        rows = result.documents[0]["body"]["changes"]
+        assert [row["root_id"] for row in rows] == [f"discourse:post:{i}" for i in expected]
+
+
+def test_uncertain_forum_never_deletes(forum):
+    known = {"discourse:post:11": "old"}
+    missing = [*FORUM, page(latest(12, 2)), page()]
+    for failure in (
+        [catalog()],
+        [catalog({"id": 1, "slug": "support"})],
+        [catalog(category(1, "support", read_restricted=0))],
+        [catalog({"id": 1, "read_restricted": False})],
+        [catalog(category(1, None))],
+        [FORUM[0], FORUM[0]],
+        [catalog(category(1, "support", subcategory_ids=[2])), catalog(), catalog()],
+        [
+            catalog(
+                category(1, "support", subcategory_count=2),
+                category(2, "staff", parent_category_id=1, read_restricted=True),
+            ),
+            catalog(),
+            catalog(category(2, "staff"), category(3, "other")),
+            catalog(),
+        ],
+        [*FORUM, page()],
+        [*FORUM, page(latest(12, 2)), 403],
+        [*FORUM, page(latest(12, 2)), {**page(), "partial": True}],
+        [*FORUM, page(latest(12, 2)), page(latest(12, 2)), page()],
+        [*FORUM, page(latest(12, 2), latest(13, 2))],
+        [*FORUM, page(latest(12, 99)), {"uncategorized_category_id": 8}],
+        [*FORUM, page(latest(12, 8)), {"uncategorized_category_id": 8, "categories": [{"id": 8}]}],
+    ):
+        code = "http_failure" if failure[-1] == 403 else "invalid_page"
+        scan = _source(forum, missing + failure, known, ALL)
+        with pytest.raises(ValueError, match=code):
+            for part in scan.content(None):
+                assert all(row["op"] != "delete" for row in part.changes.to_pylist())
+        with pytest.raises(ValueError, match=code):
+            next(_source(forum, missing + failure, known, ALL).listing(None))
