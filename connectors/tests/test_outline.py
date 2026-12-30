@@ -242,6 +242,29 @@ def test_workspace_pagination(outline):
     assert sum(batch.num_rows for batch in result.record_batches) == 101
 
 
+def test_older_draft_published_during_walk(outline):
+    run, calls, _ = outline
+    docs = [{**DOCUMENT, "id": f"55555555-5555-4555-8555-{i:012d}"} for i in range(111)]
+    collections = page([PUBLIC], limit=100)
+    first = page(docs[:100], total=111, limit=100)
+    # Publishing the oldest draft pushes the last row of page one onto page two.
+    shifted = page(docs[99:], 100, 112, 100)
+    result = run(
+        "content",
+        collections,
+        first,
+        shifted,
+        page([DOCUMENT, *docs[:99]], total=112, limit=100),
+        shifted,
+        scope=ALL,
+    )
+    assert [body["offset"] for _, _, body in calls] == [0, 0, 100, 0, 100]
+    roots = [root for batch in result.record_batches for root in batch["root_id"].to_pylist()]
+    assert sorted(roots) == sorted("outline:document:" + row["id"] for row in [DOCUMENT, *docs])
+    with pytest.raises(ValueError, match="outline_document_invalid"):
+        run("content", collections, first, page(docs[99:110], 100, 111, 100), scope=ALL)
+
+
 def test_unsafe_workspace_listing(outline):
     run, calls, _ = outline
     for field in ("ownerId", "permission"):

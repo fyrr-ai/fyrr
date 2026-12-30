@@ -116,7 +116,8 @@ through a group:
 With `collections`, each content walk reads up to 100 collections per request, then
 up to 100 published documents per request across the workspace. Excluded documents
 still count toward the page total. With `collection_id`, each request reads up to
-25 documents from that collection.
+25 documents from that collection. A page of 100 large documents can exceed the
+[16-mebibyte response limit](README.md#what-every-connector-does) even when 25 fit.
 
 For 10,000 published pages in one collection, a first content walk with `collections`
 makes 101 requests (one for the collection and 100 for the pages). At a sustained
@@ -124,8 +125,8 @@ makes 101 requests (one for the collection and 100 for the pages). At a sustaine
 `collection_id`, allow four minutes for 400 requests at the same rate. These
 estimates exclude retries, embedding and commit.
 
-If the document count drops during a walk, fyrr restarts the listing to catch documents
-that moved to an earlier page. A deletion needs two complete walks that both miss
+fyrr restarts the listing if the document count drops or publishing an older draft
+causes pages to overlap as the count grows. A deletion needs two complete walks that both miss
 the document. Each permissions or members run also walks twice. With up to 25 users
 per document and all 10,000 documents indexed, that adds 10,000 `documents.users`
 requests per walk, reaching the limit above.

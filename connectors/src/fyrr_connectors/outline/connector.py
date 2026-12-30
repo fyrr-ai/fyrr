@@ -11,11 +11,6 @@ from .._snapshot_http import client
 from .config import UUID, Scope, Settings
 
 _WORKSPACE_LIMIT = 100
-_ID_ERRORS = {
-    "/api/documents.list": "outline_document_invalid",
-    "/api/collections.list": "outline_pagination_invalid",
-    "/api/documents.users": "outline_user_invalid",
-}
 
 
 def _timestamp(value) -> datetime:
@@ -96,12 +91,13 @@ def _rows(client, path: str, *, limit: int = 25, **filters) -> Iterator[dict]:
         result = client.post_read(path, json={**filters, "limit": limit, "offset": offset})
         rows, count = _page(result, offset, limit, documents)
         if total is not None and count != total:
-            # Only documents are sorted by creation time, with new rows at the end.
             if not documents:
                 raise ValueError("outline_pagination_invalid")
-            if count < total:
-                # A deletion can move an unread row before the offset. Start over
-                # without publishing any document twice, under the same request cap.
+            # A deletion can skip a row. Publishing an older draft preserves createdAt,
+            # so growth can also shift the page boundary and repeat an earlier row.
+            if count < total or any(
+                isinstance(row.get("id"), str) and row["id"] in seen for row in rows
+            ):
                 previous.update(seen)
                 seen.clear()
                 offset, total = 0, None
@@ -113,7 +109,11 @@ def _rows(client, path: str, *, limit: int = 25, **filters) -> Iterator[dict]:
                 or not re.fullmatch(UUID, identity)
                 or identity in seen
             ):
-                raise ValueError(_ID_ERRORS[path])
+                if documents:
+                    raise ValueError("outline_document_invalid")
+                if path == "/api/documents.users":
+                    raise ValueError("outline_user_invalid")
+                raise ValueError("outline_pagination_invalid")
             seen.add(identity)
             if identity not in previous:
                 yield row
