@@ -1,4 +1,4 @@
-"""One private Zulip channel with history available to new subscribers."""
+"""Two private Zulip channels with the same search term. Alice can join only the first."""
 
 import json
 import os
@@ -137,22 +137,30 @@ def fixture(work: Path, marker: str):
             response.raise_for_status()
             return response.json()
 
-        stream = api(
-            "POST",
-            "channels/create",
-            name="Private",
-            invite_only="true",
-            history_public_to_subscribers="true",
-            subscribers=json.dumps([int(owner), int(bot)]),
-        )["id"]
-        api("POST", "messages", type="stream", to=stream, topic="Handbook", content=marker)
+        def private_channel(name):
+            stream = api(
+                "POST",
+                "channels/create",
+                name=name,
+                invite_only="true",
+                history_public_to_subscribers="true",
+                subscribers=json.dumps([int(owner), int(bot)]),
+            )["id"]
+            api("POST", "messages", type="stream", to=stream, topic="Handbook", content=marker)
+            return stream
+
+        # Dense search can return unrelated welcome messages after revocation.
+        defaults = [str(c["stream_id"]) for c in api("GET", "streams")["streams"]]
+        stream = private_channel("Private")
+        other = private_channel("Staff")
 
         def check_membership(subscribed):
             ids = api("GET", f"streams/{stream}/members")["subscribers"]
             expected = {int(owner), int(bot)}
             if subscribed:
                 expected.add(int(alice))
-            if set(ids) != expected:
+            staff = api("GET", f"streams/{other}/members")["subscribers"]
+            if set(ids) != expected or set(staff) != {int(owner), int(bot)}:
                 raise RuntimeError("Unexpected Zulip membership")
 
         def revoke():
@@ -181,6 +189,6 @@ def fixture(work: Path, marker: str):
             "bot_email": bot_email,
             "api_key": {"env": "FYRR_ZULIP_API_KEY"},
         }
-        scope = {"stream_id": stream}
+        scope = {"include": ["*"], "exclude": defaults}
         env = {"FYRR_ZULIP_API_KEY": bot_key, "REQUESTS_CA_BUNDLE": str(cert)}
         yield settings, scope, env, f"usr:zulip:{host}:{alice}", revoke, restore
