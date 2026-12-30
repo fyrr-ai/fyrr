@@ -16,6 +16,7 @@ from fake_http import JsonHandler, Serving, WorldAdapter
 
 from fyrr_connectors import _http, _snapshot_http, host, runtime, testkit
 from fyrr_connectors.config import ConfigError
+from fyrr_connectors.validate import MAX_REVISION_BYTES
 from fyrr_connectors.zoom.config import Scope
 
 SCOPE = {"host_id": "host1", "from_date": "2026-03-01", "to_date": "2026-03-10"}
@@ -638,31 +639,54 @@ def test_host_isolation(recordings):
 
 
 @pytest.mark.parametrize("status", [403, 404, 500])
-def test_deselected_host(recordings, status):
+@pytest.mark.parametrize("carl", ["carl@example.org", "hostC"])
+@pytest.mark.parametrize("mode", ["fixed", "sync"])
+def test_deselected_host(recordings, status, carl, mode):
     scan, dates, failures, _ = recordings
     anna, ben = dates
-    carl = "carl@example.org"
-    dates[anna] = dates[ben] = dates[carl] = ["2026-03-01"]
+    dates[anna] = ["2026-03-01", "2026-03-02"]
+    dates[ben] = dates[carl] = ["2026-03-01"]
     scope = {
         "hosts": [anna, ben, carl],
         "from_date": SCOPE["from_date"],
         "to_date": SCOPE["to_date"],
     }
-    for mode in ("fixed", "sync"):
-        options = {"permissions": mode, "readers": ["grp:eng"] if mode == "fixed" else []}
-        failures.clear()
-        [batch] = scan(scope=scope, **options).content(None)
-        known = {r["root_id"]: r["source_revision"] for r in batch.changes.to_pylist()}
-        kept, healthy, removed = known
-        failures["primary", anna, 0] = status
-        [batch] = scan(known, **options).content(None)
-        [gone] = batch.changes.to_pylist()
-        assert (gone["op"], gone["root_id"]) == ("delete", removed)
-        [listing] = scan(known, **options).listing(None)
-        assert listing.complete and set(listing.root_ids) == {kept, healthy}
-        if mode == "sync":
-            [batch] = scan(known).permissions(None)
-            assert {g.root_id: g.readers for g in batch.documents}[removed] == ()
+    options = {"permissions": mode, "readers": ["grp:eng"] if mode == "fixed" else []}
+    [batch] = scan(scope=scope, **options).content(None)
+    known = {r["root_id"]: r["source_revision"] for r in batch.changes.to_pylist()}
+    *kept, removed = known
+    # The default scope leaves out Carl. Anna can fail even on her last page.
+    failures["primary", anna, 1 if status == 404 else 0] = status
+    [batch] = scan(known, **options).content(None)
+    [gone] = batch.changes.to_pylist()
+    assert (gone["op"], gone["root_id"]) == ("delete", removed)
+    [listing] = scan(known, **options).listing(None)
+    assert listing.complete and set(listing.root_ids) == set(kept)
+    if mode == "sync":
+        [batch] = scan(known).permissions(None)
+        assert {g.root_id: g.readers for g in batch.documents}[removed] == ()
+
+
+def test_host_id_migration(recordings):
+    scan, dates, failures, _ = recordings
+    identity = "x" * 128
+    dates[identity] = ["2026-03-01"]
+    [batch] = scan(scope={**SCOPE, "host_id": identity}).content(None)
+    [old] = batch.changes.to_pylist()
+    root = old["root_id"]
+    legacy = {root: old["source_revision"]}
+    # An unreadable email could still refer to the untagged legacy host.
+    failures["primary", "anna@example.org", 0] = 404
+    assert not list(scan(legacy).content(None))
+    scope = {"hosts": [identity], "from_date": SCOPE["from_date"], "to_date": SCOPE["to_date"]}
+    [batch] = scan(legacy, scope=scope).content(None)
+    [new] = batch.changes.to_pylist()
+    assert new["root_id"] == root and new["source_revision"] != legacy[root]
+    known = {root: new["source_revision"]}
+    assert not list(scan(known, scope=scope).content(None))
+    [batch] = scan(known, scope=scope).permissions(None)
+    [grant] = batch.documents
+    assert grant.readers and len(grant.permission_revision.encode()) <= MAX_REVISION_BYTES
 
 
 @pytest.mark.parametrize(

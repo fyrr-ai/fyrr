@@ -299,6 +299,8 @@ class Zoom(
     def _host(self, api, host: str, part: str) -> Iterator[Document]:
         # An email identifies one stable user across every page and month.
         identity = None if "@" in host else host
+        # The root already holds the ID. Repeating it can overflow a permission proof.
+        tag = "@id" if self.context.scope.hosts and identity is not None else part
         for first, last in self._ranges:
             for meeting in _meetings(api, self, host, first, last):
                 if str(meeting.get("type")) == "99":  # A web portal upload.
@@ -309,7 +311,7 @@ class Zoom(
                         raise ValueError("zoom_meeting_invalid")
                 if meeting.get("host_id") != identity:
                     raise ValueError("zoom_meeting_invalid")
-                yield from _documents(api, self, meeting, part, first, last)
+                yield from _documents(api, self, meeting, tag, first, last)
 
     def _items(self) -> Iterator[Document]:
         with self._client() as api:

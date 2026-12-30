@@ -71,8 +71,10 @@ month boundaries. Each day belongs to one request range. Zoom can take time to
 finish a transcript, so allow enough days for the next scan to find it.
 
 For a fixed range, replace `since_days` with `from_date` and `to_date` in the
-same calendar month. Both UTC dates are included. Existing single-host sources
-keep their document IDs, revisions and requests.
+same calendar month. Both UTC dates are included. Keeping `host_id` and fixed
+dates preserves document IDs, revisions and requests. Switching from `host_id`
+to `hosts` keeps document IDs and rewrites each revision once to record how
+the host was selected.
 
 ```toml
 [sources.scope]
@@ -89,9 +91,9 @@ require an active user directory entry.
 With `hosts` or `since_days`, a 403, 404 or repeated 500 while reading one host
 keeps its indexed transcripts and lets the others continue. Even a failure on
 the last page prevents deletions for that host. Check `fyrr writer status --sources`
-for counts of unread hosts. A 404 alone never confirms deletion. Removing an
-email address from `hosts` removes its transcripts even if another host is
-unreadable.
+for counts of unread hosts. A 404 alone never confirms deletion. Removing a
+user ID or email address from `hosts` removes that host's transcripts even if
+another host is unreadable.
 
 ## Renew the content token
 
