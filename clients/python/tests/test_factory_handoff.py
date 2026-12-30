@@ -29,6 +29,32 @@ from .conftest import ROOT, WRITE_TIMEOUT, Deployment
 deployment = pytest.fixture(inspect.unwrap(conftest.deployment))
 
 
+def invoke_handoff(
+    url: str,
+    tokens: dict[str, str],
+    binary: str,
+    actor: str,
+    *args: str,
+    body: object = None,
+    code: int = 0,
+) -> dict[str, Any]:
+    result = subprocess.run(
+        [binary, *args],
+        env={
+            "FYRR_HANDOFF": url,
+            "FYRR_HANDOFF_KEY": tokens[actor],
+            "PATH": os.environ["PATH"],
+        },
+        input=json.dumps(body, ensure_ascii=False).encode() if body else b"",
+        capture_output=True,
+        timeout=20,
+    )
+    assert result.returncode == code
+    assert not (result.stdout if code else result.stderr)
+    reply: dict[str, Any] = json.loads(result.stderr if code else result.stdout)
+    return reply
+
+
 def test_factory_handoff(
     deployment: Deployment, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -316,24 +342,7 @@ def test_factory_handoff(
         server = handoff.callback(runner, authenticate)
         url = f"http://127.0.0.1:{server.server_port}"
 
-        def invoke(
-            binary: str, actor: str, *args: str, body: object = None, code: int = 0
-        ) -> dict[str, Any]:
-            result = subprocess.run(
-                [binary, *args],
-                env={
-                    "FYRR_HANDOFF": url,
-                    "FYRR_HANDOFF_KEY": tokens[actor],
-                    "PATH": os.environ["PATH"],
-                },
-                input=json.dumps(body, ensure_ascii=False).encode() if body else b"",
-                capture_output=True,
-                timeout=20,
-            )
-            assert result.returncode == code
-            assert not (result.stdout if code else result.stderr)
-            reply: dict[str, Any] = json.loads(result.stderr if code else result.stdout)
-            return reply
+        invoke = partial(invoke_handoff, url, tokens)
 
         with server:
             thread = threading.Thread(target=server.serve_forever)
