@@ -5,7 +5,8 @@ import re
 from .._profiles import Principal, profiles
 from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
-SLUG = re.compile(r"^[\w-]+$")
+# Match one path segment in both Python and the writer's JSON Schema engine.
+SLUG = re.compile(r"^(?!\.{1,2}$)[^\s\x00-\x1f\x7f-\x9f\ufeff/\\*?#]+$")
 
 
 class Profile(Principal):

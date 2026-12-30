@@ -76,6 +76,7 @@ def fixture(work: Path, marker: str):
             APP_KEY="base64:" + base64.b64encode(secrets.token_bytes(32)).decode(),
             APP_URL="http://127.0.0.1",
             DISABLE_EXTERNAL_SERVICES="true",
+            API_MAX_ITEM_COUNT="1",  # Force both lists across a server-imposed boundary.
             DB_HOST="db",
             DB_DATABASE="bookstack",
             DB_USERNAME="book",

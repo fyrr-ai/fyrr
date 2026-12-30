@@ -55,14 +55,20 @@ def _rows(api, path: str, book: int | None = None) -> Iterator[dict]:
         size = result["total"]
         if size > MAX_ENTRIES:
             raise ValueError("document_limit")
-        expected = min(count, max(0, size - offset))
-        if len(rows) != expected:
+        # API_MAX_ITEM_COUNT can be lower than the requested count.
+        if len(rows) > count or offset + len(rows) > size or (not rows and offset < size):
             raise error
         for row in rows:
             identity = _page_id(row, book) if path == "/api/pages" else row.get("id")
             if type(identity) is not int or not previous < identity < 2**63:
                 raise error
             previous = identity
+            if size < total or identity in emitted:
+                continue
+            if len(emitted) >= MAX_ENTRIES:
+                raise ValueError("document_limit")
+            emitted.add(identity)
+            yield row
         if size < total:
             # Offsets shifted left. Start over to recover the row before this offset.
             if path != "/api/pages" or restarts == 3:
@@ -70,12 +76,6 @@ def _rows(api, path: str, book: int | None = None) -> Iterator[dict]:
             restarts += 1
             offset = previous = total = 0
             continue
-        for row in rows:
-            if row["id"] not in emitted:
-                if len(emitted) >= MAX_ENTRIES:
-                    raise ValueError("document_limit")
-                emitted.add(row["id"])
-                yield row
         total = size
         offset += len(rows)
         if offset == total:
@@ -130,14 +130,6 @@ class BookStack(DelegatedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
-    _scan_failures = FILE_SCAN_FAILURES | {
-        "http_failure",
-        "response_invalid",
-        "bookstack_book_mismatch",
-        "bookstack_page_invalid",
-        "bookstack_page_mismatch",
-        "bookstack_pagination_invalid",
-    }
     _personal = False
     _selected: dict[int, str] | None = None
 
@@ -157,10 +149,19 @@ class BookStack(DelegatedSnapshot[Settings, Scope]):
             raise
 
     def access(self) -> dict[str, Grant]:
-        if self.context.scope.books and not self.context.settings.profiles:
+        if self.context.scope.books:
+            self._scan_failures = FILE_SCAN_FAILURES | {
+                "http_failure",
+                "response_invalid",
+                "bookstack_book_mismatch",
+                "bookstack_page_invalid",
+                "bookstack_page_mismatch",
+                "bookstack_pagination_invalid",
+            }
             # Validate the selection before revoking the last reader's grants.
-            with self._client() as api:
-                _books(api, self.context.scope)
+            if not self.context.settings.profiles:
+                with self._client() as api:
+                    _books(api, self.context.scope)
         return super().access()
 
     def _client(self):

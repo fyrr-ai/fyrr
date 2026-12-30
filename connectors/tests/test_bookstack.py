@@ -149,7 +149,8 @@ def test_incomplete_listing_fails(bookstack, key, changes, error):
 
 def test_book_scope():
     schema = Draft202012Validator(Scope.json_schema())
-    for scope in (SCOPE, ALL, {"books": ["příručka", "ops"]}):
+    names = ["příručka", "日本語", "c-drive-(old)"]
+    for scope in (SCOPE, ALL, {"books": names}, {**ALL, "exclude": names}):
         schema.validate(scope)
         Scope.parse(scope)
     for scope in (
@@ -161,7 +162,7 @@ def test_book_scope():
         {"books": []},
         {"books": ["*", "hr"]},
         {"books": ["a", "a"]},
-        {"books": ["a/b"]},
+        *({"books": [bad]} for bad in ("", "a/b", r"a\b", "?", ".", "..", "a b", "a\x01")),
         {"books": [42]},
         {"books": ["a\n"]},
         {**ALL, "exclude": ["*"]},
@@ -171,6 +172,33 @@ def test_book_scope():
         assert not schema.is_valid(scope)
         with pytest.raises(ConfigError):
             Scope.parse(scope)
+
+
+def test_capped_lists(bookstack):
+    settings, views, calls = bookstack
+    primary = views[PRIMARY]
+    # The server may cap both endpoints below the requested count.
+    primary["42", "0"] = {"total": 2, "data": [DRAFT]}
+    primary["42", "1"] = {"total": 2, "data": [PAGE]}
+    [legacy] = fixed(settings, "content")["changes"]
+    primary[BOOKS] = {"total": 2, "data": [HANDBOOK]}
+    primary["/api/books", "1"] = {"total": 2, "data": [HR]}
+    primary[PAGES] = primary["42", "0"]
+    primary["/api/pages", "1"] = primary["42", "1"]
+    calls.clear()
+    assert fixed(settings, "content", ALL)["changes"] == [legacy]
+    assert [key for _, key in calls] == [
+        BOOKS,
+        ("/api/books", "1"),
+        PAGES,
+        ("/api/pages", "1"),
+        "/api/pages/7",
+    ]
+    for path in ("/api/pages", "/api/books"):
+        primary[path, "1"] = {"total": 2, "data": []}
+        with pytest.raises(ValueError, match="bookstack_pagination_invalid"):
+            fixed(settings, "reconcile", ALL)
+        assert calls[-1] == (PRIMARY, (path, "1"))
 
 
 def test_discovery(bookstack):
@@ -183,6 +211,10 @@ def test_discovery(bookstack):
     primary[PAGES] = listing(DRAFT, PAGE, excluded)
     assert fixed(settings, "content", ALL)["changes"] == [legacy]
     assert calls == [(PRIMARY, key) for key in (BOOKS, PAGES, "/api/pages/7")]
+    old = {**HR, "slug": "c-drive-(old)"}
+    primary[BOOKS] = listing(HANDBOOK, old)
+    assert fixed(settings, "content", {"books": ["handbook"]})["changes"] == [legacy]
+    assert fixed(settings, "content", {**ALL, "exclude": [old["slug"]]})["changes"] == [legacy]
     later = {**DETAIL, "id": 9, "book_id": 51, "book_slug": "novinky"}
     primary[BOOKS] = listing(HANDBOOK, HR, LATER)
     primary[PAGES] = listing(PAGE, excluded, later)
@@ -291,8 +323,7 @@ def test_delegated_pages(delegated):
     with pytest.raises(ValueError, match="bookstack_pagination_invalid"):
         next(scan(known).permissions(None))
     views[PRIMARY], views[ALICE] = full, partial
-    with pytest.raises(ValueError, match="bookstack_pagination_invalid"):
-        next(scan(known).members(None))
+    assert [u.id for u in next(scan(known).members(None)).users] == ["profile:docs:bob"]
 
     # A successful subset differs from a failure after the first book.
     other = {**DETAIL, "id": 8, "book_id": 51}
@@ -372,7 +403,6 @@ def test_incomplete_discovery(delegated):
         (listing(HANDBOOK, HR, {**LATER, "slug": "handbook"}), "book_invalid"),
         (listing(HANDBOOK, HR, {**LATER, "slug": None}), "book_invalid"),
         (listing(HANDBOOK, HR, HR), "pagination_invalid"),
-        ({**listing(HANDBOOK, HR), "total": 3}, "pagination_invalid"),
     ):
         primary[BOOKS] = books
         with pytest.raises(ValueError, match="bookstack_" + code):
@@ -397,6 +427,7 @@ def test_deleted_during_walk(delegated):
     assert page["root_id"] == "bookstack:page:501"
     known = {page["root_id"]: page["source_revision"]}
     primary[PAGES] = [listing(), first, {"total": 500, "data": drafts[1:]}]
+    primary["/api/pages", "499"] = {"total": 500, "data": []}
     with pytest.raises(ValueError, match="bookstack_pagination_invalid"):
         next(scan(known, ALL).content(None))
     primary[PAGES] = [listing(last), listing(), listing()]
@@ -415,15 +446,16 @@ def test_reader_scans(delegated, monkeypatch):
     views[PRIMARY].update(
         {BOOKS: listing(HANDBOOK, HR, LATER), PAGES: listing(PAGE, other), "/api/pages/8": other}
     )
-    views[ALICE] = {PAGES: listing(other), "/api/pages/8": other}
-    views[BOB] = {PAGES: listing(PAGE), "/api/pages/7": DETAIL}
+    views[PRIMARY]["51", "0"] = listing(other)
+    views[ALICE] = {**views[PRIMARY], PAGES: listing(other)}
+    views[BOB] = {**views[PRIMARY], PAGES: listing(PAGE), ("51", "0"): listing()}
     known = {
         r["root_id"]: r["source_revision"]
         for r in next(scan({}, ALL).content(None)).changes.to_pylist()
     }
 
-    def grants():
-        return [g.readers for g in next(scan(known, ALL).permissions(None)).documents]
+    def grants(scope=ALL):
+        return [g.readers for g in next(scan(known, scope).permissions(None)).documents]
 
     bob = ("usr:profile:docs:bob",)
     assert grants() == [bob, ("usr:profile:docs:alice",)]
@@ -434,24 +466,31 @@ def test_reader_scans(delegated, monkeypatch):
     for response, code in (
         (400, "http_failure"),
         (500, "transient_failure"),
+        (503, "transient_failure"),
         (429, "rate_limited"),
         ({"total": 100001, "data": []}, "document_limit"),
         (listing({**other, "draft": 1}), "bookstack_page_invalid"),
-        (listing({**other, "book_slug": "handbook"}), "bookstack_book_mismatch"),
         (listing(other, other), "bookstack_pagination_invalid"),
         (b"not JSON", "response_invalid"),
     ):
         views[ALICE][PAGES] = response
         with pytest.raises(ValueError, match=code):
             grants()
+        views[ALICE]["51", "0"] = response
+        assert grants(SCOPE) == [bob, ()]
+    views[ALICE][PAGES] = listing({**other, "book_slug": "handbook"})
+    with pytest.raises(ValueError, match="bookstack_book_mismatch"):
+        grants()
     views[ALICE][PAGES] = listing(other)
     views[ALICE]["/api/pages/8"] = {**other, "id": 7}
     with pytest.raises(ValueError, match="bookstack_page_mismatch"):
         grants()
-    monkeypatch.setattr(_http, "MAX_PAGES", 4)
+    monkeypatch.setattr(_http, "MAX_PAGES", 5)
     views[ALICE][PAGES] = 500
     with pytest.raises(ValueError, match="request_limit"):
         grants()
+    views[ALICE]["51", "0"] = 500
+    assert grants(SCOPE) == [bob, ()]
 
 
 if __name__ == "__main__":

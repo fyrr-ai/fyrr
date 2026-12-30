@@ -51,12 +51,14 @@ exclude = ["hr-internal"]
 
 - `["*"]` selects every book the main account can list with `GET /api/books`.
   To name books, use `books = ["handbook", "operations"]`. The slug is the part
-  after `/books/` in a book's link. Copy it exactly, including case.
+  after `/books/` in a book's link. Copy the exact `slug` from `GET /api/books`,
+  including case. Names such as `příručka`, `日本語` and `c-drive-(old)` work
+  in both lists.
 - `exclude` is optional with either selection. Use each slug once per list.
   A missing or renamed slug in either list, or an empty selection, stops the scan
   before any page can be removed. Check the names and the main account's access.
 - Keep `book_ids` for numeric IDs and the original requests filtered by book,
-  100 pages at a time. It cannot be combined with `books` or `exclude`. The same
+  up to 100 pages at a time. It cannot be combined with `books` or `exclude`. The same
   page has the same ID and revision with either selection.
 
 ## Documents
@@ -93,14 +95,17 @@ Moving to another book changed `book_id` from 1 to 3 and `book_slug` from
 
 When the page count falls during a scan, fyrr starts the list again to catch
 pages that shifted to an earlier position. Two complete scans must miss a page
-before fyrr deletes it. A broken or short listing cannot confirm a deletion.
+before fyrr deletes it. If BookStack caps the response with `API_MAX_ITEM_COUNT`,
+fyrr continues from the number of rows received. An empty response before
+the reported total stops the scan without confirming deletions.
 
 ## Limits
 
 **10,000 published pages exceed the [10,000 requests per scan](README.md#what-every-connector-does).**
 Split the books across smaller sources. These are calculated costs for one pass
-if it could finish, with one book, no drafts, retries or exclusions. Time is
-requests divided by BookStack's [default 180 requests per minute per user](https://demo.bookstackapp.com/api/docs#rate-limits),
+if it could finish, with one book, the default page sizes and no drafts,
+retries or exclusions. Time is requests divided by BookStack's
+[default 180 requests per minute per user](https://demo.bookstackapp.com/api/docs#rate-limits),
 before network and processing time.
 
 | Account and scope | Book lists | Page lists | Details | Requests | Minutes |
@@ -131,7 +136,11 @@ The main account resolves the book IDs. A direct page grant can work even when
 Alice's own book list is empty. The page must match the indexed revision in
 both accounts.
 
-A personal HTTP 401, 403 or 404 rules out that reader's grants for the pass.
-Other readers can still gain or lose access. A malformed response, a scan limit
-or a persistent rate limit or server error stops the check before it publishes
-partial rights.
+With `books`, a personal HTTP 401, 403 or 404 rules out that reader's grants for
+the pass. Other readers can still gain or lose access. A malformed response,
+a scan limit or a persistent rate limit or server error stops the check before
+it publishes partial rights.
+
+With `book_ids`, any failed personal scan, including a server error or a scan
+limit, still removes only that reader's grants. A failed main account scan stops
+the check in both modes.
