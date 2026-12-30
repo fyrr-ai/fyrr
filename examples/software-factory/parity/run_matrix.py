@@ -326,6 +326,8 @@ CALLS = {
         },
     ),
     "a.tsx": ("form.tsx", {(71, 75): BINDING, (80, 81): None}),
+    "a.js": ("worker.js", {(59, 63): BINDING, (68, 69): None}),
+    "a.jsx": ("panel.jsx", {(64, 68): BINDING, (73, 74): None}),
 }
 
 
@@ -364,6 +366,8 @@ USES = {
         (416, 421): BINDING,
     },
     "a.tsx": {(9, 13): BINDING},
+    "a.js": {(9, 13): BINDING},
+    "a.jsx": {(9, 13): BINDING},
 }
 PROJECT = ("demo", "main")
 
@@ -431,7 +435,7 @@ def references(rows, files, read):
     rust, index = build("a", (".rs",))
     python, _ = build("py", (".py",))
     web, _ = build("ts", (".ts", ".tsx", ".js", ".jsx"))
-    views = {"a.rs": rust, "a.py": python, "a.ts": web, "a.tsx": web}
+    views = {"a.rs": rust, "a.py": python, "a.ts": web, "a.tsx": web, "a.js": web, "a.jsx": web}
     for key, (path, gold) in CALLS.items():
         if path in excerpts.EXCERPTS:
             stamp = graph.Stamp(path, "matrix", "lock")
