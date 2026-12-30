@@ -486,6 +486,16 @@ async fn identity_write_api_text_follows_the_namespace_analyzer_on_storage() {
     assert!(params.contains("\"language\":\"German\""), "{params}");
 
     let mut reader = super::http_reader::Reader::start_http(&config, &root).await;
+    assert_eq!(
+        ask(
+            &reader,
+            json!({"query":"Katze","query_match":"identifier",
+                              "retrieval":"lexical","limit":1,"consistency":"strong"})
+        )
+        .await
+        .0,
+        400
+    );
     let post = async |body: Value| -> Value {
         let answer = ask(&reader, body).await;
         assert_eq!(answer.0, 200);
@@ -1685,6 +1695,153 @@ async fn identity_write_api_narrows_a_query_by_the_tokens_of_a_full_text_attribu
             "{body}"
         );
     }
+
+    // Shorter rows score better for the same tokens. Only one readable row
+    // has the literal spelling, past a long line that also holds the tokens.
+    let prefix = format!("řeka 🚲 Cache KEY {}\r\n", "žlutá ".repeat(110));
+    let line = "    let x = Cache_key(42);";
+    let source = format!("{prefix}{line}\r\n{}", "tail ".repeat(150));
+    let mut docs: Vec<_> = (0..63)
+        .map(|n| json!({"id": format!("short-{n}"), "text": "cache_key", "readers": ["usr:x"]}))
+        .collect();
+    docs.push(json!({"id": "allowed", "text": source, "readers": ["usr:x"]}));
+    docs.push(json!({"id": "hidden", "text": "Cache_key", "readers": ["usr:other"]}));
+    embed(&root, &["cache_key", "Cache_key", &source]);
+    assert_eq!(
+        writer
+            .post(WRITE_KEY, "dense-fixture", &json!({"upserts": docs}))
+            .await
+            .0,
+        200
+    );
+    let mut request = json!({"query": "Cache_key", "retrieval": "lexical", "query_match": "all",
+                             "limit": 1, "text_hits": 1, "excerpt_chars": 512, "consistency": "strong",
+                             "fields": {"scores": true, "highlights": true}});
+    assert_eq!(roots(&ask(&reader, request.clone()).await), ["short-0"]);
+    request["query_match"] = json!("identifier");
+    let answer = ask(&reader, request.clone()).await;
+    assert_eq!(roots(&answer), ["allowed"]);
+    let hit = &answer.1["hits"][0];
+    assert_eq!(hit["score"], hit["lexical_score"]);
+    let excerpt = &hit["excerpt"];
+    let start = excerpt["start"].as_u64().unwrap() as usize;
+    let end = excerpt["end"].as_u64().unwrap() as usize;
+    let span: String = source.chars().skip(start).take(end - start).collect();
+    assert_eq!(excerpt["text"], span);
+    assert!(end - start <= 512 && span.lines().any(|s| s == line));
+    let offset = prefix.chars().count() + line.find("Cache").unwrap();
+    assert_eq!(
+        excerpt["highlights"],
+        json!([[offset, offset + 5], [offset + 6, offset + 9]])
+    );
+    let (status, fetched) = reader
+        .post(
+            secret(READ_KEY),
+            "dense-fixture/fetch",
+            &json!({"source_id": hit["source_id"], "root_id": hit["root_id"],
+                    "consistency": "strong", "window": {"record_id": hit["record_id"],
+                    "revision": hit["revision"], "start": start, "end": end}}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let record = &fetched["documents"][0]["records"][0];
+    assert_eq!(record["revision"], hit["revision"]);
+    assert_eq!(record["text"], span);
+
+    // Even when the line is too long, a cap equal to the literal fits
+    // the whole identifier. The cut tokens still use record offsets.
+    let mut narrow = request.clone();
+    narrow["excerpt_chars"] = json!(9);
+    let answer = ask(&reader, narrow).await;
+    assert_eq!(answer.1["hits"][0]["excerpt"]["text"], "Cache_key");
+
+    for (field, invalid) in [
+        ("excerpt_chars", json!(8)),
+        ("query", json!("x".repeat(40))),
+        ("text_hits", json!(0)),
+        ("retrieval", Value::Null),
+        ("query", json!("cache key")),
+        ("query_fuzziness", json!(0)),
+    ] {
+        let mut bad = request.clone();
+        bad[field] = invalid;
+        assert_eq!(ask(&reader, bad).await.0, 400, "{field}");
+    }
+    let mut filtered = request.clone();
+    filtered["filter"] = json!({"field": "root_id", "op": "starts_with", "value": "short-"});
+    assert!(roots(&ask(&reader, filtered).await).is_empty());
+    // Exactly 64 readable candidates. A denied 65th cannot trigger a scan error.
+    let mut miss = request.clone();
+    miss["query"] = json!("CACHE_KEY");
+    assert!(roots(&ask(&reader, miss.clone()).await).is_empty());
+    miss["query"] = json!("cache");
+    // No substring in cache_key or Cache_key qualifies.
+    assert!(roots(&ask(&reader, miss).await).is_empty());
+    miss = request.clone();
+    miss["query"] = json!("Cache_missing");
+    assert!(roots(&ask(&reader, miss).await).is_empty());
+
+    // The highest scoring record can also belong to the right document.
+    let sections =
+        json!([{"text": "cache key"}, {"text": source, "location": {"kind": "page", "index": 2}}]);
+    let long = format!("whole whole {}", ".".repeat(600));
+    let short = "πwhole whole_9 whole";
+    let decoy = "GET target get_abc řget get2";
+    embed(&root, &["cache key", &long, short, decoy, "whole", "get"]);
+    assert_eq!(
+        writer
+            .post(
+                WRITE_KEY,
+                "dense-fixture",
+                &json!({"upserts": [
+                    {"id": "allowed", "sections": sections, "readers": ["usr:x"]},
+                    {"id": "earlier", "text": long, "readers": ["usr:x"]},
+                    {"id": "later", "sections":[{"text":short},{"text":"whole","location":{"kind":"page","index":2}}],"readers":["usr:x"]},
+                    {"id": "decoy", "text": decoy, "readers": ["usr:x"]}
+                ]})
+            )
+            .await
+            .0,
+        200
+    );
+    // A readable 65th key means that absence has not been proved.
+    assert_eq!(
+        ask(&reader, request.clone()).await,
+        (400, json!({"error": "scan_limit_exceeded"}))
+    );
+    let mut page = request.clone();
+    page["query"] = json!("cache_key");
+    page["limit"] = json!(75);
+    let partial = ask(&reader, page.clone()).await;
+    assert_eq!(roots(&partial).len(), 63);
+    assert_eq!(partial.1["metadata"]["degraded"], json!(["lexical"]));
+    page["query"] = json!("get");
+    assert!(roots(&ask(&reader, page.clone()).await).is_empty());
+    page["query"] = json!("whole");
+    page["text_hits"] = Value::Null;
+    page["group_documents"] = json!(false);
+    let hits = ask(&reader, page.clone()).await;
+    assert_eq!(roots(&hits), ["earlier", "later", "later"]);
+    let hits = hits.1["hits"].as_array().unwrap();
+    assert!(hits.iter().all(|h| h["score"] == h["lexical_score"]));
+    assert!(hits.iter().any(|h| h["excerpt"]["text"] == short));
+    assert!(hits[0]["excerpt"]["text"].as_str().unwrap().len() <= 512);
+    for limit in [json!(1), json!(2), json!(5), Value::Null, json!(75)] {
+        page["limit"] = limit;
+        let answer = ask(&reader, page.clone()).await;
+        let count = page["limit"].as_u64().unwrap_or(50).min(3) as usize;
+        assert_eq!(answer.1["hits"], json!(hits[..count]));
+    }
+    page["group_documents"] = json!(true);
+    page["excerpt_chars"] = json!(1200);
+    page["consistency"] = Value::Null;
+    let grouped = ask(&reader, page).await;
+    assert_eq!(roots(&grouped), ["earlier", "later"]);
+    assert_eq!(grouped.1["hits"][0]["excerpt"]["text"], long);
+    request["filter"] = json!({"field":"root_id", "op":"eq", "value":"allowed"});
+    let answer = ask(&reader, request).await;
+    assert_eq!(roots(&answer), ["allowed"]);
+    assert_eq!(answer.1["hits"][0]["excerpt"]["text"], line);
 }
 
 #[tokio::test]

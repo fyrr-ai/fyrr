@@ -94,6 +94,11 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200
 snapshot = false
 
 [[step]]
+name = "restricted all-terms query with an underscore"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "čaj_med", query_match = "all", retrieval = "lexical", consistency = "strong", limit = 1, text_hits = 1, excerpt_chars = 512, fields = { scores = true }, deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
 name = "restricted AND with an absent term"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "čaj neexistuje", query_match = "all", retrieval = "lexical", limit = 4, fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
 snapshot = false

@@ -538,6 +538,7 @@ mod tests;
 pub(crate) struct SelectedHit<'a> {
     pub candidate: Candidate,
     pub defer_root: bool,
+    pub identifier: Option<(String, fyrr_core::mcp::Excerpt)>,
     pub query: &'a str,
     pub query_index: Option<u32>,
     pub output: OutputMode,
@@ -556,6 +557,7 @@ pub(crate) fn select_hits<'q>(
     let hit = |query_index: usize, rank: usize, k: usize, candidate: Candidate| SelectedHit {
         candidate,
         defer_root: false,
+        identifier: None,
         query: queries[query_index],
         query_index: (args.search.queries.is_some() || args.members.sub_queries.is_some()).then(
             || {
