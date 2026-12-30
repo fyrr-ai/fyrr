@@ -1,5 +1,6 @@
 """Read IMAP folders over verified TLS without changing message flags."""
 
+import base64
 import codecs
 import hashlib
 import imaplib
@@ -14,16 +15,16 @@ from email.message import EmailMessage, MIMEPart
 from email.parser import BytesParser
 from fnmatch import fnmatchcase
 from functools import cached_property
-from itertools import islice, pairwise
+from itertools import chain, islice, pairwise
 from urllib.parse import quote
 
 from .. import _mail
 from .._delegated import DelegatedSnapshot
 from .._files import FORMATS, file_text, require_documents
 from .._profiles import Principal
-from .._snapshot import MAX_ENTRIES, Document
+from .._snapshot import MAX_ENTRIES, MAX_KNOWN, Document
 from ..arrow import Location, Section, Upsert, document_changes
-from ..connector import ContentBatch
+from ..connector import ContentBatch, ContentBatcher, _scan_batches
 from ..local_files import _fit
 from .config import Scope, Settings
 
@@ -115,9 +116,9 @@ class _Session(imaplib.IMAP4_SSL):
         if result[0] == "NO" and result[1]:
             response = result[1][0].upper()
             if response.startswith(b"[LIMIT]"):
-                raise RuntimeError("rate_limited")
+                raise ValueError("rate_limited")
             if response.startswith(b"[AUTHENTICATIONFAILED]"):
-                raise RuntimeError("imap_login_invalid")
+                raise ValueError("imap_login_invalid")
         # imaplib drops untagged warnings when it starts the next command.
         if {"NO", "BAD"} & self.untagged_responses.keys():
             raise ValueError("imap_read_failed")
@@ -150,7 +151,7 @@ def _uids(client, *criteria) -> list[bytes]:
 _SKIP = {r"\trash", r"\junk", r"\drafts", r"\all", r"\flagged", r"\important"}
 _UNSELECTABLE = {r"\noselect", r"\nonexistent"}
 _LIST = re.compile(
-    r'\(([^()]*)\) (?:NIL|"(?:[^"\\]|\\["\\])") '
+    r'\(([^()]*)\) (?:NIL|"([^"\\]|\\["\\])") '
     r'(?:"((?:[^"\\]|\\["\\])+)"|([^ (){%*"\\]+))',
     re.I,
 )
@@ -173,16 +174,21 @@ def _folders(client, scope: Scope) -> list[str]:
     names: set[str] = set()
     eligible = []
     marked = False
+    subtrees: set[str] = set()
     for line in lines:
         if not isinstance(line, bytes) or not (match := _LIST.fullmatch(line.decode("ascii"))):
             raise ValueError("imap_list_invalid")
-        name = re.sub(r"\\(.)", r"\1", match[2] or match[3])
+        delimiter = match[2]
+        name = re.sub(r"\\(.)", r"\1", match[3] or match[4])
         if not name.isprintable() or name in names:
             raise ValueError("imap_list_invalid")
         names.add(name)
         flags = set(match[1].lower().split())
-        marked |= bool(flags & _SKIP)
-        if not flags & (_SKIP | _UNSELECTABLE):
+        if flags & _SKIP:
+            marked = True
+            if delimiter:
+                subtrees.add(name + delimiter[-1])
+        elif not flags & _UNSELECTABLE:
             eligible.append(name)
 
     def matches(patterns) -> set[str]:
@@ -197,7 +203,10 @@ def _folders(client, scope: Scope) -> list[str]:
     if not marked and not scope.exclude and any(not p.strip("*?") for p in scope.mailboxes):
         raise ValueError("imap_exclude_required")
     selected = matches(scope.mailboxes) - matches(scope.exclude or ())
-    folders = [name for name in eligible if name in selected]
+    # LIST can put a child before its marked parent. A moved folder inherits
+    # the parent's exclusion, even when the child has no flags of its own.
+    prefixes = tuple(subtrees)
+    folders = [name for name in eligible if name in selected and not name.startswith(prefixes)]
     if not folders:
         raise ValueError("imap_selection_empty")
     return folders
@@ -223,9 +232,11 @@ def _flags(client) -> dict[bytes, bool]:
     if rows == [None]:
         return result
     for row in rows:
+        # Unsolicited flag changes may omit the UID or supersede an earlier
+        # row. Only distinct identified messages count toward EXISTS.
+        if re.fullmatch(rb"[1-9][0-9]* \(FLAGS \([^()]*\)\)", row, re.I):
+            continue
         uid, hidden = _attributes(row)
-        if uid in result:
-            raise ValueError("imap_fetch_invalid")
         result[uid] = hidden
     return result
 
@@ -427,17 +438,49 @@ class _Message(Document):
         return replace(row, sections=sections, source_revision=digest.hexdigest())
 
 
+def _digest(revisions: dict[str, str]) -> str:
+    digest = hashlib.sha256()
+    for root in sorted(revisions):
+        digest.update(f"{root}\0{revisions[root]}\0".encode())
+    return digest.hexdigest()
+
+
+def _verified(saved: str, known: dict[str, str]) -> dict[str, str]:
+    # The writer can quarantine a replacement and retain its old revision.
+    # Trust offsets only if the actual roots and revisions match our checkpoint.
+    expected, _, encoded = saved.partition(":")
+    try:
+        bits = base64.b85decode(encoded)
+    except ValueError:
+        return {}
+    verified = {
+        root: known[root]
+        for i, root in enumerate(sorted(known))
+        if i // 8 < len(bits) and bits[i // 8] & (1 << (i % 8))
+    }
+    return verified if _digest(verified) == expected else {}
+
+
+def _checkpoint(stamp: str, known: dict[str, str], refreshed: dict[str, str]) -> str:
+    # One bit per root fits 100,000 messages in 16 KiB, even with gaps for
+    # unread folders. A reset can temporarily leave two generations indexed.
+    roots = sorted(known.keys() | refreshed.keys())
+    if len(roots) > MAX_ENTRIES:
+        return "refresh"
+    bits = bytearray((len(roots) + 7) // 8)
+    for i, root in enumerate(roots):
+        if root in refreshed:
+            bits[i // 8] |= 1 << (i % 8)
+    return f"{stamp}:{_digest(refreshed)}:{base64.b85encode(bits).decode()}"
+
+
 class IMAP(DelegatedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
-    _scan_failures = frozenset(
-        {"imap_exclude_required", "imap_list_invalid", "imap_selection_empty"}
-    )
+    _scan_failures = frozenset({"imap_exclude_required", "imap_list_invalid", "imap_read_failed"})
     _reuse: dict[str, str] | None = None
     _ids_only = False
-    _incremental = False
-    _ready = False
 
     @cached_property
     def _requests(self) -> Iterator[int]:
@@ -468,24 +511,58 @@ class IMAP(DelegatedSnapshot[Settings, Scope]):
             sorted(self._fixed_readers),
             vars(self.context.limits),
         ]
-        stamp = "imap1:" + hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
-        self._incremental = cursor == stamp and not self.context.full
-        sent = cursor
-        for batch in super().content(cursor):
-            sent = stamp if self._ready else batch.cursor
-            yield replace(batch, cursor=sent)
-        if self._ready and sent != stamp:
-            yield ContentBatch(changes=document_changes([]), cursor=stamp)
+        stamp = "imap2:" + hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+        known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
+        saved = "" if self.context.full else cursor or ""
+        if saved.startswith(stamp + ":"):
+            verified = _verified(saved[len(stamp) + 1 :], known)
+        else:
+            verified = known.copy() if saved == stamp else {}
+        incremental = verified == known
+        self._reuse = verified or None
+        seen: set[str] = set()
+        batcher = ContentBatcher(self.context.limits)
 
-    def _upserts(self, known: dict[str, str], seen: set[str]) -> Iterator[Upsert]:
-        self._ready = self._incremental or not known
-        self._reuse = known if self._incremental else None
-        # The snapshot counts every listed UID. Only downloaded messages have text.
-        for doc in self._scan(seen):
-            if isinstance(doc, _Message) and (change := self._listed_change(doc, known, seen)):
-                yield change
-        # Never certify an old rendering in a folder missed during a refresh.
-        self._ready = self._incremental or (bool(seen) and known.keys() <= seen)
+        def changes() -> Iterator[Upsert]:
+            # The snapshot counts every listed UID. Only downloaded messages have text.
+            for doc in self._scan(seen):
+                if isinstance(doc, _Message):
+                    if change := self._listed_change(doc, known, seen):
+                        yield change
+                    else:
+                        verified[doc.root_id] = known[doc.root_id]
+
+        sent = cursor
+
+        def save_progress() -> Iterator[ContentBatch]:
+            if not incremental and verified:
+                checkpoint = _checkpoint(stamp, known, verified)
+                if checkpoint != sent:
+                    yield ContentBatch(changes=document_changes([]), cursor=checkpoint)
+
+        upserts = _scan_batches(self._batches(changes(), batcher), batcher, cursor)
+        deletes = self._batches(self._deletes(known, seen), batcher)
+        try:
+            for batch in chain(upserts, deletes):
+                sent = stamp
+                if not incremental:
+                    # Only checkpoint changes that actually fit in this batch.
+                    roots = batch.changes.column("root_id").to_pylist()
+                    revisions = batch.changes.column("source_revision").to_pylist()
+                    for root, revision in zip(roots, revisions, strict=True):
+                        if revision is None:
+                            known.pop(root, None)
+                            verified.pop(root, None)
+                        else:
+                            verified[root] = revision
+                    sent = _checkpoint(stamp, known, verified)
+                yield replace(batch, cursor=sent)
+        except RuntimeError as error:
+            if str(error) == "request_limit":
+                # A verified prefix can consist entirely of unchanged rows.
+                yield from save_progress()
+            raise
+        yield from save_progress()
 
     def _roots(self, known: dict[str, str]) -> set[str]:
         # Deletion confirmation and reconciliation only need current UIDs and flags.
@@ -509,7 +586,12 @@ class IMAP(DelegatedSnapshot[Settings, Scope]):
             with _Session(
                 settings.host, settings.port, ssl_context=ssl.create_default_context(), timeout=30
             ) as client:
-                client.login(settings.username, password)
+                try:
+                    client.login(settings.username, password)
+                except imaplib.IMAP4.abort:
+                    raise
+                except imaplib.IMAP4.error:
+                    raise ValueError("imap_login_invalid") from None
                 if scope.mailbox is not None:
                     yield from self._mailbox(client, scope.mailbox)
                     return

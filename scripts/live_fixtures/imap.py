@@ -121,9 +121,10 @@ service imap-login {{
             msg = EmailMessage(policy=policy.SMTP)
             msg["Subject"] = "Přehled"
             msg.set_content(marker)
-            if mailbox.create("Projects/Reports")[0] != "OK":
-                raise RuntimeError("IMAP create failed")
-            for folder in ("INBOX", "Projects/Reports", "Trash"):
+            for folder in ("Projects/Reports", "Trash/Old"):
+                if mailbox.create(folder)[0] != "OK":
+                    raise RuntimeError("IMAP create failed")
+            for folder in ("INBOX", "Projects/Reports", "Trash", "Trash/Old"):
                 if mailbox.append(folder, None, None, msg.as_bytes())[0] != "OK":
                     raise RuntimeError("IMAP append failed")
         settings = {

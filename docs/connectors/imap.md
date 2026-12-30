@@ -64,8 +64,10 @@ returns in `LIST`. Patterns are case-sensitive. `*` matches any number of
 characters, including separators, and `?` matches one. Character classes are
 unsupported. `exclude` wins. To omit the parent folder too, list it separately.
 
-Discovery skips unselectable folders and folders marked `\Trash`, `\Junk`,
-`\Drafts`, `\All`, `\Flagged` or `\Important`. The last three can repeat mail
+Discovery skips unselectable folders. It also skips folders marked `\Trash`,
+`\Junk`, `\Drafts`, `\All`, `\Flagged` or `\Important` and every folder below
+them, even if a mail client moved a whole folder into Trash without marking
+its children. The last three marks can repeat mail
 from other folders. Sent mail and archives stay in scope. If the server
 returns none of the marks used to skip mail, `*` fails with
 `imap_exclude_required`. Use explicit folders or set `exclude` to the actual
@@ -133,7 +135,10 @@ On every content run, fyrr checks each folder's `UIDVALIDITY`, message numbers
 After the first scan, only new or unknown UIDs need a body download. A change
 of `UIDVALIDITY` makes every UID in that folder new. A full read (`--full`),
 an old or missing cursor or a change to the scope or readers also triggers a
-fresh read. Access checks still verify the content for each login.
+fresh read. If a reader change takes several runs, fyrr checks the stored
+revisions before skipping messages it has already updated. It retries
+replacements that went into quarantine. Access checks still verify the
+content for each login.
 
 Two walks in the same run confirm messages that disappeared or acquired
 `\Deleted` or `\Draft`. Mail that arrives during a run is picked up by the next one.
