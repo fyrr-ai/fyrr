@@ -270,10 +270,10 @@ def exercise(
                 and query in (found[0]["content"] or "")
             )
         elif name == "mattermost":
-            ok = {hit["source_type"] for hit in found if query in (hit["content"] or "")} == {
-                "mattermost-thread",
-                "mattermost-window",
-            }
+            ok = {(hit["project"], hit["source_type"]) for hit in found} == {
+                ("ops", "mattermost-thread"),
+                ("news", "mattermost-window"),
+            } and all(query in (hit["content"] or "") for hit in found)
         elif name == "linear":
             ok = any(hit["root_id"] == root_id and query in (hit["content"] or "") for hit in found)
         elif name == "jira" and scope.get("include_attachments"):

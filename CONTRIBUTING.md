@@ -276,7 +276,7 @@ only a permissions sync and commit, then verifies that restoring access
 returns the document. For fixed readers, `--isolated gitea-forgejo` checks
 that a reader finds both an issue comment and a Markdown file in a private
 repository and an outsider finds neither. `--isolated mattermost` does
-the same for a thread reply and a standalone post in a public channel.
+the same for a thread reply and a standalone post in two public channels.
 `--isolated paperless-ngx` uploads a text file and checks who can find its
 contents after ingestion. These checks cover local filtering only.
 The PostgreSQL test uses TLS and row-level security. Nextcloud changes

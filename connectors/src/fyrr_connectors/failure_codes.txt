@@ -381,6 +381,7 @@ linear_team_ids_invalid
 local_files_revision_view_unavailable
 local_files_root_empty
 local_permissions_require_linux
+mattermost_channels_invalid
 mattermost_deletion_unverified
 mattermost_history_changed
 mattermost_history_limit
