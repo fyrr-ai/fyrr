@@ -133,7 +133,7 @@ supports `fixed`.
 | [Confluence Cloud](confluence.md) | `confluence` | Pages in the spaces you select | Accounts you list | Daily |
 | [Confluence Data Center](confluence-dc.md) | `confluence-dc` | Pages in one global space or several (needs v0.3.0) | Profiles | Daily |
 | [Discourse with login](discourse.md#forums-that-require-login) (needs v0.3.0) | `discourse-api` | Posts in selected topics or categories | Fixed readers only | Reads daily |
-| [GitBook](gitbook.md) | `gitbook` | Pages in one space | Profiles | Reads daily |
+| [GitBook](gitbook.md) | `gitbook` | Pages in one space or an organization (needs v0.3.0) | Profiles | Reads daily |
 | [Guru](guru.md) | `guru` | Published cards in one or more collections (multiple need v0.3.0) | Profiles | Simulated |
 | [MediaWiki and Wikipedia](mediawiki.md) | `mediawiki` | Public pages or namespaces | Public | Daily |
 | [Private MediaWiki](mediawiki.md#private-wikis-needs-v030) (needs v0.3.0) | `mediawiki-bot` | Pages or namespaces the bot can read | Fixed readers only | Reads daily |
