@@ -269,10 +269,10 @@ def base(monkeypatch):
 
     with Serving(Handler) as server:
 
-        def scan(known=None, *, sync=False, **scope):
+        def scan(known=None, *, sync=False, users=("alice", "bob"), **scope):
             known = known or {}
             chunks = iter([list(known.items())])
-            profiles = [{"user_id": u, "token": {"env": u.upper()}} for u in ("alice", "bob")]
+            profiles = [{"user_id": u, "token": {"env": u.upper()}} for u in users]
             source = dict(
                 source_id="inventory",
                 provider="airtable",
@@ -322,6 +322,27 @@ def test_discovery_and_confirmed_removals(base):
     assert [key for _, key, _ in calls] == [SCHEMA, TABLE] * 2
 
 
+@pytest.mark.parametrize("kind", ["content", "listing", "permissions", "members"])
+@pytest.mark.parametrize(
+    "scope",
+    [None, {"tables": [TABLE, NEW]}, {"exclude": [NEW]}, {"exclude": [TABLE, OTHER]}],
+    ids=["empty-schema", "missing-table", "missing-exclusion", "all-excluded"],
+)
+def test_uncertain_table_selection(base, kind, scope):
+    scan, tables, _, calls = base
+    [batch] = scan(sync=True).content(None)
+    known = {r["root_id"]: r["source_revision"] for r in batch.changes.to_pylist()}
+    if scope is None:
+        tables.clear()
+    calls.clear()
+    # Even removing the last profile must not publish an uncertain membership list.
+    users = () if kind == "members" else ("alice",)
+    source = scan(known, sync=True, users=users, **(scope or {}))
+    with pytest.raises(ValueError, match=r"^airtable_table_missing$"):
+        next(getattr(source, kind)(None))
+    assert calls == [("primary", SCHEMA, [])]
+
+
 def test_discovered_fields(base):
     scan, tables, pages, calls = base
     tables[NEW] = [field()]
@@ -332,6 +353,7 @@ def test_discovered_fields(base):
         "checkbox",
         "date",
         "singleSelect",
+        "count",
         "singleLineText",
         "multipleAttachments",
         "singleCollaborator",
@@ -349,6 +371,7 @@ def test_discovered_fields(base):
         True,
         "2026-03-01",
         "red",
+        3,
         "secret",
         [{"url": "secret"}],
         {"name": "secret"},
@@ -357,12 +380,13 @@ def test_discovered_fields(base):
         "secret",
     ]
     pages[TABLE] = {"records": [record(1, **dict(zip(ids, values, strict=True)))]}
-    [batch] = scan(tables=[TABLE, OTHER], exclude=[OTHER], exclude_fields=[ids[6]]).content(None)
+    [batch] = scan(tables=[TABLE, OTHER], exclude=[OTHER], exclude_fields=[ids[7]]).content(None)
     [row] = batch.changes.to_pylist()
     assert row["sections"][0]["text"] == (
-        "barcode: ABC\n\nrollup: 1, 2\ncheckbox: True\ndate: 2026-03-01\nsingleSelect: red"
+        "barcode: ABC\n\nrollup: 1, 2\ncheckbox: True\ndate: 2026-03-01\n"
+        "singleSelect: red\ncount: 3"
     )
-    assert calls == [("primary", SCHEMA, []), ("primary", TABLE, ids[:6])]
+    assert calls == [("primary", SCHEMA, []), ("primary", TABLE, ids[:7])]
 
 
 def test_unread_table_and_failed_page(base):

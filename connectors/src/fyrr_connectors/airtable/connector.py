@@ -7,7 +7,7 @@ from collections.abc import Iterator
 
 from .._delegated import DelegatedSnapshot
 from .._http import entries
-from .._snapshot import Document
+from .._snapshot import Document, Grant
 from .._snapshot_http import client
 from .config import FIELD_ID, TABLE_ID, Scope, Settings
 
@@ -20,6 +20,7 @@ SUPPORTED = {
     "url",
     "phoneNumber",
     "number",
+    "count",
     "currency",
     "percent",
     "duration",
@@ -46,24 +47,24 @@ def _get(api, path, params):
     return api.get(path, params=params, rate_limit_wait=lambda _: 30)
 
 
-def _tables(api, scope: Scope) -> Iterator[tuple[str, Columns]]:
+def _tables(api, scope: Scope) -> list[tuple[str, Columns]]:
     if scope.table_id is not None:
         assert scope.fields
-        yield scope.table_id, {f.id: (f.label, "") for f in scope.fields}
-        return
+        return [(scope.table_id, {f.id: (f.label, "") for f in scope.fields})]
 
     data = _get(api, f"/v0/meta/bases/{scope.base_id}/tables", {})
     if not isinstance(data, dict) or data.keys() != {"tables"}:
         raise ValueError("airtable_page_invalid")
+    wanted = set(scope.tables or ())
+    excluded = set(scope.exclude or ())
     seen: set[str] = set()
+    selected = []
     for table in entries(data["tables"], ValueError("airtable_page_invalid")):
         key = table.get("id")
         if not isinstance(key, str) or not TABLE_ID.fullmatch(key) or key in seen:
             raise ValueError("airtable_page_invalid")
         seen.add(key)
-        if key in (scope.exclude or ()) or (
-            scope.tables != ("*",) and key not in (scope.tables or ())
-        ):
+        if key in excluded or ("*" not in wanted and key not in wanted):
             continue
         columns: Columns = {}
         ids: set[str] = set()
@@ -84,7 +85,10 @@ def _tables(api, scope: Scope) -> Iterator[tuple[str, Columns]]:
             if not isinstance(label, str) or not label.strip():
                 raise ValueError("airtable_page_invalid")
             columns[fid] = label, kind
-        yield key, columns
+        selected.append((key, columns))
+    if not selected or (wanted - {"*"}) - seen or excluded - seen:
+        raise ValueError("airtable_table_missing")
+    return selected
 
 
 def _cell(value, kind: str) -> str | None:
@@ -161,12 +165,20 @@ class Airtable(DelegatedSnapshot[Settings, Scope]):
             return self._unread_parts.get(root.removeprefix(prefix).partition(":")[0])
         return None
 
+    def _client(self):
+        settings = self.context.settings
+        return client(settings.api_endpoint, {"Authorization": f"Bearer {settings.token.reveal()}"})
+
+    def access(self) -> dict[str, Grant]:
+        # Without profiles the delegated scan would clear grants without checking the schema.
+        if self.context.scope.tables and not self.context.settings.profiles:
+            with self._client() as api:
+                _tables(api, self.context.scope)
+        return super().access()
+
     def documents(self) -> Iterator[Document]:
         scope = self.context.scope
-        settings = self.context.settings
-        with client(
-            settings.api_endpoint, {"Authorization": f"Bearer {settings.token.reveal()}"}
-        ) as api:
+        with self._client() as api:
             for table, columns in _tables(api, scope):
                 path = f"/v0/{scope.base_id}/{table}"
                 params: dict[str, object] = {

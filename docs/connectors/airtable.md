@@ -56,11 +56,14 @@ exclude_fields = ["fld00000000000007"]
 
 You can list table IDs in `tables` instead of `"*"`. Both exclusions are optional.
 Use `exclude` to skip tables and `exclude_fields` to skip columns across the base.
+Every table ID in `tables` and `exclude` must exist in the base. If an ID is
+missing, the schema is empty or no tables remain selected, the run stops with
+`airtable_table_missing`. Check the token's access and correct any stale IDs.
 Review hidden columns before the first sync. Anyone in `readers` can see every
 indexed field with fixed permissions.
 
 Each walk reads the [base schema](https://airtable.com/developers/web/api/get-base-schema).
-fyrr uses the field names and order from Airtable. It reads text, numbers, dates,
+fyrr uses the field names and order from Airtable. It reads text, numbers (including `count`), dates,
 choices, checkboxes, barcode text and simple formula or rollup results. It skips
 attachments, people, linked records, buttons and unknown field types.
 
@@ -77,7 +80,9 @@ out, and so are unchecked boxes.
 | `project` | The table ID |
 
 A record keeps its ID when you switch to `tables`. Two complete walks must miss a
-record before fyrr removes it, including when you delete or exclude a table.
+record before fyrr removes it. With `tables = ["*"]`, this includes a table that
+disappears while others remain selected. You can also remove an ID from `tables`
+or add an existing table to `exclude`. Keep at least one table selected.
 If a table returns `403` on its first page, fyrr keeps its indexed records and
 continues with the other tables. A later page failure stops the walk without
 deleting anything.
