@@ -1,13 +1,14 @@
 """Asana project scans through the installed provider and a loopback API."""
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 from itertools import product
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fake_http import JsonHandler, Serving
 
-from fyrr_connectors import SourceContext, testkit
+from fyrr_connectors import SourceContext, _http, runtime, testkit
+from fyrr_connectors.config import ConfigError
 
 TASK = {
     "gid": "81",
@@ -72,6 +73,10 @@ def test_project_tasks(asana):
     page = {"data": [SECOND], "next_page": None}
     first, second = asana("content", page).documents[0]["body"]["changes"]
     assert first["root_id"] == "asana:task:81"
+    assert (
+        first["source_revision"]
+        == "338d82e68263781a199ec6c06919259c4063e85355823cc8e117f1db32899473"
+    )
     assert first["readers"] == second["readers"] == ["grp:ops"]
     assert first["sections"][0]["text"] == "Přehled\n\n修正 🦊"
     assert first["metadata"] == {
@@ -246,3 +251,206 @@ def test_two_pass_grants_match_the_intersection_for_each_reader(monkeypatch):
             assert grant.permission_revision.startswith(f"fyrr:proof:v1:{revision}:") == bool(
                 grant.readers
             )
+
+
+ALL = {"workspace_gid": "99", "projects": ["*"]}
+PUBLIC = {"gid": "42", "archived": False, "public": True}
+OTHER = {"gid": "13", "archived": False, "privacy_setting": "public_to_workspace"}
+ONLY_42 = {**SECOND, "projects": [{"gid": "42"}]}
+ONLY_13 = {**TASK, "gid": "83", "projects": [{"gid": "13"}]}
+PROJECTS = "workspaces/99/projects"
+
+
+def page(*items, more=False):
+    return {"data": items, "next_page": NEXT if more else None}
+
+
+@pytest.fixture
+def workspace(monkeypatch):
+    monkeypatch.setenv("FYRR_ASANA_TOKEN", "main")
+    monkeypatch.setenv("FYRR_ASANA_READER", "reader")
+    monkeypatch.setattr(_http.time, "sleep", lambda delay: None)
+    calls = []
+    replies = {
+        PROJECTS: page(PUBLIC, OTHER),
+        "projects/42/tasks": page(TASK, ONLY_42),
+        "projects/13/tasks": page(TASK, ONLY_13),
+    }
+
+    class Handler(JsonHandler):
+        def do_GET(self):
+            url = urlsplit(self.path)
+            query = parse_qs(url.query)
+            path = url.path.removeprefix("/api/1.0/")
+            fields = {"archived", "public", "privacy_setting"}
+            if path == PROJECTS and (
+                query.get("limit") != ["100"]
+                or not fields <= set(query["opt_fields"][0].split(","))
+            ):
+                return self.send_json(400, {})
+            if "offset" in query:
+                if query["offset"] != [NEXT["offset"]]:
+                    return self.send_json(400, {})
+                path += "+"
+            if self.headers["Authorization"] == "Bearer reader":
+                path = "reader/" + path
+            calls.append(path)
+            reply = replies.get(path, 400)
+            if isinstance(reply, int):
+                return self.send_json(reply, {})
+            self.send_json(200, reply)
+
+    with Serving(Handler) as server:
+
+        def source(scope=ALL, known=None, sync=False):
+            settings = {"token": {"env": "FYRR_ASANA_TOKEN"}, "api_endpoint": server.endpoint}
+            if sync:
+                settings["profiles"] = [{"user_id": "alice", "token": {"env": "FYRR_ASANA_READER"}}]
+            data = {
+                "provider": "asana",
+                "source_id": "docs",
+                "scope": scope,
+                "settings": settings,
+                "permissions": "sync" if sync else "fixed",
+                "readers": [] if sync else ["grp:ops"],
+                "limits": asdict(testkit.DEFAULT_LIMITS),
+            }
+            chunks = iter([list(known.items())]) if known is not None else iter([])
+            return runtime.open_connector(
+                data,
+                revision_view=(lambda roots: known, lambda: next(chunks, []))
+                if known is not None
+                else None,
+            )
+
+        yield source, replies, calls
+
+
+def changes(source):
+    return [row for batch in source.content(None) for row in batch.changes.to_pylist()]
+
+
+def test_workspace_projects(workspace):
+    from fyrr_connectors.asana.config import Scope
+
+    source, replies, calls = workspace
+    for invalid in (
+        {},
+        {"workspace_gid": "99"},
+        {"projects": ["42"]},
+        {**ALL, "project_gid": "42"},
+        {"project_gid": "42", "exclude": ["13"]},
+        {**ALL, "workspace_gid": "0"},
+        {**ALL, "workspace_gid": "99\n"},
+        {**ALL, "projects": []},
+        {**ALL, "projects": ["*", "13"]},
+        {**ALL, "projects": ["13", "13"]},
+        {**ALL, "projects": [""]},
+        {**ALL, "exclude": ["*", "42"]},
+        {**ALL, "exclude": ["13", "13"]},
+    ):
+        with pytest.raises(ConfigError):
+            Scope.parse(invalid)
+    replies[PROJECTS] = page(
+        PUBLIC,
+        {**PUBLIC, "gid": "14", "archived": True},
+        {**PUBLIC, "gid": "15", "public": False},
+        {**OTHER, "gid": "16", "privacy_setting": "private_to_team"},
+        {**PUBLIC, "gid": "17"},
+    )
+    scope = {**ALL, "exclude": ["17"]}
+    assert len(changes(source(scope))) == 2
+    assert calls == [PROJECTS, "projects/42/tasks"]
+    replies[PROJECTS]["next_page"] = NEXT
+    replies[PROJECTS + "+"] = page(OTHER)
+    for select in (scope, {**scope, "projects": ["13", "42", "17"]}):
+        rows = changes(source(select))
+        assert [r["root_id"] for r in rows] == ["asana:task:81", "asana:task:82", "asana:task:83"]
+        assert {r["project"] for r in rows} == {"99"}
+
+
+def test_workspace_requires_complete_selection(workspace):
+    source, replies, calls = workspace
+    for selection, answer in (
+        (ALL, page()),
+        (ALL, page(PUBLIC, PUBLIC)),
+        (ALL, page({**PUBLIC, "public": False})),
+        (ALL, page(PUBLIC, {"gid": "13", "public": True})),
+        (ALL, page(PUBLIC, {"gid": "13", "archived": False})),
+        (ALL, page(PUBLIC, {**OTHER, "privacy_setting": "unknown"})),
+        (ALL, page(PUBLIC, {**OTHER, "archived": 0})),
+        ({**ALL, "exclude": ["42"]}, page(PUBLIC)),
+        ({**ALL, "exclude": ["77"]}, page(PUBLIC)),
+        ({**ALL, "projects": ["42", "77"]}, page(PUBLIC)),
+        (ALL, page(PUBLIC, more=True)),
+    ):
+        replies[PROJECTS] = answer
+        replies[PROJECTS + "+"] = 500
+        for method in ("content", "listing", "permissions"):
+            calls.clear()
+            scan = source(selection, {"asana:task:81": "old"}, sync=True)
+            with pytest.raises(ValueError, match=r"asana_projects_invalid|transient_failure"):
+                next(getattr(scan, method)(None))
+            assert set(calls) <= {PROJECTS, PROJECTS + "+"}
+
+
+def test_workspace_personal_access(workspace, monkeypatch):
+    source, replies, _ = workspace
+    scope = {**ALL, "projects": ["42", "13"]}
+    known = {r["root_id"]: r["source_revision"] for r in changes(source(scope, sync=True))}
+    replies["reader/projects/42/tasks"] = 403
+    replies["reader/projects/13/tasks"] = page({**TASK, "projects": [{"gid": "13"}]}, ONLY_13)
+    for denial in ("reader", "continuation", "main"):
+        if denial == "continuation":
+            replies["reader/projects/42/tasks"] = page(ONLY_42, more=True)
+            replies["reader/projects/42/tasks+"] = 403
+        if denial == "main":
+            replies["projects/42/tasks"] = 403
+        grants = next(source(scope, known, sync=True).permissions(None)).documents
+        reader = ("usr:profile:docs:alice",)
+        assert {g.root_id: g.readers for g in grants} == {
+            "asana:task:81": reader,
+            "asana:task:82": (),
+            "asana:task:83": reader,
+        }
+    for status in (401, 404, 500):
+        replies["projects/42/tasks"] = status
+        with pytest.raises(ValueError, match=r"http_failure|transient_failure"):
+            next(source(scope, known, sync=True).permissions(None))
+    monkeypatch.setattr(_http, "MAX_PAGES", 1)
+    with pytest.raises(ValueError, match="request_limit"):
+        next(source(scope, known, sync=True).permissions(None))
+
+
+def test_workspace_partial_and_confirmed_deletes(workspace):
+    source, replies, calls = workspace
+    known = {r["root_id"]: r["source_revision"] for r in changes(source())}
+    replies["projects/13/tasks"] = page({**ONLY_13, "notes": "změna"})
+    replies["tasks/81"] = {"data": TASK}
+    replies["tasks/82"] = 403
+    for status, reason in ((403, "forbidden"), (404, "not_found"), (500, "transient_failure")):
+        replies["projects/42/tasks"] = status
+        scan = source(known=known)
+        assert [(r["op"], r["root_id"]) for r in changes(scan)] == [("upsert", "asana:task:83")]
+        assert scan._unread_counts() == {reason: 1}
+        assert next(source(known=known).listing(None)).root_ids == sorted(known)
+        assert not next(source().listing(None)).complete
+    # A missing task that no longer belongs to any project can still leave.
+    replies["tasks/82"] = {"data": {**ONLY_42, "projects": []}}
+    assert [(r["op"], r["root_id"]) for r in changes(source(known=known))] == [
+        ("upsert", "asana:task:83"),
+        ("delete", "asana:task:82"),
+    ]
+    replies["projects/42/tasks"] = page(TASK, more=True)
+    replies["projects/42/tasks+"] = 500
+    with pytest.raises(ValueError, match="transient_failure"):
+        changes(source(known=known))
+    replies["projects/42/tasks"] = page(TASK)
+    for projects in (page(PUBLIC, OTHER), page(OTHER)):
+        replies[PROJECTS] = projects
+        replies["projects/13/tasks"] = page(TASK, ONLY_13)
+        calls.clear()
+        assert [(r["op"], r["root_id"]) for r in changes(source(known=known))] == [
+            ("delete", "asana:task:82")
+        ]
+        assert calls.count(PROJECTS) == calls.count("projects/13/tasks") == 2
