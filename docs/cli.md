@@ -2,9 +2,8 @@
 
 > **In short**
 >
-> - Look up any `fyrr context`, `fyrr search`, `fyrr mcp`, `fyrr config`, `fyrr reader` or `fyrr writer`
->   command here: what it does, its flags, what it prints and what a failure means.
-> - The reader-only build has `search`, `context`, `reader` and `config` only.
+> - Look up command options, outputs and exit codes for both builds.
+> - The reader-only build has `search`, `context`, `remember`, `send`, `recall`, `reader` and `config` only.
 > - Setting up a deployment? Start with [deployment](deployment.md). Running one? See
 >   [operations](operations.md).
 
@@ -30,6 +29,7 @@ fyrr reader search "refund policy" --limit 5
 | Validate or inspect the configuration | [`fyrr config`](#fyrr-config) |
 | Search one local folder from an agent | [`fyrr mcp`](#fyrr-mcp) (needs v0.3.0) |
 | Give a worker cited passages from a shared reader | [`fyrr context`](#fyrr-context) (needs v0.3.0) |
+| Save a private task note or send a finding to a worker | [`fyrr remember`](#fyrr-remember), [`fyrr send`](#fyrr-send), [`fyrr recall`](#fyrr-recall) (needs v0.3.0) |
 | Search from a terminal or a script | [`fyrr search`](#fyrr-search) (needs v0.3.0) |
 | Serve MCP or HTTP | [`fyrr reader`](#fyrr-reader) |
 | Read sources and publish | [Sync sources](#sync-sources), [Commit](#commit), [Serve](#serve) |
@@ -43,7 +43,7 @@ fyrr reader search "refund policy" --limit 5
 ## Global options and exit codes
 
 - **`--config FILE`**, or the variable `FYRR_CONFIG`, names the configuration file. The
-  default is `fyrr.toml`. The `mcp` and `context` commands ignore this file.
+  default is `fyrr.toml`. The `mcp`, `context`, `remember`, `send` and `recall` commands ignore this file.
 - **`fyrr --version`** prints the version and the build: `full build` or
   `reader-only build`.
 - **`--help`** works on every command.
@@ -233,6 +233,75 @@ when known. `committed_at` dates its publication in fyrr.
 
 These statuses exit 0. Check each item before quoting. Input limits and
 error exits are the same as for search. The URI byte limit is 4096.
+
+## `fyrr remember`
+
+**Needs v0.3.0.** Both builds can save a private task note, [send a finding](#fyrr-send)
+or [recall it](#fyrr-recall) through a [trusted runner](../examples/software-factory/handoff/README.md).
+The runner binds each worker to a job, its allowed readers and its deadline.
+These commands never open local storage. The four reader MCP tools stay read-only.
+
+| Command | Effect |
+| --- | --- |
+| `remember [--id ID]` | Save a private note from stdin. |
+| `remember --id ID --inspect` | Read the owner's copy and delivery status without stdin. |
+| `remember --id ID --replace VERSION` | Replace text and reason from stdin, keeping the audience and sources. |
+| `remember --id ID --withdraw VERSION` | Stop further pickup without reading stdin. |
+
+The runner sets `FYRR_HANDOFF` to its callback URL and supplies `FYRR_HANDOFF_KEY`
+as a per-worker bearer token of visible ASCII characters without spaces. Use HTTPS
+or HTTP on a numeric loopback address. Omit credentials, query and fragment.
+Loopback HTTP bypasses proxies. HTTPS respects [proxy settings](network.md).
+The CLI sends one POST with a 15-second timeout and follows no redirects.
+
+For a new note or send, pass one UTF-8 JSON object on stdin, at most 16 KiB
+including escapes. Use nonblank text and reason and list every source in
+`evidence_refs`. For a replacement, omit `evidence_refs`. Extra fields are refused.
+
+```sh
+printf '%s\n' '{"text":"Čaj 📦","reason":"timeout","evidence_refs":["incident:7"]}' | fyrr remember
+```
+
+The runner generates an ID unless you supply one. To retry safely after losing a
+reply, generate and save a random ID of 32 lowercase hexadecimal digits before
+the first request. Repeat the same command with the same ID and input. For edits
+and withdrawals use the current positive version from `--inspect`.
+
+All three commands print one JSON object followed by a newline on success.
+Check the returned `id`, `version` and `status`. A note is `saved`, a delivery is
+`pending` until `received`, and withdrawal returns `withdrawn`. A receipt with
+`status` of `unavailable` is a valid reply. Inspect before retrying delivery.
+
+| Exit | Result |
+| --- | --- |
+| 0 | HTTP 200 with a JSON object of at most 32 KiB and no `error` field, on stdout. |
+| 1 | `withheld` for unknown or denied references, `stale_edit` for a version conflict, or `unavailable` for a runner failure. Transport failures, redirects, malformed or oversized replies and unrecognized errors give `runner_unavailable`. |
+| 2 | `invalid_input` for invalid input or `invalid_request` for a rejected request. Command syntax errors print usage. |
+| 78 | `configuration_invalid` for a missing or invalid endpoint or token. No connection is made. |
+
+Errors other than usage print only a code such as `{"error":"withheld"}` on
+stderr. The same error codes apply to HTTP 200, 4xx and 5xx runner errors.
+
+## `fyrr send`
+
+| Command | Effect |
+| --- | --- |
+| `send RECIPIENT [--conclusion] [--id ID]` | Send one finding to an allowed agent or the current `reviewer`. |
+
+Use the [same environment, stdin and retry rules as remember](#fyrr-remember).
+Give a single name of at most 128 bytes in UTF-8 without whitespace or control
+characters. Only the opaque ID goes to the inbox. With `--conclusion`, pickup
+requires an independent pass. Reviewers always need that pass.
+
+## `fyrr recall`
+
+| Command | Effect |
+| --- | --- |
+| `recall ID` | Read the current text and reason under live grants without stdin. |
+
+Use the [same runner and exit codes as remember](#fyrr-remember). The runner
+checks assignment, revision, branch, lifetime and access to every source again.
+A new assignee does not inherit the previous worker's findings.
 
 ## `fyrr search`
 

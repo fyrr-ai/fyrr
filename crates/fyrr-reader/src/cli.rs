@@ -1,15 +1,59 @@
 //! Reader commands and the shared reader client.
 
 pub mod context;
+pub mod handoff;
 
 use crate::error::*;
 use clap::{Args, Subcommand};
 use fyrr_core::config::{LoadedConfig, ProcessEnvironment, Severity};
 use fyrr_core::exit;
+use fyrr_core::http_api::Object;
 use fyrr_core::mcp::{OutputMode, SearchHit, SearchOutput};
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Read};
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Duration;
+
+#[allow(clippy::print_stderr)]
+fn fail(code: u8, message: &str) -> ExitCode {
+    eprintln!("{{\"error\":\"{message}\"}}");
+    ExitCode::from(code)
+}
+
+fn input<T: serde::de::DeserializeOwned>(limit: u64) -> Option<T> {
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > limit {
+        return None;
+    }
+    let Object(input) = serde_json::from_slice(&bytes).ok()?;
+    Some(input)
+}
+
+// Both callers validate the endpoint with secure_url before attaching a bearer token.
+async fn post(
+    url: url::Url,
+    key: &str,
+    request: &impl serde::Serialize,
+) -> std::result::Result<reqwest::Response, reqwest::Error> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .timeout(Duration::from_secs(15));
+    if url.scheme() == "http" {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()?
+        .post(url)
+        .bearer_auth(key)
+        .json(request)
+        .send()
+        .await
+}
 
 /// Read-only serving commands; present in both builds.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]

@@ -2,9 +2,10 @@
 
 A worker can keep a private note or ask a teammate to pick it up after a restart.
 The sender gets a stable reference and can correct or withdraw the finding.
-This Python runner example needs v0.3.0. The Rust CLI does not expose these commands yet.
+Both builds provide [worker commands](../../../docs/cli.md#fyrr-remember) in v0.3.0.
 
-With the full `fyrr` on PATH, run the two-worker example from the repository root.
+Put the full `fyrr` on PATH for the local deployment. Set `FYRR_READER_BIN` to
+the reader-only executable to repeat the worker calls with that build too.
 
 ```sh
 cd clients/python
@@ -25,9 +26,28 @@ a shared SQLite job database in a runner-owned directory with mode `0700`. Keep 
 database, lock file, source credentials and raw task operations outside worker
 sandboxes. Only the runner accesses the writer. Reader MCP tools stay read-only.
 
-Import `Handoff` from `handoff` with `examples/software-factory` on the Python path.
-For each request, call
-`Handoff(memory, reviewer, passed, inbox).run(job, actor, key, argv, stdin)`.
+With `examples/software-factory` on the Python path, start the callback in
+the trusted runner. Supply an `authenticate(token)` function that looks up
+the current `(job, actor)` or returns `None` for an unknown or revoked token.
+In `authenticate`, compare tokens with `hmac.compare_digest` or look up a hash of the token.
+
+```python
+from handoff import Handoff, callback
+
+runner = Handoff(memory, reviewer, passed, inbox)
+with callback(runner, authenticate) as server:
+    endpoint = f"http://127.0.0.1:{server.server_port}"
+    # Give each worker this endpoint and its own token through the scheduler.
+    server.serve_forever()
+```
+
+Set `FYRR_HANDOFF` to the endpoint and inject a separate random
+`FYRR_HANDOFF_KEY` into each worker's environment. Keep the example on
+loopback. For remote workers provide a trusted HTTPS endpoint. The CLI posts
+`{"id":null,"argv":["remember"],"body":{...}}` with bearer authentication.
+The callback generates a reference for a new finding with a null ID.
+Commands without stdin use a null body. Only the runner supplies the job and
+actor to `runner.run(job, actor, key, argv, stdin)`.
 
 - Authenticate the actor and load the original job, its current allowed readers
   and maximum deadline from the scheduler. Use tenant-local identities and a fresh
@@ -50,22 +70,27 @@ For each request, call
 
 ## Worker requests
 
-| Arguments in `argv` | Effect |
-| --- | --- |
-| `remember` | Save privately. |
-| `send AGENT` | Address one allowed worker. Add `--conclusion` for independent review. |
-| `send reviewer` | Pin the current reviewer and require an independent pass. |
-| `recall` | Read the current version under live grants. |
-| `inspect` | Read the owner's copy and delivery status. |
-| `replace VERSION` | Replace text and reason, keeping the audience and sources. |
-| `withdraw VERSION` | Stop further pickup. |
+Generate a fresh `id` with `uuid4().hex` and persist it before a send that
+may need retrying. Pipe one JSON object to the command. The CLI accepts up to
+16 KiB. Task memory also limits the complete stored record to 16 KiB.
 
-For a new finding, stream one JSON object on stdin. For a replacement, omit
-`evidence_refs`. Task memory limits the complete stored record to 16 KiB.
+```sh
+# Sender. Use fyrr remember without a recipient for a private note.
+printf '%s\n' '{"text":"Čaj 📦","reason":"timeout","evidence_refs":["incident:7"]}' |
+  fyrr send reviewer --conclusion --id "$id"
+fyrr remember --id "$id" --inspect
+printf '%s\n' '{"text":"Čaj 📦 arrived","reason":"retested"}' |
+  fyrr remember --id "$id" --replace 1
 
-```json
-{"text":"Čaj 📦","reason":"timeout","evidence_refs":["incident:7"]}
+# Reviewer, with its own token, after an independent pass.
+fyrr recall "$id"
+
+# Sender, to stop further pickup.
+fyrr remember --id "$id" --withdraw 2
 ```
+
+Use `fyrr send AGENT` to address one allowed worker by name. Add
+`--conclusion` to require an independent pass even for a non-reviewer.
 
 A private note is `saved`. A successful callback makes the finding `pending` until
 pickup. A successful recipient recall records `received`, even if the callback
