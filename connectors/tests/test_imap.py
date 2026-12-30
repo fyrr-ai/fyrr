@@ -22,6 +22,7 @@ from mail_parts import bodies, check_repair, wire_headers
 from fyrr_connectors import runtime, testkit
 from fyrr_connectors.config import ConfigError
 from fyrr_connectors.imap.config import Scope
+from fyrr_connectors.validate import MAX_CURSOR_BYTES
 
 
 @pytest.fixture(scope="module")
@@ -621,6 +622,76 @@ def test_unreadable_during_refresh(mailbox, monkeypatch, commands):
             assert not any(b"BODY" in c for c in commands)
     assert len(known) == 9
     assert len(deleted) == 1 and deleted[0].endswith(":Reports:13:7")
+
+
+@pytest.mark.parametrize("switch", [False, True], ids=["refused", "scope-switch"])
+def test_large_refresh(mailbox, monkeypatch, commands, switch):
+    settings, _, responses = mailbox
+    scope = {"mailboxes": ["Archive", "Ops Team", "Reports"]}
+    listing = b'LIST "" "*"'
+    folders = [
+        b'* LIST () "/" Archive\r\n',
+        b'* LIST () "/" "Ops Team"\r\n',
+        b'* LIST () "/" Reports\r\n',
+    ]
+    responses[listing] = b"".join(folders)
+    reports = responses.copy()
+    reports[b'EXAMINE "Reports"'] = reports[b'EXAMINE "Ops Team"']
+    responses[b'EXAMINE "Reports"'] = reports
+    # The first run reaches the end of Ops Team, beyond the exact proof budget.
+    monkeypatch.setattr("fyrr_connectors.imap.connector.MAX_REQUESTS", 811)
+    monkeypatch.setattr("fyrr_connectors.imap.connector.MAX_ENTRIES", 900)
+    responses[b'EXAMINE "Ops Team"'] = b"* 805 EXISTS\r\n* OK [UIDVALIDITY 13] epoch\r\n"
+    responses[FETCH_FLAGS] = b""
+    prefix = f"imap:ops@127.0.0.1:{settings['port']}:Ops%20Team:13:"
+    old = "a" * 64
+    known = {f"old:{i}": old for i in range(500 if switch else 1)}
+    archive = prefix.replace("Ops%20Team", "Archive")
+    known[archive + "7"] = known[archive + "9"] = old
+    refused = set()
+    for uid in range(1, 806):
+        responses[FETCH_FLAGS] += b"* %d FETCH (UID %d FLAGS ())\r\n" % (uid, uid)
+        responses[_fetch(uid)] = _literal(b"UID %d FLAGS () " % uid, b"\r\nBody", seq=uid)
+        if not switch:
+            if uid > 3:
+                known[prefix + str(uid)] = old
+            if uid <= 6:
+                refused.add(prefix + str(uid))
+
+    cursor = None
+    for attempt in range(3):
+        commands.clear()
+        if attempt:
+            responses[listing] = b"".join(reversed(folders))
+        if attempt == 2:
+            # Archive was inaccessible before the saved position. It still
+            # needs the new readers when the server lets us back in.
+            reports[b'EXAMINE "Archive"'] = reports[b'EXAMINE "Reports"']
+            responses[b'EXAMINE "Archive"'] = reports
+        try:
+            for batch in _scan(settings, scope, known, reader="grp:new").content(cursor):
+                cursor = batch.cursor
+                assert len(cursor.encode()) <= MAX_CURSOR_BYTES
+                for row in batch.changes.to_pylist():
+                    root = row["root_id"]
+                    if row["op"] == "delete":
+                        del known[root]
+                    elif root not in refused:
+                        known[root] = row["source_revision"]
+        except RuntimeError as error:
+            assert not attempt and str(error) == "request_limit"
+        bodies = [c for c in commands if b"BODY" in c]
+        if attempt == 1:
+            assert bodies == [_fetch(7), _fetch(9)]
+            assert sum(":Reports:" in root for root in known) == 2
+            assert not any(root.startswith("old:") for root in known)
+        if attempt == 2:
+            assert bodies[:2] == [_fetch(7), _fetch(9)]
+            assert bodies[2:] == ([] if switch else [_fetch(1), _fetch(2), _fetch(3)])
+    assert len(known) == (809 if switch else 806)
+    assert {root for root, revision in known.items() if revision == old} == {
+        prefix + str(uid) for uid in (() if switch else (4, 5, 6))
+    }
 
 
 def test_folders(mailbox, commands):

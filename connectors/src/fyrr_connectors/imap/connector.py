@@ -7,14 +7,14 @@ import imaplib
 import json
 import re
 import ssl
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from email import policy
 from email.message import EmailMessage, MIMEPart
 from email.parser import BytesParser
 from fnmatch import fnmatchcase
-from functools import cached_property
+from functools import cached_property, partial
 from itertools import chain, islice, pairwise
 from urllib.parse import quote
 
@@ -26,7 +26,7 @@ from .._snapshot import MAX_ENTRIES, MAX_KNOWN, Document
 from ..arrow import Location, Section, Upsert, document_changes
 from ..connector import ContentBatch, ContentBatcher, SourceContext, _scan_batches
 from ..local_files import _fit
-from ..validate import MAX_CURSOR_BYTES
+from ..validate import MAX_CURSOR_BYTES, MAX_ID_BYTES
 from . import config
 
 MAX_BYTES = 16 << 20
@@ -210,7 +210,7 @@ def _folders(client, scope: config.Scope) -> list[str]:
     folders = [name for name in eligible if name in selected and not name.startswith(prefixes)]
     if not folders:
         raise ValueError("imap_selection_empty")
-    return folders
+    return sorted(folders, key=lambda name: quote(name, safe=""))
 
 
 def _attributes(row: bytes) -> tuple[bytes, bool]:
@@ -439,78 +439,28 @@ class _Message(Document):
         return replace(row, sections=sections, source_revision=digest.hexdigest())
 
 
-# Reserve room for the stamp, separators and up to 16 immutable bad UIDs.
-# Base85 stores four bytes in five characters.
+# Reserve room for the stamp, separators and one root ID. Base85 stores a
+# 16-byte fingerprint in 20 characters. The progress marker always fits.
 _MAX_QUARANTINES = 16
-_PROOF_BYTES = (MAX_CURSOR_BYTES - 73) * 4 // 5 - 16 * _MAX_QUARANTINES
+_MAX_PROOFS = (MAX_CURSOR_BYTES - MAX_ID_BYTES - 78) // 20 - _MAX_QUARANTINES
+
+
+def _position(root: str) -> tuple[str, str, int]:
+    _, folder, epoch, uid = root.rsplit(":", 3)
+    return folder, epoch, int(uid)
 
 
 def _fingerprint(root: str, revision: str) -> bytes:
     return hashlib.blake2b(f"{root}\0{revision}".encode(), digest_size=16).digest()
 
 
-def _unpack(data: bytes) -> set[bytes]:
+def _pack(hashes: set[bytes]) -> str:
+    return base64.b85encode(b"".join(sorted(hashes))).decode()
+
+
+def _unpack(saved: str) -> set[bytes]:
+    data = base64.b85decode(saved)
     return {data[i : i + 16] for i in range(0, len(data), 16)}
-
-
-def _blocks(roots: set[str], count: int) -> list[list[str]]:
-    # Keep offsets local. A new message refused by the writer must not
-    # shift the positions of every subsequent message in the mailbox.
-    blocks: list[list[str]] = [[] for _ in range(count)]
-    for root in sorted(roots):
-        bucket = int.from_bytes(hashlib.blake2b(root.encode(), digest_size=4).digest())
-        blocks[bucket % count].append(root)
-    return blocks
-
-
-def _digest(roots: list[str], revisions: dict[str, str]) -> bytes:
-    digest = hashlib.blake2b(digest_size=16)
-    for root in roots:
-        digest.update(f"{root}\0{revisions[root]}\0".encode())
-    return digest.digest()
-
-
-def _verified(saved: str, known: dict[str, str]) -> dict[str, str]:
-    if "," not in saved:
-        proofs = _unpack(base64.b85decode(saved))
-        return {r: v for r, v in known.items() if _fingerprint(r, v) in proofs}
-    parts = saved.split(",")
-    verified: dict[str, str] = {}
-    for roots, part in zip(_blocks(set(known), len(parts)), parts, strict=True):
-        data = base64.b85decode(part)
-        bits = data[16:]
-        selected = [
-            root
-            for i, root in enumerate(roots)
-            if i // 8 < len(bits) and bits[i // 8] & (1 << (i % 8))
-        ]
-        if _digest(selected, known) == data[:16]:
-            verified.update((root, known[root]) for root in selected)
-    return verified
-
-
-def _checkpoint(known: dict[str, str], refreshed: dict[str, str]) -> str:
-    # Prefer individual proofs. For large refreshes, allow one bit per root
-    # and spend the remaining cursor space on independent block digests.
-    if 16 * len(refreshed) <= _PROOF_BYTES:
-        return base64.b85encode(
-            b"".join(sorted(_fingerprint(r, v) for r, v in refreshed.items()))
-        ).decode()
-    roots = known.keys() | refreshed.keys()
-    if len(roots) > MAX_ENTRIES:
-        return ""  # A reset can temporarily leave two generations indexed.
-    # Budget 16 bytes per digest plus mask rounding and separators.
-    count = min(512, (_PROOF_BYTES - (len(roots) + 7) // 8) // 20)
-    parts = []
-    for block in _blocks(roots, count):
-        bits = bytearray((len(block) + 7) // 8)
-        selected = []
-        for i, root in enumerate(block):
-            if root in refreshed:
-                bits[i // 8] |= 1 << (i % 8)
-                selected.append(root)
-        parts.append(base64.b85encode(_digest(selected, refreshed) + bits).decode())
-    return ",".join(parts)
 
 
 class IMAP(DelegatedSnapshot[config.Settings, config.Scope]):
@@ -519,6 +469,8 @@ class IMAP(DelegatedSnapshot[config.Settings, config.Scope]):
 
     _reuse: dict[str, str] | None = None
     _quarantined: set[bytes] | None = None
+    _resume = ("", "", 0)
+    _deferred: set[bytes] | None = None
     _ids_only = False
 
     def __init__(self, context: SourceContext[config.Settings, config.Scope]) -> None:
@@ -553,43 +505,91 @@ class IMAP(DelegatedSnapshot[config.Settings, config.Scope]):
         # budget needs fresh rows. Keep legacy revisions as hashes of the actual text.
         binding = [
             vars(self.context.scope),
+            self.context.settings.host.lower(),
+            self.context.settings.port,
+            self.context.settings.username,
             self.context.permissions,
             sorted(self._fixed_readers),
             vars(self.context.limits),
         ]
-        stamp = "imap3:" + hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+        stamp = "imap4:" + hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
         known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
-        verified: dict[str, str] = {}
         quarantined: set[bytes] = set()
-        self._quarantined = quarantined
-        self._prior = known
+        verified: dict[str, str] = {}
+        resume = ""
+        deferred: set[bytes] = set()
+        incremental = not known
+        large = False
         if not self.context.full and cursor and cursor.startswith(stamp + ":"):
-            bad, _, proof = cursor[len(stamp) + 1 :].partition(":")
             try:
-                quarantined.update(_unpack(base64.b85decode(bad)))
-                verified = known.copy() if proof == "all" else _verified(proof, known)
+                bad, proof, retry, resume = cursor[len(stamp) + 1 :].split(":", 3)
+                if resume:
+                    _position(resume)
+                quarantined = _unpack(bad)
+                deferred = _unpack(retry)
+                large = proof == "-"
+                if proof == "all":
+                    incremental = True
+                elif not large:
+                    proofs = _unpack(proof)
+                    verified = {r: v for r, v in known.items() if _fingerprint(r, v) in proofs}
+                    incremental = verified == known and not resume
             except ValueError:
+                resume = ""
                 quarantined.clear()
-        incremental = verified == known
-        self._reuse = verified if verified or quarantined else None
+                deferred.clear()
+
+        self._prior = known
+        self._quarantined = quarantined
+        self._resume = _position(resume) if resume else ("", "", 0)
+        self._deferred = deferred
+        self._reuse = (known if incremental else verified) or None
         seen: set[str] = set()
         batcher = ContentBatcher(self.context.limits)
+        last = resume
+        complete = False
 
-        def checkpoint() -> str:
-            # Bad MIME is immutable under this UID. Keep its incident separate
-            # from evidence that the writer accepted a readable replacement.
-            bad = base64.b85encode(b"".join(sorted(quarantined))).decode()
-            proof = "all" if incremental else _checkpoint(known, verified)
-            return f"{stamp}:{bad}:{proof}"
+        def checkpoint(interrupted: bool) -> str:
+            # Progress is the last attempted UID, independent of which writes the
+            # writer accepted. Small refreshes can also retry retained revisions.
+            nonlocal large
+            # A folder that failed before the watermark still needs the new
+            # readers when it recovers. Retry it after finishing this pass.
+            retry = deferred.copy() if interrupted or not incremental else set()
+            if not incremental or deferred:
+                retry.update(_fingerprint(folder, "") for folder in self._unread_parts)
+            if len(retry) > _MAX_PROOFS:
+                # Too many gaps to remember individually. Finish this pass
+                # before requiring a new one.
+                retry.clear()
+                if not interrupted:
+                    return f"{stamp}:{_pack(quarantined)}:::"
+            large |= len(verified) + len(retry) > _MAX_PROOFS
+            if incremental or (large and not interrupted):
+                proof = "all"
+            elif large:
+                proof = "-"
+            else:
+                proof = _pack({_fingerprint(r, v) for r, v in verified.items()})
+            return (
+                f"{stamp}:{_pack(quarantined)}:{proof}:{_pack(retry)}:{last if interrupted else ''}"
+            )
 
-        def changes() -> Iterator[Upsert]:
-            # The snapshot counts every listed UID. Only downloaded messages have text.
+        def advance(root: str) -> None:
+            nonlocal last
+            last = root
+
+        def changes() -> Iterator[tuple[Upsert, Callable[[], None]]]:
+            nonlocal complete
             for doc in self._scan(seen):
                 if isinstance(doc, _Message):
                     if change := self._listed_change(doc, known, seen):
-                        yield change
+                        yield change, partial(advance, doc.root_id)
                     else:
-                        verified[doc.root_id] = known[doc.root_id]
+                        advance(doc.root_id)
+                        if not incremental and not large:
+                            verified[doc.root_id] = known[doc.root_id]
+            complete = True
             if quarantined:
                 quarantined.intersection_update(
                     _fingerprint(root, known.get(root, "")) for root in seen
@@ -597,9 +597,9 @@ class IMAP(DelegatedSnapshot[config.Settings, config.Scope]):
 
         sent = cursor
 
-        def save_progress() -> Iterator[ContentBatch]:
-            if not incremental and verified:
-                updated = checkpoint()
+        def save_progress(interrupted: bool) -> Iterator[ContentBatch]:
+            if last and (interrupted or resume or deferred or not incremental or sent != cursor):
+                updated = checkpoint(interrupted)
                 if updated != sent:
                     yield ContentBatch(changes=document_changes([]), cursor=updated)
 
@@ -613,21 +613,20 @@ class IMAP(DelegatedSnapshot[config.Settings, config.Scope]):
                 sections = batch.changes.column("sections")
                 for i, (root, revision) in enumerate(zip(roots, revisions, strict=True)):
                     if revision is None:
-                        known.pop(root, None)
                         verified.pop(root, None)
                     elif sections[i][0]["text"].as_buffer() == b"\0":
                         if len(quarantined) < _MAX_QUARANTINES:
                             quarantined.add(_fingerprint(root, known.get(root, "")))
-                    elif not incremental:
+                    elif not incremental and not large:
                         verified[root] = revision
-                sent = checkpoint()
+                sent = checkpoint(not complete)
                 yield replace(batch, cursor=sent)
         except RuntimeError as error:
             if str(error) == "request_limit":
-                # A verified prefix can consist entirely of unchanged rows.
-                yield from save_progress()
+                # A prefix of unchanged rows or a second walk may have no batch.
+                yield from save_progress(True)
             raise
-        yield from save_progress()
+        yield from save_progress(False)
 
     def _roots(self, known: dict[str, str]) -> set[str]:
         # Deletion confirmation and reconciliation only need current UIDs and flags.
@@ -695,8 +694,15 @@ class IMAP(DelegatedSnapshot[config.Settings, config.Scope]):
         settings = self.context.settings
         host = f"{settings.host.lower()}:{settings.port}"
         folder = quote(mailbox, safe="")
+        previous, validity, through = self._resume
         # A cold legacy scan already receives flags with the body of every UID.
-        if self._ids_only or self._reuse is not None or self.context.scope.mailboxes:
+        if (
+            self._ids_only
+            or self._reuse is not None
+            or self._quarantined
+            or previous
+            or self.context.scope.mailboxes
+        ):
             hidden = _flags(client) if int(count) else {}
             ids = sorted(hidden, key=int)
         else:
@@ -709,6 +715,7 @@ class IMAP(DelegatedSnapshot[config.Settings, config.Scope]):
             client.checked(client.noop())
             if len(ids) + len(client.untagged_responses.get("EXPUNGE", [])) < int(count):
                 raise ValueError("imap_search_invalid")
+        retry = self._deferred and _fingerprint(folder, "") in self._deferred
         for uid in ids:
             if hidden.get(uid):
                 continue
@@ -716,8 +723,11 @@ class IMAP(DelegatedSnapshot[config.Settings, config.Scope]):
             uri = f"imaps://{host}/{folder};UIDVALIDITY={epoch.decode()}/;UID={uid.decode()}"
             if (
                 self._ids_only
+                or folder < previous
+                or (folder == previous and epoch.decode() == validity and int(uid) <= through)
                 or (
-                    self._reuse is not None
+                    not retry
+                    and self._reuse is not None
                     and re.fullmatch("[a-f0-9]{64}", self._reuse.get(root, ""))
                 )
                 or (
