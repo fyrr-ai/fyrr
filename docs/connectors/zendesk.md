@@ -36,10 +36,10 @@ locale = "en-us"
 sections = ["*"]
 ```
 
-`sections = ["*"]` reads every public article in the chosen `locale`. The next content
-sync picks up articles in new sections and subsections. A scan reads up to 100 articles
-per request, so 5,000 articles take about 50 requests. If an article is missing, a second
-scan confirms the deletion. A failed or incomplete scan deletes nothing.
+`sections = ["*"]` (needs v0.3.0) reads every public article in the chosen `locale`.
+The next content sync picks up articles in new sections and subsections. A scan reads up
+to 100 articles per request, so 5,000 articles take about 50 requests. If an article is
+missing, a second scan confirms the deletion. A failed or incomplete scan deletes nothing.
 
 To select 1 to 64 sections, replace `sections = ["*"]` with `section_ids = [123456, 789012]`.
 List each subsection you want to include. **A wrong section ID gives no error**, because

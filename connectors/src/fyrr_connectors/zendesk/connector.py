@@ -133,7 +133,8 @@ def _document(
     if (
         not isinstance(title, str)
         or not title.strip()
-        or not isinstance(body, str)
+        or "body" not in article
+        or not isinstance(body, str | None)
         or updated.tzinfo is None
     ):
         raise ValueError("zendesk_article_invalid")
@@ -142,7 +143,7 @@ def _document(
         "zendesk-article",
         f"{origin}/hc/{locale}/articles/{identity}",
         title,
-        text(body),
+        text(body or ""),
         project=str(section),
         updated_at=updated,
     )

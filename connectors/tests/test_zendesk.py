@@ -99,7 +99,7 @@ def test_public_articles(zendesk):
     pages = [
         page(*restricted, more=True, cursor="a+/="),
         page(ARTICLE, cursor="end"),
-        page(second, more=True, cursor="a+/="),
+        page(second | {"body": ""}, more=True, cursor="a+/="),
         page(),
     ]
     result = run("content", *pages, sections=(42, 43))
@@ -115,6 +115,7 @@ def test_public_articles(zendesk):
         "labels": [],
     }
     assert other["root_id"] == "zendesk:article:en-us:11"
+    assert other["sections"][0]["text"] == second["title"]
     assert first["readers"] == other["readers"] == ["grp:support"]
     assert calls == [
         (f"/api/v2/help_center/en-us/sections/{section}/articles.json", params)
@@ -125,13 +126,17 @@ def test_public_articles(zendesk):
     calls.clear()
     start = page(ARTICLE, *restricted, more=True, cursor="a+/=")
     start["links"] = {"next": "https://other.invalid/articles"}
-    result = run("content", start, page(second), sections="*", token=True)
+    title_only = page(second | {"body": None})
+    result = run("content", start, title_only, sections="*", token=True)
     assert result.documents[0]["body"]["changes"] == [first, other]
     path = "/api/v2/help_center/en-us/articles"
     assert calls == [
         (path, {"page[size]": ["100"]}),
         (path, {"page[size]": ["100"], "page[after]": ["a+/="]}),
     ]
+
+    listing = run("reconcile", title_only, title_only, sections="*").documents[-1]["body"]
+    assert listing["complete"] and listing["root_ids"] == [other["root_id"]]
 
     pages[1] = page({**ARTICLE, "user_segment_ids": [4]})
     listing = run("reconcile", *pages, *pages, sections=(42, 43)).documents[-1]["body"]
@@ -213,7 +218,8 @@ def test_anonymous_access(zendesk):
             "visibility_invalid",
         ),
         ([page({**ARTICLE, "user_segment_ids": None})], "visibility_invalid"),
-        ([page({**ARTICLE, "body": None})], "article_invalid"),
+        ([page({k: v for k, v in ARTICLE.items() if k != "body"})], "article_invalid"),
+        ([page({**ARTICLE, "body": 123})], "article_invalid"),
         ([page(ARTICLE, more=0)], "pagination_invalid"),
         ([page(ARTICLE, more=True)], "pagination_invalid"),
         ([page(more=True, cursor="a"), page()], "pagination_invalid"),
