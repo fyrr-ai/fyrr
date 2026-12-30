@@ -218,13 +218,13 @@ def _c_function_name(node: Node) -> Node | None:
     return node
 
 
-def _scoped_name(data: bytes, node: Node) -> str:
+def _scoped_name(data: bytes, node: Node) -> list[str]:
     if node.type == "operator_cast":
         # Keep pointer and reference qualifiers on the target type, but not () const.
         declarator = node.child_by_field_name("declarator")
         while declarator:
             if declarator.type == "abstract_function_declarator":
-                return data[node.start_byte : declarator.start_byte].decode().rstrip()
+                return [data[node.start_byte : declarator.start_byte].decode().rstrip()]
             declarator = next(
                 (c for c in declarator.named_children if c.type.startswith("abstract_")), None
             )
@@ -236,8 +236,10 @@ def _scoped_name(data: bytes, node: Node) -> str:
         "method_index_expression",
         "dot_index_expression",
     }:
-        return ".".join(_scoped_name(data, c) for c in node.named_children if not c.is_extra)
-    return data[node.start_byte : node.end_byte].decode()
+        return [
+            part for c in node.named_children if not c.is_extra for part in _scoped_name(data, c)
+        ]
+    return [data[node.start_byte : node.end_byte].decode()]
 
 
 def _definitions(data: bytes, language: str) -> tuple[dict[int, dict[str, Any]], str | None]:
@@ -289,8 +291,13 @@ def _definitions(data: bytes, language: str) -> tuple[dict[int, dict[str, Any]],
             return {}, "symbol_limit"
         parent = parents[-1][1] if parents else namespace
         if language in {"cpp", "lua", "ruby"}:
-            scope, _, local = _scoped_name(data, name).rpartition(".")
-            if scope:
+            # A local name can contain dots, as in f<1.5> or S<Ts...>.
+            parts = _scoped_name(data, name)
+            if not parts:
+                return {}, "symbol_limit"
+            *scopes, local = parts
+            if scopes:
+                scope = ".".join(scopes)
                 parent = f"{parent}.{scope}" if parent else scope
         else:
             local = data[name.start_byte : name.end_byte].decode()

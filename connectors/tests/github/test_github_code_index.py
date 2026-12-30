@@ -298,11 +298,29 @@ def test_cpp_conversion_operators_and_specialization(github, index):
         "void sibling() {}\r\n"
         "A::operator const char*() const { return nullptr; }"
     ).encode()
-    github.branch(1, {"src/tea.cpp": data})
-    [doc] = index.sync().values()
-    meta = doc["metadata"]["connector_map"]
-    assert meta["extraction_status"] == "parsed"
-    symbols = [s["code_symbol"] for s in meta["sections"] if "code_symbol" in s]
+    templates = (
+        "namespace N { template <class... Ts> struct S<Ts...> {}; }\r\n"
+        "struct A { template <class... Ts> operator std::tuple<Ts...>() const { return {}; } };\r\n"
+        "template <> void N::f<1.5>() {}"
+    )
+    github.branch(1, {"src/tea.cpp": data, "src/templates.cpp": templates})
+    docs = {d["metadata"]["title"]: d["metadata"]["connector_map"] for d in index.sync().values()}
+
+    def definitions(path):
+        meta = docs[path]
+        assert meta["extraction_status"] == "parsed"
+        return [s["code_symbol"] for s in meta["sections"] if "code_symbol" in s]
+
+    assert [
+        (s["qualified_name"], s["enclosing_symbol"]) for s in definitions("src/templates.cpp")
+    ] == [
+        ("N", None),
+        ("N.S<Ts...>", "N"),
+        ("A", None),
+        ("A.operator std::tuple<Ts...>", "A"),
+        ("N.f<1.5>", "N"),
+    ]
+    symbols = definitions("src/tea.cpp")
     expected = [
         ("Tea", "class Tea", " { explicit operator bool() const { return true; } }", 2),
         ("Tea.operator bool", "explicit operator bool() const", " { return true; }", 2),
