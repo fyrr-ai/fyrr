@@ -589,7 +589,7 @@ def publish(writer, repo, event, data, *, limit=1000):
     return repo.status()[0]
 
 
-def branch_checks(rows, work, writer, ann, ben, read):
+def branch_checks(rows, work, writer, ann, ben, read, search):
     branch = publication.Source(work / "stable")
     branch.initialize(writer)
     branch.access(writer, 1, TEAM, minimum=1)
@@ -598,12 +598,6 @@ def branch_checks(rows, work, writer, ann, ben, read):
     local.write_bytes(b"fn stable() {}")
     tree = {path: local.read_bytes()}
     old = publish(writer, branch, 1, tree)
-
-    def search(source, user, version, word):
-        try:
-            return [h["root_id"] for h in source.search(user, writer, version, word)["hits"]]
-        except publication.Unavailable:
-            return None
 
     def closed(source, version):
         return (
@@ -616,22 +610,36 @@ def branch_checks(rows, work, writer, ann, ben, read):
     task(
         rows,
         "overlay",
-        published=before == [tree[path]] == read(branch, ben, old, path),
+        published=all(read(branch, user, old, path) == [tree[path]] for user in (ann, ben)),
         visible=search(branch, ann, old, "stable") == ["file:a.rs"],
-        private=search(branch, ben, old, "draftonly") == [],
+        private=all(search(branch, user, old, "draftonly") == [] for user in (ann, ben)),
     )
-    try:
-        branch.publish(writer, 2, None, None, {})
-    except ValueError as error:
-        incomplete = str(error) == "partial scan"
-    else:
-        incomplete = False
+
+    def rejected(event, revision, expected, files):
+        try:
+            branch.publish(writer, event, revision, expected, files)
+        except ValueError as error:
+            return str(error) == "partial scan"
+        return False
+
+    incomplete = rejected(2, None, None, {})
     scan = branch.status() == (old, "scan") and closed(branch, old)
+    sha = lookup.blob_sha(tree[path])
+    unrendered = (
+        rejected(
+            3,
+            "3" * 40,
+            {path: sha, "lib.rs": "0" * 40},
+            {path: publication.File(sha, (tree[path].decode(),))},
+        )
+        and branch.status() == (old, "scan")
+        and closed(branch, old)
+    )
 
     # Lose the first acknowledgement of a two-batch update. The reader now
     # has new bytes for a.rs while the dependent file has not been written.
     updated = {path: b"fn stable() { repair(); }", "lib.rs": b"fn repair() {}"}
-    target = replace(old, event=3, revision="3" * 40)
+    target = replace(old, event=4, revision="4" * 40)
     write = writer.write
 
     def interrupt(namespace, request):
@@ -640,13 +648,20 @@ def branch_checks(rows, work, writer, ann, ben, read):
 
     with patch.object(writer, "write", interrupt):
         try:
-            publish(writer, branch, 3, updated, limit=1)
+            publish(writer, branch, target.event, updated, limit=1)
         except httpx.ReadError:
             cancelled = True
         else:
             cancelled = False
     pending = branch.status() == (old, "write")
-    task(rows, "index_status", incomplete=incomplete, scan=scan, pending=pending)
+    task(
+        rows,
+        "index_status",
+        incomplete=incomplete,
+        scan=scan,
+        unrendered=unrendered,
+        pending=pending,
+    )
     task(
         rows,
         "refresh",
@@ -654,23 +669,26 @@ def branch_checks(rows, work, writer, ann, ben, read):
         stale=closed(branch, old),
         partial=closed(branch, target),
     )
-    # Check the gate after reconciling the lost reply, just before writing the dependency.
+
+    def write_blocked():
+        return branch.status() == (old, "write") and closed(branch, old) and closed(branch, target)
+
     branch = publication.Source(work / "stable")
+    reopened = write_blocked()
     blocked = False
 
     def repair(namespace, request):
         nonlocal blocked
         if any(row["id"] == "file:lib.rs" for row in request["upserts"]):
-            blocked = (
-                branch.status() == (old, "write") and closed(branch, old) and closed(branch, target)
-            )
+            blocked = write_blocked()
         return write(namespace, request)
 
     with patch.object(writer, "write", repair):
-        current = publish(writer, branch, 3, updated, limit=1)
+        current = publish(writer, branch, target.event, updated, limit=1)
     task(
         rows,
         "reindex",
+        reopened=reopened,
         blocked=blocked,
         ready=branch.status() == (target, None),
         repaired=all(read(branch, ann, current, p) == [data] for p, data in updated.items()),
@@ -685,7 +703,7 @@ def branch_checks(rows, work, writer, ann, ben, read):
     behind = publish(writer, replica, 1, tree)
     expected = replace(target, namespace=behind.namespace)
     refused = closed(replica, behind) and closed(replica, expected)
-    synced = publish(writer, replica, 3, updated)
+    synced = publish(writer, replica, target.event, updated)
     task(
         rows,
         "shipping",
@@ -693,7 +711,7 @@ def branch_checks(rows, work, writer, ann, ben, read):
         synced=replica.status() == (expected, None),
         complete=all(read(replica, ben, synced, p) == [data] for p, data in updated.items()),
     )
-    removed = publish(writer, branch, 4, {})
+    removed = publish(writer, branch, 5, {})
     return dict(
         branch=before == [tree[path]],
         removed=removed.revision is None and closed(branch, current) and closed(branch, removed),
@@ -713,6 +731,12 @@ def revisions(rows, files, docs, work, writer, ann, ben):
         except publication.Unavailable:
             return None
         return [r["text"].encode() for d in page["documents"] for r in d["records"]]
+
+    def search(source, user, version, word):
+        try:
+            return [h["root_id"] for h in source.search(user, writer, version, word)["hits"]]
+        except publication.Unavailable:
+            return None
 
     # Keep the shebang first. A multibyte comment separates byte and character offsets.
     original = {}
@@ -736,7 +760,7 @@ def revisions(rows, files, docs, work, writer, ann, ben):
         original[p] = docs[p]["text"].replace(sig, comment + "\r\n" + sig).encode()
     first = publish(writer, upstream, 1, original)
     other = publish(writer, fork, 1, {"a.rs": b"fn fork() {}"})
-    branch = branch_checks(rows, work, writer, ann, ben, read)
+    branch = branch_checks(rows, work, writer, ann, ben, read, search)
     for path, data in original.items():
         info: dict = {}
         fetched = read(upstream, ben, first, path)
@@ -757,7 +781,9 @@ def revisions(rows, files, docs, work, writer, ann, ben):
         **branch,
         **separate,
         isolated=read(upstream, ann, other, "a.rs") is None
-        and read(fork, ann, first, "a.rs") is None,
+        and read(fork, ann, first, "a.rs") is None
+        and search(upstream, ann, other, "fork") is None
+        and search(fork, ann, first, "Needle") is None,
     )
     upstream.access(writer, 2, ["usr:ann"], minimum=1)
     grant = upstream.status()[0]
@@ -1355,14 +1381,15 @@ def scoped_recall(rows, work, writer, ann, url, key, job):
         startup=first == dict(outcome="ok", evidence=[expected]),
         **{field: roots[field] not in selected for field in variants},
     )
-    repeated = lookup_hints()
+    with patch.object(trigger, "_fetch", wraps=trigger._fetch) as fetch:
+        repeated = lookup_hints()
     follow_up = [approved[root].references("task")[0].document()]
     manual = evidence(follow_up)
     writer.write("task", {"patches": [dict(id=root, readers=["usr:ben"])]})
     task(
         rows,
         "follow-up",
-        once=bool(hints) and not repeated and trigger.counts.lookups == 1,
+        once=bool(hints) and repeated == [] and trigger.counts.lookups == 1 and not fetch.called,
         manual=manual == dict(outcome="ok", evidence=[expected]),
         revoked=evidence(follow_up) == dict(outcome="empty", evidence=[]),
     )

@@ -326,7 +326,65 @@ def test_release_controls(rows, monkeypatch, tmp_path):
         matrix.release(clean)
 
 
-def test_replay_faults(monkeypatch):
+@pytest.mark.parametrize("fault", ["subset", "search-refetch-restart", "combined"])
+def test_replay_faults(monkeypatch, fault):
+    source = matrix.publication.Source
+    search = source.search
+    publish = source.publish
+    initialize = source.__init__
+    lookup_hints = matrix.recall.Recall.lookup
+
+    def ignore_namespace(repo, user, code, version, query):
+        version = replace(version, namespace=repo.status()[0].namespace)
+        return search(repo, user, code, version, query)
+
+    def accept_subset(repo, writer, event, revision, expected, files, **kwargs):
+        if expected and files.keys() < expected.keys():
+            expected = {path: expected[path] for path in files}
+        return publish(repo, writer, event, revision, expected, files, **kwargs)
+
+    def refetch(trigger, job, category, **kwargs):
+        hints = lookup_hints(trigger, job, category, **kwargs)
+        if kwargs.get("symbol") == "size" and not hints and trigger.counts.lookups == 1:
+            root = matrix.recall.scope_id(
+                job["repo"], job["check_id"], category, path=kwargs["path"], symbol="size"
+            )
+            trigger._fetch(kwargs["api_key"], root, kwargs["approved"][root], job["revision"])
+        return hints
+
+    def forget_write(repo, directory):
+        initialize(repo, directory)
+        if directory.name == "stable" and (directory / "_Content").exists():
+            state = repo._content()
+            if state.stage == "write":
+                state.stage = None
+                repo._save(state)
+
+    checks: tuple[tuple[str, str], ...]
+    # Accepting a subset advances the checkpoint and would mask a lost write on restart.
+    if fault == "subset":
+        monkeypatch.setattr(source, "publish", accept_subset)
+        checks = (("index_status", "unrendered"),)
+    elif fault == "search-refetch-restart":
+        monkeypatch.setattr(source, "__init__", forget_write)
+        monkeypatch.setattr(source, "search", ignore_namespace)
+        monkeypatch.setattr(matrix.recall.Recall, "lookup", refetch)
+        checks = (("repo.add", "isolated"), ("follow-up", "once"), ("reindex", "reopened"))
+    else:
+        checks = combined_faults(monkeypatch)
+
+    report = matrix.run(Path(os.environ["FYRR_BINARY"]))
+    clean = {key: {"status": "passed"} for key in report["rows"]}
+    for name, metric in checks:
+        key = "fyrr/shared/" + name
+        row = report["rows"][key]
+        assert row["status"] == "failed" and row["metrics"][metric] is False, key
+        assert matrix.release(clean | {key: row}) == "blocked"
+    assert all(r["release"] == "blocked" and r["valid"] for r in report["readers"])
+    assert report["release"] == "blocked"
+
+
+def combined_faults(monkeypatch):
     commit = matrix.publication.Source._commit
     status = matrix.publication.Source.status
     fetch = matrix.publication.Source.fetch
@@ -598,10 +656,7 @@ def test_replay_faults(monkeypatch):
     monkeypatch.setattr(matrix.publication.Source, "fetch", mix_fork)
     monkeypatch.setattr(matrix.publication.Source, "search", leak_edit)
     monkeypatch.setattr(matrix.recall.Recall, "lookup", leak_hints)
-    report = matrix.run(Path(os.environ["FYRR_BINARY"]))
-    # Share the deployments, but require each fault to block release independently.
-    clean = {key: {"status": "passed"} for key in report["rows"]}
-    for name, metric in (
+    return (
         ("ask", "revoked"),
         ("verify_citations", "changed"),
         ("cursor", "stale"),
@@ -676,10 +731,4 @@ def test_replay_faults(monkeypatch):
         ("decision-learning", "quarantined"),
         ("convention-learning", "quarantined"),
         ("pitfall-learning", "quarantined"),
-    ):
-        key = "fyrr/shared/" + name
-        row = report["rows"][key]
-        assert row["status"] == "failed" and row["metrics"][metric] is False, key
-        assert matrix.release(clean | {key: row}) == "blocked"
-    assert all(r["release"] == "blocked" and r["valid"] for r in report["readers"])
-    assert report["release"] == "blocked"
+    )

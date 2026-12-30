@@ -107,15 +107,19 @@ three windows have no structural labels. Null means unmeasured.
   controls also check the notebook definition and use spans. Only the
   definition earns fyrr syntax credit.
 - For `repo.add`, give upstream, fork and a branch separate publication
-  directories. Cross-repository pins must fail. Removing the branch blocks
-  both its saved and current pins while upstream and fork stay readable.
-  For `overlay`, edit the local input after publication. Both readers must
-  still see the frozen file and search must miss the unpublished name.
-  For `index_status`, an unknown revision with an incomplete listing leaves
-  the last completed generation at stage `scan`. For `refresh`, lose the
-  reply after the first of two writes. Stage `write` must block search and
-  fetch for both generations. For `reindex`, reopen the journal and retry
-  the event. Reads must still fail just before the dependency write.
+  directories. Upstream and fork must reject each other's pins for both
+  fetch and search. Removing the branch blocks both its saved and current pins
+  while upstream and fork stay readable.
+  For `overlay`, edit the workspace file after publication. Using the frozen
+  published pin, Ann and Ben must each fetch the original bytes and find
+  no search hits for the local edit (`draftonly`).
+  For `index_status`, reject both an unknown revision and a known revision
+  with an unrendered `lib.rs` as partial scans. Each must leave the last
+  completed generation at stage `scan` and block reads.
+  For `refresh`, lose the reply after the first of two writes. Stage `write`
+  must block search and fetch for both generations. For `reindex`, verify
+  the same status and read restrictions immediately after reopening the
+  journal and again just before the retry writes the dependency.
   Check both files after repair. For `shipping`,
   a separate local source with a minimum event on its grant must refuse
   reads until it has the complete tree. This tests the adapter locally.
@@ -189,7 +193,8 @@ three windows have no structural labels. Null means unmeasured.
   path, symbol or tool (check ID). Only the match may reach
   [ranking](../recall_quality/README.md) and [startup](../startup/startup.py).
   Check its fix, exact excerpt, link and pinned reference. For `follow-up`,
-  repeating the failure produces no second lookup or hint. An explicit
+  repeating the unchanged failure must leave the lookup count at one,
+  fetch no evidence and return no hints. An explicit
   startup fetch reopens the reference until Ann loses access.
 - Each active reader executable runs [`fyrr context`](../../../docs/cli.md#fyrr-context)
   against its own HTTP service. `ask` checks the exact excerpt and reference.
