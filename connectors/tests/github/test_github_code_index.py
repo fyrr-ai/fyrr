@@ -1,8 +1,32 @@
 """Code selection, exact Git byte coordinates and incremental publication."""
 
+import sys
 from dataclasses import replace
 
 from fyrr_connectors.github import render
+
+
+def test_missing_grammar_is_isolated(github, index, monkeypatch):
+    index.scope["repositories"][0].update(code=True, code_paths=["*"])
+    github.branch(
+        1, {"a.rs": "fn f() {}", "a.py": "def f(): pass", "a.php": "<?php function f() {}"}
+    )
+
+    def sync():
+        docs = [d["metadata"]["connector_map"] for d in index.sync().values()]
+        return {d["language"]: d for d in docs}
+
+    with monkeypatch.context() as missing:
+        missing.setitem(sys.modules, "tree_sitter_php", None)
+        render.code_extract._grammars.cache_clear()
+        try:
+            docs = sync()
+        finally:
+            render.code_extract._grammars.cache_clear()
+    assert docs["rust"]["extraction_status"] == docs["python"]["extraction_status"] == "parsed"
+    assert docs["php"]["extraction_status"] == "text_fallback"
+    assert docs["php"]["reason"] == "missing_extra"
+    assert sync()["php"]["extraction_status"] == "parsed"
 
 
 def test_selected_code(github, index, monkeypatch):
@@ -14,9 +38,17 @@ def test_selected_code(github, index, monkeypatch):
             "Čaj.brew",
         ),
         "src/ui.ts": ("typescript", "export class Čaj { brew() { return '茶' } }", "Čaj.brew"),
-        "src/App.kt": ("kotlin", "class Čaj", None),
-        "src/Program.cs": ("csharp", "class Čaj {}", None),
-        "src/index.php": ("php", "<?php echo '茶';", None),
+        "src/cup.js": ("javascript", "// 茶\r\nclass Čaj { brew() {} }", "Čaj.brew"),
+        "src/view.jsx": ("jsx", "// 茶\r\nconst brew = () => <b>茶</b>;", "brew"),
+        "src/cup.go": (
+            "go",
+            "package tea\r\ntype Čaj[T any] struct {}\r\nfunc (c *Čaj[T]) brew() {}",
+            "Čaj.brew",
+        ),
+        "src/Cup.java": ("java", "// 茶\r\nclass Čaj { void brew() {} }", "Čaj.brew"),
+        "src/App.kt": ("kotlin", "object Čaj {\r\n fun brew() = 1\r\n}", "Čaj.brew"),
+        "src/Program.cs": ("csharp", "// 茶\r\nclass Čaj { void brew() {} }", "Čaj.brew"),
+        "src/index.php": ("php", "<?php\r\nclass Čaj { function brew() {} }", "Čaj.brew"),
         "src/App.vue": (
             "vue",
             "<script lang='ts'>let čaj = 1</script><template>茶</template>",
@@ -107,7 +139,9 @@ def test_selected_code(github, index, monkeypatch):
                     symbol["kind"] == "method" and symbol["enclosing_symbol"] == name.split(".")[0]
                 )
         else:
-            assert not symbols and meta["reason"]
+            assert not symbols
+            expected = "incomplete_parse" if path.endswith("broken.py") else "unsupported_grammar"
+            assert meta["reason"] == expected
     github.requests.clear()
     assert index.sync() == {}
     assert not any("/git/blobs/" in url for _, url, _ in github.requests)
@@ -178,6 +212,9 @@ def test_abstract_class_and_named_scopes(github, index):
                 "\nmodule Tea { class Leaf {} }"
             ),
             "src/cup.rs": "union Cup { volume: u32, weight: f32 }",
+            "src/cup.php": "<?php namespace A; class Cup {} namespace B; trait Pot {}",
+            "src/cup.cs": "namespace Drinks; interface Kettle { void Pour(); }",
+            "src/cup.kt": "private enum class Size\ntypealias Label = String",
         },
     )
     symbols = {}
@@ -194,6 +231,15 @@ def test_abstract_class_and_named_scopes(github, index):
         "Tea": ("module", None),
         "Tea.Leaf": ("class", "Tea"),
         "Cup": ("union", None),
+        "A": ("module", None),
+        "A.Cup": ("class", "A"),
+        "B": ("module", None),
+        "B.Pot": ("trait", "B"),
+        "Drinks": ("module", None),
+        "Drinks.Kettle": ("interface", "Drinks"),
+        "Drinks.Kettle.Pour": ("method", "Drinks.Kettle"),
+        "Size": ("enum", None),
+        "Label": ("type", None),
     }
 
 
@@ -201,7 +247,7 @@ def test_large_fallback_keeps_original_reason(github, index):
     index.scope["repositories"][0].update(code=True, code_paths=["src/*"])
     index.limits = replace(index.limits, document_max_bytes=1 << 20, max_bytes=4 << 20)
     source = "茶\n" * (1 << 18)
-    reasons = {"src/Big.kt": "unsupported_grammar", "src/Big.py": "parse_limit"}
+    reasons = {"src/Big.vue": "unsupported_grammar", "src/Big.kt": "parse_limit"}
     github.branch(1, dict.fromkeys(reasons, source))
     coverage = {}
     for doc in index.sync().values():

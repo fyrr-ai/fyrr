@@ -172,6 +172,7 @@ def task(rows, name, **checks):
     row.update(status="passed" if checks and all(checks.values()) else "failed", metrics=checks)
 
 
+FRESHNESS = ("a.rs", "a.py", "a.pyi", "py-script", "a.ts", "a.tsx")
 SIGNATURES = {
     "a.rs": "fn Needle()",
     "a.py": "def Needle():",
@@ -179,6 +180,16 @@ SIGNATURES = {
     "py-script": "def Needle():",
     "a.ts": "function Needle(): number",
     "a.tsx": "function Needle()",
+    "a.js": "function Needle()",
+    "a.mjs": "function Needle()",
+    "a.cjs": "function Needle()",
+    "a.jsx": "function Needle()",
+    "a.go": "func Needle()",
+    "A.java": "class Needle",
+    "A.kt": "class Needle",
+    "A.kts": "class Needle",
+    "A.cs": "class Needle",
+    "a.php": "function Needle()",
 }
 
 
@@ -186,7 +197,8 @@ def syntax(path, data, info):
     """Match the declaration in the original UTF-8 blob, including its line bounds."""
     start = data.index(SIGNATURES[path].encode())
     gold = lookup.location(data, start, len(data))
-    expected = ("Needle", SIGNATURES[path], "function", *gold.values())
+    kind = "class" if SIGNATURES[path] == "class Needle" else "function"
+    expected = ("Needle", SIGNATURES[path], kind, *gold.values())
     symbols = [s["code_symbol"] for s in info["sections"] if "code_symbol" in s]
     found = [
         (s["qualified_name"], s["signature"], s["kind"], *(s["source_span"][k] for k in gold))
@@ -414,9 +426,9 @@ def revisions(rows, files, docs, work, writer, ann, ben):
         upstream=before == [original["a.rs"]],
         fork=read(fork, ben, other, "a.rs") == [b"fn fork() {}"],
     )
-    moved = {"č/" + p: b.replace(b"Needle", b"Moved") for p, b in original.items()}
+    moved = {"č/" + p: original[p].replace(b"Needle", b"Moved") for p in FRESHNESS}
     new = publish(upstream, 2, moved)
-    for p in original:
+    for p in FRESHNESS:
         target = "č/" + p
         result = check(
             2236,
@@ -807,9 +819,11 @@ def combined(rows, work, writer, ann, ben, url, key):
 
 
 def readers(binary):
-    sibling = binary.parent.parent / "reader/fyrr"
-    second = RETRIEVAL["reader_override"]() or sibling
-    if not second.is_file():
+    try:
+        second = RETRIEVAL["reader_override"](binary)
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
+    if second is None:
         return [binary]
     if not os.access(second, os.X_OK):
         raise SystemExit("FYRR_READER_BIN is not executable")

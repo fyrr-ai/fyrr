@@ -7,8 +7,8 @@ measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable | Exit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Offline | 459 | 0 | 2,632 | 357 | 2 |
-| With held-out files | 465 | 0 | 2,626 | 357 | 2 |
+| Offline | 469 | 0 | 2,622 | 357 | 2 |
+| With held-out files | 475 | 0 | 2,616 | 357 | 2 |
 
 ## Reproduce from the repository root
 
@@ -42,8 +42,8 @@ for coverage, and `readers` for timings and storage operations.
 
 ## Frozen inputs and integrations
 
-- [fyrr sources](https://github.com/fyrr-ai/fyrr/tree/6a70255fcf7078afe45302787af06ee5182f135f)
-  on 2026-12-29, full and reader-only 0.2.1, Python 3.13.15, ripgrep 16.0.0.
+- [fyrr CI binaries](https://github.com/fyrr-ai/fyrr/actions/runs/52568707534),
+  full and reader-only 0.2.1, extractor `ts-3`, Python 3.13.15, ripgrep 16.0.0.
   Each disposable local deployment uses a full writer with background
   maintenance disabled, two synthetic readers and a trusted administrator.
   Both runs had zero HTTP 429s and zero reader object-store writes. The
@@ -74,17 +74,19 @@ fixed-string line lookup runs first. Both identities must find the literal
 and fetch its revision-checked excerpt (two hits, 512 characters, lexical
 only). A private duplicate tests search and fetch denial including metadata.
 
-Of 138 offline texts, seven parse and 131 fall back to text. Adding the
-three windows gives eight parses and two partial files (Click and
-TypeScript). Unsupported grammar fallback has a reason and earns no
-syntax or resolution credit. The three windows have no structural labels.
-Null means unmeasured.
+Of 138 offline texts, 17 parse and 121 fall back to text. Adding the
+three windows gives 18 parses and two partial files (Click and TypeScript).
+Unsupported grammar fallback has a reason and earns no syntax or resolution
+credit. Neither the Python host in `query.py` nor the three windows have
+structural labels. Null means unmeasured.
 
-- Six paths (`a.rs`, `a.py`, `a.pyi`, `py-script`, `a.ts`, `a.tsx`) also
-  round-trip through [code publication](../code_publication/README.md)
+- Sixteen paths round-trip through [code publication](../code_publication/README.md)
   with a multibyte comment before the declaration. Both versions must match
-  the qualified name, signature, kind, UTF-8 bytes and lines. Then rename
-  and edit the file. Two repositories share a path. A grant changes
+  the qualified name, signature, kind, UTF-8 bytes and lines. Syntax alone
+  is scored beyond discovery and text for `a.js`, `a.mjs`, `a.cjs`, `a.jsx`,
+  `a.go`, `A.java`, `A.cs`, `A.kt`, `A.kts` and `a.php`.
+- Rename and edit `a.rs`, `a.py`, `a.pyi`, `py-script`, `a.ts` and `a.tsx`
+  to check freshness. Two repositories share a path. A grant changes
   without a content change. The adapter must refuse removed and obsolete
   generations. Strong admin fetches must also find all six renamed files
   absent from the original namespace after removal. The notebook definition

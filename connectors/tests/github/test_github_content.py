@@ -394,6 +394,24 @@ def test_changed_files_request_count(github, index, monkeypatch):
     assert projects == ["synthetic/renamed"] * 9
 
 
+def test_grammar_upgrade_reindexes_an_unchanged_blob_once(github, index, monkeypatch):
+    index.scope["repositories"][0].update(code=True, code_paths=["src/*"])
+    github.branch(1, {"src/app.js": "// 🍵\r\nfunction brew() {}"})
+    with monkeypatch.context() as old:
+        old.setattr(render.code_extract, "EXTRACTOR_VERSION", "ts-2")
+        old.delitem(render.code_extract._grammars(), "javascript")
+        [before] = index.sync().values()
+        assert before["metadata"]["connector_map"]["reason"] == "unsupported_grammar"
+    github.requests.clear()
+    [after] = index.sync().values()
+    meta = after["metadata"]["connector_map"]
+    assert meta["blob_sha"] == before["metadata"]["connector_map"]["blob_sha"]
+    assert meta["extractor_version"] == "ts-3"
+    assert meta["sections"][1]["code_symbol"]["qualified_name"] == "brew"
+    assert not index.sync()
+    assert sum("/git/blobs/" in path for _, path, _ in github.requests) == 1
+
+
 def test_title_opens_the_first_section_so_it_is_searchable(github, index):
     github.topic(kind="pr", number=2, title="Quokka marshaller", body="PR body.")
     github.topic(number=3, title="Title only", body="")

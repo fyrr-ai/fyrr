@@ -71,13 +71,14 @@ group_requests_per_minute = 10000
 
 
 @contextmanager
-def deployment(work, sections, files, revision, vectors=False):
+def deployment(work, sections, files, revision, vectors=False, reader_binary=None):
     base, env, writer, reader = configure(work)
 
     def serve(role, addr):
         log = work / role
+        command = [reader_binary, *base[1:]] if role == "reader" and reader_binary else base
         return ev["serve"](
-            base, dict(env, FYRR_OBJECT_STORE_DIAGNOSTICS=str(log)), role, addr
+            command, dict(env, FYRR_OBJECT_STORE_DIAGNOSTICS=str(log)), role, addr
         ), Diagnostics(log)
 
     writer, writes = serve("writer", writer)
@@ -291,7 +292,10 @@ def test_lookup(tmp_path, sections):
         outline(ask, moved.path)
         after = [ask(name=name) for name in NAMES]
         assert after[0]["items"][1]["extractor_version"] == "manual-v2"
-    with deployment(tmp_path / "clean", sections, files, "d" * 40) as (ask, *_):
+    with deployment(
+        tmp_path / "clean", sections, files, "d" * 40, reader_binary=os.environ["FYRR_READER_BIN"]
+    ) as (ask, _, pin, *_):
+        check_languages(ask, pin)
         assert after == [ask(name=name) for name in NAMES]
 
 

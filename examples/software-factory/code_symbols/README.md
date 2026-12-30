@@ -49,9 +49,11 @@ to check routing. It does not measure compiler resolution or model quality.
 
 [The producer replay](test_producer.py) serves the same files from a local
 GitHub fixture. It runs `writer sync` and `writer commit`, then compares every
-symbol in the HTTP response with the hand labels. Rust, Python, TypeScript
-and TSX publish syntax. An incomplete parse keeps the text and drops the
-symbols. The other matrix files exercise text fallback.
+symbol in the HTTP response with the hand labels. Rust, Python, TypeScript,
+TSX, JavaScript, JSX, Go, Java, C#, Kotlin and PHP publish syntax.
+An incomplete parse keeps the text and drops the symbols. The other
+matrix files exercise text fallback. The lookup replay checks the same
+language labels on the full reader and a clean reader-only deployment.
 
 Both CLI builds reopen `v1.` citations with `fyrr context read`. A citation
 ends at the record boundary. A source URI lets the test follow cursors

@@ -67,7 +67,12 @@ def matrix():
             (len(prefix), len(prefix) + len(text.encode())),
             kind="method" if parent else "function",
         )
-        yield File(path, prefix + (text + after).encode(), [fact])
+        data = prefix + (text + after).encode()
+        facts = [fact]
+        if parent:
+            start = len(prefix) - len(before.encode())
+            facts.insert(0, symbol(lang, "A", "class A", (start, len(data)), kind="class"))
+        yield File(path, data, facts)
 
 
 LONG = "z" * 64
@@ -105,6 +110,7 @@ def corpus():
         "B.java",
         data,
         [
+            symbol("java", "B", "class B", (0, len(data)), kind="class"),
             symbol("java", "B.run", "void run()", (10, 23), kind="method"),
             symbol("java", "B.run", "void run(int x)", (24, 42), kind="method"),
         ],
