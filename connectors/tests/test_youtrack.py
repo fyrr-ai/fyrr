@@ -77,7 +77,7 @@ def youtrack(monkeypatch):
                 return self.send_json(400, {})
             page = pages[skip[0]]
             if isinstance(page, int):
-                return self.send_json(page, {})
+                return self.send_json(page, {}, {"Retry-After": "0"} if page == 429 else {})
             self.send_json(200, page() if callable(page) else page)
 
     with Serving(Handler) as server:
@@ -327,6 +327,50 @@ def test_selected_reader_limit(youtrack, workspace, monkeypatch, kind, limit):
         monkeypatch.setattr("fyrr_connectors._http.MAX_PAGES", 4)
     with pytest.raises(ValueError, match=f"^{limit}$"):
         next(getattr(scan(), kind)(None))
+
+
+@pytest.mark.parametrize("hit", ["name-collision", "moved-issue"])
+def test_foreign_reader_hit(youtrack, workspace, hit):
+    _, views, *_ = youtrack
+    source, scan, _, known = workspace
+    primary = views["Bearer primary"]
+    if hit == "name-collision":
+        # The display name of E2 matches the short name of ENG.
+        other = {**HR, "shortName": "E2"}
+        primary["projects"]["0"] = [ENG, OPS, other]
+        foreign = {**issue(other, 10), "project": {"id": other["id"], "name": "ENG"}}
+    else:
+        # The moved issue is still in the ENG search, but only OPS can prove access.
+        foreign = issue(OPS, 10)
+    ops = issue(OPS, 9)
+    primary["issues"] = {"0": [ISSUE, ops, foreign], "3": []}
+    [content] = runtime.open_connector(source).content(None)
+    known.update({row["root_id"]: row["source_revision"] for row in content.changes.to_pylist()})
+    views["Bearer alice"] = {
+        "ENG": {"0": [foreign], "1": [ISSUE], "2": []},
+        "OPS": {"0": [ops], "1": []},
+    }
+    grants = next(scan().permissions(None)).documents
+    reader = ("usr:profile:work:alice",)
+    expected = {"youtrack:issue:2-8": reader, "youtrack:issue:2-9": reader}
+    if hit == "moved-issue":
+        expected["youtrack:issue:2-10"] = ()
+    assert {grant.root_id: grant.readers for grant in grants} == expected
+    assert [user.id for user in next(scan().members(None)).users] == ["profile:work:alice"]
+
+
+@pytest.mark.parametrize(
+    ("status", "reason"),
+    [(500, "transient_failure"), (503, "transient_failure"), (429, "rate_limited")],
+)
+def test_reader_search_outage(youtrack, workspace, monkeypatch, status, reason):
+    _, views, *_ = youtrack
+    _, scan, *_ = workspace
+    monkeypatch.setattr("fyrr_connectors._http.time.sleep", lambda _: None)
+    views["Bearer alice"] = {"ENG": {"0": [ISSUE], "1": []}, "OPS": {"0": status}}
+    for read in (scan().permissions, scan().members):
+        with pytest.raises(ValueError, match=f"^{reason}$"):
+            next(read(None))
 
 
 def test_workspace_permissions_and_deletes(youtrack, workspace, monkeypatch):

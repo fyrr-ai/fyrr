@@ -5,7 +5,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from urllib.parse import quote
 
-from .._delegated import DelegatedSnapshot
+from .._delegated import FILE_SCAN_FAILURES, DelegatedSnapshot
 from .._http import MAX_ENTRIES, entries
 from .._profiles import Principal
 from .._snapshot import Document, Grant
@@ -128,7 +128,7 @@ class YouTrack(DelegatedSnapshot[Settings, Scope]):
 
     def access(self) -> dict[str, Grant]:
         if self.context.scope.projects:
-            self._scan_failures = frozenset({"document_limit", "request_limit"})
+            self._scan_failures = FILE_SCAN_FAILURES
             # Even with no profiles, clearing all grants requires a valid selection.
             if not self.context.settings.profiles:
                 with self._client() as api:
@@ -144,6 +144,8 @@ class YouTrack(DelegatedSnapshot[Settings, Scope]):
         scanned = 0
         with reader._client() as api:
             for project, name in self._selected.items():
+                # Search can match another project's display name or a moved issue.
+                selected = {project: name}
                 query = f"project: {{{name}}} sort by: created asc"
                 matches = set()
                 try:
@@ -151,7 +153,7 @@ class YouTrack(DelegatedSnapshot[Settings, Scope]):
                         scanned += 1
                         if scanned > MAX_ENTRIES:
                             raise ValueError("document_limit")
-                        doc = _issue(item, api.origin, project)
+                        doc = _issue(item, api.origin, selected)
                         if doc is None or doc.root_id not in current:
                             continue
                         if reader._document_change(doc).source_revision == current[doc.root_id]:

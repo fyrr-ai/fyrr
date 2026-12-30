@@ -102,9 +102,11 @@ when their token returns the indexed revision. Each permissions check reads the 
 twice with the service token and twice with each personal token.
 
 With `projects`, each personal token searches one selected project at a time.
-Readers need no access to excluded projects. Only issues in selected projects
-count toward a reader's limit. If a reader hits the issue or request limit,
-the permissions or membership check fails without publishing a partial result.
+Readers need no access to excluded projects. All results of these searches count
+toward the reader's limit. A result from a different project cannot grant access,
+even if its name matches the selected project's short name. If a reader hits a scan
+limit or YouTrack stays unavailable after retries, the permissions or membership
+check fails without publishing a partial result.
 
 First [set up `sync`](access.md#set-it-up). Each person needs a personal permanent token:
 
