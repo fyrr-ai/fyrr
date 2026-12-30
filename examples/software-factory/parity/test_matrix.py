@@ -13,7 +13,11 @@ def rows():
     assert report["release"] == "open"
     assert len(report["rows"]) == 3448
     parsed = {p for p, f in report["files"].items() if f.get("extraction") == "parsed"}
-    assert parsed == {*matrix.SIGNATURES, "query.py"}
+    assert parsed == {*matrix.SIGNATURES, "query.py", "query.sh"}
+    expected = {"C++": "cpp", "C#": "csharp", "PythonSQL": "python", "ShellSQL": "shell"}
+    for path in parsed:
+        file = report["files"][path]
+        assert file["grammar"] == expected.get(file["language"], file["language"].lower())
     for path, file in report["files"].items():
         if file.get("extraction") and path not in parsed:
             assert (file["extraction"], file["reason"]) == ("text_fallback", "unsupported_grammar")
@@ -29,7 +33,9 @@ def rows():
 def test_reader(rows):
     original = {"a.rs", "a.py", "a.pyi", "py-script", "a.ts", "a.tsx"}
     added = {"a.js", "a.mjs", "a.cjs", "a.jsx", "a.go", "A.java", "A.cs", "A.kt", "A.kts", "a.php"}
-    for path, _, source, _ in matrix.fixtures(False):
+    for path, row, source, _ in matrix.fixtures(False):
+        if row["language"] in {"C", "C++", "Scala", "Swift", "Ruby", "Lua", "Shell"}:
+            added.add(path)
         assert rows[f"fyrr/{path}/discovery"]["status"] == "passed"
         for capability, paths in (
             ("syntax", original | added),
@@ -75,7 +81,7 @@ def test_reader(rows):
         for k, r in rows.items()
         if k.startswith(("Engram/", "Loom/")) or k.split("/")[1] in matrix.CLIENTS
     )
-    for path in ("a.ipynb", "a.vue", "a.sql", "a.rb", "Dockerfile"):
+    for path in ("a.ipynb", "a.vue", "a.sql", "query.sh", "Dockerfile"):
         assert rows[f"fyrr/{path}/syntax"]["status"] == "untested"
     assert rows["Engram/Codex/startup"]["status"] == "untested"
     for arm in ("native", "fyrr", "Loom"):

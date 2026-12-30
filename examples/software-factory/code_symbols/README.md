@@ -50,10 +50,12 @@ to check routing. It does not measure compiler resolution or model quality.
 [The producer replay](test_producer.py) serves the same files from a local
 GitHub fixture. It runs `writer sync` and `writer commit`, then compares every
 symbol in the HTTP response with the hand labels. Rust, Python, TypeScript,
-TSX, JavaScript, JSX, Go, Java, C#, Kotlin and PHP publish syntax.
-An incomplete parse keeps the text and drops the symbols. The other
-matrix files exercise text fallback. The lookup replay checks the same
-language labels on the full reader and a clean reader-only deployment.
+TSX, JavaScript, JSX, Go, Java, C#, Kotlin, PHP, C, C++, Scala, Swift,
+Ruby, Lua and shell publish syntax. Each case checks nested declarations,
+a second path with identical names, CRLF, Unicode and fake declarations
+in comments and strings. Incomplete edits keep the text and drop the
+symbols. Zig and Vue exercise text fallback. The lookup replay checks
+the hand labels on the full reader and a clean reader-only deployment.
 
 Both CLI builds reopen `v1.` citations with `fyrr context read`. A citation
 ends at the record boundary. A source URI lets the test follow cursors

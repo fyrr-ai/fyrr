@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from tree_sitter import Language, Node, Query
 
 # Bump for grammar pins, detection, queries or section layout changes.
-EXTRACTOR_VERSION = "ts-3"
+EXTRACTOR_VERSION = "ts-4"
 PARSE_BYTES = 256 * 1024
 SECTION_BYTES = 4096
 _LANGUAGES = {
@@ -37,11 +37,24 @@ _LANGUAGES = {
     ".jsx": "jsx",
     ".c": "c",
     ".cpp": "cpp",
+    ".cc": "cpp",
+    ".cxx": "cpp",
     ".hpp": "cpp",
+    ".hxx": "cpp",
+    ".ipp": "cpp",
+    ".inl": "cpp",
+    ".scala": "scala",
+    ".sc": "scala",
+    ".swift": "swift",
+    ".lua": "lua",
     ".go": "go",
     ".java": "java",
     ".rb": "ruby",
+    ".rake": "ruby",
+    ".gemspec": "ruby",
     ".sh": "shell",
+    ".bash": "shell",
+    ".bats": "shell",
     ".sql": "sql",
     ".css": "css",
     ".toml": "toml",
@@ -50,7 +63,24 @@ _LANGUAGES = {
     ".json": "json",
 }
 # Definition nodes from the grammars' tags queries. Capture each declaration once.
+_C_TAGS = """(function_definition) @function
+    (struct_specifier name: (_) body: (_)) @struct
+    (union_specifier name: (_) body: (_)) @union
+    (enum_specifier name: (_) body: (_)) @enum"""
 _TAGS = {
+    "c": _C_TAGS,
+    "cpp": _C_TAGS
+    + """
+        (namespace_definition name: (_)) @module
+        (class_specifier name: (_) body: (_)) @class""",
+    "scala": """(class_definition) @class (object_definition) @object
+        (enum_definition) @enum (trait_definition) @trait
+        (function_definition) @function (function_declaration) @method""",
+    "swift": """(class_declaration) @class (protocol_declaration) @protocol
+        (function_declaration) @function (protocol_function_declaration) @method""",
+    "ruby": """(class) @class (module) @module (method) @method (singleton_method) @method""",
+    "lua": "(function_declaration) @function",
+    "shell": "(function_definition) @function",
     "rust": """(function_item) @function (function_signature_item) @method
         (impl_item) @impl (struct_item) @struct (trait_item) @trait (mod_item) @module
         (union_item) @union (enum_item) @enum (type_item) @type (macro_definition) @macro""",
@@ -88,6 +118,10 @@ def identify(path: str, prefix: bytes) -> str:
     name = PurePosixPath(path)
     if name.name == "Dockerfile":
         return "dockerfile"
+    if name.name in {"Gemfile", "Rakefile"}:
+        return "ruby"
+    if name.name == ".bashrc":
+        return "shell"
     suffix = name.suffix.lower()
     if suffix == ".h":
         return "cpp" if re.search(rb"\b(namespace|template|class)\b", prefix) else "c"
@@ -121,6 +155,13 @@ def _grammars() -> dict[str, tuple[Language, Query] | None]:
         ("csharp", "tree_sitter_c_sharp", "language"),
         ("kotlin", "tree_sitter_kotlin", "language"),
         ("php", "tree_sitter_php", "language_php"),
+        ("c", "tree_sitter_c", "language"),
+        ("cpp", "tree_sitter_cpp", "language"),
+        ("scala", "tree_sitter_scala", "language"),
+        ("swift", "tree_sitter_swift", "language"),
+        ("ruby", "tree_sitter_ruby", "language"),
+        ("lua", "tree_sitter_lua", "language"),
+        ("shell", "tree_sitter_bash", "language"),
     ):
         try:
             binding = import_module(module)
@@ -154,6 +195,51 @@ def _go_receiver(node: Node) -> Node | None:
     if target and target.type == "generic_type":
         target = target.child_by_field_name("type")
     return target if target and target.type == "type_identifier" else None
+
+
+def _c_function_name(node: Node) -> Node | None:
+    # Follow the declarator, never the return type or identifiers in parameters.
+    while node.type not in {
+        "identifier",
+        "field_identifier",
+        "qualified_identifier",
+        "destructor_name",
+        "operator_name",
+        "operator_cast",
+        "template_function",
+    }:
+        if node.type in {"reference_declarator", "parenthesized_declarator"}:
+            child = next((c for c in node.named_children if not c.is_extra), None)
+        else:
+            child = node.child_by_field_name("declarator")
+        if child is None:
+            return None
+        node = child
+    return node
+
+
+def _scoped_name(data: bytes, node: Node) -> list[str]:
+    if node.type == "operator_cast":
+        # Keep pointer and reference qualifiers on the target type, but not () const.
+        declarator = node.child_by_field_name("declarator")
+        while declarator:
+            if declarator.type == "abstract_function_declarator":
+                return [data[node.start_byte : declarator.start_byte].decode().rstrip()]
+            declarator = next(
+                (c for c in declarator.named_children if c.type.startswith("abstract_")), None
+            )
+    # Preserve the signature verbatim but omit spaces and comments around ::, . and :.
+    if node.type in {
+        "qualified_identifier",
+        "nested_namespace_specifier",
+        "scope_resolution",
+        "method_index_expression",
+        "dot_index_expression",
+    }:
+        return [
+            part for c in node.named_children if not c.is_extra for part in _scoped_name(data, c)
+        ]
+    return [data[node.start_byte : node.end_byte].decode()]
 
 
 def _definitions(data: bytes, language: str) -> tuple[dict[int, dict[str, Any]], str | None]:
@@ -199,12 +285,42 @@ def _definitions(data: bytes, language: str) -> tuple[dict[int, dict[str, Any]],
             parents.pop()
         type_name = kind == "impl" or (language == "kotlin" and kind == "type")
         name = node.child_by_field_name("type" if type_name else "name")
+        if language in {"c", "cpp"} and kind == "function":
+            name = _c_function_name(node)
         if not name or name.end_byte - name.start_byte > 256 or len(parents) >= 16:
             return {}, "symbol_limit"
-        local = data[name.start_byte : name.end_byte].decode()
         parent = parents[-1][1] if parents else namespace
+        if language in {"cpp", "lua", "ruby"}:
+            # A local name can contain dots, as in f<1.5> or S<Ts...>.
+            parts = _scoped_name(data, name)
+            if not parts:
+                return {}, "symbol_limit"
+            *scopes, local = parts
+            if scopes:
+                scope = ".".join(scopes)
+                parent = f"{parent}.{scope}" if parent else scope
+        else:
+            local = data[name.start_byte : name.end_byte].decode()
         body = node.child_by_field_name("body")
-        if node.type == "variable_declarator":
+        if language == "swift" and kind == "class":
+            declaration = node.child_by_field_name("declaration_kind")
+            if declaration:
+                kind = declaration.type
+        elif language == "scala" and kind == "function":
+            body = next((c for c in node.children if c.type == "="), body)
+        elif language == "ruby":
+            # Even an empty method ends in 'end', sometimes preceded by ';'.
+            header = node.child_by_field_name("parameters") or node.child_by_field_name(
+                "superclass"
+            )
+            body = (header or name).next_sibling
+        elif language == "lua":
+            parameters = node.child_by_field_name("parameters")
+            if parameters:
+                body = parameters.next_sibling
+            if name.type == "method_index_expression":
+                kind = "method"
+        elif node.type == "variable_declarator":
             value = node.child_by_field_name("value")
             if value:
                 body = value.child_by_field_name("body")
@@ -233,7 +349,7 @@ def _definitions(data: bytes, language: str) -> tuple[dict[int, dict[str, Any]],
                 for c in first.named_children
             ):
                 kind = "enum"
-        elif node.type == "namespace_definition":
+        elif language == "php" and node.type == "namespace_definition":
             # PHP's semicolon form scopes subsequent siblings until the next namespace.
             parent = None
             namespace = None if body else local
@@ -242,7 +358,11 @@ def _definitions(data: bytes, language: str) -> tuple[dict[int, dict[str, Any]],
         if (
             kind == "function"
             and parents
-            and parents[-1][2] in {"impl", "trait", "class", "interface", "object", "enum"}
+            and (
+                parents[-1][2] in {"impl", "trait", "class", "interface", "object", "enum"}
+                or (language == "cpp" and parents[-1][2] in {"struct", "union"})
+                or (language == "swift" and parents[-1][2] in {"struct", "actor", "extension"})
+            )
         ):
             kind = "method"
         qualified = f"{parent}.{local}" if parent else local

@@ -396,17 +396,17 @@ def test_changed_files_request_count(github, index, monkeypatch):
 
 def test_grammar_upgrade_reindexes_an_unchanged_blob_once(github, index, monkeypatch):
     index.scope["repositories"][0].update(code=True, code_paths=["src/*"])
-    github.branch(1, {"src/app.js": "// 🍵\r\nfunction brew() {}"})
+    github.branch(1, {"src/app.c": "// 🍵\r\nvoid brew(void) {}"})
     with monkeypatch.context() as old:
-        old.setattr(render.code_extract, "EXTRACTOR_VERSION", "ts-2")
-        old.delitem(render.code_extract._grammars(), "javascript")
+        old.setattr(render.code_extract, "EXTRACTOR_VERSION", "ts-3")
+        old.delitem(render.code_extract._grammars(), "c")
         [before] = index.sync().values()
         assert before["metadata"]["connector_map"]["reason"] == "unsupported_grammar"
     github.requests.clear()
     [after] = index.sync().values()
     meta = after["metadata"]["connector_map"]
     assert meta["blob_sha"] == before["metadata"]["connector_map"]["blob_sha"]
-    assert meta["extractor_version"] == "ts-3"
+    assert meta["extractor_version"] == "ts-4"
     assert meta["sections"][1]["code_symbol"]["qualified_name"] == "brew"
     assert not index.sync()
     assert sum("/git/blobs/" in path for _, path, _ in github.requests) == 1

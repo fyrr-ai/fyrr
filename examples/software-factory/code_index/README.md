@@ -3,8 +3,8 @@
 Fetch a permitted file and find where a definition starts in its original
 Git blob. The GitHub connector can publish syntax for Rust, Python,
 TypeScript (including TSX), JavaScript (including JSX, MJS and CJS),
-Go, Java, C#, Kotlin (including KTS) and PHP. Install the `github` and
-`code` extras together.
+Go, Java, C#, Kotlin (including KTS), PHP, C, C++, Scala, Swift, Ruby,
+Lua and shell. Install the `github` and `code` extras together.
 Add these fields to the existing repository entry.
 
 ```toml
@@ -22,6 +22,18 @@ a code-only tree. Issues and pull requests have separate switches.
 Rules are operator settings. Git content cannot set them. Symlinks and
 submodules are skipped. Only changed, selected blobs within the size
 limit need reading when the tree advertises sizes.
+
+For `.h`, the first 1,024 bytes select C++ if they contain the word
+`namespace`, `template` or `class`, even in a comment. If the first such
+word comes later or is absent, the header defaults to C.
+Use `language_overrides` with `c` or `cpp` for
+ambiguous files. The Bash grammar handles `.sh`, `.bash`, `.bats`, `.bashrc`
+and scripts identified by a shell shebang. Ruby includes `Gemfile` and
+`Rakefile`.
+
+Some declarations remain searchable only as text. These include the alias
+in C's `typedef struct { ... } Name;`, Swift `init`, `deinit` and `subscript`,
+Lua assignments such as `M.f = function() end`, and Scala `given` and `type`.
 
 ## Read the result
 
@@ -63,8 +75,9 @@ Use the file version and symbol range to disambiguate them.
 - `partial` with `incomplete_parse` or `symbol_limit` keeps text without
   symbols. The pinned grammars can report a missing separator for a Go
   type declaration at EOF without a newline or a Kotlin method ending on
-  the same line as the closing class brace. A successful parse that exceeds
-  the 16 KiB connector map reports `metadata_limit`.
+  the same line as the closing class brace. The Ruby grammar can reject
+  class names starting with a non-ASCII capital letter. A successful parse
+  that exceeds the 16 KiB connector map reports `metadata_limit`.
 - `text_fallback` with `unsupported_grammar`, `missing_extra` or
   `parse_limit` keeps UTF-8 text without symbols. The parser accepts up
   to 256 KiB and 512 captures with a 250 ms cooperative deadline.

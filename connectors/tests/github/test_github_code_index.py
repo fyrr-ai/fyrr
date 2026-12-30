@@ -9,24 +9,33 @@ from fyrr_connectors.github import render
 def test_missing_grammar_is_isolated(github, index, monkeypatch):
     index.scope["repositories"][0].update(code=True, code_paths=["*"])
     github.branch(
-        1, {"a.rs": "fn f() {}", "a.py": "def f(): pass", "a.php": "<?php function f() {}"}
+        1,
+        {
+            "a.rs": "fn f() {}",
+            "a.py": "def f(): pass",
+            "a.php": "<?php function f() {}",
+            "a.c": "void f(void) {}",
+            "a.cpp": "void f() {}",
+        },
     )
 
     def sync():
         docs = [d["metadata"]["connector_map"] for d in index.sync().values()]
         return {d["language"]: d for d in docs}
 
-    with monkeypatch.context() as missing:
-        missing.setitem(sys.modules, "tree_sitter_php", None)
-        render.code_extract._grammars.cache_clear()
-        try:
-            docs = sync()
-        finally:
+    for lang in ("php", "cpp"):
+        with monkeypatch.context() as missing:
+            missing.setitem(sys.modules, f"tree_sitter_{lang}", None)
             render.code_extract._grammars.cache_clear()
-    assert docs["rust"]["extraction_status"] == docs["python"]["extraction_status"] == "parsed"
-    assert docs["php"]["extraction_status"] == "text_fallback"
-    assert docs["php"]["reason"] == "missing_extra"
-    assert sync()["php"]["extraction_status"] == "parsed"
+            try:
+                docs = sync()
+            finally:
+                render.code_extract._grammars.cache_clear()
+        for other in {"rust", "python", "c", "cpp", "php"} - {lang}:
+            assert docs[other]["extraction_status"] == "parsed"
+        assert docs[lang]["extraction_status"] == "text_fallback"
+        assert docs[lang]["reason"] == "missing_extra"
+        assert sync()[lang]["extraction_status"] == "parsed"
 
 
 def test_selected_code(github, index, monkeypatch):
@@ -57,7 +66,17 @@ def test_selected_code(github, index, monkeypatch):
         "src/run": ("python", "#!/usr/bin/env python3\ndef brew(): pass", "brew"),
         "Dockerfile": ("dockerfile", "FROM scratch\n# čaj", None),
         "src/x.dialect": ("unknown", "žluťoučký 🫖", None),
-        "src/x.h": ("cpp", "namespace čaj {}", None),
+        "src/x.h": ("cpp", "class Čaj { void brew() {} };", "Čaj.brew"),
+        "src/cup.h": ("c", "// 茶\r\nchar *brew(void) { return 0; }", "brew"),
+        "src/cup.c": ("c", "int (*brew(void))(int) { return 0; }", "brew"),
+        "src/cup.cc": ("cpp", "struct Čaj { int &brew() { return x; } };", "Čaj.brew"),
+        "src/cup.sc": ("scala", "object Čaj { def brew() = 1 }", "Čaj.brew"),
+        "src/cup.swift": ("swift", "struct Čaj { func brew() {} }", "Čaj.brew"),
+        "src/Gemfile": ("ruby", "class Tea\r\n def self.brew; end\r\nend", "Tea.brew"),
+        "src/cup.lua": ("lua", "function Čaj : brew() end", "Čaj.brew"),
+        "src/.bashrc": ("shell", "# 茶\r\nfunction brew { :; }", "brew"),
+        "src/build": ("shell", "#!/usr/bin/env bash\nbrew() { :; }", "brew"),
+        "src/check": ("shell", "#!/bin/sh\nbrew() { :; }", "brew"),
         "src/broken.py": ("python", "def unfinished(:\n", None),
         "src/long.rs": ("rust", "// " + "茶" * 2500 + "\nfn brew() {}", "brew"),
     }
@@ -211,6 +230,16 @@ def test_abstract_class_and_named_scopes(github, index):
                 "export abstract class Teapot { abstract lid(): void; pour() { return 1 } }"
                 "\nmodule Tea { class Leaf {} }"
             ),
+            "src/cup.c": "/* void ghost() {} */ struct TeaC { int x; };",
+            "src/cup.cpp": (
+                "namespace Hot { namespace Tea { class Pot { void pour() {} }; } } // class ghost;"
+            ),
+            "src/tea.cc": "void Hot :: steep() {}",
+            "src/cup.scala": "trait Pour { def serve(): Unit } // def ghost() = 1",
+            "src/cup.swift": "protocol Brew { func steep() } // func ghost() {}",
+            "src/cup.rb": 'module DrinksRb::Cup\n def čaj; "def ghost; end"; end\nend',
+            "src/cup.lua": 'function tea . pot . pour() return "function ghost() end" end',
+            "src/cup.sh": 'steep() { echo "ghost() { :; }"; }',
             "src/cup.rs": "union Cup { volume: u32, weight: f32 }",
             "src/cup.php": "<?php namespace A; class Cup {} namespace B; trait Pot {}",
             "src/cup.cs": "namespace Drinks; interface Kettle { void Pour(); }",
@@ -225,6 +254,20 @@ def test_abstract_class_and_named_scopes(github, index):
             if symbol := record.get("code_symbol"):
                 symbols[symbol["qualified_name"]] = (symbol["kind"], symbol["enclosing_symbol"])
     assert symbols == {
+        "TeaC": ("struct", None),
+        "Hot": ("module", None),
+        "Hot.steep": ("function", "Hot"),
+        "Hot.Tea": ("module", "Hot"),
+        "Hot.Tea.Pot": ("class", "Hot.Tea"),
+        "Hot.Tea.Pot.pour": ("method", "Hot.Tea.Pot"),
+        "Pour": ("trait", None),
+        "Pour.serve": ("method", "Pour"),
+        "Brew": ("protocol", None),
+        "Brew.steep": ("method", "Brew"),
+        "DrinksRb.Cup": ("module", "DrinksRb"),
+        "DrinksRb.Cup.čaj": ("method", "DrinksRb.Cup"),
+        "tea.pot.pour": ("function", "tea.pot"),
+        "steep": ("function", None),
         "Teapot": ("class", None),
         "Teapot.lid": ("method", "Teapot"),
         "Teapot.pour": ("method", "Teapot"),
@@ -241,6 +284,64 @@ def test_abstract_class_and_named_scopes(github, index):
         "Size": ("enum", None),
         "Label": ("type", None),
     }
+
+
+def test_cpp_conversion_operators_and_specialization(github, index):
+    index.scope["repositories"][0].update(code=True, code_paths=["src/*"])
+    data = (
+        "// 茶\r\n"
+        "class Tea { explicit operator bool() const { return true; } };\r\n"
+        "struct A { operator bool() const; operator const char*() const; };\r\n"
+        "A::operator bool() const { return false; }\r\n"
+        "template <typename T> void f(T) {}\r\n"
+        "template <> void f<int>(int) {}\r\n"
+        "void sibling() {}\r\n"
+        "A::operator const char*() const { return nullptr; }"
+    ).encode()
+    templates = (
+        "namespace N { template <class... Ts> struct S<Ts...> {}; }\r\n"
+        "struct A { template <class... Ts> operator std::tuple<Ts...>() const { return {}; } };\r\n"
+        "template <> void N::f<1.5>() {}"
+    )
+    github.branch(1, {"src/tea.cpp": data, "src/templates.cpp": templates})
+    docs = {d["metadata"]["title"]: d["metadata"]["connector_map"] for d in index.sync().values()}
+
+    def definitions(path):
+        meta = docs[path]
+        assert meta["extraction_status"] == "parsed"
+        return [s["code_symbol"] for s in meta["sections"] if "code_symbol" in s]
+
+    assert [
+        (s["qualified_name"], s["enclosing_symbol"]) for s in definitions("src/templates.cpp")
+    ] == [
+        ("N", None),
+        ("N.S<Ts...>", "N"),
+        ("A", None),
+        ("A.operator std::tuple<Ts...>", "A"),
+        ("N.f<1.5>", "N"),
+    ]
+    symbols = definitions("src/tea.cpp")
+    expected = [
+        ("Tea", "class Tea", " { explicit operator bool() const { return true; } }", 2),
+        ("Tea.operator bool", "explicit operator bool() const", " { return true; }", 2),
+        ("A", "struct A", " { operator bool() const; operator const char*() const; }", 3),
+        ("A.operator bool", "A::operator bool() const", " { return false; }", 4),
+        ("f", "void f(T)", " {}", 5),
+        ("f<int>", "void f<int>(int)", " {}", 6),
+        ("sibling", "void sibling()", " {}", 7),
+        ("A.operator const char*", "A::operator const char*() const", " { return nullptr; }", 8),
+    ]
+    for symbol, (name, signature, body, line) in zip(symbols, expected, strict=True):
+        assert symbol["qualified_name"] == name
+        assert symbol["signature"] == signature
+        source = (signature + body).encode()
+        start = data.index(source)
+        assert symbol["source_span"] == {
+            "start_byte": start,
+            "end_byte": start + len(source),
+            "start_line": line,
+            "end_line": line,
+        }
 
 
 def test_large_fallback_keeps_original_reason(github, index):
