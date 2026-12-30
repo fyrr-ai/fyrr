@@ -58,8 +58,9 @@ exclude = ["1200123456789012"]
 Two complete walks must miss a task or project before fyrr removes its documents.
 If a project's first task page returns HTTP 403, 404 or 500, content sync continues
 with the other projects. It checks missing tasks by ID and keeps those in the
-unread project or whose membership it cannot verify. A failed continuation page
-stops deletion. With `fixed`, retained tasks stay visible to all configured readers.
+unread project or whose membership it cannot verify. If a later task page fails,
+content sync and reconciliation stop without deleting any tasks. With `fixed`,
+retained tasks stay visible to all configured readers.
 
 ## Documents
 
@@ -95,13 +96,18 @@ Split large sources by project GID before reaching 100,000 tasks per scan or
 
 A reader who can open one selected project can find its tasks, including tasks
 shared with another project. Each profile must read the same task revision.
-An HTTP 403 or 404 denies access through that project. If the indexing account
-gets HTTP 500 on a project's first task page, permissions still change for tasks
-found in readable projects. Tasks missing from that walk keep their published
-permissions and get no new readers. The member list waits for a complete run.
 
-A temporary outage, rate limit or scan limit on a reader profile stops the
-permissions or members run before it publishes any changes.
+In workspace mode, permission checks use only projects read through the last
+page. If any page returns HTTP 403 or 404, access through that project ends.
+If the indexing account gets HTTP 500 on any page, tasks found only in the
+incomplete project keep their published permissions and get no new readers.
+This includes tasks on earlier pages. The member list waits for a complete run.
+Grants and revocations still apply to tasks in other fully read projects.
+
+A temporary outage, rate limit or scan limit on a workspace reader profile
+stops the permissions or members run before it publishes any changes.
+With `project_gid`, a failed profile loses access and the other profiles
+are checked as usual.
 
 First [set up `sync`](access.md#set-it-up). Each person needs a personal access token of
 their own:

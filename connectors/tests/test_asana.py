@@ -294,6 +294,8 @@ def workspace(monkeypatch):
                 path += "+"
             if self.headers["Authorization"] == "Bearer reader":
                 path = "reader/" + path
+            if self.headers["Authorization"] == "Bearer bob":
+                path = "bob/" + path
             calls.append(path)
             reply = replies.get(path, 400)
             if isinstance(reply, tuple):
@@ -304,10 +306,14 @@ def workspace(monkeypatch):
 
     with Serving(Handler) as server:
 
-        def source(scope=ALL, known=None, sync=False):
+        def source(scope=ALL, known=None, sync=False, *, bob=False):
             settings = {"token": {"env": "FYRR_ASANA_TOKEN"}, "api_endpoint": server.endpoint}
             if sync:
                 settings["profiles"] = [{"user_id": "alice", "token": {"env": "FYRR_ASANA_READER"}}]
+                if bob:
+                    settings["profiles"].append(
+                        {"user_id": "bob", "token": {"env": "FYRR_ASANA_BOB"}}
+                    )
             data = {
                 "provider": "asana",
                 "source_id": "docs",
@@ -330,6 +336,18 @@ def workspace(monkeypatch):
 
 def changes(source):
     return [row for batch in source.content(None) for row in batch.changes.to_pylist()]
+
+
+def test_single_project_reader_outage_keeps_revocations(workspace, monkeypatch):
+    source, replies, calls = workspace
+    monkeypatch.setenv("FYRR_ASANA_BOB", "bob")
+    scope = {"project_gid": "42"}
+    known = {r["root_id"]: r["source_revision"] for r in changes(source(scope, sync=True))}
+    replies["reader/projects/42/tasks"] = 500
+    replies["bob/projects/42/tasks"] = 403
+    grants = next(source(scope, known, sync=True, bob=True).permissions(None)).documents
+    assert {g.root_id: g.readers for g in grants} == dict.fromkeys(known, ())
+    assert calls.count("bob/projects/42/tasks") == 2
 
 
 def test_workspace_projects(workspace):
@@ -416,12 +434,15 @@ def test_workspace_personal_access(workspace, monkeypatch):
             "asana:task:82": (),
             "asana:task:83": reader,
         }
-    replies["projects/42/tasks"] = 500
-    grants = next(source(scope, known, sync=True).permissions(None)).documents
-    assert {g.root_id: g.readers for g in grants} == {
-        "asana:task:81": reader,
-        "asana:task:83": reader,
-    }
+    # A stale task in an incomplete project cannot mask a healthy copy.
+    for first in (500, page({**TASK, "notes": "old"}, ONLY_42, more=True)):
+        replies["projects/42/tasks"] = first
+        replies["projects/42/tasks+"] = 500
+        grants = next(source(scope, known, sync=True).permissions(None)).documents
+        assert {g.root_id: g.readers for g in grants} == {
+            "asana:task:81": reader,
+            "asana:task:83": reader,
+        }
     for status in (401, 503):
         replies["projects/42/tasks"] = status
         with pytest.raises(ValueError, match=r"http_failure|transient_failure"):
@@ -432,23 +453,37 @@ def test_workspace_personal_access(workspace, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("status", "reason"),
-    [(404, "not_found"), (500, "transient_failure"), ((500, 404), "not_found")],
+    ("suffix", "status", "reason"),
+    [
+        ("", 404, "not_found"),
+        ("", 500, "transient_failure"),
+        ("", (500, 404), "not_found"),
+        ("+", 403, "forbidden"),
+        ("+", 404, "not_found"),
+        ("+", 500, "transient_failure"),
+        ("+", (page({**ONLY_42, "gid": "84"}), 404), "not_found"),
+        ("+", (page({**ONLY_42, "gid": "84"}), 500), "transient_failure"),
+    ],
 )
-def test_workspace_primary_failure_keeps_other_revocations(workspace, status, reason):
+def test_workspace_primary_failure_keeps_other_revocations(workspace, suffix, status, reason):
     source, replies, calls = workspace
+    path = "projects/42/tasks"
+    replies[path] = page(TASK, ONLY_42, more=True)
+    replies[path + "+"] = page({**ONLY_42, "gid": "84"})
     known = {r["root_id"]: r["source_revision"] for r in changes(source(sync=True))}
-    for project in ("42", "13"):
-        replies[f"reader/projects/{project}/tasks"] = replies[f"projects/{project}/tasks"]
-    assert all(g.readers for g in next(source(ALL, known, sync=True).permissions(None)).documents)
+    for key in (path, path + "+", "projects/13/tasks"):
+        replies["reader/" + key] = replies[key]
+    grants = next(source(ALL, known, sync=True).permissions(None)).documents
+    assert len(grants) == 4 and all(g.readers for g in grants)
     calls.clear()
-    replies["projects/42/tasks"] = status
+    replies[path + suffix] = status
     replies["reader/projects/13/tasks"] = 403
     scan = source(ALL, known, sync=True)
     grants = next(scan.permissions(None)).documents
     expected = {"asana:task:81": (), "asana:task:83": ()}
-    if reason == "not_found":
+    if reason != "transient_failure":
         expected["asana:task:82"] = ()
+        expected["asana:task:84"] = ()
     assert {g.root_id: g.readers for g in grants} == expected
     assert scan._unread_counts() == {reason: 1}
     calls.clear()
@@ -457,6 +492,10 @@ def test_workspace_primary_failure_keeps_other_revocations(workspace, status, re
         assert not members
     else:
         assert not members[0].users
+    if suffix and isinstance(status, int):
+        for method in ("content", "listing"):
+            with pytest.raises(ValueError, match=r"http_failure|transient_failure"):
+                list(getattr(source(ALL, known, sync=True), method)(None))
 
 
 @pytest.mark.parametrize("method", ["permissions", "members"])
@@ -514,10 +553,6 @@ def test_workspace_partial_and_confirmed_deletes(workspace):
         ("upsert", "asana:task:83"),
         ("delete", "asana:task:82"),
     ]
-    replies["projects/42/tasks"] = page(TASK, more=True)
-    replies["projects/42/tasks+"] = 500
-    with pytest.raises(ValueError, match="transient_failure"):
-        changes(source(known=known))
     replies["projects/42/tasks"] = page(TASK)
     for projects in (page(PUBLIC, OTHER), page(OTHER)):
         replies[PROJECTS] = projects

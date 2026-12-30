@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import datetime
 
 from .. import _snapshot
@@ -10,7 +11,8 @@ from .._http import entries
 from .._profiles import Principal
 from .._snapshot import MAX_KNOWN, Document, Grant
 from .._snapshot_http import client
-from ..connector import ListingBatch
+from ..connector import ContentBatcher, ListingBatch
+from ..validate import MAX_ID_BYTES, MAX_URI_BYTES, check_text
 from .config import GID, Scope, Settings
 
 _LIMIT = 100
@@ -96,7 +98,7 @@ def _public(item: dict) -> bool:
 class Asana(DelegatedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
-    _scan_failures = frozenset(
+    _workspace_failures = frozenset(
         {
             "document_limit",
             "request_limit",
@@ -131,20 +133,86 @@ class Asana(DelegatedSnapshot[Settings, Scope]):
         return selected
 
     def access(self) -> dict[str, Grant]:
+        if self.context.scope.project_gid:
+            return super().access()
+        self._scan_failures = self._workspace_failures
         # Clearing the last profile still requires a valid primary selection.
-        if self.context.scope.projects and not self.context.settings.profiles:
+        if not self.context.settings.profiles:
             with self._client() as api:
                 self._projects(api)
         return super().access()
 
     def _confirmed_access(self) -> tuple[set[str], dict[str, Grant]]:
+        if self.context.scope.project_gid:
+            return super()._confirmed_access()
         self._unverified = set()
-        return super()._confirmed_access()
+        self._first_grants: dict[str, Grant] | None = None
+        self._reader_projects: dict[str, set[str]] = {}
+        try:
+            return super()._confirmed_access()
+        finally:
+            self._first_grants = self._unverified = None
+            self._reader_projects.clear()
+
+    def _checked_access(self) -> dict[str, Grant]:
+        grants = super()._checked_access()
+        if self._unverified is None:
+            return grants
+        if self._first_grants is None:
+            self._first_grants = grants
+        elif self._unread_parts:
+            # Compare readers on the same projects. A project can fail only
+            # on pass two, after proving a reader's access to a shared task.
+            lost = {
+                reader
+                for reader, projects in self._reader_projects.items()
+                if projects <= self._unread_parts.keys()
+            }
+            if lost:
+                for root, grant in self._first_grants.items():
+                    readers = tuple(r for r in grant.readers if r not in lost)
+                    self._first_grants[root] = replace(grant, readers=readers)
+        return grants
 
     def _unread_reason(self, root: str) -> str | None:
         if self._unverified and root in self._unverified:
             return "transient_failure"
         return None
+
+    def _access_revisions(self) -> dict[str, str]:
+        if self.context.scope.project_gid:
+            return super()._access_revisions()
+        # Keep revisions until the last page confirms the whole project.
+        # A healthy project can still prove a shared task from a failed one.
+        batcher = ContentBatcher(self.context.limits)
+        seen: set[str] = set()
+        healthy: dict[str, str | None] = {}
+        with self._client() as api:
+            self._selected = self._projects(api)
+            for project in self._selected:
+                pending: dict[str, str | None] = {}
+                for doc in self._tasks(api, project, access_roots=seen):
+                    if doc.root_id in healthy:
+                        continue
+                    # A returned but unpublishable task must lose its grants.
+                    pending[doc.root_id] = None
+                    check_text("root_id", doc.root_id, MAX_ID_BYTES)
+                    if len(doc.source_uri.encode()) > MAX_URI_BYTES:
+                        continue
+                    change = self._document_change(doc)
+                    if change.sections[0].text != "\0" and not batcher.oversized(
+                        batcher.encode(change)
+                    ):
+                        pending[doc.root_id] = change.source_revision
+                if project not in self._unread_parts:
+                    healthy.update(pending)
+        if self._unverified is not None:
+            if "transient_failure" in self._unread_parts.values():
+                self._unverified.update(self._known.keys() - healthy)
+            else:
+                # An explicit denial on the second pass supersedes a 500.
+                self._unverified.clear()
+        return {root: revision for root, revision in healthy.items() if revision is not None}
 
     def _visible(self, profile: Principal, current: dict[str, str]) -> set[str]:
         if self.context.scope.project_gid:
@@ -153,23 +221,22 @@ class Asana(DelegatedSnapshot[Settings, Scope]):
         # project read can prove access, including for a task shared elsewhere.
         reader = self._delegate(profile)
         visible = set()
-        seen = set()
+        seen: set[str] = set()
         with reader._client() as api:
             for project in self._selected:
                 if project in self._unread_parts:
                     continue
                 matches = set()
-                for doc in reader._tasks(api, project, personal=True):
-                    seen.add(doc.root_id)
-                    if len(seen) > _snapshot.MAX_ENTRIES:
-                        raise ValueError("document_limit")
+                for doc in reader._tasks(api, project, access_roots=seen, personal=True):
                     if (
                         doc.root_id in current
                         and reader._document_change(doc).source_revision == current[doc.root_id]
                     ):
                         matches.add(doc.root_id)
-                if project not in reader._unread_parts:
+                if matches and project not in reader._unread_parts:
                     visible.update(matches)
+                    if self._unverified is not None and self._first_grants is None:
+                        self._reader_projects.setdefault(self._reader(profile), set()).add(project)
         return visible
 
     def documents(self) -> Iterator[Document]:
@@ -177,23 +244,16 @@ class Asana(DelegatedSnapshot[Settings, Scope]):
             if project := self.context.scope.project_gid:
                 yield from self._tasks(api, project)
                 return
-            self._selected = self._projects(api)
             emitted: set[str] = set()
-            for project in self._selected:
+            for project in self._projects(api):
                 for doc in self._tasks(api, project):
                     if doc.root_id not in emitted:
                         emitted.add(doc.root_id)
                         yield doc
-            # A shared task found through a healthy project still has a
-            # definitive reader check. Silence protects only missing roots.
-            if self._unverified is not None:
-                if "transient_failure" in self._unread_parts.values():
-                    self._unverified.update(self._known.keys() - emitted)
-                else:
-                    # An explicit denial on the second pass supersedes a 500.
-                    self._unverified.clear()
 
-    def _tasks(self, api, project: str, *, personal: bool = False) -> Iterator[Document]:
+    def _tasks(
+        self, api, project: str, *, access_roots: set[str] | None = None, personal: bool = False
+    ) -> Iterator[Document]:
         path = f"/api/1.0/projects/{project}/tasks"
         fields = "name,notes,completed,modified_at,permalink_url,projects,offset"
         workspace = self.context.scope.workspace_gid
@@ -205,6 +265,10 @@ class Asana(DelegatedSnapshot[Settings, Scope]):
                     if doc.root_id in seen:
                         raise ValueError("invalid_snapshot")
                     seen.add(doc.root_id)
+                if access_roots is not None:
+                    access_roots.add(doc.root_id)
+                    if len(access_roots) > _snapshot.MAX_ENTRIES:
+                        raise ValueError("document_limit")
                 yield doc
         except ValueError as error:
             status = getattr(error, "status", None)
@@ -212,7 +276,7 @@ class Asana(DelegatedSnapshot[Settings, Scope]):
                 raise
             # A lost continuation cannot confirm deletions. A personal
             # outage cannot prove that the reader lost access.
-            if (not personal and seen) or (personal and status == 500):
+            if (access_roots is None and seen) or (personal and status == 500):
                 raise
             if status == 500:
                 self._unread_parts.setdefault(project, "transient_failure")
