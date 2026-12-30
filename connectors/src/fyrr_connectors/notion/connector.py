@@ -31,12 +31,11 @@ from .changes import (
     Cursor,
     changed,
     earlier,
-    instant,
     later,
     newest,
     settled,
 )
-from .client import ApiError, Client
+from .client import ApiError, Client, instant
 from .config import Profile, Scope, Settings
 from .render import InvalidText, Oversized, Text, clean, title
 from .tree import Ref, Tree, ident, trashed
