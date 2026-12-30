@@ -276,13 +276,16 @@ hubspot_batch_invalid
 hubspot_permissions_invalid
 hubspot_property_invalid
 hubspot_record_invalid
+imap_exclude_required
 imap_fetch_invalid
+imap_list_invalid
 imap_literal_limit
 imap_login_invalid
 imap_mailbox_changed
 imap_mailbox_invalid
 imap_read_failed
 imap_search_invalid
+imap_selection_empty
 intercom_article_invalid
 intercom_collection_mismatch
 intercom_identity_invalid

@@ -290,7 +290,7 @@ def hubspot() -> dict[str, Any]:
 
 def imap() -> dict[str, Any]:
     return _cloud_info(
-        "imap", "IMAP", "Messages in one IMAP mailbox", fixed_first=True, dependencies=()
+        "imap", "IMAP", "Messages in selected IMAP folders", fixed_first=True, dependencies=()
     ) | {"min_sdk_version": "0.1.4"}
 
 

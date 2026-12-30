@@ -1,4 +1,4 @@
-"""Read one IMAP mailbox over verified TLS without changing message flags."""
+"""Read IMAP folders over verified TLS without changing message flags."""
 
 import codecs
 import hashlib
@@ -12,18 +12,23 @@ from datetime import UTC, datetime
 from email import policy
 from email.message import EmailMessage, MIMEPart
 from email.parser import BytesParser
+from fnmatch import fnmatchcase
+from functools import cached_property
 from itertools import islice, pairwise
 from urllib.parse import quote
 
 from .. import _mail
 from .._delegated import DelegatedSnapshot
 from .._files import FORMATS, file_text, require_documents
+from .._profiles import Principal
 from .._snapshot import MAX_ENTRIES, Document
-from ..arrow import Location, Section, Upsert
+from ..arrow import Location, Section, Upsert, document_changes
+from ..connector import ContentBatch
 from ..local_files import _fit
 from .config import Scope, Settings
 
 MAX_BYTES = 16 << 20
+MAX_REQUESTS = 10_000
 
 
 class _StructureLimit(Exception):
@@ -83,8 +88,36 @@ def _parse(raw: bytes, attachments: bool) -> EmailMessage:
 
 class _Session(imaplib.IMAP4_SSL):
     expect_body = False
+    requests: Iterator[int] | None = None
+    response_bytes = 0
+
+    def send(self, data):
+        if (
+            self.requests is not None
+            and self.state != "LOGOUT"
+            and next(self.requests, None) is None
+        ):
+            raise RuntimeError("request_limit")
+        self.response_bytes = 0
+        super().send(data)
+
+    def readline(self) -> bytes:
+        line = super().readline()
+        self.response_bytes += len(line)
+        if self.response_bytes > MAX_BYTES:
+            self.state = "LOGOUT"
+            self.shutdown()
+            raise RuntimeError("response_limit")
+        return line
 
     def checked(self, result):
+        self.expect_body = False
+        if result[0] == "NO" and result[1]:
+            response = result[1][0].upper()
+            if response.startswith(b"[LIMIT]"):
+                raise RuntimeError("rate_limited")
+            if response.startswith(b"[AUTHENTICATIONFAILED]"):
+                raise RuntimeError("imap_login_invalid")
         # imaplib drops untagged warnings when it starts the next command.
         if {"NO", "BAD"} & self.untagged_responses.keys():
             raise ValueError("imap_read_failed")
@@ -114,6 +147,89 @@ def _uids(client, *criteria) -> list[bytes]:
     raise ValueError("imap_search_invalid")
 
 
+_SKIP = {r"\trash", r"\junk", r"\drafts", r"\all", r"\flagged", r"\important"}
+_UNSELECTABLE = {r"\noselect", r"\nonexistent"}
+_LIST = re.compile(
+    r'\(([^()]*)\) (?:NIL|"(?:[^"\\]|\\["\\])") '
+    r'(?:"((?:[^"\\]|\\["\\])+)"|([^ (){%*"\\]+))',
+    re.I,
+)
+
+
+def _folders(client, scope: Scope) -> list[str]:
+    assert scope.mailboxes
+    # Capabilities can change at login. A plain LIST can also carry RFC 6154 marks.
+    status, capabilities = client.checked(client.capability())
+    if status != "OK" or not all(isinstance(line, bytes) for line in capabilities):
+        raise ValueError("imap_list_invalid")
+    if b"SPECIAL-USE" in b" ".join(capabilities).upper().split():
+        # imaplib.list quotes the return option as part of the pattern.
+        result = client._simple_command("LIST", '""', '"*"', "RETURN (SPECIAL-USE)")
+        status, lines = client.checked(client._untagged_response(*result, "LIST"))
+    else:
+        status, lines = client.checked(client.list('""', '"*"'))
+    if status != "OK" or not lines:
+        raise ValueError("imap_list_invalid")
+    names: set[str] = set()
+    eligible = []
+    marked = False
+    for line in lines:
+        if not isinstance(line, bytes) or not (match := _LIST.fullmatch(line.decode("ascii"))):
+            raise ValueError("imap_list_invalid")
+        name = re.sub(r"\\(.)", r"\1", match[2] or match[3])
+        if not name.isprintable() or name in names:
+            raise ValueError("imap_list_invalid")
+        names.add(name)
+        flags = set(match[1].lower().split())
+        marked |= bool(flags & _SKIP)
+        if not flags & (_SKIP | _UNSELECTABLE):
+            eligible.append(name)
+
+    def matches(patterns) -> set[str]:
+        found: set[str] = set()
+        for pattern in patterns:
+            group = {name for name in names if fnmatchcase(name, pattern)}
+            if not group:
+                raise ValueError("imap_selection_empty")
+            found.update(group)
+        return found
+
+    if not marked and not scope.exclude and any(not p.strip("*?") for p in scope.mailboxes):
+        raise ValueError("imap_exclude_required")
+    selected = matches(scope.mailboxes) - matches(scope.exclude or ())
+    folders = [name for name in eligible if name in selected]
+    if not folders:
+        raise ValueError("imap_selection_empty")
+    return folders
+
+
+def _attributes(row: bytes) -> tuple[bytes, bool]:
+    match = re.fullmatch(
+        rb"[1-9][0-9]* \( *(?:UID (\d+) FLAGS \(([^()]*)\)|FLAGS \(([^()]*)\) UID (\d+))\)",
+        row,
+        re.I,
+    )
+    if not match or not _number(uid := match[1] or match[4]):
+        raise ValueError("imap_fetch_invalid")
+    flags = match[2] if match[1] else match[3]
+    return uid, bool({b"\\draft", b"\\deleted"}.intersection(flags.lower().split()))
+
+
+def _flags(client) -> dict[bytes, bool]:
+    status, rows = client.checked(client.uid("FETCH", "1:*", "(UID FLAGS)"))
+    if status != "OK":
+        raise ValueError("imap_fetch_invalid")
+    result: dict[bytes, bool] = {}
+    if rows == [None]:
+        return result
+    for row in rows:
+        uid, hidden = _attributes(row)
+        if uid in result:
+            raise ValueError("imap_fetch_invalid")
+        result[uid] = hidden
+    return result
+
+
 def _fetch(client, uid: bytes) -> tuple[bytes, datetime | None] | None:
     client.expect_body = True
     # One byte over the limit tells a message that is too large.
@@ -141,14 +257,10 @@ def _fetch(client, uid: bytes) -> tuple[bytes, datetime | None] | None:
     if not stamp:
         raise ValueError("imap_fetch_invalid")
     fields = fields[: stamp.start()].rstrip() + fields[stamp.end() :]
-    identity = b"UID " + uid
-    flags = rb"FLAGS \(([^()]*)\)"
-    attrs = identity + b" " + flags + b"|" + flags + b" " + identity
-    found = re.fullmatch(rb"[1-9][0-9]* \( *(?:" + attrs + rb")\)", fields, re.I)
-    if not found:
+    actual, hidden = _attributes(fields)
+    if actual != uid:
         raise ValueError("imap_fetch_invalid")
-    values = found[1] if found[1] is not None else found[2]
-    if {b"\\draft", b"\\deleted"}.intersection(values.lower().split()):
+    if hidden:
         return None
     # Only a verified UID and flags let us quarantine an invalid receipt time.
     date = rb" ?[0-9]{1,2}-[a-z]{3}-[0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} [+-][0-9]{4}"
@@ -319,16 +431,78 @@ class IMAP(DelegatedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
+    _scan_failures = frozenset(
+        {"imap_exclude_required", "imap_list_invalid", "imap_selection_empty"}
+    )
+    _reuse: dict[str, str] | None = None
+    _ids_only = False
+    _incremental = False
+    _ready = False
+
+    @cached_property
+    def _requests(self) -> Iterator[int]:
+        return iter(range(MAX_REQUESTS))
+
+    def _unread_reason(self, root: str) -> str | None:
+        parts = root.rsplit(":", 3)
+        return self._unread_parts.get(parts[1]) if len(parts) == 4 else None
+
+    def _visible(self, profile: Principal, current: dict[str, str]) -> set[str]:
+        if self.context.scope.mailbox is not None:
+            return super()._visible(profile, current)
+        delegate = self._delegate(profile)
+        delegate._requests = self._requests
+        # A late read failure invalidates this profile's proof for the whole folder.
+        return {
+            root
+            for root, revision in delegate._access_revisions().items()
+            if current.get(root) == revision and not delegate._unread_reason(root)
+        }
+
+    def content(self, cursor: str | None) -> Iterator[ContentBatch]:
+        # A UID proves immutable bytes, but a new renderer, audience or attachment
+        # budget needs fresh rows. Keep legacy revisions as hashes of the actual text.
+        binding = [
+            vars(self.context.scope),
+            self.context.permissions,
+            sorted(self._fixed_readers),
+            vars(self.context.limits),
+        ]
+        stamp = "imap1:" + hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+        self._incremental = cursor == stamp and not self.context.full
+        sent = cursor
+        for batch in super().content(cursor):
+            sent = stamp if self._ready else batch.cursor
+            yield replace(batch, cursor=sent)
+        if self._ready and sent != stamp:
+            yield ContentBatch(changes=document_changes([]), cursor=stamp)
+
+    def _upserts(self, known: dict[str, str], seen: set[str]) -> Iterator[Upsert]:
+        self._ready = self._incremental or not known
+        self._reuse = known if self._incremental else None
+        # The snapshot counts every listed UID. Only downloaded messages have text.
+        for doc in self._scan(seen):
+            if isinstance(doc, _Message) and (change := self._listed_change(doc, known, seen)):
+                yield change
+        # Never certify an old rendering in a folder missed during a refresh.
+        self._ready = self._incremental or (bool(seen) and known.keys() <= seen)
+
+    def _roots(self, known: dict[str, str]) -> set[str]:
+        # Deletion confirmation and reconciliation only need current UIDs and flags.
+        self._ids_only = True
+        try:
+            return super()._roots(known)
+        finally:
+            self._ids_only = False
+
     def documents(self) -> Iterator[Document]:
         settings = self.context.settings
-        if self.context.scope.include_attachments:
+        scope = self.context.scope
+        if scope.include_attachments:
             require_documents()
         password = settings.password.reveal()
-        mailbox = self.context.scope.mailbox
         if any(
-            c in value
-            for value in (settings.host, settings.username, password, mailbox)
-            for c in "\r\n\0"
+            c in value for value in (settings.host, settings.username, password) for c in "\r\n\0"
         ):
             raise ValueError("imap_login_invalid")
         try:
@@ -336,12 +510,33 @@ class IMAP(DelegatedSnapshot[Settings, Scope]):
                 settings.host, settings.port, ssl_context=ssl.create_default_context(), timeout=30
             ) as client:
                 client.login(settings.username, password)
-                yield from self._mailbox(client, mailbox)
+                if scope.mailbox is not None:
+                    yield from self._mailbox(client, scope.mailbox)
+                    return
+                client.requests = self._requests
+                for mailbox in _folders(client, scope):
+                    try:
+                        yield from self._mailbox(client, mailbox)
+                    except ValueError as error:
+                        if str(error) not in {
+                            "imap_mailbox_invalid",
+                            "imap_fetch_invalid",
+                            "imap_search_invalid",
+                            "imap_mailbox_changed",
+                            "imap_read_failed",
+                        }:
+                            raise
+                        key = quote(mailbox, safe="")
+                        if "NOPERM" in client.untagged_responses:
+                            self._unread_parts[key] = "forbidden"
+                        else:
+                            self._unread_parts.setdefault(key, "transient_failure")
         except (imaplib.IMAP4.error, OSError, UnicodeError, LookupError):
             raise ValueError("imap_read_failed") from None
 
     def _mailbox(self, client, mailbox: str) -> Iterator[Document]:
-        selected = client.checked(client.select(f'"{mailbox}"', readonly=True))
+        escaped = mailbox.replace("\\", "\\\\").replace('"', '\\"')
+        selected = client.checked(client.select(f'"{escaped}"', readonly=True))
         match selected, client.response("UIDVALIDITY"):
             case ("OK", [bytes(count)]), (_, [bytes(epoch)]) if _number(epoch):
                 if not count.isdigit() or "UIDNOTSTICKY" in client.untagged_responses:
@@ -353,13 +548,30 @@ class IMAP(DelegatedSnapshot[Settings, Scope]):
         settings = self.context.settings
         host = f"{settings.host.lower()}:{settings.port}"
         folder = quote(mailbox, safe="")
-        ids = _uids(client, "ALL")
+        # A cold legacy scan already receives flags with the body of every UID.
+        if self._ids_only or self._reuse is not None or self.context.scope.mailboxes:
+            hidden = _flags(client) if int(count) else {}
+            ids = sorted(hidden, key=int)
+        else:
+            hidden = {}
+            ids = _uids(client, "ALL")
+        if len(ids) > MAX_ENTRIES:
+            raise ValueError("document_limit")
         if len(ids) < int(count):
             # Right only if as many were deleted meanwhile. NOOP lets the server say so.
             client.checked(client.noop())
             if len(ids) + len(client.untagged_responses.get("EXPUNGE", [])) < int(count):
                 raise ValueError("imap_search_invalid")
         for uid in ids:
+            if hidden.get(uid):
+                continue
+            root = f"imap:{settings.username}@{host}:{folder}:{epoch.decode()}:{uid.decode()}"
+            uri = f"imaps://{host}/{folder};UIDVALIDITY={epoch.decode()}/;UID={uid.decode()}"
+            if self._ids_only or (
+                self._reuse is not None and re.fullmatch("[a-f0-9]{64}", self._reuse.get(root, ""))
+            ):
+                yield Document(root, "imap-message", uri, "", "")
+                continue
             fetched = _fetch(client, uid)
             if fetched is None:
                 continue
@@ -376,9 +588,9 @@ class IMAP(DelegatedSnapshot[Settings, Scope]):
                 attachments = tuple(_attachments(message, limit, limit - size))
             doc = _Message(
                 attachments=attachments,
-                root_id=f"imap:{settings.username}@{host}:{folder}:{epoch.decode()}:{uid.decode()}",
+                root_id=root,
                 source_type="imap-message",
-                source_uri=f"imaps://{host}/{folder};UIDVALIDITY={epoch.decode()}/;UID={uid.decode()}",
+                source_uri=uri,
                 title=title,
                 text=content,
                 updated_at=received,

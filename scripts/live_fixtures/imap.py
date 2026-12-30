@@ -54,6 +54,14 @@ mail_location=sdbox:~/Mail
 mail_uid=1000
 mail_gid=1000
 protocols=imap
+namespace inbox {{
+ inbox=yes
+ separator=/
+ mailbox Trash {{
+  auto=create
+  special_use=\\Trash
+ }}
+}}
 passdb {{
  driver = passwd-file
  args = scheme=PLAIN /etc/dovecot/reader
@@ -113,8 +121,11 @@ service imap-login {{
             msg = EmailMessage(policy=policy.SMTP)
             msg["Subject"] = "Přehled"
             msg.set_content(marker)
-            if mailbox.append("INBOX", None, None, msg.as_bytes())[0] != "OK":
-                raise RuntimeError("IMAP append failed")
+            if mailbox.create("Projects/Reports")[0] != "OK":
+                raise RuntimeError("IMAP create failed")
+            for folder in ("INBOX", "Projects/Reports", "Trash"):
+                if mailbox.append(folder, None, None, msg.as_bytes())[0] != "OK":
+                    raise RuntimeError("IMAP append failed")
         settings = {
             "host": "127.0.0.1",
             "port": port,
@@ -126,7 +137,7 @@ service imap-login {{
         }
         yield (
             settings,
-            {"mailbox": "INBOX"},
+            {"mailboxes": ["*"]},
             env,
             "usr:profile:live:alice",
             lambda: rotate(secrets.token_hex(24)),
