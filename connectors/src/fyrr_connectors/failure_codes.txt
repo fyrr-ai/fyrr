@@ -80,6 +80,7 @@ discord_page_invalid
 discord_permission_invalid
 discord_scope_mismatch
 discord_timestamp_invalid
+discourse_login_invalid
 discourse_post_invalid
 discourse_stream_invalid
 discourse_topic_invalid

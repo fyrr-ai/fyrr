@@ -1,4 +1,4 @@
-"""Resolve category paths against the anonymous visitor's category tree."""
+"""Resolve category paths against the reader's category tree."""
 
 from collections import defaultdict
 from collections.abc import Iterator
@@ -64,7 +64,7 @@ def _complete(row, children: dict[int, dict]) -> bool:
     return row.get("has_children", bool(children)) is bool(children)
 
 
-def categories(api, paths: list[str]) -> dict[int, bool]:
+def categories(api, paths: list[str], *, authenticated: bool) -> dict[int, bool]:
     error = ValueError("invalid_page")
     children: dict[int | None, dict[int, dict]] = defaultdict(dict)
     seen: set[int] = set()
@@ -98,15 +98,21 @@ def categories(api, paths: list[str]) -> dict[int, bool]:
     selected: dict[int, bool] = {}
     found: set[str] = set()
     requested = set(paths)
-    pending: list[tuple[int | None, str, bool]] = [(None, "", "*" in requested)]
+    pending: list[tuple[int | None, str, bool, bool]] = [(None, "", "*" in requested, False)]
     while pending:
-        parent, prefix, inherited = pending.pop()
+        parent, prefix, inherited, restricted_branch = pending.pop()
         for identity, row in children[parent].items():
             path = prefix + row["slug"]
             if path in found or path.count("/") >= 3:
                 raise error
             found.add(path)
-            selected[identity] = path in requested or (inherited and not row["read_restricted"])
+            # A public parent never opts in to restricted children.
+            restricted = restricted_branch or (
+                authenticated and path in requested and row["read_restricted"]
+            )
+            selected[identity] = path in requested or (
+                inherited and (restricted or not row["read_restricted"])
+            )
             for child in entries(row.get("subcategory_list", []), error):
                 add(child, identity)
             if not _complete(row, children[identity]):
@@ -124,7 +130,7 @@ def categories(api, paths: list[str]) -> dict[int, bool]:
                     for key, old in preview.items()
                 ):
                     raise error
-            pending.append((identity, path + "/", selected[identity]))
+            pending.append((identity, path + "/", selected[identity], restricted))
     if selected.keys() != seen:
         raise error
     if "*" not in requested and not requested <= found:

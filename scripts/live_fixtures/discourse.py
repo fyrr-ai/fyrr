@@ -1,4 +1,4 @@
-"""One Discourse topic moved between the public General and private Staff categories."""
+"""A public forum with a movable topic or a private forum with a read-only key."""
 
 import subprocess
 from contextlib import ExitStack, contextmanager
@@ -22,10 +22,25 @@ post = PostCreator.create!(Discourse.system_user, title: "Public fixture discuss
                            raw: STDIN.read, category: SiteSetting.general_category_id)
 puts post.topic_id
 """
+PRIVATE = """
+SiteSetting.login_required = true
+user = User.create!(username: "fixture_reader", email: "fixture_reader@example.com",
+                    active: true, approved: true, password: SecureRandom.hex(32))
+group = Group.create!(name: "indexers")
+group.add(user)
+category = Category.create!(name: "Internal", user: Discourse.system_user,
+                            permissions: { group.id => :readonly })
+raise unless category.read_restricted?
+PostCreator.create!(Discourse.system_user, title: "Private fixture discussion",
+                    raw: STDIN.read, category: category.id)
+key = ApiKey.create!(user: user, created_by: Discourse.system_user, scope_mode: :read_only,
+                     api_key_scopes: [ApiKeyScope.new(resource: "global", action: "read")])
+puts key.key
+"""
 
 
 @contextmanager
-def fixture(work: Path, marker: str):
+def fixture(work: Path, marker: str, *, login=False):
     def docker(*args, stdin=None):
         return subprocess.check_output(
             ["docker", *args],
@@ -77,6 +92,22 @@ def fixture(work: Path, marker: str):
         def rails(code, stdin=None):
             return docker("exec", "-i", container, "bin/rails", "runner", code, stdin=stdin)
 
+        settings = {"api_endpoint": f"http://{host}"}
+        if login:
+            key = rails(PRIVATE, marker).splitlines()[-1]
+            if curl("posts.json", "-o", "/dev/null", "-w", "%{http_code}") != "403":
+                raise RuntimeError("Discourse did not require a login")
+            settings.update(api_username="fixture_reader", api_key={"env": "FYRR_DISCOURSE_KEY"})
+            yield (
+                settings,
+                {"categories": ["internal"]},
+                {"FYRR_DISCOURSE_KEY": key},
+                None,
+                None,
+                None,
+            )
+            return
+
         topic = int(rails(SEED, marker).splitlines()[-1])
 
         def move(category, status):
@@ -95,5 +126,4 @@ def fixture(work: Path, marker: str):
         def restore():
             move("general", "200")
 
-        settings = {"api_endpoint": f"http://{host}"}
         yield settings, {"topic_ids": [topic]}, {}, "usr:public:live", revoke, restore

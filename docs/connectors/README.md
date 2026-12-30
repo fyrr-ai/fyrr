@@ -3,7 +3,7 @@
 > **In short**
 >
 > - A connector copies documents, and who may read them, from one service into
->   fyrr. There are 65 of them, listed [below](#all-connectors).
+>   fyrr. There are 66 of them, listed [below](#all-connectors).
 > - To add one, install it, give it a read-only credential, describe it in
 >   `fyrr.toml`, then sync and commit.
 > - For other services, [import a JSON Lines file](jsonl.md) (needs v0.3.0) or
@@ -132,6 +132,7 @@ supports `fixed`.
 | [Coda](coda.md) | `coda` | Visible pages of one document | Profiles | Daily |
 | [Confluence Cloud](confluence.md) | `confluence` | Pages in the spaces you select | Accounts you list | Daily |
 | [Confluence Data Center](confluence-dc.md) | `confluence-dc` | Pages in one global space or several (needs v0.3.0) | Profiles | Daily |
+| [Discourse with login](discourse.md#forums-that-require-login) (needs v0.3.0) | `discourse-api` | Posts in selected topics or categories | Fixed readers only | Reads daily |
 | [GitBook](gitbook.md) | `gitbook` | Pages in one space | Profiles | Reads daily |
 | [Guru](guru.md) | `guru` | Published cards in one collection | Profiles | Simulated |
 | [MediaWiki and Wikipedia](mediawiki.md) | `mediawiki` | Public pages or namespaces | Public | Daily |
@@ -203,7 +204,7 @@ supports `fixed`.
 
 | Connector | `type` | Reads | Rights with `sync` | Tested |
 | --- | --- | --- | --- | --- |
-| [Discourse](discourse.md) | `discourse` | Public posts in the topics you select | Public | Daily |
+| [Discourse](discourse.md) | `discourse` | Public posts in selected topics or categories | Public | Daily |
 | [RSS and Atom](rss.md) | `rss` | Current items of one public feed | Public | Daily |
 | [Web](web.md) | `web` | The public HTML pages you select on one site | Public | Daily |
 
