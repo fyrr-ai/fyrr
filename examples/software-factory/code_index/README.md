@@ -4,7 +4,7 @@ Fetch a permitted file and find where a definition starts in its original
 Git blob. The GitHub connector can publish syntax for Rust, Python,
 TypeScript (including TSX), JavaScript (including JSX, MJS and CJS),
 Go, Java, C#, Kotlin (including KTS), PHP, C, C++, Scala, Swift, Ruby,
-Lua and shell. Install the `github` and `code` extras together.
+Lua, shell and the formats below. Install the `github` and `code` extras together.
 Add these fields to the existing repository entry.
 
 ```toml
@@ -30,6 +30,26 @@ Use `language_overrides` with `c` or `cpp` for
 ambiguous files. The Bash grammar handles `.sh`, `.bash`, `.bats`, `.bashrc`
 and scripts identified by a shell shebang. Ruby includes `Gemfile` and
 `Rakefile`.
+
+Vue and Svelte scripts use JavaScript by default and TypeScript with
+`lang="ts"`. Astro frontmatter and scripts default to TypeScript. Each
+block parses independently at its original byte and line positions.
+The scanner skips HTML comments, templates and styles. It does not compile
+components or resolve imports. A syntax error in one block drops symbols
+for the file. Template expressions and interpolated queries stay text.
+
+SQL indexes `CREATE TABLE`, including schema-qualified names. HCL covers
+Terraform `variable` blocks and top-level assignments in `.tf`, `.tfvars`
+and `.hcl`. A `Makefile` publishes single-word targets except those starting
+with a dot, such as `.PHONY`. The signature ends at the colon. The source
+span includes prerequisites and the recipe. A `Dockerfile` publishes named
+stages from `FROM … AS` on Linux x86-64 and Apple silicon, the platforms
+with wheels. SQL, Make and Docker syntax that the grammar rejects remains
+searchable as text with `partial` status.
+
+The [matrix](../parity/MATRIX.md) verifies
+49 definition paths with both readers. It reports 502 passes offline and
+508 with held-out files, zero failures and an open release.
 
 Some declarations remain searchable only as text. These include the alias
 in C's `typedef struct { ... } Name;`, Swift `init`, `deinit` and `subscript`,

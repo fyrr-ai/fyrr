@@ -88,6 +88,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [Confluence Data Center](docs/connectors/confluence-dc.md#choose-spaces-needs-v030) can follow all current global spaces or a list of space keys, with optional exclusions (needs v0.3.0).
 - [Confluence Cloud](docs/connectors/confluence.md#attachments-needs-v030) can index attached files with their page's readers and report why it skipped a file.
 - [Confluence Cloud](docs/connectors/confluence.md#footer-comments-needs-v030) can index footer comments and replies with their page.
+- Find [definitions in GitHub files](examples/software-factory/code_index/README.md) in Vue, Svelte, Astro, SQL, Terraform, HCL, Makefiles and Dockerfiles with the optional `code` extra (needs v0.3.0).
 - Find [GitHub code definitions](examples/software-factory/code_index/README.md) in C, C++, Scala, Swift, Ruby, Lua and shell scripts with the optional `code` extra (needs v0.3.0).
 - Search [GitHub commit history](docs/connectors/github.md#commit-history-needs-v030) by 12-character SHA, message or changed path, including removed and renamed files (needs v0.3.0). For a full 40-character SHA, use `max_token_length >= 41` or fetch by commit permalink.
 - The [GitHub connector](docs/connectors/github.md#choose-repositories-needs-v030) can follow names, patterns or a whole installation with exclusions and use each repository’s default branch.

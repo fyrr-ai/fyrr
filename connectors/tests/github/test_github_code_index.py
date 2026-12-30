@@ -1,7 +1,11 @@
 """Code selection, exact Git byte coordinates and incremental publication."""
 
 import sys
+import time
 from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
 
 from fyrr_connectors.github import render
 
@@ -16,6 +20,9 @@ def test_missing_grammar_is_isolated(github, index, monkeypatch):
             "a.php": "<?php function f() {}",
             "a.c": "void f(void) {}",
             "a.cpp": "void f() {}",
+            "a.sql": "CREATE TABLE f (id INT);",
+            "a.vue": "<script>function f() {}</script>",
+            "a.astro": "---\nfunction f() {}\n---",
         },
     )
 
@@ -23,7 +30,7 @@ def test_missing_grammar_is_isolated(github, index, monkeypatch):
         docs = [d["metadata"]["connector_map"] for d in index.sync().values()]
         return {d["language"]: d for d in docs}
 
-    for lang in ("php", "cpp"):
+    for lang in ("php", "cpp", "sql", "javascript", "typescript"):
         with monkeypatch.context() as missing:
             missing.setitem(sys.modules, f"tree_sitter_{lang}", None)
             render.code_extract._grammars.cache_clear()
@@ -31,11 +38,46 @@ def test_missing_grammar_is_isolated(github, index, monkeypatch):
                 docs = sync()
             finally:
                 render.code_extract._grammars.cache_clear()
-        for other in {"rust", "python", "c", "cpp", "php"} - {lang}:
+        lang = {"javascript": "vue", "typescript": "astro"}.get(lang, lang)
+        for other in {"rust", "python", "c", "cpp", "php", "sql", "vue", "astro"} - {lang}:
             assert docs[other]["extraction_status"] == "parsed"
         assert docs[lang]["extraction_status"] == "text_fallback"
         assert docs[lang]["reason"] == "missing_extra"
         assert sync()[lang]["extraction_status"] == "parsed"
+
+
+@pytest.mark.parametrize("ext", ["vue", "svelte", "astro"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        "<script>function split() { const x = a // note</script>\n<script> 0; }</script>",
+        "<script>const a = /'/; function cross() { const b = 1 </script><script> ' /; }</script>",
+        '<script>function s() { const x = a // note</script>\n"<script>"; }</script>',
+    ],
+    ids=["line-comment", "regex-quote", "quoted-opening"],
+)
+def test_disconnected_scripts(ext, source):
+    meta = {}
+    sections = render.code_extract.extract("a." + ext, source.encode(), "", meta)
+    assert "".join(section.text for section in sections) == source
+    assert meta["extraction_status"] == "partial"
+    assert not any("code_symbol" in record for record in meta["sections"])
+
+
+def test_component_scan_budget(monkeypatch):
+    source = rb"{\" " * 16384
+    start = time.monotonic()
+    render.code_extract.extract("a.astro", source, "", {})
+    assert time.monotonic() - start < 1
+
+    # Expire the deadline while scanning an unfinished expression, before any parser runs.
+    ticks = iter([0.0, 0.1, 0.3])
+    monkeypatch.setattr(
+        render.code_extract, "time", SimpleNamespace(monotonic=lambda: next(ticks, 1))
+    )
+    meta = {}
+    render.code_extract.extract("a.astro", source, "", meta)
+    assert meta["reason"] == "parse_limit"
 
 
 def test_selected_code(github, index, monkeypatch):
@@ -60,11 +102,34 @@ def test_selected_code(github, index, monkeypatch):
         "src/index.php": ("php", "<?php\r\nclass Čaj { function brew() {} }", "Čaj.brew"),
         "src/App.vue": (
             "vue",
-            "<script lang='ts'>let čaj = 1</script><template>茶</template>",
-            None,
+            "<script lang='ts'>function brew(): void {}</script><template>茶</template>",
+            "brew",
+        ),
+        "src/list.astro": (
+            "astro",
+            "---\nconst items = ['a'];\n---\n"
+            "<ul>{items.map((i) => <li>Don't click {i}</li>)}</ul>\n"
+            "<script>\nfunction brew() {}\n</script>\n"
+            "<ul>{items.map((i) => <li>Can't click {i}</li>)}</ul>",
+            "brew",
+        ),
+        "src/filter.svelte": (
+            "svelte",
+            """{a.replace(/'/g, "")}<script>function brew() {}</script>{a.replace(/'/g, "")}""",
+            "brew",
+        ),
+        "src/filter.vue": (
+            "vue",
+            """<script setup>function brew() { return s.replace(/"/g, ''); }</script>""",
+            "brew",
+        ),
+        "src/prose.vue": (
+            "vue",
+            "<template><p>Use { for objects</p></template><script>function brew() {}</script>",
+            "brew",
         ),
         "src/run": ("python", "#!/usr/bin/env python3\ndef brew(): pass", "brew"),
-        "Dockerfile": ("dockerfile", "FROM scratch\n# čaj", None),
+        "Dockerfile": ("dockerfile", "# čaj\r\nFROM scratch AS brew", "brew"),
         "src/x.dialect": ("unknown", "žluťoučký 🫖", None),
         "src/x.h": ("cpp", "class Čaj { void brew() {} };", "Čaj.brew"),
         "src/cup.h": ("c", "// 茶\r\nchar *brew(void) { return 0; }", "brew"),
@@ -78,6 +143,13 @@ def test_selected_code(github, index, monkeypatch):
         "src/build": ("shell", "#!/usr/bin/env bash\nbrew() { :; }", "brew"),
         "src/check": ("shell", "#!/bin/sh\nbrew() { :; }", "brew"),
         "src/broken.py": ("python", "def unfinished(:\n", None),
+        "src/broken.vue": (
+            "vue",
+            "<script>function split() { // note</script><script>\r\n}</script>",
+            None,
+        ),
+        "src/broken.svelte": ("svelte", "<script>function brew() {}", None),
+        "src/broken.astro": ("astro", "---\r\nfunction brew() {}", None),
         "src/long.rs": ("rust", "// " + "茶" * 2500 + "\nfn brew() {}", "brew"),
     }
     inputs = {path: text for path, (_, text, _) in files.items()}
@@ -134,7 +206,7 @@ def test_selected_code(github, index, monkeypatch):
         assert meta["tenant"] == "github.com:30" and meta["repo"] == 1 and meta["ref"] == "main"
         assert meta["revision"] == head and meta["blob_sha"] == github.commits[head][path]
         assert meta["extraction_status"] == (
-            "parsed" if name else "partial" if path.endswith("broken.py") else "text_fallback"
+            "parsed" if name else "partial" if path.startswith("src/broken.") else "text_fallback"
         )
         data = text.encode()
         assert "".join(s["text"] for s in doc["sections"]) == text
@@ -159,7 +231,9 @@ def test_selected_code(github, index, monkeypatch):
                 )
         else:
             assert not symbols
-            expected = "incomplete_parse" if path.endswith("broken.py") else "unsupported_grammar"
+            expected = (
+                "incomplete_parse" if path.startswith("src/broken.") else "unsupported_grammar"
+            )
             assert meta["reason"] == expected
     github.requests.clear()
     assert index.sync() == {}
@@ -223,9 +297,13 @@ def test_raised_size_limit_replaces_marker(github, index):
 
 def test_abstract_class_and_named_scopes(github, index):
     index.scope["repositories"][0].update(code=True, code_paths=["src/*"])
+    prerequisites = " ".join(f"target{i:04}" for i in range(80))
     github.branch(
         1,
         {
+            "src/vars.tf": 'variable "input" {}\noutput "x" {}',
+            "src/Makefile": f".PHONY: {prerequisites}\nbuild: {prerequisites}\n\t@true\n",
+            "src/schema.sql": 'CREATE TABLE "a.b"."tea.cup" (id INT);',
             "src/pot.ts": (
                 "export abstract class Teapot { abstract lid(): void; pour() { return 1 } }"
                 "\nmodule Tea { class Leaf {} }"
@@ -252,8 +330,13 @@ def test_abstract_class_and_named_scopes(github, index):
         assert meta["extraction_status"] == "parsed"
         for record in meta["sections"]:
             if symbol := record.get("code_symbol"):
+                if symbol["kind"] == "target":
+                    assert symbol["signature"] == "build:"
                 symbols[symbol["qualified_name"]] = (symbol["kind"], symbol["enclosing_symbol"])
     assert symbols == {
+        '"a.b"."tea.cup"': ("table", '"a.b"'),
+        "input": ("variable", None),
+        "build": ("target", None),
         "TeaC": ("struct", None),
         "Hot": ("module", None),
         "Hot.steep": ("function", "Hot"),
@@ -284,6 +367,34 @@ def test_abstract_class_and_named_scopes(github, index):
         "Size": ("enum", None),
         "Label": ("type", None),
     }
+
+
+def test_conditional_make_targets(github, index):
+    index.scope["repositories"][0].update(code=True, code_paths=["*"])
+    build = "build:\n\t@echo b"
+    test = "test: build\n\t@echo t\n"
+    clean = "clean:\n\t@echo c\nifdef FULL\nifndef QUIET\n\t@echo čaj\nendif\nendif"
+    source = f"{build}\nifeq ($(OS),Linux)\n{test}endif\n{clean}"
+    endings = {"Makefile": "\n", "sub/Makefile": "\r\n"}
+    github.branch(1, {path: source.replace("\n", nl) for path, nl in endings.items()})
+    docs = {d["metadata"]["title"]: d["metadata"]["connector_map"] for d in index.sync().values()}
+    for path, nl in endings.items():
+        meta = docs[path]
+        assert meta["extraction_status"] == "parsed"
+        data = source.replace("\n", nl).encode()
+        symbols = [s["code_symbol"] for s in meta["sections"] if "code_symbol" in s]
+        expected = [("build", build, 1, 2), ("test", test, 4, 5), ("clean", clean, 7, 13)]
+        for symbol, (name, body, first, last) in zip(symbols, expected, strict=True):
+            assert symbol["qualified_name"] == name
+            assert symbol["enclosing_symbol"] is None
+            declaration = body.replace("\n", nl).encode()
+            start = data.index(declaration)
+            assert symbol["source_span"] == {
+                "start_byte": start,
+                "end_byte": start + len(declaration),
+                "start_line": first,
+                "end_line": last,
+            }
 
 
 def test_cpp_conversion_operators_and_specialization(github, index):
@@ -348,7 +459,11 @@ def test_large_fallback_keeps_original_reason(github, index):
     index.scope["repositories"][0].update(code=True, code_paths=["src/*"])
     index.limits = replace(index.limits, document_max_bytes=1 << 20, max_bytes=4 << 20)
     source = "茶\n" * (1 << 18)
-    reasons = {"src/Big.vue": "unsupported_grammar", "src/Big.kt": "parse_limit"}
+    reasons = {
+        "src/Big.odd": "unsupported_grammar",
+        "src/Big.vue": "parse_limit",
+        "src/Big.kt": "parse_limit",
+    }
     github.branch(1, dict.fromkeys(reasons, source))
     coverage = {}
     for doc in index.sync().values():

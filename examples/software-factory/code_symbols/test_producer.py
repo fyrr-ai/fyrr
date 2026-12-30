@@ -221,8 +221,108 @@ CASES = [
 ]
 
 
+# Standalone declarations with independent labels for the exact bytes of each body.
+FORMATS = [
+    (
+        "sql",
+        "schema.sql",
+        "-- CREATE TABLE ghost (id INT);\nSELECT 'CREATE TABLE ghost';",
+        "table",
+        "sqlprobe",
+        "CREATE TABLE sqlprobe",
+        " (id INT)",
+        ";",
+        "CREATE TABLE x (",
+    ),
+    (
+        "hcl",
+        "main.tf",
+        '# variable "ghost" {}',
+        "variable",
+        "tfprobe",
+        'variable "tfprobe"',
+        ' {\n  default = "variable ghost"\n}',
+        "",
+        'variable "unfinished" {',
+    ),
+    (
+        "hcl",
+        "vars.tfvars",
+        "# ghost = true",
+        "attribute",
+        "varprobe",
+        "varprobe",
+        ' = "ghost = true"',
+        "",
+        "unfinished =",
+    ),
+    (
+        "hcl",
+        "params.hcl",
+        "# ghost = true",
+        "attribute",
+        "hclprobe",
+        "hclprobe",
+        ' = "ghost = true"',
+        "",
+        "unfinished =",
+    ),
+    (
+        "make",
+        "Makefile",
+        '# ghost: ; @true\nmsg = "ghost: ; @true"',
+        "target",
+        "makeprobe",
+        "makeprobe  :",
+        ' dep\n\t@echo "ghost: test"\n',
+        "",
+        "unfinished ???",
+    ),
+    (
+        "dockerfile",
+        "Dockerfile",
+        "# FROM scratch AS ghost",
+        "stage",
+        "stageprobe",
+        "FROM scratch AS stageprobe",
+        "",
+        '\nRUN echo "FROM scratch AS ghost"',
+        "FROM scratch AS",
+    ),
+]
+
+
+def components():
+    decoys = (
+        "<!-- 茶 <script>function Fake(){}</script> -->\r\n"
+        "<template><script>function Fake(){}</script></template>\r\n"
+        "<style>/* <script>function Fake(){}</script> */</style>\r\n"
+        '<p>{"<script>function Fake(){}</script>"}</p>\r\n'
+        '<div title="> <script>function Fake(){}</script>"></div>\r\n'
+    )
+    for lang, opening, closing in (
+        ("vue", '<script setup lang="ts">', "</script>"),
+        ("svelte", "<script context='module' lang='ts'>", "</script>"),
+        ("astro", "---\r\n", "\r\n---\r\n"),
+    ):
+        path = "page." + lang
+        prefix = opening + "// čaj </script>\r\n" + 'const tag = "</script>function Fake(){}";\r\n'
+        outer = "class Čaj {\r\n  serve(): void {}\r\n}"
+        js = "function again() { return `</script>`; }"
+        data = (prefix + outer + closing + decoys + "<script>" + js + "</script>").encode()
+        facts = []
+        for name, kind, sig, body in (
+            ("Čaj", "class", "class Čaj", outer),
+            ("Čaj.serve", "method", "serve(): void", "serve(): void {}"),
+            ("again", "function", "function again()", js),
+        ):
+            start = data.index(body.encode())
+            facts.append(symbol(lang, name, sig, (start, start + len(body.encode())), kind=kind))
+        yield lang, File(path, data, facts), b"<script>function unfinished(</script>"
+
+
 def fixtures():
-    supported = {row[0] for row in CASES}
+    supported = {row[0] for row in CASES + FORMATS}
     assert set(code_extract._grammars()) == supported
     files = {}
     for file in corpus():
@@ -233,10 +333,12 @@ def fixtures():
             # The producer drops all captures on a syntax error.
             file = replace(file, facts=[])
         if file.path == "App.vue":
+            # Interpolated SQL and its variable are manual lookup labels only.
             lang = "vue"
+            file = replace(file, facts=[])
         if lang == "zig":
             lang = "unknown"
-        if lang not in supported:
+        if lang not in supported and lang != "vue":
             file = replace(file, facts=[], coverage="text_fallback")
         files[file.path] = lang, file
     for lang, path, term, decoys, outer, kind, member, sig, broken in CASES:
@@ -278,6 +380,20 @@ def fixtures():
             lang,
             File(bad, data + trailing + b"\r\n" + broken.encode(), [], coverage="partial"),
         )
+    extra = list(components())
+    for lang, path, comment, kind, name, sig, body, tail, broken in FORMATS:
+        prefix = ("# π\n" if lang != "sql" else "-- π\n") + comment + "\n"
+        data = (prefix + sig + body + tail).replace("\n", "\r\n").encode()
+        start = data.index(sig.encode())
+        end = start + len((sig + body).replace("\n", "\r\n").encode())
+        fact = symbol(lang, name, sig, (start, end), kind=kind)
+        extra.append((lang, File(path, data, [fact]), broken.encode()))
+    for lang, file, edit in extra:
+        files[file.path] = lang, file
+        copy = "copy/" + file.path
+        files[copy] = lang, replace(file, path=copy)
+        bad = "broken/" + file.path
+        files[bad] = lang, File(bad, file.data + b"\r\n" + edit, [], coverage="partial")
     files["rules.custom"] = (
         "rules",
         File("rules.custom", b"const customprobe: i32 = 3;", [], coverage="text_fallback"),
@@ -453,6 +569,9 @@ def check_cli(context, docs, files, binaries):
     queries = {
         term: [path, "copy/" + path, "broken" + Path(path).suffix] for _, path, term, *_ in CASES
     }
+    queries.update(
+        {term: [path, "copy/" + path, "broken/" + path] for _, path, _, _, term, *_ in FORMATS}
+    )
     queries.update({name: ["one.py", "copy.py", "comments.py"] for name in NAMES})
     assert not context(binaries[0], question="absent")
     assert not context(binaries[0], question=LONG)
