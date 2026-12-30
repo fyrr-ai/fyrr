@@ -8,6 +8,8 @@ import pytest
 from fake_notion import FakeNotion, block, ident
 from notion_kit import Index
 
+from fyrr_connectors.validate import MAX_CURSOR_BYTES
+
 
 def _note(words: str) -> list[dict]:
     return [block("paragraph", words)]
@@ -116,7 +118,19 @@ def test_the_cursor_holds_page_ids_and_a_timestamp_only(notion: FakeNotion, inde
         assert {*state["roots"], *walks, *state["path"]} <= set(notion.pages)
 
 
-@pytest.mark.parametrize("cursor", ["", "{}", '{"v":2}', "[1]", '{"v":1,"since":7}', "no json"])
+@pytest.mark.parametrize(
+    "cursor",
+    [
+        "",
+        "{}",
+        '{"v":2}',
+        "[1]",
+        '{"v":1,"since":7}',
+        "no json",
+        '{"v":2,"since":"","roots":"","path":"","walks":[0]}',
+        '{"v":2,"since":"","roots":"YQ==","path":"","walks":[]}',
+    ],
+)
 def test_an_invalid_cursor_is_refused(notion: FakeNotion, index: Index, cursor: str) -> None:
     with pytest.raises(ValueError, match="notion_cursor_invalid"):
         list(index.run(cursor=cursor))
@@ -125,7 +139,7 @@ def test_an_invalid_cursor_is_refused(notion: FakeNotion, index: Index, cursor: 
 def test_too_many_roots_for_the_cursor_fail_instead_of_being_cut(
     notion: FakeNotion, index: Index
 ) -> None:
-    index.roots = [f"root-{number}" for number in range(300)]
+    index.roots = [f"root-{number}" for number in range(800)]
     for root in index.roots:
         notion.page(root, None)
     with pytest.raises(ValueError, match="notion_cursor_too_large"):
@@ -133,14 +147,26 @@ def test_too_many_roots_for_the_cursor_fail_instead_of_being_cut(
     assert index.cursor is None
 
 
-def test_fifty_seven_roots_sync_and_list(notion: FakeNotion, index: Index) -> None:
-    index.roots = [f"root-{number}" for number in range(57)]
-    for root in index.roots:
-        notion.page(root, None, blocks=_note(f"{root}."))
-    assert sorted(index.sync()) == sorted(index.roots)
-    assert len(index.cursor) <= 16 * 1024
+@pytest.mark.parametrize("workspace", [False, True])
+def test_five_hundred_roots_resume_sync_and_list(
+    notion: FakeNotion, index: Index, workspace: bool
+) -> None:
+    notion.page_size = 100
+    roots = ["root", *(f"root-{number}" for number in range(499))]
+    index.roots = ["*"] if workspace else roots
+    for root in roots:
+        notion.page(root, blocks=_note(f"{root}."))
+    run = index.run()
+    first = next(run)
+    run.close()
+    assert len(first.cursor.encode()) < MAX_CURSOR_BYTES
+    applied = index.apply(first)
+    remaining = index.sync()
+    assert applied.keys().isdisjoint(remaining)
+    assert index.published() == sorted(roots)
+    assert index.cursor and len(index.cursor.encode()) < MAX_CURSOR_BYTES
     assert index.sync() == {}
-    assert index.listing() == sorted(index.roots)
+    assert index.listing() == sorted(roots)
 
 
 def test_a_marker_beside_located_sections_keeps_each_batch_within_its_bytes(notion):

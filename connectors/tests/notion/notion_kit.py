@@ -23,6 +23,7 @@ class Index:
 
     world: FakeNotion
     roots: list[str] = field(default_factory=lambda: ["root"])
+    exclude: list[str] = field(default_factory=list)
     revisions: dict[str, str] = field(default_factory=dict)
     cursor: str | None = None
     batches: list[dict[str, dict[str, Any]]] = field(default_factory=list)
@@ -41,8 +42,10 @@ class Index:
             "settings": self.settings,
             "scope": {
                 "root_pages": [
-                    root if root.startswith("https://") else ident(root) for root in self.roots
-                ]
+                    root if root == "*" or root.startswith("https://") else ident(root)
+                    for root in self.roots
+                ],
+                **({"exclude": self.exclude} if self.exclude else {}),
             },
             "limits": self.limits,
         }

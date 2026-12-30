@@ -11,22 +11,22 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
 
 from .._filters import accounts
 from .._snapshot import Grant, SyncedSnapshot
 from ..arrow import Delete, Metadata, Section, Upsert
-from ..connector import ContentBatch, ContentBatcher, ListingBatch
+from ..connector import ContentBatch, ContentBatcher, ListingBatch, SourceContext
 from ..validate import MAX_URI_BYTES
+from . import config
 from .changes import (
     MAX_WALKS,
     PATH_LEVELS,
+    SEARCH,
     SETTLE,
     Cursor,
     changed,
@@ -36,38 +36,15 @@ from .changes import (
     settled,
 )
 from .client import ApiError, Client, instant
-from .config import Profile, Scope, Settings
+from .config import Profile, ident
 from .render import InvalidText, Oversized, Text, clean, title
-from .tree import Ref, Tree, ident, trashed
+from .tree import Ref, Tree, trashed
 
 #: Bumped when the rendered text of an unchanged page would differ.
 RENDER_FORMAT = "3"
 #: Marks a document the worker must quarantine, as `local_files` does.
 QUARANTINE = [Section(text="\0")]
 _ROW_PARENTS = ("data_source_id", "database_id")
-
-
-def _root(value: str) -> str:
-    """Only configured roots can be links. Never follow one or use its host for API calls."""
-    if "://" not in value:
-        return ident(value)
-    try:
-        url = urlsplit(value)
-    except ValueError:
-        raise ValueError("notion_id_invalid") from None
-    match = re.fullmatch(r"/(?:[a-zA-Z0-9_-]+/)?(?:[^/]+-)?([a-fA-F0-9]{32})/?", url.path)
-    if (
-        url.scheme != "https"
-        or not re.fullmatch(
-            r"(?:[a-z0-9][a-z0-9-]*\.)?notion\.(?:so|site)|app\.notion\.com", url.netloc.lower()
-        )
-        or re.search(r"[\s\\\x00-\x1f\x7f]", value)
-        or not match
-        or re.search(r"[a-fA-F0-9]{32}", url.path[: match.start(1)].replace("-", ""))
-        or "p" in parse_qs(url.query, keep_blank_values=True)
-    ):
-        raise ValueError("notion_id_invalid")
-    return ident(match[1])
 
 
 def _revision(page: Mapping[str, Any], mark: str) -> str:
@@ -78,27 +55,73 @@ def _revision(page: Mapping[str, Any], mark: str) -> str:
     return hashlib.sha256(repr(parts).encode()).hexdigest()[:32]
 
 
-class Notion(SyncedSnapshot[Settings, Scope]):
-    Settings = Settings
-    Scope = Scope
+class Notion(SyncedSnapshot[config.Settings, config.Scope]):
+    Settings = config.Settings
+    Scope = config.Scope
+
+    def __init__(self, context: SourceContext[config.Settings, config.Scope]) -> None:
+        super().__init__(context)
+        if context.scope.workspace and context.permissions != "fixed":
+            raise ValueError("fixed_readers_required")
+
+    def _discover(self) -> list[str]:
+        """Finish search before handing over any changes. Keep only the
+        fields needed for incremental checks, never trust hints for scope."""
+        self._hints: list[list[dict[str, Any]]] = []
+        for hints in self._client.pages("search", SEARCH):
+            batch = []
+            for page in hints:
+                if page.get("object") != "page" or instant(page.get("last_edited_time")) is None:
+                    raise ValueError("notion_response_invalid")
+                page_id = ident(page.get("id"))
+                self._tree.learn(page)
+                batch.append(
+                    {
+                        "object": "page",
+                        "id": page_id,
+                        "last_edited_time": page["last_edited_time"],
+                        "in_trash": trashed(page),
+                    }
+                )
+            self._hints.append(batch)
+        roots = {
+            root
+            for batch in self._hints
+            for hint in batch
+            if (root := self._tree.root_of(hint["id"]))
+        }
+        self._tree.refresh()
+        self._tree.ancestors.clear()
+        return sorted(roots)
+
+    def _root_pages(self, access: bool = False) -> Iterator[Ref]:
+        scope = self.context.scope
+        exclude = frozenset(scope.exclude or ()) if scope.workspace else None
+        self._tree = Tree(self._client, exclude)
+        roots = self._discover() if scope.workspace else scope.root_pages
+        for root in roots:
+            ref = self._tree.page(root)
+            if ref is None or ref.page is None:
+                if access or scope.workspace:
+                    continue
+                raise ValueError("notion_root_unreadable")
+            if scope.workspace and self._tree.scope(ref) != root:
+                continue
+            yield ref
 
     def _check(self) -> Iterator[int]:
         settings = self.context.settings
-        tree = Tree(Client(settings.token.reveal(), settings.api_endpoint))
+        self._client = Client(settings.token.reveal(), settings.api_endpoint)
         count = 0
-        for root in dict.fromkeys(_root(value) for value in self.context.scope.root_pages):
-            ref = tree.page(root)
-            if ref is None or ref.page is None:
-                raise ValueError("notion_root_unreadable")
+        for ref in self._root_pages():
+            assert ref.page is not None
             count += not trashed(ref.page)
             yield count
 
     def _open(self, *, access: bool = False, profile: Profile | None = None) -> list[str]:
-        """Connect and read every root page: the live roots, in their
-        configured order. A missing root fails content and reconcile. An
-        access check instead revokes the pages beneath that root."""
-        settings, scope = self.context.settings, self.context.scope
-        assert isinstance(settings, Settings) and isinstance(scope, Scope)
+        """Read the live roots. Only an explicitly configured missing root
+        fails content and reconcile. Access checks revoke its subtree."""
+        settings = self.context.settings
         token = settings.token.reveal()
         if profile:
             personal = profile.token.reveal()
@@ -122,7 +145,6 @@ class Notion(SyncedSnapshot[Settings, Scope]):
                 or user.get("id") != profile.user_id
             ):
                 return []
-        self._tree = Tree(self._client)
         #: Published revisions as far as they were looked up, then as this run changes them.
         self._cached: dict[str, str | None] = {}
         self._examined: dict[str, str] = {}
@@ -130,15 +152,11 @@ class Notion(SyncedSnapshot[Settings, Scope]):
         self._projects: dict[str, str | None] = {}
         self._unsettled: str | None = None
         live = []
-        for root in dict.fromkeys(_root(root) for root in scope.root_pages):
-            ref = self._tree.page(root)
-            if ref is None or ref.page is None:
-                if access:
-                    continue
-                raise ValueError("notion_root_unreadable")
-            self._projects[root] = title(ref.page)
+        for ref in self._root_pages(access):
+            assert ref.page is not None
+            self._projects[ref.id] = title(ref.page)
             if not trashed(ref.page):
-                live.append(root)
+                live.append(ref.id)
         self._tree.roots = frozenset(live)
         return live
 
@@ -331,15 +349,16 @@ class Notion(SyncedSnapshot[Settings, Scope]):
         live = self._open()
         state = Cursor.decode(cursor)
         state.root_revisions = {
-            key: value for key, value in state.root_revisions.items() if key in live
+            key: value for key, value in state.root_revisions.items() if key in self._tree.roots
         }
         self._root_revisions = state.root_revisions
         # A root that was not walked yet: the first sync, or a root added since.
-        state.walks += [("page", root) for root in live if root not in state.roots]
+        previous = set(state.roots)
+        state.walks += [("page", root) for root in live if root not in previous]
         state.roots = live
         if state.since is None:
             # Before the first walk, so no edit made during it is missed.
-            state.since = newest(self._client)
+            state.since = "" if self._tree.workspace else newest(self._client)
         # A batch carries the walk's position as of its last page. The
         # watermark moves only with the last batch of the pass: after a crash
         # search is read again and the revision lookup skips what is durable.
@@ -414,7 +433,9 @@ class Notion(SyncedSnapshot[Settings, Scope]):
                 # None: it left the roots while it waited; the listing removes it.
                 root = self._tree.root_of(start, endpoint)
                 visits = (
-                    self._tree.walk(Ref(kind, start), state.path, self._done, unfinished=unfinished)
+                    self._tree.walk(
+                        Ref(kind, start), state.path, self._done, unfinished=unfinished, root=root
+                    )
                     if root
                     else ()
                 )
@@ -442,11 +463,14 @@ class Notion(SyncedSnapshot[Settings, Scope]):
         yield from walks()
         assert state.since is not None
         head = state.since
-        for hints in changed(self._client, state.since):
+        search = self._hints if self._tree.workspace else self._client.pages("search", SEARCH)
+        for hints in changed(search, state.since):
             self._lookup([ident(hint.get("id")) for hint in hints])
             for hint in hints:
                 page_id = ident(hint.get("id"))
                 head = later(hint.get("last_edited_time"), head)
+                if page_id in self._tree.excluded:
+                    continue
                 # Refresh a parent looked up for an earlier candidate even
                 # when its hint has the already-published revision. A second
                 # hint of a page changed in this run may contradict the first.
@@ -477,6 +501,8 @@ class Notion(SyncedSnapshot[Settings, Scope]):
                     continue
                 if ref is None or ref.page is None:
                     continue
+                if self._tree.workspace:
+                    self._tree.refresh()
                 self._tree.learn(ref.page)
                 root = self._tree.root_of(page_id)
                 if root is None and not trashed(ref.page):
@@ -592,7 +618,16 @@ class Notion(SyncedSnapshot[Settings, Scope]):
                     for page_id, _ in revisions:
                         if page_id not in included:
                             self._tree.refresh()
-                            yield from scan(ident(page_id), set())
+                            if not self._tree.workspace:
+                                yield from scan(ident(page_id), set())
+                                continue
+                            # A readable page survives even if both search and
+                            # the block listing missed it. Check descendants
+                            # separately by their own published IDs.
+                            ref = self._tree.page(ident(page_id))
+                            if ref is not None and self._tree.scope(ref) is not None:
+                                included.add(ref.id)
+                                yield ref.id
 
         yield from self.listing_batches(
             cursor, found(), lambda: converged and self.context.next_revisions is not None

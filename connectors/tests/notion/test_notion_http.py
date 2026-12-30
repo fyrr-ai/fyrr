@@ -102,6 +102,84 @@ def test_query_windows_keep_every_row_at_the_cutoff(
     assert world.count("/pages/") == 2  # Only the root needed a lookup by ID.
 
 
+def test_workspace_discovery_and_deletion_checks(server: FakeServer, remote: Index) -> None:
+    world = server.world
+    remote.roots = ["*"]
+    world.page("later", blocks=[block("paragraph", "Shared later.")])
+    world.unshare("later")
+    world._clock += 600  # Sharing an old page does not advance its edit stamp.
+    world.page("root", blocks=[block("paragraph", "Keep me.")])
+    world.page("gone", blocks=[block("paragraph", "Withdraw me.")])
+    world.page("trash", blocks=[block("paragraph", "Trash me.")])
+    assert sorted(remote.sync()) == ["gone", "root", "trash"]
+    world.share("later")
+    assert list(remote.sync()) == ["later"]
+    world.unshare("gone")
+    world.trash("trash")
+    before = remote.revisions.copy()
+    remote.limits["max_rows"] = 1
+    for kind in ("content", "reconcile"):
+        world.fail(lambda path, args: path == "/v1/search" and "start_cursor" in args, 400)
+        parts = []
+        with pytest.raises(ApiError):
+            parts.extend(remote.run(kind, remote.cursor))
+        assert not parts and remote.revisions == before
+
+    world.hidden.update(world.pages)
+    world.requests.clear()
+    world.fail(lambda path, _: path == f"/v1/blocks/{ident('root')}/children", 404)
+    assert remote.sync() == {}
+    assert remote.listing() == ["later", "root"]
+    for page_id in before:
+        assert f"/v1/pages/{page_id}" in world.paths()
+
+    # A directly shared child can be opened even when its parent cannot.
+    world.page("parent")
+    world.hidden.add(ident("parent"))
+    world.fail(lambda path, _: path == f"/v1/pages/{ident('parent')}", 404, times=10)
+    world.page("shared", "parent", blocks=[block("paragraph", "Shared.")])
+    assert remote.sync()["shared"]["metadata"]["project"] == "shared"
+
+
+def test_workspace_excludes_subtrees_on_walk_search_and_recheck(
+    server: FakeServer, remote: Index
+) -> None:
+    world = server.world
+    remote.roots = ["*"]
+    secret = world.page("secret", "root", blocks=[block("paragraph", "Private.")])
+    world.page("child", "secret", blocks=[block("paragraph", "Private too.")])
+    world.database("wiki", "child")
+    world.database("nested", "wiki")
+    world.row("record", "nested")
+    world.page("leaf", "record", blocks=[block("paragraph", "Private leaf.")])
+    world.page("outside", blocks=[block("paragraph", "Separate root.")])
+    world.database("public", "root")
+    world.row("visible", "public")
+    world.row("hidden", "public")
+    world.page("below-row", "hidden", blocks=[block("paragraph", "Hidden.")])
+    remote.exclude = [
+        f"https://app.notion.com/p/HR-{secret.replace('-', '')}",
+        ident("hidden"),
+        ident("outside"),
+    ]
+    world.hidden.add(ident("root"))  # Follow the row up to an unlisted root.
+    world.page_size = 100
+    assert check_source(
+        "notion", remote.settings, {"root_pages": ["*"], "exclude": remote.exclude}
+    ) == {"t": "done", "count": 1}
+    seen = remote.sync()
+    assert list(seen) == ["visible"]
+    assert seen["visible"]["metadata"]["project"] == "Handbook"
+    world.page("leaf", blocks=[block("paragraph", "Edited.")])
+    world.page("visible", blocks=[block("paragraph", "Also edited.")])
+    assert list(remote.sync()) == ["visible"]
+    remote.revisions.update({node: "published" for node in world.pages})
+    assert remote.listing() == ["root", "visible"]
+    assert world.count(f"/data_sources/{ident('wiki#0')}/query$") == 0
+    for name in ("secret", "child", "record", "leaf", "hidden", "below-row", "outside"):
+        assert not world.count(f"/blocks/{ident(name)}/children$")
+
+
 def test_a_wrong_token_is_refused_and_fails_the_sync(server: FakeServer, remote: Index) -> None:
     server.world.token = "rotated"
     with pytest.raises(ApiError) as caught:
@@ -317,6 +395,17 @@ def test_verified_personal_pages(
 
 
 def test_page_links(server: FakeServer, remote: Index) -> None:
+    remote.roots = ["*"]
+    with pytest.raises(ValueError, match="fixed_readers_required"):
+        list(remote.run(permissions="sync"))
+    remote.roots.append("root")
+    with pytest.raises(ConfigError, match=r"use .* alone"):
+        remote.sync()
+    remote.roots = ["root"]
+    remote.exclude = [ident("plan")]
+    with pytest.raises(ConfigError, match=r"scope\.exclude"):
+        remote.sync()
+    remote.exclude = []
     root = ident("root")
     page_id = root.replace("-", "")
     link = f"https://www.notion.so/workspace/Příručka-{page_id}?source=copy_link#{ident('block')}"
@@ -348,6 +437,10 @@ def test_page_links(server: FakeServer, remote: Index) -> None:
         f"https://notion.so/{'x' * 100000}",
         "",
     ):
+        remote.roots = ["*"]
+        remote.exclude = [bad]
+        with pytest.raises(ValueError, match="notion_id_invalid"):
+            remote.sync()
         assert check_source("notion", remote.settings, {"root_pages": [bad]}) == {
             "t": "failed",
             "cause": "other",

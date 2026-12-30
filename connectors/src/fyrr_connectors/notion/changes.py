@@ -5,21 +5,23 @@ walked, and the subtrees that still await a walk with the path the first of
 them reached. It holds page IDs, root revision hashes and one timestamp, never principals.
 
 Notion has no change feed. `search`, newest edit first, hints at what
-changed; it is neither immediate nor exhaustive, so it is read down to the
-watermark less an overlap, and the walk stays the enumeration that counts.
+changed. Explicit roots read down to the watermark less an overlap. Workspace
+discovery reads all results because a new share may have an old edit time.
 """
 
 from __future__ import annotations
 
+import base64
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
+from uuid import UUID
 
 from ..validate import MAX_CURSOR_BYTES
 from .client import Client, instant
-from .tree import ident
+from .config import ident
 
 #: How far below the watermark search is read again: its index lags.
 OVERLAP = timedelta(hours=1)
@@ -31,7 +33,7 @@ MAX_WALKS = 64
 #: Levels of a walk's path the cursor keeps; a deeper walk continues from
 #: its ancestor at this depth.
 PATH_LEVELS = 100
-_SEARCH = {
+SEARCH = {
     "filter": {"property": "object", "value": "page"},
     "sort": {"direction": "descending", "timestamp": "last_edited_time"},
 }
@@ -59,6 +61,15 @@ def settled(page: Mapping[str, Any], read_at: datetime) -> bool:
     return stamp is None or read_at - stamp >= SETTLE
 
 
+def _pack(ids: list[str]) -> str:
+    return base64.b64encode(bytes.fromhex("".join(ids).replace("-", ""))).decode()
+
+
+def _unpack(value: str) -> list[str]:
+    data = base64.b64decode(value, validate=True)
+    return [str(UUID(bytes=data[i : i + 16])) for i in range(0, len(data), 16)]
+
+
 @dataclass
 class Cursor:
     #: The newest `last_edited_time` search had shown when the last pass
@@ -79,8 +90,12 @@ class Cursor:
             if len(text.encode()) > MAX_CURSOR_BYTES:
                 raise ValueError
             state = json.loads(text)
-            if not isinstance(state, dict) or state.get("v") != 1:
+            if not isinstance(state, dict) or state.get("v") not in (1, 2):
                 raise ValueError
+            if state["v"] == 2:
+                state["roots"] = _unpack(state["roots"])
+                state["path"] = _unpack(state["path"])
+                state["root_revisions"] = {}
             since = state["since"]
             if since is not None and (
                 not isinstance(since, str) or (since and instant(since) is None)
@@ -100,6 +115,9 @@ class Cursor:
             root_revisions = {ident(key): value for key, value in root_revisions.items()}
             walks = []
             for entry in state["walks"]:
+                if state["v"] == 2 and type(entry) is int and 0 <= entry < len(state["roots"]):
+                    walks.append(("page", state["roots"][entry]))
+                    continue
                 if (
                     not isinstance(entry, list)
                     or len(entry) != 2
@@ -130,18 +148,33 @@ class Cursor:
         }
         text = json.dumps(state, separators=(",", ":"), sort_keys=True)
         if len(text) > MAX_CURSOR_BYTES:
+            # Keep v1 byte-for-byte wherever it fits. The revision cache only
+            # saves reads. Pack UUIDs once and reference queued roots by index.
+            indices = {root: i for i, root in enumerate(self.roots)}
+            compact = {
+                "v": 2,
+                "since": self.since,
+                "roots": _pack(self.roots),
+                "walks": [
+                    indices[node] if kind == "page" and node in indices else (kind, node)
+                    for kind, node in self.walks
+                ],
+                "path": _pack(self.path),
+            }
+            text = json.dumps(compact, separators=(",", ":"), sort_keys=True)
+        if len(text) > MAX_CURSOR_BYTES:
             # Never a truncated list: a dropped root would never be walked.
             raise ValueError("notion_cursor_too_large")
         return text
 
 
-def changed(client: Client, since: str | None) -> Iterator[list[dict[str, Any]]]:
+def changed(search: Iterable[list[dict[str, Any]]], since: str) -> Iterator[list[dict[str, Any]]]:
     """What search shows of the pages edited since `since` less the overlap,
     newest first, answer by answer. Reading stops after an answer that holds
     nothing that new."""
     watermark = instant(since)
     bound = None if watermark is None else watermark - OVERLAP
-    for results in client.pages("search", _SEARCH):
+    for results in search:
         fresh = []
         for page in results:
             stamp = instant(page.get("last_edited_time"))
@@ -155,6 +188,6 @@ def changed(client: Client, since: str | None) -> Iterator[list[dict[str, Any]]]
 def newest(client: Client) -> str:
     """The newest `last_edited_time` search shows; empty when it shows nothing."""
     head = ""
-    for page in next(client.pages("search", _SEARCH), []):
+    for page in next(client.pages("search", SEARCH), []):
         head = later(page.get("last_edited_time"), head)
     return head
