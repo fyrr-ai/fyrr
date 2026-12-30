@@ -37,6 +37,13 @@ def test_loom_evidence(monkeypatch):
     assert diagnostic["status"] == "passed"
 
     _, second = data["results"]["matrix"]["a.c"]
+    with monkeypatch.context() as patch:
+        window = second[1][1]["results"][0]["windows"][0]
+        patch.setitem(window, "end_line", window["end_line"] + 1)
+        rows = loom.score(inventory, trees, data)["rows"]
+        assert rows["Loom/a.c/text"] == "failed"
+        assert rows["Loom/a.c/discovery"] == "passed"
+
     for _, body in second:
         for key, value in (("stale", True), ("commit", "wrong")):
             with monkeypatch.context() as patch:
