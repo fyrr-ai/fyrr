@@ -282,6 +282,8 @@ def workspace(monkeypatch):
             query = parse_qs(url.query)
             if url.path == "/api/v2/team/9/space" and query == {"archived": ["false"]}:
                 response = spaces[auth]
+            elif url.path == "/api/v2/list/42/task" and query["page"] == ["0"]:
+                response = pages[auth][0]
             elif url.path == "/api/v2/team/9/task":
                 page = int(query.pop("page")[0])
                 requests.append((auth, page, query.pop("space_ids[]")))
@@ -334,13 +336,10 @@ def test_workspace_tasks(workspace):
     pages["primary"] = [
         {
             "tasks": [
-                {**ONE, "id": "missing", "list": None},
                 {**ONE, "id": "mismatch", "list_id": "43"},
                 {**ONE, "id": "other", "list": {**ONE["list"], "space_id": "4"}},
-                {**ONE, "id": "no-id", "list": {"access": True}},
                 {**ONE, "id": "denied", "list": {"id": "42", "access": False}},
                 {**ONE, "id": "archived", "archived": True},
-                TASK,
                 *({**ONE, "id": s, "space": {"id": s}} for s in ("3", "4", "5", "7")),
             ],
             "last_page": False,
@@ -404,6 +403,24 @@ def test_uncertain_workspace(workspace):
     assert not requests
 
 
+@pytest.mark.parametrize(
+    "task",
+    [
+        TASK,
+        {k: v for k, v in ONE.items() if k != "list"},
+        {**ONE, "list": None},
+        {**ONE, "list": {"access": True}},
+        {**ONE, "space": {"id": 1}},
+    ],
+)
+def test_damaged_workspace_task(workspace, task):
+    _, _, pages, _, scan = workspace
+    pages["primary"] = [{"tasks": [task], "last_page": True}]
+    for kind in ("content", "listing"):
+        with pytest.raises(ValueError, match="clickup_task_invalid"):
+            next(getattr(scan({"clickup:task:old": "rev"}), kind)(None))
+
+
 def test_failed_workspace_page(workspace):
     _, _, pages, _, scan = workspace
     known = {"clickup:task:old": "rev"}
@@ -416,6 +433,40 @@ def test_failed_workspace_page(workspace):
             next(batches)
         with pytest.raises(ValueError, match=reason):
             next(scan(known).listing(None))
+
+
+@pytest.mark.parametrize("scope", [WORKSPACE, {"list_id": 42}], ids=["workspace", "list"])
+@pytest.mark.parametrize("status", [401, 404])
+@pytest.mark.parametrize("kind", ["permissions", "members"])
+def test_reader_denial(workspace, monkeypatch, scope, status, kind):
+    source, spaces, pages, _, scan = workspace
+    source["scope"] = scope
+    monkeypatch.setenv("FYRR_TEST_BOB", "bob")
+    source["settings"]["profiles"].append({"user_id": "bob", "token": {"env": "FYRR_TEST_BOB"}})
+    spaces["bob"] = spaces["alice"]
+    for account in ("primary", "alice", "bob"):
+        pages[account] = [{"tasks": [ONE], "last_page": True}]
+    [batch] = scan().content(None)
+    [row] = batch.changes.to_pylist()
+    known = {row["root_id"]: row["source_revision"]}
+
+    def readers():
+        connector = scan(known)
+        if kind == "members":
+            return [user.id for user in next(connector.members(None)).users]
+        [grant] = next(connector.permissions(None)).documents
+        assert grant.root_id == row["root_id"]
+        return [reader.removeprefix("usr:") for reader in grant.readers]
+
+    assert readers() == ["profile:ops:alice", "profile:ops:bob"]
+    if "workspace_id" in scope:
+        spaces["bob"] = status
+    else:
+        pages["bob"] = [status]
+    assert readers() == ["profile:ops:alice"]
+    pages["primary"] = [status]
+    with pytest.raises(ValueError, match="http_failure"):
+        readers()
 
 
 def test_workspace_reader(workspace, monkeypatch):
@@ -438,6 +489,8 @@ def test_workspace_reader(workspace, monkeypatch):
     monkeypatch.setattr("time.sleep", lambda _: None)
     for kind in ("permissions", "members"):
         for failure, reason in (
+            (400, "http_failure"),
+            ({"tasks": [TASK], "last_page": True}, "clickup_task_invalid"),
             (500, "transient_failure"),
             (429, "rate_header_invalid"),
             ((429, {}, {"X-RateLimit-Reset": "0"}), "rate_limited"),

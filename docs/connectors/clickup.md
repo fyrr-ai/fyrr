@@ -57,11 +57,14 @@ exclude = ["9011999"]
 named. The optional `exclude` lists Space IDs to skip. An ID cannot occur in both
 arrays. Renaming a Space keeps its ID.
 
-The connector lists Spaces before reading tasks. If the main account cannot list
-them all in one response, the selection is empty, or any ID in `spaces` or `exclude`
-is missing, the run fails before changing documents or rights. For
-`clickup_spaces_invalid`, check the IDs and the account's access. A task whose home
-List the account cannot open is skipped. A failed task page deletes nothing.
+The connector lists Spaces with `archived=false` before reading tasks. If the main
+account gets an incomplete list, the selection is empty, or any ID in `spaces` or
+`exclude` is missing, the run fails before changing documents or rights. If ClickUp
+omits an archived Space, remove its ID from either array to clear
+`clickup_spaces_invalid`.
+
+A task shared without access to its home List is skipped. A missing Space or List
+in a task response fails the scan with `clickup_task_invalid`. A failed page deletes nothing.
 Two complete scans must miss a task before it is removed.
 
 ## Documents
@@ -108,4 +111,5 @@ token = { env = "FYRR_CLICKUP_ALICE" }
 Alice. Each permissions or members run scans twice with the main token and twice
 with each reader's token. Alice keeps access to matching revisions in the Spaces
 she can open, even if her token cannot list other selected or excluded Spaces.
-A scan limit or server failure stops the run and preserves published rights.
+A `401`, `403` or `404` for one reader affects only that reader. A failure of the main
+account, a scan limit or a server failure stops the run and preserves published rights.

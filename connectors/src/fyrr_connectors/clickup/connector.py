@@ -30,20 +30,30 @@ def _check_page(response, **kwargs):
 
 
 def _home_list(task: dict, spaces: set[str]) -> str | None:
-    # ClickUp can share a task without granting access to its home List.
     match task:
-        case {"space": {"id": str(space)}, "list": {"id": str(home), "access": True}}:
-            if not isinstance(task.get("archived", False), bool):
-                raise ValueError("clickup_task_invalid")
-            if (
-                space in spaces
-                and ID.fullmatch(home)
-                and not task.get("archived")
-                and task.get("list_id", home) == home
-                and task["list"].get("space_id", space) == space
-            ):
-                return home
-    return None
+        case {"space": {"id": str(space)}, "list": {"access": bool(access)} as home} if (
+            ID.fullmatch(space)
+        ):
+            # ClickUp can share a task without granting access to its home List.
+            if not access:
+                return None
+        case _:
+            raise ValueError("clickup_task_invalid")
+    list_id = home.get("id")
+    if (
+        not isinstance(list_id, str)
+        or not ID.fullmatch(list_id)
+        or not isinstance(task.get("archived", False), bool)
+    ):
+        raise ValueError("clickup_task_invalid")
+    if (
+        space not in spaces
+        or task.get("archived")
+        or task.get("list_id", list_id) != list_id
+        or home.get("space_id", space) != space
+    ):
+        return None
+    return list_id
 
 
 def _task(task, list_id: str) -> Document:
@@ -105,7 +115,7 @@ class ClickUp(DelegatedSnapshot[Settings, Scope]):
         try:
             return super()._visible(profile, current)
         except ValueError as error:
-            if getattr(error, "status", None) == 403:
+            if getattr(error, "status", None) in (401, 403, 404):
                 return set()
             raise
 
