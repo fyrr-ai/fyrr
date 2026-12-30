@@ -109,6 +109,18 @@ def test_reader(rows):
         "feedback",
         "usefulness",
         "pruning",
+        "consent",
+        "capture",
+        "sanitization",
+        "interrupted-check",
+        "recovery",
+        "private-learning",
+        "review",
+        "deduplication",
+        "contradiction",
+        "admin",
+        "retention",
+        "purge",
         "disable",
         "withdrawal",
         "expiry",
@@ -260,7 +272,7 @@ def test_release_controls(rows, monkeypatch, tmp_path):
         matrix.release(clean)
 
 
-def test_noop_removal(monkeypatch):
+def test_replay_faults(monkeypatch):
     commit = matrix.publication.Source._commit
 
     def leave_files(repo, writer, namespace, state, request=None):
@@ -274,9 +286,52 @@ def test_noop_removal(monkeypatch):
         else:
             commit(repo, writer, namespace, state, request)
 
+    latest = matrix.events.latest
+    run = matrix.memory.TaskMemory.run
+    view = matrix.review.Journal.view
+    audit = matrix.memory.Admin.audit
+
+    def infer_finish(*args, **kwargs):
+        event = latest(*args, **kwargs)
+        if event and event["status"] == "started":
+            return dict(event, status="finished", last_verified_stage="check_exited")
+        return event
+
+    def leak_after_merge(state, job, actor, request, **kwargs):
+        if request["id"] == "private" and actor == "ben" and job.branch == "main":
+            return state._fetch("private")
+        return run(state, job, actor, request, **kwargs)
+
+    def merge_claims(*args, **kwargs):
+        facts = view(*args, **kwargs)
+        if len(facts) == 2:
+            _, contrary = facts.popitem()
+            next(iter(facts.values())).supports.extend(contrary.supports)
+        return facts
+
+    def leave_cache(admin, token, *, retry=False):
+        if retry:
+            admin.stores.pop("caches", None)
+        return audit(admin, token, retry=retry)
+
+    monkeypatch.setattr(matrix.events, "latest", infer_finish)
+    monkeypatch.setattr(matrix.memory.TaskMemory, "run", leak_after_merge)
+    monkeypatch.setattr(matrix.review.Journal, "view", merge_claims)
+    monkeypatch.setattr(matrix.memory.Admin, "audit", leave_cache)
     monkeypatch.setattr(matrix.publication.Source, "_commit", leave_files)
     report = matrix.run(Path(os.environ["FYRR_BINARY"]))
-    removal = report["rows"]["fyrr/shared/repo.remove"]
-    assert removal["status"] == "failed" and not removal["metrics"]["deleted"]
+    # Share the deployments, but require each fault to block release independently.
+    clean = {key: {"status": "passed"} for key in report["rows"]}
+    for name, metric in (
+        ("repo.remove", "deleted"),
+        ("interrupted-check", "started"),
+        ("private-learning", "merged"),
+        ("contradiction", "separate"),
+        ("purge", "derived"),
+    ):
+        key = "fyrr/shared/" + name
+        row = report["rows"][key]
+        assert row["status"] == "failed" and row["metrics"][metric] is False, key
+        assert matrix.release(clean | {key: row}) == "blocked"
     assert all(r["release"] == "blocked" and r["valid"] for r in report["readers"])
     assert report["release"] == "blocked"
