@@ -38,7 +38,7 @@ snapshot = false
 name = "publish both files"
 host = "commit"
 run = ["writer", "commit"]
-# Lance reads this auxiliary file two or three times during the same commit.
+# Successful auxiliary index reads vary between runs of the same commit.
 ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
 snapshot = false
 
@@ -59,7 +59,8 @@ snapshot = false
 name = "publish the edit"
 host = "commit"
 run = ["writer", "commit"]
-# Lance reads this auxiliary file two or three times during the same commit.
+# Auxiliary index reads can also increase with more sections. Count them
+# separately from the stable data reads when comparing total commit costs.
 ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
 snapshot = false
 
