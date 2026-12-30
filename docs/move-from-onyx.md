@@ -187,7 +187,7 @@ pick up changes and deletions.
 | File | [`local-files`](connectors/local-files.md) | Listed local accounts | Mount the original directories on the writer. |
 | Fireflies | `jsonl` | Fixed only | Export meeting transcripts. |
 | Freshdesk | `jsonl` | Fixed only | Export ticket descriptions. |
-| GitBook | [`gitbook`](connectors/gitbook.md) | Profiles | Current pages of one space, without drafts or change requests. |
+| GitBook | [`gitbook`](connectors/gitbook.md) | Profiles | Current pages of one space or an organization (needs v0.3.0), without drafts or change requests. |
 | GitHub | [`github`](connectors/github.md) | Imported, private repositories only | Replace the [Onyx personal access token](https://docs.onyx.app/admins/connectors/official/github) with a read-only GitHub App and its private key. GitHub.com only. |
 | GitLab | [`gitlab`](connectors/gitlab.md) | Imported, private projects only | Select a project or group. Turn on comments and repository files separately. |
 | Gmail | [`gmail`](connectors/gmail.md) | Profiles or mailbox owners | One label in one mailbox or across a Workspace group's mailboxes. |
