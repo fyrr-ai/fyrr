@@ -186,7 +186,7 @@ supports `fixed`.
 | [Dynamics 365](dynamics-365.md) | `dynamics-365` | Active accounts in Dataverse | Profiles | Simulated |
 | [HubSpot](hubspot.md) | `hubspot` | Deals or companies by ID, or all records of selected types (needs v0.3.0) | Profiles | Daily |
 | [Intercom](intercom.md) | `intercom` | Public Help Center articles in one collection | Profiles without credentials | Simulated |
-| [Salesforce](salesforce.md) | `salesforce` | Records of one object, with the fields you select | Profiles | Daily |
+| [Salesforce](salesforce.md) | `salesforce` | Records by ID or selected fields of several objects (needs v0.3.0) | Profiles | Daily |
 | [ServiceNow](servicenow.md) | `servicenow` | Knowledge articles, or incidents with comments | Profiles | Reads daily |
 | [Zendesk](zendesk.md) | `zendesk` | Public Help Center articles, or tickets with public replies | Public, or profiles for tickets | Reads daily, public articles only |
 

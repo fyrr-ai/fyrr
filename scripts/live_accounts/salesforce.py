@@ -1,4 +1,4 @@
-"""One private Salesforce record shared with a read-only user."""
+"""A private Salesforce record and the test reader's own active status."""
 
 import re
 import time
@@ -96,7 +96,20 @@ def account(case, credentials):
                     "access_token": {"env": "FYRR_LIVE_PRIMARY"},
                     "profiles": [{"user_id": reader, "access_token": {"env": "FYRR_LIVE_READER"}}],
                 },
-                scope,
+                {
+                    "objects": [
+                        {
+                            "object_name": name,
+                            "fields": scope["fields"],
+                            "where": f"Id = '{record}'",
+                        },
+                        {
+                            "object_name": "User",
+                            "fields": ["IsActive"],
+                            "where": f"Id = '{reader}'",
+                        },
+                    ]
+                },
                 {"FYRR_LIVE_PRIMARY": primary, "FYRR_LIVE_READER": personal},
                 f"usr:profile:live:{reader}",
                 revoke,

@@ -6,11 +6,12 @@ from dataclasses import asdict
 from itertools import product
 from urllib.parse import parse_qs
 
+import jsonschema
 import pytest
 from fake_http import JsonHandler, Serving
 from requests.adapters import HTTPAdapter
 
-from fyrr_connectors import _http, _snapshot_http, host, runtime, testkit
+from fyrr_connectors import _http, _snapshot, _snapshot_http, host, runtime, testkit
 from fyrr_connectors.config import ConfigError
 from fyrr_connectors.salesforce.config import Scope, Settings
 
@@ -31,6 +32,25 @@ RECORD = {
 USERS = {name: f"005{i:012}AAA" for i, name in enumerate(("primary", "alice", "bob"))}
 SECOND = {**RECORD, "Id": IDS[2], **dict.fromkeys(FIELDS)}
 FULL = [RECORD, None, SECOND]
+ACCOUNT = {"object_name": "Account", "fields": FIELDS}
+CASE = {"object_name": "Case", "fields": ["Subject"], "where": "IsClosed = false"}
+MULTI = {"objects": [ACCOUNT, CASE]}
+TICKET = {"attributes": {"type": "Case"}, "Id": "500000000000001AAA", "Subject": "Help"}
+ACCOUNTS = "SELECT Id, Name, Score__c, Active__c FROM Account"
+CASES = "SELECT Id, Subject FROM Case WHERE IsClosed = false"
+MORE = "/services/data/v64.0/query/locator-1"
+DENIED = (403, [{"errorCode": "INSUFFICIENT_ACCESS"}])
+LIMIT = (403, [*DENIED[1], {"errorCode": "REQUEST_LIMIT_EXCEEDED"}])
+FIRST_ROOT, SECOND_ROOT = [f"salesforce:Account:{key}" for key in (IDS[0], IDS[2])]
+TICKET_ROOT = "salesforce:Case:" + TICKET["Id"]
+
+
+def page(*records, **extra):
+    return 200, {"records": records, "done": True, "totalSize": len(records), **extra}
+
+
+START = page(RECORD, totalSize=2, done=False, nextRecordsUrl=MORE)
+END = page(SECOND, totalSize=2)
 
 
 def identity(name):
@@ -42,16 +62,21 @@ def salesforce(monkeypatch):
     identities = {name: identity(name) for name in USERS}
     for name in USERS:
         monkeypatch.setenv("FYRR_TEST_" + name.upper(), name)
-    views = {"primary": (200, FULL)}
+    views = {"primary": (200, FULL), "calls": []}
 
     class Handler(JsonHandler):
         def user(self):
             return self.headers["Authorization"].removeprefix("Bearer ")
 
         def do_GET(self):
-            if self.path != INFO:
-                return self.send_json(400, {})
-            self.send_json(200, identities[self.user()])
+            if self.path == INFO:
+                return self.send_json(200, identities[self.user()])
+            path, _, query = self.path.partition("?")
+            if path == "/services/data/v64.0/query":
+                [path] = parse_qs(query)["q"]
+            views["calls"].append((self.user(), path))
+            answer = views.get((self.user(), path), (400, {}))
+            self.send_json(*(answer.pop(0) if isinstance(answer, list) else answer))
 
         def do_POST(self):
             if self.path != OBJECTS or json.loads(self.read_body()) != {
@@ -122,14 +147,201 @@ def test_scope():
         {"record_ids": [IDS[0][:-1] + "'"]},
         {"fields": []},
         {"fields": ["Id"]},
-        {"fields": ["name", "Name"]},
         {"fields": ["Owner.Name"]},
         {"fields": ["Name FROM Account"]},
         {"query": "SELECT Id FROM Contact"},
     ]
-    for invalid in cases:
+    schema = jsonschema.Draft202012Validator(Scope.json_schema())
+    for valid in (SCOPE, MULTI, {"objects": [CASE | {"where": "Subject = 'Waiting for 東京'"}]}):
+        assert schema.is_valid(valid)
+        Scope.parse(valid)
+    unsafe = (
+        " ",
+        "x\n",
+        "x\x00",
+        "x; y",
+        "x --",
+        "Subject = 'open",
+        "x LIMIT 1",
+        "x FOR UPDATE",
+        "x IN (SELECT Id FROM Case)",
+    )
+    for invalid in (
+        {},
+        {"objects": []},
+        {"objects": [ACCOUNT, ACCOUNT]},
+        *(MULTI | {key: value} for key, value in SCOPE.items()),
+        *(
+            {"objects": [CASE | change]}
+            for change in (
+                {"object_name": "Bad.Name"},
+                {"fields": ["Owner.Name"]},
+                {"fields": ["Id"]},
+                *({"where": w} for w in unsafe),
+            )
+        ),
+        *({**SCOPE, **case} for case in cases),
+    ):
+        assert not schema.is_valid(invalid)
         with pytest.raises(ConfigError):
-            Scope.parse({**SCOPE, **invalid})
+            Scope.parse(invalid)
+    # JSON Schema uniqueItems cannot compare just an API name or fold case.
+    for invalid in (
+        SCOPE | {"fields": ["name", "Name"]},
+        {"objects": [ACCOUNT, CASE | {"object_name": "account"}]},
+    ):
+        with pytest.raises(ConfigError):
+            Scope.parse(invalid)
+
+
+@pytest.fixture
+def queries(salesforce):
+    settings, views, _ = salesforce
+    settings["profiles"] = [
+        {"user_id": USERS[name], "access_token": {"env": "FYRR_TEST_" + name.upper()}}
+        for name in ("alice", "bob")
+    ]
+    for user in USERS:
+        views[user, ACCOUNTS] = START
+        views[user, MORE] = END
+        views[user, CASES] = page(TICKET)
+
+    def scan(known=None):
+        known = known or {}
+        chunks = iter([list(known.items())])
+        return runtime.open_connector(
+            dict(
+                source_id="sales",
+                provider="salesforce",
+                settings=settings,
+                scope=MULTI,
+                permissions="sync",
+                limits=asdict(testkit.DEFAULT_LIMITS),
+            ),
+            revision_view=(lambda roots: known, lambda: next(chunks, [])),
+        )
+
+    return scan, views
+
+
+def test_query_walk(queries, salesforce):
+    scan, views = queries
+    settings, _, _ = salesforce
+    # The same fields give the exact same rows as the collection POST.
+    views["primary", ACCOUNTS] = page(
+        RECORD, totalSize=2, done=False, nextRecordsUrl=settings["api_endpoint"] + MORE
+    )
+    rows = testkit.run_sync(
+        "salesforce", "content", settings=settings, scope=MULTI, readers=["grp:sales"]
+    ).documents[0]["body"]["changes"]
+    assert rows[:2] == fixed(salesforce, "content")["changes"]
+    assert rows[2]["root_id"] == TICKET_ROOT and rows[2]["sections"][0]["text"] == "Subject: Help"
+    assert views["calls"] == [("primary", key) for key in (ACCOUNTS, MORE, CASES)]
+    views["primary", CASES] = page()
+    known = {
+        r["root_id"]: r["source_revision"] for r in next(scan().content(None)).changes.to_pylist()
+    }
+    views["primary", CASES] = page(TICKET)
+    views["primary", ACCOUNTS] = [page(RECORD), START]
+    [added] = [r for b in scan(known).content(None) for r in b.changes.to_pylist()]
+    assert added["root_id"] == TICKET_ROOT and added["op"] == "upsert"
+    known[TICKET_ROOT] = added["source_revision"]
+    views["primary", ACCOUNTS] = DENIED
+    views["primary", CASES] = page()
+    source = scan(known)
+    views["calls"].clear()
+    [removed] = next(source.content(None)).changes.to_pylist()
+    assert removed["op"] == "delete" and removed["root_id"] == TICKET_ROOT
+    assert views["calls"] == [("primary", ACCOUNTS), ("primary", CASES)] * 2
+    assert source._unread_counts() == {"forbidden": 1}
+    assert set(next(scan(known).listing(None)).root_ids) == {FIRST_ROOT, SECOND_ROOT}
+
+
+def test_incomplete_query(queries, salesforce):
+    scan, views = queries
+    origin = salesforce[0]["api_endpoint"]
+    known = {TICKET_ROOT: "old"}
+    for url in (
+        "https://other.invalid" + MORE,
+        "//other.invalid" + MORE,
+        origin.replace("http:", "https:") + MORE,
+        "/services/oauth2/userinfo",
+        "/services/data/../other",
+        "/services/data/%2e%2e/other",
+        "/services/data/\\other",
+    ):
+        views["primary", ACCOUNTS] = page(RECORD, done=False, totalSize=2, nextRecordsUrl=url)
+        views["calls"].clear()
+        with pytest.raises(ValueError, match="invalid_page"):
+            next(scan(known).listing(None))
+        assert views["calls"] == [("primary", ACCOUNTS)]
+    views["primary", ACCOUNTS] = START
+    views["primary", CASES] = page()
+    for reply, code in (
+        ((400, {}), "http_failure"),
+        (DENIED, "http_failure"),
+        (LIMIT, "salesforce_daily_rate_limited"),
+        (page(), "invalid_page"),
+        (page(RECORD, totalSize=2), "invalid_snapshot"),
+        (page(SECOND, totalSize=2, done=False), "invalid_page"),
+    ):
+        views["primary", MORE] = [END, reply]
+        changes = []
+        with pytest.raises((ValueError, _http.ApiError), match=code):
+            for batch in scan(known).content(None):
+                changes.extend(batch.changes.to_pylist())
+        assert changes and all(row["op"] == "upsert" for row in changes)
+
+
+def test_query_readers(queries):
+    scan, views = queries
+    known = {
+        r["root_id"]: r["source_revision"] for r in next(scan().content(None)).changes.to_pylist()
+    }
+    alice, bob = (f"usr:profile:sales:{USERS[user]}" for user in ("alice", "bob"))
+    views["alice", ACCOUNTS] = DENIED
+    views["bob", ACCOUNTS] = page(RECORD | {"Score__c": None}, SECOND)
+    views["bob", CASES] = page()
+    grants = next(scan(known).permissions(None)).documents
+    assert {g.root_id: g.readers for g in grants} == {
+        FIRST_ROOT: (),
+        SECOND_ROOT: (bob,),
+        TICKET_ROOT: (alice,),
+    }
+    assert [u.id for u in next(scan(known).members(None)).users] == [alice[4:], bob[4:]]
+    views["primary", CASES] = DENIED
+    assert [g.readers for g in next(scan(known).permissions(None)).documents] == [(), (bob,), ()]
+    assert [u.id for u in next(scan(known).members(None)).users] == [bob[4:]]
+
+
+@pytest.mark.parametrize("kind", ["content", "reconcile", "permissions", "members"])
+def test_query_failure_aborts(queries, kind, monkeypatch):
+    scan, views = queries
+    known = {TICKET_ROOT: "old"}
+
+    def fails(code):
+        batches = []
+        with pytest.raises(ValueError, match=f"^{code}$"):
+            for batch in scan(known).run(kind, None):
+                batches.append(batch)
+        assert not batches
+
+    views["primary", ACCOUNTS] = LIMIT
+    fails("salesforce_daily_rate_limited")
+    assert views["calls"] == [("primary", ACCOUNTS)]
+    if kind in ("permissions", "members"):
+        views["primary", ACCOUNTS] = page()
+        views["alice", ACCOUNTS] = LIMIT
+        fails("salesforce_daily_rate_limited")
+        views["alice", ACCOUNTS] = START
+        for status in (400, 401):
+            views["alice", MORE] = (status, {})
+            fails("http_failure")
+        views["alice", MORE] = END
+        monkeypatch.setattr(_snapshot, "MAX_ENTRIES", 1)
+        fails("document_limit")
+        monkeypatch.setattr(_http, "MAX_PAGES", 5)
+        fails("request_limit")
 
 
 def test_personal_records_and_fields(salesforce, monkeypatch):
@@ -180,7 +392,7 @@ def test_personal_records_and_fields(salesforce, monkeypatch):
 
     # Only the first record changes. A failed collection proves neither record.
     complete = ("full", "changed", "absent")
-    for primary, personal, indexed in product(complete, states, published):
+    for primary, personal, indexed in product(complete, (*complete, "denied"), published):
         views["primary"], views["alice"] = states[primary], states[personal]
         known = published[indexed]
         grants = next(scan(known).permissions(None)).documents
@@ -194,13 +406,22 @@ def test_personal_records_and_fields(salesforce, monkeypatch):
             assert g.permission_revision.startswith(prefix) == bool(g.readers)
 
     known = revisions["full"]
-    views["primary"] = views["alice"] = states["full"]
+    views["primary"] = states["full"]
+    for response, code in (
+        (states["short"], "salesforce_collection_invalid"),
+        (states["partial"], "http_failure"),
+        (states["missing field"], "salesforce_record_invalid"),
+        (LIMIT, "salesforce_daily_rate_limited"),
+    ):
+        views["alice"] = response
+        with pytest.raises(ValueError, match=code):
+            next(scan(known).permissions(None))
+    views["alice"] = states["full"]
     for change in (
         {"user_id": USERS["primary"]},
         {"user_id": USERS["bob"]},
         {"organization_id": "00D000000000002EAA"},
         {"active": False},
-        {"partial": True},
     ):
         with monkeypatch.context() as patch:
             patch.setitem(identities, "alice", {**identities["alice"], **change})
@@ -208,6 +429,12 @@ def test_personal_records_and_fields(salesforce, monkeypatch):
                 (),
                 (bob,),
             ]
+    with (
+        monkeypatch.context() as patch,
+        pytest.raises(ValueError, match="salesforce_identity_invalid"),
+    ):
+        patch.setitem(identities["alice"], "partial", True)
+        next(scan(known).permissions(None))
     with monkeypatch.context() as patch:
         patch.setitem(profiles[0], "user_id", USERS["primary"])
         patch.setitem(identities, "alice", identities["primary"])
