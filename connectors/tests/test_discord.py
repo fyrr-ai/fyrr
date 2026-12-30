@@ -453,14 +453,16 @@ def test_discovery(guild, calls, monkeypatch):
     assert first["metadata"]["project"] == "500"
     assert not any(f"/channels/{i}/" in path for i in range(501, 507) for path in calls)
     known = {first["root_id"]: first["source_revision"]}
-    social["name"] = "hry"
-    for pattern in ("social-*", "hrz", "0503", str(1 << 64)):
+    social["name"] = "2024"
+    for pattern in ("social-*", "hrz", "0503", str(1 << 64), "2024"):
         calls.clear()
         with pytest.raises(ValueError, match="discord_scope_mismatch"):
             list(sync("content", known=known, include=["*"], exclude=["501", pattern]))
         assert calls == [GUILD, GUILD + "/channels"]
     selection["exclude"] = ["503"]
     social["name"] = "501"  # An explicit ID must not also select a namesake.
+    rows = sync("content", include=["*"], exclude=["501"]).documents[0]["body"]["changes"]
+    assert {row["metadata"]["project"] for row in rows} == {"500", "503"}
     add("507", "ops-new")
     (batch,) = sync("content", known=known, **selection)
     assert [row["root_id"] for row in batch.changes.to_pylist()] == ["discord:123:507:window:103"]
@@ -549,7 +551,7 @@ def test_threads_and_windows(guild, calls):
 
 @pytest.mark.parametrize("case", ["deleted", "excluded", "last"])
 def test_missing_channel(guild, calls, case):
-    sync, responses, _ = guild
+    sync, responses, add = guild
     selection = dict(include=["501"] if case == "last" else ["*", "501"])
     rows = sync("content", **selection).documents[0]["body"]["changes"]
     known = {row["root_id"]: row["source_revision"] for row in rows}
@@ -562,6 +564,10 @@ def test_missing_channel(guild, calls, case):
         with pytest.raises(ValueError, match="discord_scope_mismatch"):
             list(sync("content", known=known, include=["*"], exclude=["ops-secret"]))
         selection = dict(include=["*"], exclude=["501"])
+        add("503", "501")
+        with pytest.raises(ValueError, match="discord_scope_mismatch"):
+            list(sync("content", known=known, **selection))
+        selection["exclude"].append("503")
     else:
         gone = 404, {"code": 10003}
         for refusal in [
@@ -582,6 +588,7 @@ def test_missing_channel(guild, calls, case):
     remaining = known.keys() - {change["root_id"]}
     if case == "excluded":
         del known[change["root_id"]]
+        assert not list(sync("content", known=known, **selection))
     (listing,) = sync("reconcile", known=known, **selection)
     assert listing.complete and set(listing.root_ids) == remaining
 

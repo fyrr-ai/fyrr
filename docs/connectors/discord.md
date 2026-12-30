@@ -51,9 +51,10 @@ exclude = ["random", "social-*"]
 
 Each list takes up to 64 channel IDs, case-sensitive names or patterns.
 An entry from `1` to `18446744073709551615` in decimal digits without leading
-zeros matches only a channel ID. For a channel with a numeric name, copy its
-ID from Discord. Other entries match names. Use `*` for any number of
-characters and `?` for one. Exclusions win. The next run picks up new matches.
+zeros matches only a channel ID. For a channel named `2024`, copy its ID
+from Discord instead of entering `2024`. Other entries match names. Use `*`
+for any number of characters and `?` for one. Exclusions win. The next run
+picks up new matches.
 
 An unmatched name or pattern in either list, an unmatched ID in `include`
 or an empty final selection stops the run with `discord_scope_mismatch`.
@@ -64,7 +65,14 @@ typos and renamed channels, then sync again.
   still matches until its last document is removed.
 - If the bot can no longer see a channel, its name cannot match. To remove
   its documents, remove its explicit entry from `include` and put its ID in
-  `exclude` in place of its name. An excluded ID can stay after deletion.
+  `exclude` in place of its name.
+
+Check excluded IDs yourself. fyrr accepts IDs of hidden or deleted channels
+without looking them up, so a mistyped ID can exclude nothing.
+If an ID is absent from the channel list and equals the name of a channel
+that would be indexed, the run stops with `discord_scope_mismatch`. This
+also applies while the hidden channel still has indexed documents. To
+exclude both channels, list both IDs in `exclude`.
 
 Use `channel_id` alone for the original single-channel behavior.
 

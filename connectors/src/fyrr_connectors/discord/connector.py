@@ -551,6 +551,12 @@ class Discord(SyncedSnapshot[Settings, Scope]):
         selected = wanted - excluded
         if not selected:
             raise ValueError("discord_scope_mismatch")
+        listed = sorted(selected - missing)
+        # Check even indexed IDs. Content can delete the last document for
+        # a hidden ID before permissions sees the same numeric channel name.
+        unlisted = excluded - channels.keys()
+        if unlisted and any(channels[key][0]["name"] in unlisted for key in listed):
+            raise ValueError("discord_scope_mismatch")
         # Indexed roots carry IDs but no names. A name pattern could have
         # selected any missing channel unless explicitly excluded by ID.
         by_name = any(not _is_snowflake(pattern) for pattern in include)
@@ -558,7 +564,7 @@ class Discord(SyncedSnapshot[Settings, Scope]):
             if by_name or key in include:
                 with self._part(key):
                     _probe_missing(client, key)
-        return sorted(selected - missing), previous
+        return listed, previous
 
     def _selected(self, client):
         scope = self.context.scope
