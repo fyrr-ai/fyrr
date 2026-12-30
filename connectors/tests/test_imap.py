@@ -694,6 +694,68 @@ def test_large_refresh(mailbox, monkeypatch, commands, switch):
     }
 
 
+@pytest.mark.parametrize("gap", ["unflagged", "relisted", "legacy", "overflow"])
+def test_refresh_gaps(mailbox, monkeypatch, commands, gap):
+    settings, _, responses = mailbox
+    monkeypatch.setattr("fyrr_connectors.imap.connector._MAX_PROOFS", 3)
+    scope = SCOPE if gap == "legacy" else {"mailboxes": ["*"]}
+    earlier = {"relisted": ["Archive"], "overflow": ["F1", "F2", "F3", "F4"]}.get(gap, [])
+    listing = b'LIST "" "*"'
+    responses[listing] = b'* LIST (\\Trash) "/" Trash\r\n* LIST () "/" Z\r\n'
+    select = b"* 6 EXISTS\r\n* OK [UIDVALIDITY 13] epoch\r\n"
+    responses[b'EXAMINE "Ops Team"'] = responses[b'EXAMINE "Z"'] = select
+    for folder in earlier:
+        responses[listing] += f'* LIST () "/" {folder}\r\n'.encode()
+        responses[f'EXAMINE "{folder}"'.encode()] = select
+    responses[b"UID SEARCH ALL"] = b"* SEARCH 5 6 7 8 9 10\r\n"
+    responses[FETCH_FLAGS] = b""
+    for uid in range(5, 11):
+        responses[FETCH_FLAGS] += b"* %d FETCH (UID %d FLAGS ())\r\n" % (uid - 4, uid)
+        responses[_fetch(uid)] = _literal(b"UID %d FLAGS () " % uid, b"\r\nBody", seq=uid - 4)
+
+    [first] = _scan(settings, scope, {}, reader="grp:old").content(None)
+    known = {row["root_id"]: row["source_revision"] for row in first.changes.to_pylist()}
+    pending = set(known)
+    cursor = first.cursor
+    original = responses.copy()
+    if gap == "legacy":
+        # The body fetch hides UID 5, but confirmation already sees it again.
+        responses[_fetch(5)] = _literal(b"UID 5 FLAGS (\\Deleted) ", b"\r\nBody")
+    elif gap == "unflagged":
+        responses[FETCH_FLAGS] = responses[FETCH_FLAGS].replace(
+            b"UID 5 FLAGS ()", b"UID 5 FLAGS (\\Deleted)"
+        )
+    elif gap == "relisted":
+        responses[listing] = responses[listing].split(b'* LIST () "/" Archive')[0]
+    else:
+        for folder in earlier:
+            responses[f'EXAMINE "{folder}"'.encode()] = None
+
+    # Four bodies in Z fit after LIST and folder checks. Interrupt the
+    # overflow case once more after all four earlier folders have returned.
+    budgets = {"legacy": [], "overflow": [12, 13]}.get(gap, [8])
+    for attempt in range(len(budgets) + 2):
+        with monkeypatch.context() as patch:
+            if attempt < len(budgets):
+                patch.setattr("fyrr_connectors.imap.connector.MAX_REQUESTS", budgets[attempt])
+            try:
+                for batch in _scan(settings, scope, known, reader="grp:new").content(cursor):
+                    cursor = batch.cursor
+                    for row in batch.changes.to_pylist():
+                        assert row["op"] == "upsert" and row["readers"] == ["grp:new"]
+                        pending.remove(row["root_id"])
+                        known[row["root_id"]] = row["source_revision"]
+            except RuntimeError as error:
+                assert attempt < len(budgets) and str(error) == "request_limit"
+            else:
+                assert attempt >= len(budgets)
+        responses.update(original)
+    assert not pending
+    commands.clear()
+    assert not list(_scan(settings, scope, known, reader="grp:new").content(cursor))
+    assert not any(b"BODY" in command for command in commands)
+
+
 def test_folders(mailbox, commands):
     settings, _, responses = mailbox
     scope = {"mailboxes": ["*"], "exclude": ["Private/*"]}

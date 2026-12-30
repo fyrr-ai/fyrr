@@ -7,6 +7,7 @@ import imaplib
 import json
 import re
 import ssl
+from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -518,6 +519,7 @@ class IMAP(DelegatedSnapshot[config.Settings, config.Scope]):
         verified: dict[str, str] = {}
         resume = ""
         deferred: set[bytes] = set()
+        overflow = False
         incremental = not known
         large = False
         if not self.context.full and cursor and cursor.startswith(stamp + ":"):
@@ -526,7 +528,9 @@ class IMAP(DelegatedSnapshot[config.Settings, config.Scope]):
                 if resume:
                     _position(resume)
                 quarantined = _unpack(bad)
-                deferred = _unpack(retry)
+                overflow = retry == "*"
+                if not overflow:
+                    deferred = _unpack(retry)
                 large = proof == "-"
                 if proof == "all":
                     incremental = True
@@ -549,31 +553,48 @@ class IMAP(DelegatedSnapshot[config.Settings, config.Scope]):
         last = resume
         complete = False
 
+        # Walk the old IDs once alongside the ordered scan. A temporarily
+        # hidden UID or unlisted folder can return behind the saved position.
+        unvisited = []
+        if not incremental or deferred:
+            unvisited = sorted(
+                ((_position(r), r) for r in known if r.startswith("imap:")), reverse=True
+            )
+        missing: Counter[str] = Counter()
+
+        def track_missing() -> None:
+            through = _position(last) if last and not complete else None
+            while unvisited and (through is None or unvisited[-1][0] <= through):
+                (folder, _, _), root = unvisited.pop()
+                if root not in seen:
+                    missing[folder] += 1
+
         def checkpoint(interrupted: bool) -> str:
             # Progress is the last attempted UID, independent of which writes the
             # writer accepted. Small refreshes can also retry retained revisions.
             nonlocal large
-            # A folder that failed before the watermark still needs the new
-            # readers when it recovers. Retry it after finishing this pass.
-            retry = deferred.copy() if interrupted or not incremental else set()
+            track_missing()
+            retry = {_fingerprint(folder, "") for folder in islice(missing, _MAX_PROOFS + 1)}
             if not incremental or deferred:
                 retry.update(_fingerprint(folder, "") for folder in self._unread_parts)
-            if len(retry) > _MAX_PROOFS:
-                # Too many gaps to remember individually. Finish this pass
-                # before requiring a new one.
-                retry.clear()
+            large |= len(verified) + len(retry | deferred) > _MAX_PROOFS
+            if interrupted or (large and not incremental):
+                retry.update(deferred)
+            # Finish the pass before restarting it. A recovered folder can
+            # otherwise erase the evidence that earlier gaps did not fit.
+            if overflow or len(retry) > _MAX_PROOFS:
                 if not interrupted:
                     return f"{stamp}:{_pack(quarantined)}:::"
-            large |= len(verified) + len(retry) > _MAX_PROOFS
+                saved = "*"
+            else:
+                saved = _pack(retry)
             if incremental or (large and not interrupted):
                 proof = "all"
             elif large:
                 proof = "-"
             else:
                 proof = _pack({_fingerprint(r, v) for r, v in verified.items()})
-            return (
-                f"{stamp}:{_pack(quarantined)}:{proof}:{_pack(retry)}:{last if interrupted else ''}"
-            )
+            return f"{stamp}:{_pack(quarantined)}:{proof}:{saved}:{last if interrupted else ''}"
 
         def advance(root: str) -> None:
             nonlocal last
@@ -590,6 +611,7 @@ class IMAP(DelegatedSnapshot[config.Settings, config.Scope]):
                         if not incremental and not large:
                             verified[doc.root_id] = known[doc.root_id]
             complete = True
+            track_missing()
             if quarantined:
                 quarantined.intersection_update(
                     _fingerprint(root, known.get(root, "")) for root in seen
@@ -614,6 +636,11 @@ class IMAP(DelegatedSnapshot[config.Settings, config.Scope]):
                 for i, (root, revision) in enumerate(zip(roots, revisions, strict=True)):
                     if revision is None:
                         verified.pop(root, None)
+                        if missing and root.startswith("imap:"):
+                            folder = _position(root)[0]
+                            missing[folder] -= 1
+                            if missing[folder] <= 0:
+                                del missing[folder]
                     elif sections[i][0]["text"].as_buffer() == b"\0":
                         if len(quarantined) < _MAX_QUARANTINES:
                             quarantined.add(_fingerprint(root, known.get(root, "")))
