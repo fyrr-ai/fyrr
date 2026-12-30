@@ -5,8 +5,8 @@
 > - **With `fixed`**, everyone in `readers` sees every page the service account can
 >   open in the selected spaces, including restricted pages. Limit the account's access
 >   to what all those readers may see.
-> - **Whole-site `sync`** waits for [#1879](https://github.com/fyrr-ai/fyrr/issues/1879).
->   For smaller sources, [list the accounts to check](#synchronized-access).
+> - **With `sync`**, [list up to 64 accounts](#synchronized-access) per source.
+>   At 64 accounts, a pass can check at most 156 pages.
 > - **Reads** current pages and nested pages. You can include
 >   [footer comments](#footer-comments-needs-v030) and [attachments](#attachments-needs-v030).
 > - **Leaves out** inline comments, embedded media, blog posts and old versions.
@@ -207,9 +207,25 @@ service account asks for each of them:
 3. [Connect](access.md#connect-accounts-to-people)
    `usr:atlassian.net:<cloud-id>:<account-id>` to each person.
 
-Each page takes one [permission
-check](https://developer.atlassian.com/cloud/confluence/rest/v1/api-group-content-permissions/)
-for every account, and one pass may make 10,000 requests. So divide 10,000 by the number
-of accounts to get the most pages a source can have: with 64 accounts, 156 pages. Above
-that, the run fails before the first check with `provider_failure`. List fewer accounts,
-or split the spaces into several sources.
+Both `permissions` and `members` make two passes each. In each pass, fyrr checks
+only pages whose current revision matches the index. It asks Confluence for one
+[read decision](https://developer.atlassian.com/cloud/confluence/rest/v1/api-group-content-permissions/)
+per page and account. The [v2 permissions API](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-content-permissions/)
+returns only direct permissions for one page. Its restriction state omits
+inherited restrictions. The [v1 search expansion](https://community.developer.atlassian.com/t/new-confluence-v2-content-permissions-rest-apis/103298)
+can omit permission entries. Neither proves that two pages have the same readers.
+
+Each pass allows **10,000 permission requests**, including retries. The
+[page listing](#request-limits) has a separate budget. These figures assume no retries.
+
+| Accounts | Maximum matching pages | Checks per pass | Checks per permissions run |
+| ---: | ---: | ---: | ---: |
+| 20 | 500 | 10,000 | 20,000 |
+| 64 | 156 | 9,984 | 19,968 |
+
+For 5,000 matching pages and 150 accounts, a permissions run would need
+750,000 checks per pass, or 1,500,000 in total. A source rejects more than
+64 accounts at configuration time. If matching pages × accounts exceeds
+10,000, the pass stops before its first permission check. On
+`provider_failure: request_limit` (needs v0.3.0), list fewer accounts or
+split the spaces into non-overlapping sources.
