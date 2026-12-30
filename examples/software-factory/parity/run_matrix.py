@@ -878,7 +878,7 @@ def review_findings(rows, work, writer, ann, ben):
         {("_api", key) for key in sources},
     )
     journal = review.Journal(book, work / "reviews", lambda: 100)
-    scope = review.Scope("main", REV, [], [], ["batch"])
+    scope = review.Scope("main", REV, ["a.py"], [], ["batch"])
 
     def claim(root):
         (citation,) = pin(ann, root).references("task")
@@ -975,6 +975,7 @@ def review_findings(rows, work, writer, ann, ben):
     )
 
     rebased = book.lookup(topic, "ann", replace(scope, revision="b" * 40))
+    renamed = book.lookup(topic, "ann", replace(scope, paths=["b.py"]))
     writer.write(
         "task", {"upserts": [dict(id="guide", text="Reverted", readers=["usr:admin", "usr:ann"])]}
     )
@@ -983,6 +984,7 @@ def review_findings(rows, work, writer, ann, ben):
         "revalidation",
         current=durable == expected,
         rebased=rebased is None,
+        renamed=renamed is None,
         reverted=book.lookup(topic, "ann", scope) is None,
     )
 

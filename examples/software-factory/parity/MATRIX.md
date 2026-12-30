@@ -137,8 +137,9 @@ three windows have no structural labels. Null means unmeasured.
 - A [decision](../decisions/README.md) needs explicit approval. Reject a
   proposal and rank the approved guide above a newer finished task with
   the same context. Removing the task leaves the decision available.
-  Revoking Ben’s guide access hides it from Ben alone. A rebase or a
-  change to the cited passage invalidates the fix.
+  Revoking Ben’s guide access hides it from Ben alone. A rebase, a file
+  rename at the same revision, or a revert that changes the cited passage
+  invalidates the fix.
 - [Extraction](../learning/README.md) rejects an unsupported claim that
   clearing a cache made a check pass. Review four evidence-backed lessons
   and replay all seven assignments twice in each arm. Check the frozen

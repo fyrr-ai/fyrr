@@ -147,6 +147,7 @@ def test_reader(rows):
     assert {k for k, r in rows.items() if "/shared/" in k and r["status"] == "passed"} == {
         "fyrr/shared/" + task for task in expected
     }
+    assert rows["fyrr/shared/revalidation"]["metrics"]["renamed"] is True
     assert not any(
         r["status"] == "passed"
         for k, r in rows.items()
@@ -422,6 +423,7 @@ def test_replay_faults(monkeypatch):
         ("decision", "rejected"),
         ("knowledge", "revoked"),
         ("revalidation", "rebased"),
+        ("revalidation", "renamed"),
         ("extraction", "rejected"),
         ("decision-learning", "decision"),
         ("convention-learning", "pattern"),
