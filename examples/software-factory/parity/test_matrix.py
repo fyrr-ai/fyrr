@@ -119,6 +119,21 @@ def test_reader(rows):
         "repo.remove",
         "repo.set_access",
         "scip_status",
+        "callers",
+        "callees",
+        "scip_ingest",
+        "contract",
+        "history",
+        "symbol_history",
+        "why",
+        "catch_up",
+        "backport_gap",
+        "pr_check",
+        "symbol",
+        "read",
+        "outline",
+        "enclosing",
+        "file_selection",
         "access-only",
         "after-error",
         "no-help",
@@ -163,6 +178,7 @@ def test_reader(rows):
     assert {k for k, r in rows.items() if "/shared/" in k and r["status"] == "passed"} == {
         "fyrr/shared/" + task for task in expected
     }
+    assert rows["fyrr/shared/why"]["metrics"]["moved"] is True
     assert rows["fyrr/shared/revalidation"]["metrics"]["renamed"] is True
     assert not any(
         r["status"] == "passed"
@@ -443,7 +459,8 @@ def test_replay_faults(monkeypatch):
         result = impact(*args, **kwargs)
         tests = result["post_edit"]["tests"]
         if "access_limited" in result["gaps"]:
-            result["gaps"].append("bridge.rs:forward")
+            ref = matrix.refs.Location("eval", "_api", "bridge.rs", "hop", "revision", 0).encode()
+            result["gaps"].append("access_limited: " + ref)
         elif tests and "historical_cochange" in tests[0]["reasons"]:
             tests[0]["coverage"] = "measured_coverage"
         elif tests:
@@ -462,6 +479,63 @@ def test_replay_faults(monkeypatch):
             for hint in result
         ]
 
+    load = matrix.graph.load
+    view_init = matrix.graph.View.__init__
+    walk = matrix.graph.View.walk
+    trace = matrix.history.trace
+    symbols = matrix.lookup.lookup
+
+    def stale_index(stamp, sources, parse, *, artifact):
+        if stamp.revision == "a" and b"use b" in sources["src/lib.rs"]:
+            sources = dict(sources)
+            sources["src/lib.rs"] = sources["src/lib.rs"].replace(b"use b", b"use a")
+        return load(stamp, sources, parse, artifact=artifact)
+
+    def name_only(view, indexes, heads, allowed, *, contract=None):
+        if contract:
+            client, (service, _), *rest, data = contract
+            contract = (client, (service, heads[service]), *rest, data.rstrip(b" "))
+        view_init(view, indexes, heads, allowed, contract=contract)
+
+    def miss_alias(view, *args, **kwargs):
+        return [e for e in walk(view, *args, **kwargs) if e.use[2] != (85, 90)]
+
+    def leak_history(*args, **kwargs):
+        kwargs.pop("expected_publication", None)
+        result = trace(*args, **kwargs)
+        result["incident"] = "INC-782"
+        for event in result["timeline"]:
+            if event["root_id"] == "move":
+                event["applicability"] = "release"
+            if event["root_id"] == "related":
+                event["possible_duplicate"] = True
+            if event["root_id"] == "stable":
+                event["status"] = "fix"
+        return result
+
+    def wrong_symbols(*args, **kwargs):
+        page = symbols(*args, **kwargs)
+        if kwargs.get("name") == "run" and page.get("items"):
+            page["items"].pop()
+        if kwargs.get("name") == "inner":
+            page["items"][0]["qualified_name"] = "outer"
+        if kwargs.get("qualified") == "outer.inner" and page.get("items"):
+            page["items"][0]["text"] += "č"
+        if kwargs.get("path") == "nested.py" and "name" not in kwargs:
+            page["items"].reverse()
+        return page
+
+    files = matrix.tree.Tree.files
+
+    def include_generated(tree, repo, scope, commit):
+        return files(tree, repo, replace(scope, code_exclude=()), commit)
+
+    monkeypatch.setattr(matrix.tree.Tree, "files", include_generated)
+    monkeypatch.setattr(matrix.graph, "load", stale_index)
+    monkeypatch.setattr(matrix.graph.View, "__init__", name_only)
+    monkeypatch.setattr(matrix.graph.View, "walk", miss_alias)
+    monkeypatch.setattr(matrix.history, "trace", leak_history)
+    monkeypatch.setattr(matrix.lookup, "lookup", wrong_symbols)
     monkeypatch.setattr(matrix, "cli", cached_answer)
     monkeypatch.setattr(matrix.brief.Branch, "resume", wrong_note)
     monkeypatch.setattr(matrix.brief.Branch, "checkpoint", overwrite)
@@ -497,6 +571,24 @@ def test_replay_faults(monkeypatch):
         ("brief-history", "pinned"),
         ("concurrency", "stale"),
         ("impact", "hidden"),
+        ("callers", "exact"),
+        ("callees", "exact"),
+        ("scip_ingest", "stale"),
+        ("contract", "schema"),
+        ("contract", "build"),
+        ("history", "hidden"),
+        ("history", "cutoff"),
+        ("symbol_history", "hidden"),
+        ("catch_up", "cutoff"),
+        ("why", "moved"),
+        ("why", "hidden"),
+        ("pr_check", "related"),
+        ("backport_gap", "unfixed"),
+        ("symbol", "overloads"),
+        ("outline", "spans"),
+        ("enclosing", "inner"),
+        ("read", "bounded"),
+        ("file_selection", "globs"),
         ("edit_context", "exact"),
         ("tests_for", "selected"),
         ("coverage_claim", "cochange"),

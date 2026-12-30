@@ -7,8 +7,8 @@ measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable | Exit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Offline | 561 | 0 | 2,530 | 357 | 2 |
-| With held-out files | 567 | 0 | 2,524 | 357 | 2 |
+| Offline | 576 | 0 | 2,515 | 357 | 2 |
+| With held-out files | 582 | 0 | 2,509 | 357 | 2 |
 
 ## Reproduce from the repository root
 
@@ -129,6 +129,38 @@ three windows have no structural labels. Null means unmeasured.
   | `a.js` | `worker.js` | 1/2 | 1 | 2/2 | 2/2 |
   | `a.jsx` | `panel.jsx` | 1/2 | 1 | 2/2 | 2/2 |
 
+- For `callers` and `callees`, walk both Rust builds in both directions.
+  Changing only the import moves the `rerun` call from `a::retry` to
+  `b::retry`. The direct calls stay put and `f()` has no target.
+  `scip_ingest` checks missing compiler coverage for an extra source file
+  and rejects the original artifact against the edited bytes at the same
+  build stamp. For `contract`, link the TypeScript client to the Python
+  handler only with the pinned OpenAPI digest and matching build.
+  Examples, verification, registrations and path guards remain untested.
+- [History](../code_history/README.md) follows `účtuj` from `src/účtuj.py`
+  to `src/pay.py`. For `history` and `symbol_history`, compare path and
+  symbol timelines and branch applicability. Only Ben sees the private
+  incident. Ann's answers stay identical after the proposal branch is
+  deleted and the incident is indexed. For `why`, retain the closed
+  review's double-charge warning and leave causality open. For `pr_check`,
+  only the literal proposal match is a possible duplicate. For
+  `backport_gap`, the trace shows an affected `stable` branch and a
+  default-branch fix before a later cherry-pick links the two. For
+  `catch_up`, the cutoff is a publication pin. Both lookups reject a
+  stale pin and a fresh trace adds only the backport. No date filtering,
+  line blame, bisect ranking, build attribution, context packs, review
+  briefs, conventions, bulk backport checks or setting facts are scored.
+- [Symbol lookup](../code_symbols/README.md) uses extracted declarations
+  in a closed namespace. `symbol` returns both complete `B.run` signatures
+  and ignores a comment decoy. `outline` checks declaration order, signatures,
+  byte offsets and line bounds in a CRLF file. `enclosing` finds
+  `outer.inner` under `outer`. For `read`, compare the exact pinned bytes,
+  stop before a split UTF-8 character, reject an edited blob and check the
+  4 KiB response limit across two pages. `file_selection` runs the GitHub
+  tree filter over extensionless and Kotlin paths, excludes generated
+  files and checks repository isolation through HTTP. Grep, file listings,
+  maps, traces, uses, previews, ranked search, patterns and calibration
+  remain untested.
 - [Tasks](tasks.tsv) require the opposite of the named failure. Replay
   shared overlap and unrelated questions, saved references after incident
   revocation, correction and withdrawal. A [private finding](../task_memory/README.md)
@@ -143,8 +175,9 @@ three windows have no structural labels. Null means unmeasured.
   cursor after renaming the document to `č/plán.md`.
 - [Impact](../code_impact/README.md) follows `service` through `bridge` to
   `app`. Revoking the bridge leaves only the direct `shop` path and reports
-  `access_limited`. `edit_context` reopens the exact constraint and prior
-  decision through the CLI. `tests_for` selects the app suite alone.
+  `access_limited`. Check the serialized report and decoded evidence
+  references for hidden hops. `edit_context` reopens the exact constraint
+  and prior decision through the CLI. `tests_for` selects the app suite alone.
   For `coverage_claim`, only a synthetic execution hit matching both revision
   and build counts. Co-change alone and either stale pin leave coverage unknown.
   Diagram, test gate, test home and rename planning remain untested.

@@ -7,6 +7,7 @@ import csv
 import hashlib
 import json
 import os
+import re
 import signal
 import site
 import subprocess
@@ -23,6 +24,7 @@ from dataclasses import replace
 from importlib import import_module
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
@@ -34,13 +36,15 @@ for project in ("connectors", "clients/python"):
     site.addsitedir(sysconfig.get_path("purelib", vars={"base": str(venv)}))
 
 code_extract = import_module("fyrr_connectors.github.code_extract")
-eligible = import_module("fyrr_connectors.github.tree").eligible
+tree = import_module("fyrr_connectors.github.tree")
 
 protocol = import_module("eval.replay")
 load = import_module("load.replay")
 RETRIEVAL = protocol.fixture
 publication = import_module("code_publication")
 lookup = import_module("code_symbols.lookup")
+labels = import_module("code_symbols.labelled_sources")
+history = import_module("code_history.history")
 graph = import_module("code_scip.graph")
 excerpts = import_module("code_scip.excerpts")
 refs = import_module("refs.factory_refs")
@@ -417,6 +421,67 @@ def calls(view, path, gold, references=None):
     return row
 
 
+def walks(rows, original, changed):
+    lib = "src/lib.rs"
+    sample = PROJECT, lib, (40, 46)
+    run = PROJECT, "src/a.rs", (25, 28)
+    a = PROJECT, "src/a.rs", (7, 12)
+    b = PROJECT, "src/b.rs", (7, 12)
+    direct = graph.Edge(sample, (PROJECT, lib, (101, 106)), b, "confirmed_call")
+    local = graph.Edge(run, (PROJECT, "src/a.rs", (33, 38)), a, "confirmed_call")
+    via_run = graph.Edge(sample, (PROJECT, lib, (148, 151)), run, "confirmed_call")
+    incoming, outgoing, uncertain = True, True, True
+    for view, target in ((original, a), (changed, b)):
+        alias = graph.Edge(sample, (PROJECT, lib, (85, 90)), target, "confirmed_call")
+        expected = [alias, direct, via_run, local]
+        for retry in (a, b):
+            incoming &= view.walk(retry, incoming=True) == [
+                e for e in expected if e.target == retry
+            ]
+        outgoing &= view.walk(sample, incoming=False) == expected[:3]
+        site = PROJECT, lib, (136, 137)
+        uncertain &= [e for e in view.edges if e.use == site] == [
+            graph.Edge(sample, site, None, "possible_invocation")
+        ]
+    task(rows, "callers", exact=incoming, indirect=uncertain)
+    task(rows, "callees", exact=outgoing, indirect=uncertain)
+
+
+def contract_checks(rows, web, api, schema):
+    client, service = ("client", "main"), ("api", "release")
+    indexes = {client: web, service: api}
+    heads = {client: web.stamp, service: api.stamp}
+    digest = "21144481a361ce9f4ad649fa9262dabac12ae8c771ae44acba4c19a6a2be970e"
+    origin = (client, *BINDING)
+    handler = (service, "service.py", (4, 9))
+
+    def links(stamp, data):
+        contract = (
+            (client, web.stamp),
+            (service, stamp),
+            "openapi.json",
+            "/orders/retry",
+            "post",
+            digest,
+            data,
+        )
+        view = graph.View(indexes, heads, lambda *_: True, contract=contract)
+        return [e for e in view.edges if e.kind == "service_contract"]
+
+    try:
+        rejected = not links(api.stamp, schema + b" ")
+    except ValueError:
+        rejected = True
+    task(
+        rows,
+        "contract",
+        linked=links(api.stamp, schema)
+        == [graph.Edge(origin, origin, handler, "service_contract")],
+        schema=rejected,
+        build=not links(replace(api.stamp, config="other"), schema),
+    )
+
+
 def references(rows, files, read):
     parse = import_module("code_scip.syntax").parse
     matrix = SCIP / "matrix"
@@ -448,12 +513,19 @@ def references(rows, files, read):
                 else hashes
             )
             manifest = stamp, digests, hashes[artifact.name], raw
-        index = graph.load(stamp, read(source), parse, artifact=manifest)
-        return graph.View({PROJECT: index}, {PROJECT: stamp}, lambda *_: True), index
+        if rust:
+            # The pinned tree includes a source the compiler did not index.
+            source["src/extra.rs"] = b"fn extra() { other(); }"
+        fetched = read(source)
+        index = graph.load(stamp, fetched, parse, artifact=manifest)
+        view = graph.View({PROJECT: index}, {PROJECT: stamp}, lambda *_: True)
+        return view, index, manifest, fetched
 
-    rust, index = build("a", (".rs",))
-    python, _ = build("py", (".py",))
-    web, _ = build("ts", (".ts", ".tsx", ".js", ".jsx"))
+    rust, index, manifest, _ = build("a", (".rs",))
+    python, api, _, _ = build("py", (".py",))
+    web, client, _, _ = build("ts", (".ts", ".tsx", ".js", ".jsx"))
+    schema = read({"openapi.json": (matrix / "openapi.json").read_bytes()})
+    contract_checks(rows, client, api, schema["openapi.json"])
     views = {"a.rs": rust, "a.py": python, "a.ts": web, "a.tsx": web, "a.js": web, "a.jsx": web}
     for key, (path, gold) in CALLS.items():
         if path in excerpts.EXCERPTS:
@@ -473,7 +545,23 @@ def references(rows, files, read):
         files[key]["reference_source"] = path
 
     path, gold = CALLS["a.rs"]
-    changed, second = build("b", (".rs",))
+    changed, second, _, edited = build("b", (".rs",))
+    walks(rows, rust, changed)
+    missing = rust.coverage[PROJECT, "src/extra.rs"]
+    try:
+        graph.load(index.stamp, edited, parse, artifact=manifest)
+    except ValueError:
+        rejected = True
+    else:
+        rejected = False
+    task(
+        rows,
+        "scip_ingest",
+        partial=missing.compiler == "missing"
+        and missing.semantic_coverage is None
+        and rust.coverage[PROJECT, path].compiler == "matched",
+        stale=rejected and manifest is not None and second.producer is not None,
+    )
     old = graph.View({PROJECT: index}, {PROJECT: second.stamp}, lambda *_: True)
     retry = ("src/b.rs", (7, 12))
     imports = {(18, 19): ("src/b.rs", (0, 18)), (21, 26): retry, (30, 35): retry}
@@ -619,6 +707,308 @@ REV = "a" * 40
 TEAM = ["usr:ann", "usr:ben"]
 
 
+def symbol_file(path, data, repo="demo", reader="usr:ann"):
+    info: dict = {}
+    extract(path, data, info)
+    facts = []
+    for section in info["sections"]:
+        if symbol := section.get("code_symbol"):
+            span = symbol["source_span"]
+            fact = labels.symbol(
+                info["language"],
+                symbol["qualified_name"],
+                symbol["signature"],
+                (span["start_byte"], span["end_byte"]),
+                kind=symbol["kind"],
+            )
+            fact["enclosing_symbol"] = symbol["enclosing_symbol"] or ""
+            facts.append(fact)
+    return labels.File(
+        path,
+        data,
+        facts,
+        repo,
+        reader,
+        version=info["extractor_version"],
+        coverage="ok" if info["extraction_status"] == "parsed" else "partial",
+    )
+
+
+def symbol_pin(reader, namespace, files, revision=REV):
+    page = reader.query(namespace, dict(order="updated_at", limit=1, consistency="strong"))
+    return SimpleNamespace(
+        publication=page["metadata"]["publication_id"],
+        blobs={(f.repo, f.path): f.data for f in files},
+        revisions={f.repo: revision for f in files},
+    )
+
+
+def symbol_checks(rows, writer, ann, ben):
+    nested = (
+        '# π\r\ndef outer():\r\n    def inner():\r\n        return "čaj"\r\n    return inner()\r\n'
+    ).encode()
+    java = b"class B { void run() {} void run(int x) {} }"
+    payload = "π" * 450
+    bodies = [f'def f{i}(): return "{payload}"' for i in range(4)]
+    files = [
+        symbol_file("B.java", java),
+        symbol_file("comments.py", b"# def run(): pass"),
+        symbol_file("nested.py", nested),
+        symbol_file("large.py", "\n".join(bodies).encode()),
+        symbol_file("B.java", java, "other", "usr:ben"),
+    ]
+    docs = [doc for f in files for doc in lookup.documents(f, sections=True)]
+    settings = dict(write_api=dict(open=False), attributes=lookup.attributes(True))
+    writer.write("symbols", dict(settings=settings, upserts=docs))
+    pin = symbol_pin(ann, "symbols", files)
+
+    def ask(reader=ann, **kwargs):
+        return lookup.lookup(lambda **q: reader.query("symbols", q), pin, sections=True, **kwargs)
+
+    methods = ask(name="run")
+    task(
+        rows,
+        "symbol",
+        overloads=methods["state"] == "ambiguous"
+        and [(i["path"], i["qualified_name"], i["signature"]) for i in methods.get("items", [])]
+        == [("B.java", "B.run", "void run()"), ("B.java", "B.run", "void run(int x)")],
+        decoy=ask(path="comments.py", name="run") == dict(state="missing", items=[]),
+    )
+    outline = ask(path="nested.py")
+    task(
+        rows,
+        "outline",
+        spans=outline["state"] == "ok"
+        and [
+            (
+                i["qualified_name"],
+                i["signature"],
+                i["start_byte"],
+                i["end_byte"],
+                i["start_line"],
+                i["end_line"],
+            )
+            for i in outline.get("items", [])
+        ]
+        == [("outer", "def outer():", 6, 79, 2, 5), ("outer.inner", "def inner():", 24, 59, 3, 4)],
+    )
+    inner = ask(path="nested.py", name="inner", body=80)
+    task(
+        rows,
+        "enclosing",
+        inner=inner["state"] == "ok"
+        and [
+            (i["qualified_name"], i["enclosing_symbol"], i["start_byte"], i["end_byte"])
+            for i in inner.get("items", [])
+        ]
+        == [("outer.inner", "outer", 24, 59)],
+    )
+    # Stop inside č. A byte budget must never emit a partial code point.
+    prefix = b'def inner():\r\n        return "'
+    short = ask(qualified="outer.inner", body=len(prefix) - len(b"def inner():") + 1)
+    first = ask(path="large.py", body=1024)
+    second = ask(path="large.py", body=1024, cursor=first.get("next"))
+    pin.blobs["demo", "nested.py"] = nested + b"# edited"
+    stale = ask(qualified="outer.inner", body=80)
+    pin.blobs["demo", "nested.py"] = nested
+    task(
+        rows,
+        "read",
+        stale=stale == dict(state="changed"),
+        exact=[(i["revision"], i["text"].encode(), i["truncated"]) for i in inner.get("items", [])]
+        == [(REV, nested[24:59], False)],
+        bounded=[(i["text"].encode(), i["truncated"]) for i in short.get("items", [])]
+        == [(prefix, True)],
+        pages="next" in first
+        and "next" not in second
+        and [i["text"] for page in (first, second) for i in page.get("items", [])] == bodies,
+        budget=all(
+            len(lookup.encode(p)) <= 4096 for p in (methods, outline, inner, short, first, second)
+        ),
+    )
+    # Feed the connector a frozen Git tree, including excluded and unmatched controls.
+    paths = ("src/tool", "src/a.kt", "src/generated/b.kt", "outside.py")
+    entries = [dict(path=p, sha=REV, mode="100644", type="blob") for p in paths]
+    repo = tree.Repository(1, "demo/shop", "private", 1, "Organization", False)
+    listing = tree.Tree(
+        {
+            repo.path + "/git/commits/" + REV: dict(tree=dict(sha=REV)),
+            repo.path + "/git/trees/" + REV: dict(sha=REV, truncated=False, tree=entries),
+        }
+    )
+    scope = tree.SelectedRepository(
+        id=1,
+        branch="main",
+        issues=False,
+        pull_requests=False,
+        prose=False,
+        code=True,
+        by_pattern=False,
+        default_branch=False,
+        history_depth=0,
+        code_paths=("src/*",),
+        code_exclude=("src/generated/*",),
+    )
+    task(
+        rows,
+        "file_selection",
+        globs=[f.path for f in listing.files(repo, scope, REV)] == ["src/tool", "src/a.kt"],
+        scoped=ask(repo="other", path="B.java") == dict(state="missing", items=[])
+        and ask(ben, repo="other", path="B.java")["state"] == "ok"
+        and {i["repo"] for i in methods.get("items", [])} == {"demo"},
+    )
+
+
+def history_checks(rows, writer, ann, ben):
+    project, old, path = "demo/shop", "src/účtuj.py", "src/pay.py"
+    declaration = 'def účtuj(): return "platba"'
+    fix = "4" * 40
+    handler = symbol_file(path, declaration.encode(), project)
+    (doc,) = lookup.documents(handler, sections=True)
+    doc["readers"] = TEAM
+    reason = "Retrying a payment can charge the customer twice."
+
+    def event(key, day, status, text, *, kind="git-change", branch="main", file=path, **extra):
+        data = dict(
+            path=file, branch=branch, commit=str(day) * 40, status=status, text=text, **extra
+        )
+        return dict(
+            id=key,
+            project=project,
+            source_type=kind,
+            source_uri=f"https://example.test/{key}",
+            updated_at=f"2026-01-{day:02}T00:00:00Z",
+            readers=TEAM,
+            text=json.dumps(data, ensure_ascii=False),
+        )
+
+    docs = [
+        doc,
+        dict(id="deleted/retry", source_type="branch", text="2" * 40, readers=TEAM),
+        event("stable", 1, "affected", declaration, branch="stable", file=old),
+        event("related", 2, "closed", reason, kind="review", branch="deleted/retry", file=old),
+        event("move", 3, "rename", declaration, previous_path=old),
+        event("fix", 4, "fix", "Guard retries"),
+        event("match", 5, "open", "Opakovat platbu safely", kind="review", branch="proposal"),
+    ]
+    settings = dict(write_api=dict(open=False), attributes=lookup.attributes(True))
+    writer.write("history", dict(settings=settings, upserts=docs))
+    book = history.Decisions(
+        "history", "main", "usr:admin", writer, {"ann": ann, "ben": ben}, set()
+    )
+    options = dict(
+        settings=dict(history_depth=20, code=True, pull_requests=True, incidents=True),
+        releases={"stable"},
+        proposal="opakovat platbu",
+    )
+
+    def by_path(reader, **kwargs):
+        return history.trace(reader, "history", project, path, default="main", **options, **kwargs)
+
+    def by_name(worker, pin):
+        return history.trace_symbol(
+            book, worker, project, "účtuj", pin=pin, topic="retry", **options
+        )
+
+    before = by_path(ann)
+    original = by_name("ann", symbol_pin(ann, "history", [handler], fix))
+    writer.write("history", dict(deletes=["deleted/retry"]))
+    incident = event("INC-782", 6, "resolved", "Private outage", kind="incident")
+    writer.write("history", dict(upserts=[dict(incident, readers=["usr:ben"])]))
+    pin = symbol_pin(ann, "history", [handler], fix)
+    public, private = by_path(ann), by_path(ben)
+    named, authorized = by_name("ann", pin), by_name("ben", pin)
+    timeline = public["timeline"]
+    events = {e["root_id"]: e for e in timeline}
+    related = events.get("related", {})
+    visible = [e["root_id"] for e in timeline] == ["stable", "related", "move", "fix", "match"]
+    hidden = (
+        public == before
+        and named == original
+        and all(marker not in str((public, named)) for marker in ("INC-782", "Private outage"))
+    )
+    granted = private["timeline"] == authorized["timeline"] and [
+        (e["root_id"], e["text"]) for e in private["timeline"] if e["source_type"] == "incident"
+    ] == [("INC-782", "Private outage")]
+    moved = [
+        (e["path"], e["previous_path"], e["branch"], e["applicability"], e["commit"])
+        for e in timeline
+        if e["source_type"] == "git-change"
+    ] == [
+        (old, None, "stable", "release", "1" * 40),
+        (path, old, "main", "default", "3" * 40),
+        (path, None, "main", "default", fix),
+    ] and all(events.get(k, {}).get("text") == declaration for k in ("stable", "move"))
+    # A cutoff is a pinned publication. Neither API may silently advance it.
+    backport = event("backport", 7, "fix", f"(cherry picked from commit {fix})", branch="stable")
+    writer.write("history", dict(upserts=[backport]))
+    try:
+        by_path(ann, expected_publication=pin.publication)
+    except ValueError as error:
+        refused = str(error) == "publication changed"
+    else:
+        refused = False
+    cutoff = refused and by_name("ann", pin) == dict(state="changed", timeline=[])
+    latest = by_path(ann)["timeline"]
+    caught_up = (
+        len(latest) == len(timeline) + 1
+        and latest[:-1] == timeline
+        and latest[-1]["root_id"] == "backport"
+    )
+    task(
+        rows, "history", moved=moved, visible=visible, hidden=hidden, granted=granted, cutoff=cutoff
+    )
+    definition = named.get("definition", {})
+    task(
+        rows,
+        "symbol_history",
+        moved=moved and named["timeline"] == timeline,
+        pinned=named["state"] == "ok"
+        and definition.get("qualified_name") == "účtuj"
+        and definition.get("path") == path
+        and definition.get("revision") == fix,
+        hidden=hidden,
+        granted=granted,
+        cutoff=cutoff,
+    )
+    closed = (
+        related.get("status") == "closed"
+        and related.get("applicability") == "unmerged"
+        and related.get("branch") == "deleted/retry"
+    )
+    task(
+        rows,
+        "why",
+        moved=moved,
+        closed=closed and related.get("path") == old and related.get("text") == reason,
+        uncertain="Cause unknown" in public["uncertainty"],
+        hidden=hidden,
+        cutoff=cutoff,
+    )
+    task(rows, "catch_up", visible=visible and caught_up, moved=moved, cutoff=cutoff, hidden=hidden)
+    task(
+        rows,
+        "pr_check",
+        visible=visible and hidden,
+        closed=closed,
+        related=related.get("possible_duplicate") is False,
+        literal=events.get("match", {}).get("possible_duplicate") is True,
+    )
+    task(
+        rows,
+        "backport_gap",
+        unfixed=visible
+        and moved
+        and events["stable"]["status"] == "affected"
+        and events["fix"]["status"] == "fix"
+        and not any(e.get("cherry_pick_of") for e in timeline),
+        fixed=caught_up
+        and latest[-1]["branch"] == "stable"
+        and latest[-1]["applicability"] == "release"
+        and latest[-1].get("cherry_pick_of") == events.get("fix", {}).get("commit"),
+    )
+
+
 def cli(reader, url, key, namespace, **body):
     search = "question" in body
     output = subprocess.check_output(
@@ -759,6 +1149,8 @@ def impact_checks(rows, writer, server, reader, url, key):
     writer.write("eval", dict(patches=patches))
     hidden = impact.report(build, impact.grants(server, key, build))
     output = json.dumps(hidden, ensure_ascii=False)
+    for ref in re.findall(r"v1\.[A-Za-z0-9_-]+", output):
+        output += json.dumps(impact.fields(ref), ensure_ascii=False)
     affected = result["post_edit"]["affected"]
     paths = [[h["file"] for h in row["path"]] for row in affected]
     task(
@@ -2092,6 +2484,8 @@ def replay(binary, reader, work, rows, files, docs, queries):
                 ev.read("ben", "fetch", source_id="_api", root_id="ForbiddenRepo"),
             )
             revisions(rows, files, docs, work, writer, ann, ben)
+            symbol_checks(rows, writer, ann, ben)
+            history_checks(rows, writer, ann, ben)
             combined(rows, work, writer, ann, ben, url, keys["ann"])
             citations(rows, writer, ann, reader, url, keys["ann"])
             impact_checks(rows, writer, server, reader, url, keys["ann"])
@@ -2127,7 +2521,7 @@ def run(binary, download=False):
     files, docs, queries = {}, {}, {}
     for path, row, text, query in fixtures(download):
         rows.update(language_rows(path, row))
-        selected = eligible(path, prose=True, code=True, code_paths=("*",))
+        selected = tree.eligible(path, prose=True, code=True, code_paths=("*",))
         files[path] = dict(
             language=row["language"],
             compiler=row["compiler"],
@@ -2135,7 +2529,7 @@ def run(binary, download=False):
             selected=int(selected),
             skipped=int(not selected),
             skip_reason=None if selected else "GitHub path filter",
-            legacy_selected=int(eligible(path, prose=True, code=True)),
+            legacy_selected=int(tree.eligible(path, prose=True, code=True)),
             partial=None,
             fallback=None,
             failed=None,
