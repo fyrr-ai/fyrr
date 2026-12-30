@@ -32,6 +32,10 @@ class Scope(ConfigModel):
         ]
         for field in ("channel_id", "team_id"):
             schema["properties"][field]["not"] = {"pattern": "\n"}
+        for field in ("include", "exclude"):
+            schema["properties"][field]["items"].update(
+                {"minLength": 1, "maxLength": 128, "not": {"pattern": r"[\u0000/\\\[\]]"}}
+            )
         return schema
 
     def __post_init__(self):

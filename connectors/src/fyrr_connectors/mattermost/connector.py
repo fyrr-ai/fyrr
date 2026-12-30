@@ -12,7 +12,7 @@ from typing import NamedTuple
 from .. import _http
 from .._snapshot import MAX_KNOWN, Document, Snapshot
 from .._snapshot_http import client
-from ..arrow import Delete
+from ..arrow import Delete, Upsert
 from ..connector import ContentBatch, ContentBatcher, ListingBatch
 from ..slack.feeds import WINDOW_GAP_SECONDS
 from ..slack.windows import UNIT
@@ -136,11 +136,12 @@ def _post(item, key, channel_id):
     }
 
 
-def _history(api, channel_id):
+def _history(api, channel_id, *, team):
     posts: dict[str, dict] = {}
     previous = expected = ""
     size = 0
     invalid = ValueError("mattermost_page_invalid")
+    shifted = ValueError("mattermost_history_changed") if team else invalid
     for number in count():
         data = _get(
             api,
@@ -155,23 +156,29 @@ def _history(api, channel_id):
             not isinstance(items, dict)
             or not isinstance(older, str)
             or len(order) > _PAGE
+            or len(set(order)) != len(order)
             or type(data.get("first_inaccessible_post_time")) is not int
             or data["first_inaccessible_post_time"] != 0
             or not isinstance(newer, str)
-            or (newer != "" and (not order or newer not in posts))
+            or (newer and (not number or not _id(newer)))
             or data.get("has_next", bool(older)) is not bool(older)
             or (older != "" and (not _id(older) or len(order) != _PAGE))
-            or (expected and expected not in order)
         ):
             raise invalid
+        # A concurrent post can move the boundary between numbered pages.
+        # Keep malformed responses distinct from a change between valid pages.
+        if (newer and (not order or newer not in posts)) or (expected and expected not in order):
+            raise shifted
         boundary = previous
         parents = set()
         for key in order:
-            if not _id(key) or key in posts or key not in items:
+            if not _id(key) or key not in items:
                 raise invalid
+            if key in posts:
+                raise shifted
             post = _post(items[key], key, channel_id)
             if previous and post["create_at"] > posts[previous]["create_at"]:
-                raise invalid
+                raise shifted if previous == boundary else invalid
             size += len(post["message"].encode())
             if size > 32 << 20:
                 raise ValueError("mattermost_history_limit")
@@ -184,9 +191,9 @@ def _history(api, channel_id):
             last = posts[boundary]["create_at"]
             first = posts[order[0]]["create_at"]
             if expected != next((k for k in order if posts[k]["create_at"] < last), ""):
-                raise invalid
+                raise shifted
             if newer != next((k for k in reversed(posts) if posts[k]["create_at"] > first), ""):
-                raise invalid
+                raise shifted
         # The server may also send parents outside this page. Only ordered posts count.
         if items.keys() - set(order) - parents:
             raise invalid
@@ -253,6 +260,8 @@ class Mattermost(Snapshot[Settings, Scope]):
             yield
         except ValueError as error:
             reason = _UNREAD.get(getattr(error, "status", 0))
+            if str(error) == "mattermost_history_changed":
+                reason = "transient_failure"
             if not self.context.scope.team_id or not reason or str(error) == "rate_limited":
                 raise
             self._unread_parts[channel] = reason
@@ -265,8 +274,8 @@ class Mattermost(Snapshot[Settings, Scope]):
         channels = dict(_catalog(api, scope.team_id))
         include = set(scope.include or ())
         # The public list omits private channels. Resolve only explicitly named IDs.
-        names = {info.name for info in channels.values() if info.kind == "O"}
-        for key in sorted(include - channels.keys() - names):
+        # A public channel's name can coincide with a private channel's ID.
+        for key in sorted(include - channels.keys()):
             if not _id(key):
                 continue
             with self._part(key):
@@ -301,7 +310,7 @@ class Mattermost(Snapshot[Settings, Scope]):
             if channel in self._unread_parts:
                 continue
             with self._part(channel):
-                posts = _history(api, channel)
+                posts = _history(api, channel, team=bool(self.context.scope.team_id))
                 current = _get(api, f"/api/v4/channels/{channel}")
                 if _channel(current, channel, self.context.scope.team_id) != info:
                     if self.context.scope.channel_id:
@@ -361,33 +370,37 @@ class Mattermost(Snapshot[Settings, Scope]):
             if root.startswith("mattermost:"):
                 self._anchors[root.split(":", 2)[1]].add(root.rsplit(":", 1)[-1])
 
-        # Replacing a window can remove messages even when its anchor survives.
-        # Hold all changes until both walks and deletion checks have succeeded.
+        changes: list[Upsert] = []
+
+        def walk(*, collect=False):
+            if listing and self.context.scope.channel_id:
+                return self._roots({}), {}
+            # A new post can change a window without changing its root. Compare
+            # revisions on team listings too, retaining text only for content.
+            roots: set[str] = set()
+            revisions = {}
+            for change in self._upserts(known, roots):
+                revisions[change.root_id] = change.source_revision
+                if collect:
+                    changes.append(change)
+            return roots, revisions
+
         with self._client() as self._api:
-            seen = self._roots({}) if listing else set()
-            changes = [] if listing else list(self._upserts(known, seen))
+            seen, expected = walk(collect=not listing)
             missing = known.keys() - seen
-            if listing or missing or any(change.root_id in known for change in changes):
+            if listing or missing or not known.keys().isdisjoint(expected):
                 channels = self._posts.keys()
-                if listing:
-                    confirmed, again = self._roots({}), {}
-                else:
-                    # Revisions cover text, metadata and readers. Keep only the
-                    # digest of each changed conversation on the second walk.
-                    confirmed = set()
-                    again = {c.root_id: c.source_revision for c in self._upserts(known, confirmed)}
-                # A failure on either walk invalidates that channel's entire result.
-                expected = {
-                    c.root_id: c.source_revision
-                    for c in changes
-                    if not self._unread_reason(c.root_id)
-                }
-                if (
-                    channels - self._unread_parts.keys() != self._posts.keys()
-                    or confirmed != {r for r in seen if not self._unread_reason(r)}
-                    or again != expected
-                ):
+                confirmed, again = walk()
+                if channels - self._unread_parts.keys() != self._posts.keys():
                     raise ValueError("mattermost_history_changed")
+                # A changed history invalidates just its channel, including any
+                # deletions that the two walks happened to agree on.
+                changed = seen ^ confirmed
+                changed.update(root for root, _ in expected.items() ^ again.items())
+                if changed and self.context.scope.channel_id:
+                    raise ValueError("mattermost_history_changed")
+                for root in changed:
+                    self._unread_parts.setdefault(root.split(":", 2)[1], "transient_failure")
             gone = missing if listing else set(self._deletable(missing))
             self._confirm(gone)
         if self._unread_parts:

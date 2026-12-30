@@ -82,9 +82,14 @@ because `since` can skip posts and ordinary accounts cannot list deleted
 posts. Only changes go to the index.
 
 - A changed or missing indexed document triggers a second pass. Reconciliation
-  always makes two passes. Both must agree. A missing first post in a channel
-  still in scope needs a direct lookup confirming deletion. Two complete
-  channel lists must agree before the connector removes a channel.
+  always makes two passes. The connector compares documents and revisions
+  separately for each team channel. If a new post shifts a page boundary or
+  the two reads disagree, the connector keeps that channel's previous index
+  and reports a `transient_failure` in `unread_parts`. Other channels can
+  still add, update and delete documents. The next sync retries the channel.
+- A missing first post in a channel still in scope needs a direct lookup
+  confirming deletion. Two complete channel lists must agree before the
+  connector removes a channel.
 - If a selected channel returns HTTP 403, 404 or repeated 500 errors during
   a team scan, its indexed documents stay visible while other channels sync.
   Check `unread_parts` in the sync report and restore the account's access.
@@ -109,11 +114,12 @@ pages and an empty page). Allow for the second pass, retries and lookups.
 | Message text per channel (MiB) | 32 |
 | HTTP response (MiB) | 16 |
 
+For a large first import, allow more time with `fyrr writer sync mm-ops --timeout 1h`.
 If a team exceeds a limit, split its channels across sources with distinct
 IDs and non-overlapping selections. A single channel must still fit the
-text and response limits. Restricted history, a missing page or an incomplete
-thread fails the read. Retry after the channel settles and check the
-account's history access.
+text and response limits. Restricted history, malformed responses or an
+incomplete thread fail the read. Check the account's history access before
+retrying. A standalone `channel_id` run also fails if its history shifts.
 
 ## Check locally
 
