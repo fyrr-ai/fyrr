@@ -164,7 +164,10 @@ def bitbucket() -> dict[str, Any]:
 
 def bookstack() -> dict[str, Any]:
     return _cloud_info(
-        "bookstack", "BookStack", "Published pages in selected BookStack books", fixed_first=True
+        "bookstack",
+        "BookStack",
+        "Published pages in selected or all visible BookStack books",
+        fixed_first=True,
     ) | {"min_sdk_version": "0.1.4"}
 
 

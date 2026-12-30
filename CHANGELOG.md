@@ -79,6 +79,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - The [web connector](docs/connectors/web.md#follow-a-sitemap) can find new pages from a sitemap and respects `robots.txt` for both sitemaps and explicit paths.
 - [GitLab issues and merge requests](docs/connectors/gitlab.md#issues-and-merge-requests) can include searchable comments and replies with links back to GitLab when you set `comments = true`.
 - [Slack](docs/connectors/slack.md#attachments-needs-v030) can search attached files with the readers of each channel where they are shared.
+- One [BookStack](docs/connectors/bookstack.md#choose-books-needs-v030) source can follow all visible books or select books by slug, with optional exclusions (needs v0.3.0).
 - One [YouTrack](docs/connectors/youtrack.md#choose-projects-needs-v030) source can read selected projects or pick up new projects automatically (needs v0.3.0).
 - [Asana](docs/connectors/asana.md#select-workspace-projects-needs-v030) can follow new workspace projects from one source and index each shared task once (needs v0.3.0).
 - [Jira Cloud](docs/connectors/jira.md#attachments-needs-v030) can search attached files with the issue's readers and omit files mentioned only in restricted comments.

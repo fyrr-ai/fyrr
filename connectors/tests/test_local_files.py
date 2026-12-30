@@ -1550,15 +1550,27 @@ def test_binary_extraction_is_opt_in_and_bounded(tmp_path, monkeypatch) -> None:
 def test_kernel_read_requires_the_published_file_and_configured_uid(monkeypatch, tmp_path) -> None:
     import sys
 
+    from fyrr_connectors import testkit
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "platform", "unsupported")
+        with pytest.raises(ValueError, match="local_permissions_require_linux"):
+            testkit.run_sync(
+                "local-files",
+                "permissions",
+                permissions="sync",
+                settings={"profiles": [{"username": "alice", "uid": 1001}]},
+                scope={"paths": [str(tmp_path)]},
+            )
     if sys.platform not in ("linux", "darwin"):
-        pytest.skip("local access checks need Linux or macOS")
+        return
     import os
     import pwd
     import tempfile
 
     from documents import pdf, word
 
-    from fyrr_connectors import _local_probe, testkit
+    from fyrr_connectors import _local_probe
     from fyrr_connectors.config import ConfigError
 
     # Exercise an actual kernel open. Root CI runners drop to nobody in the probe.

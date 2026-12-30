@@ -270,7 +270,7 @@ export const navigation = [
       [
         "connectors/bookstack.md",
         "BookStack",
-        "Published pages in the books you select."
+        "Published pages in selected books or all visible books."
       ],
       [
         "connectors/box.md",

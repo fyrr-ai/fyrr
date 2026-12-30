@@ -228,8 +228,8 @@ int main(int argc, char **argv) {
 @pytest.fixture
 def release_root(tmp_path):
     """A disposable checkout with the real release script and stand-in prerequisites."""
-    if not all(map(shutil.which, ("cc", "readelf", "sha256sum"))):
-        pytest.skip("needs cc, readelf and sha256sum")
+    for tool in ("cc", "readelf", "sha256sum"):
+        assert shutil.which(tool), f"release tests require {tool}"
     root = tmp_path / "repo"
     (root / "scripts").mkdir(parents=True)
     for name in ("release", "lib.sh", "pins.env"):
