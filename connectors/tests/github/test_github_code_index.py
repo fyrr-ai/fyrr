@@ -98,7 +98,11 @@ def test_scan_budget(monkeypatch, path):
     assert meta["reason"] == "parse_limit"
 
 
-def test_notebook_sources(github, index):
+@pytest.mark.parametrize(
+    "edit",
+    [None, "def broken(", "x = )", "%time x", "%%bash", "def unfinished():", "if True:"],
+)
+def test_notebook_sources(github, index, edit):
     index.scope["repositories"][0].update(
         code=True, code_paths=["*"], language_overrides=[{"path": "book.json", "language": "ipynb"}]
     )
@@ -115,6 +119,9 @@ def test_notebook_sources(github, index):
             {"cell_type": "code", "source": '# 🍵\t"\\/\r\n' + unicode_def + "\n"},
         ],
     }
+    if edit:
+        source = edit + "\ndef ghost(): pass" if edit == "%%bash" else "def ghost(): pass\n" + edit
+        book["cells"].insert(-1, {"cell_type": "code", "source": source})
     text = json.dumps(book, ensure_ascii=False, indent=2).replace("🍵", r"\ud83c\udf75")
     text = text.replace("/", r"\/")
     files = {"book.ipynb": text.encode(), "book.json": text.replace("\n", "\r\n").encode()}
@@ -122,7 +129,9 @@ def test_notebook_sources(github, index):
     for doc in index.sync().values():
         meta = doc["metadata"]["connector_map"]
         data = files.pop(meta["path"])
-        assert (meta["language"], meta["extraction_status"]) == ("ipynb", "parsed")
+        assert meta["language"] == "ipynb"
+        assert meta["extraction_status"] == ("partial" if edit else "parsed")
+        assert meta.get("reason") == ("incomplete_parse" if edit else None)
         assert "".join(s["text"] for s in doc["sections"]).encode() == data
         symbols = [s["code_symbol"] for s in meta["sections"] if "code_symbol" in s]
         for symbol, body in zip(symbols, [needle, unicode_def], strict=True):
@@ -164,7 +173,8 @@ def test_notebook_sources(github, index):
         ),
         (
             b'{"cells":[{"cell_type":"code","source":"def f(): pass"},'
-            b'{"cell_type":"code","source":"def broken("}]}',
+            b'{"cell_type":"code","source":"def broken("},'
+            b'{"cell_type":"code","source":[42]}]}',
             "incomplete_parse",
         ),
         (
@@ -190,7 +200,7 @@ def test_notebook_sources(github, index):
         "quoted",
         "escaped",
         "trailing-escape",
-        "syntax",
+        "malformed-after-edit",
         "r",
         "julia",
     ],
@@ -213,6 +223,10 @@ def test_notebook_fallback(data, reason):
 )
 def test_notebook_limits(count, reason, kept):
     cells = [{"cell_type": "code", "source": "def keep(): pass"}] * count
+    if count == 513:
+        # Even a captured declaration with an empty body spends the file budget.
+        cells[0] = {"cell_type": "code", "source": "def unfinished():"}
+        cells.insert(256, {"cell_type": "code", "source": "%time x"})
     if count == 1:
         cells.append({"cell_type": "code", "source": ["def dr", "op(): pass"]})
     data = json.dumps({"cells": cells}).encode()

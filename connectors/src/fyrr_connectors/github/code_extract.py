@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from tree_sitter import Language, Node, Query, Range
 
 # Bump for grammar pins, detection, queries or section layout changes.
-EXTRACTOR_VERSION = "ts-7"
+EXTRACTOR_VERSION = "ts-8"
 PARSE_BYTES = 256 * 1024
 SECTION_BYTES = 4096
 _LANGUAGES = {
@@ -450,6 +450,14 @@ _PYTHON_KERNELS = {"python", "python3", "ipython"}
 _JSON_STRING = re.compile(rb'"(?:[^"\\]++|\\.)*+"')
 
 
+@cache
+def _cell_query(grammar: Language) -> Query:
+    from tree_sitter import Query
+
+    # Tree-sitter accepts empty suites such as a trailing "def f():" or "if x:".
+    return Query(grammar, _TAGS["python"] + " (block) @_block")
+
+
 def _notebook(data: bytes, deadline: float) -> tuple[_Symbols, str | None]:
     def check_time() -> None:
         if time.monotonic() >= deadline:
@@ -517,12 +525,15 @@ def _notebook(data: bytes, deadline: float) -> tuple[_Symbols, str | None]:
             check_time()
             if not source:
                 continue
-            found, reason = _parse(source, "python", deadline)
-            if reason:
-                return {}, reason
+            found, reason = _parse(source, "ipynb", deadline)
             total += len(found)
             if total > 512:
                 return {}, "parse_limit"
+            if reason == "incomplete_parse":
+                partial = reason
+                continue
+            if reason:
+                return {}, reason
             for start, symbol in found.items():
                 check_time()
                 span = symbol["source_span"]
@@ -721,12 +732,14 @@ def _parse(
     *,
     embedded: _Symbols | None = None,
 ) -> tuple[_Symbols, str | None]:
-    parser = _grammars().get(language)
+    parser = _grammars().get("python" if language == "ipynb" else language)
     if parser is None:
         return {}, "missing_extra"
     from tree_sitter import Parser, QueryCursor
 
     grammar, query = parser
+    if language == "ipynb":
+        query = _cell_query(grammar)
     # These line grammars require a final LF. Never publish that sentinel.
     source = data
     if language in {"make", "dockerfile", "markdown"} and not data.endswith(b"\n"):
@@ -746,6 +759,7 @@ def _parse(
     cursor = QueryCursor(query, match_limit=1024)
     captures = cursor.captures(root, progress_callback=lambda _: time.monotonic() >= deadline)
     captures.pop("_filter", None)
+    blocks = captures.pop("_block", ())
     if language == "yaml":
         captures = _yaml_captures(data, captures.get("mapping", []), deadline)
     if language == "sql" and region is None:
@@ -921,6 +935,9 @@ def _parse(
         )
     if time.monotonic() >= deadline:
         return {}, "parse_limit"
+    if blocks and any(block.start_byte == block.end_byte for block in blocks):
+        # The notebook counts these captures against its limit, then skips the cell.
+        return symbols, "incomplete_parse"
     if embedded is not None and language in _SQL_LITERALS and _grammars().get("sql"):
         _embedded_sql(data, language, grammar, root, deadline, embedded)
     return symbols, None
