@@ -160,6 +160,17 @@ including retries, excluding OAuth. Shorten the window or split the group
 if a run exceeds a limit. Google Calendar also has a
 [quota for each minute](README.md#what-every-connector-does).
 
+The complete document ID must fit in 512 bytes. For a 21-digit Directory
+user ID, that leaves 474 bytes for the event ID. The connector never shortens
+IDs. If a team event exceeds the limit or its update time cannot be expressed
+in UTC, the calendar counts as `unreadable` until the event is corrected or
+leaves the window.
+
+The writer holds one member's events in memory until all pages pass validation.
+A failed first read skips the second read for that member. Retries still count
+toward the sync timeout. If a run times out, split the group or shorten the
+window and rerun the sync.
+
 ## Synchronized access
 
 For a single calendar, [replace each personal token](../cli.md#replace-a-google-access-token)

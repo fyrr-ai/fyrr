@@ -2203,6 +2203,15 @@ doc = "docs/connectors/gitlab.md"
 texts = ["16 MiB download limit"]
 
 [[limit]]
+doc = "docs/connectors/google-calendar.md"
+texts = ["The complete document ID must fit in 512 bytes."]
+
+[[derived]]
+doc = "docs/connectors/google-calendar.md"
+text = "For a 21-digit Directory user ID, that leaves {} bytes for the event ID."
+values = ["512 - 16 - 21 - 1"]
+
+[[limit]]
 doc = "docs/connectors/google-drive.md"
 texts = [
   "each group of rows of a sheet, up to 16 KiB",

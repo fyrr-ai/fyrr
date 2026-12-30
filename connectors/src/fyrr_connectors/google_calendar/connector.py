@@ -21,7 +21,7 @@ from .._snapshot import MAX_KNOWN, Document, Grant
 from ..arrow import Upsert
 from ..config import ConfigError
 from ..connector import PrincipalBatch, SyncKind
-from ..validate import MAX_URI_BYTES, check_text
+from ..validate import MAX_ID_BYTES, MAX_URI_BYTES, check_text
 from .config import Scope, Settings
 
 
@@ -206,13 +206,17 @@ class GoogleCalendar(DelegatedSnapshot[Settings, Scope]):
             yield from self._events(self._client, calendar)
             return
         for uid, account in self._accounts.items():
+            # A second walk cannot prove access or deletion after a failed first walk.
+            if uid in self._unread_parts:
+                continue
             try:
                 if uid not in self._sessions:
                     self._sessions[uid] = self.context.settings.sessions(
                         "calendar.events.readonly", subject=account
                     )
-                yield from self._events(self._sessions[uid], account, uid)
-            except (ValueError, _http.ApiError) as error:
+                # A later page can invalidate the whole calendar, including earlier edits.
+                yield from list(self._events(self._sessions[uid], account, uid))
+            except (ValueError, _http.ApiError, RecursionError) as error:
                 if str(error) in ("request_limit", "document_limit"):
                     raise
                 status = getattr(error, "status", None)
@@ -277,6 +281,10 @@ class GoogleCalendar(DelegatedSnapshot[Settings, Scope]):
                     events.add(identity)
                     event = _event(item, calendar, api.origin + path, uid)
                     if event is not None:
+                        if uid:
+                            # The shared scan checks these after the event leaves this calendar.
+                            check_text("root_id", event.root_id, MAX_ID_BYTES)
+                            event._metadata()
                         yield event
                 if "nextSyncToken" in page:
                     return

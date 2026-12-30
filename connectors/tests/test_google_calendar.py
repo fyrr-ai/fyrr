@@ -322,6 +322,7 @@ def test_team_calendars(monkeypatch):
 
     from fyrr_connectors import _http
     from fyrr_connectors.google_calendar import connector
+    from fyrr_connectors.validate import MAX_ID_BYTES
 
     world = FakeDrive()
     members = []
@@ -390,7 +391,15 @@ def test_team_calendars(monkeypatch):
                 return failure, {}, {}
             if failure == "quota":
                 return 403, {"error": {"errors": [{"reason": "rateLimitExceeded"}]}}, {}
-            event = next(versions, EVENT)
+            if failure == "nested":
+                return 200, b"[" * 200_000 + b"]" * 200_000, {}
+            if isinstance(failure, dict):
+                if "pageToken" not in query:
+                    first = [EVENT | {"location": "Changed"}, EVENT | {"id": "early"}]
+                    return 200, PAGE | {"items": first, "nextPageToken": "more"}, {}
+                event = EVENT | {"id": "later"} | failure
+            else:
+                event = next(versions, EVENT)
             if failure == "invalid":
                 event = EVENT | {"visibility": "unknown"}
         items = [event] if end > cutoff else []
@@ -467,8 +476,17 @@ def test_team_calendars(monkeypatch):
             with pytest.raises(ValueError, match="document_limit"):
                 changes()
 
+        prefix = "google-calendar:a:"
+        longest = "a" * (MAX_ID_BYTES - len(prefix.encode()))
+        versions = iter([EVENT | {"id": longest}])
+        assert prefix + longest in {row["root_id"] for row in changes() if row["op"] == "upsert"}
+
         members.pop()
         for failure, reason in (
+            ({"id": "a" * 600}, "unreadable"),
+            ({"id": longest + "a"}, "unreadable"),
+            ({"updated": "0001-01-01T00:00:00+14:00"}, "unreadable"),
+            ("nested", "unreadable"),
             ("token400", "unreadable"),
             ("token403", "forbidden"),
             (500, "unreadable"),
@@ -478,13 +496,17 @@ def test_team_calendars(monkeypatch):
             (404, "not_found"),
             (403, "forbidden"),
         ):
+            calls.clear()
             assert grants() == {a: (), b: bob, c: ()}, failure
+            if failure == 500:
+                assert len(calls) == 10  # Two Directory reads, six attempts for A, two reads of B.
             [gone] = changes()
             assert gone["op"] == "delete" and gone["root_id"] == c
             listing = source()
             assert set(next(listing.listing(None)).root_ids) == {a, b}
             assert listing._unread_counts() == {reason: 1}
-        failure = None
+            failure = None
+            assert grants() == {a: alice, b: bob, c: ()}
         del known[c]
         edited = EVENT | {"location": "Praha"}
         for pair in ((edited, EVENT), (EVENT, edited)):
