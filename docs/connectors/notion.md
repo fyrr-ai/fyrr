@@ -2,7 +2,10 @@
 
 > **In short**
 >
-> - **Reads** the pages you select, and every page and database row beneath them.
+> - **Reads** selected pages or all pages shared with the integration (needs v0.3.0),
+>   including the pages and database rows beneath them.
+> - **With `root_pages = ["*"]`**, any workspace member can share a private page
+>   with the integration. Everyone in `readers` can then see its contents in fyrr.
 > - **Leaves out** files and media, except their captions, and relations between rows.
 > - **Needs** the secret of an internal Notion integration.
 > - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
@@ -10,7 +13,7 @@
 ## Setup
 
 `fyrr writer check handbook` [checks the connection](../cli.md#check-a-source) and counts
-root pages after you add the source below (needs v0.3.0).
+roots after you add the source below (needs v0.3.0).
 On v0.2.1, [run `fyrr writer sync handbook --dry-run`](../cli.md#sync-sources).
 With `permissions = "sync"`, add `--kind content` to skip the permission proof
 that requires an index. A dry run can read the entire source. Neither command
@@ -43,10 +46,42 @@ root_pages = ["11111111-2222-3333-4444-555555555555"]
 `root_pages = ["https://app.notion.com/p/Handbook-11111111222233334444555555555555"]`.
 Use the page's own link. A block link selects the whole page.
 
-If a page is deleted or not shared with the integration, a content sync fails.
+If a selected root is deleted or not shared with the integration, a content sync fails.
 A page that you forgot to share never looks like an empty one. With `sync`, a
 permissions run goes on without that page, and nobody reads the pages under it
 any more.
+
+### Read the whole workspace (needs v0.3.0)
+
+Replace the scope above to follow new shares automatically.
+
+```toml
+[sources.scope]
+root_pages = ["*"]
+exclude = ["https://app.notion.com/p/HR-11111111222233334444555555555555"]
+```
+
+Use `"*"` alone with `permissions = "fixed"`. It does not support
+`permissions = "sync"`. The optional `exclude` list takes page IDs or links
+only with `"*"`. It skips each listed page and everything beneath it,
+including database rows. Changing the list makes the next content sync walk
+the roots again, even if the pages have no recent edits.
+
+With any exclusions, the connector must be able to trace every page's parents
+up to the workspace. It skips a shared subpage if an ancestor is inaccessible
+or its parent type is unknown. The next complete listing removes any such
+page already in the index.
+
+Each run searches for shared pages and database sources. The highest page
+or database the integration can open is the root. A top-level database counts
+as one root. The connector queries its rows, including those absent from search.
+The next content sync reads a newly shared root once it appears in search.
+**A new root that Notion's search never lists is not found** unless search
+finds one of its descendants. For a page, you can list its ID explicitly.
+
+Search can also miss a page that fyrr already indexed. A complete listing
+checks each missing page by ID and keeps it if it is still readable and in
+scope. A failed search cannot authorize deletions.
 
 ## Documents
 
@@ -56,7 +91,7 @@ dashes.
 | Field | Value |
 | --- | --- |
 | `source_type` | `notion-page` or `notion-row` |
-| `project` | The title of the selected page above it |
+| `project` | The title of its root page or database |
 | `author` | The name of the person who created it, if Notion gives it |
 | `created_at`, `updated_at` | When it was created and last edited |
 
@@ -76,21 +111,26 @@ dashes.
 - **Pages in the trash** are removed as soon as the connector sees them.
 - **Pages that were moved away or are no longer shared** are removed by the next
   complete listing, once a day by default.
-- **Pages that Notion's search does not report** arrive with
+- **Pages beneath a known root that Notion's search misses** arrive with
   `fyrr writer sync handbook --full`. So do the rows of a database that somebody moved
   into a wiki.
 
 ## Limits
 
-- The connector makes about three requests a second. A complete listing reads every
-  page, so a large workspace may need a longer `--timeout` for
+- Plan for about 500 roots per source. The cursor holds the root IDs
+  and progress through unfinished trees. If it overflows, split the roots
+  across sources.
+- At about three requests a second, reading 10,000 pages takes about two hours
+  for one page request and one block request per page. Nested blocks, extra
+  result pages and retries add time. Allow a longer `--timeout` for
   `fyrr writer sync --kind reconcile`.
 - When [Notion stops a query at 10,000 rows](https://developers.notion.com/guides/data-apis/query-large-data-sources),
   the connector starts another query at the last row's creation time and skips
   repeated IDs. If it cannot advance past that time, the sync fails. An incomplete
   listing never authorizes deletions.
-- One listing counts every page, row and block, and fails above 100,000. Pages may be 100
-  levels deep. Split a larger tree into several sources.
+- A listing counts pages, rows and blocks separately for each root (needs v0.3.0)
+  and fails above 100,000 in one tree. Pages may be 100 levels deep. Split a
+  larger tree into several sources.
 - A page that is moved during a listing can disappear and come back with the next sync.
 
 ## Synchronized access

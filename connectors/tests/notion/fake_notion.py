@@ -222,7 +222,7 @@ class FakeNotion:
         return built
 
     def database(
-        self, name: str, parent: str, *, title: str = "", sources: int = 1, under: str = ""
+        self, name: str, parent: str | None, *, title: str = "", sources: int = 1, under: str = ""
     ) -> str:
         database_id = ident(name)
         self.names[database_id] = name
@@ -583,6 +583,12 @@ class FakeNotion:
             and self._visible("page", page_id)
             and (self.search_trashed or not page["in_trash"])
         ]
+        if "filter" not in arguments:
+            found.extend(
+                self._source(node) | {"last_edited_time": self._stamp()}
+                for node in self.sources
+                if node not in self.hidden and self._visible("source", node)
+            )
         newest_first = (arguments.get("sort") or {}).get("direction") != "ascending"
         found.sort(key=lambda page: page["id"])
         found.sort(key=lambda page: page["last_edited_time"], reverse=newest_first)

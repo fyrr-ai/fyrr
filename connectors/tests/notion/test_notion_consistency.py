@@ -138,9 +138,13 @@ def test_error_codes_cannot_echo_payloads(notion, index):
 def test_traversal_limit_never_completes_a_listing(notion, index, monkeypatch):
     from fyrr_connectors.notion import tree
 
-    for number in range(4):
-        notion.page(f"p-{number}", "root", blocks=[block("paragraph", "Text.")])
+    index.roots = ["*"]
     monkeypatch.setattr(tree, "MAX_NODES", 3)
+    for name in ("root", "other"):
+        notion.page(name, blocks=[block("paragraph", "Text.")])
+    assert sorted(index.sync()) == ["other", "root"]
+    assert index.listing() == ["other", "root"]
+    notion.page("child", "root", blocks=[block("paragraph", "Too much.")])
     parts = []
     with pytest.raises(ValueError, match="notion_tree_limit"):
         for part in index.run("reconcile"):

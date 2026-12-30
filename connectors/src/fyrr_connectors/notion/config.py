@@ -1,7 +1,43 @@
 """The `settings` and `scope` tables of a Notion source."""
 
+import re
+import uuid
+from urllib.parse import parse_qs, urlsplit
+
 from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 from ..validate import MAX_READERS
+
+
+def ident(value: object) -> str:
+    """The canonical (dashed) form of a Notion ID. Nothing else reaches a
+    request path, a document ID or the cursor."""
+    try:
+        return str(uuid.UUID(str(value)))
+    except ValueError:
+        raise ValueError("notion_id_invalid") from None
+
+
+def _page_id(value: str) -> str:
+    """Only configured page IDs can be links. Never follow one or use its host for API calls."""
+    if "://" not in value:
+        return ident(value)
+    try:
+        url = urlsplit(value)
+    except ValueError:
+        raise ValueError("notion_id_invalid") from None
+    match = re.fullmatch(r"/(?:[a-zA-Z0-9_-]+/)?(?:[^/]+-)?([a-fA-F0-9]{32})/?", url.path)
+    if (
+        url.scheme != "https"
+        or not re.fullmatch(
+            r"(?:[a-z0-9][a-z0-9-]*\.)?notion\.(?:so|site)|app\.notion\.com", url.netloc.lower()
+        )
+        or re.search(r"[\s\\\x00-\x1f\x7f]", value)
+        or not match
+        or re.search(r"[a-fA-F0-9]{32}", url.path[: match.start(1)].replace("-", ""))
+        or "p" in parse_qs(url.query, keep_blank_values=True)
+    ):
+        raise ValueError("notion_id_invalid")
+    return ident(match[1])
 
 
 class Profile(ConfigModel):
@@ -35,7 +71,25 @@ class Settings(ConfigModel):
 
 
 class Scope(ConfigModel):
-    root_pages: list[str] = setting(
-        description="Notion page links or IDs (with or without dashes) whose subtrees are read",
+    root_pages: tuple[str, ...] = setting(
+        description="Page links or IDs to read, or * for all pages shared with the integration",
         min_items=1,
     )
+    exclude: tuple[str, ...] | None = setting(
+        description="Page links or IDs whose entire subtrees are excluded from a workspace",
+        default=None,
+    )
+
+    @property
+    def workspace(self) -> bool:
+        return len(self.root_pages) == 1 and self.root_pages[0] == "*"
+
+    def __post_init__(self):
+        if self.workspace:
+            object.__setattr__(self, "exclude", tuple(map(_page_id, self.exclude or ())))
+            return
+        if "*" in self.root_pages:
+            raise ConfigError("scope.root_pages", "use * alone or list individual pages")
+        if self.exclude is not None:
+            raise ConfigError("scope.exclude", 'requires root_pages = ["*"]')
+        object.__setattr__(self, "root_pages", tuple(dict.fromkeys(map(_page_id, self.root_pages))))

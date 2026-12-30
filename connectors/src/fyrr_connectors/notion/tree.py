@@ -9,7 +9,7 @@ other error is raised, so a walk either reaches its end or fails.
 
 from __future__ import annotations
 
-import uuid
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -17,6 +17,7 @@ from functools import partial
 from typing import Any
 
 from .client import OLDEST_FIRST, ApiError, Client
+from .config import ident
 from .render import NESTING, Text
 
 #: A parent chain longer than this is treated as out of scope.
@@ -29,15 +30,6 @@ _PARENTS = {
     "data_source_id": "data_sources",
     "block_id": "blocks",
 }
-
-
-def ident(value: object) -> str:
-    """The canonical (dashed) form of a Notion ID. Nothing else reaches a
-    request path, a document ID or the cursor."""
-    try:
-        return str(uuid.UUID(str(value)))
-    except ValueError:
-        raise ValueError("notion_id_invalid") from None
 
 
 def _original(source: object) -> str | None:
@@ -107,9 +99,13 @@ class _Level:
 
 
 class Tree:
-    def __init__(self, client: Client) -> None:
+    def __init__(self, client: Client, exclude: frozenset[str] | None = None) -> None:
+        # None selects configured roots. An empty set selects the whole workspace.
+        self.workspace = exclude is not None
+        self.excluded = exclude or frozenset()
+        self._blocked: set[str] = set()
         self._client = client
-        #: The root pages that exist and are not trashed.
+        #: The root pages and databases that exist and are not trashed.
         self.roots: frozenset[str] = frozenset()
         self._parents: dict[str, tuple[str, str] | None] = {}
         #: A cached 403 or 404 differs from a known parent outside the roots.
@@ -125,25 +121,30 @@ class Tree:
         self.on_missing: Callable[[], None] = lambda: None
         #: The pages read for `copied`.
         self.shown: set[str] = set()
-        self._nodes = 0
+        self._nodes: Counter[str] = Counter()
+        self._root = ""
 
-    def _take(self) -> None:
-        self._nodes += 1
-        if self._nodes > MAX_NODES:
+    def _take(self, count: int = 1) -> None:
+        self._nodes[self._root] += count
+        if self._nodes[self._root] > MAX_NODES:
             raise ValueError("notion_tree_limit")
 
-    def page(self, page_id: str) -> Ref | None:
-        """The page as Notion has it now; None when it is gone or not shared."""
+    def read(self, kind: str, node: str) -> Mapping[str, Any] | None:
+        """Read a page or database by ID. None when gone or no longer shared."""
         try:
-            page = self._client.get(f"pages/{page_id}")
+            resource = self._client.get(f"{kind}s/{node}")
         except ApiError as error:
             if not error.missing:
                 raise
             self.on_missing()
             return None
-        if page.get("object") != "page" or ident(page.get("id")) != page_id:
+        if resource.get("object") != kind or ident(resource.get("id")) != node:
             raise ValueError("notion_response_invalid")
-        return Ref("page", page_id, page, self._client.server_time)
+        return resource
+
+    def page(self, page_id: str) -> Ref | None:
+        page = self.read("page", page_id)
+        return Ref("page", page_id, page, self._client.server_time) if page else None
 
     def _blocks(self, parent: str) -> Iterator[Mapping[str, Any]]:
         for blocks in self._client.pages(f"blocks/{parent}/children"):
@@ -182,7 +183,7 @@ class Tree:
             if trashed(block):
                 continue
             block_id = ident(block.get("id"))
-            if block_id in seen:
+            if block_id in seen or block_id in self.excluded:
                 continue
             seen.add(block_id)
             if kind in ("child_page", "child_database"):
@@ -224,7 +225,7 @@ class Tree:
         Notion gives as each of its data sources. None for one that is trashed,
         gone, not shared or already read in an overlapping query."""
         kind, row_id = row.get("object"), ident(row.get("id"))
-        if row_id in seen:
+        if row_id in seen or row_id in self.excluded:
             return None
         seen.add(row_id)
         self._take()
@@ -252,18 +253,10 @@ class Tree:
         """The rows of a database, one list per answer, oldest first, to the
         end or an error. A database that is gone, trashed or only a linked
         view of one elsewhere has none."""
-        try:
-            database = self._client.get(f"databases/{database_id}")
-        except ApiError as error:
-            if not error.missing:
-                raise
-            self.on_missing()
+        database = self.read("database", database_id)
+        if database is None or trashed(database):
             return
-        if database.get("object") != "database" or ident(database.get("id")) != database_id:
-            raise ValueError("notion_response_invalid")
         sources = database.get("data_sources")
-        if trashed(database):
-            return
         if not isinstance(sources, list):
             raise ValueError("notion_response_invalid")
         for source in sources:
@@ -286,12 +279,29 @@ class Tree:
         what an earlier look at that page gave."""
         node = ident(page.get("id"))
         self._missing_parents.discard(node)
-        self._parents[node] = _parent(page)
+        self._remember(node, page)
+
+    def _remember(self, node: str, resource: Mapping[str, Any]) -> None:
+        parent = _parent(resource)
+        if self.workspace:
+            self._blocked.discard(node)
+            if trashed(resource):
+                self._blocked.add(node)
+            elif parent is None:
+                place = resource.get("parent")
+                kind = place.get("type") if isinstance(place, Mapping) else None
+                if not isinstance(kind, str) or not kind:
+                    raise ValueError("notion_response_invalid")
+                # An unknown parent (e.g. agent_id) ends the readable chain.
+                if kind != "workspace" and self.excluded:
+                    self._blocked.add(node)
+        self._parents[node] = parent
 
     def refresh(self) -> None:
         """Catch-up/negative checks must not reuse a pre-move parent chain."""
         self._parents.clear()
         self._missing_parents.clear()
+        self._blocked.clear()
 
     def scope(self, ref: Ref) -> str | None:
         """Validate the fetched parent against the one that queued the page."""
@@ -303,28 +313,49 @@ class Tree:
         return None if trashed(ref.page) else self.root_of(ref.id)
 
     def root_of(self, node: str, endpoint: str = "pages") -> str | None:
-        """The root page `node` lies under (itself, if it is one). None when
-        its way up leaves the roots, meets something trashed, gone or not
-        shared, or is too long. A parent is looked up once per run."""
+        root = self.root_ref(node, endpoint)
+        return root.id if root else None
+
+    def root_ref(self, node: str, endpoint: str = "pages") -> Ref | None:
+        """Find the highest readable page or database, including its walk kind."""
+        before = len(self._parents)
+        root = self._ascend(node, endpoint)
+        # Charge parent lookups to the tree they belong to, including walks
+        # started separately by search or a published-ID check.
+        self._root = root.id if root else node
+        if len(self._parents) > before:
+            self._take(len(self._parents) - before)
+        return root
+
+    def _ascend(self, node: str, endpoint: str) -> Ref | None:
+        highest = None
         for _ in range(MAX_DEPTH):
-            if node in self.roots:
-                return node
+            if node in self.excluded:
+                return None
+            if not self.workspace and node in self.roots:
+                return Ref("page", node)
             if node not in self._parents:
                 self.ancestors.add(node)
-                self._take()
                 try:
-                    self._parents[node] = _parent(self._client.get(f"{endpoint}/{node}"))
+                    self._remember(node, self._client.get(f"{endpoint}/{node}"))
                 except ApiError as error:
                     if not error.missing and (error.transient or error.status != 403):
                         raise
                     self._missing_parents.add(node)
                     self._parents[node] = None
+            if node in self._missing_parents:
+                self.on_missing()
+                return None if self.excluded else highest
+            if node in self._blocked:
+                return None
+            if self.workspace and endpoint in ("pages", "databases"):
+                highest = Ref(endpoint.removesuffix("s"), node)
             parent = self._parents[node]
             if parent is None:
-                if node in self._missing_parents:
-                    self.on_missing()
-                return None
+                return highest
             endpoint, node = parent
+        if self.workspace:
+            raise ValueError("notion_tree_limit")
         return None
 
     def walk(
@@ -334,6 +365,7 @@ class Tree:
         done: Callable[[Ref, tuple[str, ...]], bool] = lambda _ref, _batch: True,
         visited: set[str] | None = None,
         unfinished: list[str] | None = None,
+        root: str | None = None,
     ) -> Iterator[Visit]:
         """Depth-first from `start`, a page before what lies beneath it; a
         database is passed through to its rows. `resume` is the path of the
@@ -352,6 +384,7 @@ class Tree:
         base = len(unfinished) if unfinished is not None else 0
         levels = [_Level(lambda: iter([[start]]), (), resume[0] if resume else None)]
         while levels:
+            self._root = root or start.id
             level = levels[-1]
             # A sibling database can fail before the next page is yielded.
             if unfinished is not None:
@@ -380,7 +413,7 @@ class Tree:
                 if ref.at is None or (ref.kind == "page" and done(ref, level.batch)):
                     continue
                 recheck = True
-            if ref.id in visited:
+            if ref.id in visited or ref.id in self.excluded:
                 continue
             visited.add(ref.id)
             if ref.kind == "database":
