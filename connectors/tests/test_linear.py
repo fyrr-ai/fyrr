@@ -7,6 +7,7 @@ from itertools import product
 
 import pytest
 from fake_http import Holds, JsonHandler, Serving
+from jsonschema import Draft202012Validator
 
 from fyrr_connectors import _http, runtime, testkit
 from fyrr_connectors.config import ConfigError
@@ -129,14 +130,18 @@ if __name__ == "__main__":
 def linear(monkeypatch):
     monkeypatch.setenv("FYRR_TEST_LINEAR", "synthetic-personal-key")
     calls = []
-    replies: list[dict] = []
+    replies: list[dict | int] = []
 
     class Handler(JsonHandler):
         def do_POST(self):
             request = json.loads(self.read_body())
             calls.append((self.path, self.headers.get("Authorization"), request))
             if replies:
-                self.send_json(200, replies.pop(0))
+                reply = replies.pop(0)
+                if isinstance(reply, int):
+                    self.send_json(reply, {})
+                else:
+                    self.send_json(200, reply)
             else:
                 self.send_json(400, {})
 
@@ -302,9 +307,28 @@ def test_incomplete_listing_fails(linear, pages, error):
 
 def test_team_scope():
     assert Scope.parse({"team_ids": ["ENG", TEAM]}).team_ids == ("ENG", TEAM)
-    for teams in ([TEAM, TEAM], ["ENG", "ENG"], [""], ["ENG-7"], ["a" * 10000]):
-        with pytest.raises(ConfigError, match=r"scope\.team_ids"):
-            Scope.parse({"team_ids": teams})
+    schema = Draft202012Validator(Scope.json_schema())
+    for selected in (["*"], ["ENG", TEAM]):
+        schema.validate({"team_ids": selected})
+    for teams in (
+        [],
+        [TEAM, TEAM],
+        ["ENG", "ENG"],
+        [""],
+        ["ENG-7"],
+        ["a" * 10000],
+        ["*", TEAM],
+        ["ČAJ"],
+        ["ENG\n"],
+    ):
+        for scope in ({"team_ids": teams}, {"team_ids": ["*"], "exclude": teams}):
+            assert not schema.is_valid(scope)
+            with pytest.raises(ConfigError):
+                Scope.parse(scope)
+    for scope in ({"team_ids": ["*"], "exclude": ["*"]}, {"team_ids": ["ENG"], "exclude": [TEAM]}):
+        assert not schema.is_valid(scope)
+        with pytest.raises(ConfigError, match=r"scope\.exclude"):
+            Scope.parse(scope)
 
 
 @pytest.mark.parametrize("mode", ["fixed", "sync"])
@@ -464,6 +488,18 @@ def test_delegated_issues(linear, monkeypatch):
         assert [auth for _, auth, _ in calls] == (
             ["synthetic-personal-key"] + ["alice"] * len(views[alice]) + ["bob"] * len(views[bob])
         ) * 2
+
+    # Bob's inaccessible team must not freeze Carol's revocation.
+    with monkeypatch.context() as patch:
+        patch.setenv("FYRR_TEST_LINEAR_MISSING", "carol")
+        patch.setitem(profiles[2], "user_id", "carol")
+        replies.extend([page(ISSUE)] * 8)
+        assert len(next(scan().permissions(None)).documents[0].readers) == 3
+        for denied in [400, {"errors": [{"extensions": {"code": "INPUT_ERROR"}}]}]:
+            replies.extend([page(ISSUE), page(ISSUE), denied, page()] * 4)
+            [grant] = next(scan().permissions(None)).documents
+            assert grant.readers == ("usr:profile:eng:alice",)
+            assert [user.id for user in next(scan().members(None)).users] == ["profile:eng:alice"]
 
     replies.extend([page(ISSUE), page(ISSUE), *views["partial"]] * 2)
     assert [user.id for user in next(scan().members(None)).users] == ["profile:eng:alice"]

@@ -98,6 +98,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [`fyrr writer connect onedrive`](docs/connectors/onedrive.md#browser-sign-in) signs in through a browser, stores the token encrypted and prints a source for the folder and readers you choose (needs v0.3.0).
 - [Check a source](docs/cli.md#check-a-source) with `fyrr writer check SOURCE` before syncing Slack, GitHub, Notion or Linear (needs v0.3.0).
 - Select [Notion pages](docs/connectors/notion.md#setup) by link and [Linear teams](docs/connectors/linear.md#setup) by key (needs v0.3.0).
+- Follow [public Linear teams](docs/connectors/linear.md#follow-a-workspace-needs-v030) with `team_ids = ["*"]` and skip teams by key or UUID with `exclude` (needs v0.3.0).
 - Search the 30 newest comments and replies on each [Linear issue](docs/connectors/linear.md#documents) and follow a result to the comment (needs v0.3.0).
 - [Claude Code and Codex](docs/connect.md#look-up-earlier-decisions) can look up earlier decisions with sources and dates. [Spec Kit](docs/software-factory.md#look-up-decisions-with-spec-kit) runs the same lookup before specifications and plans.
 - The [sizing guide](docs/sizing.md) covers source limits, revoked access, first import time, memory, disk and monthly costs for a company of 150 people.

@@ -5,6 +5,7 @@
 > - **Reads** the issues of the Linear teams you select and their 30 newest comments
 >   and replies per issue (comments need v0.3.0).
 > - **Leaves out** archived issues and comments, attachments and project documents.
+>   With `team_ids = ["*"]`, private teams and restricted sub-teams stay out even with `sync`.
 > - **Needs** a personal API key with read access to the teams.
 > - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
 
@@ -39,8 +40,10 @@ api_key = { env = "FYRR_LINEAR_API_KEY" }
 team_ids = ["11111111-1111-4111-8111-111111111111"]
 ```
 
-`team_ids` holds 1 to 64 teams. List every sub-team too. You can mix UUIDs
-and uppercase keys, or use just `team_ids = ["ENG"]` (needs v0.3.0).
+List 1 to 64 teams, including any sub-teams you want. Mix lowercase dashed UUIDs
+and uppercase keys, or use just `team_ids = ["ENG"]` (needs v0.3.0). Explicit
+lists keep their document IDs, revisions and API requests. To include a private
+team, name it explicitly and make sure everyone in `readers` may read it.
 
 If a key matches no team or more than one, or two entries select the same team,
 the run fails with `linear_team_ids_invalid`. Each sync remembers the team UUID
@@ -50,6 +53,36 @@ key's access and use the original team's UUID or its new key.
 `writer check` only checks the current selection. A full sync (`--full`) resets
 the cursor, so it needs an indexed issue for each key to verify the team.
 For an empty team, run a regular sync or specify its UUID.
+
+### Follow a workspace (needs v0.3.0)
+
+Replace the scope above to follow every public team the source key can read.
+The next run picks up new teams. With fixed readers, check that everyone in
+the group may read future teams too.
+
+```toml
+[sources.scope]
+team_ids = ["*"]
+exclude = ["OPS", "22222222-2222-4222-8222-222222222222"]
+```
+
+Use `"*"` alone. Omit `exclude` to keep all public teams, or list team keys
+or UUIDs to skip. An unknown exclusion or an empty selection fails the run
+with `linear_team_ids_invalid`. Both the team list and each issue page must
+show `visibility = "public"` and `private = false` for a selected team.
+A failed page or missing visibility flag stops the run before deletion.
+Two complete walks must miss an issue before it is deleted.
+
+The first sync records the Linear organization ID, even if the teams have no
+issues. A source key from another workspace stops the run with
+`linear_workspace_mismatch` before it can delete documents or replace access.
+
+When switching from an explicit list, fyrr checks that the workspace contains
+the team UUIDs saved for team keys. UUID-only lists have no saved team binding,
+so fyrr looks up one indexed issue to verify its team. If that issue is no longer
+readable, sync the explicit list again before switching. You can switch with
+`--full` when indexed issues still provide the proof. For empty teams, use a
+regular sync to keep the cursor.
 
 ## Documents
 
@@ -111,16 +144,23 @@ page, 50,000 issues take 1,000 requests, or 100 seconds at 100 ms per request.
 This excludes retries, rate limit waits, embedding and commit. Selecting
 teams by key adds one lookup per 50 keys on the source account.
 
+With `"*"`, each account lists up to 50 teams per request on each walk.
+For 50,000 issues split evenly between two public teams, one walk takes
+1,001 requests, or 100.1 seconds at the same rate. Count a separate page
+for each team's last few issues, even for an empty team. The points above
+exclude discovery and the extra team fields that verify the key and privacy
+on each issue page. [Split the source](README.md#what-every-connector-does)
+into explicit team lists if a walk exceeds fyrr's request or document limits.
+
 Content makes a second walk to confirm deletions. Reconciliation always
 makes two walks. With `sync`, permissions and members each make two walks
 with the source key and two with each reader's key.
 
 Free and Basic plans share 2,500 requests and 3,000,000 points per hour
 across a person's keys. Even one walk of 50,000 issues every 15 minutes
-exceeds the request limit. When Linear refuses a request without saying
-how long to wait, the source read fails. If that happens to a reader's key,
-only that reader loses access until a later run succeeds. Hitting fyrr's
-request or document limit fails the whole read and preserves published rights.
+exceeds the request limit. With `"*"`, a rate limit or server error that persists
+after retries, an invalid page or a fyrr request or document limit stops the
+read and preserves published rights.
 
 ## Synchronized access
 
@@ -141,5 +181,11 @@ you can omit `linear_user_id`. Set the mapping before indexing issues.
 An existing issue picks it up on its next edit. Corrections to `linear_user_id`
 also take effect on the next issue edit.
 
-She needs access to every team of the source: one team that she cannot open costs her all
-of them. Use one source for each group of teams with the same members.
+With `"*"`, Alice's key lists her teams. She keeps access to matching issues
+in the teams she can open. If her key belongs to a different workspace or
+Linear refuses it (`401` or `403`), only Alice loses access. Other readers'
+grants and revocations can still publish.
+
+With an explicit list, Alice needs access to every listed team. If her read
+fails, she loses access to the whole list. Hitting fyrr's request or document
+limit stops the check for everyone.

@@ -10,7 +10,7 @@ from fyrr_connectors import runtime, testkit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fake_http import check_source
-from test_linear import ISSUE, OTHER, TEAM, page
+from test_linear import ISSUE, OTHER, SECOND, TEAM, page
 from test_linear import linear as linear
 
 
@@ -204,3 +204,216 @@ def test_empty_team_keeps_its_identity(keyed, initial):
     replies.append(teams(OTHER))
     with pytest.raises(ValueError, match=r"^linear_team_ids_invalid$"):
         list(scan(full=True).content(None))
+
+
+ORG = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+ENG = {"id": TEAM, "key": "ENG", "private": False, "visibility": "public"}
+OPS = {**ENG, "id": OTHER, "key": "OPS"}
+ALL = {"team_ids": ["*"]}
+
+
+def workspace(*nodes, org=ORG, more=False):
+    data = teams(more=more)["data"]
+    data["organization"] = {"id": org}
+    data["teams"]["nodes"] = nodes
+    return {"data": data}
+
+
+def team_page(team, *nodes):
+    result = page(*({**node, "team": {"id": team["id"]}} for node in nodes), team=team["id"])
+    result["data"]["team"].update(team)
+    return result
+
+
+def test_discovery_follows_public_teams_and_confirms_removals(keyed, linear):
+    calls, replies, known, scan = keyed
+    secret = {"id": ISSUE["id"], "key": "HR", "private": True, "visibility": "private"}
+    skip = {**ENG, "id": SECOND["id"], "key": "SKIP"}
+    scope = {**ALL, "exclude": ["SKIP", ORG]}
+    hidden = {**ENG, "id": ORG, "key": "OMIT"}
+    restricted = {
+        **ENG,
+        "id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        "key": "SUB",
+        "visibility": "restricted",
+    }
+    first = workspace(secret, restricted, skip, more=True)
+    last = workspace(hidden, ENG)
+    replies.extend([first, last])
+    assert check_source("linear", linear[2], scope) == {"t": "done", "count": 1}
+    assert [req["variables"] for _, _, req in calls] == [{"after": None}, {"after": "next"}]
+    assert all(
+        "organization { id }" in req["query"] and "id key private visibility" in req["query"]
+        for _, _, req in calls
+    )
+    eng, ops = team_page(ENG, ISSUE), team_page(OPS, SECOND)
+    replies.extend([first, last, eng])
+    [initial] = scan(scope=scope).content(None)
+    [row] = initial.changes.to_pylist()
+    known[row["root_id"]] = row["source_revision"]
+    replies.extend([first, workspace(hidden, ENG, OPS), eng, ops])
+    [added] = scan(scope=scope).content(initial.cursor)
+    [new] = added.changes.to_pylist()
+    assert new["root_id"] == "linear:issue:" + SECOND["id"]
+    known[new["root_id"]] = new["source_revision"]
+    assert [r["variables"]["team"] for _, _, r in calls if "issues(" in r["query"]] == [
+        TEAM,
+        TEAM,
+        OTHER,
+    ]
+    calls.clear()
+    walk = [first, last, eng]
+    replies.extend([*walk, first, {"errors": [{"message": "failed"}]}])
+    with pytest.raises(ValueError, match="linear_graphql_error"):
+        next(scan(scope=scope).content(added.cursor))
+    replies.extend(walk * 2)
+    [removed] = scan(scope=scope).content(added.cursor)
+    [change] = removed.changes.to_pylist()
+    assert change["op"] == "delete" and change["root_id"] == new["root_id"]
+    assert "priorityLabel" not in calls[-1][2]["query"]
+    assert "key private visibility" in calls[-1][2]["query"]
+    known.clear()
+    replies.extend([teams(TEAM), team_page({**ENG, "private": True}, ISSUE)])
+    assert next(scan().content(None)).changes.num_rows == 1
+
+
+def test_uncertain_team_selection_cannot_delete(keyed):
+    calls, replies, known, scan = keyed
+    known["linear:issue:" + ISSUE["id"]] = "workspace:" + ORG + ":old"
+    more = workspace(ENG, more=True)
+    for pages, extra in [
+        ([workspace()], {}),
+        ([workspace({**ENG, "private": True})], {}),
+        ([workspace(ENG)], {"exclude": ["UNKNOWN"]}),
+        ([workspace(ENG)], {"exclude": [TEAM]}),
+        ([workspace(ENG, OPS, ENG)], {}),
+        ([workspace(ENG, {"key": "OPS", "id": OTHER})], {}),
+        ([workspace(ENG, {**OPS, "private": 0})], {}),
+        ([workspace(ENG, {"key": "OPS", "id": OTHER, "private": False})], {}),
+        ([workspace(ENG, {**OPS, "visibility": "unknown"})], {}),
+        ([workspace(ENG), issues()], {}),
+        ([workspace(ENG), team_page({**ENG, "visibility": "restricted"}, ISSUE)], {}),
+        ([workspace(ENG), team_page({**ENG, "private": True}, ISSUE)], {}),
+        ([workspace(ENG, org=None)], {}),
+        ([more, workspace()], {}),
+        ([more, workspace(OPS, more=True)], {}),
+        ([more, {"data": {"teams": None}}], {}),
+    ]:
+        calls.clear()
+        replies.extend(pages)
+        with pytest.raises(ValueError, match=r"^linear_(page|pagination|team_ids)_invalid$"):
+            next(scan(scope=ALL | extra).content(None))
+        assert not replies and len(calls) == len(pages)
+
+
+@pytest.mark.parametrize("kind", ["content", "reconcile", "permissions", "members"])
+def test_workspace_is_bound_even_without_issues(keyed, kind):
+    calls, replies, known, scan = keyed
+    empty = [workspace(ENG), team_page(ENG)]
+    replies.extend(empty * {"content": 1, "reconcile": 2}.get(kind, 4))
+    [first] = scan(scope=ALL).run(kind, None)
+    wrong = workspace(ENG, org=OTHER)
+    for cursor, options in [(first.cursor, {}), (None, {"related_cursors": [first.cursor]})]:
+        calls.clear()
+        replies.append(wrong)
+        with pytest.raises(ValueError) as failure:
+            next(scan(scope=ALL, **options).run(kind, cursor))
+        assert runtime.failure_code(failure.value) == "linear_workspace_mismatch"
+        assert len(calls) == 1
+    if kind in ("permissions", "members"):
+        replies.append(wrong)
+        with pytest.raises(ValueError, match="linear_workspace_mismatch"):
+            next(scan(scope=ALL, profiles=False).run(kind, first.cursor))
+    replies.extend([workspace(ENG), team_page(ENG, ISSUE)])
+    [row] = next(scan(scope=ALL).content(None)).changes.to_pylist()
+    known[row["root_id"]] = row["source_revision"]
+    replies.append(wrong)
+    with pytest.raises(ValueError, match="linear_workspace_mismatch"):
+        next(scan(scope=ALL, full=True).run(kind, None))
+
+
+def test_workspace_reader_keeps_only_accessible_teams(keyed, linear, monkeypatch):
+    calls, replies, known, scan = keyed
+    monkeypatch.setenv("FYRR_BOB", "bob")
+    linear[2]["profiles"].append({"user_id": "bob", "api_key": {"env": "FYRR_BOB"}})
+    eng = team_page(ENG, ISSUE)
+    primary = [workspace(ENG, OPS), eng, team_page(OPS, SECOND)]
+    replies.extend(primary)
+    [content] = scan(scope=ALL).content(None)
+    for row in content.changes.to_pylist():
+        known[row["root_id"]] = row["source_revision"]
+    reader = [workspace(ENG), eng]
+    wrong = workspace(ENG, org=OTHER)
+    replies.extend([*primary, *reader, wrong] * 2)
+    assert [user.id for user in next(scan(scope=ALL).members(content.cursor)).users] == [
+        "profile:eng:reader"
+    ]
+    for denied in [wrong, 401, 403, {"errors": [{"extensions": {"code": "FORBIDDEN"}}]}]:
+        calls.clear()
+        replies.extend([*primary, *reader, denied] * 2)
+        [access] = scan(scope=ALL).permissions(content.cursor)
+        assert [grant.readers for grant in access.documents] == [("usr:profile:eng:reader",), ()]
+        proofs = [req for _, key, req in calls if key == "personal" and "issues(" in req["query"]]
+        assert len(proofs) == 2
+        assert all(
+            req["variables"]["team"] == TEAM and "priorityLabel" not in req["query"]
+            for req in proofs
+        )
+    replies.extend([*primary, workspace(ENG, OPS), eng, 403, 401] * 2)
+    [access] = scan(scope=ALL).permissions(content.cursor)
+    assert [grant.readers for grant in access.documents] == [("usr:profile:eng:reader",), ()]
+    replies.extend([*primary, *reader, 401, workspace(ENG)])
+    with pytest.raises(ValueError, match="linear_team_ids_invalid"):
+        next(scan(scope=ALL).permissions(content.cursor))
+    monkeypatch.setattr("fyrr_connectors._http.time.sleep", lambda _: None)
+    for failed, error in [
+        ([500] * 6, "transient_failure"),
+        ([429], "rate_header_invalid"),
+        ([workspace(ENG), {}], "linear_page_invalid"),
+        ([{"errors": [{"message": "failed"}]}], "linear_graphql_error"),
+    ]:
+        replies.extend([*primary, *reader, *failed])
+        with pytest.raises(ValueError, match=f"^{error}$"):
+            next(scan(scope=ALL).permissions(content.cursor))
+        assert not replies
+
+
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("selected", ["ENG", TEAM])
+def test_switch_to_workspace_verifies_explicit_source(keyed, selected, full):
+    calls, replies, known, scan = keyed
+    if selected == "ENG":
+        replies.extend([teams(TEAM), issues()])
+    else:
+        replies.append(page(ISSUE))
+    [original] = scan(scope={"team_ids": [selected]}).content(None)
+    [row] = original.changes.to_pylist()
+    known[row["root_id"]] = row["source_revision"]
+    cursor = None if full else original.cursor
+
+    calls.clear()
+    replies.append(workspace(OPS, org=OTHER))
+    if selected == TEAM:
+        replies.append({"errors": [{"extensions": {"code": "INPUT_ERROR"}}]})
+    with pytest.raises(ValueError, match="linear_workspace_mismatch"):
+        next(scan(scope=ALL, full=full).content(cursor))
+    assert not replies and all("issues(" not in req["query"] for _, _, req in calls)
+
+    replies.extend([workspace(OPS, more=True), workspace(ENG)])
+    if selected == TEAM:
+        replies.append({"data": {"issue": {"id": ISSUE["id"], "team": {"id": TEAM}}}})
+    replies.extend([team_page(ENG, ISSUE), team_page(OPS)])
+    [upgraded] = scan(scope=ALL, full=full).content(cursor)
+    [change] = upgraded.changes.to_pylist()
+    assert change["root_id"] == row["root_id"]
+    assert change["source_revision"].startswith(f"workspace:{ORG}:")
+
+
+def test_empty_explicit_team_must_belong_to_workspace(keyed):
+    _, replies, _, scan = keyed
+    replies.extend([teams(TEAM), team_page(ENG)])
+    [original] = scan().content(None)
+    for cursor, related in [(original.cursor, []), (None, [original.cursor])]:
+        replies.append(workspace(OPS, org=OTHER))
+        with pytest.raises(ValueError, match="linear_workspace_mismatch"):
+            next(scan(scope=ALL, related_cursors=related).content(cursor))
