@@ -750,9 +750,9 @@ class OneDrive(GraphFiles[Scope]):
         proven: set[str] = set()
         if not pending:
             return proven
-        # A long Retry-After must not hold up withdrawals. The existing HTTP
-        # check budget bounds each operation and disables waits for this walk.
-        budget = _http.CheckBudget(deadline, max(0, stop - self._api.pages))
+        # Share a minute of retries across the pass so a failing drive
+        # cannot spend the whole pass waiting while other owners are pending.
+        budget = _http.CheckBudget(deadline, max(0, stop - self._api.pages), retry_seconds=60)
         token = _http.check_budget.set(budget)
         try:
             for doc in self._scan(set()):

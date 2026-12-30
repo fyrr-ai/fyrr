@@ -486,12 +486,19 @@ def test_team_drives(monkeypatch, subtests):
         url = urlsplit(request.url)
         if request.method == "POST":
             return 200, {"access_token": "synthetic", "expires_in": 3600}, {}
+        if url.hostname == "my.files.1drv.com":
+            calls.append("redirect")
+            return 200, BODY, {}
         assert request.headers["Authorization"] == "Bearer synthetic"
         path = url.path + ("?page=2" if url.query == "page=2" else "")
         calls.append(path)
         reply = replies[path]
         if isinstance(reply, list):
             reply = reply.pop(0)
+        if isinstance(reply, tuple):
+            return reply
+        if isinstance(reply, Exception):
+            raise reply
         return (reply, {}, {}) if isinstance(reply, int) else (200, reply, {})
 
     original = _http.session
@@ -567,6 +574,55 @@ def test_team_drives(monkeypatch, subtests):
         with monkeypatch.context() as patch:
             patch.setitem(replies, path, [replies[path], broken])
             assert grants() == {left: (), right: both[right]}
+    for path, fault, wait in (
+        (delta, (429, {}, {"Retry-After": "2"}), 2),
+        (drives, 503, 1),
+        (content, TimeoutError(), 1),
+    ):
+        with subtests.test(fault=fault), monkeypatch.context() as patch:
+            waits = []
+            patch.setattr(_http.time, "sleep", waits.append)
+            patch.setitem(replies, path, [fault, replies[path], replies[path]])
+            calls.clear()
+            assert grants() == both
+            assert waits == [wait] and len(calls) == 23
+            assert _http.check_budget.get() is None
+    for elapsed, waits in ((0, [35]), (220, [])):
+        with subtests.test(elapsed=elapsed), monkeypatch.context() as patch:
+            slept = []
+            patch.setattr(_http.time, "sleep", slept.append)
+            patch.setattr(
+                connector, "monotonic", lambda elapsed=elapsed: _http.time.monotonic() - elapsed
+            )
+            patch.setitem(replies, content, (429, {}, {"Retry-After": "35"}))
+            reader = source()
+            assert grants(reader) == {left: (), right: both[right]}
+            assert slept == waits and not reader._unread_counts()
+    with subtests.test("operation timeout"), monkeypatch.context() as patch:
+        timeouts = []
+        send = WorldAdapter.send
+
+        def record(adapter, request, **kwargs):
+            timeouts.append(kwargs["timeout"])
+            return send(adapter, request, **kwargs)
+
+        patch.setattr(WorldAdapter, "send", record)
+        assert grants() == both
+        last = timeouts[-1]
+        last.start_connect()
+        assert last.connect_timeout == 10 and last.read_timeout == 30
+    for response, last_call in (
+        ((302, {}, {"Location": "https://my.files.1drv.com/file"}), "redirect"),
+        ([503, BODY], content),
+    ):
+        with subtests.test(last_call=last_call), monkeypatch.context() as patch:
+            patch.setattr(_http.time, "sleep", lambda _: None)
+            patch.setattr(_http, "MAX_PAGES", 12)
+            patch.setitem(replies, listing, {"value": members[:1]})
+            patch.setitem(replies, content, response)
+            calls.clear()
+            assert grants() == {left: (), right: ()}
+            assert len(calls) == 7 and calls[-1] == last_call
     item_path = content.removesuffix("/content")
     sibling = dict(replies[item_path], id="second")
     sibling_root = left.replace("01ABC", "second")
@@ -647,6 +703,7 @@ def test_team_drives(monkeypatch, subtests):
             patch.setitem(replies, path, 401)
             with pytest.raises(ValueError, match="http_failure"):
                 grants()
+            assert _http.check_budget.get() is None
     with monkeypatch.context() as patch:
         patch.setattr(_http, "MAX_PAGES", 1)
         with pytest.raises(ValueError, match="request_limit"):

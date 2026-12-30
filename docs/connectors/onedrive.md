@@ -164,15 +164,22 @@ drive walk within 100,000 entries across the group.
 
 **Size the group by file count.** With those page and redirect counts,
 permissions and members each need 402 requests plus six per indexed file.
-At 100 people that fits at most 1,599 files in total. Slow responses and
-extra pages lower the limit. Each run checks smaller drives first, allows
-four minutes for the first pass and eight minutes in total, and skips retry
-waits during verification. This leaves time to publish withdrawals within
-the default ten-minute worker timeout.
+At 100 people the request limit allows at most 1,599 files in total.
+Each run checks smaller drives first and allows four minutes for the first
+pass and eight minutes in total. For example, if ten requests finish each
+second, the eight minutes allow 4,800 requests. That covers about 730 files
+across those 100 drives, before other processing.
+
+Once failed attempts and waits total a minute, the pass stops retrying.
+Short throttles, interrupted connections and temporary server errors can
+recover within the same run. Retries and redirects count toward the request
+limit. A wait that would exceed the remaining time is skipped along with
+that retry. Other files can still be checked.
 
 If a run reports `unread_parts.document_limit`, permissions and commit keep
 the documents and withdraw access to every file without both checks.
-Split the group into smaller groups. If one drive alone exceeds the limit,
+Retry after a slowdown. If this keeps happening, split the group into
+smaller groups. If one drive alone exceeds the limit,
 use [a single folder](#manual-setup) with [synchronized access](#synchronized-access)
 and manage membership separately.
 
