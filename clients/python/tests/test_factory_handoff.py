@@ -10,9 +10,11 @@ import threading
 from contextlib import closing
 from dataclasses import replace
 from functools import partial
+from http.client import HTTPConnection
 from io import StringIO
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 from uuid import uuid4
 
 import httpx
@@ -303,8 +305,15 @@ def test_factory_handoff(
 
         tokens = {actor: uuid4().hex for actor in ("ann", "bob", "eve")}
         identities = {token: (job, actor) for actor, token in tokens.items()}
+        authenticated = threading.Event()
+
+        def authenticate(token: str) -> tuple[Any, str] | None:
+            identity = identities.get(token)
+            authenticated.set()
+            return identity
+
         runner = handoff.Handoff(restart(), None, lambda *_: passed, {"ann": wake}.__getitem__)
-        server = handoff.callback(runner, identities.get)
+        server = handoff.callback(runner, authenticate)
         url = f"http://127.0.0.1:{server.server_port}"
 
         def invoke(
@@ -339,6 +348,43 @@ def test_factory_handoff(
                     for bad in ({"actor": "ann"}, {"argv": ["recall"]}, {"id": 42}):
                         response = client.post(url, headers=auth, json=envelope | bad)
                         assert response.status_code == 400 and response.json() == invalid
+                    oversized = json.dumps(envelope).encode().ljust(32 * 1024 + 1)
+                    response = client.post(
+                        url, headers=auth | {"Content-Type": "application/json"}, content=oversized
+                    )
+                    assert response.status_code == 400 and response.json() == invalid
+                    with patch.object(runner, "run", side_effect=RuntimeError):
+                        response = client.post(url, headers=auth, json=envelope)
+                    assert response.status_code == 503
+                    assert response.json() == {"error": "unavailable"}
+
+                # Revoke the token after the header check but before sending the body.
+                now = 100
+                key, unsaved = uuid4().hex, uuid4().hex
+                for actor, request in (
+                    ("ann", {"argv": ["recall"], "body": None, "id": key}),
+                    ("bob", envelope | {"id": unsaved}),
+                ):
+                    token = tokens[actor]
+                    raw = json.dumps(request).encode()
+                    authenticated.clear()
+                    conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                    with closing(conn):
+                        conn.putrequest("POST", "/")
+                        conn.putheader("Authorization", f"Bearer {token}")
+                        conn.putheader("Content-Type", "application/json")
+                        conn.putheader("Content-Length", str(len(raw)))
+                        conn.endheaders()
+                        assert authenticated.wait(5)
+                        del identities[token]
+                        if actor == "ann":
+                            assert run("bob", key, "send", "ann", body=note)["status"] == "pending"
+                        conn.send(raw)
+                        reply = conn.getresponse()
+                        assert reply.status == 401 and json.load(reply) == denied
+                    identities[token] = (job, actor)
+                assert run("bob", unsaved, "inspect") == denied
+
                 binaries = ["fyrr"]
                 if reader_bin := os.getenv("FYRR_READER_BIN"):
                     binaries.append(reader_bin)

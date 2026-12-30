@@ -10,6 +10,7 @@ from contextlib import closing
 from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
+from time import monotonic
 from typing import Any, TextIO
 from uuid import uuid4
 
@@ -262,8 +263,18 @@ def callback(
 ) -> ThreadingHTTPServer:
     """Bind a local CLI endpoint. Resolve the token against live scheduler state per POST."""
 
+    def resolve(token: str) -> tuple[Job, str] | None:
+        try:
+            return authenticate(token)
+        except Exception:
+            return None
+
     class Handler(BaseHTTPRequestHandler):
         timeout = 15
+
+        def handle_one_request(self) -> None:
+            self.deadline = monotonic() + self.timeout
+            super().handle_one_request()
 
         def log_message(self, format: str, *args: object) -> None:
             pass  # Never log worker input.
@@ -279,11 +290,7 @@ def callback(
         def do_POST(self) -> None:
             auth = self.headers.get_all("Authorization", [])
             match = re.fullmatch(r"Bearer ([!-~]+)", auth[0]) if len(auth) == 1 else None
-            try:
-                identity = authenticate(match[1]) if match else None
-            except Exception:
-                identity = None
-            if identity is None:
+            if not match or resolve(match[1]) is None:
                 return self.reply(401, {"error": "withheld"})
             try:
                 lengths = self.headers.get_all("Content-Length", [])
@@ -295,12 +302,23 @@ def callback(
                     or not 0 < size <= 32 * 1024
                 ):
                     raise ValueError
-                raw = self.rfile.read(size)
-                if len(raw) != size:
-                    raise ValueError
-                key, argv, stdin = _envelope(raw)
+                raw = bytearray()
+                while len(raw) < size:
+                    remaining = self.deadline - monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError
+                    self.connection.settimeout(remaining)
+                    # read1 makes at most one socket read before we check the deadline again.
+                    chunk = self.rfile.read1(size - len(raw))
+                    if not chunk or monotonic() >= self.deadline:
+                        raise ValueError
+                    raw.extend(chunk)
+                key, argv, stdin = _envelope(bytes(raw))
             except (ValueError, RecursionError, OSError):
                 return self.reply(400, {"error": "invalid_request"})
+            identity = resolve(match[1])
+            if identity is None:
+                return self.reply(401, {"error": "withheld"})
             try:
                 result = runner.run(*identity, key, argv, stdin)
             except Exception:

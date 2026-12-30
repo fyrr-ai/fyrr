@@ -29,6 +29,7 @@ sandboxes. Only the runner accesses the writer. Reader MCP tools stay read-only.
 With `examples/software-factory` on the Python path, start the callback in
 the trusted runner. Supply an `authenticate(token)` function that looks up
 the current `(job, actor)` or returns `None` for an unknown or revoked token.
+In `authenticate`, compare tokens with `hmac.compare_digest` or look up a hash of the token.
 
 ```python
 from handoff import Handoff, callback
