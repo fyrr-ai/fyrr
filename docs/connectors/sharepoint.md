@@ -151,8 +151,12 @@ sites with a private group, a group with no stated visibility or no group.
 It omits sites named by their full path, personal sites and excluded paths.
 The check reads only site and group metadata. If all named paths are excluded
 or under `/personal/`, it cannot verify the credential and fails without a request.
-If it reaches the request limit, the count is unknown. Use a dry run for a full
-scan or for a source with `site_id`.
+
+The check makes at most eight requests. With patterns, it uses one per page
+of sites or groups and one per public group to find its root site. App sign-in
+also uses one request.
+If the check needs a ninth request, it reports `Skipped site count unknown`.
+Use a dry run for a full scan or for a source with `site_id`.
 
 Use `fyrr writer sync SOURCE --dry-run` before publishing and
 `fyrr writer status --sources` afterwards. Under `unread_parts`, `unreadable`

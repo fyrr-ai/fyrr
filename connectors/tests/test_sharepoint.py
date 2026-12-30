@@ -105,6 +105,12 @@ def graph_server(profiles):
 
     class Handler(JsonHandler):
         def do_POST(self):
+            if self.path == "/fake/add_public_groups":
+                for digit in "456789":
+                    group = ID[:-1] + digit
+                    responses[GROUPS]["value"].append({"id": group, "visibility": "Public"})
+                    responses[f"{GROUPS}/{group}/sites/root"] = {"id": SITE[:-1] + digit}
+                return self.send_json(200, {"result": True})
             assert self.path == "/fake/request_log"
             self.send_json(200, {"result": calls})
             calls.clear()
