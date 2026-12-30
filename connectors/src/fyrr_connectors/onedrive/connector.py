@@ -725,7 +725,7 @@ class OneDrive(GraphFiles[Scope]):
         start = monotonic()
         self._known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
         with self._group():
-            # Check small drives first so a large one cannot crowd them out.
+            # Check drives with fewer indexed files first.
             pending = {root for root in self._known if _owner_id(root) in self._owners}
             sizes = Counter(map(_owner_id, pending))
             self._owners = {u: self._owners[u] for u in sorted(self._owners, key=sizes.__getitem__)}
@@ -750,8 +750,8 @@ class OneDrive(GraphFiles[Scope]):
         proven: set[str] = set()
         if not pending:
             return proven
-        # Share a minute of retries across the pass so a failing drive
-        # cannot spend the whole pass waiting while other owners are pending.
+        # Failed attempts and waits share a minute per pass. First attempts
+        # on other files can still use up the time left for later drives.
         budget = _http.CheckBudget(deadline, max(0, stop - self._api.pages), retry_seconds=60)
         token = _http.check_budget.set(budget)
         try:

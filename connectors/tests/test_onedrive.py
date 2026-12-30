@@ -587,9 +587,14 @@ def test_team_drives(monkeypatch, subtests):
             assert grants() == both
             assert waits == [wait] and len(calls) == 23
             assert _http.check_budget.get() is None
-    for elapsed, waits in ((0, [35]), (220, [])):
-        with subtests.test(elapsed=elapsed), monkeypatch.context() as patch:
+    for elapsed, duration, waits in ((0, 0, [35]), (220, 0, []), (0, 30, [])):
+        with subtests.test(elapsed=elapsed, duration=duration), monkeypatch.context() as patch:
             slept = []
+            calls.clear()
+            # Advance the clock only when the download reaches the HTTP adapter.
+            patch.setattr(
+                _http.time, "monotonic", lambda duration=duration: duration * calls.count(content)
+            )
             patch.setattr(_http.time, "sleep", slept.append)
             patch.setattr(
                 connector, "monotonic", lambda elapsed=elapsed: _http.time.monotonic() - elapsed
