@@ -118,13 +118,20 @@ class Client:
                     ValueError("jira_response_invalid"),
                     redirects=(302, 303),
                 )
-            body = _http.json_response(
-                response,
-                _retry,
-                ApiError,
-                _http.MAX_RESPONSE,
-                lambda status, code: ApiError(code, status),
-            )
+            # A duplicate key must never replace a Browse decision.
+            if response.status_code == 200 and url.endswith(
+                ("/mypermissions", "/permissions/check")
+            ):
+                raw = _http.read_body(response, _http.MAX_RESPONSE, ApiError("response_limit"))
+                body = _http.strict_json(raw, ValueError("jira_response_invalid"))
+            else:
+                body = _http.json_response(
+                    response,
+                    _retry,
+                    ApiError,
+                    _http.MAX_RESPONSE,
+                    lambda status, code: ApiError(code, status),
+                )
             if isinstance(body, _http.Retry):
                 if body.wait is not None:
                     self._pause(body.wait)
@@ -153,21 +160,9 @@ class Client:
             return body
 
     def check_browse(self, account, projects, issues):
-        """One decision, with no retry or fallback to a different account."""
         query = {"permissions": ["BROWSE_PROJECTS"], "projects": projects, "issues": issues}
         body = {"accountId": account, "projectPermissions": [query]}
-        url = self.origin + "/rest/api/3/permissions/check"
-        try:
-            with self._turn():
-                if not hasattr(self.sessions, "opened"):
-                    self.sessions.opened = session()
-                with _http.response(self.sessions.opened, "POST", url, self.token, json=body) as r:
-                    if r.status_code != 200:
-                        raise ApiError("http_failure", r.status_code)
-                    raw = _http.read_body(r, _http.MAX_RESPONSE, ApiError("response_limit"))
-        except OSError:
-            raise ApiError("transport_failure") from None
-        answer = _http.strict_json(raw, ValueError("jira_response_invalid"))
+        answer = self.call("/permissions/check", method="POST", body=body)
         rows = answer.get("projectPermissions") if isinstance(answer, dict) else None
         if (
             not isinstance(rows, list)

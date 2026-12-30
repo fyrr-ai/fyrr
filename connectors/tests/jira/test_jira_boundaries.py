@@ -174,6 +174,31 @@ def test_jira_rate_limit_retry_after(jira, jira_index):
     assert [round(seconds) for seconds in jira.sleeps] == [7]
 
 
+def test_jira_bulk_browse_retries_the_same_check_and_pauses_other_calls(
+    jira, jira_index, monkeypatch
+):
+    shared = client.Client(Settings.parse(jira_index.settings))
+    monkeypatch.setattr("random.uniform", lambda low, high: low)
+    path = "/permissions/check"
+    jira.access["U001"] = ({1}, {101})
+    jira.fail(path, 429, headers={"Retry-After": "7"})
+    jira.fail(path, 502)
+    handle = jira.handle
+
+    def limited(method, url, *request):
+        status, body, headers = handle(method, url, *request)
+        if status == 200 and url.endswith(path):
+            headers["X-RateLimit-Remaining"] = "0"
+            headers["X-RateLimit-Reset"] = datetime.fromtimestamp(jira.clock + 9, UTC).isoformat()
+        return status, body, headers
+
+    jira.handle = limited
+    assert shared.check_browse("U001", [1], [101, 102]) == ({1}, {101})
+    assert jira.requests == [jira.requests[0]] * 3
+    shared.call("/serverInfo")
+    assert [round(seconds) for seconds in jira.sleeps] == [7, 1, 9]
+
+
 def test_jira_after_a_rate_limit_one_request_at_a_time_is_sent(jira, jira_index, monkeypatch):
     shared = client.Client(Settings.parse(jira_index.settings))
     paths, handle = ["/serverInfo", "/applicationrole", "/project/1"], jira.handle

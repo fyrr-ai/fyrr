@@ -458,11 +458,18 @@ def _applications(answer):
 
 
 def anonymous_browse(client, project):
-    answer = client.call(
-        "/rest/api/3/mypermissions",
-        public=True,
-        params={"projectId": project, "permissions": "BROWSE_PROJECTS"},
-    )
+    try:
+        answer = client.call(
+            "/rest/api/3/mypermissions",
+            public=True,
+            params={"projectId": project, "permissions": "BROWSE_PROJECTS"},
+        )
+    except ApiError as error:
+        # Jira can hide a private project from the anonymous caller with a 404.
+        # Denial here still requires explicit project and issue grants per account.
+        if error.status in (401, 403, 404):
+            return False
+        raise
     try:
         allowed = answer["permissions"]["BROWSE_PROJECTS"]["havePermission"]
     except (KeyError, TypeError):

@@ -626,20 +626,37 @@ async fn jira_sync_mixed_projects_restricts_issues_and_revokes_access_on_storage
     publish(&commit);
     assert_eq!(visible(&worker), published);
 
+    // A private team's anonymous 404 must not block a company group revocation.
+    fake.call("group", json!({"identity":"g1","members":["U002"]}));
+    fake.call(
+        "fail",
+        json!({"path":"/mypermissions","status":404,"times":6}),
+    );
+    let rights = &["--kind", "permissions", "--kind", "members"];
+    synced(&worker, rights);
+    publish(&commit);
+    let team = [102, 103, 104, 202].map(root);
+    assert_eq!(visible(&worker), team);
+
     // Remove U001 from P4 and issue 202. A failed check must publish neither change.
     fake.call(
         "set_access",
         json!({"account":"U001","projects":[2,3],"issues":[102,103]}),
     );
-    fake.call("fail", json!({"path":"/permissions/check","status":503}));
+    fake.call("fail", json!({"path":"/permissions/check","status":403}));
     assert!(!sync(&worker, permissions).status.success());
     publish(&commit);
-    assert_eq!(visible(&worker), published);
-    assert_eq!(visible(&other), [102, 103].map(root));
+    assert_eq!(visible(&worker), team);
+    assert_eq!(visible(&other), [101, 102, 103].map(root));
 
-    synced(&worker, &["--kind", "permissions", "--kind", "members"]);
+    fake.call("group", json!({"identity":"g1","members":[]}));
+    fake.call(
+        "fail",
+        json!({"path":"/permissions/check","status":429,"headers":{"Retry-After":"1"}}),
+    );
+    synced(&worker, rights);
     publish(&commit);
-    assert_eq!(visible(&worker), [101, 102, 103].map(root));
+    assert_eq!(visible(&worker), [102, 103].map(root));
     assert_eq!(visible(&other), [102, 103].map(root));
 
     for project in 1..=4 {

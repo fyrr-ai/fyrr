@@ -545,8 +545,47 @@ def test_jira_team_revocation_with_the_other_snapshot_unchanged(jira, jira_index
         )
 
 
+def test_jira_ambiguous_anonymous_answer_stops_the_read(jira, jira_index):
+    jira_index.mode = "sync"
+    jira.project(1, simplified=True)
+    jira.issue(101)
+    answer = jira.answer
+
+    def ambiguous(path, params, body):
+        if path == "/mypermissions":
+            return (
+                b'{"permissions":{"BROWSE_PROJECTS":'
+                b'{"havePermission":true,"havePermission":false}}}'
+            )
+        return answer(path, params, body)
+
+    jira.answer = ambiguous
+    with pytest.raises(ValueError, match="jira_response_invalid"):
+        next(jira_index.run())
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_jira_anonymous_denial_still_requires_both_team_grants(jira, jira_index, status):
+    jira_index.mode = "sync"
+    jira.project(1, simplified=True)
+    jira.issue(101)
+    jira.issue(102)
+    jira.access["U001"] = ({1}, {101})
+    jira.fail("/mypermissions", status, times=4)
+    content = jira_index.sync()
+    assert set(content) == jira_index.listing()
+    records, _ = readers(jira_index)
+    groups = tokens(jira_index)
+    assert [r for r, d in records.items() if allowed(d, groups, jira.cloud, "U001")] == [
+        f"jira:{jira.cloud}:issue:101"
+    ]
+    assert sum(path == "/mypermissions" for _, path, _ in jira.requests) == 4
+
+
 @pytest.mark.parametrize("kind", ["permissions", "members"])
-@pytest.mark.parametrize("fault", [403, 503, "network", "missing", "foreign", "boolean", "wrong"])
+@pytest.mark.parametrize(
+    "fault", [401, 403, 404, 503, "network", "missing", "foreign", "boolean", "wrong", "duplicate"]
+)
 def test_jira_team_failed_second_check_yields_nothing(jira, jira_index, kind, fault):
     import requests
 
@@ -566,6 +605,8 @@ def test_jira_team_failed_second_check_yields_nothing(jira, jira_index, kind, fa
         if route == path and body["accountId"] == "U002":
             if fault == "network":
                 raise requests.ConnectionError
+            if fault == "duplicate":
+                return b'{"projectPermissions":[],' + json.dumps(response).encode()[1:]
             row = response["projectPermissions"][0]
             if fault == "missing":
                 del row["issues"]
@@ -576,12 +617,15 @@ def test_jira_team_failed_second_check_yields_nothing(jira, jira_index, kind, fa
         return response
 
     if isinstance(fault, int):
-        jira.after(lambda m, p, *_: p == path, lambda: jira.fail(path, fault))
+        jira.after(lambda m, p, *_: p == path, lambda: jira.fail(path, fault, times=6))
     else:
         jira.answer = broken
     with pytest.raises((ApiError, ValueError)):
         next(jira_index.run(kind))
-    assert sum(p == path for _, p, _ in jira.requests) == 2
+    checks = [b for _, p, b in jira.requests if p == path]
+    attempts = 6 if fault in (503, "network") else 1
+    assert [b["accountId"] for b in checks] == ["U001"] + ["U002"] * attempts
+    assert checks[1:] == [checks[1]] * attempts
 
 
 def test_jira_team_bulk_checks_across_project_and_issue_boundaries(jira, jira_index):

@@ -296,12 +296,25 @@ the issue** for `BROWSE_PROJECTS`. This includes issues restricted to a role.
 A restricted comment also requires membership in its group or project role.
 An unresolved restriction gives nobody access to that comment.
 
-Both `permissions` and `members` check every issue, even without edits.
-A failed or malformed check stops the run and preserves the published rights.
-Either successful run removes access on commit. Run both together. When
-someone's set of readable issues changes, their other issues in that project
-can stay hidden until both runs agree. A person added to the directory can
-read restricted comments once content has refreshed the issue too.
+An anonymous Browse check that returns 401, 403 or 404 grants nobody access.
+The connector continues with the checks for signed-in accounts. On those
+bulk checks the same errors stop the run. The connector retries temporary
+network failures, rate limits and server errors within its usual limits.
+A malformed answer or a check that still fails stops the read before it
+publishes any changes. The last published rights remain in force.
+
+Run `permissions` and `members` together. Both check every issue, even
+without edits. Either successful run can revoke access on commit. If an
+issue is created, archived, moved or changes who can read it between the
+two reads, an affected reader can temporarily lose access to **all issues
+in that project**. This can recur in a busy project until the reads agree.
+A new reader also needs a content refresh to see restricted comments.
+
+Each readable team project adds one reader token per person. Each distinct
+group or role that lets that person read a restricted comment adds a token
+**per issue**. The same role on 300 issues adds 300 tokens. If the person's
+total exceeds [`max_tokens_per_user`](../identity.md) (5,000 by default),
+their requests fail with `authorization_unavailable` across the namespace.
 
 For **150 active people, 50 team-managed projects and 5,000 issues**, each
 `permissions` or `members` run adds the following requests on a stable site.
@@ -315,7 +328,7 @@ For **150 active people, 50 team-managed projects and 5,000 issues**, each
 
 Each POST takes up to 1,000 projects and 1,000 issues. The first batch
 includes all 50 projects. Both runs together add 1,800 requests, including
-1,500 POSTs. This excludes the usual reads of issues, comments, projects,
+1,500 POSTs. This excludes retries and the usual reads of issues, comments, projects,
 people, groups and roles. Content and reconciliation check anonymous Browse
 but make no per-person checks.
 
