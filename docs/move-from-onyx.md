@@ -212,7 +212,7 @@ pick up changes and deletions.
 | Outlook | [`outlook`](connectors/outlook.md) | Profiles or mailbox owners | One folder in one mailbox or across an Entra group's mailboxes. |
 | Productboard | `jsonl` | Fixed only | Export features, components, products and objectives. |
 | S3 | [`s3`](connectors/s3.md) | Profiles | Choose one bucket prefix. Bucket policies are not copied. |
-| Salesforce | [`salesforce`](connectors/salesforce.md) | Profiles | List records and fields of one object. No SOQL queries. |
+| Salesforce | [`salesforce`](connectors/salesforce.md) | Profiles | Choose fields and an optional SOQL filter per object (needs v0.3.0), or list IDs of one object. |
 | SharePoint | [`sharepoint`](connectors/sharepoint.md) | Profiles | One SharePoint Online site with optional library files. Lists stay out. |
 | Slab | `jsonl` | Fixed only | Export posts. |
 | Slack | [`slack`](connectors/slack.md) | Imported | Replace the [Onyx bot token](https://docs.onyx.app/admins/connectors/official/slack/slack_indexed) with an internal Slack app's user token (`xoxp-`). Shared channels need `fixed`. |

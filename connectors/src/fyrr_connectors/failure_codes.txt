@@ -506,6 +506,7 @@ s3_partial_response
 s3_xml_invalid
 s3_xml_limit
 salesforce_collection_invalid
+salesforce_daily_rate_limited
 salesforce_field_invalid
 salesforce_identity_invalid
 salesforce_profile_invalid

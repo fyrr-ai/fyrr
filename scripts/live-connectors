@@ -246,8 +246,8 @@ def exercise(
         cli("writer", "sync", "live", *rights)
     cli("writer", "commit")
 
-    def hits():
-        return json.loads(cli("reader", "search", "--output", "content", query))["hits"]
+    def hits(term=query):
+        return json.loads(cli("reader", "search", "--output", "content", term))["hits"]
 
     def visible():
         found = hits()
@@ -307,7 +307,14 @@ def exercise(
             raise AssertionError("expected document missing")
 
     def revoked():
-        if hits():
+        if name == "salesforce":
+            # Dense search can still return the other object for the private query.
+            user = "salesforce:User:" + reader.rsplit(":", 1)[1]
+            if any(hit["root_id"] != user for hit in hits()):
+                raise AssertionError("Revoked Salesforce record visible")
+            if not any(hit["root_id"] == user for hit in hits("IsActive")):
+                raise AssertionError("Missing second Salesforce object after revocation")
+        elif hits():
             raise AssertionError("revoked document visible")
 
     def sync_rights(expect):
