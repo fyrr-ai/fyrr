@@ -54,9 +54,13 @@ impl Note {
             json!({"name":"remove_note","arguments":{"slot":self.slot}})
         };
         let failed = "check the writer URL and key, then verify the slot before retrying";
-        let mut reply = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(620))
+            .timeout(std::time::Duration::from_secs(620));
+        if url.scheme() == "http" {
+            builder = builder.no_proxy();
+        }
+        let mut reply = builder
             .build()
             .map_err(|_| failed)?
             .post(url)
