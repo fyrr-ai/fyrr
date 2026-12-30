@@ -78,7 +78,9 @@ def test_sdk_batches_keep_files_and_conftests_together_and_report_every_result(t
         "def test_new(i):\n    seen.append(i)\n    assert len(seen) == i + 1\n"
     )
     (tests / "test_fail.py").write_text("def test_fail(): assert False\n")
-    (tests / "test_skip.py").write_text("import pytest\ndef test_skip(): pytest.skip()\n")
+    (tests / "test_skip.py").write_text(
+        "import pytest\n@pytest.mark.skip(reason='exercise CI reporting')\ndef test_skip(): pass\n"
+    )
     for package in ("one", "two"):
         path = tests / package
         path.mkdir()
