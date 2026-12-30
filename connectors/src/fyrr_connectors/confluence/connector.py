@@ -13,18 +13,20 @@ from urllib.parse import parse_qs, unquote
 from .. import _http
 from .._files import require_documents
 from .._filters import attributes, name
-from .._snapshot import MAX_ENTRIES, Document, File, Grant, SyncedSnapshot
+from .._snapshot import MAX_ENTRIES, MAX_KNOWN, Document, File, Grant, SyncedSnapshot
 from .._snapshot_http import _Client, client
 from ..arrow import Location, Section, Upsert
+from ..connector import ListingBatch
 from ..jira import adf
 from ..jira.members import account_id, actor_id, user_id
 from .attachments import attachment
-from .config import Scope, Settings
+from .config import SPACE_KEY, Scope, Settings
 
+_SPACES = "/wiki/api/v2/spaces"
 _PARAMS = {"status": "current", "body-format": "atlas_doc_format", "limit": "25"}
 
 
-def _cursor(links, headers, path) -> str | None:
+def _cursor(links, headers, path, expected) -> str | None:
     # Only the cursor crosses the response boundary. Rebuild the scoped request locally.
     targets = [links["next"]] if "next" in links else []
     if "Link" in headers:
@@ -66,7 +68,7 @@ def _cursor(links, headers, path) -> str | None:
         if (
             len(values) != 1
             or not re.fullmatch(r"[!-~]{1,4096}", values[0])
-            or any(query.get(k, [v]) != [v] for k, v in _PARAMS.items())
+            or any(query.get(k, [v]) != [v] for k, v in expected.items())
             or (cursor is not None and cursor != values[0])
         ):
             raise ValueError("confluence_link_invalid")
@@ -75,7 +77,8 @@ def _cursor(links, headers, path) -> str | None:
 
 
 def _results(api, settings, path, *, children=False):
-    params = _PARAMS.copy()
+    expected = {"limit": "250"} if path == _SPACES else _PARAMS
+    params = expected.copy()
     if path.endswith("/attachments"):
         del params["body-format"]
     if children:
@@ -89,17 +92,61 @@ def _results(api, settings, path, *, children=False):
         links = data.get("_links") if isinstance(data, dict) else None
         if not isinstance(links, dict) or links.get("base") != settings.site_url + "/wiki":
             raise ValueError("confluence_site_mismatch")
-        cursor = _cursor(links, headers, path)
+        cursor = _cursor(links, headers, path, expected)
         if cursor in seen:
             raise ValueError("confluence_cursor_repeated")
         rows = _http.entries(data.get("results"), ValueError("confluence_pages_invalid"))
-        if "error" in data or data.get("errors", []) != [] or len(rows) > int(_PARAMS["limit"]):
+        if "error" in data or data.get("errors", []) != [] or len(rows) > int(expected["limit"]):
             raise ValueError("confluence_pages_invalid")
+        if path == _SPACES and (
+            "Content-Range" in headers
+            or data.get("partial", False) is not False
+            or data.get("truncated", False) is not False
+            or (not rows and (seen or cursor))
+        ):
+            raise ValueError("invalid_page")
         yield from rows
         if cursor is None:
             break
         seen.add(cursor)
         params["cursor"] = cursor
+
+
+def _spaces(api, settings: Settings, scope: Scope) -> list[int]:
+    if scope.spaces:
+        return scope.spaces
+    wanted, excluded = set(scope.space_keys or ()), set(scope.exclude or ())
+    keys: set[str] = set()
+    ids: set[str] = set()
+    selected = []
+    for row in _results(api, settings, _SPACES):
+        key, identity = row.get("key"), row.get("id")
+        kind, status = row.get("type"), row.get("status")
+        if (
+            not isinstance(key, str)
+            or not SPACE_KEY.fullmatch(key)
+            or key in keys
+            or not isinstance(identity, str)
+            or not re.fullmatch(r"[1-9][0-9]{0,18}", identity)
+            or int(identity) >= 2**63
+            or identity in ids
+            or not isinstance(kind, str)
+            or not kind
+            or status not in ("current", "archived")
+        ):
+            raise ValueError("invalid_page")
+        if len(keys) >= MAX_ENTRIES:
+            raise ValueError("document_limit")
+        keys.add(key)
+        ids.add(identity)
+        if status != "current" or key in excluded:
+            continue
+        team = kind in ("global", "collaboration", "knowledge_base")
+        if (team and ("*" in wanted or key in wanted)) or (kind == "personal" and key in wanted):
+            selected.append(int(identity))
+    if not selected or (wanted - {"*"}) - keys or excluded - keys:
+        raise ValueError("invalid_page")
+    return selected
 
 
 def _text(row) -> str:
@@ -203,10 +250,18 @@ def _comments(api, settings, page_id, uri):
 @dataclass(frozen=True)
 class _Page(Document):
     space_name: str | None
+    space_id: str | None
     api: _Client | None
     settings: Settings
 
     def upsert(self, readers: tuple[str, ...], limit: int) -> Upsert:
+        change = self._with_comments(readers, limit)
+        if self.space_id is None:
+            return change
+        # Page IDs survive moves. Keep the indexed space on the durable revision.
+        return replace(change, source_revision=f"{change.source_revision}-{self.space_id}")
+
+    def _with_comments(self, readers: tuple[str, ...], limit: int) -> Upsert:
         # Content and both access passes need the same discussion. Root listings do not.
         change = super().upsert(readers, limit)
         if self.api is None or change.sections[0].text == "\0":
@@ -230,7 +285,7 @@ class _Page(Document):
         return replace(change, sections=sections, source_revision=revision.hexdigest())
 
 
-def _document(page, settings, space, api, space_name, sync) -> _Page:
+def _document(page, settings, space, api, space_name, sync, discovered) -> _Page:
     if page.get("spaceId") != str(space) or page.get("status") != "current":
         raise ValueError("confluence_page_out_of_scope")
     try:
@@ -260,6 +315,7 @@ def _document(page, settings, space, api, space_name, sync) -> _Page:
         api=api,
         settings=settings,
         space_name=space_name,
+        space_id=str(space) if discovered else None,
         project=str(space),
         author=name(page, "authorId"),
         author_account=actor_id(settings.cloud_id, page.get("authorId")) if sync else None,
@@ -286,9 +342,51 @@ class Confluence(SyncedSnapshot[Settings, Scope]):
     _reconcile_revisions = True
 
     def _confirm_roots(self, known, missing):
+        self._known = known
         # A deletion only needs a second read of the missing roots.
         candidates = {root: "" if self.context.full else known[root] for root in missing}
         return self._walk(lambda: candidates, indexed_only=True)
+
+    def _unread_reason(self, root: str) -> str | None:
+        if root not in self._known:
+            return None
+        _, sep, space = self._known[root].rpartition("-")
+        if sep:
+            return self._unread_parts.get(space)
+        # Numeric scopes have no space stamp. Keep those roots until a clean scan.
+        return next(
+            (v for v in self._unread_parts.values() if v != "transient_failure"),
+            "transient_failure",
+        )
+
+    def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
+        if self.context.scope.spaces:
+            yield from super().listing(cursor)
+            return
+        self._listing_blanks = set()
+        self._known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
+        indexed = not self.context.full and self.context.next_revisions is not None
+        walked = self._known.copy() if indexed else {}
+        roots = self._walk(lambda: walked, indexed_only=indexed) | self._walk(
+            lambda: walked, indexed_only=indexed
+        )
+        if self._unread_parts:
+            roots.update(root for root in self._known if self._unread_reason(root))
+        self._listing_blanks.difference_update(roots)
+        complete = not self._unread_parts or self.context.next_revisions is not None
+        yield from self.listing_batches(cursor, sorted(roots), lambda: complete)
+
+    def _pages(self, api, settings, space):
+        try:
+            yield from _results(api, settings, f"/wiki/api/v2/spaces/{space}/pages")
+        except ValueError as error:
+            status = getattr(error, "status", None)
+            if self.context.scope.spaces or status not in (403, 404, 500):
+                raise
+            if status == 500:
+                self._unread_parts.setdefault(str(space), "transient_failure")
+            else:
+                self._unread_parts[str(space)] = "forbidden" if status == 403 else "not_found"
 
     def documents(self) -> Iterator[Document | File]:
         self._parents: dict[str, str] = {}
@@ -298,9 +396,8 @@ class Confluence(SyncedSnapshot[Settings, Scope]):
         settings = self.context.settings
         with self._client() as api:
             names = {s.id: s.name for s in self.context.scope.space_names}
-            for space in self.context.scope.spaces:
-                path = f"/wiki/api/v2/spaces/{space}/pages"
-                for page in _results(api, settings, path):
+            for space in _spaces(api, settings, self.context.scope):
+                for page in self._pages(api, settings, space):
                     parent = _document(
                         page,
                         settings,
@@ -308,6 +405,7 @@ class Confluence(SyncedSnapshot[Settings, Scope]):
                         api if self.context.scope.comments else None,
                         names.get(space),
                         self.context.permissions == "sync",
+                        self.context.scope.space_keys is not None,
                     )
                     yield parent
                     if not self.context.scope.include_attachments:
@@ -337,6 +435,9 @@ class Confluence(SyncedSnapshot[Settings, Scope]):
         settings = self.context.settings
         accounts = sorted(self.context.scope.account_ids)
         if not accounts:
+            if self.context.scope.space_keys:
+                with self._client() as api:
+                    _spaces(api, settings, self.context.scope)
             return {}
         # Do not spend permission checks on versions the writer cannot serve.
         eligible = {
