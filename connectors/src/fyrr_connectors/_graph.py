@@ -149,18 +149,21 @@ def pages(
             and following.path == "/v1.0/sites/oneDrive.getAllSites"
         ):
             collection = following.path
-        if delta and not following.query:
+        parent, _, function = following.path.rpartition("/")
+        if delta and function.startswith("delta("):
             drive = path.removesuffix("/root/delta")
-            if not re.fullmatch(
-                re.escape(drive) + r"(?:/root)?/delta\(token='?[A-Za-z0-9_~.=%+-]+'?\)",
-                following.path,
+            base = drive + "/root" if parent.endswith("/root") else drive
+            token = re.fullmatch(r"delta\(token=('?)([A-Za-z0-9_~.=%+-]+)\1\)", function)
+            if (
+                not token
+                or ".." in unquote(token[2]).replace("\\", "/").split("/")
+                or _segments(parent) != _segments(base)
             ):
                 raise ValueError("graph_next_link_invalid")
-            target = following.path
-        else:
-            if not following.query or _segments(following.path) != _segments(collection):
-                raise ValueError("graph_next_link_invalid")
-            target = collection + "?" + following.query
+            collection = base + "/" + function
+        elif not following.query or _segments(following.path) != _segments(collection):
+            raise ValueError("graph_next_link_invalid")
+        target = collection + ("?" + following.query if following.query else "")
         if target in seen:
             raise ValueError("graph_next_link_invalid")
         seen.add(target)

@@ -106,6 +106,16 @@ def _site_path(info: dict, site: str) -> str:
     return _path(info["webUrl"], site).rstrip("/") or "/"
 
 
+def _group_root(api, key: str) -> str | None:
+    try:
+        root = api.get(f"/v1.0/groups/{key}/sites/root", params={"$select": "id"})
+    except ValueError as error:
+        if getattr(error, "status", 0) == 404:
+            return None  # The group has no SharePoint site.
+        raise
+    return _site_id(root)
+
+
 def _personal(path: str) -> bool:
     return path == "/personal" or path.startswith("/personal/")
 
@@ -180,7 +190,9 @@ class SharePoint(GraphFiles[Scope]):
         super().__init__(context)
         if context.scope.sites and context.permissions != "fixed":
             raise ConfigError("scope.sites", 'requires permissions = "fixed"')
-        self._resolved: set[str] | None = None
+        self._uncertain: set[str] = set()
+        self._named_sites: dict[str, str | None] = {}
+        self._failed_paths: set[str] = set()
 
     def _unread_counts(self) -> dict[str, int]:
         counts = super()._unread_counts()
@@ -190,7 +202,21 @@ class SharePoint(GraphFiles[Scope]):
 
     def _unread_reason(self, root: str) -> str | None:
         site = root.removeprefix("sharepoint:").partition(":")[0]
-        if self._resolved is not None and site not in self._resolved:
+        if self._failed_paths and site not in self._named_sites and valid_site(site):
+            # Indexed roots carry an ID, not a path. Check each missing site once
+            # without requiring tenant-wide discovery for a named scope.
+            self._named_sites[site] = None
+            with self._part(site), self._client() as api:
+                info = api.get(
+                    f"/v1.0/sites/{site}", params={"$select": "id,webUrl,isPersonalSite"}
+                )
+                if _site_id(info) != site:
+                    raise ValueError("sharepoint_site_invalid")
+                if info.get("isPersonalSite") is False:
+                    self._named_sites[site] = (
+                        site.partition(",")[0] + _site_path(info, site).lower()
+                    )
+        if site in self._uncertain or self._named_sites.get(site) in self._failed_paths:
             return "transient_failure"
         return self._unread_parts.get(site) or self._unread_parts.get(root.rsplit(":", 1)[0])
 
@@ -212,13 +238,19 @@ class SharePoint(GraphFiles[Scope]):
             status = getattr(error, "status", 0)
             if status == 403 and not getattr(error, "transient", False):
                 self._unread_parts[key] = "forbidden"
+            elif status == 404:
+                self._unread_parts[key] = "not_found"
+            elif status == 423:
+                self._unread_parts[key] = "unreadable"
             elif 500 <= status < 600:
                 self._unread_parts[key] = "transient_failure"
             else:
                 raise
 
-    def _public(self, api) -> set[str]:
+    def _public(self, api, candidates: set[str]) -> set[str]:
         public = set()
+        other = []
+        failed = False
         groups = pages(
             api,
             "/v1.0/groups",
@@ -237,10 +269,25 @@ class SharePoint(GraphFiles[Scope]):
             seen.add(key.lower())
             visibility = group.get("visibility")
             if not isinstance(visibility, str) or visibility.lower() != "public":
+                other.append(key)
                 continue
             with self._part("group:" + key):
-                root = api.get(f"/v1.0/groups/{key}/sites/root", params={"$select": "id"})
-                public.add(_site_id(root))
+                if site := _group_root(api, key):
+                    public.add(site)
+                continue
+            failed = True
+
+        # A failed public lookup could own any otherwise eligible site, except
+        # one whose non-public owner we can establish on this walk.
+        if failed:
+            unknown = candidates - public
+            for key in other:
+                if not unknown:
+                    break
+                with self._part("group:" + key):
+                    if site := _group_root(api, key):
+                        unknown.discard(site)
+            self._uncertain.update(unknown)
         return public
 
     def _named(self, api, paths: set[str]) -> Iterator[dict]:
@@ -260,7 +307,10 @@ class SharePoint(GraphFiles[Scope]):
                 site = _site_id(info)
                 if site.partition(",")[0] != host or _site_path(info, site).lower() != path:
                     raise ValueError("sharepoint_site_invalid")
+                self._named_sites[site] = host + path
                 yield info
+                continue
+            self._failed_paths.add(host + path)
 
     def _sites(self, api) -> dict[str, str]:
         scope = self.context.scope
@@ -304,19 +354,10 @@ class SharePoint(GraphFiles[Scope]):
         if discover:
             if patterns - matched:
                 raise ValueError("sharepoint_site_invalid")
-            public = self._public(api)
-            for site, path in list(selected.items()):
-                if site not in public and path.lower() not in exact:
-                    del selected[site]
-                    # Report skipped sites without holding their old documents.
-                    self._unread_parts["skipped:" + site] = "unreadable"
-        # A failed path or group lookup does not reveal the site ID. Only
-        # resolved sites can prove deletions on this pass.
-        if any(k.startswith(("path:", "group:")) for k in self._unread_parts):
-            if self._resolved is None:
-                self._resolved = set(selected)
-            else:
-                self._resolved.intersection_update(selected)
+            eligible = {site for site, path in selected.items() if path.lower() not in exact}
+            for site in eligible - self._public(api, eligible):
+                del selected[site]
+                self._unread_parts["skipped:" + site] = "unreadable"
         return selected
 
     def documents(self) -> Iterator[Document | File]:

@@ -123,16 +123,24 @@ sites and verify page and library reads as described under
 [automatic renewal](#automatic-renewal-needs-v030).
 
 A site that becomes private leaves the index after two complete lists
-in the same run unless its path is named. A site or library listing that
-returns `403` or a persistent server error keeps its indexed documents while
-other sites and libraries continue. An empty library also keeps its old
-documents, even when other libraries still contain files.
+in the same run unless its path is named. A group root that returns `404`
+means the group has no site. If another public group lookup fails, the
+connector checks non-public group roots to identify private sites. It keeps
+documents for matching sites whose group is still uncertain. Excluded,
+personal and unlisted sites still leave the index. If an exact path lookup
+fails, the connector checks missing indexed sites by ID.
+
+A site or library listing that returns `403`, `404`, `423` or a persistent
+server error keeps its indexed documents while other sites and libraries
+continue. An empty library also keeps its old documents, even when other
+libraries still contain files.
 
 Use `fyrr writer sync SOURCE --dry-run` before publishing and
 `fyrr writer status --sources` afterwards. SharePoint has no `writer check`
 command. Under `unread_parts`, `unreadable` counts matching sites skipped for
-lack of a public group. `forbidden` counts access denials
-and `transient_failure` counts server failures. Counts omit names.
+lack of a public group and locked resources. `forbidden` counts access denials,
+`not_found` counts missing resources and `transient_failure` counts server
+failures. Counts omit names.
 
 **Test coverage.** Multi-site reads have been tested with simulated Graph HTTP
 responses only. No live Microsoft 365 tenant has been used.

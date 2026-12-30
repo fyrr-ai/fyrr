@@ -69,6 +69,39 @@ def test_graph_continuations_keep_the_token_on_the_selected_collection(monkeypat
             assert calls == [("/redirect", "Bearer test-token")]
 
 
+@pytest.mark.parametrize("drive", ["/drives/b!docs", "/drives('b!docs')"])
+def test_delta_function_keeps_drive_and_query(drive):
+    path = "/v1.0/drives/b!docs/root/delta"
+    token = "(token='abc%2Bdef')"
+    query = "?$select=id,name"
+    calls = []
+
+    class Handler(JsonHandler):
+        def do_GET(self):
+            calls.append(self.path)
+            self.send_json(200, {"value": [{"id": "42"}], "@odata.deltaLink": "end"})
+
+    with Serving(Handler) as server, graph_client(server.endpoint, {}) as client:
+        target = "/v1.0" + drive + "/root/delta" + token
+        for invalid in (
+            "http://other.invalid" + target,
+            server.endpoint.replace("http:", "https:") + target,
+            server.endpoint + target.replace("b!docs", "other"),
+            server.endpoint + target.replace("/root", "/../root"),
+            server.endpoint + target.replace("/root", "/%2e%2e/root"),
+            server.endpoint + target.replace("abc%2Bdef", "%2F..%2Fother"),
+        ):
+            first = {"value": [], "@odata.nextLink": invalid + query}
+            with pytest.raises(ValueError, match="graph_next_link_invalid"):
+                list(pages(client, path, first=first))
+        assert not calls
+        for suffix in (query, ""):
+            calls.clear()
+            first = {"value": [], "@odata.nextLink": server.endpoint + target + suffix}
+            assert list(pages(client, path, first=first)) == [{"id": "42"}]
+            assert calls == [path + token + suffix]
+
+
 @pytest.mark.parametrize(
     ("following", "read"),
     [

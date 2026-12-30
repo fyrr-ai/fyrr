@@ -766,13 +766,7 @@ def test_named_site_and_documents(graph):
     assert ":page:" in page["root_id"] and (ITEM + "/content", {}) not in graph.calls
 
 
-def test_discover_and_confirm_private_site(graph, monkeypatch):
-    monkeypatch.setattr("time.sleep", lambda _: None)
-    source, sync, known = multi(graph)
-    files = graph.responses
-    page, file = sync()
-    assert page["root_id"] == f"sharepoint:{SITE}:page:{ID}"
-    assert file["root_id"] == f"sharepoint:{SITE}:file:b!docs:01ABC"
+def add_site(files):
     other = SITE[:-1] + "9"
     group = USERS["alice"]
     files[GROUPS]["value"].append({"id": group, "visibility": "public"})
@@ -784,6 +778,100 @@ def test_discover_and_confirm_private_site(graph, monkeypatch):
         files[DETAIL], webUrl=URL + "2/page", parentReference={"siteId": other}
     )
     files[DRIVES.replace(SITE, other)] = {"value": []}
+    return other
+
+
+@pytest.mark.parametrize("status", [403, 500])
+@pytest.mark.parametrize("change", ["exclude", "private", "unlisted", "personal"])
+def test_unrelated_group_failure_does_not_prevent_removal(graph, monkeypatch, status, change):
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    exclude = []
+    source, sync, known = multi(graph, exclude=exclude)
+    files = graph.responses
+    broken = add_site(files)
+    sync()
+    kept = f"sharepoint:{broken}:page:{ID}"
+    removed = known.keys() - {kept}
+    assert len(removed) == 2 and kept in known
+    graph.views["synthetic"] = {f"{GROUPS}/{USERS['alice']}/sites/root": status}
+    if change == "exclude":
+        exclude.append("/sites/docs")
+    elif change == "private":
+        files[GROUPS]["value"][0]["visibility"] = "Private"
+    elif change == "unlisted":
+        files[MORE]["value"].pop(0)
+        files[GROUPS]["value"].pop(0)
+    else:
+        files[MORE]["value"][0]["isPersonalSite"] = True
+    assert set(next(source().listing(None)).root_ids) == {kept}
+    assert {row["root_id"] for row in sync() if row["op"] == "delete"} == removed
+    assert [p for p, _ in graph.calls].count(SITES) == 2
+    assert set(known) == {kept}
+
+
+def test_failed_named_path_does_not_keep_excluded_site(graph):
+    exclude = []
+    source, sync, known = multi(graph, sites=["/sites/docs", "/sites/docs2"], exclude=exclude)
+    files = graph.responses
+    broken = add_site(files)
+    files["/v1.0/sites/root"] = {"webUrl": "https://contoso.sharepoint.com"}
+    path = "/v1.0/sites/contoso.sharepoint.com:/sites/docs"
+    files[path], files[path + "2"] = files[MORE]["value"]
+    files[SITE_PATH] = files[path]
+    files[SITE_PATH.replace(SITE, broken)] = files[path + "2"]
+    sync()
+    exclude.append("/sites/docs")
+    graph.views["synthetic"] = {path + "2": 403}
+    assert set(next(source().listing(None)).root_ids) == {f"sharepoint:{broken}:page:{ID}"}
+    assert len(sync()) == 2
+    assert set(known) == {f"sharepoint:{broken}:page:{ID}"}
+    assert set(next(source().listing(None)).root_ids) == known.keys()
+    assert not any(p in (SITES, GROUPS, path) for p, _ in graph.calls)
+    # A single successful walk of a now empty site cannot confirm deletion.
+    files[LIST.replace(SITE, broken)] = {"value": []}
+    graph.views["synthetic"] = {path + "2": [files[path + "2"], 403]}
+    assert not sync()
+
+
+def test_group_without_root_does_not_block_removal(graph):
+    source, sync, known = multi(graph)
+    files = graph.responses
+    other = add_site(files)
+    sync()
+    graph.views["synthetic"] = {GROUP_SITE: 404}
+    files[GROUPS]["value"][1]["visibility"] = "Private"
+    assert len(sync()) == 3 and not known
+    check = source()
+    assert not next(check.listing(None)).root_ids
+    assert check._unread_counts() == {"unreadable": 2}
+    assert not any(p == LIST.replace(SITE, other) for p, _ in graph.calls)
+
+
+@pytest.mark.parametrize("status,reason", [(404, "not_found"), (423, "unreadable")])
+@pytest.mark.parametrize("part", [LIST, DRIVES, DELTA], ids=["pages", "drives", "delta"])
+def test_missing_or_locked_part(graph, status, reason, part):
+    source, sync, known = multi(graph)
+    files = graph.responses
+    healthy = add_site(files)
+    sync()
+    graph.views["synthetic"] = {part: status}
+    files[DETAIL.replace(SITE, healthy)]["title"] = "Updated"
+    [changed] = sync()
+    assert changed["root_id"] == f"sharepoint:{healthy}:page:{ID}"
+    check = source()
+    assert set(next(check.listing(None)).root_ids) == known.keys()
+    assert len(known) == 3 and check._unread_counts() == {reason: 1}
+
+
+def test_discover_and_confirm_private_site(graph, monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    source, sync, known = multi(graph)
+    files = graph.responses
+    page, file = sync()
+    assert page["root_id"] == f"sharepoint:{SITE}:page:{ID}"
+    assert file["root_id"] == f"sharepoint:{SITE}:file:b!docs:01ABC"
+    other = add_site(files)
+    other_list = LIST.replace(SITE, other)
     files[DRIVES]["value"].append(dict(DRIVE, id="second"))
     second = DELTA.replace("b!docs", "second")
     other_item = ITEM.replace("b!docs", "second")
