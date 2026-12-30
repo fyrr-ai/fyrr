@@ -128,7 +128,7 @@ supports `fixed`.
 
 | Connector | `type` | Reads | Rights with `sync` | Tested |
 | --- | --- | --- | --- | --- |
-| [BookStack](bookstack.md) | `bookstack` | Published pages in the books you select | Profiles | Daily |
+| [BookStack](bookstack.md) | `bookstack` | Published pages in selected books or all visible books | Profiles | Daily |
 | [Coda](coda.md) | `coda` | Visible pages of one document | Profiles | Daily |
 | [Confluence Cloud](confluence.md) | `confluence` | Pages in the spaces you select | Accounts you list | Daily |
 | [Confluence Data Center](confluence-dc.md) | `confluence-dc` | Pages in one global space or several (needs v0.3.0) | Profiles | Daily |

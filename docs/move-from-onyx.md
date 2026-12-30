@@ -169,7 +169,7 @@ pick up changes and deletions.
 | Axero | `jsonl` | Fixed only | Export articles, blogs, wiki pages and forum threads. |
 | Azure Data Lake Storage | [`azure-blob`](connectors/azure-blob.md) | Profiles | Use the [Blob endpoint](https://learn.microsoft.com/en-us/azure/storage/blobs/data-lake-storage-multi-protocol-access) and one container prefix. |
 | Bitbucket | [`bitbucket`](connectors/bitbucket.md) | Profiles | Bitbucket Cloud pull requests and comments in one repository. |
-| BookStack | [`bookstack`](connectors/bookstack.md) | Profiles | Select books. Only published pages come along. |
+| BookStack | [`bookstack`](connectors/bookstack.md) | Profiles | Select books or follow all visible books. Only published pages come along. |
 | Box | [`box`](connectors/box.md) | Profiles | Choose a folder or tree. Turn on PDF and Office files separately. |
 | Braintrust | `jsonl` | Fixed only | Export prompts, datasets and experiment summaries. Onyx includes experiment rows for the last 30 days by default. The script refuses tables that Onyx marks as truncated at 10,000 rows. |
 | Canvas | `jsonl` | Fixed only | Keep course content in Onyx if it syncs Canvas permissions. |

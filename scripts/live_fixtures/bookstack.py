@@ -1,4 +1,4 @@
-"""One BookStack page with an explicit view grant for a reader role."""
+"""Two books, only one with a page the reader can open."""
 
 import base64
 import json
@@ -130,6 +130,9 @@ def fixture(work: Path, marker: str):
         html = f"<p>{escape(marker)}</p>"
         page = api("POST", "pages", book_id=book, name="Test", html=html)["id"]
 
+        private = api("POST", "books", name="Private")["id"]
+        api("POST", "pages", book_id=private, name="Restricted", html=html)
+
         def grant(view):
             rights = {
                 "role_id": role,
@@ -147,5 +150,5 @@ def fixture(work: Path, marker: str):
             grant(True)
 
         restore()
-        scope = {"book_ids": [book]}
+        scope = {"books": ["*"]}
         yield settings, scope, env, "usr:profile:live:alice", revoke, restore

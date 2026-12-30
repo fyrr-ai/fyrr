@@ -36,10 +36,12 @@ bitbucket_repository_mismatch
 bitbucket_text_invalid
 bitbucket_timestamp_invalid
 bitbucket_visibility_invalid
+bookstack_book_invalid
 bookstack_book_mismatch
 bookstack_page_invalid
 bookstack_page_mismatch
 bookstack_pagination_invalid
+bookstack_selection_invalid
 box_file_invalid
 box_item_invalid
 box_marker_invalid

@@ -263,6 +263,12 @@ def exercise(
                 and {hit["source_type"] for hit in found} == {f"{name}-issue", f"{name}-file"}
                 and all(query in (hit["content"] or "") for hit in found)
             )
+        elif name == "bookstack" and revoke:
+            ok = (
+                len(found) == 1
+                and found[0]["title"] == "Test"
+                and query in (found[0]["content"] or "")
+            )
         elif name == "youtrack" and revoke:
             ok = (
                 len(found) == 1

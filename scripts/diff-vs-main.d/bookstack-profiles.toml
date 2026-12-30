@@ -1,0 +1,50 @@
+# The numeric scope keeps the original filtered list, revisions and grants.
+[fixture]
+documents = 0
+publish = false
+env = { BOOKSTACK_ID = "test-id", BOOKSTACK_SECRET = "test-secret", ALICE_ID = "alice-id", ALICE_SECRET = "alice-secret" }
+
+[fixture.fake]
+script = "test_bookstack.py"
+source = """
+[[sources]]
+id = "docs"
+type = "bookstack"
+permissions = "sync"
+[sources.intervals]
+permissions = "5m"
+members = "5m"
+[sources.settings]
+api_endpoint = "{endpoint}"
+token_id = { env = "BOOKSTACK_ID" }
+token_secret = { env = "BOOKSTACK_SECRET" }
+[[sources.settings.profiles]]
+user_id = "alice"
+token_id = { env = "ALICE_ID" }
+token_secret = { env = "ALICE_SECRET" }
+[sources.scope]
+book_ids = [42, 51]
+"""
+
+[[step]]
+name = "read selected books"
+run = ["writer", "sync", "docs", "--kind", "content"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "publish the page"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "check the reader"
+run = ["writer", "sync", "docs", "--kind", "permissions"]
+want = 0
+
+[[step]]
+name = "publish the grant"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
