@@ -96,17 +96,18 @@ since_days = 90
 
 [Connect](access.md#connect-accounts-to-people) `usr:google-calendar:calendars:<Directory user ID>`
 to the owner. Each run reads the group twice and stops if the lists disagree.
-When someone leaves or their account is suspended or archived, the next
-permissions sync and commit withdraw access. If Google refuses a member's
-token, a calendar request fails or an event is invalid, fyrr keeps that
-calendar's documents and continues with the others. The next permissions
-sync and commit hide those documents from everyone. Access returns only
-when both reads of an event match its indexed revision and the writer
-commits the grant.
+When someone leaves or their account is suspended or archived, fyrr withdraws
+access after a successful permissions sync and commit.
+
+If Google refuses one member's token, a calendar request fails or an event
+is invalid, fyrr keeps that calendar's documents and continues with the others.
+A successful permissions sync and commit hide the unreadable calendar from
+everyone. Access returns only when both reads of an event match its indexed
+revision and the writer commits the grant.
 
 `since_days` sets a rolling window of 1–365 days back (default 90) with no
 future cutoff. Google filters by event end time, so ongoing events stay in
-scope. Once an event ages out, a permissions sync and commit hide it.
+scope. Once an event ages out, a successful permissions sync and commit hide it.
 A content sync or reconcile followed by a commit removes it.
 
 **Calculated for 100 people**, with one page per group and calendar, no
@@ -156,8 +157,7 @@ and their rights together.
 
 Allow up to 100,000 events across the source, counting the ones left out.
 A group may have up to 1,000 entries. Each run allows 10,000 API requests
-including retries, excluding OAuth. Shorten the window or split the group
-if a run exceeds a limit. Google Calendar also has a
+including retries, excluding OAuth. Google Calendar also has a
 [quota for each minute](README.md#what-every-connector-does).
 
 The complete document ID must fit in 512 bytes. For a 21-digit Directory
@@ -170,6 +170,24 @@ The writer holds one member's events in memory until all pages pass validation.
 A failed first read skips the second read for that member. Retries still count
 toward the sync timeout. If a run times out, split the group or shorten the
 window and rerun the sync.
+
+### When a team sync exceeds a limit (needs v0.3.0)
+
+`request_limit` and `document_limit` stop the whole source. **If the
+permissions sync fails, the last published rights stay in force**, even
+for someone who left the group.
+
+1. Reduce `since_days` or split the group into non-overlapping groups.
+   Keep one on the original source. Give each other group a new source ID,
+   keep `permissions = "sync"` and [link owners](access.md#connect-accounts-to-people)
+   using that ID. Restart any running `fyrr writer serve` after changing
+   the configuration.
+2. Retry permissions on the original source and commit. For the example above,
+   run `fyrr writer sync calendars --kind permissions && fyrr writer commit`.
+   Sync and commit each new source too.
+3. Check the time of the last permissions read in `fyrr writer status --sources`.
+   Once the reader has [seen the commit](../security.md#revocation), check that
+   a test account removed from the group can no longer find its events.
 
 ## Synchronized access
 
