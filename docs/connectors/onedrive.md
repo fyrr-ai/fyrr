@@ -137,7 +137,10 @@ The group gets no rights. Guests, disabled accounts and nested groups stay out.
 
 Two group lists must agree before any drive read. A failed group read leaves
 published documents and rights unchanged. For each member, fyrr requires one
-business drive with that member’s explicit owner ID. It reads the whole tree
+business drive with that member’s explicit owner ID. From the
+[drive list](https://learn.microsoft.com/en-us/graph/api/drive-list) it skips
+document libraries and drives Microsoft [marks as system-managed](https://learn.microsoft.com/en-us/graph/api/resources/drive).
+If two business drives remain, neither is used. It reads the whole tree
 with [root/delta](https://learn.microsoft.com/en-us/graph/api/driveitem-delta)
 from the start each time. Shortcuts stay out. Each indexed version must match
 two downloads and their metadata checks before the owner can read it.
@@ -146,6 +149,9 @@ The next permissions sync and commit withdraw access after departure or
 disablement. A missing, empty, refused or incompletely listed drive keeps its
 documents without readers. Other drives continue. Check
 [`unread_parts.unreadable`](../cli.md#sync-sources), restore access and sync again.
+A locked file, a failed download or bad metadata with a valid file ID hides
+only that file. Run content and permissions sync again and commit after the
+file is available. Failed downloads are retried without `--full`.
 Team document IDs are `onedrive:<owner-id>:<drive-id>:<item-id>`.
 
 **Counted first sync for 100 people** on a local simulation, one file per
@@ -153,8 +159,22 @@ drive, one page per list, one redirect per download and no retries. Content
 used 502 requests, permissions and members used 1,002 each and reconcile
 used 402. That is 2,908 requests including redirects, plus four token exchanges.
 Each kind has a 10,000-request budget. Allow for retries and a second content
-walk to confirm deletions. Split the group if a run would exceed the budget,
-1,000 group entries or 100,000 drive entries across a walk.
+walk to confirm deletions. Keep each group within 1,000 entries and each
+drive walk within 100,000 entries across the group.
+
+**Size the group by file count.** With those page and redirect counts,
+permissions and members each need 402 requests plus six per indexed file.
+At 100 people that fits at most 1,599 files in total. Slow responses and
+extra pages lower the limit. Each run checks smaller drives first, allows
+four minutes for the first pass and eight minutes in total, and skips retry
+waits during verification. This leaves time to publish withdrawals within
+the default ten-minute worker timeout.
+
+If a run reports `unread_parts.document_limit`, permissions and commit keep
+the documents and withdraw access to every file without both checks.
+Split the group into smaller groups. If one drive alone exceeds the limit,
+use [a single folder](#manual-setup) with [synchronized access](#synchronized-access)
+and manage membership separately.
 
 ## Read a tree (needs v0.3.0)
 

@@ -1,12 +1,13 @@
 """Files in a OneDrive folder or tree."""
 
 import re
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
+from time import monotonic
 from typing import Self
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
@@ -634,13 +635,15 @@ def _owned_drive(api, uid: str, documents: bool) -> Drive:
 
     invalid = ValueError("graph_response_invalid")
     path = f"/v1.0/users/{uid}/drives"
-    params = {"$select": "id,driveType,owner"}
+    params = {"$select": "id,driveType,owner,system"}
     found = None
     for drive in _counted_pages(api, path, params, invalid):
         if drive.keys() & {"error", "@removed"}:
             raise invalid
-        if drive.get("driveType") == "documentLibrary":
+        if isinstance(drive.get("system"), dict) or drive.get("driveType") == "documentLibrary":
             continue
+        if drive.get("system") is not None:
+            raise invalid
         match drive:
             case {
                 "driveType": "business",
@@ -655,6 +658,18 @@ def _owned_drive(api, uid: str, documents: bool) -> Drive:
     if not found:
         raise invalid
     return found
+
+
+def _owner_id(root: str) -> str:
+    return root.partition(":")[2].partition(":")[0]
+
+
+def _raise_shared(error: ValueError) -> None:
+    if (
+        str(error) in ("request_limit", "document_limit", "graph_token_invalid")
+        or getattr(error, "status", None) == 401
+    ):
+        raise error
 
 
 class OneDrive(GraphFiles[Scope]):
@@ -680,7 +695,7 @@ class OneDrive(GraphFiles[Scope]):
             if members != _members(api, group):
                 raise ValueError("outlook_group_changed")
             self._api = api
-            self._owners = {uid: self._graph_reader(uid) for uid, email in members.items() if email}
+            self._owners = {uid: self._graph_reader(uid) for uid in sorted(members) if members[uid]}
             for uid in members.keys() - self._owners.keys():
                 self._unread_parts[uid] = "unreadable"
             yield
@@ -702,53 +717,96 @@ class OneDrive(GraphFiles[Scope]):
             yield from super().listing(cursor)
 
     def _unread_reason(self, root: str) -> str | None:
-        return self._unread_parts.get(root.partition(":")[2].partition(":")[0])
+        return self._unread_parts.get(_owner_id(root))
 
     def _confirmed_access(self):
         if not self.context.scope.group_id:
             return super()._confirmed_access()
+        start = monotonic()
         self._known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
         with self._group():
-            confirmed = self._proof() & self._proof()
-            return set(self._owners.values()), {
-                root: Grant(self._known[root], (self._owners[root.split(":")[1]],))
+            # Check small drives first so a large one cannot crowd them out.
+            pending = {root for root in self._known if _owner_id(root) in self._owners}
+            sizes = Counter(map(_owner_id, pending))
+            self._owners = {u: self._owners[u] for u in sorted(self._owners, key=sizes.__getitem__)}
+            # Reserve half the requests for confirmation and two minutes of the
+            # default ten-minute worker timeout for preparation and publication.
+            limited: set[str] = set()
+            halfway = (self._api.pages + _http.MAX_PAGES) // 2
+            first = self._proof(pending, halfway, start + 240, limited)
+            confirmed = self._proof(first, _http.MAX_PAGES, start + 480, limited)
+            grants = {
+                root: Grant(self._known[root], (self._owners[_owner_id(root)],))
                 for root in confirmed
                 if not self._unread_reason(root)
             }
+            # A partial proof withholds only the unverified files. A failed
+            # drive listing above withholds the entire drive.
+            for uid in limited:
+                self._unread_parts.setdefault(uid, "document_limit")
+            return set(self._owners.values()), grants
 
-    def _proof(self) -> set[str]:
-        proven = set()
-        for doc in self._scan(set()):
-            if isinstance(doc, File) and self._unchanged(doc, self._known):
-                data = doc.read()
-                if (
-                    data is not None
-                    and doc.revision(data, (), self.context.limits) == self._known[doc.root_id]
-                ):
-                    proven.add(doc.root_id)
+    def _proof(self, pending: set[str], stop: int, deadline: float, limited: set[str]) -> set[str]:
+        proven: set[str] = set()
+        if not pending:
+            return proven
+        # A long Retry-After must not hold up withdrawals. The existing HTTP
+        # check budget bounds each operation and disables waits for this walk.
+        budget = _http.CheckBudget(deadline, max(0, stop - self._api.pages))
+        token = _http.check_budget.set(budget)
+        try:
+            for doc in self._scan(set()):
+                root = doc.root_id
+                if root not in pending:
+                    continue
+                if self._api.pages >= stop or monotonic() >= deadline:
+                    break
+                if isinstance(doc, File) and self._unchanged(doc, self._known):
+                    try:
+                        data = doc.read()
+                    except ItemError:
+                        data = None
+                    if (
+                        data is not None
+                        and doc.revision(data, (), self.context.limits) == self._known[root]
+                    ):
+                        proven.add(root)
+                pending.remove(root)
+            else:
+                return proven
+        except ValueError as error:
+            if str(error) not in ("request_limit", "document_limit"):
+                raise
+        except (_http.CheckLimit, TimeoutError):
+            pass
+        finally:
+            _http.check_budget.reset(token)
+        limited.update(map(_owner_id, pending))
         return proven
 
-    def _failed_drive(self, uid: str, error: Exception) -> None:
-        if str(error) in ("request_limit", "document_limit"):
-            raise error
+    def _failed_drive(self, uid: str, error: ValueError) -> None:
+        _raise_shared(error)
         self._unread_parts[uid] = "unreadable"
 
-    def _read_file(self, uid: str, doc: File) -> bytes | None:
+    @staticmethod
+    def _read_file(doc: File) -> bytes | None:
         try:
             return doc.read()
-        except (ValueError, _http.ApiError) as error:
-            self._failed_drive(uid, error)
-            return None
+        except ValueError as error:
+            _raise_shared(error)
+            # Keep the stable ID. GraphFiles checkpoints an ItemError for
+            # retry even if this file's listing stamp does not change.
+            raise ItemError(str(error)) from error
 
     def _team_files(self) -> Iterator[File]:
         from ..outlook.team import _counted_pages
 
         # Resolve all owners before reading files. Conflicting claims rule out both.
         drives: dict[str, tuple[str, Drive]] = {}
-        for uid in sorted(self._owners):
+        for uid in self._owners:
             try:
                 drive = _owned_drive(self._api, uid, self.context.scope.include_documents)
-            except (ValueError, _http.ApiError) as error:
+            except ValueError as error:
                 self._failed_drive(uid, error)
                 continue
             assert drive.drive_id
@@ -781,11 +839,12 @@ class OneDrive(GraphFiles[Scope]):
                     self._unread_parts[uid] = "unreadable"
                     continue
                 for doc in self._folder_files(self._api, drive, items=items, owner=uid):
-                    if isinstance(doc, BlockedFile):
-                        raise doc.error
                     check_text("root_id", doc.root_id, MAX_ID_BYTES)
-                    yield replace(doc, read=partial(self._read_file, uid, doc))
-            except (ValueError, _http.ApiError) as error:
+                    if isinstance(doc, BlockedFile):
+                        yield doc
+                    else:
+                        yield replace(doc, read=partial(self._read_file, doc))
+            except ValueError as error:
                 self._failed_drive(uid, error)
 
     def documents(self) -> Iterator[File]:

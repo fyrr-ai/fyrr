@@ -448,7 +448,7 @@ def test_anonymous_download_redirect(graph, monkeypatch, tmp_path):
     assert len(requests) == 1
 
 
-def test_team_drives(monkeypatch):
+def test_team_drives(monkeypatch, subtests):
     from file_scans import scan
 
     group, a, b = [f"{c * 8}-{c * 4}-{c * 4}-{c * 4}-{c * 12}" for c in "1ab"]
@@ -510,10 +510,9 @@ def test_team_drives(monkeypatch):
     def sync():
         return [r for batch in source().content(None) for r in batch.changes.to_pylist()]
 
-    def grants():
-        return {
-            r.root_id: r.readers for batch in source().permissions(None) for r in batch.documents
-        }
+    def grants(reader=None):
+        reader = reader or source()
+        return {r.root_id: r.readers for batch in reader.permissions(None) for r in batch.documents}
 
     def listed():
         return {r for batch in source().listing(None) for r in batch.root_ids}
@@ -568,8 +567,88 @@ def test_team_drives(monkeypatch):
         with monkeypatch.context() as patch:
             patch.setitem(replies, path, [replies[path], broken])
             assert grants() == {left: (), right: both[right]}
+    item_path = content.removesuffix("/content")
+    sibling = dict(replies[item_path], id="second")
+    sibling_root = left.replace("01ABC", "second")
+    with monkeypatch.context() as extra:
+        extra.setitem(replies, delta, dict(replies[delta], value=[replies[item_path], sibling]))
+        extra.setitem(replies, item_path.replace("01ABC", "second"), sibling)
+        extra.setitem(replies, content.replace("01ABC", "second"), BODY)
+        [added] = sync()
+        extra.setitem(known, sibling_root, added["source_revision"])
+        for path, broken in (
+            (content, 423),
+            (item_path, dict(replies[item_path], eTag="edited")),
+            (delta, dict(replies[delta], value=[dict(replies[item_path], webUrl=None), sibling])),
+        ):
+            with subtests.test(path=path), monkeypatch.context() as patch:
+                patch.setitem(replies, path, broken)
+                assert grants() == {left: (), sibling_root: both[left], right: both[right]}
+                assert listed() == known.keys()
+        for current, budget, readers in (
+            (members[:1], 14, ()),
+            ([members[0], dict(members[1], accountEnabled=False)], 14, ()),
+            (members, 22, both[right]),
+        ):
+            with subtests.test(current=current), monkeypatch.context() as patch:
+                patch.setitem(replies, listing, {"value": current})
+                patch.setattr(_http, "MAX_PAGES", budget)
+                calls.clear()
+                reader = source()
+                assert grants(reader) == {left: both[left], sibling_root: (), right: readers}
+                assert reader._unread_counts() == {"document_limit": 1}
+                assert len(calls) <= budget
+    with subtests.test("deadline"), monkeypatch.context() as patch:
+        patch.setattr(connector, "monotonic", lambda: _http.time.monotonic() - 600)
+        reader = source()
+        assert grants(reader) == {left: (), right: ()}
+        assert reader._unread_counts() == {"document_limit": 2}
+        assert _http.check_budget.get() is None
+    for status in (403, 503):
+        for new in (True, False):
+            with subtests.test(status=status, new=new), monkeypatch.context() as patch:
+                patch.setattr(_http.time, "sleep", lambda _: None)
+                if new:
+                    patch.delitem(known, left)
+                else:
+                    edited = dict(replies[item_path], eTag="new")
+                    patch.setitem(replies, item_path, edited)
+                    patch.setitem(replies, delta, dict(replies[delta], value=[edited]))
+                patch.setitem(replies, content, status)
+                calls.clear()
+                batches = list(source().content(None))
+                assert calls.count(content) == (6 if status == 503 else 1)
+                patch.setitem(replies, content, BODY)
+                rows = [
+                    r
+                    for batch in source().content(batches[-1].cursor)
+                    for r in batch.changes.to_pylist()
+                ]
+                assert [r["root_id"] for r in rows] == [left]
+                assert "東京" in rows[0]["sections"][0]["text"]
+    system = dict(owned, id="b!system", system={})
+    for first, last in ((system, owned), (owned, system)):
+        with subtests.test(first=first["id"]), monkeypatch.context() as patch:
+            patch.setitem(
+                replies,
+                drives,
+                {
+                    "value": [first],
+                    "@odata.nextLink": f"https://graph.microsoft.com{drives}?page=2",
+                },
+            )
+            patch.setitem(replies, drives + "?page=2", {"value": [last]})
+            assert grants() == both
+    with subtests.test("ambiguous"), monkeypatch.context() as patch:
+        patch.setitem(replies, drives, {"value": [owned, dict(owned, id="b!other")]})
+        assert grants() == {left: (), right: both[right]}
+    for path in (drives, content):
+        with subtests.test(auth=path), monkeypatch.context() as patch:
+            patch.setitem(replies, path, 401)
+            with pytest.raises(ValueError, match="http_failure"):
+                grants()
     with monkeypatch.context() as patch:
-        patch.setattr(_http, "MAX_PAGES", 21)
+        patch.setattr(_http, "MAX_PAGES", 1)
         with pytest.raises(ValueError, match="request_limit"):
             grants()
     del members[0]["accountEnabled"]

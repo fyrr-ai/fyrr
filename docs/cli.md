@@ -514,8 +514,11 @@ positive. For example, `{"forbidden": 2}` means two projects returned `403`.
 A `404` gives `not_found`, a repeated `500` gives `transient_failure`.
 Team mail reports `document_limit` for an oversized mailbox and `unreadable`
 for other mailbox list failures. OneDrive reports `unreadable` for missing,
-empty or unreadable drives and unconfirmed owners. No names appear. Do not add counts across
-sync kinds, as the same project can fail in each one.
+empty or unreadable drives and unconfirmed owners. It reports `document_limit`
+for drives where permissions or members sync ran out of requests, entries
+or time to verify files. At commit the permissions run withdraws access to
+unverified files. No names appear. Do not add counts across sync kinds, as
+the same project can fail in each one.
 
 The namespace must exist: run [`writer namespace create`](#create-freeze-and-list-namespaces)
 once before the first sync. A dry run works without it.
