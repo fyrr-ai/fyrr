@@ -7,8 +7,8 @@ measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable | Exit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Offline | 507 | 0 | 2,584 | 357 | 2 |
-| With held-out files | 513 | 0 | 2,578 | 357 | 2 |
+| Offline | 513 | 0 | 2,578 | 357 | 2 |
+| With held-out files | 519 | 0 | 2,572 | 357 | 2 |
 
 ## Reproduce from the repository root
 
@@ -82,7 +82,7 @@ three windows have no structural labels. Null means unmeasured.
 
 - Fifty-four paths round-trip through [code publication](../code_publication/README.md)
   with a multibyte comment before the declaration. Both versions must match
-  the qualified name, signature, kind, UTF-8 bytes and lines. Syntax alone
+  the qualified name, signature, kind, UTF-8 bytes and lines. Syntax
   is scored beyond discovery and text for `a.js`, `a.mjs`, `a.cjs`, `a.jsx`,
   `a.go`, `A.java`, `A.cs`, `A.kt`, `A.kts`, `a.php`, all 24 C, C++, Scala,
   Swift, Ruby, Lua and shell paths, and fourteen more paths. These cover functions
@@ -101,8 +101,10 @@ three windows have no structural labels. Null means unmeasured.
   generations. Strong admin fetches must also find all six renamed files
   absent from the original namespace after removal. The notebook definition
   and use spans are native Python AST controls only.
-- [SCIP companions](../code_scip/README.md) label every call and non-call
-  reference in four files. The resolved rows include all exact edges,
+- [Compiler fixtures](../code_scip/README.md) label every call site in seven
+  files. Clang 21.1.8 and Go 1.27.3 excerpts cover function references.
+  SCIP fixtures also cover module and parameter references. Both readers
+  return the source bytes used for scoring. The resolved rows include all exact edges,
   even at unexpected sites. Check the project, target file, byte spans and
   kind, including the renamed import in both Rust builds. Every unconfirmed
   invocation must stay uncertain. Precision and recall give correct over
@@ -111,6 +113,9 @@ three windows have no structural labels. Null means unmeasured.
 
   | Row | Companion | Confirmed calls / sites | Non-call references | Precision | Recall |
   | --- | --- | ---: | ---: | ---: | ---: |
+  | `a.c` | `meter.c` | 1/2 | 1 | 2/2 | 2/2 |
+  | `a.cpp` | `orders.cpp` | 2/5 | 1 | 3/3 | 3/3 |
+  | `a.go` | `client.go` | 2/3 | 1 | 3/3 | 3/3 |
   | `a.rs` | `src/lib.rs` | 3/4 | 9 | 12/12 | 12/12 |
   | `a.py` | `service.py` | 1/3 | 6 | 7/7 | 7/7 |
   | `a.ts` | `app.ts` | 2/5 | 8 | 10/10 | 10/10 |

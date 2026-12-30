@@ -5,9 +5,10 @@ from pathlib import Path
 
 import pytest
 
+from .excerpts import EXCERPTS, MATRIX, companion, load_excerpt
 from .graph import Stamp, View, load
 from .syntax import GRAMMARS, parse
-from .wire import LIMIT, Occurrence, _positions, decode
+from .wire import LIMIT, _positions, decode
 
 FIX = Path(__file__).parent / "fixtures"
 APP, BRIDGE, SERVICE = ("app", "main"), ("bridge", "release"), ("service", "main")
@@ -140,12 +141,11 @@ def test_chain():
     assert vars(query("owner")) == vars(hidden)
 
 
-MATRIX = FIX / "matrix"
 WEB, API = ("client", "main"), ("api", "release")
 SCHEMA = (MATRIX / "openapi.json").read_bytes()
 SHA = "21144481a361ce9f4ad649fa9262dabac12ae8c771ae44acba4c19a6a2be970e"
 CONTRACT = ((WEB, A), (API, A), "openapi.json", "/orders/retry", "post", SHA, SCHEMA)
-CPP = ("orders", "main")
+C, CPP, GO = ("meter", "main"), ("orders", "main"), ("client-go", "main")
 SYNTAX = ("syntax", "main")
 # Source fragments with hand-labelled callee tokens. Preserve original byte offsets.
 PROBES = {
@@ -196,33 +196,6 @@ def probes():
         yield path, data, tagged, spans
 
 
-def clang_index(hashes):
-    # Only the pinned c-index-test excerpt for this translation unit.
-    path = "orders.cpp"
-    source = (MATRIX / path).read_bytes()
-    raw = (MATRIX / "orders.clang").read_bytes()
-    assert digest(source) == hashes[path] and digest(raw) == hashes["orders.clang"]
-    index = load(A, {path: source}, parse)
-    lines = source.splitlines(keepends=True)
-    occurrences = []
-    for row in raw.decode().splitlines():
-        kind, name, usr, _, _, loc, *_ = row.split(" | ")
-        line, column = map(int, loc.removeprefix("loc: ").split(":"))
-        start = sum(map(len, lines[: line - 1])) + column - 1
-        token = name.removeprefix("name: ").encode()
-        span = start, start + len(token)
-        assert source[slice(*span)] == token
-        definition = kind.startswith("[indexDeclaration]")
-        enclosing = None
-        if definition:
-            (enclosing,) = [s for s in index.syntax[path].definitions if s[0] <= start < s[1]]
-        direct = kind.endswith(("function", "c++-static-method"))
-        occurrences.append(
-            Occurrence(span, usr.removeprefix("USR: "), definition, enclosing, direct)
-        )
-    return replace(index, producer=("clang", "21.1.8"), documents={path: ("cpp", occurrences)})
-
-
 def matrix():
     indexes = {}
     hashes = json.loads((MATRIX / "sha256.json").read_bytes())
@@ -233,7 +206,8 @@ def matrix():
         sources = {p: (MATRIX / p).read_bytes() for p in hashes if p.endswith(suffixes)}
         build = A, hashes, hashes[artifact], (MATRIX / artifact).read_bytes()
         indexes[project] = load(A, sources, parse, artifact=build)
-    indexes[CPP] = clang_index(hashes)
+    for project, path in [(C, "meter.c"), (CPP, "orders.cpp"), (GO, "client.go")]:
+        indexes[project] = companion(path, A, hashes, lambda source: source)
     sources = {path: data for path, data, _, _ in probes()}
     sources["calls.rs"] = (MATRIX / "calls.rs").read_bytes()
     indexes[SYNTAX] = load(A, sources, parse, pins=dict.fromkeys(indexes, A))
@@ -286,7 +260,9 @@ def test_syntax():
 
 def test_matrix():
     indexes = matrix()
-    indexes[SERVICE] = load(A, SRC, parse, artifact=manifest("a", SRC), pins={WEB: A, API: A})
+    indexes[SERVICE] = load(
+        A, SRC, parse, artifact=manifest("a", SRC), pins=dict.fromkeys(indexes, A)
+    )
     heads = dict.fromkeys(indexes, A)
 
     def query(contract=None, hidden=None):
@@ -294,6 +270,13 @@ def test_matrix():
 
     graph = query()
     assert all(e.target is None or e.use[0] == e.target[0] for e in graph.edges)
+    for caller, callee in (
+        ("c:@F@run", "c:@F@retry"),
+        ("example.org/client.Run", "example.org/client.helper"),
+        ("example.org/client.helper", "example.org/client.retry"),
+    ):
+        (call,) = graph.walk(site(graph, caller))
+        assert call.target == site(graph, callee)
     run = site(graph, "c:@F@run#&$@S@Service#")
     integer = site(graph, "c:@S@Client@F@retry#I#S")
     double = site(graph, "c:@S@Client@F@retry#d#S")
@@ -336,6 +319,8 @@ def test_matrix():
         graph, "`app.ts`/Base#"
     )
     for project, path, names in [
+        (C, "meter.c", [b"fn_ptr"]),
+        (GO, "client.go", [b"Retry"]),
         (CPP, "orders.cpp", [b"retry", b"retry", b"saved"]),
         (WEB, "app.ts", [b"retry", b"retry", b"f"]),
         (API, "service.py", [b"run", b"f"]),
@@ -391,8 +376,53 @@ def test_matrix():
     split = View({APP: caller, API: api}, {APP: A, API: A}, lambda p, path: True)
     assert split.coverage[APP, path].semantic_coverage == (0, 3)
 
+    # A pinned foreign project is the only definition of this exact symbol.
+    # Check both different producers and the two languages sharing Clang.
+    for project in (GO, CPP):
+        index = indexes[project]
+        path, (language, occurrences) = next(iter(index.documents.items()))
+        use = next(o for o in occurrences if not o.definition and o.function)
+        foreign = replace(use, symbol="c:@F@retry")
+        caller = replace(index, pins={C: A}, documents={path: (language, [foreign])})
+        mixed = View({project: caller, C: indexes[C]}, heads, lambda *_: True)
+        assert not any(e.use[0] == project and e.target for e in mixed.edges)
+
 
 def test_untrusted_input():
+    hashes = json.loads((MATRIX / "sha256.json").read_bytes())
+    for name, (_, artifact, deps) in EXCERPTS.items():
+        data = (MATRIX / artifact).read_bytes()
+        sources = {p: (MATRIX / p).read_bytes() for p in (name, *deps)}
+        build = A, hashes, hashes[artifact], data
+        for path in sources:
+            with pytest.raises(ValueError):
+                load_excerpt(name, A, sources | {path: sources[path] + b" "}, build)
+        for invalid_path in ("../" + name, "unknown.xyz"):
+            with pytest.raises(ValueError):
+                load_excerpt(invalid_path, A, sources, build)
+        with pytest.raises(ValueError):
+            load_excerpt(name, replace(A, config="changed"), sources, build)
+        with pytest.raises(ValueError):
+            load_excerpt(name, A, sources, (A, hashes, "wrong", data))
+        shifted = (
+            data.replace(b"152 retry", b"151 retry")
+            .replace(b"loc: 7:19", b"loc: 7:18")
+            .replace(b"loc: 14:10", b"loc: 14:9")
+        )
+        wrong_role = data.replace(b"ref addr", b"ref call").replace(b"retry value", b"retry call")
+        assert shifted != data and wrong_role != data
+        invalid = [b"", data * (LIMIT // len(data) + 1), shifted, wrong_role, data + data]
+        if name == "meter.c":
+            invalid.extend(
+                [
+                    data.replace(b"./meter.h", b"../meter.h"),
+                    data.replace(b"lang: C", b"lang: unknown"),
+                ]
+            )
+        for bad in invalid:
+            with pytest.raises(ValueError):
+                load_excerpt(name, A, sources, (A, hashes, digest(bad), bad))
+
     stamp, hashes, expected, raw = manifest("a", SRC)
     with pytest.raises(ValueError):
         load(replace(A, revision="b"), SRC, parse, artifact=(stamp, hashes, expected, raw))

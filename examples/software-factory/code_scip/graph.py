@@ -188,8 +188,13 @@ class View:
                 if source.producer and target_coverage.producer:
                     if source.producer[0] != target_coverage.producer[0]:
                         continue
+                    # Clang emits USRs for both C and C++.
+                    if (
+                        source.producer[0] == "clang"
+                        and source.language != target_coverage.language
+                    ):
+                        continue
                 elif source.language != target_coverage.language:
-                    # Hand-built indexes can omit the producer.
                     continue
                 kind = "reference"
                 if o.span in calls:

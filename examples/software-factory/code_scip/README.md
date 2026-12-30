@@ -40,22 +40,36 @@ resolves the re-export `retry as send` and the import `send as rerun`.
 It gives the overloads on each type the same identity. Neither the interface
 call nor the inherited method call proves which implementation will run.
 
-The [C++ example](fixtures/matrix/orders.cpp) has a separate
-[Clang index excerpt](fixtures/matrix/orders.clang). To reproduce it with
-LLVM 21.1.8 on x86-64 Linux, run from the repository root with LLVM's
-`c-index-test` on PATH.
+The [parity replay](../parity/MATRIX.md) also checks three small compiler
+excerpts. To reproduce them from the repository root on x86-64 Linux, use
+Ubuntu LLVM 21.1.8 and Go 1.27.3 installed with mise. These commands compare
+the output byte for byte. Run them only in an approved build environment.
 
 ```sh
 cd examples/software-factory/code_scip/fixtures/matrix
-c-index-test -index-file -std=c++17 orders.cpp | grep -E '^[^|]+[|] name: (retry|run) ' | diff - orders.clang
+/usr/lib/llvm-21/bin/c-index-test -index-file -std=c17 meter.c | grep -E '^[^|]+[|] name: (retry|run) ' | diff - meter.clang
+/usr/lib/llvm-21/bin/c-index-test -index-file -std=c++17 orders.cpp | grep -E '^[^|]+[|] name: (retry|run) ' | diff - orders.clang
+module=$(mise exec go@1.27.3 -- go list -m)
+mise exec go@1.27.3 -- go run ../emit.go "$module" | diff - client.types
 ```
 
-The test checks both hashes and maps the excerpt's one-based byte positions
-to the source. Clang's unified symbol references (USRs) distinguish the
-`int` and `double` overloads even through a type alias. Taking an address
-gives a reference. Both virtual calls and the function pointer call keep
-unknown targets. This fixture uses no SCIP protobuf. Only the test reads
-this specific Clang excerpt.
+- In [C](fixtures/matrix/meter.c), the declaration in `meter.h` and the
+  definition share a Clang unified symbol reference (USR). The direct call
+  resolves to the definition. Taking its address is a reference. The call
+  through `fn_ptr` stays uncertain.
+- In [C++](fixtures/matrix/orders.cpp), distinct USRs identify the static
+  `int` and `double` overloads through a type alias. Both virtual calls and
+  the function pointer call keep unknown targets.
+- In [Go](fixtures/matrix/client.go), the [exporter](fixtures/emit.go)
+  uses the standard library parser, AST and `go/types` to emit byte offsets,
+  names, full function identities and roles in source order. The two
+  package calls resolve. Assigning `retry` to `fn` is a reference.
+  `runner.Retry` identifies an interface method and leaves the target unknown.
+
+The [loader](excerpts.py) accepts only these fixtures. It checks the build
+stamp and pinned hashes, including `meter.h` and `go.mod`, before matching
+tokens and roles to syntax. Clang positions are one-based byte columns.
+Go offsets count bytes from zero. No compiler runs during loading or queries.
 
 - **Syntax** costs one local Tree-sitter parse per file. A possible invocation has
   a byte span and an unknown target (`None`). `syntax_coverage` reports
@@ -73,8 +87,8 @@ this specific Clang excerpt.
   Supply `load` with immutable sources and a trusted manifest binding the build
   stamp, source SHA-256 digests and artifact SHA-256 to the approved bytes.
   Include the full dependency closure in the stamp and pin cross-project builds.
-  A direct call needs a unique SCIP function definition and matching syntax.
-  Taking a function value is a reference. Methods and indirect calls stay uncertain.
+  A direct call needs a unique function definition and matching syntax.
+  Taking a function value is a reference. Dynamic dispatch and indirect calls stay uncertain.
   Python, JS and JSX also check for repeated bindings in the caller and target
   files. This conservative check can miss a valid call when nested scopes reuse
   a name. Python calls through re-exports, calls to decorated functions and
@@ -99,6 +113,6 @@ this specific Clang excerpt.
   and file grants. Discard it after the request. Missing or stale pins suppress
   compiler evidence. `matched` only compares supplied snapshots.
 
-Each project fits in 256 files, 1 MiB of source and 1 MiB of packed-range SCIP.
+Each project fits in 256 files, 1 MiB of source and 1 MiB of compiler data.
 A view accepts 32 projects. A walk scans visible edges per visited definition,
 up to eight hops and 100 results.
