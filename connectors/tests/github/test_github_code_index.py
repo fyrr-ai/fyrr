@@ -52,8 +52,9 @@ def test_missing_grammar_is_isolated(github, index, monkeypatch):
     [
         "<script>function split() { const x = a // note</script>\n<script> 0; }</script>",
         "<script>const a = /'/; function cross() { const b = 1 </script><script> ' /; }</script>",
+        '<script>function s() { const x = a // note</script>\n"<script>"; }</script>',
     ],
-    ids=["line-comment", "regex-quote"],
+    ids=["line-comment", "regex-quote", "quoted-opening"],
 )
 def test_disconnected_scripts(ext, source):
     meta = {}
@@ -366,6 +367,34 @@ def test_abstract_class_and_named_scopes(github, index):
         "Size": ("enum", None),
         "Label": ("type", None),
     }
+
+
+def test_conditional_make_targets(github, index):
+    index.scope["repositories"][0].update(code=True, code_paths=["*"])
+    build = "build:\n\t@echo b"
+    test = "test: build\n\t@echo t\n"
+    clean = "clean:\n\t@echo c\nifdef FULL\nifndef QUIET\n\t@echo čaj\nendif\nendif"
+    source = f"{build}\nifeq ($(OS),Linux)\n{test}endif\n{clean}"
+    endings = {"Makefile": "\n", "sub/Makefile": "\r\n"}
+    github.branch(1, {path: source.replace("\n", nl) for path, nl in endings.items()})
+    docs = {d["metadata"]["title"]: d["metadata"]["connector_map"] for d in index.sync().values()}
+    for path, nl in endings.items():
+        meta = docs[path]
+        assert meta["extraction_status"] == "parsed"
+        data = source.replace("\n", nl).encode()
+        symbols = [s["code_symbol"] for s in meta["sections"] if "code_symbol" in s]
+        expected = [("build", build, 1, 2), ("test", test, 4, 5), ("clean", clean, 7, 13)]
+        for symbol, (name, body, first, last) in zip(symbols, expected, strict=True):
+            assert symbol["qualified_name"] == name
+            assert symbol["enclosing_symbol"] is None
+            declaration = body.replace("\n", nl).encode()
+            start = data.index(declaration)
+            assert symbol["source_span"] == {
+                "start_byte": start,
+                "end_byte": start + len(declaration),
+                "start_line": first,
+                "end_line": last,
+            }
 
 
 def test_cpp_conversion_operators_and_specialization(github, index):

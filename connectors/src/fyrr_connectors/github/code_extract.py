@@ -296,10 +296,8 @@ def _script_end(data: bytes, pos: int, deadline: float) -> re.Match[bytes] | Non
             return None
         if token[0].startswith(b"</"):
             return token
-        if token[0].startswith(b"<"):
-            if saw_close:
-                return None
-            continue
+        if saw_close and b"<script" in token[0].lower():
+            return None
         # A comment or misidentified quote can swallow a block boundary.
         # Fail closed if a new script starts before we find a definite end.
         if close := _CLOSE_SCRIPT.search(data, token.start(), token.end()):
@@ -419,6 +417,24 @@ def _definitions(data: bytes, language: str) -> tuple[dict[int, dict[str, Any]],
         if len(symbols) > 512:
             return {}, "parse_limit"
     return symbols, None
+
+
+def _make_end(data: bytes, rule: Node) -> int:
+    # The grammar attaches following conditionals to the recipe, even when
+    # they define separate targets. Keep conditionals containing only commands.
+    recipe = next((child for child in rule.named_children if child.type == "recipe"), None)
+    if recipe:
+        for branch in recipe.named_children:
+            if branch.type != "conditional":
+                continue
+            pending = [branch]
+            while pending:
+                child = pending.pop()
+                if child.type == "rule":
+                    prefix = data[rule.start_byte : branch.start_byte]
+                    return rule.start_byte + len(prefix.rstrip(b" \t\r\n"))
+                pending.extend(child.named_children)
+    return min(rule.end_byte, len(data))
 
 
 def _parse(
@@ -564,11 +580,16 @@ def _parse(
         ):
             kind = "method"
         qualified = f"{parent}.{local}" if parent else local
-        parents.append((node.end_byte, qualified, kind))
         stop = body.start_byte if body else node.end_byte
         if language == "make":
-            # Keep prerequisites and recipes in the span, outside the signature.
+            # Make targets never introduce a lexical scope.
             stop = node.child(1).end_byte
+            end = _make_end(data, node)
+            end_line = node.start_point.row + 1 + data.count(b"\n", start, end - 1)
+        else:
+            parents.append((node.end_byte, qualified, kind))
+            end = min(node.end_byte, len(data))
+            end_line = node.end_point.row + int(node.end_point.column > 0)
         if stop - start > 768:
             return {}, "symbol_limit"
         symbols[start] = dict(
@@ -578,9 +599,9 @@ def _parse(
             enclosing_symbol=parent,
             source_span=dict(
                 start_byte=start,
-                end_byte=min(node.end_byte, len(data)),
+                end_byte=end,
                 start_line=node.start_point.row + 1,
-                end_line=node.end_point.row + int(node.end_point.column > 0),
+                end_line=end_line,
             ),
         )
     return symbols, None
