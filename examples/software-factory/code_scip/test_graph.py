@@ -517,6 +517,10 @@ def test_untrusted_excerpts():
                 b"".join(reversed(ops)),
                 b"unknown " + data,
             ]
+            if name == "Orders.java":
+                integer, double, interface = ops
+                invalid.append(double + integer + interface)
+                invalid.append(data.replace(b"invokestatic", b"invokevirtual", 1))
             source = sources[name]
             changed = source.replace(b"run(", b"bad(")
             with pytest.raises(ValueError):
