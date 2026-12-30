@@ -20,6 +20,7 @@ from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import replace
 from importlib import import_module
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
@@ -46,6 +47,9 @@ context = import_module("task_context")
 memory = import_module("memory_admin")
 recovery = import_module("cross_client_recovery")
 review = import_module("memory_review")
+lessons = import_module("learning.lessons")
+auto = import_module("auto_learning")
+handoff = import_module("handoff")
 quality = import_module("recall_quality")
 recall = import_module("error_recall")
 events = import_module("recovery.check_event")
@@ -748,7 +752,8 @@ def check_events(rows, store, plan):
         extra=extra,
         secret=secret,
         rejected_without_write=clean,
-        transcript=bool(saved) and canary.encode() not in saved,
+        transcript=bool(saved)
+        and all(canary.encode() not in p.read_bytes() for p in store.rglob("*") if p.is_file()),
     )
 
     # Kill the child runner after it persisted the start but before it can acknowledge exit.
@@ -852,6 +857,7 @@ def recover(rows, work, state, job, ann, ben):
         "private-learning",
         private=saved.get("readers") == ["ann"] and owner == saved,
         audience=widened == memory.DENIED,
+        branch=policy.run(active, "ann", request) == memory.DENIED,
         merged=policy.run(active, "ben", request) == memory.DENIED,
     )
 
@@ -872,7 +878,7 @@ def review_findings(rows, work, writer, ann, ben):
         {("_api", key) for key in sources},
     )
     journal = review.Journal(book, work / "reviews", lambda: 100)
-    scope = review.Scope("main", REV, [], [], ["batch"])
+    scope = review.Scope("main", REV, ["a.py"], [], ["batch"])
 
     def claim(root):
         (citation,) = pin(ann, root).references("task")
@@ -901,6 +907,37 @@ def review_findings(rows, work, writer, ann, ben):
         receipt=first == replayed == (key, 1),
         single=list(facts) == [key] and len(supports) == 1,
     )
+    # Compete with a newer confirmed task result, then remove it at task closure.
+    decision = replace(rule, kind="decision")
+    try:
+        book.promote(
+            topic, replace(decision, claim="proposal"), scope, audience=["ben"], approved=False
+        )
+    except ValueError:
+        rejected = book.lookup(topic, "ben", scope) is None
+    else:
+        rejected = False
+    book.promote(topic, decision, scope, audience=["ann", "ben"], approved=True)
+    durable = book.lookup(topic, "ben", scope)
+    expected = review.Advice(decision, [sources["guide"]])
+    finished = "Attempt 2 finished"
+    writer.write("task", {"upserts": [dict(id="finished", text=finished, readers=TEAM)]})
+    project = quality.Scope("team", "repo", frozenset(TEAM))
+    query = quality.Context(project, "batch", "size", REV, "capacity", "")
+    choices = [quality.Advice(query, (("finished", finished),), 0, 2, reviewed=True)]
+    if durable == expected:
+        root = durable.review.evidence_refs[0]["root_id"]
+        choices.append(quality.Advice(query, ((root, durable.passages[0]),), 1, 1, reviewed=True))
+    ranked = quality.Replay(project, ben, "task").rank(query, choices, "next", 3)
+    task(
+        rows,
+        "decision",
+        rejected=rejected,
+        confirmed=durable == expected,
+        ranked=[r.evidence_ids for r in ranked.suggestions] == [("guide",), ("finished",)],
+    )
+    writer.write("task", {"deletes": ["finished"]})
+    retained = book.lookup(topic, "ben", scope)
     writer.write("task", {"patches": [dict(id="guide", readers=["usr:admin", "usr:ann"])]})
     task(
         rows,
@@ -908,6 +945,13 @@ def review_findings(rows, work, writer, ann, ben):
         pending=pending == {},
         verified=bool(supports) and supports[0].evidence == review.Advice(rule, [sources["guide"]]),
         revoked=journal.view(topic, "ben", current=scope) == {},
+    )
+    task(
+        rows,
+        "knowledge",
+        retained=retained == expected,
+        revoked=book.lookup(topic, "ben", scope) is None,
+        allowed=book.lookup(topic, "ann", scope) == expected,
     )
     contrary = claim("counter")
     other = journal.submit(
@@ -928,6 +972,274 @@ def review_findings(rows, work, writer, ann, ben):
         ),
         related=other[0] in pair and pair[other[0]].related == {key: "contradiction"},
         withheld=journal.view(topic, "ann", current=scope) == {},
+    )
+
+    rebased = book.lookup(topic, "ann", replace(scope, revision="b" * 40))
+    renamed = book.lookup(topic, "ann", replace(scope, paths=["b.py"]))
+    writer.write(
+        "task", {"upserts": [dict(id="guide", text="Reverted", readers=["usr:admin", "usr:ann"])]}
+    )
+    task(
+        rows,
+        "revalidation",
+        current=durable == expected,
+        rebased=rebased is None,
+        renamed=renamed is None,
+        reverted=book.lookup(topic, "ann", scope) is None,
+    )
+
+
+def extraction(rows, writer, readers):
+    namespace = "lessons"
+    trials = tuple(lessons.Trial(namespace, writer, readers, job) for job in lessons.FROZEN_JOBS)
+    docs = []
+    for trial in trials:
+        job = trial.job
+        grants = ["usr:admin", *("usr:" + name for name in job.readers)]
+        docs.append(dict(id=job.ref, text=job.source, readers=grants))
+        if job.batch:
+            docs.append(dict(id=job.task, text=job.event, readers=grants))
+    writer.write(namespace, dict(settings=dict(write_api=dict(open=False)), upserts=docs))
+
+    now = lessons.START
+    first = trials[0]
+    model = lessons.LocalModel(
+        lambda *_: "Clearing the cache made batch 8 pass.", ("check_event", "source"), "none", 1, 1
+    )
+    try:
+        replace(first).extract(first.job.revision, now, enabled=True, approved=True, model=model)
+    except ValueError as exc:
+        rejected = (
+            str(exc) == "Unsupported statement"
+            and not writer.fetch(
+                namespace, dict(source_id="_api", root_id=first.key, consistency="strong")
+            )["documents"]
+        )
+    else:
+        rejected = False
+
+    verified = []
+    for trial in trials:
+        job = trial.job
+        if not job.batch:
+            continue
+        lesson = trial.extract(job.revision, now, enabled=True, approved=True)
+        trial.review(["ann"], lesson, job.revision, now)
+        verified.append(
+            lesson.statement == f"Batch {job.batch} failed at this revision."
+            and trial.lookup("ann", job.revision, now) == lesson
+        )
+    private = first.lookup("ben", first.job.revision, now) is None
+    result = lessons.compare(trials, now)
+    task(
+        rows,
+        "extraction",
+        rejected=rejected,
+        verified=verified == [True] * 4,
+        private=private and not result.private_leak,
+        cost=result.delta("S+E").cost == 24 and not result.rollout,
+        scores={
+            arm: (s.sessions, s.accepted, s.correct_first, s.rework, s.timeouts)
+            for arm, s in result.scores.items()
+        }
+        == {
+            "S": (14, 12, 8, 4, 2),
+            "S+E": (14, 12, 10, 2, 2),
+            "S+L": (14, 12, 10, 2, 2),
+            "S+E+L": (14, 12, 10, 2, 2),
+        },
+    )
+
+
+def candidates(rows, work, writer, readers):
+    job = lessons.JOBS[0]
+    failure = json.loads(job.event)
+    retry = dict(failure, attempt=2, status="finished", check_id="batch/4")
+    evidence = {job.ref: job.source, job.task: job.event, job.task + "/retry": json.dumps(retry)}
+    writer.write(
+        "candidates",
+        dict(
+            settings=dict(write_api=dict(open=False)),
+            upserts=[dict(id=k, text=v, readers=TEAM) for k, v in evidence.items()],
+        ),
+    )
+    scope = memory.Job(
+        "demo",
+        job.repo,
+        job.branch,
+        job.revision,
+        job.task,
+        failure["run"],
+        "ann",
+        lessons.EXPIRY,
+        ("ben",),
+    )
+    export = auto.Export(scope, "Codex", job.task, job.ref, 1, False, approved=True)
+    current = export
+    runner = auto.Runner(
+        work / "candidates",
+        "candidates",
+        readers,
+        scope,
+        export.agent,
+        lambda _: current,
+        clock=lambda: lessons.START,
+    )
+    disabled = not runner.capture()
+    runner.enabled = True
+    current = replace(export, flaky=True)
+    quarantined = not runner.capture() and runner.recall("ann", "startup") is None
+    current = replace(export, approved=False)
+    unapproved = not runner.capture()
+    current = export
+    captured = runner.capture()
+    candidate = runner.recall("ann", "startup")
+    policy = "reviewed_durable_lesson"
+    private = (
+        runner.recall("ben", "startup") is None
+        and not runner.share("ben", candidate, policy)
+        and runner.recall("ben", "startup", policy) is None
+    )
+    common = dict(
+        opt_in=disabled,
+        quarantined=quarantined and unapproved,
+        private=private,
+        scoped=captured
+        and candidate is not None
+        and candidate.failed_approach.condition == "Only while MAX_BATCH = 4 at this revision."
+        and candidate.failed_approach.revision == job.revision
+        and candidate.failed_approach.path == "src/košík.py"
+        and candidate.failed_approach.repo == job.repo,
+    )
+    task(
+        rows,
+        "convention-learning",
+        **common,
+        pattern=candidate is not None
+        and candidate.pattern == "Batch sizes above 4 exceed MAX_BATCH."
+        and runner.recall("ann", "symbol:MAX_BATCH") == candidate,
+    )
+    task(
+        rows,
+        "pitfall-learning",
+        **common,
+        counterexample=candidate is not None
+        and candidate.failed_approach.statement
+        == "Batch 8 failed and exceeded the declared limit of 4."
+        and candidate.uncertainty == "One retry. No inference about cause or other batch sizes."
+        and runner.recall("ann", "error:batch/8") == candidate
+        and runner.recall("ben", "error:batch/8") is None,
+    )
+    task(
+        rows,
+        "decision-learning",
+        **common,
+        decision=candidate is not None
+        and candidate.decision == "Retry at the declared limit of 4."
+        and candidate.verified_fix == "Batch 4 passed on attempt 2.",
+        reviewed=candidate is not None
+        and runner.share("ben", candidate, policy, approved=True)
+        and runner.recall("ben", "startup", policy) == candidate,
+    )
+
+
+def handoffs(rows, admin, job):
+    # The runner binds opaque notifications to the original assignment.
+    key, other, done, new, side = (c * 32 for c in "abcde")
+    jobs = {
+        key: job,
+        other: replace(job, readers=("operator",)),
+        done: replace(job, task="done"),
+        new: job,
+        side: replace(job, readers=("operator",)),
+    }
+    closed = set()
+    admin.memory.current = lambda j: j in jobs.values() and j.task not in closed
+    inbox: dict[str, list[str]] = {"ben": [], "operator": []}
+    delivery = handoff.Handoff(admin.memory, None, lambda *_: False, lambda who: inbox[who].append)
+    note = dict(text="Retry 8", reason="check", evidence_refs=["code"])
+    edit = dict(text="Retry 4", reason="limit")
+
+    def run(k, actor, *args, body=None):
+        return delivery.run(jobs[k], actor, k, list(args), StringIO(json.dumps(body)))
+
+    def send(k):
+        return run(k, "ann", "send", jobs[k].readers[0], body=note)
+
+    def pull():
+        pending = inbox["ben"].copy()
+        inbox["ben"].clear()
+        return [r for k in pending if (r := run(k, "ben", "recall")) != memory.DENIED]
+
+    def history(k, token="worker"):
+        return admin.run(token, jobs[k], dict(op="export", id=k))
+
+    send(key)
+    send(other)
+    task(
+        rows,
+        "inbox",
+        addressed=inbox == {"ben": [key], "operator": [other]},
+        hidden=run(other, "ben", "recall") == memory.DENIED,
+    )
+    send(key)
+    picked = pull()
+    receipt = dict(id=key, version=1, status="received")
+    task(
+        rows,
+        "pull",
+        once=picked == [dict(receipt, text=note["text"], reason=note["reason"])],
+        acknowledged=send(key) == receipt and pull() == [],
+    )
+    first = history(key)
+    run(key, "ann", "replace", "1", body=edit)
+    updated = pull()
+    second = history(key)
+
+    # Handoff recalls the latest edit. Resolve a pinned link through the authorized chain.
+    def open_link(version):
+        if run(key, "ben", "recall").get("status") != "received":
+            return None
+        return next((r for r in history(key).get("history", []) if r["version"] == version), None)
+
+    task(
+        rows,
+        "handoff-link",
+        old=first.get("text") == note["text"] and open_link(1) == first["history"][0],
+        current=updated == [dict(receipt, version=2, **edit)]
+        and second.get("text") == edit["text"]
+        and open_link(2) == second["history"][-1],
+    )
+    withdrawn = run(key, "ann", "withdraw", "2")
+    task(
+        rows,
+        "restore",
+        withdrawn=withdrawn == dict(id=key, version=2, status="withdrawn"),
+        closed=send(key) == memory.DENIED and run(key, "ben", "recall") == memory.DENIED,
+        pinned=open_link(1) is None and open_link(2) is None and history(key) == memory.DENIED,
+    )
+
+    pending = send(done)
+    closed.add("done")
+    send(side)
+    send(new)
+    changes = pull()
+    task(
+        rows,
+        "inbox-history",
+        completed=pending.get("status") == "pending"
+        and run(done, "ben", "recall") == memory.DENIED
+        and history(done) == memory.DENIED,
+        separated=history(other) == memory.DENIED
+        and history(other, "ops").get("text") == note["text"]
+        and history(new).get("text") == note["text"]
+        and history(new, "ops") == memory.DENIED,
+    )
+    task(
+        rows,
+        "updates",
+        incremental=changes == [dict(receipt, id=new, text=note["text"], reason=note["reason"])],
+        isolated=inbox["operator"] == [other, side] and pull() == [],
     )
 
 
@@ -1083,20 +1395,24 @@ def lifecycle(rows, work, writer, ann, ben):
     expired = closed("expire")
     removed = state._fetch("expire") is None
     # Restore the retired rows over HTTP, keeping the tombstone ledger outside the backup.
-    admin.runner.begin_restore([])
+    live = save("live", extended)
+    request = dict(op="recall", id="live")
+    admin.runner.begin_restore([live])
     writer.write(state.namespace, {"upserts": backup})
     restored = all(state._fetch(k) for k in ("note", "expire", "delete"))
     admin = restart()
-    gated = closed("expire") and closed("note")
+    retired = closed("expire") and closed("note")
+    gated = admin.run("owner", extended, request) == memory.DENIED
     admin.runner.purge_restored()
     hidden = closed("expire") and state._fetch("expire") is None
-    task(rows, "expiry", expired=expired, restored=restored and gated, hidden=hidden)
+    task(rows, "expiry", expired=expired, restored=restored and retired, hidden=hidden)
     task(
         rows,
         "retention",
         live=expiring.get("expires_at") == 200,
         expired=expired and removed,
-        restarted=restored and gated and hidden,
+        gated=gated and live.get("version") == 1 and admin.run("owner", extended, request) == live,
+        restarted=restored and retired and hidden,
         retired=save("expire", extended) == memory.DENIED,
     )
     task(
@@ -1108,6 +1424,7 @@ def lifecycle(rows, work, writer, ann, ben):
         restored=restored,
         hidden=all(closed(k) and state._fetch(k) is None for k in ("note", "delete")),
     )
+    handoffs(rows, admin, extended)
     recover(rows, work, state, replace(extended, assignment="restart"), ann, ben)
 
 
@@ -1392,6 +1709,9 @@ def replay(binary, reader, work, rows, files, docs, queries):
             )
             revisions(rows, files, docs, work, writer, ann, ben)
             combined(rows, work, writer, ann, ben, url, keys["ann"])
+            workers = {"ann": ann, "ben": ben}
+            extraction(rows, writer, workers)
+            candidates(rows, work, writer, workers)
             done = time.monotonic()
     counts = log.take()
     measured = bool(counts and statuses[200])
