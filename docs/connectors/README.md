@@ -194,7 +194,7 @@ supports `fixed`.
 
 | Connector | `type` | Reads | Rights with `sync` | Tested |
 | --- | --- | --- | --- | --- |
-| [Airtable](airtable.md) | `airtable` | The fields you select from one table | Profiles | Reads daily |
+| [Airtable](airtable.md) | `airtable` | Selected fields in one table or a whole base (multiple tables need v0.3.0) | Profiles | Reads daily |
 | [PostgreSQL](postgresql.md) | `postgresql` | The columns you select from one table or view | Profiles | Daily |
 | [Snowflake](snowflake.md) | `snowflake` | The columns you select from one view | Profiles | Simulated |
 

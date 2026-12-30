@@ -83,6 +83,10 @@ def test_selected_fields_and_offset(airtable, monkeypatch):
     assert changes[0]["sections"][0]["text"] == record(0)["id"]
     row = changes[-1]
     assert row["root_id"] == f"airtable:{BASE}:{TABLE}:{last['id']}"
+    assert (
+        row["source_revision"] == "121111a9fc1c6f7e484095280b8e534f3c3850105d747544c52d8560b2da03a2"
+    )
+    assert content.cursor and len(content.cursor) == 32
     assert row["readers"] == ["grp:ops"]
     assert row["metadata"] == {
         "title": "Name: 東京",
@@ -116,6 +120,9 @@ def test_incomplete_listing_fails(airtable, pages, error):
 def test_scope():
     cases: list[dict[str, object]] = [
         {"base_id": BASE + "/other"},
+        {"tables": ["*"]},
+        {"exclude": []},
+        {"exclude_fields": [NAME]},
         {"table_id": "Inventory"},
         {"fields": []},
         {"fields": FIELDS * 2},
@@ -125,6 +132,23 @@ def test_scope():
     for invalid in cases:
         with pytest.raises(ConfigError):
             Scope.parse({**SCOPE, **invalid})
+
+    scope = {"base_id": BASE, "tables": [TABLE]}
+    Scope.parse(scope)
+    for invalid in (
+        {"table_id": TABLE},
+        {"fields": FIELDS},
+        {"tables": []},
+        {"tables": ["*", TABLE]},
+        {"tables": [TABLE, TABLE]},
+        {"tables": [NAME]},
+        {"exclude": [NAME]},
+        {"exclude": [TABLE, TABLE]},
+        {"exclude_fields": [TABLE]},
+        {"exclude_fields": [NAME, NAME]},
+    ):
+        with pytest.raises(ConfigError):
+            Scope.parse({**scope, **invalid})
 
     alice = {"user_id": "alice", "token": {"env": "ALICE"}}
     for other, error in (
@@ -207,3 +231,185 @@ def test_delegated_records(monkeypatch):
         with pytest.raises(ConfigError, match="dedicated token"):
             list(scan().permissions(None))
         assert not seen
+
+
+OTHER, NEW = "tbl00000000000003", "tbl00000000000004"
+SCHEMA = f"/v0/meta/bases/{BASE}/tables"
+
+
+def field(fid=NAME, kind="singleLineText", name="Name"):
+    return {"id": fid, "type": kind, "name": name}
+
+
+@pytest.fixture
+def base(monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    for user in ("primary", "alice", "bob"):
+        monkeypatch.setenv(user.upper(), user)
+    tables = {TABLE: [field()], OTHER: [field(TAGS, "multipleSelects", "Štítky")]}
+    pages = {TABLE: {"records": [record(1, **{NAME: "東京"})]}, OTHER: {"records": [record(2)]}}
+    calls = []
+
+    class Handler(JsonHandler):
+        def do_GET(self):
+            user = self.headers["Authorization"].removeprefix("Bearer ")
+            url = urlsplit(self.path)
+            query = parse_qs(url.query)
+            key = url.path.removeprefix(f"/v0/{BASE}/")
+            calls.append((user, key, query.get("fields[]", [])))
+            if url.path == SCHEMA and not query:
+                schema = [{"id": t, "fields": fields} for t, fields in tables.items()]
+                return self.send_json(200, {"tables": schema})
+            if "offset" in query:
+                return self.send_json(403, {})
+            page = pages.get((user, key), pages.get(key, 404))
+            if isinstance(page, int):
+                return self.send_json(page, {})
+            self.send_json(200, page)
+
+    with Serving(Handler) as server:
+
+        def scan(known=None, *, sync=False, **scope):
+            known = known or {}
+            chunks = iter([list(known.items())])
+            profiles = [{"user_id": u, "token": {"env": u.upper()}} for u in ("alice", "bob")]
+            source = dict(
+                source_id="inventory",
+                provider="airtable",
+                permissions="sync" if sync else "fixed",
+                readers=[] if sync else ["grp:ops"],
+                settings={
+                    "api_endpoint": server.endpoint,
+                    "token": {"env": "PRIMARY"},
+                    "profiles": profiles if sync else [],
+                },
+                scope={"base_id": BASE, "tables": ["*"], **scope},
+                limits=asdict(testkit.DEFAULT_LIMITS),
+            )
+            return runtime.open_connector(
+                source, revision_view=(lambda roots: known, lambda: next(chunks, []))
+            )
+
+        yield scan, tables, pages, calls
+
+
+def test_discovery_and_confirmed_removals(base):
+    scan, tables, pages, calls = base
+    [batch] = scan().content(None)
+    first, second = batch.changes.to_pylist()
+    known = {r["root_id"]: r["source_revision"] for r in (first, second)}
+    assert list(known) == [
+        f"airtable:{BASE}:{TABLE}:{record(1)['id']}",
+        f"airtable:{BASE}:{OTHER}:{record(2)['id']}",
+    ]
+    tables[TABLE].append(field(COUNT, "number", "Count"))
+    pages[TABLE]["records"][0]["fields"][COUNT] = 0
+    pages[TABLE]["records"].append(record(3))
+    tables[NEW] = [field()]
+    pages[NEW] = {"records": [record(4)]}
+    [batch] = scan(known).content(batch.cursor)
+    changed, added, new = batch.changes.to_pylist()
+    assert changed["sections"][0]["text"] == "Name: 東京\n\nCount: 0"
+    assert added["root_id"].endswith(record(3)["id"]) and new["project"] == NEW
+    known.update({r["root_id"]: r["source_revision"] for r in (changed, added, new)})
+    pages[TABLE]["records"].pop()
+    del tables[NEW]
+    calls.clear()
+    [batch] = scan(known, exclude=[OTHER]).content(batch.cursor)
+    assert [(r["op"], r["root_id"]) for r in batch.changes.to_pylist()] == [
+        ("delete", root) for root in sorted([added["root_id"], second["root_id"], new["root_id"]])
+    ]
+    assert [key for _, key, _ in calls] == [SCHEMA, TABLE] * 2
+
+
+def test_discovered_fields(base):
+    scan, tables, pages, calls = base
+    tables[NEW] = [field()]
+    kinds = [
+        "barcode",
+        "rollup",
+        "formula",
+        "checkbox",
+        "date",
+        "singleSelect",
+        "singleLineText",
+        "multipleAttachments",
+        "singleCollaborator",
+        "multipleRecordLinks",
+        "button",
+        "futureType",
+    ]
+    ids = [f"fld{i:014}" for i in range(len(kinds))]
+    tables[TABLE] = [field(fid, kind, kind) for fid, kind in zip(ids, kinds, strict=True)]
+    # Even extra values returned by a proxy must stay out of the document.
+    values = [
+        {"text": "ABC", "type": "secret"},
+        [1, 2],
+        {"error": "secret"},
+        True,
+        "2026-03-01",
+        "red",
+        "secret",
+        [{"url": "secret"}],
+        {"name": "secret"},
+        ["secret"],
+        "secret",
+        "secret",
+    ]
+    pages[TABLE] = {"records": [record(1, **dict(zip(ids, values, strict=True)))]}
+    [batch] = scan(tables=[TABLE, OTHER], exclude=[OTHER], exclude_fields=[ids[6]]).content(None)
+    [row] = batch.changes.to_pylist()
+    assert row["sections"][0]["text"] == (
+        "barcode: ABC\n\nrollup: 1, 2\ncheckbox: True\ndate: 2026-03-01\nsingleSelect: red"
+    )
+    assert calls == [("primary", SCHEMA, []), ("primary", TABLE, ids[:6])]
+
+
+def test_unread_table_and_failed_page(base):
+    scan, tables, pages, _ = base
+    [batch] = scan().content(None)
+    known = {r["root_id"]: r["source_revision"] for r in batch.changes.to_pylist()}
+    pages[TABLE] = 403
+    pages[OTHER] = {"records": [record(2, **{TAGS: ["nové"]})]}
+    source = scan(known)
+    [batch] = source.content(batch.cursor)
+    [row] = batch.changes.to_pylist()
+    assert row["op"] == "upsert" and row["project"] == OTHER
+    assert source._unread_counts() == {"forbidden": 1}
+    [listing] = scan(known).listing(None)
+    assert list(listing.root_ids) == sorted(known)
+
+    tables[OTHER].append(field(TAGS))
+    with pytest.raises(ValueError, match="airtable_page_invalid"):
+        list(scan(known).listing(None))
+    tables[OTHER].pop()
+    pages[TABLE] = {"records": []}
+    pages[OTHER] = FULL
+    pending = []
+    with pytest.raises(ValueError, match="http_failure"):
+        for batch in scan(known).content(None):
+            pending.extend(batch.changes.to_pylist())
+    assert pending and all(row["op"] == "upsert" for row in pending)
+    with pytest.raises(ValueError, match="http_failure"):
+        list(scan(known).listing(None))
+
+
+def test_discovered_reader_access(base):
+    scan, tables, pages, calls = base
+    tables[TABLE].append(field(COUNT, "number", "Count"))
+    pages[TABLE]["records"].append(record(3, **{NAME: "restricted", COUNT: 1}))
+    [batch] = scan(sync=True).content(None)
+    known = {r["root_id"]: r["source_revision"] for r in batch.changes.to_pylist()}
+    pages["alice", TABLE] = {
+        "records": [record(1, **{NAME: "東京"}), record(3, **{NAME: "restricted"})]
+    }
+    pages["bob", TABLE] = {"records": [pages[TABLE]["records"][1]]}
+    pages["alice", OTHER] = 403
+    [grants] = scan(known, sync=True).permissions(None)
+    alice, bob = ("usr:profile:inventory:" + u for u in ("alice", "bob"))
+    assert [d.readers for d in grants.documents] == [(alice,), (bob,), (bob,)]
+    for user in ("alice", "bob"):
+        assert calls.count((user, SCHEMA, [])) == 2
+    pages[TABLE] = 403
+    [revoked] = scan(known, sync=True).permissions(None)
+    assert [d.readers for d in revoked.documents] == [(), (), (bob,)]

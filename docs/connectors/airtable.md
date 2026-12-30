@@ -2,9 +2,9 @@
 
 > **In short**
 >
-> - **Reads** the fields you select from every record of one table.
-> - **Ignores** views: their filters and hidden columns do not limit what is read.
-> - **Needs** a personal access token with `data.records:read`.
+> - **Reads** every record in one table or across a base (multiple tables need v0.3.0).
+> - **Ignores** view filters. A column hidden in a view is indexed too.
+> - **Needs** `data.records:read` on each token. Only `tables` also needs `schema.bases:read`.
 > - **Rights with `sync`** come from [reader profiles](access.md#reader-profiles).
 
 ## Setup
@@ -38,6 +38,32 @@ fields = [
 
 Select 1 to 64 fields. The `label` is the name that readers see in fyrr.
 
+Select only fields with text, numbers, checkboxes or lists of these. Attachments and
+people fail this scan. Records linked from a field are not followed.
+
+## Read a whole base (needs v0.3.0)
+
+To pick up new tables and fields on the next run, give each token
+`schema.bases:read` and replace the entire `[sources.scope]` above.
+
+```toml
+[sources.scope]
+base_id = "app00000000000001"
+tables = ["*"]
+exclude = ["tbl00000000000009"]
+exclude_fields = ["fld00000000000007"]
+```
+
+You can list table IDs in `tables` instead of `"*"`. Both exclusions are optional.
+Use `exclude` to skip tables and `exclude_fields` to skip columns across the base.
+Review hidden columns before the first sync. Anyone in `readers` can see every
+indexed field with fixed permissions.
+
+Each walk reads the [base schema](https://airtable.com/developers/web/api/get-base-schema).
+fyrr uses the field names and order from Airtable. It reads text, numbers, dates,
+choices, checkboxes, barcode text and simple formula or rollup results. It skips
+attachments, people, linked records, buttons and unknown field types.
+
 ## Documents
 
 Each record is one document with the ID `airtable:<base_id>:<table_id>:<record_id>`.
@@ -50,21 +76,38 @@ out, and so are unchecked boxes.
 | `source_type` | `airtable-record` |
 | `project` | The table ID |
 
-Select only fields with text, numbers, checkboxes or lists of these. Attachments and
-people fail the scan. Records linked from a field are not followed.
+A record keeps its ID when you switch to `tables`. Two complete walks must miss a
+record before fyrr removes it, including when you delete or exclude a table.
+If a table returns `403` on its first page, fyrr keeps its indexed records and
+continues with the other tables. A later page failure stops the walk without
+deleting anything.
 
 ## Limits
 
-- One request reads 100 records. All sources that use a base share [its
-  quota](https://support.airtable.com/articles/7735693959-managing-api-call-limits-in-airtable).
-- When Airtable refuses a request without saying how long to wait, the connector waits
-  30 seconds before retrying the same page. Once a workspace has used up its monthly
-  quota, the run fails.
+Each walk takes one request per 100 records, rounded up per table (at least one),
+plus one schema request with `tables`. A content sync takes one walk, or two to
+confirm deletions. Reconciliation always takes two.
+
+For two tables of up to 100 records each with `tables = ["*"]` and fixed readers,
+budget three calls per walk. With daily reconciliation and two walks per content
+sync, these [intervals](../configuration.md#sources) fit a 31-day month.
+
+| [Workspace plan](https://support.airtable.com/articles/7735693959-managing-api-call-limits-in-airtable) | Monthly calls available | `intervals.content` | Calls used |
+| --- | ---: | --- | ---: |
+| Free | 1,000 | `"6h"` | 930 |
+| Team | 100,000 | `"5m"` | 53,754 |
+
+Leave room for retries and other integrations in the workspace. With `sync`,
+each permissions or members run adds two walks per account, including the indexer.
+All accounts share five requests per second per base. On a rate limit without
+a retry time, fyrr waits 30 seconds before retrying the same page.
 
 ## Synchronized access
 
 First [set up `sync`](access.md#set-it-up). Each person needs a personal access token of
-their own, with `data.records:read` for the base:
+their own, with `data.records:read` for the base and `schema.bases:read` only with
+`tables`. A reader gets a record only when their token returns the same indexed
+content. If it hides a populated field, the reader loses access to that record.
 
 ```toml
 [[sources.settings.profiles]]
