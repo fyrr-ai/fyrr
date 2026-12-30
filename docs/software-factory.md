@@ -238,15 +238,14 @@ On Linux x86-64, use the full [binary](deployment.md#downloadable-binaries).
 The reader-only build cannot start the writer. For a pre-release check,
 download `platform-linux-x86_64.zip` from a trusted release workflow run
 into the root of a checkout of that run's commit. Verify the ZIP against
-the artifact digest shown by GitHub. Run this in Bash with `unzip` and
-GNU `env` installed.
+the artifact digest shown by GitHub. Run this in Bash with `unzip` installed.
 
 ```bash
 (
   set -euo pipefail
+  trap '' HUP
   dir=$(mktemp -d)
   trap 'rm -rf "$dir"' EXIT
-  trap 'exit 129' HUP
   trap 'exit 143' TERM
   version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
   file=fyrr-$version-linux-x86_64
@@ -254,7 +253,7 @@ GNU `env` installed.
   unzip -p platform-linux-x86_64.zip "fyrr-$version/$file" > "$dir/$file"
   (cd "$dir" && sha256sum --check --ignore-missing SHA256SUMS)
   install -m 0755 "$dir/$file" "$dir/fyrr"
-  env -i --ignore-signal=HUP HOME="$dir" TMPDIR="$dir" PATH="$PATH" \
+  env -i HOME="$dir" TMPDIR="$dir" PATH="$PATH" \
     FYRR_CI_PREBUILT=1 FYRR_CI_BINARY_DIR="$dir" examples/guides/run ../software-factory
 )
 ```
@@ -265,10 +264,10 @@ with `cp SHA256SUMS "$file" "$dir/"`.
 
 Expect `OK` for the binary and `guides passed` at the end. If verification
 fails, check that the source and downloads come from the same build.
-The script skips the Rust build. On a terminal hangup, the guide can
-finish and stop its services before Bash exits. The exit trap removes
-the temporary installation and embedding cache, leaving the downloads
-in place. The trap cannot run after `SIGKILL`.
+The script skips the Rust build. The subshell ignores `SIGHUP` from the
+start, so closing the terminal can leave the exercise running until it
+finishes. Its exit trap removes the temporary installation and embedding
+cache, leaving the downloads in place. The trap cannot run after `SIGKILL`.
 
 ## Connect a runner
 
