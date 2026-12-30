@@ -31,6 +31,21 @@ ambiguous files. The Bash grammar handles `.sh`, `.bash`, `.bats`, `.bashrc`
 and scripts identified by a shell shebang. Ruby includes `Gemfile` and
 `Rakefile`.
 
+Extractor `ts-7` recognizes `.pyw` as Python. For Jupyter notebooks
+(`.ipynb` or the `ipynb` override), it parses each code cell as Python,
+joining a list of source strings when needed. Markdown, raw cells, outputs
+and metadata stay text. If either `metadata.kernelspec.language` or
+`metadata.language_info.name` specifies a language other than `python`,
+`python3` or `ipython` (case-insensitive), the file gets `text_fallback`
+with `unsupported_grammar`. Missing language information defaults to Python.
+
+A notebook definition and its signature must appear verbatim inside one
+JSON string. Byte offsets and line numbers refer to the original Git blob.
+Definitions split across strings or containing JSON escapes, including
+escaped line breaks, are omitted. Other exact definitions remain available
+with `partial` status and reason `incomplete_parse`. Invalid notebook JSON
+or a syntax error in any code cell gives the same status with no symbols.
+
 Vue and Svelte scripts use JavaScript by default and TypeScript with
 `lang="ts"`. Astro frontmatter and scripts default to TypeScript. Each
 block parses independently at its original byte and line positions.
@@ -64,8 +79,8 @@ the SQL grammar rejects stay text. Embedded SQL uses only the time and
 metadata space left after host definitions. A file can be `parsed` with
 some or all SQL references omitted.
 
-The [matrix](../parity/MATRIX.md) verifies 54 syntax paths with both readers.
-It reports 507 passes offline and 513 with held-out files, zero failures
+The [matrix](../parity/MATRIX.md) verifies 56 syntax paths with both readers.
+It reports 519 passes offline and 525 with held-out files, zero failures
 and an open release.
 
 Some declarations remain searchable only as text. These include the alias

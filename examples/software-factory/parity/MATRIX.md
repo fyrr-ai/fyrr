@@ -7,8 +7,8 @@ measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable | Exit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Offline | 517 | 0 | 2,574 | 357 | 2 |
-| With held-out files | 523 | 0 | 2,568 | 357 | 2 |
+| Offline | 519 | 0 | 2,572 | 357 | 2 |
+| With held-out files | 525 | 0 | 2,566 | 357 | 2 |
 
 ## Reproduce from the repository root
 
@@ -43,7 +43,7 @@ for coverage, and `readers` for timings and storage operations.
 ## Frozen inputs and integrations
 
 - [fyrr CI binaries](https://github.com/fyrr-ai/fyrr/actions/runs/52568707534),
-  full and reader-only 0.2.1, extractor `ts-6`, Python 3.13.15, ripgrep 16.0.0.
+  full and reader-only 0.2.1, extractor `ts-7`, Python 3.13.15, ripgrep 16.0.0.
   Each disposable local deployment uses a full writer with background
   maintenance disabled, two synthetic readers and a trusted administrator.
   Both runs had zero HTTP 429s and zero reader object-store writes. The
@@ -74,16 +74,16 @@ fixed-string line lookup runs first. Both identities must find the literal
 and fetch its revision-checked excerpt (two hits, 512 characters, lexical
 only). A private duplicate tests search and fetch denial including metadata.
 
-Of 138 offline texts, 55 parse and 83 fall back to text. Adding the
-three windows gives 56 parses and two partial files (Click and TypeScript).
+Of 138 offline texts, 57 parse and 81 fall back to text. Adding the
+three windows gives 58 parses and two partial files (Click and TypeScript).
 Unsupported grammar fallback has a reason and earns no syntax or resolution
 credit. The Helm fixture parses as YAML. Its template expression and the
 three windows have no structural labels. Null means unmeasured.
 
-- Fifty-four paths round-trip through [code publication](../code_publication/README.md)
+- Fifty-six paths round-trip through [code publication](../code_publication/README.md)
   with a multibyte comment before the declaration. Both versions must match
   the qualified name, signature, kind, UTF-8 bytes and lines. Syntax
-  is scored beyond discovery and text for `a.js`, `a.mjs`, `a.cjs`, `a.jsx`,
+  is scored beyond discovery and text for `a.pyw`, `a.ipynb`, `a.js`, `a.mjs`, `a.cjs`, `a.jsx`,
   `a.go`, `A.java`, `A.cs`, `A.kt`, `A.kts`, `a.php`, all 24 C, C++, Scala,
   Swift, Ruby, Lua and shell paths, and fourteen more paths. These cover functions
   in Vue, Svelte and Astro, a SQL table, a Terraform variable, two HCL
@@ -92,6 +92,8 @@ three windows have no structural labels. Null means unmeasured.
   job and the Kubernetes resource `job`. Its label value `Needle` tests text
   lookup only. In `query.py` and `query.sh`, check the SQL relation name
   inside the literal. Neither table reference earns resolution credit.
+  The notebook variant inserts a separate `# π` source string and a physical
+  CRLF before the definition. Its span must match the original JSON bytes.
   The frozen `include/a.h` contains only
   `int Needle() { return 1; }`. Both passes use a `cpp` language override
   for that path. The plain `a.h` uses automatic detection.
@@ -99,8 +101,9 @@ three windows have no structural labels. Null means unmeasured.
   to check freshness. Two repositories share a path. A grant changes
   without a content change. The adapter must refuse removed and obsolete
   generations. Strong admin fetches must also find all six renamed files
-  absent from the original namespace after removal. The notebook definition
-  and use spans are native Python AST controls only.
+  absent from the original namespace after removal. Native Python AST
+  controls also check the notebook definition and use spans. Only the
+  definition earns fyrr syntax credit.
 - [Compiler fixtures](../code_scip/README.md) label every call site in nine
   files. Clang 21.1.8 and Go 1.27.3 excerpts cover function references.
   SCIP fixtures also cover module and parameter references. In JavaScript

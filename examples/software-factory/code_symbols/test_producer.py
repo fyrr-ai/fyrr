@@ -43,6 +43,17 @@ CASES = [
         "def unfinished(",
     ),
     (
+        "python",
+        "window.pyw",
+        "windowprobe",
+        '# def ghost(): pass\nmsg = "def ghost(): pass"',
+        "def Žluť():",
+        "function",
+        "def windowprobe(): return '茶'",
+        "def windowprobe():",
+        "def unfinished(",
+    ),
+    (
         "typescript",
         "nested.ts",
         "tsprobe",
@@ -425,6 +436,16 @@ def fixtures():
             File(bad, data + trailing + b"\r\n" + broken.encode(), [], coverage="partial"),
         )
     extra = list(components())
+    signature = "def bookprobe():"
+    body = signature + " return '茶'"
+    prefix = (
+        f'{{"metadata":{{"source":"{body}"}},"cells":[\r\n'
+        f'{{"cell_type":"markdown","source":"{body}"}},\r\n'
+        f'{{"cell_type":"code","outputs":[{{"text":"{body}"}}],"source":["# π\\n",\r\n"'
+    ).encode()
+    data = prefix + body.encode() + b'\\n"]}]}'
+    fact = symbol("ipynb", "bookprobe", signature, (len(prefix), len(prefix) + len(body.encode())))
+    extra.append(("ipynb", File("book.ipynb", data, [fact]), b"def unfinished("))
     for lang, path, before, kind, name, sig, body, tail, broken in FORMATS:
         header = {"sql": "-- π", "markdown": "<!-- π -->"}.get(lang, "# π")
         prefix = header + "\n" + before
@@ -441,6 +462,10 @@ def fixtures():
         files[copy] = lang, replace(file, path=copy)
         bad = "broken/" + file.path
         changed = file.data + b"\r\n" + edit
+        if lang == "ipynb":
+            changed = (
+                file.data.removesuffix(b"]}") + b',{"cell_type":"code","source":"' + edit + b'"}]}'
+            )
         # An unclosed fence is valid Markdown through EOF.
         if lang == "markdown":
             files[bad] = lang, replace(file, path=bad, data=changed)
@@ -624,6 +649,7 @@ def check_cli(context, docs, files, binaries):
     queries.update(
         {term: [path, "copy/" + path, "broken/" + path] for _, path, _, _, term, *_ in FORMATS}
     )
+    queries["bookprobe"] = ["book.ipynb", "copy/book.ipynb", "broken/book.ipynb"]
     queries.update({name: ["one.py", "copy.py", "comments.py"] for name in NAMES})
     assert not context(binaries[0], question="absent")
     assert not context(binaries[0], question=LONG)

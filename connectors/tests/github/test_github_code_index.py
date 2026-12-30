@@ -1,5 +1,6 @@
 """Code selection, exact Git byte coordinates and incremental publication."""
 
+import json
 import sys
 import time
 from dataclasses import replace
@@ -76,20 +77,142 @@ def test_disconnected_scripts(ext, source):
     assert not any("code_symbol" in record for record in meta["sections"])
 
 
-def test_component_scan_budget(monkeypatch):
+@pytest.mark.parametrize("path", ["a.astro", "a.ipynb"])
+def test_scan_budget(monkeypatch, path):
     source = rb"{\" " * 16384
+    if path == "a.ipynb":
+        source = json.dumps(
+            {"cells": [{"cell_type": "code", "source": "#" + source.decode()}]}
+        ).encode()
     start = time.monotonic()
-    render.code_extract.extract("a.astro", source, "", {})
+    render.code_extract.extract(path, source, "", {})
     assert time.monotonic() - start < 1
 
-    # Expire the deadline while scanning an unfinished expression, before any parser runs.
+    # Expire the deadline during the scan, before Tree-sitter runs.
     ticks = iter([0.0, 0.1, 0.3])
     monkeypatch.setattr(
         render.code_extract, "time", SimpleNamespace(monotonic=lambda: next(ticks, 1))
     )
     meta = {}
-    render.code_extract.extract("a.astro", source, "", meta)
+    render.code_extract.extract(path, source, "", meta)
     assert meta["reason"] == "parse_limit"
+
+
+def test_notebook_sources(github, index):
+    index.scope["repositories"][0].update(
+        code=True, code_paths=["*"], language_overrides=[{"path": "book.json", "language": "ipynb"}]
+    )
+    needle = "def Needle(): return 42"
+    unicode_def = "def Čaj(): return '茶'"
+    # All four identical decoys precede the real definition. Source can precede cell_type.
+    book = {
+        "metadata": {"source": needle, "kernelspec": {"language": "IPython"}},
+        "cells": [
+            {"cell_type": "markdown", "source": needle},
+            {"cell_type": "raw", "source": needle},
+            {"cell_type": "code", "outputs": [{"source": needle}], "source": []},
+            {"source": ["# π\n", needle], "cell_type": "code"},
+            {"cell_type": "code", "source": '# 🍵\t"\\/\r\n' + unicode_def + "\n"},
+        ],
+    }
+    text = json.dumps(book, ensure_ascii=False, indent=2).replace("🍵", r"\ud83c\udf75")
+    text = text.replace("/", r"\/")
+    files = {"book.ipynb": text.encode(), "book.json": text.replace("\n", "\r\n").encode()}
+    github.branch(1, files)
+    for doc in index.sync().values():
+        meta = doc["metadata"]["connector_map"]
+        data = files.pop(meta["path"])
+        assert (meta["language"], meta["extraction_status"]) == ("ipynb", "parsed")
+        assert "".join(s["text"] for s in doc["sections"]).encode() == data
+        symbols = [s["code_symbol"] for s in meta["sections"] if "code_symbol" in s]
+        for symbol, body in zip(symbols, [needle, unicode_def], strict=True):
+            start = data.rindex(body.encode())
+            line = 1 + data.count(b"\n", 0, start)
+            assert symbol["signature"] == body.split(" return")[0]
+            assert symbol["source_span"] == dict(
+                start_byte=start,
+                end_byte=start + len(body.encode()),
+                start_line=line,
+                end_line=line,
+            )
+    assert not files
+
+
+@pytest.mark.parametrize(
+    ("data", "reason"),
+    [
+        (b'{"cells":', "incomplete_parse"),
+        (b"[" * 1000, "incomplete_parse"),
+        (b'{"cells":{}}', "incomplete_parse"),
+        (b'{"cells":[],"metadata":{"x":' + b"[" * 1000 + b"]" * 1000 + b"}}", "incomplete_parse"),
+        (b'{"cells":[],"cells":[]}', "incomplete_parse"),
+        (b'{"cells":[{"cell_type":"code","source":[42]}]}', "incomplete_parse"),
+        (
+            rb'{"cells":[{"cell_type":"code","source":["def f():\n","    pass"]}]}',
+            "incomplete_parse",
+        ),
+        (rb'{"cells":[{"cell_type":"code","source":"def f(): return \"x\""}]}', "incomplete_parse"),
+        (rb'{"cells":[{"cell_type":"code","source":"def \u03c0(): pass"}]}', "incomplete_parse"),
+        (
+            b'{"cells":[{"cell_type":"code","source":"def f(): pass"},'
+            b'{"cell_type":"code","source":"def broken("}]}',
+            "incomplete_parse",
+        ),
+        (
+            b'{"cells":[{"cell_type":"code","source":"def f(): pass"}],'
+            b'"metadata":{"kernelspec":{"language":"r"}}}',
+            "unsupported_grammar",
+        ),
+        (
+            b'{"cells":[{"cell_type":"code","source":"def f(): pass"}],'
+            b'"metadata":{"kernelspec":{"language":"python3"},"language_info":{"name":"julia"}}}',
+            "unsupported_grammar",
+        ),
+    ],
+    ids=[
+        "json",
+        "depth",
+        "cells",
+        "nested",
+        "duplicate",
+        "source",
+        "split",
+        "quoted",
+        "escaped",
+        "syntax",
+        "r",
+        "julia",
+    ],
+)
+def test_notebook_fallback(data, reason):
+    meta = {}
+    sections = render.code_extract.extract("a.ipynb", data, "", meta)
+    assert "".join(s.text for s in sections).encode() == data
+    assert meta["language"] == "ipynb"
+    assert meta["extraction_status"] == (
+        "partial" if reason == "incomplete_parse" else "text_fallback"
+    )
+    assert meta["reason"] == reason
+    assert not any("code_symbol" in record for record in meta["sections"])
+
+
+@pytest.mark.parametrize(
+    ("count", "reason", "kept"),
+    [(1, "incomplete_parse", True), (100, "metadata_limit", True), (513, "parse_limit", False)],
+)
+def test_notebook_limits(count, reason, kept):
+    cells = [{"cell_type": "code", "source": "def keep(): pass"}] * count
+    if count == 1:
+        cells.append({"cell_type": "code", "source": ["def dr", "op(): pass"]})
+    data = json.dumps({"cells": cells}).encode()
+    meta = {}
+    sections = render.code_extract.extract("a.ipynb", data, "", meta)
+    assert "".join(s.text for s in sections).encode() == data
+    assert meta["reason"] == reason
+    assert meta["extraction_status"] == ("partial" if kept else "text_fallback")
+    assert len(json.dumps(meta, separators=(",", ":")).encode()) <= 16384
+    names = [s["code_symbol"]["qualified_name"] for s in meta["sections"] if "code_symbol" in s]
+    assert set(names) == ({"keep"} if kept else set())
 
 
 def test_yaml_and_markdown(github, index):
@@ -279,6 +402,8 @@ def test_selected_code(github, index, monkeypatch):
             "# 🍵\r\nclass Čaj:\r\n    def brew(self):\r\n        pass\r\n",
             "Čaj.brew",
         ),
+        "src/app.pyw": ("python", "# 🍵\r\ndef brew(): return '茶'\r\n", "brew"),
+        "src/broken.pyw": ("python", "def unfinished(", None),
         "src/ui.ts": ("typescript", "export class Čaj { brew() { return '茶' } }", "Čaj.brew"),
         "src/cup.js": ("javascript", "// 茶\r\nclass Čaj { brew() {} }", "Čaj.brew"),
         "src/view.jsx": ("jsx", "// 茶\r\nconst brew = () => <b>茶</b>;", "brew"),
@@ -653,6 +778,7 @@ def test_large_fallback_keeps_original_reason(github, index):
     source = "茶\n" * (1 << 18)
     reasons = {
         "src/Big.odd": "unsupported_grammar",
+        "src/Big.ipynb": "parse_limit",
         "src/Big.vue": "parse_limit",
         "src/Big.kt": "parse_limit",
     }

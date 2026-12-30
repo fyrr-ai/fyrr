@@ -177,6 +177,8 @@ FRESHNESS = ("a.rs", "a.py", "a.pyi", "py-script", "a.ts", "a.tsx")
 SIGNATURES = {
     "a.rs": "fn Needle()",
     "a.py": "def Needle():",
+    "a.pyw": "def Needle():",
+    NOTEBOOK: "def Needle():",
     "a.pyi": "def Needle() -> int:",
     "py-script": "def Needle():",
     "a.ts": "function Needle(): number",
@@ -251,7 +253,10 @@ def syntax(path, data, info):
         "query.py": b'")',
         "query.sh": b"'",
     }
-    gold = lookup.location(data, start, len(data.removesuffix(suffix.get(path, b""))))
+    end = len(data.removesuffix(suffix.get(path, b"")))
+    if path == NOTEBOOK:
+        end = start + len(b"def Needle(): return 42")
+    gold = lookup.location(data, start, end)
     kind = "class" if SIGNATURES[path] == "class Needle" else "function"
     kind = {
         "a.sql": "table",
@@ -496,6 +501,11 @@ def revisions(rows, files, docs, work, writer, ann, ben):
     # Keep the shebang first. A multibyte comment separates byte and character offsets.
     original = {}
     for p, sig in SIGNATURES.items():
+        if p == NOTEBOOK:
+            original[p] = (
+                docs[p]["text"].replace('"def Needle', '"# π\\n",\r\n"def Needle').encode()
+            )
+            continue
         language = files[p]["language"]
         if language in {"CI", "Kubernetes", "PythonSQL", "ShellSQL", "Markdown"}:
             comment = "<!-- π -->" if language == "Markdown" else "# π"

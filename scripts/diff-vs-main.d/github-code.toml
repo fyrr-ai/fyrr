@@ -1,0 +1,60 @@
+storage = ["local"]
+
+[fixture]
+documents = 1
+
+[fixture.fake]
+request_log = true
+script = "github/fake_github.py"
+env = { FYRR_TEST_GITHUB_KEY = "private_key" }
+source = """
+[[sources]]
+id = "github"
+type = "github"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+app_id = 10
+installation_id = 20
+account_id = 30
+private_key = { env = "FYRR_TEST_GITHUB_KEY" }
+api_endpoint = "{endpoint}"
+[[sources.scope.repositories]]
+id = 1
+branch = "main"
+code = true
+code_paths = ["*"]
+"""
+
+[[step]]
+name = "read selected Python files"
+fake = [
+  { op = "branch", args = { repo_id = 1, files = { "window.pyw" = "def window(): pass", "book.ipynb" = '{"cells":[{"cell_type":"code","source":["def book(): pass"]}]}' } } },
+]
+run = ["writer", "sync", "github", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "publish both files"
+host = "commit"
+run = ["writer", "commit"]
+# Lance reads this auxiliary file two or three times during the same commit.
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
+snapshot = false
+
+[[step]]
+name = "rescan unchanged Python files"
+run = ["writer", "sync", "github", "--kind", "content"]
+snapshot = false
+
+[[expect]]
+match = '^read selected Python files \| report\[0\]: (.*)"cache_misses": 2(.*)"cache_misses": 2(.*)"sections": 2(.*)"sections": 2(.*) -> \1"cache_misses": 3\2"cache_misses": 3\3"sections": 3\4"sections": 3\5$'
+why = "The notebook definition starts a new section after the JSON prefix. Both files keep their original bytes."
+
+[[expect]]
+match = '^rescan unchanged Python files \| request GET ok dataset\.lance/data/\{hex\}\.lance: 5 -> 7$'
+why = "The extra section adds two data reads to this two-file rescan. The GitHub request log is unchanged."
+
+[[expect]]
+match = '^rescan unchanged Python files \| requests by kind GET dataset\.lance: 11 -> 13$'
+why = "The same two reads also count toward the dataset total."
