@@ -79,9 +79,8 @@ the SQL grammar rejects stay text. Embedded SQL uses only the time and
 metadata space left after host definitions. A file can be `parsed` with
 some or all SQL references omitted.
 
-The [matrix](../parity/MATRIX.md) verifies 56 syntax paths with both readers.
-It reports 519 passes offline and 525 with held-out files, zero failures
-and an open release.
+See the [coverage matrix](../parity/MATRIX.md) for current syntax paths,
+both reader builds, held-out results and release gaps.
 
 Some declarations remain searchable only as text. These include the alias
 in C's `typedef struct { ... } Name;`, Swift `init`, `deinit` and `subscript`,
@@ -148,17 +147,33 @@ The connector rechecks selected files when that stamp or
 
 ## Reproduce the decision
 
-Run from the checkout root with `FYRR_BIN` set to the full executable.
-The first command needs the locked connector packages. The second adds
-two comparison packages to a disposable environment. Both run locally
-without embeddings, a GitHub account or an external database.
+Export `FYRR_BINARY` and `FYRR_READER_BIN` as absolute paths for the full and
+reader-only executables. These commands run from the checkout root. The
+first two uv commands prepare the locked connector environment and cache
+the optional comparison packages. Only setup needs package access.
 
 ```sh
-uv run --project connectors --locked --all-extras python examples/software-factory/code_index/replay.py "$FYRR_BIN"
-uv run --project connectors --locked --all-extras --with cocoindex==1.4.1 --with semantic-text-splitter==0.33.6 python examples/software-factory/code_index/compare.py "$FYRR_BIN"
+d=examples/software-factory/code_index
+mkdir -p target
+uv sync --project connectors --locked --all-extras
+uv run --project connectors --locked --all-extras --with cocoindex==1.4.1 --with semantic-text-splitter==0.33.6 python -V
+connectors/.venv/bin/python "$d/replay.py" "$FYRR_BINARY"
+connectors/.venv/bin/python -m pytest -q "$d/test_compare.py"
+uv run --offline --project connectors --locked --all-extras --with cocoindex==1.4.1 --with semantic-text-splitter==0.33.6 python "$d/compare.py" >target/comparison.jsonl
 ```
 
-The first command drives a synthetic GitHub server through real
+For just the two built-in baselines run
+`connectors/.venv/bin/python "$d/compare.py" --quick`. With no second
+executable the comparison uses only the full reader. Without the optional
+packages the default sweep reports the missing arms on stderr and runs
+the built-in size variants. Expect 13 JSON lines for the full sweep.
+All services use loopback and temporary local storage. There are no
+embeddings, GitHub credentials or paid services. The script disables
+CocoIndex usage tracking.
+
+### Production connector replay
+
+`replay.py` drives a synthetic GitHub server through real
 `writer sync`, `writer commit` and HTTP reads with two independent keys.
 It stops after staging the edit, checks the old publication, restarts
 sync and checks the new one after commit. It also compares all remaining
@@ -174,51 +189,127 @@ file texts with a clean import. One local run gave these counts.
 | Change access | 15 | 0 | 0 | 0 |
 | Clean import | 54 | 10 | 10 | 0 |
 
-The second command holds selection fixed. It uses three synthetic files,
-one file each from locked Requests and PyJWT wheels, plus calls to the
-five tested names and one absent definition. All arms use the same
-closed HTTP writer, three hits and 400 characters per excerpt. A hit
-counts if the excerpt contains the expected declaration. Every arm
-also returned the call-only file for every name and the absent definition.
-These are false positives for a definition lookup.
+### Splitter and runtime comparison
 
-| Splitter | Size / overlap | Initial rows | Text bytes | Declarations / 5 | Median update ms |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Legacy | 16384 / 0 | 6 | 8509 | 4 | 73.8 |
-| Tree-sitter | 4096 / 0 | 42 | 8436 | 3 | 80.6 |
-| Rust text-splitter | 500 / 0 | 28 | 8353 | 4 | 76.0 |
-| Rust text-splitter | 1000 / 150 | 17 | 8840 | 5 | 80.8 |
-| CocoIndex splitter alone | 1000 / 150 | 15 | 8871 | 5 | 84.7 |
-| CocoIndex SDK target | 1000 / 150 | 15 | 8871 | 5 | 81.6 |
+One Linux x86-64 run used [both CI builds](https://github.com/fyrr-ai/fyrr/actions/runs/52755446969)
+of fyrr 0.2.1 at `6873baf16`, Python 3.13.15 and extractor `ts-7`.
+Each arm starts a fresh process, one closed HTTP writer and two independent
+reader mirrors. Both readers check the same publication. The eight selected
+files total 20,714 UTF-8 bytes. The SHA-256 of the sorted JSON corpus is
+`ed437628f2096719be552278a94a90365b0ede73970869bcdd43291fef059ad4`.
 
-Each arm runs in a fresh process. The script prints stage times, Python
-process CPU and peak RSS, splitter CPU and written rows and bytes.
-Tree-sitter limits bytes. The other splitters size by characters.
-The median covers edit, rename, delete and access change in one run.
-The HTTP comparison rewrites the remaining rows for access changes.
-Only the first replay exercises the production permission feed.
-The direct comparison arms keep an in-memory change list. The SDK
-reopens its checkpoint. Their recovery guarantees differ.
+- The original five probes cover Rust, Python and TypeScript from the
+  replay, Requests 2.34.2 (`requests/structures.py`) and PyJWT 2.15.1
+  (`jwt/utils.py`).
+- Four held-out probes use two more locked upstream files. They cover
+  `intranges_from_list` and `intranges_contain` in idna 3.20
+  (`idna/intranges.py`), plus `start_connect` and `get_connect_duration`
+  in urllib3 2.8.0 (`urllib3/util/timeout.py`).
+- `calls.py` calls all nine names and `absentdefinition`, which has no
+  declaration. A ninth file, `excluded.txt`, must stay out of the index.
 
-**Keep the existing GitHub publisher and optional Tree-sitter map.**
-The strongest keyword excerpts here came from the other splitters.
-None excluded calls. Keep exact syntax separate from ranking. The SDK
-target showed the same recall as its splitter alone and missed the
-20% cost reduction threshold. This small Python replay cannot establish
-native Rust performance or full-repository recall. Before changing the
-runtime, repeat on larger held-out trees with equal recovery guarantees.
-Require a demonstrated correctness or recall gain, or at least 20% lower
-median update cost. Cross-file bindings need separate resolution evidence.
+Each strong keyword query gets three hits and 400 characters per excerpt.
+Count a name once if its expected declaration appears in the right file's
+excerpt. The held-out score is a subset of the total. Count a decoy once
+per query returning the call-only file. Count all hits for the absent
+definition. These are false positives for definition lookup.
+
+Tree-sitter bounds sections in bytes. Legacy uses the file renderer with
+a 16,384-byte path-prefix budget. CodeSplitter and RecursiveSplitter use
+characters. Direct and SDK rows use the same RecursiveSplitter. The
+latter adds the Python SDK target and reopens its checkpoint each turn.
+
+Rows, bytes, load and parse CPU below are for first import. Peak RSS is
+the process high-water mark across stages. Update time includes splitting
+and waiting for the writer. Its median takes one edit, rename, delete and
+rights change each. Selection and verification are outside that timer.
+
+| Arm | Size / overlap | Rows | Bytes | Exact / 9 | Held out / 4 | Load ms | Parse CPU ms | Peak KiB | Median update ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Legacy | 16384 / 0 | 8 | 20829 | 7 | 3 | 416.95 | 2.14 | 46236 | 276.23 |
+| Tree-sitter | 4096 / 0 | 60 | 20714 | 7 | 4 | 842.76 | 171.53 | 118256 | 327.49 |
+| Tree-sitter | 500 / 0 | 82 | 20714 | 7 | 4 | 761.28 | 227.72 | 119608 | 386.16 |
+| Tree-sitter | 1000 / 0 | 67 | 20714 | 7 | 4 | 690.35 | 230.22 | 119904 | 338.56 |
+| CodeSplitter | 500 / 0 | 76 | 20391 | 8 | 4 | 522.83 | 4.65 | 51316 | 542.60 |
+| CodeSplitter | 1000 / 0 | 41 | 20551 | 9 | 4 | 278.50 | 4.52 | 51788 | 362.25 |
+| CodeSplitter | 1000 / 150 | 41 | 21454 | 9 | 4 | 236.51 | 4.01 | 51816 | 231.99 |
+| Recursive direct | 500 / 0 | 61 | 20605 | 8 | 4 | 283.07 | 8.19 | 70120 | 249.44 |
+| Recursive direct | 1000 / 0 | 32 | 20655 | 8 | 4 | 478.49 | 7.67 | 70844 | 246.06 |
+| Recursive direct | 1000 / 150 | 32 | 21515 | 9 | 4 | 424.12 | 6.42 | 70472 | 229.80 |
+| Recursive SDK | 500 / 0 | 61 | 20605 | 8 | 4 | 455.86 | 4.76 | 77652 | 255.97 |
+| Recursive SDK | 1000 / 0 | 32 | 20655 | 8 | 4 | 346.89 | 9.21 | 78188 | 273.78 |
+| Recursive SDK | 1000 / 150 | 32 | 21515 | 9 | 4 | 417.02 | 10.21 | 77604 | 373.31 |
+
+All 13 arms returned the call-only file for **9/9** names and one hit
+for the absent definition. Both mirrors agreed on every score. All 13
+passed the edit, rename, deletion and revocation checks. The old text
+disappeared, the old and deleted IDs could no longer be fetched, and
+only the new reader could fetch the seven remaining files.
+
+The stage breakdown below is for Tree-sitter at 4,096 bytes. GitHub counts
+include blob reads. HTTP counts are writer and combined reader requests,
+including verification pages. Storage writes count object-store operations
+other than GET, HEAD and LIST during selection and update. Rows and bytes
+count submitted section text, including overlap, checked by fetching every
+page on both mirrors. CPU and peak RSS cover the Python process including
+the loopback GitHub fixture and native extensions, excluding fyrr processes.
+Parse CPU is part of update CPU. All times are milliseconds.
+
+| Stage | GitHub / blobs | HTTP writes / reads | Storage writes | Rows / bytes | Select ms | Select CPU | Update ms | Update CPU | Parse CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| load | 31 / 8 | 1 / 40 | 31 | 60 / 20714 | 248.59 | 252.81 | 842.76 | 172.91 | 171.53 |
+| idle | 8 / 0 | 0 / 2 | 0 | 0 / 0 | 117.67 | 119.30 | 0.01 | 0.02 | 0.00 |
+| edit | 9 / 1 | 1 / 6 | 25 | 2 / 51 | 71.19 | 71.83 | 491.83 | 1.75 | 0.15 |
+| rename | 8 / 0 | 1 / 6 | 25 | 2 / 51 | 93.39 | 94.57 | 350.32 | 1.28 | 0.22 |
+| delete | 8 / 0 | 1 / 4 | 23 | 0 / 0 | 213.40 | 215.88 | 208.04 | 0.87 | 0.00 |
+| rights | 15 / 0 | 1 / 32 | 25 | 58 / 20662 | 101.51 | 103.45 | 304.65 | 6.21 | 5.03 |
+
+All arms made the same number of GitHub and writer requests. CodeSplitter at
+500 characters needed two extra reader requests each on load and rights
+because one file exceeded 32 records. All idle checks made zero blob
+reads, writer requests and object-store writes. Background maintenance
+was disabled for the comparison.
+
+The comparison uses the connector's GitHub tree, blob validation and
+permission feed. A shared selection algorithm caches blobs by SHA, so a
+rename reuses the bytes. The HTTP target reapplies grants by rewriting
+the remaining documents. The production replay above reads the renamed
+blob again and applies grants independently. Only the SDK arm reopens
+a second checkpoint. The other comparison arms diff in memory.
+
+### Decision
+
+**Ship one path, the direct GitHub connector with bounded 4,096-byte
+Tree-sitter sections.** Its extractor identified 9/9 declarations in the
+expected files and zero definitions in the call-only file. The HTTP
+comparison scores text alone. Its keyword excerpts missed `lower_items`
+and `force_bytes`. CodeSplitter and RecursiveSplitter reached 9/9 at
+1,000 characters with 150 overlap, but still returned all the decoys.
+Keep exact definitions separate from keyword ranking.
+
+Adopt another incremental runtime only for a demonstrated correctness
+or recall gain, or at least 20% lower median small-update cost with equal
+guarantees. At each matched size and overlap, adding the SDK preserved
+the same recall and increased the median. At 1,000 / 150 the threshold
+was 183.84 ms against the direct splitter's 229.80 ms. The SDK took
+373.31 ms. This small, single-run Python comparison cannot establish
+recovery parity, native Rust performance or whole-repository recall.
+
+Use the [coherent publication checks](https://github.com/fyrr-ai/fyrr/issues/2236)
+before treating a revision as complete across batches, lost replies and
+revocations. Confirmed callers, callees and cross-repository bindings
+require [revision-matched resolution evidence](https://github.com/fyrr-ai/fyrr/issues/2238).
+A name match alone leaves the target unknown.
 
 ## Replay an interrupted rename
 
 The [publication example](../code_publication/) can also take the GitHub
 connector's incremental file sections and repository grants. From the
-checkout root, set `FYRR_BIN` and `FYRR_READER_BIN` to the absolute paths of
+checkout root, set `FYRR_BINARY` and `FYRR_READER_BIN` to the absolute paths of
 the full and reader-only executables. Run
 
 ```sh
-PATH="$(dirname "$FYRR_BIN"):$PATH" FYRR_READER_BIN="$FYRR_READER_BIN" uv run --project clients/python --locked pytest clients/python/tests/test_factory_code_publication.py -s
+PATH="$(dirname "$FYRR_BINARY"):$PATH" FYRR_READER_BIN="$FYRR_READER_BIN" uv run --project clients/python --locked pytest clients/python/tests/test_factory_code_publication.py -s
 ```
 
 Expect one passing test. It checks each scan against a frozen Git manifest,
