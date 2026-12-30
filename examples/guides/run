@@ -19,7 +19,7 @@ DRIVER_PID=
 # Stop the guide's shell, whose own trap stops the services it started, then
 # remove the work directory. A signal to the runner ends in the same cleanup.
 cleanup() {
-  trap '' TERM
+  trap '' TERM INT
   if [[ -n "$DRIVER_PID" ]]; then
     kill "$DRIVER_PID" 2>/dev/null || true
     wait "$DRIVER_PID" 2>/dev/null || true

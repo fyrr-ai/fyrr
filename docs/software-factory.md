@@ -245,7 +245,7 @@ the artifact digest shown by GitHub. Run this in Bash with `unzip` installed.
   set -euo pipefail
   trap '' HUP
   dir=$(mktemp -d)
-  trap 'rm -rf "$dir"' EXIT
+  trap 'trap "" TERM INT; rm -rf "$dir"' EXIT
   trap 'exit 143' TERM
   version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
   file=fyrr-$version-linux-x86_64
@@ -267,7 +267,8 @@ fails, check that the source and downloads come from the same build.
 The script skips the Rust build. The subshell ignores `SIGHUP` from the
 start, so closing the terminal can leave the exercise running until it
 finishes. Its exit trap removes the temporary installation and embedding
-cache, leaving the downloads in place. The trap cannot run after `SIGKILL`.
+cache, leaving the downloads in place. Repeated or forced interruptions
+can leave temporary files behind. The trap cannot run after `SIGKILL`.
 
 ## Connect a runner
 
