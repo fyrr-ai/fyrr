@@ -40,7 +40,7 @@ resolves the re-export `retry as send` and the import `send as rerun`.
 It gives the overloads on each type the same identity. Neither the interface
 call nor the inherited method call proves which implementation will run.
 
-The [parity replay](../parity/MATRIX.md) also checks three small compiler
+The [parity replay](../parity/MATRIX.md) also checks Clang and Go compiler
 excerpts. To reproduce them from the repository root on x86-64 Linux, use
 Ubuntu LLVM 21.1.8 and Go 1.27.3 installed with mise. These commands compare
 the output byte for byte. Run them only in an approved build environment.
@@ -71,6 +71,58 @@ stamp and pinned hashes, including `meter.h` and `go.mod`, before matching
 tokens and roles to syntax. Clang positions are one-based byte columns.
 Go offsets count bytes from zero. No compiler runs during loading or queries.
 
+### Reproduce the instruction excerpts
+
+The [exporter](fixtures/emit-ops) keeps the opcode and operand of each
+call in the straight-line `run` bodies. Run it in an approved build on
+Linux x86-64. From the repository root, cache these Debian Bookworm
+packages and their dependencies, then disconnect the compiler from the
+network. Use a Debian snapshot with the listed packages if a mirror
+has rotated them out.
+
+```sh
+cd examples/software-factory/code_scip/fixtures
+debian=debian@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+cache=$(mktemp -d)
+out=$(mktemp -d)
+docker run --rm -v "$cache:/var/cache/apt/archives" "$debian" sh -ec '
+  apt-get update
+  apt-get -dy --no-install-recommends install \
+    openjdk-17-jdk-headless=17.0.21.1+2-1~deb12u1 kotlin=1.3.31+ds1-1 scala=2.11.12-5 \
+    mono-mcs=6.8.0.105+dfsg-3.3+deb12u1 mono-utils=6.8.0.105+dfsg-3.3+deb12u1 \
+    php8.2-cli=8.2.37-1~deb12u1 php8.2-opcache=8.2.37-1~deb12u1 \
+    ruby ruby3.1=3.1.7+really3.1.2-0+deb12u1 lua5.4=5.4.4-3+deb12u1'
+docker run --rm --network none -v "$PWD:/src:ro" -w /src -v "$cache:/packages:ro" \
+  -v "$out:/out" "$debian" sh -ec '
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get -y --no-install-recommends install /packages/*.deb
+  sh emit-ops /out'
+swift=swift@sha256:9096456b6dd5f3dcb1f64152601de3d96f40e48ac98354fefa9ffa9abf2dd6bf
+docker run --rm --network none -v "$PWD/matrix:/src:ro" -w /src "$swift" \
+  swiftc -emit-silgen orders.swift | awk '
+    $3 == "function_ref" && $4 ~ /retry/ {print $3, $4}
+    $3 == "witness_method" && /#Service.retry/ {print $3, $8}' >"$out/swift.ops"
+for file in matrix/*.ops; do diff -u "$file" "$out/${file##*/}" || exit 1; done
+```
+
+Java and Kotlin compile to identical static calls. Scala invokes private
+methods. JVM descriptors, Mono IL signatures and Swift 6.1.2 function
+references distinguish integer and double overloads. Interface and
+protocol dispatch stay uncertain. PHP OPcache identifies a direct
+function call. Lua loads a captured local closure into the call register.
+Neither method lookup proves a target. Both Ruby VM sends are dynamic,
+including the implicit receiver.
+
+These excerpts lack complete token spans. Only use them with the pinned
+sources and manifest. The loader pairs instructions with Tree-sitter
+callee tokens in source order, checking the enclosing function, literal
+arguments and unique definitions. It does not handle arbitrary control
+flow, rebinding or inlining. The shell sample has syntax evidence only.
+Component templates, schema and query languages, build files and
+infrastructure formats retain their [declaration and text coverage](../code_index/README.md).
+
+### Coverage and cost
+
 - **Syntax** costs one local Tree-sitter parse per file. A possible invocation has
   a byte span and an unknown target (`None`). `syntax_coverage` reports
   (calls also found by default tags, calls found by walking the tree).
@@ -81,8 +133,8 @@ Go offsets count bytes from zero. No compiler runs during loading or queries.
   Java tags arguments and C# tags member sends. Go can parse `f[T](x)` as
   a conversion, so it counts only as a possible invocation. All six
   probes use CRLF and UTF-8. Equal names across languages give no edges.
-  Other languages in the [declaration matrix](../code_symbols/labelled_sources.py)
-  have unknown coverage.
+  Kotlin, Scala, Swift and shell have no default tag query in this replay.
+  Ruby and Lua have both default tags and a direct walk.
 - **Compiler evidence** costs an isolated build plus hashing and decoding.
   Supply `load` with immutable sources and a trusted manifest binding the build
   stamp, source SHA-256 digests and artifact SHA-256 to the approved bytes.
@@ -105,8 +157,8 @@ Go offsets count bytes from zero. No compiler runs during loading or queries.
 - **Service contracts** use an approved [OpenAPI operation](fixtures/matrix/openapi.json).
   Pass `View` the two project and stamp pairs, schema path in the client project,
   route, method, approved digest and schema bytes as in [the test](test_graph.py).
-  The reader must have access to the schema. The operation names exact
-  SCIP identities in `x-scip-client` and `x-scip-handler`. Both definitions must
+  The reader must have access to the schema. Duplicate JSON keys invalidate
+  the contract. The operation names exact SCIP identities in `x-scip-client` and `x-scip-handler`. Both definitions must
   be unique, readable and current. Use `references=True` to follow this link.
   It proves a binding and says nothing about runtime dispatch.
 - **Traversal** rebuilds a filtered view per request with current branch heads

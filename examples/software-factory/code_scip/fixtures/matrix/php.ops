@@ -1,0 +1,2 @@
+INIT_FCALL string("retry")
+INIT_METHOD_CALL string("retry")
