@@ -1,4 +1,4 @@
-"""Anonymous reads of regular posts in selected Discourse topics."""
+"""Anonymous reads of regular posts in selected Discourse topics or categories."""
 
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -11,6 +11,7 @@ from .._snapshot import Document
 from .._snapshot_http import client
 from ..arrow import Delete
 from ..connector import ListingBatch
+from .categories import categories, positive_id
 from .config import Scope, Settings
 
 BATCH_SIZE = 20
@@ -41,23 +42,69 @@ class Discourse(PublicSnapshot[Settings, Scope]):
         # Keep requests anonymous even if an earlier response set a session cookie.
         with client(self.context.settings.api_endpoint, {}) as api:
             api.session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=()))
-            seen: set[int] = set()
+            scope = self.context.scope
+            if scope.categories is not None:
+                docs = _latest(api, categories(api, scope.categories))
+            else:
+                assert scope.topic_ids is not None
+                docs = self._topics(api, scope.topic_ids)
             readable: bool | None = None
-            for topic in self.context.scope.topic_ids:
-                for doc in _topic(api, topic, seen):
-                    if doc is None:
-                        self._missing_stream = True
-                        doc = Document(
-                            f"discourse:topic:{topic}",
-                            "discourse-topic",
-                            f"{api.origin}/t/{topic}",
-                            "",
-                            "\0",
-                        )
-                    readable = readable or self._readable(doc)
-                    yield doc
+            for doc in docs:
+                readable = readable or self._readable(doc)
+                yield doc
             if readable is False:
                 raise ValueError("discourse_topic_invalid")
+
+    def _topics(self, api, topics: list[int]) -> Iterator[Document]:
+        seen: set[int] = set()
+        for topic in topics:
+            for doc in _topic(api, topic, seen):
+                if doc is None:
+                    self._missing_stream = True
+                    doc = Document(
+                        f"discourse:topic:{topic}",
+                        "discourse-topic",
+                        f"{api.origin}/t/{topic}",
+                        "",
+                        "\0",
+                    )
+                yield doc
+
+
+def _latest(api, selected: dict[int, bool]) -> Iterator[Document]:
+    before = None
+    while True:
+        params: dict[str, int] = {} if before is None else {"before": before}
+        data = api.get("/posts.json", params=params)
+        error = ValueError("invalid_page")
+        if not isinstance(data, dict) or data.keys() != {"latest_posts"}:
+            raise error
+        posts = entries(data["latest_posts"], error)
+        if len(posts) > 50 or (not posts and before is None):
+            raise error
+        # Even a short page needs an explicit end before we can confirm deletions.
+        if not posts:
+            return
+        for post in posts:
+            identity = positive_id(post.get("id"))
+            if before is not None and identity >= before:
+                raise error
+            before = identity
+            # Discourse sets truncated on the excerpt. We read the full cooked body.
+            if post.keys() & {"error", "errors", "partial"}:
+                raise error
+            if (
+                post.get("archetype", "regular") != "regular"
+                or post.get("topic_archetype", "regular") != "regular"
+            ):
+                continue
+            category = positive_id(post.get("category_id"))
+            if category not in selected:
+                raise error
+            if selected[category]:
+                topic = positive_id(post.get("topic_id"))
+                title = _title(post.get("topic_title"))
+                yield from _documents([post], {identity}, topic, title, api.origin)
 
 
 def _get(api, path, params, *, single=True):
@@ -93,6 +140,10 @@ def _posts(data) -> list[dict]:
             raise error
 
 
+def _title(value) -> str:
+    return value if isinstance(value, str) and value.strip() else "\0"
+
+
 def _topic(client, topic: int, seen: set[int]) -> Iterator[Document | None]:
     data = _get(client, f"/t/{topic}.json", {})
     if data is None:
@@ -120,9 +171,7 @@ def _topic(client, topic: int, seen: set[int]) -> Iterator[Document | None]:
     stream = data["post_stream"].get("stream")
     if not isinstance(stream, list):
         raise error
-    title = data.get("title")
-    if not isinstance(title, str) or not title.strip():
-        title = "\0"
+    title = _title(data.get("title"))
     count = len(stream)
     if count > MAX_ENTRIES:
         raise ValueError("document_limit")
