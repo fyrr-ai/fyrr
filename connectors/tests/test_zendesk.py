@@ -535,6 +535,49 @@ def test_ticket_export_removals(zendesk, monkeypatch, refresh, subject, pages, l
     assert [s["text"] for s in edited["sections"]] == ["Přístup", "Answer"]
 
 
+@pytest.mark.parametrize("refresh", [False, True], ids=["export", "refresh"])
+def test_oversized_ticket_pages(zendesk, monkeypatch, refresh):
+    _, calls, origin, replies = zendesk
+    settings = {"api_endpoint": origin, "access_token": {"env": "FYRR_ZENDESK_ACCESS_TOKEN"}}
+    monkeypatch.setattr("fyrr_connectors._http.MAX_RESPONSE", 1024)
+    now = 1_800_000_000
+    monkeypatch.setattr("fyrr_connectors.zendesk.connector.time", lambda: now)
+    known = {}
+
+    def read(cursor, *pages):
+        calls.clear()
+        replies["Bearer test-bearer"] = list(pages)
+        [batch] = synced(settings, {"tickets": ["*"]}, known, fixed=True).content(cursor)
+        return batch
+
+    other = TICKET | {"id": 43}
+    first = read(None, export("a", TICKET, other), comments(COMMENT), comments(COMMENT))
+    known.update((r["root_id"], r["source_revision"]) for r in first.changes.to_pylist())
+    large = TICKET | {"description": "x" * 1024}
+    if refresh:
+        now += 900
+        big = {"tickets": [large, other]}
+        with pytest.raises(ValueError, match="response_limit"):
+            read(first.cursor, export("a"), big, {"tickets": [large]})
+        pages = [export("a"), big, {"tickets": []}, {"tickets": []}, {"tickets": [other]}]
+    else:
+        big = export("b", large)
+        with pytest.raises(ValueError, match="response_limit"):
+            read(first.cursor, *[big] * 10)
+        assert calls[-1][1]["per_page"] == ["1"]
+        pages = [big, export("b", {"id": 42, "status": "deleted"}, other)]
+    changed = read(first.cursor, *pages, edited_comments("Answer"))
+    if refresh:
+        assert [q["ids"] for _, q in calls[1:-1]] == [["42,43"], ["42"], ["42"], ["43"]]
+    else:
+        assert calls[1][1] == {**calls[0][1], "cursor": ["a"], "per_page": ["500"]}
+    after, _, marker = json.loads(changed.cursor.split(":", 1)[1])
+    assert (after, marker) == (("a", 43) if refresh else ("b", 0))
+    deleted, edited = changed.changes.to_pylist()
+    assert (deleted["op"], deleted["root_id"]) == ("delete", "zendesk:ticket:42")
+    assert [s["text"] for s in edited["sections"]] == ["Přístup", "Answer"]
+
+
 def test_ticket_export(zendesk, monkeypatch):
     _, calls, origin, replies = zendesk
     settings = {"api_endpoint": origin, "access_token": {"env": "FYRR_ZENDESK_ACCESS_TOKEN"}}
@@ -566,6 +609,7 @@ def test_ticket_export(zendesk, monkeypatch):
     notes = [private | {"id": i} for i in range(9, 108)]
     stream = read(
         None,
+        export("large", TICKET | {"description": "x" * 4096}),
         export("a+/=", TICKET, end=False),
         {"comments": [COMMENT], "meta": {"has_more": True, "after_cursor": "more"}},
         comments(*notes, reply),
@@ -588,7 +632,11 @@ def test_ticket_export(zendesk, monkeypatch):
         path,
         {"support_type_scope": ["all"], "start_time": [str(now - 30 * 86400)]},
     )
-    assert calls[-1] == (path, {"support_type_scope": ["all"], "cursor": ["a+/="]})
+    assert calls[1] == (path, {**calls[0][1], "per_page": ["500"]})
+    assert calls[-1] == (
+        path,
+        {"support_type_scope": ["all"], "cursor": ["a+/="], "per_page": ["500"]},
+    )
 
     for broken in (
         export("a+/=", closed, end=False),

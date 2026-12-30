@@ -260,22 +260,31 @@ def _tickets(client, ids: list[int]) -> Iterator[Document]:
             raise ValueError("zendesk_visibility_invalid")
 
 
-def _export(api, params, seen):
+def _export(api, position, seen, size):
     # Zendesk defaults to human agents and otherwise omits AI agent tickets.
-    page = api.get(
-        "/api/v2/incremental/tickets/cursor", params={"support_type_scope": "all", **params}
-    )
+    params = {"support_type_scope": "all"}
+    params["cursor" if isinstance(position, str) else "start_time"] = position
+    while True:
+        if size < _EXPORT_SIZE:
+            params["per_page"] = size
+        try:
+            page = api.get("/api/v2/incremental/tickets/cursor", params=params)
+            break
+        except ValueError as exc:
+            if exc.args != ("response_limit",) or size == 1:
+                raise
+            size //= 2
     error = ValueError("invalid_page")
     if not isinstance(page, dict) or page.keys() & {"error", "errors", "partial", "truncated"}:
         raise error
     tickets = _entries(page.get("tickets"), error)
     after, end = page.get("after_cursor"), page.get("end_of_stream")
     if (
-        len(tickets) > _EXPORT_SIZE
+        len(tickets) > size
         or not isinstance(end, bool)
         or not isinstance(after, str)
         or not re.fullmatch(r"[!-~]{1,4096}", after)
-        or (after in seen and (tickets or not end or params.get("cursor") != after))
+        or (after in seen and (tickets or not end or position != after))
         or (not tickets and not end)
     ):
         raise error
@@ -290,20 +299,30 @@ def _export(api, params, seen):
         ):
             raise ValueError("invalid_snapshot")
         ids.add(identity)
-    return tickets, after, end
+    return tickets, after, end, size
 
 
-def _refresh(api, ids):
+def _refresh(api, ids, *, confirm=False):
     # A missing ticket needs a second complete read. Never infer a delete from a failure.
     for offset in range(0, len(ids), _PAGE_SIZE):
         group = ids[offset : offset + _PAGE_SIZE]
-        tickets = _show_many(api, group)
+        try:
+            tickets = _show_many(api, group)
+        except ValueError as exc:
+            if exc.args != ("response_limit",) or len(group) == 1:
+                raise
+            tickets = None
+        if tickets is None:
+            mid = len(group) // 2
+            yield from _refresh(api, group[:mid], confirm=confirm)
+            yield from _refresh(api, group[mid:], confirm=confirm)
+            continue
         missing = set(group) - {t["id"] for t in tickets}
-        if missing:
-            again = _show_many(api, sorted(missing))
-            tickets.extend(again)
-            for identity in missing - {t["id"] for t in again}:
+        if confirm:
+            for identity in missing:
                 yield {"id": identity, "status": "deleted"}
+        elif missing:
+            yield from _refresh(api, sorted(missing), confirm=True)
         yield from tickets
 
 
@@ -447,12 +466,10 @@ class Zendesk(DelegatedSnapshot[Settings, Scope]):
                 batcher.add(row)
 
         seen: set[str] = {position} if isinstance(position, str) else set()
+        size = _EXPORT_SIZE
         with self._client() as api:
             while True:
-                params = (
-                    {"cursor": position} if isinstance(position, str) else {"start_time": position}
-                )
-                tickets, after, end = _export(api, params, seen)
+                tickets, after, end, size = _export(api, position, seen, size)
                 # An idle poll needs neither comments nor the writer's revision pages.
                 if not touched and (tickets or now >= due):
                     known = ctx.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
@@ -474,10 +491,10 @@ class Zendesk(DelegatedSnapshot[Settings, Scope]):
                 if end:
                     break
                 # Stop between pages if the next one might exceed this run's budget.
-                if api.pages + 1 + _EXPORT_SIZE > _http.MAX_PAGES:
+                if api.pages + 1 + size > _http.MAX_PAGES:
                     return
 
-            # Each group of 100 may need two show_many requests.
+            # Budget two lookups per group before retries, as for comment pages.
             refresh_cost = _REFRESH_SIZE + 2 * (_REFRESH_SIZE // _PAGE_SIZE)
             if now >= due and api.pages + refresh_cost <= _http.MAX_PAGES:
                 # The export need not report a redaction. Resume behind the last ID

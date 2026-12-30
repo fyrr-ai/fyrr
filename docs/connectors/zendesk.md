@@ -104,8 +104,8 @@ The export itself allows 10 requests per minute. Each additional page of 100 com
 costs another request.
 
 Run `fyrr writer sync support-tickets` repeatedly. The connector saves each finished
-page and stops before starting another when fewer than 1,001 of the 10,000 requests
-remain. At nine full pages per run, the example needs 12 runs. If a page takes longer
+page and reserves one export request and one comment request per ticket for the next
+page. At nine full pages per run, the example needs 12 runs. If a page takes longer
 than the default 10 minutes, increase `--timeout`. After an interruption repeat the
 command without `--full`. Commit with `fyrr writer commit` to publish the changes.
 
@@ -119,8 +119,15 @@ request and no comment requests.
 We have not confirmed whether Zendesk always exports a ticket when a reply is redacted
 or made private. After the initial export, the connector rechecks up to 1,000 indexed
 tickets at most once every 15 minutes, continuing after the last ID checked. A full
-group adds up to 10 ticket lookups and, with one page per ticket, 1,000 comment
+group normally adds 10 ticket lookups and, with one page per ticket, 1,000 comment
 requests. Missing IDs need a second lookup.
+
+If a page exceeds the [response limit](README.md#what-every-connector-does), the
+connector retries from the same position with half as many tickets or comments.
+It also splits large ticket lookups. Each attempt counts toward the 10,000 requests
+per run. If a single ticket still exceeds the limit in an export or lookup, the run
+fails with `response_limit` and keeps the last saved position. Reduce the size of
+the ticket in Zendesk and repeat the sync.
 
 At 400 requests per minute, each group takes about 2.5 minutes. The scheduler waits
 another 15 minutes by default (`intervals.content`) after each run finishes. For
