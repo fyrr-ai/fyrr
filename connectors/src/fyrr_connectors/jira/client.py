@@ -209,7 +209,7 @@ class Client:
             for _ in range(_http.MAX_PAGES):
                 page = self.call(path, params={**arguments, "startAt": offset})
                 entries: object
-                if isinstance(page, list):
+                if isinstance(page, list) and path != "/project/search":
                     entries = page
                     total = None
                     last = not entries

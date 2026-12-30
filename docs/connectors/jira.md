@@ -31,8 +31,7 @@ For a server that you run yourself, use [Jira Data Center](jira-dc.md).
    Jira**, **Browse users and groups**, and the right to read permission schemes and roles
    in each project.
 4. Open `https://<site>.atlassian.net/_edge/tenant_info` and copy the `cloudId`.
-5. Find the numeric ID of each project: `GET /rest/api/3/project/ENG` returns it as `id`.
-6. Add the source, then [try it and publish it](README.md#add-a-source).
+5. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
 [[sources]]
@@ -50,14 +49,16 @@ cloud_id = "11111111-1111-4111-8111-111111111111"
 api_token = { env = "FYRR_JIRA_API_TOKEN" }
 
 [sources.scope]
-projects = [10001, 10002]
+project_keys = ["ENG", "OPS"]
 fields = ["customfield_10042"]
 ```
 
 | Key | Meaning |
 | --- | --- |
-| `scope.projects` | Numeric IDs of up to 256 projects |
-| `scope.jql` | A [JQL expression](#select-issues-with-jql) instead of `projects` |
+| `scope.project_keys` | Project keys, or `["*"]` for [all projects](#read-a-whole-account-needs-v030) (needs v0.3.0) |
+| `scope.exclude` | Project keys to leave out with `project_keys = ["*"]` |
+| `scope.projects` | Numeric IDs of up to 256 projects. `GET /rest/api/3/project/ENG` gives the ID in `id` |
+| `scope.jql` | A [JQL expression](#select-issues-with-jql) |
 | `scope.issue_types` | IDs of issue types. Empty means all |
 | `scope.labels` | Read only issues with at least one of these labels, at most 64 |
 | `scope.skip_comment_authors` | IDs of accounts whose comments are left out |
@@ -67,9 +68,46 @@ fields = ["customfield_10042"]
 
 The writer needs to reach your site and `api.atlassian.com`.
 
+### Read a whole account (needs v0.3.0)
+
+Choose exactly one of `project_keys`, `projects` and `jql`. To follow all live
+projects that the service account can browse, use this scope. Leave out
+`exclude` to include HR too. On the first read the account must be able to
+browse every key you name, including those in `exclude`.
+
+```toml
+[sources.scope]
+project_keys = ["*"]
+exclude = ["HR"]
+```
+
+**Use `permissions = "sync"` for a whole account.** With `fixed`, everybody in
+`readers` sees every issue the account can open in the selected projects,
+**including issues with a security level**. With `fixed`, `["*"]` leaves out
+Jira Service Management projects. To include one, name its key explicitly.
+With `sync`, these projects are [skipped and counted](#permissions).
+
+Each run [lists the projects](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-projects/#api-rest-api-3-project-search-get)
+with the existing token. If the list fails, ends early or is empty, the run
+stops before deleting anything or changing rights. The same applies if
+`["*"]` selects no projects after exclusions or if a named or excluded project
+changes its key. Update the key in the source before retrying.
+Before running `--full`, check whether any excluded project changed its key
+(changing `project_keys` or `exclude` automatically resets the cursors).
+
+The next content run finds recent issues in a newly visible project. Older
+issues wait for the next full read, up to 12 hours. To make them visible
+sooner, run `fyrr writer sync jira-eng --kind content --full` and commit.
+With `sync`, then run
+`fyrr writer sync jira-eng --kind permissions --kind members --full`
+and commit again so readers get access.
+
+Leave `include_attachments` off for a whole account. It reads every issue on
+every content and permissions run.
+
 ### Select issues with JQL
 
-Set `jql` and leave `projects` out, for example
+Set `jql` and leave out `projects` and `project_keys`, for example
 `jql = "project = 10001 AND status != Closed"`. The expression must mean the same on every
 run, so the connector refuses:
 
@@ -236,7 +274,7 @@ their indexed content separately. If those moves alone exceed the limit, the
 next permissions read rechecks published issues. Sync content to catch up.
 
 If a complete read skips every project, it reports `configuration_error: true`.
-**Commit the result** to remove the old readers. Check `projects` or `jql`. To index a
+**Commit the result** to remove the old readers. Check the source scope. To index a
 skipped project, put it in a separate source with `fixed` and choose its readers.
 
 **When the restrictions of comments change,** the text in the index no longer fits them.
@@ -260,11 +298,14 @@ A person connects by themselves when Jira shows their e-mail address and it is i
   Split the source.
 - **Time:** an issue takes four requests, or six with `jql`. So 1,000 issues take about
   two minutes, or three with `jql`.
+- **For 50,000 issues** selected by key or ID, [allow about 100 minutes each](../sizing.md#how-long-will-the-first-import-take)
+  for content, permissions and members on the first read. They run in sequence.
+  Set `--timeout 6h` on `fyrr writer sync` or `fyrr writer serve` to leave room
+  for a listing and retries, or `--timeout 2h` for a single kind of read.
 - **A permissions run must finish in one go.** The first one reads every issue, and so
   does one every 12 hours. The default `--timeout` of 10 minutes is enough for about 5,000
-  issues. For more, give `fyrr writer sync` or `fyrr writer serve` two minutes for every
-  1,000 issues, or three with `jql`, and keep it that way. A content sync may take several
-  runs: each continues where the last one stopped.
+  issues per read. Give the worker time for all the reads it runs together.
+  A content sync can continue where the last one stopped.
 - **Restricted comments:** in one issue they can be limited to one or two groups, or to
   about ten roles. With more, nobody reads those comments. An issue that names three or
   more groups in fields that grant Browse goes into quarantine.
@@ -276,6 +317,8 @@ A sync [names the error](README.md#when-a-connector-fails) after `provider_failu
 | Error | What it means and what to do |
 | --- | --- |
 | `jira_tenant_identity_mismatch` | `site_url` and `cloud_id` do not belong together |
+| `jira_project_key_unknown` | Check for renamed or mistyped keys in `project_keys` and `exclude` and verify Browse Projects |
+| `jira_project_list_empty` | Check the account's access and whether exclusions or service desk filtering left any live projects |
 | `jira_sync_company_managed_only` | Jira returned an unknown project type. Check the projects in scope |
 | `jira_project_changed_during_read`, `jira_policy_catalog_changed` | Somebody changed the project or its rights during the run. The next run reads them again |
 | `jira_listing_membership_unproven` | An issue changed while the listing checked it. Nothing was deleted, and the next listing tries again |

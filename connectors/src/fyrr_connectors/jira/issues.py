@@ -37,7 +37,7 @@ def fetch(connector: Jira, identity, queued_project=None):
         or len(issue["key"].encode()) > 256
     ):
         raise ValueError("jira_issue_key_invalid")
-    if not connector.scope.matches(issue):
+    if not connector.scope.matches(issue, connector.project_ids):
         return None
     if connector.scope.jql:
         matches = list(
@@ -99,7 +99,7 @@ def moved(hint, lower):
 
 
 def query(connector: Jira, lower=0, upper=None, extra=""):
-    query = "(" + connector.scope.query() + ")"
+    query = "(" + connector.scope.query(connector.project_ids) + ")"
     if connector.scope.issue_types:
         query += " AND issuetype in (" + ",".join(map(str, connector.scope.issue_types)) + ")"
     if connector.scope.labels:
@@ -115,6 +115,8 @@ def query(connector: Jira, lower=0, upper=None, extra=""):
 
 
 def candidates(connector: Jira, lower=0, upper=None, extra=""):
+    if not connector.scope.jql and not connector.project_ids:
+        return {}
     return {
         number(item["id"]): item
         for item in connector.client.search(query(connector, lower, upper, extra))

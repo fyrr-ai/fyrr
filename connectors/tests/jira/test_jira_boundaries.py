@@ -20,6 +20,16 @@ from fyrr_connectors.jira.feeds import Cursor, IssueBinding
     [
         {},
         {"projects": [1], "jql": "project = 1"},
+        {"project_keys": ["ENG"], "projects": [1]},
+        {"project_keys": ["*"], "jql": "project = 1"},
+        {"project_keys": []},
+        {"project_keys": [""]},
+        {"project_keys": ["ENG", "*"]},
+        {"project_keys": ["ENG", "ENG"]},
+        {"project_keys": ["ENG"], "exclude": ["HR"]},
+        {"projects": [1], "exclude": ["HR"]},
+        {"project_keys": ["*"], "exclude": ["*"]},
+        {"project_keys": ["*"], "exclude": [" HR"]},
         {"projects": [-1]},
         {"projects": [1, 1]},
         {"jql": "project = 1 ORDER BY updated"},
@@ -55,7 +65,7 @@ def test_jira_invalid_scope_is_configuration_error(scope):
     ],
 )
 def test_jira_static_jql_is_accepted(jql):
-    assert Scope.parse({"jql": jql}).query() == jql
+    assert Scope.parse({"jql": jql}).query(()) == jql
 
 
 @pytest.mark.parametrize(

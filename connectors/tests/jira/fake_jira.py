@@ -282,11 +282,16 @@ class FakeJira:
             **({"nextPageToken": selected[-1]["id"]} if not last else {}),
         }
 
+    def project_search(self, params):
+        return self.page(list(self.projects.values()), params)
+
     def answer(self, path, params, body):
         if path == "/_edge/tenant_info":
             return {"cloudId": self.cloud}
         if path == "/serverInfo":
             return {"deploymentType": "Cloud", "baseUrl": self.site}
+        if path == "/project/search":
+            return self.project_search(params)
         if path == "/search/jql":
             return self.search(body)
         parts = path.strip("/").split("/")
