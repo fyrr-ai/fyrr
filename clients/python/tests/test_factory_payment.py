@@ -24,7 +24,7 @@ import pytest
 from fyrr_client import Client
 
 from . import conftest
-from .conftest import ROOT, WRITE_TIMEOUT, Deployment
+from .conftest import ROOT, WRITE_TIMEOUT, Deployment, FixtureKey
 from .test_factory_cross_client_recovery import FACTORY, run_worker
 from .test_factory_handoff import invoke_handoff
 from .test_factory_memory_review import reader_binaries
@@ -82,6 +82,8 @@ readers = ["usr:{role}"]
             )
         (guides / "fyrr.toml").write_text(config)
         monkeypatch.setattr(conftest, "ROOT", root)
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+        monkeypatch.setenv("no_proxy", "127.0.0.1")
         monkeypatch.setenv("XDG_CACHE_HOME", directory)
         monkeypatch.setenv("TMPDIR", directory)
         yield from inspect.unwrap(conftest.deployment)()
@@ -116,10 +118,10 @@ def test_payment_handoff(shop: Deployment, monkeypatch: pytest.MonkeyPatch) -> N
     full = Path(shutil.which("fyrr") or "fyrr")
     reader = reader_binaries()[-1] or full
     keys = {
-        "ann": shop.read_key,
-        "bob": shop.bob_key,
-        "retry": os.environ["FYRR_TEST_PAYMENT_RETRY_KEY"],
-        "audit": os.environ["FYRR_TEST_PAYMENT_AUDIT_KEY"],
+        "ann": FixtureKey(shop.read_key),
+        "bob": FixtureKey(shop.bob_key),
+        "retry": FixtureKey(os.environ["FYRR_TEST_PAYMENT_RETRY_KEY"]),
+        "audit": FixtureKey(os.environ["FYRR_TEST_PAYMENT_AUDIT_KEY"]),
     }
     with TemporaryDirectory() as directory, ExitStack() as stack:
         store = Path(directory)
@@ -151,9 +153,7 @@ def test_payment_handoff(shop: Deployment, monkeypatch: pytest.MonkeyPatch) -> N
                 ],
             },
         )
-        hits = context(
-            full, shop.reader_url, "shop", shop.read_key, question="Payment retry timeout"
-        )
+        hits = context(full, shop.reader_url, "shop", keys["ann"], question="Payment retry timeout")
         hits.sort(key=lambda hit: hit["root_id"])
         tokens = [hit["evidence_ref"] for hit in hits]
 
@@ -256,7 +256,9 @@ def test_payment_handoff(shop: Deployment, monkeypatch: pytest.MonkeyPatch) -> N
         thread.start()
         stack.callback(thread.join)
         stack.callback(server.shutdown)
-        cli = partial(invoke_handoff, f"http://127.0.0.1:{server.server_port}", credentials)
+        cli = partial(
+            invoke_handoff, f"http://127.0.0.1:{server.server_port}", credentials.__getitem__
+        )
         send = partial(cli, str(full), "retry")
         note = {"text": "Reuse the key.", "reason": "The first charge succeeded."}
         sent = send("send", "audit", "--conclusion", body=note | {"evidence_refs": ids})

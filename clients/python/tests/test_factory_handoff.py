@@ -7,6 +7,7 @@ import os
 import sqlite3
 import subprocess
 import threading
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import replace
 from functools import partial
@@ -23,7 +24,7 @@ import pytest
 from fyrr_client import Client
 
 from . import conftest
-from .conftest import ROOT, WRITE_TIMEOUT, Deployment
+from .conftest import ROOT, WRITE_TIMEOUT, Deployment, FixtureKey
 
 # Give the runner its own guide deployment and per-key request budget.
 deployment = pytest.fixture(inspect.unwrap(conftest.deployment))
@@ -31,7 +32,7 @@ deployment = pytest.fixture(inspect.unwrap(conftest.deployment))
 
 def invoke_handoff(
     url: str,
-    tokens: dict[str, str],
+    token_for: Callable[[str], str],
     binary: str,
     actor: str,
     *args: str,
@@ -42,7 +43,7 @@ def invoke_handoff(
         [binary, *args],
         env={
             "FYRR_HANDOFF": url,
-            "FYRR_HANDOFF_KEY": tokens[actor],
+            "FYRR_HANDOFF_KEY": FixtureKey(token_for(actor)),
             "PATH": os.environ["PATH"],
         },
         input=json.dumps(body, ensure_ascii=False).encode() if body else b"",
@@ -342,7 +343,7 @@ def test_factory_handoff(
         server = handoff.callback(runner, authenticate)
         url = f"http://127.0.0.1:{server.server_port}"
 
-        invoke = partial(invoke_handoff, url, tokens)
+        invoke = partial(invoke_handoff, url, tokens.__getitem__)
 
         with server:
             thread = threading.Thread(target=server.serve_forever)
