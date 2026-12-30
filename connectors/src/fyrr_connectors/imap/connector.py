@@ -7,7 +7,7 @@ import imaplib
 import json
 import re
 import ssl
-from collections import Counter
+from collections import defaultdict
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -443,6 +443,7 @@ class _Message(Document):
 # Reserve room for the stamp, separators and one root ID. Base85 stores a
 # 16-byte fingerprint in 20 characters. The progress marker always fits.
 _MAX_QUARANTINES = 16
+_MAX_GAPS_PER_FOLDER = 16
 _MAX_PROOFS = (MAX_CURSOR_BYTES - MAX_ID_BYTES - 78) // 20 - _MAX_QUARANTINES
 
 
@@ -567,23 +568,32 @@ class IMAP(DelegatedSnapshot[config.Settings, config.Scope]):
             unvisited = sorted(
                 ((_position(r), r) for r in known if r.startswith("imap:")), reverse=True
             )
-        missing: Counter[str] = Counter()
+        missing: dict[str, set[str]] = defaultdict(set)
 
         def track_missing() -> None:
             through = _position(last) if last and not complete else None
             while unvisited and (through is None or unvisited[-1][0] <= through):
                 (folder, _, _), root = unvisited.pop()
                 if root not in seen:
-                    missing[folder] += 1
+                    missing[folder].add(root)
 
         def checkpoint(interrupted: bool) -> str:
             # Progress is the last attempted UID, independent of which writes the
             # writer accepted. Small refreshes can also retry retained revisions.
             nonlocal large
             track_missing()
-            retry = {_fingerprint(folder, "") for folder in islice(missing, _MAX_PROOFS + 1)}
+            # A single expunge during a long scan must not schedule another
+            # download of the entire folder. Bind small gaps to the old revision.
+            retry: set[bytes] = set()
             if not incremental or deferred:
                 retry.update(_fingerprint(folder, "") for folder in self._unread_parts)
+            for folder, roots in missing.items():
+                if len(retry) > _MAX_PROOFS:
+                    break
+                if folder in self._unread_parts or len(roots) > _MAX_GAPS_PER_FOLDER:
+                    retry.add(_fingerprint(folder, ""))
+                else:
+                    retry.update(_fingerprint(root, known[root]) for root in roots)
             # On a retry pass, the remaining work and gaps behind the
             # watermark have different lifetimes. Only the gaps survive
             # completion, even if the same folder belongs to both sets.
@@ -656,9 +666,12 @@ class IMAP(DelegatedSnapshot[config.Settings, config.Scope]):
                         verified.pop(root, None)
                         if missing and root.startswith("imap:"):
                             folder = _position(root)[0]
-                            missing[folder] -= 1
-                            if missing[folder] <= 0:
+                            missing[folder].discard(root)
+                            if not missing[folder]:
                                 del missing[folder]
+                            gap = _fingerprint(root, known[root])
+                            deferred.discard(gap)
+                            carry.discard(gap)
                     elif sections[i][0]["text"].as_buffer() == b"\0":
                         if len(quarantined) < _MAX_QUARANTINES:
                             quarantined.add(_fingerprint(root, known.get(root, "")))
@@ -776,6 +789,9 @@ class IMAP(DelegatedSnapshot[config.Settings, config.Scope]):
                     not retry
                     and self._reuse is not None
                     and re.fullmatch("[a-f0-9]{64}", self._reuse.get(root, ""))
+                    and not (
+                        self._deferred and _fingerprint(root, self._prior[root]) in self._deferred
+                    )
                 )
                 or (
                     self._quarantined

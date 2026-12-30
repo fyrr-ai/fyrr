@@ -143,10 +143,11 @@ resume in folder and UID order. A refused write cannot send the next run
 back to the start. Once the walk finishes, the next run retries new messages
 that the writer did not index.
 
-If a message or folder disappears during a reader change and returns before
-fyrr confirms its deletion, fyrr rechecks the affected folder. If the cursor
-cannot hold all affected folders, the next run repeats the refresh after
-the current pass finishes.
+During a reader change, fyrr tracks up to 16 missing messages per folder
+individually. It retries any that return before deletion is confirmed.
+If more messages disappear or the folder cannot be read, fyrr rechecks
+the whole folder. If the retry list exceeds the cursor limit, the next
+run repeats the refresh after the current pass finishes.
 
 For a small refresh, the cursor also records individual revisions. If the
 writer kept the old version of a message, the next run retries that

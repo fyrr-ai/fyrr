@@ -463,6 +463,18 @@ def test_incremental(mailbox, commands):
     commands.clear()
     assert not list(_scan(settings, SCOPE, known).content(repaired.cursor))
     assert not any(b"BODY" in c for c in commands)
+    # Even with no pending upserts, a dropped connection saves the last
+    # checked UID. Resume at the failed fetch without reading UID 7 again.
+    original = responses[_fetch(9)]
+    responses[_fetch(9)] = b"* BYE server closing\r\n"
+    interrupted = _scan(settings, SCOPE, known).content(None)
+    saved = next(interrupted)
+    with pytest.raises(ValueError, match="imap_read_failed"):
+        next(interrupted)
+    responses[_fetch(9)] = original
+    commands.clear()
+    list(_scan(settings, SCOPE, known).content(saved.cursor))
+    assert [c for c in commands if b"BODY" in c] == [_fetch(9)]
     flags = responses[FETCH_FLAGS]
     for damaged in (
         flags.split(b"* 4")[0],
@@ -700,19 +712,20 @@ def test_large_refresh(mailbox, monkeypatch, commands, switch):
     }
 
 
-def _refresh_mailbox(mailbox, monkeypatch, scope, earlier):
+def _refresh_mailbox(mailbox, monkeypatch, scope, earlier, count=6):
     settings, _, responses = mailbox
     monkeypatch.setattr("fyrr_connectors.imap.connector._MAX_PROOFS", 3)
     listing = b'LIST "" "*"'
     responses[listing] = b'* LIST (\\Trash) "/" Trash\r\n* LIST () "/" Z\r\n'
-    select = b"* 6 EXISTS\r\n* OK [UIDVALIDITY 13] epoch\r\n"
+    select = b"* %d EXISTS\r\n* OK [UIDVALIDITY 13] epoch\r\n" % count
     responses[b'EXAMINE "Ops Team"'] = responses[b'EXAMINE "Z"'] = select
     for folder in earlier:
         responses[listing] += f'* LIST () "/" {folder}\r\n'.encode()
         responses[f'EXAMINE "{folder}"'.encode()] = select
-    responses[b"UID SEARCH ALL"] = b"* SEARCH 5 6 7 8 9 10\r\n"
+    ids = range(5, 5 + count)
+    responses[b"UID SEARCH ALL"] = b"* SEARCH " + b" ".join(str(i).encode() for i in ids) + b"\r\n"
     responses[FETCH_FLAGS] = b""
-    for uid in range(5, 11):
+    for uid in ids:
         responses[FETCH_FLAGS] += b"* %d FETCH (UID %d FLAGS ())\r\n" % (uid - 4, uid)
         responses[_fetch(uid)] = _literal(b"UID %d FLAGS () " % uid, b"\r\nBody", seq=uid - 4)
 
@@ -721,15 +734,23 @@ def _refresh_mailbox(mailbox, monkeypatch, scope, earlier):
     pending = set(known)
     cursors = [first.cursor]
 
-    def sync():
+    def sync(*expected_deletes):
+        deleted = set()
         before = len(cursors)
         for batch in _scan(settings, scope, known, reader="grp:new").content(cursors[-1]):
             check_cursor("cursor", batch.cursor)
             cursors.append(batch.cursor)
             for row in batch.changes.to_pylist():
+                if row["op"] == "delete":
+                    root = row["root_id"]
+                    deleted.add(int(root.rsplit(":", 1)[1]))
+                    pending.discard(root)
+                    del known[root]
+                    continue
                 assert row["op"] == "upsert" and row["readers"] == ["grp:new"]
                 pending.remove(row["root_id"])
                 known[row["root_id"]] = row["source_revision"]
+        assert deleted == set(expected_deletes)
         return len(cursors) - before
 
     return responses, pending, cursors, sync
@@ -775,6 +796,41 @@ def test_refresh_gaps(mailbox, monkeypatch, commands, gap):
     assert not any(b"BODY" in command for command in commands)
 
 
+def test_expunges_during_retry(mailbox, monkeypatch, commands):
+    responses, pending, _, sync = _refresh_mailbox(
+        mailbox, monkeypatch, {"mailboxes": ["*"]}, ["Archive"], count=18
+    )
+    select = b'EXAMINE "Archive"'
+    archive = responses.copy()
+    responses[select] = None
+    sync()  # The reader change reached Z. Archive still needs a full pass.
+    responses[select] = archive
+    monkeypatch.setattr("fyrr_connectors.imap.connector._MAX_PROOFS", 8)
+    monkeypatch.setattr("fyrr_connectors.imap.connector.MAX_REQUESTS", 12)
+    # Eight bodies fit before the next request fails. Expunge one UID
+    # behind each saved position, but restore UID 6 after the first run.
+    live = list(range(5, 23))
+    for removed in (5, 7, 15):
+        live.remove(removed)
+        archive[select] = b"* %d EXISTS\r\n* OK [UIDVALIDITY 13] epoch\r\n" % len(live)
+        archive[FETCH_FLAGS] = b"".join(
+            b"* %d FETCH (UID %d FLAGS (%s))\r\n"
+            % (seq, uid, b"\\Deleted" if removed == 5 and uid == 6 else b"")
+            for seq, uid in enumerate(live, 1)
+        )
+        if removed != 15:
+            with pytest.raises(RuntimeError, match="request_limit"):
+                sync()
+    sync(5, 7, 15)
+    commands.clear()
+    sync()
+    assert not pending
+    assert [c for c in commands if b"BODY" in c] == [_fetch(6)]
+    commands.clear()
+    assert not sync()
+    assert not any(b"BODY" in c for c in commands)
+
+
 @pytest.mark.parametrize("gap", ["folder", "unflagged", "legacy", "overflow"])
 def test_interrupted_retry(mailbox, monkeypatch, commands, gap):
     scope = SCOPE if gap == "legacy" else {"mailboxes": ["*"]}
@@ -783,12 +839,13 @@ def test_interrupted_retry(mailbox, monkeypatch, commands, gap):
     original = responses.copy()
 
     # Finish a refresh with folders to retry. The UID flags in the second
-    # walk already show the two messages hidden in the first walk.
+    # walk already show the messages hidden in the first walk.
     if earlier:
         for folder in earlier:
             responses[f'EXAMINE "{folder}"'.encode()] = None
     else:
-        for uid in (5, 6):
+        monkeypatch.setattr("fyrr_connectors.imap.connector._MAX_PROOFS", 4)
+        for uid in (5, 6, 9):
             responses[_fetch(uid)] = _literal(
                 b"UID %d FLAGS (\\Deleted) " % uid, b"\r\nBody", seq=uid - 4
             )
@@ -809,14 +866,18 @@ def test_interrupted_retry(mailbox, monkeypatch, commands, gap):
             sync()
     else:
         with monkeypatch.context() as patch:
-            patch.setattr("fyrr_connectors.imap.connector.MAX_REQUESTS", 7 if earlier else 6)
+            patch.setattr("fyrr_connectors.imap.connector.MAX_REQUESTS", 7 if earlier else 5)
             with pytest.raises(RuntimeError, match="request_limit"):
                 sync()
     if gap == "overflow":
         # Three deferred folders plus one new gap cannot share three slots.
         assert ":*:" in cursors[-1]
     responses.update(original)
+    commands.clear()
     sync()
+    if not earlier:
+        # The interrupted pass saved UID 6 even when the connection dropped.
+        assert [c for c in commands if b"BODY" in c] == [_fetch(9)]
     sync()
     assert not pending
     commands.clear()
