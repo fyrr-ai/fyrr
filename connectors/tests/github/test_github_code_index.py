@@ -151,10 +151,20 @@ def test_yaml_and_markdown(github, index):
 
 def test_deep_yaml_keeps_sibling(github, index):
     index.scope["repositories"][0].update(code=True, code_paths=["*"])
+    alternating = b"".join(b" " * i + b"k:\n" + b" " * i + b"-\n" for i in range(127))
+    alternating += b" " * 127 + b"x\n"
     files = {
+        "alternating.yml": alternating,
+        "crlf.yml": alternating.replace(b"\n", b"\r\n"),
+        "cr.yml": alternating.replace(b"\n", b"\r"),
+        "tabs.yml": b"--- [] " + b"?\t" * 50 + b"x\n",
+        "trailing.yml": b"x: " * 79 + b"-\n",
+        "prefix.yml": b"[] " + b"- " * 254 + b"x\n",
+        "separated.yml": b"- a: " * 150 + b"x\n",
         "sequence.yml": b"- " * 254 + b"x\n",
         "explicit.yaml": b"? " * 254 + b"x\n",
         "keys.yml": b"".join(b" " * i + b"x:\n" for i in range(254)),
+        "flow.yml": b"[" * 100 + b"x" + b"]" * 100,
         "list.yml": b"[" * 254 + b"x" + b"]" * 254,
         "map.yml": b"{x: " * 254 + b"x" + b"}" * 254,
         "ok.py": b"def ok(): pass",

@@ -380,23 +380,35 @@ def _component_blocks(
     return blocks
 
 
-# Keep the YAML scanner below its native block stack limit. Compact sequences
-# and explicit mapping keys add levels even without leading whitespace.
-_YAML_BLOCK = re.compile(
-    rb"(?:^|[\r\n])(?:\xef\xbb\xbf)?(?:---[ \t])?(?:[ \t]|[-?:](?=[ \t])){200}"
-)
-_YAML_FLOW = re.compile(rb"[\[\]{}]")
+# The YAML scanner has a fixed stack. Maps and sequences can share a column,
+# and error recovery can recognize block indicators anywhere on a line.
+_YAML_BLOCK = re.compile(rb"(?:\xef\xbb\xbf)?(?:---[ \t])?(?:[ \t]|[-?:](?=[ \t])){80}")
+_YAML_INDICATOR = re.compile(rb"[-?:][ \t]++")
 
 
 def _deep_yaml(data: bytes, deadline: float) -> bool:
-    if _YAML_BLOCK.search(data):
-        return True
-    depth = 0
-    for token in _YAML_FLOW.finditer(data):
-        depth = depth + 1 if token[0] in (b"[", b"{") else max(0, depth - 1)
-        if depth >= 200 or time.monotonic() >= deadline:
+    for line in data.splitlines():
+        if len(line) < 80:
+            continue
+        if _YAML_BLOCK.match(line):
             return True
-    return False
+        count = int(line.endswith((b"-", b"?", b":")))
+        run = end = 0
+        for marker in _YAML_INDICATOR.finditer(line):
+            count += 1
+            run = run + 1 if marker.start() == end else 1
+            end = marker.end()
+            if run >= 50 or count >= 80:
+                return True
+    depth = 0
+    for byte in data:
+        if byte in b"[{":
+            depth += 1
+            if depth >= 100:
+                return True
+        elif depth and byte in b"]}":
+            depth -= 1
+    return time.monotonic() >= deadline
 
 
 _Symbols = dict[int, dict[str, Any]]
