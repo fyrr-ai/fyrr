@@ -3,12 +3,13 @@
 > **In short**
 >
 > - **Reads** public Help Center articles in one language, from all or selected sections,
->   or the public replies of selected support tickets.
+>   or public replies from all or selected support tickets.
 > - **Leaves out** drafts, articles limited to certain users, internal notes, private tickets
 >   and attachments.
-> - **Needs** nothing for articles, and an agent's OAuth token for tickets.
+> - **Needs** nothing for articles, an agent's OAuth token for selected tickets, or an
+>   administrator's token for all tickets.
 > - **Rights with `sync`** come from public pages for articles, and from
->   [reader profiles](access.md#reader-profiles) for tickets.
+>   [reader profiles](access.md#reader-profiles) for selected tickets. All tickets require `fixed`.
 
 Articles and tickets have different readers, so each needs a source of its own.
 
@@ -68,14 +69,66 @@ access_token = { env = "FYRR_ZENDESK_ACCESS_TOKEN" }
 ticket_ids = [42, 43]
 ```
 
-`ticket_ids` holds 1 to 64 tickets. The daily check reads public Help Center articles.
-Ticket reads have only been tested with simulated responses.
+`ticket_ids` holds 1 to 64 tickets. The daily check reads a real public Help Center.
+**Tickets have only been tested with simulated responses.** We have not read tickets
+from a real Zendesk account.
 
-**A public reply can contain a customer's data.** In Zendesk, *public* means that the
-customer sees it, not that everybody may. With `fixed`, everybody in `readers` finds the
-subjects, states and public replies of all the tickets.
+### All support tickets
+
+**Everybody in `readers` sees the subjects, states and public replies to all customers.**
+In Zendesk, *public* means the customer can see the reply. It can contain personal data.
+Limit `readers` to people allowed to read every customer's tickets.
+
+Use the ticket configuration above with an administrator's OAuth token and
+`permissions = "fixed"`. Replace the entire scope with the following table (needs v0.3.0).
+
+```toml
+[sources.scope]
+tickets = ["*"]
+# since_days = 30
+```
+
+An ordinary agent cannot run the [incremental ticket export](https://developer.zendesk.com/api-reference/ticketing/ticket-management/incremental_exports/).
+The connector refuses `sync` before making a request. The standalone `fyrr config check`
+does not check this combination. Use `fyrr writer sync support-tickets --dry-run` to test it.
+
+The export includes closed and archived tickets and tickets handled by AI agents.
+If you have more than 100,000 tickets, start with `since_days = 30` and shorten the period until the result fits.
+This sets the initial export start time (1 to 365 days ago). Older tickets can enter
+when updated. Tickets do not expire as they age. Changing the setting restarts the export.
+
+With 100,000 public tickets and one page of comments each, the first import takes
+100 export requests of 1,000 tickets plus 100,000 comment requests. At 400 requests
+per minute that is about **4 hours 10 minutes** before network and indexing time.
+The export itself allows 10 requests per minute. Each additional page of 100 comments
+costs another request.
+
+Run `fyrr writer sync support-tickets` repeatedly. The connector saves each finished
+page and stops before starting another when fewer than 1,001 of the 10,000 requests
+remain. At nine full pages per run, the example needs 12 runs. If a page takes longer
+than the default 10 minutes, increase `--timeout`. After an interruption repeat the
+command without `--full`. Commit with `fyrr writer commit` to publish the changes.
+
+### When replies disappear
+
+Zendesk leaves the most recent minute out of the export. Once a change appears, the
+next content sync reads that ticket's comments again or removes a deleted ticket.
+A commit publishes the result. A quiet run between scheduled checks makes one export
+request and no comment requests.
+
+We have not confirmed whether Zendesk always exports a ticket when a reply is redacted
+or made private. After the initial export, every 15 minutes the next content sync also
+checks up to 1,000 indexed tickets in ID order, continuing after the last ID checked.
+For 100,000 tickets this takes **25 hours** if a sync catches up and completes every
+15 minutes. A full group adds up to 10 ticket lookups and 1,000 comment requests with
+one page each, plus a second lookup for missing IDs. Slower or failed runs extend that
+window. Until the check and commit, readers may still see the previous text.
 
 ## Documents
+
+With `tickets = ["*"]`, one ticket is one `zendesk:ticket:<id>` document. Its first
+section is the subject, followed by one section per nonempty public reply. A ticket
+with no public comments is left out. The table shows articles and `ticket_ids`.
 
 | | Article | Ticket | Public reply |
 | --- | --- | --- | --- |
@@ -90,7 +143,7 @@ subjects, states and public replies of all the tickets.
 An article keeps its ID when it moves to another selected section. A ticket's description
 is not read, because it can hold an internal note. Its public replies are.
 
-With `fixed`, readers find an article that became restricted, or a reply that was removed,
+With `fixed`, readers find a restricted article or a removed reply from `ticket_ids`
 until two complete scans miss it.
 
 ## Synchronized access
@@ -109,7 +162,7 @@ With `sync`, fyrr checks that anybody can read the articles, and you decide who 
 All of them see the same articles. If the Help Center fails in both passes, nobody can read the
 source until a later run succeeds.
 
-### Tickets with `sync`
+### Selected tickets with `sync`
 
 First [set up `sync`](access.md#set-it-up). Each person needs an agent's OAuth token of
 their own, with `tickets:read`:
