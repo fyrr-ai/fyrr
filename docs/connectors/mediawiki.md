@@ -69,17 +69,19 @@ walks miss it. An incomplete listing deletes nothing.
 
 fyrr lists all selected namespaces before fetching any page text. If they contain
 more than 100,000 non-redirect pages in total, the run fails with `document_limit`
-before sending or deleting any document. The separate limit of 10,000 requests
-per walk can stop a smaller scan, since each request for text reads at most three
-pages. [Split the source](README.md#what-every-connector-does) by namespace or
-select specific pages with `page_ids`.
+before sending or deleting any document.
+
+The limit of 10,000 requests per walk usually matters first. With one namespace,
+full listing batches of 500 and no retries, 29,820 pages take 60 requests to list
+and 9,940 to read the text, three pages at a time. Page 29,821 triggers
+`request_limit`. [Split the source](README.md#what-every-connector-does) by
+namespace or select specific pages with `page_ids`.
 
 A hidden, unsupported or unreadable page goes into quarantine (needs v0.3.0). The
 next run retries it even if it has not changed. A failed request for one page does
 not count as confirmation that the page is missing.
 
-The scan fails if every page
-goes into quarantine. This includes pages whose text exceeds
+The scan fails if every page goes into quarantine. This includes pages whose text exceeds
 `writer.document_max_bytes` or that cannot fit in `writer.commit.group_max_bytes`
 after encoding and allowing space for each chunk and its vectors.
 The scan also fails if a batch is incomplete or the wiki says its database is [too far
@@ -101,3 +103,12 @@ With `sync`, fyrr checks that anybody can read the pages, and you decide who fin
    to one person only: linked to several, it gives access to none of them.
 
 All of them see the same pages.
+
+With `namespaces`, an incomplete listing or a `request_limit` error during
+either listing or text retrieval stops the permissions or members run. The last
+published rights stay in force.
+
+If the wiki refuses anonymous access in both passes (HTTP 401, 403, 404 or
+`readapidenied`), nobody can read the source until a later run succeeds.
+The same applies when both passes fail during text retrieval for another reason,
+such as a redirect to a login page.

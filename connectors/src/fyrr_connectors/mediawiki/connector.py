@@ -28,14 +28,14 @@ HIDDEN = {"texthidden", "contenthidden", "suppressed"}
 class MediaWiki(PublicSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
-    _listing_error: ValueError | None = None
+    _scan_error: ValueError | None = None
 
     def access(self) -> dict[str, Grant]:
-        # An incomplete inventory cannot prove that all pages became private.
-        self._listing_error = None
+        # Neither an incomplete listing nor a request limit proves loss of public access.
+        self._scan_error = None
         grants = super().access()
-        if self._listing_error:
-            raise self._listing_error
+        if self._scan_error:
+            raise self._scan_error
         return grants
 
     def documents(self) -> Iterator[Document]:
@@ -56,7 +56,7 @@ class MediaWiki(PublicSnapshot[Settings, Scope]):
                         getattr(exc, "status", None) not in (401, 403, 404)
                         and str(exc) != "mediawiki_batch_invalid"
                     ):
-                        self._listing_error = exc
+                        self._scan_error = exc
                     raise
             readable: bool | None = None
             for start in range(0, len(ids), BATCH_SIZE):
@@ -72,6 +72,9 @@ class MediaWiki(PublicSnapshot[Settings, Scope]):
                 try:
                     data = api.get(path, params=params)
                 except ValueError as exc:
+                    if scope.namespaces is not None and str(exc) == "request_limit":
+                        self._scan_error = exc
+                        raise
                     if len(batch) != 1 or (
                         getattr(exc, "status", None) not in (301, 302, 303, 307, 308, 403, 404, 410)
                         and str(exc) not in ("response_invalid", "response_limit")

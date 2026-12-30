@@ -335,6 +335,26 @@ def test_namespace_limit_before_content(wiki, source):
     assert all(query.get("list") == ["allpages"] for _, query, *_ in calls)
 
 
+def test_namespace_request_limit_preserves_access(source, monkeypatch):
+    # One listing and nine revision requests fit. Page 28 needs one more request.
+    monkeypatch.setattr("fyrr_connectors._http.MAX_PAGES", 10)
+    pages = [{**PAGE, "pageid": i, "title": str(i)} for i in range(1, 29)]
+    revisions = [batch(*pages[i : i + 3]) for i in range(0, 27, 3)]
+    walk = [allpages(*pages[:27]), *revisions]
+    rows = next(source(walk, {}, [0]).content(None)).changes.to_pylist()
+    known = {row["root_id"]: row["source_revision"] for row in rows}
+    grants = next(source(walk * 2, known, [0]).permissions(None)).documents
+    assert len(grants) == 27 and all(grant.readers for grant in grants)
+
+    over = [allpages(*pages), *revisions]
+    for kind in ("permissions", "members"):
+        scan = source(over * 2, known, [0])
+        emitted = []
+        with pytest.raises(ValueError, match=r"^request_limit$"):
+            emitted.extend(getattr(scan, kind)(None))
+        assert not emitted
+
+
 def test_public_revisions(wiki, source):
     _, calls, _, replies = wiki
     first = batch(PAGE, {"pageid": 2, "missing": True}, {"pageid": 3, "missing": True})
@@ -380,8 +400,14 @@ def test_public_revisions(wiki, source):
         assert not replies
 
     known = indexed["original"]
-    for refusal in (403, {"error": {"code": "readapidenied"}}):
-        grants = next(source([refusal] * 2, known, [0]).permissions(None)).documents
+    for refused in (
+        [401],
+        [403],
+        [404],
+        [{"error": {"code": "readapidenied"}}],
+        [allpages(PAGE, page), 302],
+    ):
+        grants = next(source(refused * 2, known, [0]).permissions(None)).documents
         assert [(grant.root_id, grant.readers) for grant in grants] == [(one, ()), (four, ())]
         assert not replies
     for state, users in (("original", ["public:wiki"]), ("partial", [])):
