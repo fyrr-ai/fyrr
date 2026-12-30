@@ -191,7 +191,7 @@ def confluence_dc() -> dict[str, Any]:
     return _cloud_info(
         "confluence-dc",
         "ConfluenceDC",
-        "Confluence Data Center pages in one space",
+        "Confluence Data Center pages in global spaces",
         fixed_first=True,
     ) | {"min_sdk_version": "0.1.4"}
 

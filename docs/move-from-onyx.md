@@ -176,7 +176,7 @@ pick up changes and deletions.
 | ClickUp | [`clickup`](connectors/clickup.md) | Profiles | Tasks and subtasks in one List, without comments. |
 | Cloudflare R2 | [`s3`](connectors/s3.md#compatible-services) | Profiles | Use the R2 endpoint and region `auto`. |
 | Coda | [`coda`](connectors/coda.md) | Profiles | Visible pages of one document. Tables stay out. |
-| Confluence | [`confluence`](connectors/confluence.md) or [`confluence-dc`](connectors/confluence-dc.md) | Listed accounts on Cloud, profiles on Data Center | Cloud can include footer comments and attachments. Data Center reads pages in one space. |
+| Confluence | [`confluence`](connectors/confluence.md) or [`confluence-dc`](connectors/confluence-dc.md) | Listed accounts on Cloud, profiles on Data Center | Cloud can include footer comments and attachments. Data Center can follow all current global spaces or a list of keys (needs v0.3.0). |
 | DealCloud | `jsonl` | Fixed only | Keep entries in Onyx if it syncs DealCloud permissions. |
 | Discord | [`discord`](connectors/discord.md) | Listed accounts | One text channel with inline replies, without threads. |
 | Discourse | [`discourse`](connectors/discourse.md) | Public | List the public topics to read. |

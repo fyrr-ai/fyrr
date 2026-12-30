@@ -131,7 +131,7 @@ supports `fixed`.
 | [BookStack](bookstack.md) | `bookstack` | Published pages in the books you select | Profiles | Daily |
 | [Coda](coda.md) | `coda` | Visible pages of one document | Profiles | Daily |
 | [Confluence Cloud](confluence.md) | `confluence` | Pages in the spaces you select | Accounts you list | Daily |
-| [Confluence Data Center](confluence-dc.md) | `confluence-dc` | Pages in one space | Profiles | Daily |
+| [Confluence Data Center](confluence-dc.md) | `confluence-dc` | Pages in one global space or several (needs v0.3.0) | Profiles | Daily |
 | [GitBook](gitbook.md) | `gitbook` | Pages in one space | Profiles | Reads daily |
 | [Guru](guru.md) | `guru` | Published cards in one collection | Profiles | Simulated |
 | [MediaWiki and Wikipedia](mediawiki.md) | `mediawiki` | The public pages you select | Public | Daily |

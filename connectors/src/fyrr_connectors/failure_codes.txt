@@ -62,6 +62,7 @@ confluence_comment_invalid
 confluence_cursor_repeated
 confluence_dc_page_invalid
 confluence_dc_pagination_invalid
+confluence_dc_space_invalid
 confluence_link_invalid
 confluence_page_invalid
 confluence_page_out_of_scope
