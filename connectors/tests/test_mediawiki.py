@@ -4,6 +4,7 @@ from dataclasses import asdict
 from itertools import product
 from urllib.parse import parse_qs, urlsplit
 
+import jsonschema
 import pytest
 from fake_http import JsonHandler, Serving
 from snapshot_cases import SMALL_GROUP, oversized
@@ -22,6 +23,13 @@ def revised(**fields):
 
 def batch(*pages, **extra):
     return {"batchcomplete": True, "query": {"pages": pages}, **extra}
+
+
+def allpages(*pages, token=None, **extra):
+    rows = [{key: page[key] for key in ("pageid", "ns", "title")} for page in pages]
+    if token is not None:
+        extra["continue"] = {"continue": "-||", "apcontinue": token}
+    return {"batchcomplete": True, "query": {"allpages": rows}, **extra}
 
 
 @pytest.fixture
@@ -51,7 +59,7 @@ def wiki():
 
     with Serving(Handler) as server:
 
-        def run(kind, *responses, ids=(1,), **settings):
+        def run(kind, *responses, ids=(1,), namespaces=None, **settings):
             replies[:] = responses
             return testkit.run_sync(
                 "mediawiki",
@@ -61,7 +69,7 @@ def wiki():
                     "contact_email": "ops@example.org",
                     **settings,
                 },
-                scope={"page_ids": list(ids)},
+                scope={"page_ids": list(ids)} if namespaces is None else {"namespaces": namespaces},
                 limits=SMALL_GROUP,
                 readers=["grp:research"],
             )
@@ -108,6 +116,39 @@ def test_selected_pages(wiki, monkeypatch):
     listing = run("reconcile", renamed, renamed, script_path="").documents[-1]["body"]
     assert calls[-1][0] == "/api.php"
     assert listing["complete"] and listing["root_ids"] == [article["root_id"]]
+
+    calls.clear()
+    second = {**PAGE, "pageid": 4, "title": "東京"}
+    talk = {**PAGE, "pageid": 5, "ns": 1, "title": "Talk:Tokyo"}
+    result = run(
+        "content",
+        allpages(PAGE, token="日本"),
+        allpages(token="東京"),
+        allpages(second),
+        allpages(talk),
+        batch(PAGE, second, talk),
+        namespaces=[0, 1],
+    )
+    found, _, discussion = result.documents[0]["body"]["changes"]
+    assert found == article
+    assert discussion["root_id"] == "mediawiki:page:5"
+    common = {key: params[key] for key in ("action", "assert", "maxlag", "format", "formatversion")}
+    listing = {
+        **common,
+        "list": ["allpages"],
+        "apfilterredir": ["nonredirects"],
+        "aplimit": ["500"],
+    }
+    assert calls == [
+        ("/w/api.php", query, agent, None, None)
+        for query in (
+            {**listing, "apnamespace": ["0"]},
+            {**listing, "apnamespace": ["0"], "continue": ["-||"], "apcontinue": ["日本"]},
+            {**listing, "apnamespace": ["0"], "continue": ["-||"], "apcontinue": ["東京"]},
+            {**listing, "apnamespace": ["1"]},
+            {**params, "pageids": ["1|4|5"]},
+        )
+    ]
 
 
 @pytest.mark.parametrize(
@@ -172,15 +213,27 @@ def test_scope_and_contact():
     for ids in ([], [1, 1], [0], [True], [2**63], list(range(1, 258))):
         with pytest.raises(ConfigError, match="page_ids"):
             Scope.parse({"page_ids": ids})
+    schema = jsonschema.Draft202012Validator(Scope.json_schema())
+    assert "default" not in schema.schema["properties"]["namespaces"]
+    assert schema.is_valid({"namespaces": [0, 1]}) and schema.is_valid({"page_ids": [1]})
+    for scope in (
+        {},
+        {"page_ids": [1], "namespaces": [0]},
+        *({"namespaces": ids} for ids in ([], [0, 0], [-1], [False], ["0"])),
+    ):
+        assert not schema.is_valid(scope)
+        with pytest.raises(ConfigError, match="namespaces"):
+            Scope.parse(scope)
     for contact in ("", "bot", "ops@example.org\r\nX-Foo: bar"):
         with pytest.raises(ConfigError, match="contact_email"):
             Settings.parse({"api_endpoint": "https://en.wikipedia.org", "contact_email": contact})
 
 
-def test_public_revisions(wiki):
-    _, calls, origin, replies = wiki
+@pytest.fixture
+def source(wiki):
+    _, _, origin, replies = wiki
 
-    def source(pages, known):
+    def open_source(pages, known, namespaces=None):
         replies[:] = pages
         chunks = iter([list(known.items())])
         return runtime.open_connector(
@@ -189,7 +242,9 @@ def test_public_revisions(wiki):
                 "provider": "mediawiki",
                 "permissions": "sync",
                 "settings": {"api_endpoint": origin, "contact_email": "ops@example.org"},
-                "scope": {"page_ids": [1, 2, 3, 4]},
+                "scope": {"page_ids": [1, 2, 3, 4]}
+                if namespaces is None
+                else {"namespaces": namespaces},
                 "limits": asdict(testkit.DEFAULT_LIMITS),
             },
             revision_view=(
@@ -198,6 +253,110 @@ def test_public_revisions(wiki):
             ),
         )
 
+    return open_source
+
+
+def test_namespace_lifecycle(source, wiki):
+    _, _, _, replies = wiki
+    first = [allpages(PAGE), batch(PAGE)]
+    [original] = next(source(first, {}, [0]).content(None)).changes.to_pylist()
+    known = {original["root_id"]: original["source_revision"]}
+    renamed = {**PAGE, "title": "Přejmenováno"}
+    new = {**PAGE, "pageid": 2, "title": "東京"}
+    both = [allpages(renamed, token="東京"), allpages(new), batch(renamed, new)]
+    rows = next(source(both, known, [0]).content(None)).changes.to_pylist()
+    changed, added = rows
+    assert changed["root_id"] == original["root_id"]
+    assert changed["title"] == renamed["title"]
+    assert changed["source_revision"] != original["source_revision"]
+    assert added["root_id"] == "mediawiki:page:2"
+
+    known = {row["root_id"]: row["source_revision"] for row in rows}
+    moved = batch({**new, "ns": 1})
+    with pytest.raises(ValueError, match="mediawiki_batch_invalid"):
+        next(source([allpages(new), moved], known, [0]).content(None))
+    left = [allpages(new), batch(new)]
+    assert not list(source(left + both, known, [0]).content(None))
+    assert not replies
+    [deleted] = next(source(left * 2, known, [0]).content(None)).changes.to_pylist()
+    assert (deleted["op"], deleted["root_id"]) == ("delete", original["root_id"])
+    assert not replies
+
+
+@pytest.mark.parametrize(
+    "last, code",
+    [
+        (400, "http_failure"),
+        (allpages(batchcomplete=False), "invalid_page"),
+        (allpages(warnings={"query": "truncated"}), "invalid_page"),
+        ({"batchcomplete": True, "query": {"allpages": [], "partial": True}}, "invalid_page"),
+        (allpages(**{"continue": {"apcontinue": "B"}}), "invalid_page"),
+        (
+            allpages(**{"continue": {"continue": "-||", "apcontinue": "B", "assert": "user"}}),
+            "invalid_page",
+        ),
+        (allpages(token=""), "invalid_page"),
+        (allpages(token="A"), "invalid_page"),
+        (allpages({**PAGE, "ns": False}), "invalid_page"),
+        (allpages({**PAGE, "ns": 1}), "invalid_page"),
+        (allpages({**PAGE, "pageid": True}), "invalid_page"),
+        (allpages({**PAGE, "title": ""}), "invalid_page"),
+        (allpages(PAGE), "invalid_snapshot"),
+    ],
+)
+def test_incomplete_namespace_never_confirms_deletes(source, last, code):
+    known = {"mediawiki:page:2": "published"}
+    # A complete first walk missed the old page. Its confirmation must finish too.
+    replies = [allpages(), allpages(PAGE, token="A"), allpages(token="B"), last]
+    emitted = []
+    for kind in ("content", "listing", "permissions"):
+        scan = source(replies, known, [0])
+        with pytest.raises(ValueError, match=rf"^{code}$"):
+            emitted.extend(getattr(scan, kind)(None))
+        assert not emitted
+
+
+def test_namespace_limit_before_content(wiki, source):
+    _, calls, _, _ = wiki
+    replies = [
+        allpages(
+            *({"pageid": i, "ns": 0, "title": str(i)} for i in range(start, start + 500)),
+            token=str(start + 500) if start < 99_501 else None,
+        )
+        for start in range(1, 100_001, 500)
+    ]
+    replies.append(allpages({"pageid": 100_001, "ns": 1, "title": "Talk:A"}))
+    scan = source(replies, {"mediawiki:page:200000": "published"}, [0, 1])
+    emitted = []
+    with pytest.raises(ValueError, match=r"^document_limit$"):
+        emitted.extend(scan.content(None))
+    assert emitted == []
+    assert len(calls) == 201 and calls[-1][1]["apnamespace"] == ["1"]
+    assert all(query.get("list") == ["allpages"] for _, query, *_ in calls)
+
+
+def test_namespace_request_limit_preserves_access(source, monkeypatch):
+    # One listing and nine revision requests fit. Page 28 needs one more request.
+    monkeypatch.setattr("fyrr_connectors._http.MAX_PAGES", 10)
+    pages = [{**PAGE, "pageid": i, "title": str(i)} for i in range(1, 29)]
+    revisions = [batch(*pages[i : i + 3]) for i in range(0, 27, 3)]
+    walk = [allpages(*pages[:27]), *revisions]
+    rows = next(source(walk, {}, [0]).content(None)).changes.to_pylist()
+    known = {row["root_id"]: row["source_revision"] for row in rows}
+    grants = next(source(walk * 2, known, [0]).permissions(None)).documents
+    assert len(grants) == 27 and all(grant.readers for grant in grants)
+
+    over = [allpages(*pages), *revisions]
+    for kind in ("permissions", "members"):
+        scan = source(over * 2, known, [0])
+        emitted = []
+        with pytest.raises(ValueError, match=r"^request_limit$"):
+            emitted.extend(getattr(scan, kind)(None))
+        assert not emitted
+
+
+def test_public_revisions(wiki, source):
+    _, calls, _, replies = wiki
     first = batch(PAGE, {"pageid": 2, "missing": True}, {"pageid": 3, "missing": True})
     page = {**PAGE, "pageid": 4}
     views = {
@@ -241,6 +400,16 @@ def test_public_revisions(wiki):
         assert not replies
 
     known = indexed["original"]
+    for refused in (
+        [401],
+        [403],
+        [404],
+        [{"error": {"code": "readapidenied"}}],
+        [allpages(PAGE, page), 302],
+    ):
+        grants = next(source(refused * 2, known, [0]).permissions(None)).documents
+        assert [(grant.root_id, grant.readers) for grant in grants] == [(one, ()), (four, ())]
+        assert not replies
     for state, users in (("original", ["public:wiki"]), ("partial", [])):
         members = next(source([first, views[state]] * 2, known).members(None))
         assert [user.id for user in members.users] == users
