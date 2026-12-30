@@ -170,7 +170,7 @@ class Outlook(AttachmentSnapshot[TokenSettings, Scope], GraphSnapshot[Scope]):
         team = bool(context.scope.group_id)
         if team and (not context.settings.app or context.permissions != "sync"):
             raise ConfigError("scope.group_id", "team mail requires app and sync")
-        super().__init__(context, team_mail=team)
+        super().__init__(context, team=team)
 
     def _team(self, api):
         from .team import Team

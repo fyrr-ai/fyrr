@@ -4,12 +4,12 @@
 >
 > - **Reads** the `.txt`, `.md`, [HTML](README.md#html-files-needs-v030)
 >   and [subtitle files](README.md#subtitles-needs-v030)
->   directly in one OneDrive folder, and
+>   in one folder or [a team’s drives](#team-drives-needs-v030), and
 >   [PDF and Office files](#pdf-and-office-files) if you turn them on.
 > - **Leaves out** shortcuts and, by default, subfolders. You can also
 >   [read a tree](#read-a-tree-needs-v030).
 > - **Needs** a Microsoft Graph token or [automatic renewal](#automatic-renewal-needs-v030).
-> - **Rights with `sync`** come from
+> - **Rights with `sync`** go to each drive owner for a team. For a single drive they come from
 >   [reader profiles with Microsoft accounts](access.md#microsoft-accounts).
 > - **Tested** only against an imitation of the service, so start with test data
 >   ([what this means](README.md#all-connectors)).
@@ -88,7 +88,7 @@ The writer needs to reach `graph.microsoft.com` and the hosts that serve the fil
 
 ### Automatic renewal (needs v0.3.0)
 
-[App registration](README.md#microsoft-365-app-registration-needs-v030) requires
+For a single drive, [app registration](README.md#microsoft-365-app-registration-needs-v030) requires
 `permissions = "fixed"`. The app does not check each reader's Microsoft rights.
 App-only renewal has not been tested against a real Microsoft tenant.
 
@@ -99,6 +99,62 @@ Microsoft lists `Files.Read.All` as the least application permission for
 [listing files](https://learn.microsoft.com/en-us/graph/api/driveitem-list-children).
 Its [delta documentation](https://learn.microsoft.com/en-us/graph/api/driveitem-delta)
 omits `Sites.Selected`. Try delta reads on a real tenant before relying on them.
+
+## Team drives (needs v0.3.0)
+
+One source follows the direct members of an Entra group. Each person can
+search only their own copy, even when they share a file with a colleague.
+The group gets no rights. Guests, disabled accounts and nested groups stay out.
+
+1. [Set up synchronized rights](access.md#set-it-up) and
+   [register an app](README.md#microsoft-365-app-registration-needs-v030).
+   Get admin consent for [`GroupMember.Read.All`](https://learn.microsoft.com/en-us/graph/api/group-list-members),
+   [`User.Read.All`](https://learn.microsoft.com/en-us/graph/api/user-get) and
+   [`Files.Read.All`](https://learn.microsoft.com/en-us/graph/api/drive-list).
+   The app can read files across the tenant. The group limits what fyrr indexes.
+2. Use the group object ID with the app settings from registration.
+   Omit `drive_id`, `folder_id`, `include_subfolders`, profiles and fixed readers.
+
+   ```toml
+   [[sources]]
+   id = "team-drives"
+   type = "onedrive"
+   permissions = "sync"
+   intervals = { permissions = "15m", members = "15m" }
+
+   [sources.settings.app]
+   tenant_id = "11111111-1111-4111-8111-111111111111"
+   client_id = "22222222-2222-4222-8222-222222222222"
+   client_secret = { env = "FYRR_GRAPH_SECRET" }
+
+   [sources.scope]
+   group_id = "33333333-3333-4333-8333-333333333333"
+   ```
+
+3. [Link each owner](access.md#connect-accounts-to-people) to
+   `usr:graph:graph.microsoft.com:<lowercase Entra user UUID>`.
+   [Sync and commit](README.md#add-a-source).
+
+Two group lists must agree before any drive read. A failed group read leaves
+published documents and rights unchanged. For each member, fyrr requires one
+business drive with that member’s explicit owner ID. It reads the whole tree
+with [root/delta](https://learn.microsoft.com/en-us/graph/api/driveitem-delta)
+from the start each time. Shortcuts stay out. Each indexed version must match
+two downloads and their metadata checks before the owner can read it.
+
+The next permissions sync and commit withdraw access after departure or
+disablement. A missing, empty, refused or incompletely listed drive keeps its
+documents without readers. Other drives continue. Check
+[`unread_parts.unreadable`](../cli.md#sync-sources), restore access and sync again.
+Team document IDs are `onedrive:<owner-id>:<drive-id>:<item-id>`.
+
+**Counted first sync for 100 people** on a local simulation, one file per
+drive, one page per list, one redirect per download and no retries. Content
+used 502 requests, permissions and members used 1,002 each and reconcile
+used 402. That is 2,908 requests including redirects, plus four token exchanges.
+Each kind has a 10,000-request budget. Allow for retries and a second content
+walk to confirm deletions. Split the group if a run would exceed the budget,
+1,000 group entries or 100,000 drive entries across a walk.
 
 ## Read a tree (needs v0.3.0)
 
@@ -114,7 +170,7 @@ files.
 
 ## Documents
 
-Each file is one document with the ID `onedrive:<drive-id>:<item-id>`. It holds the file's
+For a single drive each file is one document with the ID `onedrive:<drive-id>:<item-id>`. It holds the file's
 name and its text; Markdown stays as it is. The ID stays [when the file is
 renamed](https://learn.microsoft.com/en-us/graph/onedrive-addressing-driveitems).
 
@@ -145,6 +201,8 @@ text. For a scan, add a text layer with OCR, then sync and commit again.
 
 ## Limits
 
+For a single drive, these limits apply.
+
 - **Trees (needs v0.3.0).** Up to 100 levels below the starting folder, 10,000
   folders including that folder, and 100,000 entries across the tree, including
   folders and skipped files. Each page of a folder listing uses one request,
@@ -168,7 +226,7 @@ text. For a scan, add a text layer with OCR, then sync and commit again.
 
 ## Synchronized access
 
-First [set up `sync`](access.md#set-it-up). Each person needs a delegated token of their
+For one drive, first [set up `sync`](access.md#set-it-up). Each person needs a delegated token of their
 own with the permission from [Setup](#setup). [Microsoft
 accounts](access.md#microsoft-accounts) shows how to find their ID and connect them:
 

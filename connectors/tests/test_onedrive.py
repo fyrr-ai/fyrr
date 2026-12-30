@@ -262,6 +262,12 @@ def test_reject_incomplete_scan(graph, monkeypatch):
 
 def test_explicit_folder():
     schema = Draft202012Validator(Scope.json_schema())
+    group = {"group_id": "11111111-1111-4111-8111-111111111111"}
+    assert schema.is_valid(group) and Scope.parse(group).group_id
+    for extra in ({"drive_id": "d"}, {"folder_id": "f"}, {"include_subfolders": False}):
+        assert not schema.is_valid(group | extra)
+        with pytest.raises(ConfigError):
+            Scope.parse(group | extra)
     drive = {"drive_id": "b!docs"}
     assert schema.is_valid(dict(drive, include_subfolders=True))
     assert schema.is_valid(SCOPE) and not Scope.parse(SCOPE).include_subfolders
@@ -440,3 +446,135 @@ def test_anonymous_download_redirect(graph, monkeypatch, tmp_path):
     with pytest.raises(ValueError, match="http_failure"):
         run()
     assert len(requests) == 1
+
+
+def test_team_drives(monkeypatch):
+    from file_scans import scan
+
+    group, a, b = [f"{c * 8}-{c * 4}-{c * 4}-{c * 4}-{c * 12}" for c in "1ab"]
+    scope = {"group_id": group}
+    app = {"tenant_id": group, "client_id": group, "client_secret": {"env": "APP_KEY"}}
+    settings = {"app": app}
+    members = [
+        graph_object("user", id=u, accountEnabled=True, mail=f"{u[0]}@example.org") for u in (a, b)
+    ]
+    listing = f"/v1.0/groups/{group}/members"
+    replies = {listing: {"value": members}}
+    calls = []
+    known = {}
+    for uid in (a, b):
+        drive = "b!" + uid[0]
+        item = dict(FILE, parentReference={"driveId": drive, "id": "folder"}, size=len(BODY))
+        base = f"/v1.0/drives/{drive}"
+        replies[f"/v1.0/users/{uid}/drives"] = {
+            "value": [
+                {"id": drive, "driveType": "business", "owner": {"user": {"id": uid.upper()}}}
+            ]
+        }
+        replies[base + "/root/delta"] = {
+            "value": [{"id": "dir", "folder": {}}],
+            "@odata.nextLink": f"https://graph.microsoft.com{base}/root/delta?page=2",
+        }
+        replies[base + "/root/delta?page=2"] = {
+            "value": [item, {"id": "shortcut", "remoteItem": {}}],
+            "@odata.deltaLink": "unused",
+        }
+        replies[base + "/items/01ABC"] = item
+        replies[base + "/items/01ABC/content"] = BODY
+
+    def answer(request):
+        url = urlsplit(request.url)
+        if request.method == "POST":
+            return 200, {"access_token": "synthetic", "expires_in": 3600}, {}
+        assert request.headers["Authorization"] == "Bearer synthetic"
+        path = url.path + ("?page=2" if url.query == "page=2" else "")
+        calls.append(path)
+        reply = replies[path]
+        if isinstance(reply, list):
+            reply = reply.pop(0)
+        return (reply, {}, {}) if isinstance(reply, int) else (200, reply, {})
+
+    original = _http.session
+
+    def session(headers=None):
+        opened = original(headers)
+        opened.mount("https://", WorldAdapter(answer))
+        return opened
+
+    monkeypatch.setenv("APP_KEY", "synthetic")
+    monkeypatch.setattr(_http, "session", session)
+
+    def source():
+        return scan("onedrive", settings, scope, known, readers=())
+
+    def sync():
+        return [r for batch in source().content(None) for r in batch.changes.to_pylist()]
+
+    def grants():
+        return {
+            r.root_id: r.readers for batch in source().permissions(None) for r in batch.documents
+        }
+
+    def listed():
+        return {r for batch in source().listing(None) for r in batch.root_ids}
+
+    with pytest.raises(ConfigError, match="group_id"):
+        scan("onedrive", settings, scope, known)
+    with pytest.raises(ConfigError, match="group_id"):
+        scan("onedrive", {"access_token": {"env": "TOKEN"}}, scope, known, readers=())
+    rows = sync()
+    assert len(rows) == 2 and all(not row["readers"] for row in rows)
+    known.update((row["root_id"], row["source_revision"]) for row in rows)
+    assert len(calls) == 12 and calls[:2] == [listing, listing]
+    left, right = roots = [f"onedrive:{u}:b!{u[0]}:01ABC" for u in (a, b)]
+    both = {r: (f"usr:graph:graph.microsoft.com:{u}",) for r, u in zip(roots, (a, b), strict=True)}
+    calls.clear()
+    assert grants() == both and len(calls) == 22
+    assert not sync() and listed() == known.keys()
+    for run in (sync, grants, listed):
+        with monkeypatch.context() as patch:
+            patch.setitem(replies, listing, [{"value": members}, {"value": members[:1]}])
+            calls.clear()
+            with pytest.raises(ValueError, match="group_changed"):
+                run()
+            assert calls == [listing, listing]
+
+    drives = f"/v1.0/users/{a}/drives"
+    delta = "/v1.0/drives/b!a/root/delta?page=2"
+    owned = replies[drives]["value"][0]
+    for path, broken in (
+        (drives, 403),
+        (drives, 404),
+        (drives, {"value": []}),
+        (drives, {"value": [dict(owned, owner={"user": {"id": b}})]}),
+        (drives, {"value": [dict(owned, owner={})]}),
+        (drives, {"value": [owned], "@odata.count": 2}),
+        (delta, {**replies[delta], "@odata.count": 4}),
+        (delta, 403),
+        (delta, {"value": [FILE]}),
+        (delta, {"value": [], "@odata.deltaLink": "unused"}),
+        (delta, {"value": [FILE], "@odata.deltaLink": "unused"}),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setitem(replies, path, broken)
+            assert not sync() and listed() == known.keys()
+            assert grants() == {left: (), right: both[right]}
+    with monkeypatch.context() as patch:
+        patch.setitem(replies, drives, {"value": [dict(owned, id="b!b")]})
+        assert grants() == {left: (), right: ()}
+        assert not sync() and listed() == known.keys()
+    content = "/v1.0/drives/b!a/items/01ABC/content"
+    for path, broken in ((content, b"changed"), (content, 403), (delta, 403)):
+        with monkeypatch.context() as patch:
+            patch.setitem(replies, path, [replies[path], broken])
+            assert grants() == {left: (), right: both[right]}
+    with monkeypatch.context() as patch:
+        patch.setattr(_http, "MAX_PAGES", 21)
+        with pytest.raises(ValueError, match="request_limit"):
+            grants()
+    del members[0]["accountEnabled"]
+    assert grants() == {left: (), right: both[right]} and listed() == known.keys()
+    members.pop(0)
+    members[0]["accountEnabled"] = False
+    assert grants() == {left: (), right: ()} and not listed()
+    assert {row["root_id"] for row in sync() if row["op"] == "delete"} == known.keys()

@@ -354,7 +354,7 @@ def onedrive() -> dict[str, Any]:
     return _cloud_info(
         "onedrive",
         "OneDrive",
-        "Text and optional documents in one OneDrive folder",
+        "Files in a folder, a tree or the drives of an Entra group",
         fixed_first=True,
     ) | {"min_sdk_version": "0.1.4"}
 
