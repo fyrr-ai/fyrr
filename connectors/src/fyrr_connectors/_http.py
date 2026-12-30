@@ -38,6 +38,11 @@ class CheckBudget:
     deadline: float
     remaining: int = 8
 
+    def consume(self) -> None:
+        if not self.remaining:
+            raise CheckLimit
+        self.remaining -= 1
+
 
 check_budget: ContextVar[CheckBudget | None] = ContextVar("check_budget", default=None)
 
@@ -176,9 +181,7 @@ def retry(policy: RetryPolicy, transport_error, budget_error=None):
             budget = check_budget.get()
             if budget is not None:
                 # A nested installation-token request consumes its own attempt.
-                if not budget.remaining:
-                    raise CheckLimit
-                budget.remaining -= 1
+                budget.consume()
                 try:
                     result = operation(
                         self, *args, _retry=Retries(policy, transport_error()), **kwargs

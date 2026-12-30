@@ -294,3 +294,45 @@ def test_graph_app_renewal(monkeypatch, caplog, capsys):
     outputs.extend([caplog.text, *capsys.readouterr()])
     for value in (secret, token):
         assert all(value not in output for output in outputs)
+
+
+def test_sharepoint_check_counts_app_login(monkeypatch):
+    from fake_http import check_source
+
+    monkeypatch.setenv("FYRR_TEST_APP", "synthetic")
+    calls = []
+    status = 200
+
+    def answer(request):
+        calls.append(request.method)
+        if request.method == "POST":
+            return 200, {"access_token": "synthetic", "expires_in": 3600}, {}
+        assert request.headers["Authorization"] == "Bearer synthetic"
+        return (
+            status,
+            {
+                "value": [],
+                "@odata.nextLink": f"https://graph.microsoft.com/v1.0/sites/getAllSites?page={len(calls)}",
+            },
+            {},
+        )
+
+    original = _http.session
+
+    def session(headers=None):
+        opened = original(headers)
+        opened.mount("https://", WorldAdapter(answer))
+        return opened
+
+    monkeypatch.setattr(_http, "session", session)
+    assert check_source("sharepoint", {"app": APP}, {"sites": ["*"]}) == {
+        "t": "limited",
+        "count": 0,
+    }
+    assert calls == ["POST"] + ["GET"] * 7
+    calls.clear()
+    status = 401
+    assert (
+        check_source("sharepoint", {"app": APP}, {"sites": ["*"]})["cause"] == "credential_refused"
+    )
+    assert calls == ["POST", "GET"]

@@ -392,7 +392,7 @@ when the files do not fit the memory of the reader. If it fails with
 | `writer namespace delete [--export DIR] [--delete-data NAME]` | Without a flag, prints the plan. With one, deletes the namespace and all its data. [Details](#delete-a-namespace). |
 | `writer namespace list [--prefix P] [--page-size N [--cursor C]]` | Prints the names of the namespaces in the storage root. [Details](#create-freeze-and-list-namespaces). |
 | `writer connect PROVIDER --client-id ID --reader READER… [--no-browser]` | [Connect OneDrive](#connect-onedrive) in a browser and print a source (needs v0.3.0). |
-| `writer check SOURCE` | Tests the connection and counts what one source can see before the first sync (needs v0.3.0). [Details](#check-a-source). |
+| `writer check SOURCE` | Checks the connection and scope before the first sync (needs v0.3.0). [Details](#check-a-source). |
 | `writer sync [SOURCES…] [--kind KIND]… [--full] [--dry-run] [--due] [--jobs N] [--timeout DURATION] [--json]` | Reads the sources and prepares what changed. Runs `--jobs` (default `4`, 1–256) sources at once and stops a worker after `--timeout` (default `10m`). [Details](#sync-sources). |
 | `writer sync --directory [--timeout DURATION]` | Reads the users and groups of the configured directory and publishes them. [Details](#sync-the-directory). |
 | `writer commit [--stage-timings]` | Publishes what the syncs prepared. [Details](#commit). |
@@ -443,13 +443,17 @@ your configuration or starts a sync.
 
 Run `fyrr writer check handbook` with the ID of a configured source (needs v0.3.0).
 It checks the main credential and counts matching Slack channels, installed GitHub
-repositories in scope, live Notion root pages or accessible Linear teams. It writes
-nothing to storage and makes no embedding calls. It does not check every document or
+repositories in scope, live Notion root pages or accessible Linear teams.
+For [SharePoint with `sites`](connectors/sharepoint.md#read-multiple-sites-needs-v030),
+it counts matching sites skipped for lack of a public group. It writes nothing
+to storage and makes no embedding calls. It does not check every document or
 each reader's access.
 
 The check makes at most eight metadata requests in ten seconds. The worker has
 fifteen seconds including startup. A count such as `at least 8 root pages` means the
-check stopped early. An exact zero means the scope matched nothing.
+check stopped early. For SharePoint, the skipped count stays unknown until
+the check finishes. Zero means no sites were skipped for lack of a public group.
+For other providers, an exact zero means the scope matched nothing.
 
 If the connection fails, the command exits 1. It names a missing permission when
 the service identifies it. A Notion `404` gives `unknown` because the page may be

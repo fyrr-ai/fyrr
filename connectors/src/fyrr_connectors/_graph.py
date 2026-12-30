@@ -57,6 +57,12 @@ class AppToken:
         now = monotonic()
         if not refresh and self._token and now < self._renew_at:
             return self._token
+        if budget := _http.check_budget.get():
+            # The Graph request has its own reservation. Count the login too
+            # and report a rejected bearer without retrying either request.
+            if refresh:
+                raise _http.ApiError("http_failure", status=401)
+            budget.consume()
         self._token = ""
         url = f"https://login.microsoftonline.com/{self.app.tenant_id}/oauth2/v2.0/token"
         form = {
@@ -89,7 +95,7 @@ def pages(
     get_page=None,
     entry_limit_error: ValueError | None = None,
 ) -> Iterator[dict]:
-    from ._http import MAX_ENTRIES, entries
+    from ._http import MAX_ENTRIES, check_budget, entries
 
     origin = urlsplit(client.origin)
     seen: set[str] = set()
@@ -113,7 +119,7 @@ def pages(
         count += len(items)
         # Teams can report the size of one page or the whole collection.
         reported = data.get("@odata.count")
-        if path.startswith("/v1.0/teams/") and reported is not None:
+        if reported is not None and (path.startswith("/v1.0/teams/") or check_budget.get()):
             if type(reported) is not int or reported < len(items):
                 raise ValueError("graph_response_invalid")
             expected = max(expected, reported)

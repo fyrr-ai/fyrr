@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from documents import word
-from fake_http import JsonHandler, Serving
+from fake_http import JsonHandler, Serving, check_source
 from file_scans import scan
 from jsonschema import Draft202012Validator
 from test_onedrive import DRIVE_ROOT, graph_object
@@ -284,13 +284,6 @@ def library_files():
         ITEM: file,
         ITEM + "/content": content,
     }
-
-
-if __name__ == "__main__":
-    with graph_server([]) as server:
-        server.responses.update(library_files())
-        print(json.dumps({"endpoint": server.source["settings"]["api_endpoint"]}), flush=True)
-        sys.stdin.read()
 
 
 def test_site_library_and_pages(graph, monkeypatch):
@@ -616,16 +609,22 @@ GROUP_SITE = f"{GROUPS}/{ID}/sites/root"
 DELTA = "/v1.0/drives/b!docs/root/delta"
 
 
+def site_lists(graph):
+    files = graph.responses
+    endpoint = graph.source["settings"]["api_endpoint"]
+    files[SITES] = {"value": [], "@odata.nextLink": endpoint + MORE + "?$skiptoken=a%2Bb"}
+    files[MORE] = {"value": [dict(files[SITE_PATH], isPersonalSite=False)]}
+    files[GROUPS] = {"value": [{"id": ID, "visibility": "Public"}]}
+    files[GROUP_SITE] = {"id": SITE}
+
+
 def multi(graph, **scope):
     settings = graph.source["settings"]
     endpoint = settings["api_endpoint"]
     files = graph.responses
     files.update(library_files())
     files[DRIVES] = {"value": [DRIVE]}
-    files[SITES] = {"value": [], "@odata.nextLink": endpoint + MORE + "?$skiptoken=a%2Bb"}
-    files[MORE] = {"value": [dict(files[SITE_PATH], isPersonalSite=False)]}
-    files[GROUPS] = {"value": [{"id": ID, "visibility": "Public"}]}
-    files[GROUP_SITE] = {"id": SITE}
+    site_lists(graph)
     files[DELTA] = {
         "value": [DRIVE_ROOT, files[ITEM]],
         "@odata.deltaLink": endpoint + DELTA + "?token=end",
@@ -646,6 +645,15 @@ def multi(graph, **scope):
         return rows
 
     return source, sync, known
+
+
+if __name__ == "__main__":
+    with graph_server([]) as server:
+        server.responses.update(library_files())
+        site_lists(server)
+        server.responses[GROUPS]["value"][0]["visibility"] = "Private"
+        print(json.dumps({"endpoint": server.source["settings"]["api_endpoint"]}), flush=True)
+        sys.stdin.read()
 
 
 def test_site_selection(graph):
@@ -700,6 +708,16 @@ def test_site_selection(graph):
             intranet = LIST.replace(SITE, site)
     skipped = {}
     config = dict(graph.source, scope=scope, permissions="fixed", readers=["grp:testkit"])
+    check = check_source("sharepoint", config["settings"], scope)
+    assert check == {"t": "done", "count": 3}
+    assert [path for path, _ in graph.calls] == [
+        SITES,
+        MORE,
+        GROUPS,
+        GROUP_SITE,
+        f"{GROUPS}/{ID[:-1]}4/sites/root",
+    ]
+    graph.calls.clear()
     list(runtime.run(config, "content", None, skipped=skipped))
     assert skipped == {"unread_parts": {"unreadable": 3}}
     assert (MORE, {"$skiptoken": ["a+b"]}) in graph.calls
@@ -723,6 +741,11 @@ def test_site_selection(graph):
         "exclude": ["/sites/social-*"],
     }
     skipped.clear()
+    assert check_source("sharepoint", config["settings"], config["scope"]) == {
+        "t": "done",
+        "count": 1,
+    }
+    graph.calls.clear()
     list(runtime.run(config, "content", None, skipped=skipped))
     assert skipped == {"unread_parts": {"unreadable": 1}}
     assert {path for path, _ in graph.calls if path.endswith("/drives")} == {
@@ -749,11 +772,64 @@ def test_site_selection(graph):
         assert [p for p, _ in graph.calls] == [SITES]
 
 
+def test_check_requires_complete_site_selection(graph):
+    multi(graph)
+    settings = graph.source["settings"]
+    files = graph.responses
+    answers = graph.views["synthetic"] = {}
+
+    def check(**scope):
+        graph.calls.clear()
+        return check_source("sharepoint", settings, {"sites": ["*"], **scope})
+
+    assert check() == {"t": "done", "count": 0}
+    for path, response in (
+        (MORE, {"value": [], "partial": True}),
+        (GROUPS, {"value": [], "truncated": True}),
+        (GROUPS, {"value": [], "@odata.count": 1}),
+        (GROUPS, {"value": [{"id": "invalid"}]}),
+        (GROUP_SITE, {"id": SITE, "partial": True}),
+        (GROUP_SITE, {"id": "invalid"}),
+        (GROUP_SITE, 403),
+        (GROUP_SITE, 503),
+        (SITES, 401),
+    ):
+        answers[path] = response
+        assert check()["t"] == "failed"
+        assert graph.calls[-1][0] == path
+        answers.clear()
+    answers[GROUP_SITE] = 404
+    assert check() == {"t": "done", "count": 1}
+    answers.clear()
+    for i in range(5):
+        group = ID[:-1] + str(i + 4)
+        files[GROUPS]["value"].append({"id": group, "visibility": "Public"})
+        files[f"{GROUPS}/{group}/sites/root"] = {"id": SITE[:-1] + str(i + 4)}
+        if i == 3:
+            assert check() == {"t": "done", "count": 0}
+            assert len(graph.calls) == 8
+    assert check() == {"t": "limited", "count": 0}
+    assert len(graph.calls) == 8
+    assert check(sites=["/personal/user"])["t"] == "failed"
+    assert not graph.calls
+
+
 def test_named_site_and_documents(graph):
     _, sync, _ = multi(graph, sites=["/sites/docs", "/personal/user"], include_documents=True)
     files = graph.responses
     files["/v1.0/sites/root"] = {"webUrl": "https://contoso.sharepoint.com"}
     files["/v1.0/sites/contoso.sharepoint.com:/sites/docs"] = files[MORE]["value"][0]
+    scope = {"sites": ["/sites/docs", "/personal/user"], "include_documents": True}
+    assert check_source("sharepoint", graph.source["settings"], scope) == {"t": "done", "count": 0}
+    assert [path for path, _ in graph.calls] == [
+        "/v1.0/sites/root",
+        "/v1.0/sites/contoso.sharepoint.com:/sites/docs",
+    ]
+    graph.views["synthetic"] = {graph.calls[-1][0]: 403}
+    assert (
+        check_source("sharepoint", graph.source["settings"], scope)["cause"] == "permission_missing"
+    )
+    graph.views["synthetic"].clear()
     content = word("Čtení 東京")
     files[ITEM].update(name="Guide.DOCX", size=len(content))
     files[ITEM + "/content"] = content
