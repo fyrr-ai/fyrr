@@ -1,13 +1,14 @@
-"""Non-private events from one Google calendar."""
+"""Non-private events from a shared calendar or Workspace members' primary calendars."""
 
 import hashlib
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
 from functools import cached_property
 from ipaddress import IPv4Address, IPv6Address
 from urllib.parse import quote, unquote, urlsplit
+from uuid import uuid4
 
 import idna
 
@@ -15,8 +16,10 @@ from .._delegated import DelegatedSnapshot
 from .._html import text
 from .._http import MAX_ENTRIES, entries
 from .._profiles import Principal
-from .._snapshot import Document
+from .._snapshot import MAX_KNOWN, Document, Grant
 from ..arrow import Upsert
+from ..config import ConfigError
+from ..connector import PrincipalBatch, SyncKind
 from ..validate import MAX_URI_BYTES, check_text
 from .config import Scope, Settings
 
@@ -71,7 +74,7 @@ def _when(value: dict) -> str:
     raise ValueError("google_calendar_time_invalid")
 
 
-def _event(item: dict, calendar: str, url: str) -> Document | None:
+def _event(item: dict, calendar: str, url: str, uid: str | None = None) -> Document | None:
     status = item.get("status")
     visibility = item.get("visibility", "default")
     if (
@@ -105,7 +108,7 @@ def _event(item: dict, calendar: str, url: str) -> Document | None:
     identity = item["id"]
     uri = f"{url}/{identity}"
     return _Event(
-        f"google-calendar:{calendar}:{identity}",
+        f"google-calendar:{uid or calendar}:{identity}",
         "google-calendar-event",
         uri,
         title or "(Untitled event)",
@@ -121,6 +124,16 @@ class GoogleCalendar(DelegatedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
+    def __init__(self, context):
+        super().__init__(context)
+        if context.scope.group:
+            if context.permissions != "sync":
+                raise ConfigError("permissions", "a calendar group requires sync")
+            if not context.settings.service_account or context.settings.profiles:
+                raise ConfigError(
+                    "settings", "a calendar group requires service_account without profiles"
+                )
+
     @cached_property
     def _client(self):
         return self.context.settings.sessions("calendar.events.readonly", quota=self.context)
@@ -134,15 +147,91 @@ class GoogleCalendar(DelegatedSnapshot[Settings, Scope]):
             if root in current and revision.partition(":")[0] == current[root].partition(":")[0]
         }
 
+    @cached_property
+    def _accounts(self) -> dict[str, str]:
+        from ..gmail.team import group_members
+
+        key, scope = self.context.settings.service_account, self.context.scope
+        assert key and scope.group and scope.admin
+        accounts, self._pages = group_members(key, scope.group, scope.admin)
+        self._sessions: dict = {}
+        cutoff = datetime.now(UTC) - timedelta(days=scope.since_days or 90)
+        self._since = cutoff.isoformat(timespec="seconds")
+        return accounts
+
+    def _unread_reason(self, root: str) -> str | None:
+        return (
+            self._unread_parts.get(root.split(":", 2)[1])
+            if root.startswith("google-calendar:")
+            else None
+        )
+
+    def _owner(self, uid: str) -> str:
+        return f"google-calendar:{self.context.source_id}:{uid}"
+
+    def members(self, cursor: str | None) -> Iterator[PrincipalBatch]:
+        if not self.context.scope.group:
+            yield from super().members(cursor)
+            return
+        # Directory alone establishes membership, even for an empty calendar.
+        snapshot = uuid4().hex
+        yield from self.split_batches(
+            SyncKind.MEMBERS,
+            cursor,
+            self._member_users(sorted(self._owner(uid) for uid in self._accounts)),
+            lambda rows, part, last: PrincipalBatch(
+                snapshot_id=snapshot, part=part, last=last, users=rows, cursor=snapshot
+            ),
+        )
+
+    def _confirmed_access(self) -> tuple[set[str], dict[str, Grant]]:
+        if not self.context.scope.group:
+            return super()._confirmed_access()
+        self._known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
+        owners = {uid: f"usr:{self._owner(uid)}" for uid in self._accounts}
+        first, second = self._access_revisions(), self._access_revisions()
+        # A refusal later in either walk invalidates every page for that owner.
+        return set(owners.values()), {
+            root: Grant(revision, (owners[root.split(":", 2)[1]],))
+            for root, revision in self._known.items()
+            if first.get(root) == second.get(root) == revision and not self._unread_reason(root)
+        }
+
     def documents(self) -> Iterator[Document]:
-        calendar = self.context.scope.calendar_id
+        self._event_count = 0
+        if calendar := self.context.scope.calendar_id:
+            yield from self._events(self._client, calendar)
+            return
+        for uid, account in self._accounts.items():
+            if uid not in self._sessions:
+                self._sessions[uid] = self.context.settings.sessions(
+                    "calendar.events.readonly", subject=account
+                )
+            try:
+                yield from self._events(self._sessions[uid], account, uid)
+            except ValueError as error:
+                status = getattr(error, "status", None)
+                if status not in (403, 404) or getattr(error, "transient", False):
+                    raise
+                self._unread_parts[uid] = "forbidden" if status == 403 else "not_found"
+
+    def _events(self, session, calendar: str, uid: str | None = None) -> Iterator[Document]:
         path = f"/calendar/v3/calendars/{quote(calendar, safe='')}/events"
         params = {"eventTypes": "default", "singleEvents": "false", "showDeleted": "false"}
+        if uid:
+            params["timeMin"] = self._since
+        request_path = "/calendar/v3/calendars/primary/events" if uid else path
         tokens: set[str] = set()
         events: set[str] = set()
-        with self._client() as api:
+        with session() as api:
+            if uid:
+                api.pages = self._pages
             while True:
-                page, headers = api.get_with_headers(path, params=params)
+                try:
+                    page, headers = api.get_with_headers(request_path, params=params)
+                finally:
+                    if uid:
+                        self._pages = api.pages
                 error = ValueError("google_calendar_page_invalid")
                 if (
                     not isinstance(page, dict)
@@ -174,10 +263,11 @@ class GoogleCalendar(DelegatedSnapshot[Settings, Scope]):
                         or identity in events
                     ):
                         raise ValueError("google_calendar_event_invalid")
-                    if len(events) >= MAX_ENTRIES:
+                    self._event_count += 1
+                    if self._event_count > MAX_ENTRIES:
                         raise ValueError("document_limit")
                     events.add(identity)
-                    event = _event(item, calendar, api.origin + path)
+                    event = _event(item, calendar, api.origin + path, uid)
                     if event is not None:
                         yield event
                 if "nextSyncToken" in page:
