@@ -1,8 +1,9 @@
-"""HubSpot CRM batch reads through HTTP, provider discovery and Arrow."""
+"""HubSpot CRM reads through HTTP, provider discovery and Arrow."""
 
 import json
 from dataclasses import asdict
 from itertools import product
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fake_http import JsonHandler, Serving
@@ -33,6 +34,12 @@ SECOND = {
 BATCH = {"status": "COMPLETE", "results": [SECOND, FIRST]}
 
 
+DEALS = {"object_type": "deals", "properties": SCOPE["properties"]}
+TICKETS = {"object_type": "tickets", "properties": ["subject"]}
+TICKET = {"id": "12", "archived": False, "properties": {"subject": "Refund"}}
+NEXT = {"next": {"after": "next+1"}}
+
+
 @pytest.fixture
 def hubspot(monkeypatch):
     monkeypatch.setenv("FYRR_TEST_HUBSPOT", "test-token")
@@ -41,10 +48,30 @@ def hubspot(monkeypatch):
     scope = SCOPE.copy()
 
     class Handler(JsonHandler):
+        def do_GET(self):
+            url = urlsplit(self.path)
+            kind = url.path.removeprefix("/crm/v3/objects/")
+            query = parse_qs(url.query, keep_blank_values=True)
+            after = query.pop("after", [])
+            token = self.headers.get("Authorization")
+            views.setdefault("calls", []).append((token, kind, after))
+            names = {obj["object_type"]: obj["properties"] for obj in scope["objects"]}
+            if kind not in names or query != {
+                "limit": ["100"],
+                "properties": [",".join(names[kind])],
+            }:
+                return self.send_json(400, {})
+            self.send_json(*views.get((token, kind, *after), (400, {})))
+
         def do_POST(self):
             if self.path == "/resource-permissions/2027-03-beta/permitted-users/search":
                 params = json.loads(self.read_body())
                 after = params.pop("after", "")
+                if "objects" in scope:
+                    if self.headers.get("Authorization") != "Bearer test-token":
+                        return self.send_json(403, {})
+                    ids = tuple(row["id"] for row in params["inputs"])
+                    return self.send_json(*views.get((params["objectTypeId"], ids), (400, {})))
                 if len(scope["record_ids"]) > 20:
                     ids = [row["id"] for row in params["inputs"]]
                     if len(ids) > 20:
@@ -191,13 +218,27 @@ def test_scope():
         {"properties": ["dealname", "dealname"]},
         {"properties": ["dealname,private"]},
     ]
+    assert Scope.parse({"objects": [DEALS]}).objects
+    for objects in (
+        [],
+        [DEALS, DEALS],
+        [dict(DEALS, properties=["bad,name"])],
+        [dict(DEALS, object_type="*")],
+        [dict(DEALS, object_type="notes")],
+    ):
+        with pytest.raises(ConfigError):
+            Scope.parse({"objects": objects})
+    for key in SCOPE:
+        with pytest.raises(ConfigError):
+            Scope.parse({"objects": [DEALS], key: SCOPE[key]})
     for invalid in cases:
         with pytest.raises(ConfigError):
             Scope.parse({**SCOPE, **invalid})
 
 
-def test_delegated_records(hubspot, monkeypatch):
-    settings, scope, views = hubspot
+@pytest.fixture
+def delegated(hubspot, monkeypatch):
+    settings, scope, _ = hubspot
     profiles = []
     for uid, user in (("101", "alice"), ("102", "bob")):
         env = "FYRR_TEST_HUBSPOT_" + user.upper()
@@ -219,6 +260,13 @@ def test_delegated_records(hubspot, monkeypatch):
             source, revision_view=(lambda roots: known, lambda: next(chunks, []))
         )
 
+    return scan
+
+
+def test_delegated_records(hubspot, monkeypatch, delegated):
+    settings, scope, views = hubspot
+    profiles = settings["profiles"]
+    scan = delegated
     redacted = {**FIRST, "properties": {**FIELDS, "amount": None}}
     states = {
         "full": (200, BATCH),
@@ -330,3 +378,133 @@ def test_delegated_records(hubspot, monkeypatch):
     profiles.clear()
     revoked = next(scan(known).permissions(None)).documents
     assert {g.root_id: g.readers for g in revoked} == {first: (), second: ()}
+
+
+def test_object_walks(hubspot, delegated):
+    _, scope, views = hubspot
+    legacy = fixed(hubspot, "content", BATCH)["changes"]
+    assert (
+        legacy[0]["source_revision"]
+        == "ad4e8000d8f2b93e8acb6c968d7f29d1d5798dfde80697890ac281293d4a86e7"
+    )
+    scope.clear()
+    scope["objects"] = [DEALS, TICKETS]
+    token = "Bearer test-token"
+    views[token, "deals"] = (200, {"results": [FIRST], "paging": NEXT})
+    views[token, "deals", "next+1"] = (200, {"results": [SECOND]})
+    views[token, "tickets"] = (200, {"results": [TICKET]})
+    rows = fixed(hubspot, "content", BATCH)["changes"]
+    assert rows[:2] == legacy
+    assert views["calls"] == [
+        (token, "deals", []),
+        (token, "deals", ["next+1"]),
+        (token, "tickets", []),
+    ]
+    assert rows[2]["root_id"] == "hubspot:tickets:12"
+
+    known = {
+        row["root_id"]: row["source_revision"]
+        for row in next(delegated({}).content(None)).changes.to_pylist()
+    }
+    views[token, "deals"] = (403, {})
+    views[token, "tickets"] = (200, {"results": [dict(TICKET, id="56")]})
+    scope["objects"].append({"object_type": "contacts", "properties": ["email"]})
+    views[token, "contacts"] = (
+        200,
+        {"results": [dict(TICKET, properties={"email": "a@example.org"})]},
+    )
+    views["calls"].clear()
+    scan = delegated(known)
+    changes = [row for batch in scan.content("previous") for row in batch.changes.to_pylist()]
+    assert [(row["op"], row["root_id"]) for row in changes] == [
+        ("upsert", "hubspot:tickets:56"),
+        ("upsert", "hubspot:contacts:12"),
+        ("delete", "hubspot:tickets:12"),
+    ]
+    assert [kind for _, kind, _ in views["calls"]] == ["deals", "tickets", "contacts"] * 2
+    assert scan._unread_counts() == {"forbidden": 1}
+    assert set(next(delegated(known).listing(None)).root_ids) == {
+        "hubspot:deals:12",
+        "hubspot:deals:34",
+        "hubspot:tickets:56",
+        "hubspot:contacts:12",
+    }
+
+
+def test_incomplete_object_walk(hubspot, delegated, monkeypatch):
+    from fyrr_connectors import _http, _snapshot
+
+    _, scope, views = hubspot
+    scope.clear()
+    scope["objects"] = [TICKETS, DEALS]
+    token = "Bearer test-token"
+    views[token, "tickets"] = (200, {"results": []})
+    views[token, "deals"] = (200, {"results": [FIRST], "paging": NEXT})
+    known = {"hubspot:tickets:12": "old", "hubspot:deals:34": "old"}
+
+    def fails(reason):
+        with pytest.raises(ValueError, match=f"^{reason}$"):
+            for batch in delegated(known).content(None):
+                assert set(batch.changes["op"].to_pylist()) == {"upsert"}
+
+    for status in (403, 400):
+        views[token, "deals", "next+1"] = (status, {})
+        fails("http_failure")
+    for page, reason in [
+        ({"results": [SECOND], "paging": NEXT}, "invalid_page"),
+        ({"results": [SECOND], "paging": {"next": {"after": 3}}}, "invalid_page"),
+        ({"results": [SECOND], "partial": True}, "invalid_page"),
+        ({"results": [{}]}, "hubspot_record_invalid"),
+        ({"results": [FIRST]}, "invalid_snapshot"),
+    ]:
+        views[token, "deals", "next+1"] = (200, page)
+        fails(reason)
+    views[token, "deals", "next+1"] = (200, {"results": [SECOND]})
+    with monkeypatch.context() as patch:
+        patch.setattr(_snapshot, "MAX_ENTRIES", 1)
+        fails("document_limit")
+    monkeypatch.setattr(_http, "MAX_PAGES", 2)
+    fails("request_limit")
+
+
+def test_object_permissions(hubspot, delegated):
+    _, scope, views = hubspot
+    scope.clear()
+    scope["objects"] = [DEALS, TICKETS]
+    for token in ("Bearer test-token", "Bearer alice", "Bearer bob"):
+        views[token, "deals"] = (200, {"results": [FIRST, SECOND]})
+        views[token, "tickets"] = (200, {"results": [TICKET]})
+    known = {
+        r["root_id"]: r["source_revision"]
+        for r in next(delegated({}).content(None)).changes.to_pylist()
+    }
+    views["Bearer alice", "deals"] = (
+        200,
+        {"results": [dict(FIRST, properties={"dealname": "Obnova 🦊"}), SECOND]},
+    )
+    views["Bearer bob", "deals"] = (200, {"results": [FIRST]})
+    views["Bearer bob", "tickets"] = (403, {})
+    views["0-3", ("12", "34")] = (
+        200,
+        {"results": [{"userId": uid, "objectIds": ["12", "34"]} for uid in ("101", "102")]},
+    )
+    views["0-5", ("12",)] = (200, {"results": [{"userId": "101", "objectIds": ["12"]}]})
+
+    def grants():
+        return {g.root_id: g.readers for g in next(delegated(known).permissions(None)).documents}
+
+    alice, bob = ("usr:profile:sales:101",), ("usr:profile:sales:102",)
+    assert grants() == {
+        "hubspot:deals:12": bob,
+        "hubspot:deals:34": alice,
+        "hubspot:tickets:12": alice,
+    }
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(views, ("0-3", ("12", "34")), (403, {}))
+        assert grants() == {
+            "hubspot:deals:12": (),
+            "hubspot:deals:34": (),
+            "hubspot:tickets:12": alice,
+        }
+    views["Bearer test-token", "deals"] = (403, {})
+    assert grants() == {"hubspot:deals:12": (), "hubspot:deals:34": (), "hubspot:tickets:12": alice}

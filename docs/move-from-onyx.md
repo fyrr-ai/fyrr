@@ -197,7 +197,7 @@ pick up changes and deletions.
 | Google Sites | `jsonl` | Fixed only | Export pages from the Google Takeout copy in Onyx. |
 | Guru | [`guru`](connectors/guru.md) | Profiles | Published cards in one collection. Private cards stay out. |
 | Highspot | `jsonl` | Fixed only | Export items from Spots. |
-| HubSpot | [`hubspot`](connectors/hubspot.md) | Profiles | Select deals or companies and their properties. Notes stay out. |
+| HubSpot | [`hubspot`](connectors/hubspot.md) | Profiles | Select deals or companies by ID, or read all records of selected types (needs v0.3.0). Notes stay out. |
 | IMAP | [`imap`](connectors/imap.md) | Profiles | One folder per source. Use a password over TLS. |
 | Jira | [`jira`](connectors/jira.md) or [`jira-dc`](connectors/jira-dc.md) | Imported on Cloud, profiles on Data Center | Cloud checks comment rights in company-managed software and business projects. Data Center skips comments and issues with a security level. |
 | Linear | [`linear`](connectors/linear.md) | Profiles | Select teams. Each issue includes up to 30 recent comments and replies. |

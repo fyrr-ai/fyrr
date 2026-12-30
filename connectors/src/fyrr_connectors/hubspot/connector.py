@@ -1,4 +1,4 @@
-"""Project one complete CRM batch onto the selected properties."""
+"""Project HubSpot CRM records onto the selected properties."""
 
 import re
 from collections.abc import Iterator
@@ -8,9 +8,9 @@ from .._delegated import DelegatedSnapshot
 from .._http import entries
 from .._snapshot import Document, Grant
 from .._snapshot_http import client
-from .config import Scope, Settings
+from .config import POSITIVE_ID, Object, Scope, Settings
 
-_TYPE_IDS = {"deals": "0-3", "companies": "0-2"}
+_TYPE_IDS = {"deals": "0-3", "companies": "0-2", "tickets": "0-5", "contacts": "0-1"}
 
 
 def _has_errors(data) -> bool:
@@ -27,6 +27,7 @@ def _has_errors(data) -> bool:
 
 @_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
 def _batch(api, scope: Scope, *, _retry):
+    assert scope.record_ids is not None
     path = f"/crm/objects/2026-03/{scope.object_type}/batch/read"
     payload = {
         "inputs": [{"id": key} for key in scope.record_ids],
@@ -44,7 +45,8 @@ def _batch(api, scope: Scope, *, _retry):
         return data
 
 
-def _record(record, scope: Scope) -> Document:
+def _record(record, scope: Scope | Object) -> Document:
+    assert scope.object_type and scope.properties
     identity, properties = record.get("id"), record.get("properties")
     if (
         record.get("archived") is not False
@@ -81,6 +83,29 @@ def _record(record, scope: Scope) -> Document:
     )
 
 
+def _document(key: str, record: dict, scope: Scope | Object) -> Document:
+    try:
+        return _record(record, scope)
+    except ValueError:
+        kind = scope.object_type
+        return Document(
+            f"hubspot:{kind}:{key}",
+            "hubspot-record",
+            f"https://api.hubapi.com/crm/objects/2026-03/{kind}/{key}",
+            "",
+            "\0",
+        )
+
+
+def _after(paging, cursors: set[str], error: ValueError) -> str:
+    nxt = paging.get("next") if isinstance(paging, dict) else None
+    after = nxt.get("after") if isinstance(nxt, dict) else None
+    if not isinstance(after, str) or not after.strip() or len(after) > 4096 or after in cursors:
+        raise error
+    cursors.add(after)
+    return after
+
+
 def _viewers(api, kind: str, ids: list[str]) -> Iterator[tuple[str, list[str]]]:
     params = {
         "objectTypeId": _TYPE_IDS[kind],
@@ -105,7 +130,7 @@ def _viewers(api, kind: str, ids: list[str]) -> Iterator[tuple[str, list[str]]]:
             objects = entries(row.get("objectIds"), error, str)
             if (
                 not isinstance(user, str)
-                or not re.fullmatch(r"[1-9][0-9]{0,19}", user)
+                or not POSITIVE_ID.fullmatch(user)
                 or int(user) <= last
                 or not objects
                 or len(objects) != len(set(objects))
@@ -117,25 +142,71 @@ def _viewers(api, kind: str, ids: list[str]) -> Iterator[tuple[str, list[str]]]:
             yield user, objects
         if "paging" not in page:
             return
-        paging = page["paging"]
-        nxt = paging.get("next") if isinstance(paging, dict) else None
-        after = nxt.get("after") if isinstance(nxt, dict) else None
-        if not isinstance(after, str) or not after.strip() or len(after) > 4096 or after in cursors:
-            raise error
-        cursors.add(after)
-        params["after"] = after
+        params["after"] = _after(page["paging"], cursors, error)
 
 
 class HubSpot(DelegatedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
+    def _unread_reason(self, root: str) -> str | None:
+        return (
+            self._unread_parts.get(root.split(":", 2)[1]) if root.startswith("hubspot:") else None
+        )
+
+    def _list(self, api, obj: Object) -> Iterator[Document]:
+        kind = obj.object_type
+        params = {"limit": 100, "properties": ",".join(obj.properties)}
+        cursors: set[str] = set()
+        while True:
+            try:
+                page = api.get(f"/crm/v3/objects/{kind}", params=params)
+            except ValueError as error:
+                # A refusal after any successful page invalidates the entire walk.
+                if cursors or getattr(error, "status", None) != 403:
+                    raise
+                self._unread_parts[kind] = "forbidden"
+                return
+            if not isinstance(page, dict) or _has_errors(page) or "status" in page:
+                raise ValueError("invalid_page")
+            rows = entries(page.get("results"), ValueError("invalid_page"))
+            if len(rows) > 100 or (not rows and ("paging" in page or cursors)):
+                raise ValueError("invalid_page")
+            for row in rows:
+                key, props = row.get("id"), row.get("properties")
+                if (
+                    not isinstance(key, str)
+                    or not POSITIVE_ID.fullmatch(key)
+                    or _has_errors(row)
+                    or (isinstance(props, dict) and props.get("hs_object_id", key) != key)
+                ):
+                    raise ValueError("hubspot_record_invalid")
+                yield _document(key, row, obj)
+            if "paging" not in page:
+                return
+            params["after"] = _after(page["paging"], cursors, ValueError("invalid_page"))
+
     def documents(self) -> Iterator[Document]:
+        listed = readable = False
+        for doc in self._records():
+            listed = True
+            readable = readable or self._readable(doc)
+            yield doc
+        # A permissions pass has the published revisions and must revoke even the last grant.
+        if listed and not readable and not hasattr(self, "_known"):
+            raise ValueError("hubspot_record_invalid")
+
+    def _records(self) -> Iterator[Document]:
         scope = self.context.scope
         settings = self.context.settings
         with client(
             settings.api_endpoint, {"Authorization": f"Bearer {settings.access_token.reveal()}"}
         ) as api:
+            if scope.objects:
+                for obj in scope.objects:
+                    yield from self._list(api, obj)
+                return
+            assert scope.record_ids
             data = _batch(api, scope)
         error = ValueError("hubspot_batch_invalid")
         if not isinstance(data, dict) or data.get("status") != "COMPLETE" or "paging" in data:
@@ -167,24 +238,8 @@ class HubSpot(DelegatedSnapshot[Settings, Scope]):
             records[key] = record
         if records.keys() != set(scope.record_ids):
             raise error
-        readable = False
         for key in scope.record_ids:
-            try:
-                doc = _record(records[key] or {}, scope)
-            except ValueError:
-                kind = scope.object_type
-                doc = Document(
-                    f"hubspot:{kind}:{key}",
-                    "hubspot-record",
-                    f"https://api.hubapi.com/crm/objects/2026-03/{kind}/{key}",
-                    "",
-                    "\0",
-                )
-            readable = readable or self._readable(doc)
-            yield doc
-        # A permissions pass has the published revisions and must revoke even the last grant.
-        if not readable and not hasattr(self, "_known"):
-            raise ValueError("hubspot_record_invalid")
+            yield _document(key, records[key] or {}, scope)
 
     def access(self) -> dict[str, Grant]:
         # A matching payload alone can reflect an app's access to the entire account.
@@ -192,22 +247,34 @@ class HubSpot(DelegatedSnapshot[Settings, Scope]):
         if not matched:
             return {}
         settings, scope = self.context.settings, self.context.scope
+        by_type: dict[str, list[str]] = {}
+        if scope.objects:
+            for root in sorted(matched):
+                _, kind, key = root.split(":")
+                by_type.setdefault(kind, []).append(key)
+        else:
+            assert scope.object_type and scope.record_ids
+            by_type[scope.object_type] = scope.record_ids
         allowed: dict[str, list[str]] = {}
-        try:
-            with client(
-                settings.api_endpoint, {"Authorization": f"Bearer {settings.access_token.reveal()}"}
-            ) as api:
-                for start in range(0, len(scope.record_ids), 20):
-                    ids = scope.record_ids[start : start + 20]
-                    for user, objects in _viewers(api, scope.object_type, ids):
-                        reader = f"usr:profile:{self.context.source_id}:{user}"
-                        for key in objects:
-                            root = f"hubspot:{scope.object_type}:{key}"
-                            if root in matched and reader in matched[root].readers:
-                                allowed.setdefault(root, []).append(reader)
-        except ValueError:
-            # Discard earlier pages as well. Two passes must agree before revocation.
-            return {}
+        with client(
+            settings.api_endpoint, {"Authorization": f"Bearer {settings.access_token.reveal()}"}
+        ) as api:
+            for kind, keys in by_type.items():
+                try:
+                    for start in range(0, len(keys), 20):
+                        ids = keys[start : start + 20]
+                        for user, objects in _viewers(api, kind, ids):
+                            reader = f"usr:profile:{self.context.source_id}:{user}"
+                            for key in objects:
+                                root = f"hubspot:{kind}:{key}"
+                                if root in matched and reader in matched[root].readers:
+                                    allowed.setdefault(root, []).append(reader)
+                except ValueError as error:
+                    if scope.objects and getattr(error, "status", None) == 403:
+                        # Both passes must discard even earlier grants for this type.
+                        self._unread_parts[kind] = "forbidden"
+                        continue
+                    return {}
         return {
             root: Grant(matched[root].revision, tuple(sorted(readers)))
             for root, readers in allowed.items()
