@@ -221,8 +221,52 @@ CASES = [
 ]
 
 
-# Standalone declarations with independent labels for the exact bytes of each body.
+# Independent labels for the exact bytes of each declaration or reference.
 FORMATS = [
+    (
+        "yaml",
+        "workflow.yml",
+        "# jobs: {ghost: {}}\njobs:\n  ",
+        "job",
+        "jobprobe",
+        "jobprobe",
+        ': {run: "ghost: {}"}',
+        "",
+        "invalid: [",
+    ),
+    (
+        "markdown",
+        "guide.md",
+        "```sh\n# ghost\n```",
+        "heading",
+        "mdprobe",
+        "## mdprobe",
+        "\n",
+        "text",
+        "~~~\n# ghost",
+    ),
+    (
+        "python",
+        "query.py",
+        '# db.execute("SELECT * FROM ghost")\ndb.execute("SELECT * FROM ',
+        "table_reference",
+        "pytable",
+        "pytable",
+        "",
+        '")',
+        "db.execute(",
+    ),
+    (
+        "shell",
+        "query.sh",
+        "# psql -c 'SELECT * FROM ghost'\npsql -c '",
+        "table",
+        "shtable",
+        "CREATE TABLE shtable",
+        " (id INT)",
+        ";'",
+        "psql -c '",
+    ),
     (
         "sql",
         "schema.sql",
@@ -381,8 +425,11 @@ def fixtures():
             File(bad, data + trailing + b"\r\n" + broken.encode(), [], coverage="partial"),
         )
     extra = list(components())
-    for lang, path, comment, kind, name, sig, body, tail, broken in FORMATS:
-        prefix = ("# π\n" if lang != "sql" else "-- π\n") + comment + "\n"
+    for lang, path, before, kind, name, sig, body, tail, broken in FORMATS:
+        header = {"sql": "-- π", "markdown": "<!-- π -->"}.get(lang, "# π")
+        prefix = header + "\n" + before
+        if lang not in {"python", "shell", "yaml"}:
+            prefix += "\n"
         data = (prefix + sig + body + tail).replace("\n", "\r\n").encode()
         start = data.index(sig.encode())
         end = start + len((sig + body).replace("\n", "\r\n").encode())
@@ -393,7 +440,12 @@ def fixtures():
         copy = "copy/" + file.path
         files[copy] = lang, replace(file, path=copy)
         bad = "broken/" + file.path
-        files[bad] = lang, File(bad, file.data + b"\r\n" + edit, [], coverage="partial")
+        changed = file.data + b"\r\n" + edit
+        # An unclosed fence is valid Markdown through EOF.
+        if lang == "markdown":
+            files[bad] = lang, replace(file, path=bad, data=changed)
+        else:
+            files[bad] = lang, File(bad, changed, [], coverage="partial")
     files["rules.custom"] = (
         "rules",
         File("rules.custom", b"const customprobe: i32 = 3;", [], coverage="text_fallback"),

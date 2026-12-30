@@ -13,9 +13,17 @@ def rows():
     assert report["release"] == "open"
     assert len(report["rows"]) == 3448
     parsed = {p for p, f in report["files"].items() if f.get("extraction") == "parsed"}
-    assert parsed == {*matrix.SIGNATURES, "query.py", "query.sh"}
+    assert parsed == {*matrix.SIGNATURES, "templates/job.yaml"}
     expected = {"C++": "cpp", "C#": "csharp", "PythonSQL": "python", "ShellSQL": "shell"}
-    expected.update({"Terraform": "hcl", "Docker": "dockerfile"})
+    expected.update(
+        {
+            "Terraform": "hcl",
+            "Docker": "dockerfile",
+            "CI": "yaml",
+            "Kubernetes": "yaml",
+            "Helm": "yaml",
+        }
+    )
     for path in parsed:
         file = report["files"][path]
         assert file["grammar"] == expected.get(file["language"], file["language"].lower())
@@ -40,6 +48,11 @@ def test_reader(rows):
             "a.svelte",
             "a.astro",
             "a.sql",
+            "query.py",
+            "query.sh",
+            "a.md",
+            ".github/workflows/job.yml",
+            "deploy.yaml",
             "a.tf",
             "a.tfvars",
             "a.hcl",
@@ -95,7 +108,7 @@ def test_reader(rows):
         for k, r in rows.items()
         if k.startswith(("Engram/", "Loom/")) or k.split("/")[1] in matrix.CLIENTS
     )
-    for path in ("a.ipynb", "a.graphql", "a.proto", "query.sh", "CMakeLists.txt"):
+    for path in ("a.ipynb", "a.graphql", "a.proto", "templates/job.yaml", "CMakeLists.txt"):
         assert rows[f"fyrr/{path}/syntax"]["status"] == "untested"
     assert rows["Engram/Codex/startup"]["status"] == "untested"
     for arm in ("native", "fyrr", "Loom"):

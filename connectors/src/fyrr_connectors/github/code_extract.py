@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from tree_sitter import Language, Node, Query, Range
 
 # Bump for grammar pins, detection, queries or section layout changes.
-EXTRACTOR_VERSION = "ts-5"
+EXTRACTOR_VERSION = "ts-6"
 PARSE_BYTES = 256 * 1024
 SECTION_BYTES = 4096
 _LANGUAGES = {
@@ -63,6 +63,7 @@ _LANGUAGES = {
     ".sql": "sql",
     ".css": "css",
     ".toml": "toml",
+    ".md": "markdown",
     ".yaml": "yaml",
     ".yml": "yaml",
     ".json": "json",
@@ -86,7 +87,14 @@ _TAGS = {
     "ruby": """(class) @class (module) @module (method) @method (singleton_method) @method""",
     "lua": "(function_declaration) @function",
     "shell": "(function_definition) @function",
-    "sql": "(create_table (object_reference)) @table",
+    "sql": """(create_table (object_reference)) @table
+        [(relation (object_reference) @table_reference)
+         (insert (object_reference) @table_reference)
+         (from (object_reference) @table_reference)]""",
+    "markdown": """(atx_heading heading_content: (inline)) @heading
+        (setext_heading) @heading""",
+    "yaml": """(document [(block_node (block_mapping) @mapping)
+                         (flow_node (flow_mapping) @mapping)])""",
     "hcl": """(config_file (body (attribute) @attribute))
         ((config_file (body (block (identifier) @_filter . (string_lit) . (block_start)) @variable))
          (#eq? @_filter "variable"))""",
@@ -187,6 +195,8 @@ def _grammars() -> dict[str, tuple[Language, Query] | None]:
         ("lua", "tree_sitter_lua", "language"),
         ("shell", "tree_sitter_bash", "language"),
         ("sql", "tree_sitter_sql", "language"),
+        ("yaml", "tree_sitter_yaml", "language"),
+        ("markdown", "tree_sitter_markdown", "language"),
         ("hcl", "tree_sitter_hcl", "language"),
         ("make", "tree_sitter_make", "language"),
         ("dockerfile", "tree_sitter_dockerfile", "language"),
@@ -370,7 +380,41 @@ def _component_blocks(
     return blocks
 
 
-def _definitions(data: bytes, language: str) -> tuple[dict[int, dict[str, Any]], str | None]:
+# The YAML scanner has a fixed stack. Maps and sequences can share a column,
+# and error recovery can recognize block indicators anywhere on a line.
+_YAML_BLOCK = re.compile(rb"(?:\xef\xbb\xbf)?(?:---[ \t])?(?:[ \t]|[-?:](?=[ \t])){80}")
+_YAML_INDICATOR = re.compile(rb"[-?:][ \t]++")
+
+
+def _deep_yaml(data: bytes, deadline: float) -> bool:
+    for line in data.splitlines():
+        if len(line) < 80:
+            continue
+        if _YAML_BLOCK.match(line):
+            return True
+        count = int(line.endswith((b"-", b"?", b":")))
+        run = end = 0
+        for marker in _YAML_INDICATOR.finditer(line):
+            count += 1
+            run = run + 1 if marker.start() == end else 1
+            end = marker.end()
+            if run >= 50 or count >= 80:
+                return True
+    depth = 0
+    for byte in data:
+        if byte in b"[{":
+            depth += 1
+            if depth >= 100:
+                return True
+        elif depth and byte in b"]}":
+            depth -= 1
+    return time.monotonic() >= deadline
+
+
+_Symbols = dict[int, dict[str, Any]]
+
+
+def _definitions(data: bytes, language: str, embedded: _Symbols) -> tuple[_Symbols, str | None]:
     grammars = _grammars()
     if not grammars:
         return {}, "missing_extra"
@@ -380,8 +424,10 @@ def _definitions(data: bytes, language: str) -> tuple[dict[int, dict[str, Any]],
     if len(data) > PARSE_BYTES:
         return {}, "parse_limit"
     deadline = time.monotonic() + 0.25
+    if language == "yaml" and _deep_yaml(data, deadline):
+        return {}, "parse_limit"
     if not component:
-        return _parse(data, language, deadline)
+        return _parse(data, language, deadline, embedded=embedded)
     blocks = _component_blocks(data, language, deadline)
     if time.monotonic() >= deadline:
         return {}, "parse_limit"
@@ -437,18 +483,115 @@ def _make_end(data: bytes, rule: Node) -> int:
     return min(rule.end_byte, len(data))
 
 
+_SQL_LITERALS = {
+    "python": """((call function: (attribute attribute: (identifier) @_filter)
+            arguments: (argument_list . (string) @_sql))
+         (#eq? @_filter "execute"))""",
+    "shell": """((command name: (command_name) @_command . argument: (word) @_filter .
+            argument: [(raw_string) (string)] @_sql)
+         (#eq? @_command "psql") (#eq? @_filter "-c"))""",
+}
+
+
+@cache
+def _literal_query(grammar: Language, language: str) -> Query:
+    from tree_sitter import Query
+
+    return Query(grammar, _SQL_LITERALS[language])
+
+
+def _sql_range(data: bytes, language: str, literal: Node) -> Range | None:
+    from tree_sitter import Range
+
+    start, end = literal.start_byte, literal.end_byte
+    if data[start] not in b"\"'" or b"\\" in data[start:end]:
+        return None
+    if language == "python":
+        # No prefixes (including f-strings). Both triple and single quotes are verbatim.
+        opening, closing = literal.child(0), literal.child(literal.child_count - 1)
+        if opening.end_byte >= closing.start_byte:
+            return None
+        return Range(opening.end_point, closing.start_point, opening.end_byte, closing.start_byte)
+    # Bash can split a single word into sibling nodes across a line continuation.
+    if data[end : end + 1] == b"\\" or data[start - 1] not in b" \t":
+        return None
+    if literal.type == "string" and any(c.type != "string_content" for c in literal.named_children):
+        return None
+    if end - start <= 2:
+        return None
+    a, b = literal.start_point, literal.end_point
+    return Range((a.row, a.column + 1), (b.row, b.column - 1), start + 1, end - 1)
+
+
+def _yaml_scalar(node: Node | None) -> Node | None:
+    if node and node.type == "flow_node":
+        for child in node.named_children:
+            if child.type in {"plain_scalar", "single_quote_scalar", "double_quote_scalar"}:
+                return child
+    return None
+
+
+def _yaml_captures(data: bytes, mappings: list[Node], deadline: float) -> dict[str, list[Node]]:
+    def pairs(mapping: Node) -> list[tuple[bytes, Node]]:
+        result = []
+        for pair in mapping.named_children:
+            if time.monotonic() >= deadline:
+                break
+            key = _yaml_scalar(pair.child_by_field_name("key"))
+            if key and key.end_byte - key.start_byte <= 256:
+                text = data[key.start_byte : key.end_byte]
+                if key.type != "plain_scalar":
+                    text = text[1:-1]
+                if text != b"<<":
+                    result.append((text, pair))
+        return result
+
+    def value_of(pair: Node, types: set[str]) -> Node | None:
+        value = pair.child_by_field_name("value")
+        if not value:
+            return None
+        return next((child for child in value.named_children if child.type in types), None)
+
+    # Only descend into jobs or resource metadata. Never expand aliases or merge keys.
+    captures: dict[str, list[Node]] = {}
+    mapping_types = {"block_mapping", "flow_mapping"}
+    for mapping in mappings:
+        entries = pairs(mapping)
+        keys = {key for key, _ in entries}
+        resource = {b"apiVersion", b"kind", b"metadata"} <= keys
+        container = b"metadata" if resource else b"jobs"
+        group = next((pair for key, pair in entries if key == container), None)
+        nested = value_of(group, mapping_types) if group else None
+        if not nested:
+            captures.setdefault("key", []).extend(pair for _, pair in entries)
+        elif resource:
+            captures.setdefault("resource", []).extend(
+                item for field, item in pairs(nested) if field == b"name"
+            )
+        else:
+            captures.setdefault("job", []).extend(
+                item for _, item in pairs(nested) if value_of(item, mapping_types | {"alias"})
+            )
+    return captures
+
+
 def _parse(
-    data: bytes, language: str, deadline: float, region: Range | None = None
-) -> tuple[dict[int, dict[str, Any]], str | None]:
+    data: bytes,
+    language: str,
+    deadline: float,
+    region: Range | None = None,
+    *,
+    embedded: _Symbols | None = None,
+) -> tuple[_Symbols, str | None]:
     parser = _grammars().get(language)
     if parser is None:
         return {}, "missing_extra"
     from tree_sitter import Parser, QueryCursor
 
     grammar, query = parser
-    # Both line grammars require a final LF. Never publish that sentinel.
+    # These line grammars require a final LF. Never publish that sentinel.
     source = data
-    if language in {"make", "dockerfile"} and not data.endswith(b"\n"):
+    if language in {"make", "dockerfile", "markdown"} and not data.endswith(b"\n"):
         source += b"\n"
     engine = Parser(grammar)
     if region:
@@ -465,6 +608,10 @@ def _parse(
     cursor = QueryCursor(query, match_limit=1024)
     captures = cursor.captures(root, progress_callback=lambda _: time.monotonic() >= deadline)
     captures.pop("_filter", None)
+    if language == "yaml":
+        captures = _yaml_captures(data, captures.get("mapping", []), deadline)
+    if language == "sql" and region is None:
+        captures.pop("table_reference", None)
     if (
         cursor.did_exceed_match_limit
         or time.monotonic() >= deadline
@@ -472,18 +619,30 @@ def _parse(
     ):
         return {}, "parse_limit"
     nodes = sorted((n.start_byte, kind, n) for kind, group in captures.items() for n in group)
-    symbols: dict[int, dict[str, Any]] = {}
+    symbols: _Symbols = {}
     parents: list[tuple[int, str, str]] = []
     namespace = None
     for start, kind, node in nodes:
+        if time.monotonic() >= deadline:
+            return {}, "parse_limit"
         while parents and start >= parents[-1][0]:
             parents.pop()
         type_name = kind == "impl" or (language == "kotlin" and kind == "type")
         name = node.child_by_field_name("type" if type_name else "name")
         if language in {"c", "cpp"} and kind == "function":
             name = _c_function_name(node)
+        elif language == "yaml":
+            name = _yaml_scalar(node.child_by_field_name("value" if kind == "resource" else "key"))
+        elif language == "markdown":
+            name = node.child_by_field_name("heading_content")
+            if name and name.type == "paragraph":
+                name = name.named_child(0)
         elif language == "sql":
-            name = next(c for c in node.named_children if c.type == "object_reference")
+            name = (
+                node
+                if kind == "table_reference"
+                else next(c for c in node.named_children if c.type == "object_reference")
+            )
         elif language == "hcl":
             name = (
                 node.named_child(0)
@@ -494,6 +653,8 @@ def _parse(
             name = node.child_by_field_name("as")
         elif language == "make":
             name = node.named_child(0).named_child(0)
+        if language in {"yaml", "markdown"} and (not name or name.end_byte - start > 256):
+            continue
         if not name or name.end_byte - name.start_byte > 256 or len(parents) >= 16:
             return {}, "symbol_limit"
         parent = parents[-1][1] if parents else namespace
@@ -509,8 +670,17 @@ def _parse(
         else:
             local = data[name.start_byte : name.end_byte].decode()
         body = node.child_by_field_name("body")
-        if language == "sql":
-            body = name.next_sibling
+        if language == "yaml":
+            if name.type != "plain_scalar":
+                local = local[1:-1]
+            if not local or "\n" in local or "\\" in local or "''" in local:
+                continue
+        elif language == "markdown":
+            if node.type == "atx_heading":
+                local = re.sub(r"(?:^|[ \t]+)#+$", "", local)
+            local = local.strip()
+            if not local:
+                continue
         elif language == "hcl":
             local = local.removeprefix('"').removesuffix('"')
             if not local:
@@ -581,21 +751,28 @@ def _parse(
             kind = "method"
         qualified = f"{parent}.{local}" if parent else local
         stop = body.start_byte if body else node.end_byte
+        if language in {"yaml", "markdown", "sql"}:
+            stop = name.end_byte
         if language == "make":
             # Make targets never introduce a lexical scope.
             stop = node.child(1).end_byte
             end = _make_end(data, node)
             end_line = node.start_point.row + 1 + data.count(b"\n", start, end - 1)
         else:
-            parents.append((node.end_byte, qualified, kind))
+            # CREATE TABLE AS SELECT does not scope the tables it reads.
+            if language != "sql":
+                parents.append((node.end_byte, qualified, kind))
             end = min(node.end_byte, len(data))
             end_line = node.end_point.row + int(node.end_point.column > 0)
-        if stop - start > 768:
-            return {}, "symbol_limit"
+        signature = data[start:stop]
+        if len(signature) > 768:
+            if language != "sql":
+                return {}, "symbol_limit"
+            signature = data[name.start_byte : name.end_byte]
         symbols[start] = dict(
             qualified_name=qualified,
             kind=kind,
-            signature=data[start:stop].decode().rstrip(),
+            signature=signature.decode().rstrip(),
             enclosing_symbol=parent,
             source_span=dict(
                 start_byte=start,
@@ -604,7 +781,67 @@ def _parse(
                 end_line=end_line,
             ),
         )
+    if time.monotonic() >= deadline:
+        return {}, "parse_limit"
+    if embedded is not None and language in _SQL_LITERALS and _grammars().get("sql"):
+        _embedded_sql(data, language, grammar, root, deadline, embedded)
     return symbols, None
+
+
+def _embedded_sql(
+    data: bytes, language: str, grammar: Language, root: Node, deadline: float, embedded: _Symbols
+) -> None:
+    from tree_sitter import QueryCursor
+
+    # Spend only the time left after all host definitions are known.
+    cursor = QueryCursor(_literal_query(grammar, language), match_limit=1024)
+    literals = cursor.captures(root, progress_callback=lambda _: time.monotonic() >= deadline)
+    candidates = literals.get("_sql", [])
+    if cursor.did_exceed_match_limit or len(candidates) > 512:
+        return
+    for literal in sorted(candidates, key=lambda n: n.start_byte):
+        if time.monotonic() >= deadline:
+            return
+        if sql := _sql_range(data, language, literal):
+            found, reason = _parse(data, "sql", deadline, sql)
+            if reason == "parse_limit" or len(embedded) + len(found) > 512:
+                return
+            embedded.update(found)
+
+
+def _section(data: bytes, start: int, end: int, line: int) -> Section:
+    return Section(
+        text=data[start:end].decode(),
+        location=Location(kind="code", index=line, label=f"bytes {start}-{end}"),
+    )
+
+
+def _record_size(record: dict[str, Any]) -> int:
+    return len(json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode()) + 1
+
+
+def _add_sql(
+    data: bytes, host: list[dict[str, Any]], sections: list[Section], embedded: _Symbols, spare: int
+) -> None:
+    # Split existing sections only. Shortening a prefix cannot increase its JSON size.
+    index = 0
+    for start, symbol in sorted(embedded.items()):
+        while host[index]["source_span"]["end_byte"] <= start:
+            index += 1
+        span = host[index]["source_span"]
+        line = symbol["source_span"]["start_line"]
+        suffix = dict(source_span=dict(span, start_byte=start, start_line=line), code_symbol=symbol)
+        spare -= _record_size(suffix)
+        if spare < 0:
+            break
+        if start == span["start_byte"]:
+            host[index].setdefault("code_symbol", symbol)
+        else:
+            span.update(end_byte=start, end_line=line - int(data[start - 1] == 10))
+            sections[index] = _section(data, span["start_byte"], start, span["start_line"])
+            index += 1
+            host.insert(index, suffix)
+            sections.insert(index, _section(data, start, suffix["source_span"]["end_byte"], line))
 
 
 def extract(
@@ -626,7 +863,8 @@ def extract(
         metadata.update(extraction_status="text_fallback", reason=reason)
         return [Section(text=reason, location=Location(kind="code_status"))]
     assert data is not None
-    symbols, reason = _definitions(data, language)
+    embedded: _Symbols = {}
+    symbols, reason = _definitions(data, language, embedded)
     # Leave space for status and the writer's author account. Expose a
     # contiguous prefix if the map fills up, never truncate the source.
     budget = MAX_CONNECTOR_MAP_BYTES - len(json.dumps(metadata, ensure_ascii=False).encode()) - 256
@@ -652,21 +890,16 @@ def extract(
             record: dict[str, Any] = {"source_span": coords}
             if symbol := symbols.get(start):
                 record["code_symbol"] = symbol
-            budget -= (
-                len(json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode()) + 1
-            )
+            budget -= _record_size(record)
             if budget >= 0:
                 records.append(record)
             else:
                 reason = reason or "metadata_limit"
-            sections.append(
-                Section(
-                    text=data[start:end].decode(),
-                    location=Location(kind="code", index=line, label=f"bytes {start}-{end}"),
-                )
-            )
+            sections.append(_section(data, start, end, line))
             line = next_line
             start = end
+    if embedded and not reason:
+        _add_sql(data, records, sections, embedded, budget)
     status = "parsed"
     if reason:
         status = (

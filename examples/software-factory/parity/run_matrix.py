@@ -223,6 +223,11 @@ SIGNATURES = {
     "a.hcl": "Needle",
     "Makefile": "Needle:",
     "Dockerfile": "FROM scratch AS Needle",
+    ".github/workflows/job.yml": "Needle",
+    "deploy.yaml": "name: job",
+    "a.md": "# Needle",
+    "query.py": "Needle",
+    "query.sh": "Needle",
 }
 
 
@@ -235,7 +240,16 @@ def extract(path, data, info):
 def syntax(path, data, info):
     """Match the declaration in the original UTF-8 blob, including its line bounds."""
     start = data.index(SIGNATURES[path].encode())
-    suffix = {"a.vue": b"</script>", "a.svelte": b"</script>", "a.astro": b"\n---", "a.sql": b";"}
+    suffix = {
+        "a.vue": b"</script>",
+        "a.svelte": b"</script>",
+        "a.astro": b"\n---",
+        "a.sql": b";",
+        ".github/workflows/job.yml": b"}",
+        "deploy.yaml": b", labels: {id: Needle}}",
+        "query.py": b'")',
+        "query.sh": b"'",
+    }
     gold = lookup.location(data, start, len(data.removesuffix(suffix.get(path, b""))))
     kind = "class" if SIGNATURES[path] == "class Needle" else "function"
     kind = {
@@ -245,8 +259,14 @@ def syntax(path, data, info):
         "a.hcl": "attribute",
         "Makefile": "target",
         "Dockerfile": "stage",
+        ".github/workflows/job.yml": "job",
+        "deploy.yaml": "resource",
+        "a.md": "heading",
+        "query.py": "table_reference",
+        "query.sh": "table_reference",
     }.get(path, kind)
-    expected = ("Needle", SIGNATURES[path], kind, *gold.values())
+    name = "job" if path == "deploy.yaml" else "Needle"
+    expected = (name, SIGNATURES[path], kind, *gold.values())
     symbols = [s["code_symbol"] for s in info["sections"] if "code_symbol" in s]
     found = [
         (s["qualified_name"], s["signature"], s["kind"], *(s["source_span"][k] for k in gold))
@@ -444,6 +464,10 @@ def revisions(rows, files, docs, work, writer, ann, ben):
     original = {}
     for p, sig in SIGNATURES.items():
         language = files[p]["language"]
+        if language in {"CI", "Kubernetes", "PythonSQL", "ShellSQL", "Markdown"}:
+            comment = "<!-- π -->" if language == "Markdown" else "# π"
+            original[p] = (comment + "\r\n" + docs[p]["text"]).encode()
+            continue
         if language in {"Python", "Shell", "Ruby", "Make", "Docker", "Terraform", "HCL"}:
             comment = "# π"
         elif language in {"Lua", "SQL"}:
