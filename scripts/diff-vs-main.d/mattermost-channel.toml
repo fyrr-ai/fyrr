@@ -1,0 +1,27 @@
+# Compare the legacy channel's thread, window and ordered HTTP requests.
+storage = ["local"]
+
+[fixture]
+documents = 0
+publish = false
+sources = false
+env = { MM_TOKEN = "test-token" }
+
+[fixture.fake]
+script = "test_mattermost.py"
+request_log = true
+source = """
+[[sources]]
+id = "ops"
+type = "mattermost"
+permissions = "fixed"
+readers = ["grp:allow"]
+settings = { api_endpoint = "{endpoint}", token = { env = "MM_TOKEN" } }
+scope = { channel_id = "cccccccccccccccccccccccccc" }
+"""
+
+[[step]]
+name = "read and reconcile one channel"
+run = ["writer", "sync", "ops", "--dry-run"]
+want = 0
+snapshot = false
