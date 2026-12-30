@@ -1,16 +1,19 @@
-"""Visible canvas pages in one Coda document."""
+"""Visible canvas pages in selected Coda documents."""
 
 import re
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import UTC, datetime
 from urllib.parse import parse_qs
 
-from .._delegated import DelegatedSnapshot
+from .._delegated import FILE_SCAN_FAILURES, DelegatedSnapshot
 from .._http import MAX_ENTRIES, MAX_RESPONSE, entries
 from .._item_scan import ItemError, ItemScan
+from .._profiles import Principal
 from .._snapshot import Document
 from .._snapshot_http import client
 from ..config import ConfigError
+from ..connector import ListingBatch
 from ..validate import MAX_ID_BYTES, MAX_URI_BYTES, check_text
 from .config import Scope, Settings
 
@@ -152,7 +155,7 @@ def _document(client, page: dict, doc: str, pages: str) -> Document | None:
     except ValueError as error:
         if error.args == ("response_limit",):
             raise ItemError("coda_content_limit") from None
-        if error.args == ("response_invalid",) or getattr(error, "status", 0) in (404, 410):
+        if error.args == ("response_invalid",):
             raise ItemError("coda_line_invalid") from None
         raise
     return Document(
@@ -170,24 +173,76 @@ class Coda(DelegatedSnapshot[Settings, Scope], ItemScan[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
-    def _items(self) -> Iterator[Document]:
-        doc = self.context.scope.doc_id
+    def _unread_reason(self, root: str) -> str | None:
+        doc = root.partition(":")[2].partition(":")[0]
+        return self._unread_parts.get(root) or self._unread_parts.get(doc)
+
+    def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
+        for batch in super().listing(cursor):
+            # Without the writer's revisions we cannot restore the missing IDs.
+            if self._unread_parts and self.context.next_revisions is None:
+                batch = replace(batch, complete=False)
+            yield batch
+
+    def _visible(self, profile: Principal, current: dict[str, str]) -> set[str]:
+        if self.context.scope.doc_id is not None:
+            return super()._visible(profile, current)
+        # A profile exhausting the shared request budget proves no revocation.
+        self._scan_failures = FILE_SCAN_FAILURES
+        reader = self._delegate(profile)
+        # A late refusal invalidates even pages already read from this document.
+        return {
+            root
+            for root, revision in reader._access_revisions().items()
+            if current.get(root) == revision and not reader._unread_reason(root)
+        }
+
+    def _pages(self, api, doc: str) -> Iterator[Document]:
         pages = f"/apis/v1/docs/{doc}/pages"
+        for page in _items(api, pages):
+            root = f"coda:{doc}:{page['id']}"
+            if not page["id"] or len(root.encode()) > MAX_ID_BYTES:
+                self._skipped = ValueError("coda_id_invalid")
+                continue
+            try:
+                document = _document(api, page, doc, pages)
+            except ValueError as error:
+                if getattr(error, "status", None) in (404, 410):
+                    if self.context.scope.doc_ids:
+                        # Keep a vanished page until two listings omit it.
+                        self._unread_parts[root] = "not_found"
+                        continue
+                    self._failure = ItemError("coda_line_invalid")
+                elif isinstance(error, ItemError):
+                    self._failure = error.with_traceback(None)
+                else:
+                    raise
+                document = Document(root, "coda-page", "https://coda.io" + pages, "", "\0")
+            if document:
+                yield document
+
+    def _items(self) -> Iterator[Document]:
+        scope = self.context.scope
         settings = self.context.settings
         token = settings.api_token.reveal()
         if not token.isascii() or not token.isprintable() or " " in token:
             raise ConfigError("settings.api_token", "invalid Coda token")
         headers = {"Authorization": f"Bearer {token}", "X-Coda-Doc-Version": "latest"}
         with client(settings.api_endpoint, headers) as api:
-            for page in _items(api, pages):
-                root = f"coda:{doc}:{page['id']}"
-                if not page["id"] or len(root.encode()) > MAX_ID_BYTES:
-                    self._skipped = ValueError("coda_id_invalid")
+            if scope.doc_id is not None:
+                yield from self._pages(api, scope.doc_id)
+                return
+            assert scope.doc_ids
+            for doc in scope.doc_ids:
+                if doc in (scope.exclude or ()):
                     continue
                 try:
-                    document = _document(api, page, doc, pages)
-                except ItemError as error:
-                    self._failure = error.with_traceback(None)
-                    document = Document(root, "coda-page", "https://coda.io" + pages, "", "\0")
-                if document:
-                    yield document
+                    yield from self._pages(api, doc)
+                except ValueError as error:
+                    status = getattr(error, "status", 0)
+                    if status in (403, 404) and not getattr(error, "transient", False):
+                        self._unread_parts[doc] = "forbidden" if status == 403 else "not_found"
+                    elif 500 <= status < 600:
+                        self._unread_parts.setdefault(doc, "transient_failure")
+                    else:
+                        raise
