@@ -1,7 +1,11 @@
 """Code selection, exact Git byte coordinates and incremental publication."""
 
 import sys
+import time
 from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
 
 from fyrr_connectors.github import render
 
@@ -42,6 +46,39 @@ def test_missing_grammar_is_isolated(github, index, monkeypatch):
         assert sync()[lang]["extraction_status"] == "parsed"
 
 
+@pytest.mark.parametrize("ext", ["vue", "svelte", "astro"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        "<script>function split() { const x = a // note</script>\n<script> 0; }</script>",
+        "<script>const a = /'/; function cross() { const b = 1 </script><script> ' /; }</script>",
+    ],
+    ids=["line-comment", "regex-quote"],
+)
+def test_disconnected_scripts(ext, source):
+    meta = {}
+    sections = render.code_extract.extract("a." + ext, source.encode(), "", meta)
+    assert "".join(section.text for section in sections) == source
+    assert meta["extraction_status"] == "partial"
+    assert not any("code_symbol" in record for record in meta["sections"])
+
+
+def test_component_scan_budget(monkeypatch):
+    source = rb"{\" " * 16384
+    start = time.monotonic()
+    render.code_extract.extract("a.astro", source, "", {})
+    assert time.monotonic() - start < 1
+
+    # Expire the deadline while scanning an unfinished expression, before any parser runs.
+    ticks = iter([0.0, 0.1, 0.3])
+    monkeypatch.setattr(
+        render.code_extract, "time", SimpleNamespace(monotonic=lambda: next(ticks, 1))
+    )
+    meta = {}
+    render.code_extract.extract("a.astro", source, "", meta)
+    assert meta["reason"] == "parse_limit"
+
+
 def test_selected_code(github, index, monkeypatch):
     files = {
         "src/lib.rs": ("rust", "struct Café;\nimpl Café { fn brew(&self) {} }\n", "Café.brew"),
@@ -65,6 +102,29 @@ def test_selected_code(github, index, monkeypatch):
         "src/App.vue": (
             "vue",
             "<script lang='ts'>function brew(): void {}</script><template>茶</template>",
+            "brew",
+        ),
+        "src/list.astro": (
+            "astro",
+            "---\nconst items = ['a'];\n---\n"
+            "<ul>{items.map((i) => <li>Don't click {i}</li>)}</ul>\n"
+            "<script>\nfunction brew() {}\n</script>\n"
+            "<ul>{items.map((i) => <li>Can't click {i}</li>)}</ul>",
+            "brew",
+        ),
+        "src/filter.svelte": (
+            "svelte",
+            """{a.replace(/'/g, "")}<script>function brew() {}</script>{a.replace(/'/g, "")}""",
+            "brew",
+        ),
+        "src/filter.vue": (
+            "vue",
+            """<script setup>function brew() { return s.replace(/"/g, ''); }</script>""",
+            "brew",
+        ),
+        "src/prose.vue": (
+            "vue",
+            "<template><p>Use { for objects</p></template><script>function brew() {}</script>",
             "brew",
         ),
         "src/run": ("python", "#!/usr/bin/env python3\ndef brew(): pass", "brew"),
@@ -236,9 +296,12 @@ def test_raised_size_limit_replaces_marker(github, index):
 
 def test_abstract_class_and_named_scopes(github, index):
     index.scope["repositories"][0].update(code=True, code_paths=["src/*"])
+    prerequisites = " ".join(f"target{i:04}" for i in range(80))
     github.branch(
         1,
         {
+            "src/vars.tf": 'variable "input" {}\noutput "x" {}',
+            "src/Makefile": f".PHONY: {prerequisites}\nbuild: {prerequisites}\n\t@true\n",
             "src/schema.sql": 'CREATE TABLE "a.b"."tea.cup" (id INT);',
             "src/pot.ts": (
                 "export abstract class Teapot { abstract lid(): void; pour() { return 1 } }"
@@ -266,9 +329,13 @@ def test_abstract_class_and_named_scopes(github, index):
         assert meta["extraction_status"] == "parsed"
         for record in meta["sections"]:
             if symbol := record.get("code_symbol"):
+                if symbol["kind"] == "target":
+                    assert symbol["signature"] == "build:"
                 symbols[symbol["qualified_name"]] = (symbol["kind"], symbol["enclosing_symbol"])
     assert symbols == {
         '"a.b"."tea.cup"': ("table", '"a.b"'),
+        "input": ("variable", None),
+        "build": ("target", None),
         "TeaC": ("struct", None),
         "Hot": ("module", None),
         "Hot.steep": ("function", "Hot"),

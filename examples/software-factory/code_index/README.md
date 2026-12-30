@@ -40,9 +40,14 @@ for the file. Template expressions and interpolated queries stay text.
 
 SQL indexes `CREATE TABLE`, including schema-qualified names. HCL covers
 Terraform `variable` blocks and top-level assignments in `.tf`, `.tfvars`
-and `.hcl`. A `Makefile` publishes single-word targets. A `Dockerfile`
-publishes named stages from `FROM … AS` on Linux x86-64 and Apple silicon,
-the platforms with wheels. The [matrix](../parity/MATRIX.md) verifies
+and `.hcl`. A `Makefile` publishes single-word targets except those starting
+with a dot, such as `.PHONY`. The signature ends at the colon. The source
+span includes prerequisites and the recipe. A `Dockerfile` publishes named
+stages from `FROM … AS` on Linux x86-64 and Apple silicon, the platforms
+with wheels. SQL, Make and Docker syntax that the grammar rejects remains
+searchable as text with `partial` status.
+
+The [matrix](../parity/MATRIX.md) verifies
 49 definition paths with both readers. It reports 502 passes offline and
 508 with held-out files, zero failures and an open release.
 

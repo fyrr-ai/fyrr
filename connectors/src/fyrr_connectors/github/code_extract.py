@@ -88,10 +88,11 @@ _TAGS = {
     "shell": "(function_definition) @function",
     "sql": "(create_table (object_reference)) @table",
     "hcl": """(config_file (body (attribute) @attribute))
-        ((config_file (body (block (identifier) @_kind . (string_lit) . (block_start)) @variable))
-         (#eq? @_kind "variable"))""",
+        ((config_file (body (block (identifier) @_filter . (string_lit) . (block_start)) @variable))
+         (#eq? @_filter "variable"))""",
     "dockerfile": "(from_instruction as: (image_alias)) @stage",
-    "make": "(rule (targets . (word) .)) @target",
+    "make": """((rule (targets . (word) @_filter .)) @target
+        (#not-match? @_filter "^[.]"))""",
     "rust": """(function_item) @function (function_signature_item) @method
         (impl_item) @impl (struct_item) @struct (trait_item) @trait (mod_item) @module
         (union_item) @union (enum_item) @enum (type_item) @type (macro_definition) @macro""",
@@ -270,30 +271,49 @@ _TAG = re.compile(
     re.I | re.S,
 )
 _ATTR = re.compile(rb"""([\w:.-]+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s>]+))?""")
-# A closing tag in a string or comment belongs to the script.
-_LITERAL = rb"""//[^\n]*|/\*.*?(?:\*/|\Z)|(["'`])(?:\\.|(?!\1)[^\\])*+(?:\1|\Z)"""
-_SCRIPT = re.compile(_LITERAL + rb"|</script\s*>", re.I | re.S)
+# Consume escapes even outside strings so a run of escaped quotes cannot restart
+# a failed string match at every quote. Only template literals span raw newlines.
+_LITERAL = (
+    rb"""\\["']|//[^\n]*|/\*.*?(?:\*/|\Z)"""
+    rb"""|(?<=[(=,:])\s*/(?![*/])(?:\\.|[^\\/\r\n])++/"""
+    rb"""|(["'])(?:\\(?:\r\n|.)|(?!\1)[^\\\r\n])*+\1|`(?:\\.|[^`\\])*+(?:`|\Z)"""
+)
+_OPEN_SCRIPT = re.compile(rb"<script(?=[\s/>])", re.I)
+_CLOSE_SCRIPT = re.compile(rb"</script\s*>", re.I)
+_SCRIPT = re.compile(
+    _LITERAL + b"|" + _OPEN_SCRIPT.pattern + b"|" + _CLOSE_SCRIPT.pattern, re.I | re.S
+)
 _EXPRESSION = re.compile(_LITERAL + rb"|[{}]", re.S)
 _FINAL_SCRIPT = re.compile(rb"</script\s*>\s*\Z", re.I)
 _STYLE = re.compile(rb"</style\s*>", re.I)
 _FENCE = re.compile(rb"^---[ \t]*\r?$", re.M)
 
 
-def _script_end(data: bytes, pos: int) -> re.Match[bytes] | None:
+def _script_end(data: bytes, pos: int, deadline: float) -> re.Match[bytes] | None:
+    saw_close = False
     for token in _SCRIPT.finditer(data, pos):
-        if token[0].startswith(b"<"):
+        if time.monotonic() >= deadline:
+            return None
+        if token[0].startswith(b"</"):
             return token
-        if token[0].startswith(b"/") and b"</script" in token[0].lower():
-            # A trailing comment can swallow the boundary between two blocks.
-            # Never complete an unfinished declaration with bytes from the next one.
-            if b"<script" in token[0].lower():
+        if token[0].startswith(b"<"):
+            if saw_close:
+                return None
+            continue
+        # A comment or misidentified quote can swallow a block boundary.
+        # Fail closed if a new script starts before we find a definite end.
+        if close := _CLOSE_SCRIPT.search(data, token.start(), token.end()):
+            saw_close = True
+            if _OPEN_SCRIPT.search(data, close.end(), token.end()):
                 return None
             if token[0].startswith(b"//") and re.compile(rb"\s*\Z").match(data, token.end()):
                 return _FINAL_SCRIPT.search(data, token.start())
     return None
 
 
-def _component_blocks(data: bytes, language: str) -> list[tuple[int, int, str]] | None:
+def _component_blocks(
+    data: bytes, language: str, deadline: float
+) -> list[tuple[int, int, str]] | None:
     blocks = []
     pos = depth = 0
     if language == "astro" and (opening := _FENCE.match(data)):
@@ -303,11 +323,17 @@ def _component_blocks(data: bytes, language: str) -> list[tuple[int, int, str]] 
         blocks.append((opening.end(), closing.start(), "typescript"))
         pos = closing.end()
     while tag := _TAG.search(data, pos):
+        if time.monotonic() >= deadline:
+            return None
         pos = tag.end()
         if tag[0] == b"{":
+            if language == "vue" and depth and not data.startswith(b"{{", tag.start()):
+                continue
             # A template expression can itself contain a string of HTML.
             braces = 1
             for token in _EXPRESSION.finditer(data, pos):
+                if time.monotonic() >= deadline:
+                    return None
                 braces += (token[0] == b"{") - (token[0] == b"}")
                 if not braces:
                     pos = token.end()
@@ -328,7 +354,7 @@ def _component_blocks(data: bytes, language: str) -> list[tuple[int, int, str]] 
                 return None
             pos = end.end()
         elif name == b"script":
-            end = _script_end(data, pos)
+            end = _script_end(data, pos, deadline)
             if not end:
                 return None
             if not depth:
@@ -358,7 +384,9 @@ def _definitions(data: bytes, language: str) -> tuple[dict[int, dict[str, Any]],
     deadline = time.monotonic() + 0.25
     if not component:
         return _parse(data, language, deadline)
-    blocks = _component_blocks(data, language)
+    blocks = _component_blocks(data, language, deadline)
+    if time.monotonic() >= deadline:
+        return {}, "parse_limit"
     if blocks is None:
         return {}, "incomplete_parse"
     if not blocks:
@@ -420,7 +448,7 @@ def _parse(
         return {}, "incomplete_parse"
     cursor = QueryCursor(query, match_limit=1024)
     captures = cursor.captures(root, progress_callback=lambda _: time.monotonic() >= deadline)
-    captures.pop("_kind", None)
+    captures.pop("_filter", None)
     if (
         cursor.did_exceed_match_limit
         or time.monotonic() >= deadline
@@ -472,8 +500,6 @@ def _parse(
             if not local:
                 continue
             body = name.next_sibling
-        elif language == "make":
-            body = next((c for c in node.named_children if c.type == "recipe"), None)
         elif language == "swift" and kind == "class":
             declaration = node.child_by_field_name("declaration_kind")
             if declaration:
@@ -540,6 +566,9 @@ def _parse(
         qualified = f"{parent}.{local}" if parent else local
         parents.append((node.end_byte, qualified, kind))
         stop = body.start_byte if body else node.end_byte
+        if language == "make":
+            # Keep prerequisites and recipes in the span, outside the signature.
+            stop = node.child(1).end_byte
         if stop - start > 768:
             return {}, "symbol_limit"
         symbols[start] = dict(
