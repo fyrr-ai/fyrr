@@ -20,8 +20,10 @@ from ..arrow import Upsert, document_changes
 from ..connector import ContentBatch, ListingBatch, PermissionBatch, PrincipalBatch
 from .config import KEY, UUID, Profile, Scope, Settings
 
-# Linear multiplies the cost of the nested connection by 50 issues. Keep
-# the newest 30 comments (including replies) within one GraphQL request.
+# Reader proofs and root ID scans do not use display fields. The source
+# needs them for both indexing and the row size check before granting access.
+_METADATA = "creator { id displayName } assignee { id displayName } priority priorityLabel"
+_PROOF = "creator { id } assignee { id } priority"
 _QUERY = """
 query TeamIssues($team: String!, $after: String, $first: Int!) {
   team(id: $team) {
@@ -29,9 +31,7 @@ query TeamIssues($team: String!, $after: String, $first: Int!) {
     issues(first: $first, after: $after, includeArchived: false, includeSubTeams: false) {
       nodes {
         id identifier title description url updatedAt
-        creator { id displayName }
-        assignee { id displayName }
-        priority priorityLabel
+        %s
         team { id }
         project { name }
         state { name }
@@ -217,7 +217,9 @@ class Linear(DelegatedSnapshot[Settings, Scope]):
     Settings = Settings
     Scope = Scope
 
+    _scan_failures = frozenset({"request_limit", "document_limit"})
     _resolved: dict[str, str] | None = None
+    _reading_roots = False
     _personal = False
     _start: str | None = None
     _checkpoint: str | None = None
@@ -272,6 +274,13 @@ class Linear(DelegatedSnapshot[Settings, Scope]):
     def _upserts(self, known: dict[str, str], seen: set[str]) -> Iterator[Upsert]:
         self._known = known
         yield from super()._upserts(known, seen)
+
+    def _roots(self, known: dict[str, str]) -> set[str]:
+        self._reading_roots = True
+        try:
+            return super()._roots(known)
+        finally:
+            self._reading_roots = False
 
     def _binding_cursors(self) -> Iterator[str]:
         for cursor in (self._start, *self.context.related_cursors):
@@ -359,6 +368,7 @@ class Linear(DelegatedSnapshot[Settings, Scope]):
 
     def documents(self) -> Iterator[Document]:
         settings = self.context.settings
+        fields = _PROOF if self._personal or self._reading_roots else _METADATA
         linked = {
             p.linear_user_id or p.user_id: self._reader(p).removeprefix("usr:")
             for p in settings.profiles
@@ -372,7 +382,7 @@ class Linear(DelegatedSnapshot[Settings, Scope]):
             for selected in self.context.scope.team_ids:
                 team = resolved.get(selected, selected)
                 binding = f"{stamps[selected]}:{team}:" if selected in resolved else ""
-                query = _QUERY % (" key" if binding else "")
+                query = _QUERY % (" key" if binding else "", fields)
                 seen: set[str] = set()
                 after = None
                 first = 50

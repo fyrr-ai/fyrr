@@ -315,6 +315,41 @@ texts = ["the 16 KiB cursor limit", "`writer.document_max_bytes` or 16 MiB"]
 doc = "docs/connectors/linear.md"
 texts = ["16 MiB, fyrr retries the same page with half as many issues"]
 
+[results."docs/assets/linear-complexity.json"]
+date = "date"
+commit = "commit"
+hardware = "hardware"
+storage = "storage"
+corpus = "corpus"
+values = { full = "points.full.value", reduced = "points.reduced.value" }
+
+[[figure]]
+doc = "docs/connectors/linear.md"
+results = "docs/assets/linear-complexity.json"
+text = "reported {} points for a content request and {} for a reader request."
+values = ["full", "reduced"]
+
+[[figure]]
+doc = "docs/connectors/linear.md"
+results = "docs/assets/linear-complexity.json"
+text = "| Content or source access check | {} | {} |"
+values = [{ at = "full", scale = 20 }, { at = "full", scale = 1000 }]
+
+[[figure]]
+doc = "docs/connectors/linear.md"
+results = "docs/assets/linear-complexity.json"
+text = "| Deletion check, reconciliation or reader access check | {} | {} |"
+values = [{ at = "reduced", scale = 20 }, { at = "reduced", scale = 1000 }]
+
+[[example]]
+doc = "docs/connectors/linear.md"
+texts = ["100 ms per request"]
+
+[[derived]]
+doc = "docs/connectors/linear.md"
+text = "50,000 issues take {} requests, or {} seconds at 100 ms per request."
+values = ["50000 / 50", "50000 / 50 * 0.1"]
+
 [[limit]]
 doc = "docs/connectors/web.md"
 texts = [

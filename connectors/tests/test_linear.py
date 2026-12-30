@@ -207,7 +207,12 @@ def test_team_issues(linear):
         in req["query"]
         for _, _, req in calls
     )
+    calls.clear()
     listing = run("reconcile", *pages, *pages, teams=(TEAM, OTHER))
+    assert len(calls) == 6
+    for _, _, req in calls:
+        assert "priorityLabel" not in req["query"]
+        assert "creator { id }" in req["query"] and "assignee { id }" in req["query"]
     body = listing.documents[-1]["body"]
     assert body["complete"] and body["root_ids"] == [first["root_id"], second["root_id"]]
 
@@ -304,7 +309,7 @@ def test_team_scope():
 
 @pytest.mark.parametrize("mode", ["fixed", "sync"])
 def test_display_rename_keeps_index_and_grants(linear, monkeypatch, mode):
-    _, _, settings, replies = linear
+    _, calls, settings, replies = linear
     source = {
         "source_id": "eng",
         "provider": "linear",
@@ -322,6 +327,8 @@ def test_display_rename_keeps_index_and_grants(linear, monkeypatch, mode):
         ]
     issue = {
         **ISSUE,
+        "priority": 1,
+        "priorityLabel": "Urgent",
         "creator": {"id": TEAM, "displayName": "Creator"},
         "assignee": {"id": OTHER, "displayName": "Assignee"},
     }
@@ -340,9 +347,21 @@ def test_display_rename_keeps_index_and_grants(linear, monkeypatch, mode):
     issue["creator"]["displayName"] = "New name"
     issue["assignee"]["displayName"] = "New assignee name"
     if mode == "sync":
-        replies.extend([page(issue)] * 4)
+        reader = {**ISSUE, "creator": {"id": TEAM}, "assignee": {"id": OTHER}, "priority": 1}
+        calls.clear()
+        replies.extend([page(issue), page(reader)] * 2)
         [grant] = next(scan().permissions(None)).documents
         assert grant.readers == ("usr:profile:eng:alice",)
+        for _, auth, req in calls:
+            query = req["query"]
+            if auth == "personal":
+                assert "creator { id }" in query and "assignee { id }" in query
+                assert "priority" in query and "priorityLabel" not in query
+                assert "user { displayName }" in query
+            else:
+                assert "priorityLabel" in query
+        replies.extend([page(issue), page({**reader, "priority": 2})] * 2)
+        assert not next(scan().permissions(None)).documents[0].readers
     replies.append(page(issue))
     assert not list(scan().content(initial.cursor))
 
@@ -376,6 +395,19 @@ def test_delegated_issues(linear, monkeypatch):
     def scan(published=revision):
         pages = iter([[(row["root_id"], published)]])
         return runtime.open_connector(source, revision_view=(None, lambda: next(pages, [])))
+
+    for limit, personal, error in (
+        ("_http.MAX_PAGES", page(ISSUE, more=True, cursor="a"), "request_limit"),
+        ("_snapshot.MAX_ENTRIES", page(ISSUE, SECOND), "document_limit"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(f"fyrr_connectors.{limit}", 1)
+            for kind in ("permissions", "members"):
+                # Both passes would otherwise agree on an empty set of readers.
+                replies.extend([page(ISSUE), personal, personal] * 2)
+                with pytest.raises(ValueError, match=f"^{error}$"):
+                    next(scan().run(kind, None))
+                replies.clear()
 
     previous = revision
     cursor = content.cursor
