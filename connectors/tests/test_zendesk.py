@@ -54,9 +54,12 @@ def zendesk(monkeypatch):
             settings: dict = {"api_endpoint": server.endpoint}
             if token:
                 settings["access_token"] = {"env": "FYRR_ZENDESK_ACCESS_TOKEN"}
-            scope = {"locale": "en-us", "section_ids": list(sections)}
             if tickets is not None:
                 scope = {"ticket_ids": tickets}
+            elif sections == "*":
+                scope = {"locale": "en-us", "sections": ["*"]}
+            else:
+                scope = {"locale": "en-us", "section_ids": list(sections)}
             return testkit.run_sync(
                 "zendesk",
                 kind,
@@ -119,12 +122,56 @@ def test_public_articles(zendesk):
         for params in ({"page[size]": ["100"]}, {"page[size]": ["100"], "page[after]": ["a+/="]})
     ]
 
+    calls.clear()
+    start = page(ARTICLE, *restricted, more=True, cursor="a+/=")
+    start["links"] = {"next": "https://other.invalid/articles"}
+    result = run("content", start, page(second), sections="*", token=True)
+    assert result.documents[0]["body"]["changes"] == [first, other]
+    path = "/api/v2/help_center/en-us/articles"
+    assert calls == [
+        (path, {"page[size]": ["100"]}),
+        (path, {"page[size]": ["100"], "page[after]": ["a+/="]}),
+    ]
+
     pages[1] = page({**ARTICLE, "user_segment_ids": [4]})
     listing = run("reconcile", *pages, *pages, sections=(42, 43)).documents[-1]["body"]
     assert listing["complete"] and listing["root_ids"] == [other["root_id"]]
     pages = [GONE, page(second)]
     listing = run("reconcile", *pages, *pages, sections=(42, 43)).documents[-1]["body"]
     assert listing["complete"] and listing["root_ids"] == [other["root_id"]]
+
+
+def test_all_sections_changes(zendesk):
+    _, _, origin, replies = zendesk
+    settings = {"api_endpoint": origin}
+    scope = {"locale": "en-us", "sections": ["*"]}
+    replies[None] = [page(ARTICLE)]
+    [original] = next(synced(settings, scope, {}).content(None)).changes.to_pylist()
+    known = {original["root_id"]: original["source_revision"]}
+
+    new = ARTICLE | {"id": 8, "section_id": 43}
+    replies[None] = [page(ARTICLE, new)]
+    [added] = next(synced(settings, scope, known).content(None)).changes.to_pylist()
+    assert (added["op"], added["root_id"]) == ("upsert", "zendesk:article:en-us:8")
+    assert added["project"] == "43"
+    known[added["root_id"]] = added["source_revision"]
+
+    # Neither a failed first walk nor a truncated confirmation can emit a delete.
+    for pages, error in (
+        ([GONE, GONE], "http_failure"),
+        ([page(new, more=True, cursor="a"), GONE], "http_failure"),
+        ([page(new), page(new, more=True)], "zendesk_pagination_invalid"),
+        ([page(new | {"section_id": 0})], "zendesk_scope_mismatch"),
+        ([page(new | {"locale": "fr"})], "zendesk_scope_mismatch"),
+    ):
+        replies[None] = pages
+        with pytest.raises(ValueError, match=error):
+            next(synced(settings, scope, known).content(None))
+
+    replies[None] = [page(new), page(new)]
+    [deleted] = next(synced(settings, scope, known).content(None)).changes.to_pylist()
+    assert (deleted["op"], deleted["root_id"]) == ("delete", original["root_id"])
+    assert not replies[None]
 
 
 def test_anonymous_access(zendesk):
@@ -198,6 +245,15 @@ def test_section_scope():
             Scope.parse({"locale": "en-us", "section_ids": sections})
     with pytest.raises(ConfigError, match="locale"):
         Scope.parse({"locale": "../fr", "section_ids": [42]})
+    for invalid in ([], ["42"], ["*", "*"], [42], "*"):
+        with pytest.raises(ConfigError, match="sections"):
+            Scope.parse({"locale": "en-us", "sections": invalid})
+    with pytest.raises(ConfigError, match="locale"):
+        Scope.parse({"sections": ["*"]})
+    with pytest.raises(ConfigError, match="section_ids"):
+        Scope.parse({"locale": "en-us", "sections": ["*"], "section_ids": [42]})
+    with pytest.raises(ConfigError, match="ticket_ids"):
+        Scope.parse({"sections": ["*"], "ticket_ids": [42]})
 
 
 TICKET = {
