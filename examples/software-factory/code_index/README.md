@@ -1,8 +1,10 @@
 # Index selected GitHub source files (needs v0.3.0)
 
 Fetch a permitted file and find where a definition starts in its original
-Git blob. The GitHub connector can publish syntax for Rust, Python and
-TypeScript, including TSX. Install the `github` and `code` extras together.
+Git blob. The GitHub connector can publish syntax for Rust, Python,
+TypeScript (including TSX), JavaScript (including JSX, MJS and CJS),
+Go, Java, C#, Kotlin (including KTS) and PHP. Install the `github` and
+`code` extras together.
 Add these fields to the existing repository entry.
 
 ```toml
@@ -52,14 +54,17 @@ Offsets are zero-based UTF-8 bytes, end exclusive. Lines start at one
 and include both endpoints. LF advances the line. The final newline
 belongs to the section above. A definition can span multiple sections,
 including nested definitions. Only its first section has its symbol.
-Names use dots for lexical nesting. Overloads can share a name.
+Names use dots for lexical nesting. Go methods include their receiver
+type, so `func (c *Cup[T]) Drink()` is `Cup.Drink`. Overloads can share a name.
 Use the file version and symbol range to disambiguate them.
 
 - `parsed` means the pinned grammar accepted the file and the supported
   captures fit. Syntax cannot prove a reference's target.
 - `partial` with `incomplete_parse` or `symbol_limit` keeps text without
-  symbols. A successful parse that exceeds the 16 KiB connector map
-  reports `metadata_limit`.
+  symbols. The pinned grammars can report a missing separator for a Go
+  type declaration at EOF without a newline or a Kotlin method ending on
+  the same line as the closing class brace. A successful parse that exceeds
+  the 16 KiB connector map reports `metadata_limit`.
 - `text_fallback` with `unsupported_grammar`, `missing_extra` or
   `parse_limit` keeps UTF-8 text without symbols. The parser accepts up
   to 256 KiB and 512 captures with a 250 ms cooperative deadline.

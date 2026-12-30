@@ -12,6 +12,11 @@ def rows():
     report = matrix.run(binary)
     assert report["release"] == "open"
     assert len(report["rows"]) == 3448
+    parsed = {p for p, f in report["files"].items() if f.get("extraction") == "parsed"}
+    assert parsed == {*matrix.SIGNATURES, "query.py"}
+    for path, file in report["files"].items():
+        if file.get("extraction") and path not in parsed:
+            assert (file["extraction"], file["reason"]) == ("text_fallback", "unsupported_grammar")
     versions = [run["binary"] for run in report["readers"]]
     assert versions[0].endswith("(full build)")
     if len(matrix.readers(binary)) == 2:
@@ -22,11 +27,13 @@ def rows():
 
 
 def test_reader(rows):
+    original = {"a.rs", "a.py", "a.pyi", "py-script", "a.ts", "a.tsx"}
+    added = {"a.js", "a.mjs", "a.cjs", "a.jsx", "a.go", "A.java", "A.cs", "A.kt", "A.kts", "a.php"}
     for path, _, source, _ in matrix.fixtures(False):
         assert rows[f"fyrr/{path}/discovery"]["status"] == "passed"
         for capability, paths in (
-            ("syntax", {"a.rs", "a.py", "a.pyi", "py-script", "a.ts", "a.tsx"}),
-            ("freshness", {"a.rs", "a.py", "a.pyi", "py-script", "a.ts", "a.tsx"}),
+            ("syntax", original | added),
+            ("freshness", original),
             ("resolved", {"a.rs", "a.py", "a.ts", "a.tsx"}),
         ):
             assert (rows[f"fyrr/{path}/{capability}"]["status"] == "passed") == (path in paths)
@@ -68,7 +75,8 @@ def test_reader(rows):
         for k, r in rows.items()
         if k.startswith(("Engram/", "Loom/")) or k.split("/")[1] in matrix.CLIENTS
     )
-    assert rows["fyrr/a.ipynb/syntax"]["status"] == "untested"
+    for path in ("a.ipynb", "a.vue", "a.sql", "a.rb", "Dockerfile"):
+        assert rows[f"fyrr/{path}/syntax"]["status"] == "untested"
     assert rows["Engram/Codex/startup"]["status"] == "untested"
     for arm in ("native", "fyrr", "Loom"):
         assert rows[f"{arm}/a.rst/syntax"]["status"] == "unavailable"

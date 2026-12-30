@@ -25,6 +25,12 @@ code = [
     "tree-sitter-rust==0.24.2",
     "tree-sitter-python==0.25.0",
     "tree-sitter-typescript==0.23.2",
+    "tree-sitter-javascript==0.25.0",
+    "tree-sitter-go==0.25.0",
+    "tree-sitter-java==0.23.5",
+    "tree-sitter-c-sharp==0.25.1",
+    "tree-sitter-kotlin==1.2.0",
+    "tree-sitter-php==0.26.0",
 ]
 # App installation signing and REST; cryptography is already present for Drive.
 github = ["requests>=2.32,<3", "PyJWT[crypto]>=2.10,<3"]
