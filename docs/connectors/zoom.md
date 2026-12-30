@@ -89,7 +89,9 @@ require an active user directory entry.
 With `hosts` or `since_days`, a 403, 404 or repeated 500 while reading one host
 keeps its indexed transcripts and lets the others continue. Even a failure on
 the last page prevents deletions for that host. Check `fyrr writer status --sources`
-for counts of unread hosts. A 404 alone never confirms deletion.
+for counts of unread hosts. A 404 alone never confirms deletion. Removing an
+email address from `hosts` removes its transcripts even if another host is
+unreadable.
 
 ## Renew the content token
 
@@ -149,8 +151,7 @@ and sharing links are not indexed.
   tries it again even if it has not changed.
 - If the main account returns an unusable meeting or file ID, fyrr reads the other
   transcripts, then fails the run. It cannot safely decide which old transcripts to
-  remove or who can read them. A missing ID in a reader's list also stops
-  the permissions or members run.
+  remove or who can read them.
 - An invalid meeting type or start time stops the scan because fyrr cannot tell if the
   recording belongs in this source. A meeting with neither a topic nor a transcript,
   an incomplete file list or conflicting file details cannot confirm a deletion,
@@ -186,11 +187,18 @@ fyrr writer credential --name zoom-alice --from-env FYRR_ZOOM_ALICE
 [Connect](access.md#connect-accounts-to-people) `usr:profile:zoom-engineering:alice`
 to Alice.
 
+- A personal 400 (for example, a missing OAuth scope) or 401 (an expired
+  token) excludes that reader from the source. Other readers' access changes
+  can still take effect.
 - With `hosts` or `since_days`, a 403 or 404 for the content account revokes
   access to that host's transcripts. A temporary 500 withholds new grants and
-  preserves published access to unchanged revisions. A personal 403 or 404
-  excludes only that reader from that host. A failed page or exhausted budget
-  during a personal scan stops the permissions or members run.
+  preserves published access to unchanged revisions.
+- With those options, a personal 403 or 404 excludes that reader from the
+  affected host. A personal 429 or 500, a malformed listing or an exhausted
+  request or document budget stops the permissions or members run. The last
+  published rights stay in force.
+- With `host_id` and fixed dates, a failed personal scan still excludes only
+  that reader, including on 429, 500 or an incomplete listing.
 - Having attended a meeting, or having its sharing link, gives no access in fyrr.
 - Do not put a token for the whole account into a profile. It opens recordings that the
   person may not see.

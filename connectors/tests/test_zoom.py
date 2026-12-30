@@ -486,8 +486,8 @@ def test_explicit_scope():
 def recordings(zoom, monkeypatch):
     _, _, last, meeting, file, _, views, settings, _ = zoom
     calls, failures = [], {}
-    hosts = {"anna@example.org": "host1", "ben@example.org": "host2"}
-    dates = {host: [] for host in hosts}
+    hosts = {"anna@example.org": "host1", "ben@example.org": "host2", "carl@example.org": "host3"}
+    dates = {"anna@example.org": [], "ben@example.org": []}
     monkeypatch.setattr(_http.time, "sleep", lambda wait: None)
     monkeypatch.setenv("ALICE", "alice")
 
@@ -527,13 +527,14 @@ def recordings(zoom, monkeypatch):
 
     views["Bearer synthetic"] = lambda path: answer("primary", path)
     views["Bearer alice"] = lambda path: answer("alice", path)
+    views["Bearer bob"] = lambda path: answer("bob", path)
     settings["profiles"] = [{"user_id": "alice", "access_token": {"env": "ALICE"}}]
     source = dict(
         provider="zoom",
         source_id="eng",
         permissions="sync",
         settings=settings,
-        scope={"hosts": list(hosts), "from_date": SCOPE["from_date"], "to_date": SCOPE["to_date"]},
+        scope={"hosts": list(dates), "from_date": SCOPE["from_date"], "to_date": SCOPE["to_date"]},
         limits=asdict(testkit.DEFAULT_LIMITS),
     )
 
@@ -546,10 +547,7 @@ def recordings(zoom, monkeypatch):
     return scan, dates, failures, calls
 
 
-def test_rolling_window(recordings, monkeypatch):
-    scan, dates, failures, calls = recordings
-    today = datetime(2024, 3, 1, tzinfo=UTC)
-
+def _set_today(monkeypatch, today):
     class Clock(datetime):
         @classmethod
         def now(cls, tz):
@@ -557,6 +555,12 @@ def test_rolling_window(recordings, monkeypatch):
             return today
 
     monkeypatch.setattr("fyrr_connectors.zoom.connector.datetime", Clock)
+
+
+def test_rolling_window(recordings, monkeypatch):
+    scan, dates, failures, calls = recordings
+    today = datetime(2024, 3, 1, tzinfo=UTC)
+    _set_today(monkeypatch, today)
     days = [(today - timedelta(days=i)).date().isoformat() for i in reversed(range(62))]
     dates["host1"] = [days[i] for i in (0, 1, 31, 32, 60, 61)]
     scope = {"host_id": "host1", "since_days": len(days)}
@@ -576,7 +580,7 @@ def test_rolling_window(recordings, monkeypatch):
     fixed = batch.changes.to_pylist()
     assert [r["root_id"] for r in fixed] == [*known, "zoom:host2:2024-02-29:file1"]
     assert all(r["readers"] == ["grp:eng"] for r in fixed)
-    today += timedelta(days=1)
+    _set_today(monkeypatch, today + timedelta(days=1))
     failures["primary", "host1", 1] = 404
     assert not list(scan(known, scope=scope).content(None))
     failures.clear()
@@ -633,6 +637,72 @@ def test_host_isolation(recordings):
     assert [r["root_id"] for r in batch.changes.to_pylist() if r["op"] == "delete"] == [one, two]
 
 
+@pytest.mark.parametrize("status", [403, 404, 500])
+def test_deselected_host(recordings, status):
+    scan, dates, failures, _ = recordings
+    anna, ben = dates
+    carl = "carl@example.org"
+    dates[anna] = dates[ben] = dates[carl] = ["2026-03-01"]
+    scope = {
+        "hosts": [anna, ben, carl],
+        "from_date": SCOPE["from_date"],
+        "to_date": SCOPE["to_date"],
+    }
+    for mode in ("fixed", "sync"):
+        options = {"permissions": mode, "readers": ["grp:eng"] if mode == "fixed" else []}
+        failures.clear()
+        [batch] = scan(scope=scope, **options).content(None)
+        known = {r["root_id"]: r["source_revision"] for r in batch.changes.to_pylist()}
+        kept, healthy, removed = known
+        failures["primary", anna, 0] = status
+        [batch] = scan(known, **options).content(None)
+        [gone] = batch.changes.to_pylist()
+        assert (gone["op"], gone["root_id"]) == ("delete", removed)
+        [listing] = scan(known, **options).listing(None)
+        assert listing.complete and set(listing.root_ids) == {kept, healthy}
+        if mode == "sync":
+            [batch] = scan(known).permissions(None)
+            assert {g.root_id: g.readers for g in batch.documents}[removed] == ()
+
+
+@pytest.mark.parametrize(
+    ("scope", "status"),
+    [
+        *product(
+            (
+                SCOPE,
+                {"host_id": "host1", "since_days": 10},
+                {"hosts": ["host1"], "from_date": SCOPE["from_date"], "to_date": SCOPE["to_date"]},
+                {"hosts": ["host1"], "since_days": 10},
+            ),
+            (400, 401),
+        ),
+        (SCOPE, 429),
+        (SCOPE, 500),
+    ],
+)
+def test_reader_refusal(recordings, zoom, monkeypatch, scope, status):
+    scan, dates, failures, _ = recordings
+    _set_today(monkeypatch, datetime(2026, 3, 10, tzinfo=UTC))
+    monkeypatch.setenv("BOB", "bob")
+    settings = zoom[-2]
+    settings["profiles"].append({"user_id": "bob", "access_token": {"env": "BOB"}})
+    dates["host1"] = ["2026-03-01", "2026-03-02"]
+    [batch] = scan(scope=scope).content(None)
+    known = {r["root_id"]: r["source_revision"] for r in batch.changes.to_pylist()}
+    one, two = known
+    # Alice fails on page two while Bob loses access to the second recording.
+    failures["alice", "host1", 1] = status
+    dates["bob", "host1"] = ["2026-03-01"]
+    [grants] = scan(known, scope=scope).permissions(None)
+    assert {g.root_id: g.readers for g in grants.documents} == {
+        one: ("usr:profile:eng:bob",),
+        two: (),
+    }
+    [members] = scan(known, scope=scope).members(None)
+    assert [user.id for user in members.users] == ["profile:eng:bob"]
+
+
 def test_personal_scan_failure(recordings, monkeypatch):
     scan, dates, failures, _ = recordings
     anna, ben = dates
@@ -642,8 +712,7 @@ def test_personal_scan_failure(recordings, monkeypatch):
     for status, code in (
         (500, "transient_failure"),
         (429, "rate_header_invalid"),
-        (400, "http_failure"),
-        (401, "http_failure"),
+        (200, "zoom_page_invalid"),
     ):
         failures["alice", anna, 1] = status
         for method in ("permissions", "members"):
@@ -679,7 +748,8 @@ def test_delegated_transcripts(zoom, monkeypatch):
         "scope": SCOPE,
         "limits": asdict(testkit.DEFAULT_LIMITS),
     }
-    # A valid subset still proves access to the first transcript.
+    # The first transcript remains visible in a valid subset. A broken second
+    # page must instead discard even the first transcript for that reader.
     second = dict(meeting, uuid="second", recording_files=[dict(file, meeting_id="second")])
     start = dict(first, meetings=[meeting])
     end = dict(last, meetings=[second])
@@ -718,9 +788,11 @@ def test_delegated_transcripts(zoom, monkeypatch):
         "edited": {one: "edited", two: "edited"},
         "subset": {one: "full"},
         "bad": {one: "full"},
+        "partial": {},
+        "missing": {},
     }
     for primary, alice, published in product(
-        ("full", "edited", "subset", "bad"), visible, revisions
+        ("full", "edited", "subset", "bad"), states, revisions
     ):
         views["Bearer synthetic"] = states[primary]
         views["Bearer alice"] = states[alice]
@@ -741,12 +813,8 @@ def test_delegated_transcripts(zoom, monkeypatch):
     with pytest.raises(ValueError, match="zoom_page_invalid"):
         next(scan().permissions(None))
     views["Bearer synthetic"] = states["full"]
-    for version, reason in (("partial", "zoom_page_invalid"), ("missing", "zoom_meeting_invalid")):
-        views["Bearer alice"] = states[version]
-        for method in ("permissions", "members"):
-            with pytest.raises(ValueError, match=reason):
-                next(getattr(scan(), method)(None))
-    views["Bearer alice"] = states["full"]
+    views["Bearer alice"] = states["partial"]
+    assert [user.id for user in next(scan().members(None)).users] == ["profile:eng:bob"]
     # An incomplete second meeting cannot prove its published transcript is gone.
     video = {"file_type": "MP4", "id": file["id"], "meeting_id": second["uuid"]}
     for patch, code in [

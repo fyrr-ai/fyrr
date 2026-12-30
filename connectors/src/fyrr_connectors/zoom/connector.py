@@ -18,11 +18,11 @@ from .._profiles import Principal
 from .._snapshot import MAX_KNOWN, Document
 from .._snapshot_http import OAuthToken, client
 from ..arrow import Upsert
-from ..connector import ListingBatch
-from .config import HOST_ID, Scope, Settings
+from ..connector import ListingBatch, SourceContext
+from . import config
 
 
-def _windows(scope: Scope) -> Iterator[tuple[str, str]]:
+def _windows(scope: config.Scope) -> Iterator[tuple[str, str]]:
     if scope.since_days is None:
         assert scope.from_date and scope.to_date
         yield scope.from_date, scope.to_date
@@ -248,17 +248,24 @@ def _documents(
         )
 
 
-class Zoom(DelegatedSnapshot[Settings, Scope], ItemScan[Settings, Scope]):
-    Settings = Settings
-    Scope = Scope
-    _scan_failures = FILE_SCAN_FAILURES | {
-        "http_failure",
-        "response_invalid",
-        "zoom_page_invalid",
-        "zoom_meeting_invalid",
-        "zoom_file_invalid",
-    }
+class Zoom(
+    DelegatedSnapshot[config.Settings, config.Scope], ItemScan[config.Settings, config.Scope]
+):
+    Settings = config.Settings
+    Scope = config.Scope
     _primary_unread: dict[str, str] | None = None
+
+    def __init__(self, context: SourceContext[config.Settings, config.Scope]) -> None:
+        super().__init__(context)
+        self._legacy = context.scope.host_id is not None and context.scope.since_days is None
+        if not self._legacy:
+            self._scan_failures = FILE_SCAN_FAILURES | {
+                "http_failure",
+                "response_invalid",
+                "zoom_page_invalid",
+                "zoom_meeting_invalid",
+                "zoom_file_invalid",
+            }
 
     @cached_property
     def _hosts(self) -> dict[str, str]:
@@ -298,14 +305,13 @@ class Zoom(DelegatedSnapshot[Settings, Scope], ItemScan[Settings, Scope]):
                     continue
                 if identity is None:
                     identity = meeting.get("host_id")
-                    if not isinstance(identity, str) or not re.fullmatch(HOST_ID, identity):
+                    if not isinstance(identity, str) or not re.fullmatch(config.HOST_ID, identity):
                         raise ValueError("zoom_meeting_invalid")
                 if meeting.get("host_id") != identity:
                     raise ValueError("zoom_meeting_invalid")
                 yield from _documents(api, self, meeting, part, first, last)
 
     def _items(self) -> Iterator[Document]:
-        scope = self.context.scope
         with self._client() as api:
             if self.context.settings.app:
                 api.session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=()))
@@ -316,9 +322,7 @@ class Zoom(DelegatedSnapshot[Settings, Scope], ItemScan[Settings, Scope]):
                     yield from self._host(api, host, part)
                 except ValueError as error:
                     status = getattr(error, "status", None)
-                    if (scope.host_id and not scope.since_days) or getattr(
-                        error, "transient", False
-                    ):
+                    if self._legacy or getattr(error, "transient", False):
                         raise
                     if status in (403, 404):
                         self._unread_parts[part] = "forbidden" if status == 403 else "not_found"
@@ -334,10 +338,10 @@ class Zoom(DelegatedSnapshot[Settings, Scope], ItemScan[Settings, Scope]):
         if host in self._hosts:
             return self._unread_parts.get(host)
         part = self._known.get(root, "").partition("-")[0]
-        if part.startswith("@") and part in self._hosts:
+        if part.startswith("@"):
             return self._unread_parts.get(part)
-        # A changed selector can leave a root without a known owner. Keep its
-        # text until a clean scan and honor definite refusals over a timeout.
+        # Only untagged revisions can have an unknown email owner. A tagged
+        # host removed from the scope must disappear even during an outage.
         reasons = {v for k, v in self._unread_parts.items() if k.startswith("@")}
         return next(
             (v for v in ("forbidden", "not_found", "transient_failure") if v in reasons), None
@@ -356,6 +360,8 @@ class Zoom(DelegatedSnapshot[Settings, Scope], ItemScan[Settings, Scope]):
         yield from self.listing_batches(cursor, sorted(roots), lambda: complete)
 
     def _visible(self, profile: Principal, current: dict[str, str]) -> set[str]:
+        if self._legacy:
+            return super()._visible(profile, current)
         reader = self._delegate(profile)
         reader._primary_unread = self._unread_parts
         reader._ranges = self._ranges
@@ -368,14 +374,8 @@ class Zoom(DelegatedSnapshot[Settings, Scope], ItemScan[Settings, Scope]):
                 and reader._document_change(doc).source_revision == current[doc.root_id]
             }
         except ValueError as error:
-            # A refused personal token in a legacy source excludes only its owner.
-            scope = self.context.scope
-            if (
-                scope.host_id
-                and not scope.since_days
-                and getattr(error, "status", None) in (401, 403, 404)
-                and not getattr(error, "transient", False)
-            ):
+            # A missing personal scope or expired token rules out this reader alone.
+            if getattr(error, "status", None) in (400, 401):
                 return set()
             raise
         # A refusal on a later page invalidates the whole personal host walk.
