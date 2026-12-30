@@ -132,10 +132,12 @@ still see the previous text.
 
 With `tickets = ["*"]`, one ticket is one `zendesk:ticket:<id>` document. Its first
 section is the subject, followed by one section per nonempty public reply. A ticket
-with no public comments is left out. If the subject or a public reply contains a NUL
-character, or the ticket exceeds the writer's size limits, the next commit removes
-the whole ticket so that old replies do not stay searchable. The ticket can return
-when the export includes it again and it fits the limits.
+with no public comments is left out. The next commit removes the whole ticket if
+the subject or a public reply contains a NUL character, the ticket exceeds the
+writer's size limits, or a comments page exceeds the
+[response limit](README.md#what-every-connector-does) even at one comment per page.
+This keeps old replies out of search.
+The ticket can return when the export includes it again and it fits the limits.
 
 The table shows articles and `ticket_ids`.
 

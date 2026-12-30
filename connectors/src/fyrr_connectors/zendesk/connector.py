@@ -84,10 +84,19 @@ def _section(client, path: str, *, _retry):
 def _items(client, path: str, key: str, data=None) -> Iterator[dict]:
     """The items of every page. `data`: the first page, if it was read already."""
     params = dict(_FIRST_PAGE)
+    size = _PAGE_SIZE
     seen: set[str] = set()
     while True:
         if data is None:
-            data = client.get(path, params=params)
+            try:
+                data = client.get(path, params=params)
+            except ValueError as exc:
+                if key != "comments" or exc.args != ("response_limit",) or size == 1:
+                    raise
+                # Retry from the same cursor. Zendesk sends several forms of each body.
+                size //= 2
+                params["page[size]"] = str(size)
+                continue
         items, cursor = _page(data, key, seen)
         yield from items
         if cursor is None:
@@ -411,7 +420,12 @@ class Zendesk(DelegatedSnapshot[Settings, Scope]):
                 touched.add(identity)
                 root = f"zendesk:ticket:{identity}"
                 previous.discard(root)
-                change = self._thread(api, ticket, prefix)
+                try:
+                    change = self._thread(api, ticket, prefix)
+                except ValueError as exc:
+                    if exc.args != ("response_limit",):
+                        raise
+                    change = None
                 if change is not None:
                     if known.get(root) == change.source_revision:
                         continue

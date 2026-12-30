@@ -470,24 +470,35 @@ def comments(*items):
     return {"comments": items, "meta": {"has_more": False}}
 
 
+def edited_comments(body):
+    return comments(COMMENT | {"public": False}, {"id": 8, "public": True, "plain_body": body})
+
+
 @pytest.mark.parametrize("refresh", [False, True], ids=["export", "refresh"])
 @pytest.mark.parametrize(
-    ("subject", "body", "limits"),
+    ("subject", "pages", "limits"),
     [
-        pytest.param("A\ud83e", "東京\ud83e", {}, id="surrogate"),
-        pytest.param("A", "B\0", {}, id="nul-reply"),
-        pytest.param("A\0", None, {}, id="nul-subject"),
-        pytest.param("A", "🦊" * 8, {"document_max_bytes": 32}, id="document"),
-        pytest.param("A", "B" * 4096, {"max_bytes": 4096}, id="batch"),
-        pytest.param("A", "B" * 4096, {"change_max_bytes": 4096, "record_bytes": 64}, id="prepare"),
+        pytest.param("A\ud83e", [edited_comments("東京\ud83e")], {}, id="surrogate"),
+        pytest.param("A", [edited_comments("B\0")], {}, id="nul-reply"),
+        pytest.param("A\0", [], {}, id="nul-subject"),
+        pytest.param("A", [edited_comments("🦊" * 8)], {"document_max_bytes": 32}, id="document"),
+        pytest.param("A", [edited_comments("B" * 4096)], {"max_bytes": 4096}, id="batch"),
+        pytest.param(
+            "A",
+            [edited_comments("B" * 4096)],
+            {"change_max_bytes": 4096, "record_bytes": 64},
+            id="prepare",
+        ),
+        pytest.param("A", [comments(COMMENT | {"html_body": "x" * 8192})] * 7, {}, id="response"),
     ],
 )
-def test_ticket_export_removals(zendesk, monkeypatch, refresh, subject, body, limits):
-    _, _, origin, replies = zendesk
+def test_ticket_export_removals(zendesk, monkeypatch, refresh, subject, pages, limits):
+    _, calls, origin, replies = zendesk
     settings = {"api_endpoint": origin, "access_token": {"env": "FYRR_ZENDESK_ACCESS_TOKEN"}}
     token = "Bearer test-bearer"
     now = 1_800_000_000
     monkeypatch.setattr("fyrr_connectors.zendesk.connector.time", lambda: now)
+    monkeypatch.setattr("fyrr_connectors._http.MAX_RESPONSE", 8192)
 
     def read(cursor, known, *pages):
         replies[token] = list(pages)
@@ -503,15 +514,13 @@ def test_ticket_export_removals(zendesk, monkeypatch, refresh, subject, body, li
     known = {r["root_id"]: r["source_revision"] for r in first.changes.to_pylist()}
     tickets[0] = TICKET | {"subject": subject}
     tickets[1] = {"id": 43, "status": "deleted"}
-    pages = [export("b", *tickets)]
+    updates = [export("b", *tickets)]
     if refresh:
         now += 900
-        pages = [export("a"), {"tickets": tickets}]
-    private = COMMENT | {"public": False}
-    if body is not None:
-        pages.append(comments(private, {"id": 8, "public": True, "plain_body": body}))
-    pages.append(comments(private, {"id": 8, "public": True, "plain_body": "Answer"}))
-    changed = read(first.cursor, known, *pages)
+        updates = [export("a"), {"tickets": tickets}]
+    changed = read(first.cursor, known, *updates, *pages, edited_comments("Answer"))
+    if len(pages) > 1:
+        assert calls[-2][1] == {"page[size]": ["1"]}
     after, _, marker = json.loads(changed.cursor.split(":", 1)[1])
     assert (after, marker) == (("a", 44) if refresh else ("b", 0))
     unusual, deleted, edited = changed.changes.to_pylist()
@@ -553,14 +562,21 @@ def test_ticket_export(zendesk, monkeypatch):
         with pytest.raises(ValueError, match="http_failure"):
             next(read(None, (status, {})))
     monkeypatch.setattr("fyrr_connectors.zendesk.connector.time", lambda: now)
+    monkeypatch.setattr("fyrr_connectors._http.MAX_RESPONSE", 4096)
+    notes = [private | {"id": i} for i in range(9, 108)]
     stream = read(
         None,
         export("a+/=", TICKET, end=False),
         {"comments": [COMMENT], "meta": {"has_more": True, "after_cursor": "more"}},
-        comments(reply, private | {"id": 9}),
+        comments(*notes, reply),
+        {"comments": notes[:50], "meta": {"has_more": True, "after_cursor": "next"}},
+        comments(*notes[50:], reply),
         (403, {}),
     )
     first = next(stream)
+    assert [query for _, query in calls[-2:]] == [
+        {"page[size]": ["50"], "page[after]": [cursor]} for cursor in ("more", "next")
+    ]
     [opened] = first.changes.to_pylist()
     assert opened["root_id"] == "zendesk:ticket:42"
     assert [s["text"] for s in opened["sections"]] == ["Přístup", "東京 🦊", "Answer"]
