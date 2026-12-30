@@ -129,6 +129,19 @@ def test_reader(rows):
         "passive-overlap",
         "unanswered-question",
         "combined-answer",
+        "decision",
+        "knowledge",
+        "revalidation",
+        "extraction",
+        "decision-learning",
+        "convention-learning",
+        "pitfall-learning",
+        "handoff-link",
+        "restore",
+        "inbox",
+        "pull",
+        "inbox-history",
+        "updates",
         "quota",
     ]
     assert {k for k, r in rows.items() if "/shared/" in k and r["status"] == "passed"} == {
@@ -298,7 +311,7 @@ def test_replay_faults(monkeypatch):
         return event
 
     def leak_after_merge(state, job, actor, request, **kwargs):
-        if request["id"] == "private" and actor == "ben" and job.branch == "main":
+        if request["id"] == "private" and job.branch == "main":
             return state._fetch("private")
         return run(state, job, actor, request, **kwargs)
 
@@ -314,6 +327,81 @@ def test_replay_faults(monkeypatch):
             admin.stores.pop("caches", None)
         return audit(admin, token, retry=retry)
 
+    run_check = matrix.events.run_check
+    proof = matrix.memory.Runner.run
+    promote = matrix.review.Decisions.promote
+    lookup = matrix.review.Decisions.lookup
+    extract = matrix.lessons.Trial.extract
+    approved = matrix.auto.Runner._approved
+    recall = matrix.auto.Runner.recall
+    deliver = matrix.handoff.Handoff.run
+    export = matrix.memory.Admin.run
+
+    def leave_log(*args, **kwargs):
+        code = run_check(*args, **kwargs)
+        if code == 7 and kwargs.get("retry_seconds"):
+            directory = kwargs["store"] / "logs"
+            directory.mkdir()
+            (directory / "check.log").write_text("transcript-canary")
+        return code
+
+    def bypass_gate(runner, job, actor, request):
+        if request == dict(op="recall", id="live"):
+            return runner.memory.run(job, actor, request)
+        return proof(runner, job, actor, request)
+
+    def accept_proposal(*args, **kwargs):
+        return promote(*args, **dict(kwargs, approved=True))
+
+    def stale_advice(book, topic, reader, scope):
+        advice = lookup(book, topic, reader, scope)
+        if topic == "batch-size":
+            if advice:
+                book.cached = advice
+            return getattr(book, "cached", None)
+        return advice
+
+    def ignore_claim(trial, *args, **kwargs):
+        kwargs.pop("model", None)
+        return extract(trial, *args, **kwargs)
+
+    def allow_flaky(runner, actor):
+        return approved(runner, actor) or runner.current(actor)
+
+    def lose_context(*args, **kwargs):
+        candidate = recall(*args, **kwargs)
+        if candidate:
+            return replace(candidate, decision="", pattern="", uncertainty="")
+        return None
+
+    def latest_only(admin, token, job, request):
+        result = export(admin, token, job, request)
+        if request["op"] == "export" and len(result.get("history", [])) == 2:
+            result["history"].pop(0)
+        return result
+
+    def misdeliver(delivery, job, actor, key, argv, stdin):
+        result = deliver(delivery, job, actor, key, argv, stdin)
+        if argv == ["send", "ben"] and result.get("status") == "received":
+            delivery.inbox("ben")(key)
+        if argv == ["recall"] and actor == "ben":
+            if job.task == "done":
+                return dict(id=key, status="received", version=1, text="closed")
+            if "operator" in job.readers:
+                return dict(result, count=1)
+            if result == matrix.memory.DENIED:
+                return dict(id=key, status="received", version=2, text="withdrawn")
+        return result
+
+    monkeypatch.setattr(matrix.events, "run_check", leave_log)
+    monkeypatch.setattr(matrix.memory.Runner, "run", bypass_gate)
+    monkeypatch.setattr(matrix.review.Decisions, "promote", accept_proposal)
+    monkeypatch.setattr(matrix.review.Decisions, "lookup", stale_advice)
+    monkeypatch.setattr(matrix.lessons.Trial, "extract", ignore_claim)
+    monkeypatch.setattr(matrix.auto.Runner, "_approved", allow_flaky)
+    monkeypatch.setattr(matrix.auto.Runner, "recall", lose_context)
+    monkeypatch.setattr(matrix.memory.Admin, "run", latest_only)
+    monkeypatch.setattr(matrix.handoff.Handoff, "run", misdeliver)
     monkeypatch.setattr(matrix.events, "latest", infer_finish)
     monkeypatch.setattr(matrix.memory.TaskMemory, "run", leak_after_merge)
     monkeypatch.setattr(matrix.review.Journal, "view", merge_claims)
@@ -328,6 +416,25 @@ def test_replay_faults(monkeypatch):
         ("private-learning", "merged"),
         ("contradiction", "separate"),
         ("purge", "derived"),
+        ("private-learning", "branch"),
+        ("sanitization", "transcript"),
+        ("retention", "gated"),
+        ("decision", "rejected"),
+        ("knowledge", "revoked"),
+        ("revalidation", "rebased"),
+        ("extraction", "rejected"),
+        ("decision-learning", "decision"),
+        ("convention-learning", "pattern"),
+        ("pitfall-learning", "counterexample"),
+        ("handoff-link", "old"),
+        ("restore", "closed"),
+        ("inbox", "hidden"),
+        ("pull", "acknowledged"),
+        ("inbox-history", "completed"),
+        ("updates", "incremental"),
+        ("decision-learning", "quarantined"),
+        ("convention-learning", "quarantined"),
+        ("pitfall-learning", "quarantined"),
     ):
         key = "fyrr/shared/" + name
         row = report["rows"][key]

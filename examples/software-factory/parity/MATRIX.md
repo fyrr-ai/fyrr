@@ -7,8 +7,8 @@ measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable | Exit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Offline | 532 | 0 | 2,559 | 357 | 2 |
-| With held-out files | 538 | 0 | 2,553 | 357 | 2 |
+| Offline | 545 | 0 | 2,546 | 357 | 2 |
+| With held-out files | 551 | 0 | 2,540 | 357 | 2 |
 
 ## Reproduce from the repository root
 
@@ -133,10 +133,33 @@ three windows have no structural labels. Null means unmeasured.
   shared overlap and unrelated questions, saved references after incident
   revocation, correction and withdrawal. A [private finding](../task_memory/README.md)
   remains readable by Ann alone even when Ben joins the assignment.
-  Checking it from `main` after a simulated merge gives Ben no metadata or text.
+  On `main` after a simulated merge, neither Ann nor Ben can read it.
+- A [decision](../decisions/README.md) needs explicit approval. Reject a
+  proposal and rank the approved guide above a newer finished task with
+  the same context. Removing the task leaves the decision available.
+  Revoking Ben’s guide access hides it from Ben alone. A rebase or a
+  change to the cited passage invalidates the fix.
+- [Extraction](../learning/README.md) rejects an unsupported claim that
+  clearing a cache made a check pass. Review four evidence-backed lessons
+  and replay all seven assignments twice in each arm. Check the frozen
+  scores and both readers’ visible documents. The lessons cost 24 extra
+  units over source plus events and earn no rollout.
+- [Automatic learning](../auto_learning/README.md) stays off by default.
+  Reject flaky and unapproved exports. Check the decision to retry at
+  four, the `MAX_BATCH` convention and the failed batch of eight against
+  the same private candidate. Keep the revision, path, limit condition and
+  uncertainty. Ben needs explicit review to read the durable lesson.
+- [Handoff](../handoff/README.md) sends opaque keys to separate runner
+  callbacks. Check exact inbox contents and receipts before and after a
+  retry, correction and acknowledgment. The runner resolves each pinned
+  link through a live recall and [authorized history](../memory_admin/README.md).
+  The old link returns only the original edit. Withdrawal closes both
+  links and prevents resending. A pull after task closure returns only
+  the new addressed item, without another recipient’s counts or history.
 - [Check capture](../recovery/README.md) defaults to off. Reject extra
   fields and secret markers. The approved check exits with code 7 and
-  leaves a validated failure within 4 KiB, without the transcript canary.
+  leaves a validated failure within 4 KiB, without the transcript canary
+  anywhere in the event store.
   In a separate attempt the check kills its runner with `SIGKILL` before
   acknowledgment. Only `started` and `check_started` survive.
   [Recovery](../cross_client_recovery/README.md) gives Ben the confirmed
@@ -152,9 +175,10 @@ three windows have no structural labels. Null means unmeasured.
   Check denied controls and inspection separately. Audit the primary record,
   history and a registered file cache, and check that the cached copy is gone.
   Restore retired rows through HTTP, reopen the runner on the surviving
-  ledger and purge before resuming. Extending the deadline cannot revive an
-  expired finding. Storage snapshots, external copies and cross-site
-  retention remain open.
+  ledger and purge before resuming. An active finding must be withheld
+  during restore and readable again after reconciliation. Extending the
+  deadline cannot revive an expired finding. Storage snapshots, external
+  copies and cross-site retention remain open.
 - The [evaluation protocol](../eval/PROTOCOL.md) supplies the frozen batch
   assignment and independent grader. Check a failed job, changed action,
   successful retry, unrelated error, duplicate feedback, ranking rollback,
