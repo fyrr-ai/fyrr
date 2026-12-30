@@ -86,6 +86,8 @@ namespaces = [0]
 `fyrr config check --no-env` refuses `sync` for this source. If a run reports
 `mediawiki_login_failed`, check the API path, the full login name and the bot
 password. A failed login stops the walk without confirming deletions.
+Login timeouts, HTTP 429 and 5xx responses also cause `mediawiki_login_failed`
+without a retry, and MediaWiki temporarily throttles repeated wrong passwords.
 
 ## Documents
 

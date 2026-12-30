@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import jsonschema
 import pytest
+import requests
 from fake_http import JsonHandler, Serving
 from snapshot_cases import SMALL_GROUP, oversized
 
@@ -251,6 +252,10 @@ def private_wiki(monkeypatch):
             else:
                 session = "authenticated"
             reply = replies.pop(0)
+            if reply is None:
+                # Drop the connection after receiving the login form.
+                self.close_connection = True
+                return
             if reply == 307:
                 return self.send_json(
                     307, {}, {"Location": f"http://localhost:{self.server.server_port}/other"}
@@ -297,6 +302,7 @@ def test_private_pages(private_wiki):
     "failure",
     [
         [{}],
+        [TOKEN, None],
         [TOKEN, 500],
         [TOKEN, 307],
         [TOKEN, {"login": {}}],
@@ -325,8 +331,11 @@ def test_failed_login_never_confirms_deletes(private_wiki, failure, caplog):
         revision_view=(lambda roots: known, lambda: next(chunks, [])),
     )
     emitted = []
-    with pytest.raises(ValueError, match=r"^mediawiki_login_failed$"):
+    with pytest.raises(ValueError, match=r"^mediawiki_login_failed$") as caught:
         emitted.extend(source.content(None))
+    if failure[-1] is None:
+        assert isinstance(caught.value.__context__, requests.RequestException)
+        assert caught.value.__suppress_context__
     assert not emitted and not replies
     assert len(calls) == 3 + len(failure)
     assert "secret-marker" not in repr(calls) + caplog.text

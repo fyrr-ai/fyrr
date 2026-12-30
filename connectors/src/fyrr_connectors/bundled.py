@@ -85,7 +85,14 @@ def local_files() -> dict[str, Any]:
 
 
 def _cloud_info(
-    name, class_name, description, *, fixed_first=False, dependencies=("requests",), orders=False
+    name,
+    class_name,
+    description,
+    *,
+    fixed_first=False,
+    dependencies=("requests",),
+    orders=False,
+    module=None,
 ):
     # Configuration modules depend only on the SDK and standard library. Package
     # exports resolve the real connector only when a worker opens the source.
@@ -94,7 +101,7 @@ def _cloud_info(
 
     from .versions import PROVIDER_CONTRACT_VERSION
 
-    module = name.replace("-", "_")
+    module = module or name.replace("-", "_")
     try:
         if any(find_spec(dependency) is None for dependency in dependencies):
             raise ModuleNotFoundError
@@ -316,8 +323,9 @@ def mediawiki_bot() -> dict[str, Any]:
     # Settings schemas cannot see the source's permissions mode.
     from .mediawiki.config import BotSettings, Scope
 
-    return _cloud_info("mediawiki", "MediaWikiBot", "MediaWiki pages with a bot password") | {
-        "name": "mediawiki-bot",
+    return _cloud_info(
+        "mediawiki-bot", "MediaWikiBot", "MediaWiki pages with a bot password", module="mediawiki"
+    ) | {
         "min_sdk_version": "0.1.5",
         "connection_types": ["fixed"],
         "sync_kinds": ["content", "reconcile"],
