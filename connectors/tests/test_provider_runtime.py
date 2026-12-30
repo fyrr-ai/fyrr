@@ -43,6 +43,7 @@ BUNDLED = [
     "confluence-dc",
     "discord",
     "discourse",
+    "discourse-api",
     "dropbox",
     "dynamics-365",
     "forgejo",
@@ -128,6 +129,7 @@ def test_bundled_connectors_are_installed_providers() -> None:
         if entry["info"]["connection_types"] == ["fixed"]
     }
     assert fixed_only == {
+        "discourse-api",
         "forgejo",
         "gitea",
         "granola",

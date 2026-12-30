@@ -63,6 +63,7 @@ requires-dist = [
     { name = "requests", marker = "extra == 'confluence-dc'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'discord'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'discourse'", specifier = ">=2.32,<3" },
+    { name = "requests", marker = "extra == 'discourse-api'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'dropbox'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'dynamics-365'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'forgejo'", specifier = ">=2.32,<3" },
@@ -122,7 +123,7 @@ requires-dist = [
     { name = "tree-sitter-rust", marker = "extra == 'code'", specifier = "==0.24.2" },
     { name = "tree-sitter-typescript", marker = "extra == 'code'", specifier = "==0.23.2" },
 ]
-provides-extras = ["testkit", "documents", "google-drive", "notion", "code", "github", "slack", "jira", "jira-dc", "jsonl", "airtable", "asana", "azure-blob", "azure-devops", "bitbucket", "bookstack", "box", "clickup", "coda", "confluence", "confluence-dc", "discord", "discourse", "dropbox", "dynamics-365", "forgejo", "gcs", "gitbook", "gitea", "gitlab", "gmail", "google-calendar", "google-chat", "granola", "guru", "hubspot", "imap", "intercom", "linear", "mattermost", "mediawiki", "mediawiki-bot", "miro", "monday", "nextcloud", "onedrive", "onenote", "outline", "postgresql", "outlook", "outlook-calendar", "paperless-ngx", "rss", "s3", "salesforce", "servicenow", "sharepoint", "shortcut", "smb", "snowflake", "teams", "trello", "web", "youtrack", "zendesk", "zoom", "zulip"]
+provides-extras = ["testkit", "documents", "google-drive", "notion", "code", "github", "slack", "jira", "jira-dc", "jsonl", "airtable", "asana", "azure-blob", "azure-devops", "bitbucket", "bookstack", "box", "clickup", "coda", "confluence", "confluence-dc", "discord", "discourse", "discourse-api", "dropbox", "dynamics-365", "forgejo", "gcs", "gitbook", "gitea", "gitlab", "gmail", "google-calendar", "google-chat", "granola", "guru", "hubspot", "imap", "intercom", "linear", "mattermost", "mediawiki", "mediawiki-bot", "miro", "monday", "nextcloud", "onedrive", "onenote", "outline", "postgresql", "outlook", "outlook-calendar", "paperless-ngx", "rss", "s3", "salesforce", "servicenow", "sharepoint", "shortcut", "smb", "snowflake", "teams", "trello", "web", "youtrack", "zendesk", "zoom", "zulip"]
 
 [package.metadata.requires-dev]
 dev = [

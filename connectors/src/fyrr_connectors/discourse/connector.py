@@ -1,13 +1,15 @@
-"""Anonymous reads of regular posts in selected Discourse topics or categories."""
+"""Regular posts in selected Discourse topics or categories."""
 
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from http.cookiejar import DefaultCookiePolicy
+from typing import TypeVar
 
 from .._delegated import PublicSnapshot
 from .._html import text
 from .._http import MAX_ENTRIES, entries
-from .._snapshot import Document
+from .._snapshot import Document, Snapshot
 from .._snapshot_http import client
 from ..arrow import Delete
 from ..connector import ListingBatch
@@ -15,10 +17,10 @@ from .categories import categories, positive_id, uncategorized
 from .config import Scope, Settings
 
 BATCH_SIZE = 20
+ForumSettings = TypeVar("ForumSettings", bound=Settings)
 
 
-class Discourse(PublicSnapshot[Settings, Scope]):
-    Settings = Settings
+class Forum(Snapshot[ForumSettings, Scope]):
     Scope = Scope
 
     # A post ID does not say which topic it belongs to. If a topic supplied no
@@ -38,10 +40,15 @@ class Discourse(PublicSnapshot[Settings, Scope]):
         roots = self._roots({}) | self._roots({})
         yield from self.listing_batches(cursor, sorted(roots), lambda: not self._missing_stream)
 
-    def documents(self) -> Iterator[Document]:
-        # Keep requests anonymous even if an earlier response set a session cookie.
+    @contextmanager
+    def _client(self):
         with client(self.context.settings.api_endpoint, {}) as api:
+            # A session cookie must never supply or override the configured identity.
             api.session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=()))
+            yield api
+
+    def documents(self) -> Iterator[Document]:
+        with self._client() as api:
             scope = self.context.scope
             if scope.categories is not None:
                 docs = _latest(api, scope.categories)
@@ -71,8 +78,12 @@ class Discourse(PublicSnapshot[Settings, Scope]):
                 yield doc
 
 
+class Discourse(Forum[Settings], PublicSnapshot[Settings, Scope]):
+    Settings = Settings
+
+
 def _latest(api, paths: list[str]) -> Iterator[Document]:
-    selected = categories(api, paths)
+    selected = categories(api, paths, authenticated="Api-Key" in api.session.headers)
     checked_site = False
     before = None
     while True:
@@ -116,7 +127,7 @@ def _get(api, path, params, *, single=True):
     try:
         return api.get(path, params=params)
     except ValueError as exc:
-        if not single:
+        if not single or "Api-Key" in api.session.headers:
             raise
         if getattr(exc, "status", None) in (301, 302, 303, 307, 308, 403, 404, 410) or str(exc) in (
             "response_invalid",

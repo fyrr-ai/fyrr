@@ -51,6 +51,7 @@ confluence = ["requests>=2.32,<3"]
 confluence-dc = ["requests>=2.32,<3"]
 discord = ["requests>=2.32,<3"]
 discourse = ["requests>=2.32,<3"]
+discourse-api = ["requests>=2.32,<3"]
 dropbox = ["requests>=2.32,<3"]
 dynamics-365 = ["requests>=2.32,<3"]
 forgejo = ["requests>=2.32,<3"]
@@ -115,6 +116,7 @@ gcs = "fyrr_connectors.bundled:gcs"
 dropbox = "fyrr_connectors.bundled:dropbox"
 discord = "fyrr_connectors.bundled:discord"
 discourse = "fyrr_connectors.bundled:discourse"
+discourse-api = "fyrr_connectors.discourse_api:provider_info"
 dynamics-365 = "fyrr_connectors.bundled:dynamics_365"
 forgejo = "fyrr_connectors.forgejo:provider_info"
 gitbook = "fyrr_connectors.bundled:gitbook"

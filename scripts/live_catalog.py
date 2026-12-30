@@ -16,7 +16,7 @@ GROUPS = {
     "gitea-forgejo": ("gitea", "forgejo"),
     "mattermost": ("mattermost",),
     "paperless-ngx": ("paperless-ngx",),
-    "discourse": ("discourse",),
+    "discourse": ("discourse", "discourse-api"),
     "zulip": ("zulip",),
     "youtrack": ("youtrack",),
     "confluence-dc": ("confluence-dc",),

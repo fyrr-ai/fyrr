@@ -1,5 +1,6 @@
-"""Public topic snapshots through the installed Discourse provider."""
+"""Topic and category snapshots through the installed Discourse providers."""
 
+import traceback
 from dataclasses import asdict
 from itertools import product
 from urllib.parse import parse_qs, urlsplit
@@ -11,7 +12,12 @@ from snapshot_cases import SMALL_GROUP, oversized
 
 from fyrr_connectors import ConfigError, runtime, testkit
 from fyrr_connectors.discourse.config import Scope, Settings
+from fyrr_connectors.discourse_api.config import Settings as ApiSettings
 
+LOGIN = {"api_key": {"env": "TEST_FORUM_KEY"}, "api_username": "forum_reader"}
+KEY = "test-key-marker"
+SESSION = {"current_user": {"username": "Forum_Reader", "staff": False}}
+READ_ONLY = {"scopes": [{"resource": "global", "action": "read"}]}
 STAMP = "2026-03-01T10:00:00Z"
 
 
@@ -48,7 +54,8 @@ def batch(*posts):
 
 
 @pytest.fixture
-def forum():
+def forum(monkeypatch):
+    monkeypatch.setenv("TEST_FORUM_KEY", KEY)
     calls = []
     replies: list[dict] = []
 
@@ -56,9 +63,22 @@ def forum():
         def do_GET(self):
             url = urlsplit(self.path)
             auth = ("Authorization", "Api-Key", "Api-Username", "Cookie")
-            calls.append((url.path, parse_qs(url.query), any(h in self.headers for h in auth)))
+            supplied = any(h in self.headers for h in auth)
+            calls.append((url.path, parse_qs(url.query), supplied))
+            if supplied and (
+                self.headers.get("Api-Key") != KEY
+                or self.headers.get("Api-Username") != LOGIN["api_username"]
+                or "Authorization" in self.headers
+                or "Cookie" in self.headers
+            ):
+                return self.send_json(403, {})
             if replies:
                 reply = replies.pop(0)
+                if reply is None:
+                    self.close_connection = True
+                    return
+                if isinstance(reply, tuple):
+                    return self.send_json(302, {}, {"Location": reply[0]})
                 if isinstance(reply, int):
                     return self.send_json(reply, {})
                 self.send_json(200, reply, {"Set-Cookie": "session=test; Path=/"})
@@ -205,7 +225,27 @@ def test_all_quarantined(forum, body):
         run("content", topic(title=body), 404, ids=(7, 8))
 
 
-def test_configuration():
+def test_configuration(forum):
+    origin = {"api_endpoint": "https://example.org"}
+    api = testkit.check_provider("discourse-api")
+    public = testkit.check_provider("discourse")
+    assert api["connection_types"] == ["fixed"]
+    for scope in (ALL, {"topic_ids": [7]}):
+        testkit.check_config(api, origin | LOGIN, scope)
+        testkit.check_config(public, origin, scope)
+        with pytest.raises(AssertionError, match="settings"):
+            testkit.check_config(public, origin | LOGIN, scope)
+    for invalid in (origin, origin | LOGIN | {"api_key": KEY}):
+        with pytest.raises(AssertionError, match="settings"):
+            testkit.check_config(api, invalid, ALL)
+    with pytest.raises(ConfigError, match="api_key"):
+        ApiSettings.parse(origin | LOGIN | {"api_key": KEY})
+    for username in ("user\r\nHeader: value", "a\n"):
+        with pytest.raises(ConfigError, match="api_username"):
+            ApiSettings.parse(origin | LOGIN | {"api_username": username})
+    with pytest.raises(ValueError, match=r"^fixed_readers_required$"):
+        _source(forum, [], {}, ALL, login=True)
+
     with pytest.raises(ConfigError, match="api_endpoint"):
         Settings.parse({"api_endpoint": "https://user:pass@example.org"})
     for ids in ([], [7, 7], [0], [True], [2**63], list(range(1, 258))):
@@ -223,16 +263,17 @@ def test_configuration():
             Scope.parse({"categories": paths})
 
 
-def _source(forum, pages, known, scope):
+def _source(forum, pages, known, scope, *, login=False, permissions="sync"):
     _, _, origin, replies = forum
     replies[:] = pages
     chunks = iter([list(known.items())])
     return runtime.open_connector(
         {
             "source_id": "forum",
-            "provider": "discourse",
-            "permissions": "sync",
-            "settings": {"api_endpoint": origin},
+            "provider": "discourse-api" if login else "discourse",
+            "permissions": permissions,
+            "readers": ["grp:research"] if permissions == "fixed" else [],
+            "settings": {"api_endpoint": origin, **(LOGIN if login else {})},
             "scope": scope,
             "limits": asdict(testkit.DEFAULT_LIMITS),
         },
@@ -472,3 +513,93 @@ def test_uncertain_forum_never_deletes(forum):
                 assert all(row["op"] != "delete" for row in part.changes.to_pylist())
         with pytest.raises(ValueError, match=code):
             next(_source(forum, missing + failure, known, ALL).listing(None))
+
+
+def test_login_required(forum):
+    run, calls, _, _ = forum
+    [public] = run("content", topic()).documents[0]["body"]["changes"]
+    calls.clear()
+    tree = catalog(
+        category(1, "docs"),
+        category(2, "internal", parent_category_id=1, read_restricted=True),
+        category(3, "team", parent_category_id=2, read_restricted=True),
+        category(4, "help", parent_category_id=2),
+    )
+    posts = page(*(latest(i + 10, i) for i in range(4, 0, -1)))
+    for scope, pages, expected in (
+        ({"topic_ids": [7]}, [topic([11, 12]), batch(post(12))], [11, 12]),
+        (ALL, [tree, catalog(), posts, page()], [11]),
+        ({"categories": ["docs"]}, [tree, catalog(), posts, page()], [11]),
+        ({"categories": ["docs/internal"]}, [tree, catalog(), posts, page()], [14, 13, 12]),
+    ):
+        scan = _source(
+            forum, [SESSION, READ_ONLY, *pages], {}, scope, login=True, permissions="fixed"
+        )
+        rows = next(scan.content(None)).changes.to_pylist()
+        assert [row["root_id"] for row in rows] == [f"discourse:post:{i}" for i in expected]
+        if 11 in expected:
+            assert rows[0]["source_revision"] == public["source_revision"]
+        assert all(row["readers"] == ["grp:research"] for row in rows)
+        assert calls[:2] == [
+            ("/session/current.json", {}, True),
+            ("/session/scopes.json", {}, True),
+        ]
+        assert all(auth for _, _, auth in calls)
+        assert KEY not in str(calls) and LOGIN["api_username"] not in str(calls)
+        calls.clear()
+
+
+def test_failed_login_never_deletes(forum, monkeypatch, caplog):
+    _, calls, _, _ = forum
+    monkeypatch.setattr("fyrr_connectors._http.time.sleep", lambda _: None)
+    known = {"discourse:post:99": "old"}
+    redirected = []
+
+    class Target(JsonHandler):
+        def do_GET(self):
+            redirected.append(True)
+            self.send_json(200, topic())
+
+    with Serving(Target) as target:
+        for failure, code in (
+            ([403], "http_failure"),
+            ([topic()], "discourse_login_invalid"),
+            ([{"current_user": {"username": "other", "staff": False}}], "discourse_login_invalid"),
+            (
+                [{"current_user": {"username": "forum_reader", "staff": True}}],
+                "discourse_login_invalid",
+            ),
+            ([SESSION, {"scopes": []}], "discourse_login_invalid"),
+            ([SESSION, READ_ONLY, 401], "http_failure"),
+            ([SESSION, READ_ONLY, (target.endpoint,)], "http_failure"),
+            ([SESSION, READ_ONLY, topic([11, 12]), 403], "http_failure"),
+            ([SESSION, READ_ONLY, b"login required"], "response_invalid"),
+            ([SESSION, READ_ONLY, *([None] * 6)], "transport_failure"),
+            (
+                [SESSION, READ_ONLY, {"errors": [KEY, LOGIN["api_username"]]}],
+                "discourse_topic_invalid",
+            ),
+        ):
+            scan = _source(
+                forum,
+                [SESSION, READ_ONLY, topic(), *failure],
+                known,
+                {"topic_ids": [7]},
+                login=True,
+                permissions="fixed",
+            )
+            with pytest.raises(ValueError, match=f"^{code}$") as error:
+                for part in scan.content(None):
+                    assert all(row["op"] != "delete" for row in part.changes.to_pylist())
+            trace = "".join(traceback.format_exception(error.value))
+            for marker in (KEY, LOGIN["api_username"]):
+                assert marker not in trace + caplog.text + str(calls)
+            assert all(auth for _, _, auth in calls)
+        assert not redirected
+
+    calls.clear()
+    monkeypatch.setenv("TEST_FORUM_KEY", KEY + "\n")
+    scan = _source(forum, [], known, ALL, login=True, permissions="fixed")
+    with pytest.raises(ValueError, match=r"^discourse_login_invalid$") as error:
+        next(scan.content(None))
+    assert not calls and KEY not in "".join(traceback.format_exception(error.value))
