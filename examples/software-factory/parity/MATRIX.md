@@ -7,8 +7,8 @@ measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable | Exit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Offline | 576 | 0 | 2,515 | 357 | 2 |
-| With held-out files | 582 | 0 | 2,509 | 357 | 2 |
+| Offline | 584 | 0 | 2,507 | 357 | 2 |
+| With held-out files | 590 | 0 | 2,501 | 357 | 2 |
 
 ## Reproduce from the repository root
 
@@ -42,8 +42,9 @@ for coverage, and `readers` for timings and storage operations.
 
 ## Frozen inputs and integrations
 
-- [fyrr CI binaries](https://github.com/fyrr-ai/fyrr/actions/runs/52748432229)
-  for `61f106d93`, full and reader-only 0.2.1, extractor `ts-7`, Python 3.13.15, ripgrep 16.0.0.
+- [fyrr CI binaries](https://github.com/fyrr-ai/fyrr/actions/runs/52755446969)
+  from merge group `6873baf16`, reused at `2065196b5` on main.
+  Full and reader-only 0.2.1, extractor `ts-7`, Python 3.13.15, ripgrep 16.0.0.
   Each main deployment uses a full writer with background
   maintenance disabled, two synthetic readers and a trusted administrator.
   Both builds recorded zero reader HTTP 429s and zero reader object-store
@@ -105,6 +106,23 @@ three windows have no structural labels. Null means unmeasured.
   absent from the original namespace after removal. Native Python AST
   controls also check the notebook definition and use spans. Only the
   definition earns fyrr syntax credit.
+- For `repo.add`, give upstream, fork and a branch separate publication
+  directories. Cross-repository pins must fail. Removing the branch blocks
+  both its saved and current pins while upstream and fork stay readable.
+  For `overlay`, edit the local input after publication. Both readers must
+  still see the frozen file and search must miss the unpublished name.
+  For `index_status`, an unknown revision with an incomplete listing leaves
+  the last completed generation at stage `scan`. For `refresh`, lose the
+  reply after the first of two writes. Stage `write` must block search and
+  fetch for both generations. For `reindex`, reopen the journal and retry
+  the event. Reads must still fail just before the dependency write.
+  Check both files after repair. For `shipping`,
+  a separate local source with a minimum event on its grant must refuse
+  reads until it has the complete tree. This tests the adapter locally.
+  Remote replication, `repo.add_branch`, `repo.remote_branches`,
+  `repo.set_source`, `repo.set_documents`, `repo_group.*`, `coverage`,
+  `index_errors`, `recent_commits`, `changed_paths`, `coverage.watch`
+  and `coverage.unwatch` remain untested.
 - [Compiler fixtures](../code_scip/README.md) label every call site in nine
   files. Clang 21.1.8 and Go 1.27.3 excerpts cover function references.
   SCIP fixtures also cover module and parameter references. In JavaScript
@@ -166,6 +184,13 @@ three windows have no structural labels. Null means unmeasured.
   revocation, correction and withdrawal. A [private finding](../task_memory/README.md)
   remains readable by Ann alone even when Ben joins the assignment.
   On `main` after a simulated merge, neither Ann nor Ben can read it.
+- For `scoped-recall`, publish five readable [failure hints](../error_recall/README.md).
+  Vary one field at a time across four decoys by changing the repository,
+  path, symbol or tool (check ID). Only the match may reach
+  [ranking](../recall_quality/README.md) and [startup](../startup/startup.py).
+  Check its fix, exact excerpt, link and pinned reference. For `follow-up`,
+  repeating the failure produces no second lookup or hint. An explicit
+  startup fetch reopens the reference until Ann loses access.
 - Each active reader executable runs [`fyrr context`](../../../docs/cli.md#fyrr-context)
   against its own HTTP service. `ask` checks the exact excerpt and reference.
   For `verify_citations`, `context read` returns the original passage, then

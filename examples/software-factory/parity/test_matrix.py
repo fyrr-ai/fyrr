@@ -116,8 +116,14 @@ def test_reader(rows):
         "caller-lessons",
         "linked-memory",
         "repos",
+        "repo.add",
         "repo.remove",
         "repo.set_access",
+        "index_status",
+        "refresh",
+        "reindex",
+        "overlay",
+        "shipping",
         "scip_status",
         "callers",
         "callees",
@@ -135,6 +141,8 @@ def test_reader(rows):
         "enclosing",
         "file_selection",
         "access-only",
+        "scoped-recall",
+        "follow-up",
         "after-error",
         "no-help",
         "feedback",
@@ -320,6 +328,37 @@ def test_release_controls(rows, monkeypatch, tmp_path):
 
 def test_replay_faults(monkeypatch):
     commit = matrix.publication.Source._commit
+    status = matrix.publication.Source.status
+    fetch = matrix.publication.Source.fetch
+    search = matrix.publication.Source.search
+    lookup_hints = matrix.recall.Recall.lookup
+
+    def premature(repo):
+        version, stage = status(repo)
+        if repo.directory.name in ("stable", "replica") and version.event == 1:
+            return version, None
+        return version, stage
+
+    def mix_fork(repo, user, code, version, path):
+        if repo.directory.name == "fork" and path == "a.rs":
+            version = status(repo)[0]
+        return fetch(repo, user, code, version, path)
+
+    def leak_edit(repo, user, code, version, query):
+        if query == "draftonly":
+            query = "stable"
+        return search(repo, user, code, version, query)
+
+    def leak_hints(trigger, job, category, **kwargs):
+        hints = lookup_hints(trigger, job, category, **kwargs)
+        if kwargs.get("symbol") == "size":
+            # Return every approved document, including all four near misses, on both calls.
+            return [
+                hint
+                for root, batch in kwargs["approved"].items()
+                for hint in trigger._fetch(kwargs["api_key"], root, batch, job["revision"])
+            ]
+        return hints
 
     def leave_files(repo, writer, namespace, state, request=None):
         if request and state.event == 3 and "file:č/a.rs" in request.get("deletes", []):
@@ -555,6 +594,10 @@ def test_replay_faults(monkeypatch):
     monkeypatch.setattr(matrix.review.Journal, "view", merge_claims)
     monkeypatch.setattr(matrix.memory.Admin, "audit", leave_cache)
     monkeypatch.setattr(matrix.publication.Source, "_commit", leave_files)
+    monkeypatch.setattr(matrix.publication.Source, "status", premature)
+    monkeypatch.setattr(matrix.publication.Source, "fetch", mix_fork)
+    monkeypatch.setattr(matrix.publication.Source, "search", leak_edit)
+    monkeypatch.setattr(matrix.recall.Recall, "lookup", leak_hints)
     report = matrix.run(Path(os.environ["FYRR_BINARY"]))
     # Share the deployments, but require each fault to block release independently.
     clean = {key: {"status": "passed"} for key in report["rows"]}
@@ -597,6 +640,18 @@ def test_replay_faults(monkeypatch):
         ("linked-memory", "dependency"),
         ("linked-memory", "replacement"),
         ("repo.remove", "deleted"),
+        ("repo.add", "isolated"),
+        ("index_status", "scan"),
+        ("index_status", "pending"),
+        ("refresh", "stale"),
+        ("reindex", "blocked"),
+        ("overlay", "private"),
+        ("shipping", "refused"),
+        ("scoped-recall", "repo"),
+        ("scoped-recall", "path"),
+        ("scoped-recall", "symbol"),
+        ("scoped-recall", "check_id"),
+        ("follow-up", "once"),
         ("interrupted-check", "started"),
         ("private-learning", "merged"),
         ("contradiction", "separate"),
