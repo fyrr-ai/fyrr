@@ -96,6 +96,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [Claude Code and Codex](docs/connect.md#look-up-earlier-decisions) can look up earlier decisions with sources and dates. [Spec Kit](docs/software-factory.md#look-up-decisions-with-spec-kit) runs the same lookup before specifications and plans.
 - The [sizing guide](docs/sizing.md) covers source limits, revoked access, first import time, memory, disk and monthly costs for a company of 150 people.
 - Search [Granola](docs/connectors/granola.md) meeting summaries and transcripts with fixed readers and open the original note (needs v0.3.0).
+- [Private MediaWiki](docs/connectors/mediawiki.md#private-wikis-needs-v030) pages and namespaces can be indexed with a bot password for fixed readers (needs v0.3.0).
 - [Mattermost](docs/connectors/mattermost.md) indexes threads and conversations in selected public channels with fixed readers (needs v0.3.0).
 - [Paperless-ngx](docs/connectors/paperless-ngx.md) makes scanned documents searchable by their latest OCR text, correspondent, type, tags and date with fixed readers (needs v0.3.0).
 - [Gitea](docs/connectors/gitea.md) and [Forgejo](docs/connectors/forgejo.md) index issues, pull requests, comments, reviews and repository files with fixed readers (needs v0.3.0).

@@ -1,4 +1,4 @@
-"""Public MediaWiki reads over HTTP through the installed provider."""
+"""MediaWiki reads over HTTP through the installed provider."""
 
 from dataclasses import asdict
 from itertools import product
@@ -10,11 +10,16 @@ from fake_http import JsonHandler, Serving
 from snapshot_cases import SMALL_GROUP, oversized
 
 from fyrr_connectors import SDK_VERSION, ConfigError, runtime, testkit
-from fyrr_connectors.mediawiki.config import Scope, Settings
+from fyrr_connectors.mediawiki.config import BotSettings, Scope, Settings
 
 MAIN = {"contentmodel": "wikitext", "content": "Čas [[東京]]"}
 REVISION = {"timestamp": "2026-03-01T10:00:00Z", "slots": {"main": MAIN}}
 PAGE = {"pageid": 1, "ns": 0, "title": "Úvod", "revisions": [REVISION]}
+
+BOT = {"username": "Čtenář@fyrr", "password": {"env": "FYRR_MEDIAWIKI_PASSWORD"}}
+PASSWORD = "secret-marker+&=?"
+TOKEN = {"query": {"tokens": {"logintoken": "token+\\"}}}
+SUCCESS = {"login": {"result": "Success"}}
 
 
 def revised(**fields):
@@ -205,7 +210,157 @@ def test_all_quarantined(wiki, body):
         run("reconcile", pages, pages, ids=(1, 2))
 
 
+@pytest.fixture
+def private_wiki(monkeypatch):
+    monkeypatch.setenv("FYRR_MEDIAWIKI_PASSWORD", PASSWORD)
+    calls, replies = [], []
+
+    class Handler(JsonHandler):
+        def do_GET(self):
+            url = urlsplit(self.path)
+            query = parse_qs(url.query)
+            cookie = self.headers.get("Cookie")
+            calls.append((self.command, self.path, cookie))
+            if url.path != "/w/api.php" or not replies:
+                return self.send_json(400, {})
+            if query == {
+                "action": ["query"],
+                "meta": ["tokens"],
+                "type": ["login"],
+                "format": ["json"],
+            }:
+                if cookie or self.command != "GET":
+                    return self.send_json(400, {})
+                session = "pending"
+            elif query == {"action": ["login"], "format": ["json"]}:
+                form = {
+                    "lgname": [BOT["username"]],
+                    "lgpassword": [PASSWORD],
+                    "lgtoken": ["token+\\"],
+                }
+                if (
+                    self.command != "POST"
+                    or cookie != "session=pending"
+                    or self.headers.get_content_type() != "application/x-www-form-urlencoded"
+                    or parse_qs(self.read_body().decode()) != form
+                ):
+                    return self.send_json(400, {})
+                session = "authenticated"
+            elif cookie != "session=authenticated" or query.get("assert") != ["user"]:
+                return self.send_json(200, {"error": {"code": "readapidenied"}})
+            else:
+                session = "authenticated"
+            reply = replies.pop(0)
+            if reply == 307:
+                return self.send_json(
+                    307, {}, {"Location": f"http://localhost:{self.server.server_port}/other"}
+                )
+            if reply == 500:
+                return self.send_json(500, {"error": PASSWORD})
+            self.send_json(200, reply, {"Set-Cookie": f"session={session}; Path=/"})
+
+        do_POST = do_GET
+
+    with Serving(Handler) as server:
+        settings = {"api_endpoint": server.endpoint, "contact_email": "ops@example.org"}
+        yield settings, calls, replies
+
+
+def test_private_pages(private_wiki):
+    settings, calls, replies = private_wiki
+    for scope in ({"page_ids": [1]}, {"namespaces": [0]}):
+        replies[:] = [TOKEN, SUCCESS]
+        if "namespaces" in scope:
+            replies.append(allpages(PAGE))
+        replies.append(batch(PAGE))
+        result = testkit.run_sync(
+            "mediawiki-bot",
+            "content",
+            settings={**settings, **BOT},
+            scope=scope,
+            permissions="fixed",
+            readers=["grp:research"],
+        )
+        [article] = result.documents[0]["body"]["changes"]
+        assert article["root_id"] == "mediawiki:page:1"
+        assert article["readers"] == ["grp:research"]
+        assert article["sections"][0]["text"] == "Úvod\n\nČas [[東京]]"
+        assert not replies
+        replies.append(batch(PAGE))
+        with pytest.raises(ValueError, match="mediawiki_batch_invalid"):
+            testkit.run_sync("mediawiki", "content", settings=settings, scope=scope)
+        assert calls[-1][0] == "GET" and calls[-1][2] is None
+        assert parse_qs(urlsplit(calls[-1][1]).query)["assert"] == ["anon"]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        [{}],
+        [TOKEN, 500],
+        [TOKEN, 307],
+        [TOKEN, {"login": {}}],
+        *(
+            [TOKEN, {"login": {"result": result, "reason": PASSWORD}}]
+            for result in ("Failed", "WrongToken", "Aborted", "Throttled")
+        ),
+    ],
+)
+def test_failed_login_never_confirms_deletes(private_wiki, failure, caplog):
+    settings, calls, replies = private_wiki
+    # The first walk missed an indexed page. Confirmation needs its own login.
+    replies[:] = [TOKEN, SUCCESS, allpages(), *failure]
+    known = {"mediawiki:page:1": "published"}
+    chunks = iter([list(known.items())])
+    source = runtime.open_connector(
+        {
+            "source_id": "wiki",
+            "provider": "mediawiki-bot",
+            "permissions": "fixed",
+            "settings": {**settings, **BOT},
+            "readers": ["grp:research"],
+            "scope": {"namespaces": [0]},
+            "limits": asdict(testkit.DEFAULT_LIMITS),
+        },
+        revision_view=(lambda roots: known, lambda: next(chunks, [])),
+    )
+    emitted = []
+    with pytest.raises(ValueError, match=r"^mediawiki_login_failed$"):
+        emitted.extend(source.content(None))
+    assert not emitted and not replies
+    assert len(calls) == 3 + len(failure)
+    assert "secret-marker" not in repr(calls) + caplog.text
+
+
 def test_scope_and_contact():
+    settings = {"api_endpoint": "https://wiki.example.org", "contact_email": "ops@example.org"}
+    login = {**settings, **BOT}
+    assert not jsonschema.Draft202012Validator(Settings.json_schema()).is_valid(login)
+    bot = testkit.check_provider("mediawiki-bot")
+    assert bot["connection_types"] == ["fixed"]
+    schema = jsonschema.Draft202012Validator(bot["config_schema"]["settings"])
+    assert schema.is_valid(login)
+    for invalid in (
+        {**settings, "username": BOT["username"]},
+        {**settings, "password": BOT["password"]},
+        {**login, "password": PASSWORD},
+        {**login, "username": "Reader"},
+    ):
+        assert not schema.is_valid(invalid)
+        with pytest.raises(ConfigError):
+            BotSettings.parse(invalid)
+    with pytest.raises(ConfigError, match="permissions"):
+        runtime.open_connector(
+            {
+                "source_id": "wiki",
+                "provider": "mediawiki-bot",
+                "permissions": "sync",
+                "settings": login,
+                "scope": {"page_ids": [1]},
+                "limits": asdict(testkit.DEFAULT_LIMITS),
+            }
+        )
+
     with pytest.raises(ConfigError, match="api_endpoint"):
         Settings.parse(
             {"api_endpoint": "https://user:pass@example.org", "contact_email": "a@example.org"}

@@ -41,7 +41,7 @@ Discord reads guild text channel messages.
 Discourse reads public posts in selected topics.
 Web reads selected public HTML pages.
 RSS reads the current items of one RSS or Atom feed.
-MediaWiki reads selected public pages.
+MediaWiki reads pages anonymously or with a bot password.
 Zulip reads channel messages.
 IMAP reads messages from one mailbox.
 Intercom reads public Help Center articles.
@@ -310,6 +310,19 @@ def mediawiki() -> dict[str, Any]:
     return _cloud_info(
         "mediawiki", "MediaWiki", "Selected public MediaWiki pages", fixed_first=True
     ) | {"min_sdk_version": "0.1.4"}
+
+
+def mediawiki_bot() -> dict[str, Any]:
+    # Settings schemas cannot see the source's permissions mode.
+    from .mediawiki.config import BotSettings, Scope
+
+    return _cloud_info("mediawiki", "MediaWikiBot", "MediaWiki pages with a bot password") | {
+        "name": "mediawiki-bot",
+        "min_sdk_version": "0.1.5",
+        "connection_types": ["fixed"],
+        "sync_kinds": ["content", "reconcile"],
+        "config_schema": {"settings": BotSettings.json_schema(), "scope": Scope.json_schema()},
+    }
 
 
 def miro() -> dict[str, Any]:

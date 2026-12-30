@@ -1,5 +1,6 @@
 """One MediaWiki page with public read access controlled by LocalSettings.php."""
 
+import secrets
 import subprocess
 from contextlib import contextmanager
 from pathlib import Path
@@ -16,10 +17,15 @@ $wgGroupPermissions['*']['read'] = !file_exists('/tmp/private');
 PHP
 php maintenance/run.php edit --user Admin Fixture
 """
+BOT = r"""
+php maintenance/run.php createAndPromote Reader "$(php -r 'echo bin2hex(random_bytes(24));')"
+read -r password
+php maintenance/run.php createBotPassword --appid fyrr --grants basic Reader "$password" >/dev/null
+"""
 
 
 @contextmanager
-def fixture(work: Path, marker: str):
+def fixture(work: Path, marker: str, *, bot=False):
     def docker(*args, stdin=None):
         return subprocess.check_output(
             ["docker", *args], input=stdin, text=True, timeout=300
@@ -45,6 +51,15 @@ def fixture(work: Path, marker: str):
             url,
             stdin=marker,
         )
+
+        def revoke():
+            docker("exec", container, "touch", "/tmp/private")
+
+        def restore():
+            docker("exec", container, "rm", "-f", "/tmp/private")
+
+        if bot:
+            revoke()
         with requests.Session() as session:
             session.trust_env = False
             response = session.get(
@@ -59,20 +74,24 @@ def fixture(work: Path, marker: str):
                 timeout=15,
             )
             response.raise_for_status()
-            (page,) = response.json()["query"]["pages"]
-
-        def revoke():
-            docker("exec", container, "touch", "/tmp/private")
-
-        def restore():
-            docker("exec", container, "rm", "-f", "/tmp/private")
 
         settings = {
             "api_endpoint": url,
             "script_path": "",
             "contact_email": "fyrr@example.invalid",
         }
-        scope = {"page_ids": [page["pageid"]]}
-        yield settings, scope, {}, "usr:public:live", revoke, restore
+        if bot:
+            assert response.json()["error"]["code"] == "readapidenied"
+            password = secrets.token_hex(16)
+            docker(
+                "exec", "-i", "-u", "www-data", container, "sh", "-ec", BOT, stdin=password + "\n"
+            )
+            settings.update(username="Reader@fyrr", password={"env": "FYRR_MEDIAWIKI_PASSWORD"})
+            env = {"FYRR_MEDIAWIKI_PASSWORD": password}
+            yield settings, {"namespaces": [0]}, env, None, None, None
+        else:
+            (page,) = response.json()["query"]["pages"]
+            scope = {"page_ids": [page["pageid"]]}
+            yield settings, scope, {}, "usr:public:live", revoke, restore
     finally:
         docker("rm", "-fv", container)
