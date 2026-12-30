@@ -98,8 +98,9 @@ exclude = ["Social*"]
 
 Use `teams` with `fixed` only. Omit `team_id` and `channel_id`. To narrow the
 selection, use display names or case-sensitive patterns such as
-`teams = ["Engineering*", "Operations"]`. Each entry must match a team name.
-`exclude` always wins.
+`teams = ["Engineering*", "Operations"]`. Exact display names such as
+`[Legal] Cases` match literally, and the run fails if any entry in `teams`
+or `exclude` matches no team. `exclude` always wins.
 
 Every scan lists the teams again. Even an exact name requires Graph to report
 `visibility` as `public` (ignoring case). Teams with private, hidden, missing or
@@ -113,8 +114,9 @@ commits. A failed or incomplete team list cannot confirm a deletion.
 
 If one team or channel returns `403`, `404` or repeated `500` responses, its
 indexed threads stay searchable while the others keep syncing. The same
-applies if a channel that had posts returns an empty list. Check the unread
-counts in `writer sync` or `writer status`.
+applies if a channel that had posts returns an empty list, or if Graph lists
+no channels for a team or omits every channel's `membershipType`. Check the
+unread counts in `writer sync` or `writer status`.
 
 ### How often to check for changes
 

@@ -442,7 +442,7 @@ def test_public_teams(organization):
     assert changes(open_scan("teams", settings, scope, {})) == [legacy]
     assert calls == [TEAMS, next_page, channels, PATH]
     known = {legacy["root_id"]: legacy["source_revision"]}
-    teams["value"].append({"id": OTHER, "displayName": "Operations", "visibility": "public"})
+    teams["value"].append({"id": OTHER, "displayName": "[Legal] Cases", "visibility": "public"})
     answers[channels]["value"].append(listed_channel(SECOND, "standard"))
     answers[PATH.replace(CHANNEL, SECOND)] = {
         "value": [dict(message("8", channel=SECOND), replies=[])]
@@ -456,6 +456,9 @@ def test_public_teams(organization):
     }
     for pattern in ("Engineering*", "Engineering ČR"):
         assert changes(open_scan("teams", settings, {"teams": [pattern]}, known)) == new[:1]
+    excluded = dict(scope, exclude=["Social*", "[Legal] Cases"])
+    assert changes(open_scan("teams", settings, excluded, known)) == new[:1]
+    assert changes(open_scan("teams", settings, {"teams": ["[Legal] Cases"]}, {})) == new[1:]
     known.update((row["root_id"], row["source_revision"]) for row in new)
     # A team absent from just one complete list still owns both threads.
     answers[TEAMS] = [dict(first, value=[]), first]
@@ -479,9 +482,12 @@ def test_public_teams(organization):
         changes(open_scan("teams", settings, scope, known))
 
 
-@pytest.mark.parametrize(("team_error", "channel_error"), [(403, 500), (500, 403)])
+@pytest.mark.parametrize(
+    ("team_error", "channel_error"),
+    [(403, 500), (500, 403), (404, 500), ({"value": []}, 403), ({"value": [{"id": CHANNEL}]}, 403)],
+)
 def test_unread_teams_and_channels(organization, team_error, channel_error):
-    settings, answers, _ = organization
+    settings, answers, calls = organization
     scope = {"teams": ["*"]}
     answers[TEAMS]["value"].append({"id": OTHER, "displayName": "Sales", "visibility": "public"})
     answers[f"{TEAMS}/{OTHER}/channels"] = team_error
@@ -496,15 +502,21 @@ def test_unread_teams_and_channels(organization, team_error, channel_error):
         ("upsert", f"{ROOT}:7"),
         ("delete", f"{ROOT}:8"),
     ]
-    assert connector._unread_counts() == {"forbidden": 1, "transient_failure": 2}
+    reason = "not_found" if team_error == 404 else "forbidden"
+    assert connector._unread_counts() == {reason: 1, "transient_failure": 2}
+    calls.clear()
     [listing] = open_scan("teams", settings, scope, known).listing(None)
+    assert calls.count(TEAMS) == 2
     assert listing.complete and set(listing.root_ids) == held | {f"{ROOT}:7"}
     result = testkit.run_sync("teams", "reconcile", settings=settings, scope=scope)
     assert not result.documents[-1]["body"]["complete"]
+    error = "transient_failure" if channel_error == 500 else "http_failure"
+    with pytest.raises(ValueError, match=error):
+        changes(open_scan("teams", settings, {"team_id": TEAM, "channel_id": SECOND}, {}))
 
 
 def test_team_selection_and_limits(organization, monkeypatch):
-    settings, answers, _ = organization
+    settings, answers, calls = organization
     scope = {"teams": ["*"]}
     for invalid in (
         {},
@@ -518,8 +530,17 @@ def test_team_selection_and_limits(organization, monkeypatch):
             open_scan("teams", settings, invalid, {})
     with pytest.raises(ConfigError, match="fixed"):
         open_scan("teams", settings, scope, {}, readers=())
-    with pytest.raises(ValueError, match="teams_scope_mismatch"):
-        changes(open_scan("teams", settings, {"teams": ["Typo"]}, {}))
+    team = answers[TEAMS]["value"][0]
+    team["displayName"] = "Legal Cases 2027"
+    for selection in ({"teams": ["Typo"]}, dict(scope, exclude=["Legal Cases"])):
+        calls.clear()
+        with pytest.raises(ValueError, match="teams_scope_mismatch"):
+            changes(open_scan("teams", settings, selection, {}))
+        assert calls == [TEAMS]
+    answers[TEAMS]["value"].append(dict(team, id=TEAM.upper()))
+    with pytest.raises(ValueError, match="graph_response_invalid"):
+        changes(open_scan("teams", settings, scope, {}))
+    answers[TEAMS]["value"].pop()
     with monkeypatch.context() as patch:
         patch.setattr(_http, "MAX_PAGES", 2)
         with pytest.raises(ValueError, match="request_limit"):

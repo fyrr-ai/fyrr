@@ -369,7 +369,9 @@ class Teams(GraphSnapshot[Scope]):
                 expected = max(expected, count)
             return data
 
-        unmatched = set(scope.teams)
+        excluded = scope.exclude or ()
+        patterns = scope.teams + excluded
+        unmatched = set(patterns)
         selected = []
         seen = set()
         for item in pages(
@@ -385,14 +387,14 @@ class Teams(GraphSnapshot[Scope]):
             ):
                 raise ValueError("graph_response_invalid")
             seen.add(team.lower())
-            matches = {pattern for pattern in scope.teams if fnmatchcase(name, pattern)}
+            matches = {p for p in patterns if name == p or fnmatchcase(name, p)}
             unmatched -= matches
             visibility = item.get("visibility")
             if (
                 matches
+                and matches.isdisjoint(excluded)
                 and isinstance(visibility, str)
                 and visibility.lower() == "public"
-                and not any(fnmatchcase(name, pattern) for pattern in scope.exclude or ())
             ):
                 selected.append(team.lower())
         if len(seen) < expected:
@@ -453,6 +455,7 @@ class Teams(GraphSnapshot[Scope]):
             return
         seen = set()
         found = False
+        typed = False
         for item in pages(api, path, params={"$select": "id,membershipType"}):
             channel = item.get("id")
             kind = item.get("membershipType")
@@ -465,12 +468,13 @@ class Teams(GraphSnapshot[Scope]):
             ):
                 raise ValueError("teams_channel_invalid")
             seen.add(channel)
+            typed |= kind is not None
             if kind == "standard":
                 found = True
                 yield Scope.parse({"team_id": team, "channel_id": channel})
         if not found and not scope.teams:
             raise ValueError("teams_channel_invalid")
-        if not seen:
+        if not typed:
             self._unread_parts[team] = "transient_failure"
 
     def _threads(self, api, team: str) -> Iterator[_Thread]:
