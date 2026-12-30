@@ -125,9 +125,14 @@ requests. Missing IDs need a second lookup.
 If a page exceeds the [response limit](README.md#what-every-connector-does), the
 connector retries from the same position with half as many tickets or comments.
 It also splits large ticket lookups. Each attempt counts toward the 10,000 requests
-per run. If a single ticket still exceeds the limit in an export or lookup, the run
-fails with `response_limit` and keeps the last saved position. Reduce the size of
-the ticket in Zendesk and repeat the sync.
+per run. If a single comment exceeds the limit, the sync continues and the next
+commit removes that ticket from search.
+
+If a single ticket exceeds the limit in an export or lookup, the run fails with
+`response_limit` and keeps the last saved position. The error does not identify the
+ticket. Until it fits, the export or scheduled check cannot get past it. Readers
+may still find other deleted tickets and replies that have since become private.
+Find the oversized ticket in Zendesk, reduce its size and repeat the sync and commit.
 
 At 400 requests per minute, each group takes about 2.5 minutes. The scheduler waits
 another 15 minutes by default (`intervals.content`) after each run finishes. For
