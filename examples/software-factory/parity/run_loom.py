@@ -14,6 +14,7 @@ import run_matrix as matrix
 PIN = "8b39da867e4d47e8aa159c38d716a8bdaf17ac18"
 PRIVATE = "Needle ForbiddenContent"
 CONTROL = "ForbiddenRepo.txt"
+UNMAPPED_LINES = "some indexed chunks have no exact source line mapping; inspect the source file"
 
 
 def inputs():
@@ -76,6 +77,11 @@ def fresh(reply, sha):
 
 def lookup(pair, sha, path, text, literal):
     grep, read = pair
+    partial_reason = None
+    if grep[1].get("partial") is True:
+        partial_reason = (
+            "unmapped_lines" if grep[1].get("partial_reason") == UNMAPPED_LINES else "other"
+        )
     hits = grep[1].get("matches", [])
     results = read[1].get("results", [])
     lines = text.splitlines()
@@ -98,6 +104,7 @@ def lookup(pair, sha, path, text, literal):
     )
     return dict(
         grep_http=grep[0],
+        partial_reason=partial_reason,
         hits=len(hits),
         exact_line=matched,
         read_http=read[0],

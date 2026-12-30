@@ -8,7 +8,7 @@ import run_loom as loom
 
 
 @pytest.mark.skipif(not os.getenv("LOOM_CHECKOUT"), reason="requires the pinned Loom checkout")
-def test_loom_evidence():
+def test_loom_evidence(monkeypatch):
     inventory, trees = loom.inputs()
     data = loom.run(Path(os.environ["LOOM_CHECKOUT"]).resolve(), trees)
     report = loom.score(inventory, trees, data)
@@ -21,6 +21,14 @@ def test_loom_evidence():
     assert report["rows"]["Loom/a.unknown/discovery"] == "failed"
     assert report["rows"]["Loom/a.ipynb/text"] == "failed"
     assert report["rows"]["Loom/a.c/text"] == "passed"
+    misses = {"a.prisma", "a.fbs", "CMakeLists.txt", "a.cmake"}
+    for path, observation in report["observations"].items():
+        expected = "unmapped_lines" if path in misses or path == "A.java" else None
+        for reader in observation["readers"]:
+            assert reader["partial_reason"] == expected
+            if path in misses:
+                assert reader["hits"] == 0 and reader["exact_window"]
+    assert report["rows"]["Loom/A.java/text"] == "passed"
     original = report["controls"]["private"]
     diagnostic = report["controls"]["diagnostic"]
     assert original["positive"] == "failed" and original["permitted"]["hits"] == 0
@@ -28,8 +36,19 @@ def test_loom_evidence():
     assert original["status"] == "failed" and original["exact_denials"]
     assert diagnostic["status"] == "passed"
 
-    # Corrupt only the second reader's revision and add metadata to one denial.
     _, second = data["results"]["matrix"]["a.c"]
+    for _, body in second:
+        for key, value in (("stale", True), ("commit", "wrong")):
+            with monkeypatch.context() as patch:
+                patch.setitem(body["as_of"], key, value)
+                assert loom.score(inventory, trees, data)["rows"]["Loom/a.c/text"] == "failed"
+
+    with monkeypatch.context() as patch:
+        patch.setitem(data["results"]["matrix"]["A.java"][0][0][1], "partial_reason", "unexpected")
+        changed = loom.score(inventory, trees, data)
+        assert changed["observations"]["A.java"]["readers"][0]["partial_reason"] == "other"
+
+    # Corrupt only the second reader's revision and add metadata to one denial.
     _, blocked = data["results"]["diagnostic"][loom.CONTROL]
     second[1][1]["results"][0]["indexed_commit"] = "stale"
     blocked[0][1]["detail"]["path"] = loom.CONTROL

@@ -14,7 +14,8 @@ and both matrix Python environments.
 (cd connectors && uv sync --locked --all-extras)
 (cd clients/python && uv sync --locked)
 export LOOM_CHECKOUT="$(mktemp -d)/loom"
-git clone https://github.com/ClickHouse/loom.git "$LOOM_CHECKOUT"
+git init -q "$LOOM_CHECKOUT"
+git -C "$LOOM_CHECKOUT" fetch --depth 1 https://github.com/ClickHouse/loom.git 8b39da867e4d47e8aa159c38d716a8bdaf17ac18
 (
   cd "$LOOM_CHECKOUT" &&
   git checkout --detach 8b39da867e4d47e8aa159c38d716a8bdaf17ac18 &&
@@ -33,6 +34,8 @@ The last command returns **1** for any failed row or control, 2 for open
 evidence alone. Check for a complete JSON report before interpreting the exit.
 Inspect `rows` by matrix key and `observations` by path for listing count,
 HTTP codes, hit counts, read status and both readers' exact line/window checks.
+Each reader's `partial_reason` records Loom's search warning as `unmapped_lines`,
+`other` for any other partial search, or `null` when Loom did not flag one.
 
 Each offline run verifies Git blobs against `fixtures(False)`, starts an
 authenticated loopback server and calls Loom's CLI backfill in the process
@@ -61,9 +64,13 @@ Even on a miss, each calls `code.read` on all fixture lines with the Git
 commit pinned. Require one exact physical line and one complete identical
 window within 512 characters, both at the fresh revision.
 
-Of 138 paths, 59 met both checks, 73 had no hits and an unavailable read,
-and four had no hits despite complete reads (`a.prisma`, `a.fbs`, `CMakeLists.txt`,
-`a.cmake`). The notebook hit used a cell line and its read was unavailable.
+Of 138 paths, 59 met both checks and 73 had no hits and an unavailable read.
+Four had no hits despite complete reads (`a.prisma`, `a.fbs`, `CMakeLists.txt`,
+`a.cmake`). On all four, [Loom warned](https://github.com/ClickHouse/loom/blob/8b39da867e4d47e8aa159c38d716a8bdaf17ac18/server/code/app/grep.py#L2127-L2131)
+that some indexed chunks could not be mapped to exact source lines.
+`A.java` carried the same warning and passed because both the returned
+line and window were exact. The warning alone does not change the score.
+The notebook hit used a cell line and its read was unavailable.
 `a.unknown` had no hit and read returned 422. Both viewers agreed.
 Of 134 files shorter than 40 stripped characters, 56 passed. Three of
 the other four passed. The [40-character floor](https://github.com/ClickHouse/loom/blob/8b39da867e4d47e8aa159c38d716a8bdaf17ac18/server/code/domain/extract/chunker.py#L771)
