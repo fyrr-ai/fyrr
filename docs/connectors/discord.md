@@ -52,8 +52,12 @@ exclude = ["random", "social-*"]
 Each list takes up to 64 channel IDs, case-sensitive names or patterns.
 Use `*` for any number of characters and `?` for one. Exclusions win.
 The next run picks up a new matching channel. An empty selection or an
-entry matching no eligible channel fails the run. Use `channel_id` alone
-for the original single-channel behavior.
+entry matching no eligible channel fails the run. An indexed channel ID
+still matches if the channel disappears from the list. You can put that ID
+in `exclude` to remove its documents even if the bot has lost access.
+Remove the ID from both lists once the channel is gone from the index
+and the server's channel list.
+Use `channel_id` alone for the original single-channel behavior.
 
 - With `fixed`, names and patterns select channels where `@everyone` has
   **View Channel** after channel overrides. To add a private channel, name
@@ -96,15 +100,29 @@ Isolated messages can each use a document. The request limit can come first.
 A pass reads up to 100 messages per request and checks for an empty final
 page in each channel and thread. It also lists active threads once and archived threads
 per channel. With `fixed`, it rechecks the channel and public visibility
-before publishing. Allow for two passes when checking deletions or permissions.
-Split a large server across sources with separate IDs and non-overlapping
-channel selections.
+before publishing. Deletion checks, reconciliation, permissions and member
+syncs each take two passes.
 
-- With `include`, if the bot loses **Read Message History**, Discord can return
-  an empty page. A suddenly empty history or HTTP 403 or 404 keeps the
-  channel's indexed documents while other channels sync. Check `unread_parts`
-  and restore the bot's access. Fixed readers retain access to old text.
-  With `sync`, a refusal revokes access until the connector can verify it again.
+Allow about **2,400 short threads or forum posts per source**. Each nonempty
+thread with one page of messages costs four requests across two passes,
+including the empty final pages. For example, with one forum selected by ID,
+2,484 archived posts in 25 archive pages and no retries, reconciliation with
+`fixed` and a permissions sync for one user each take 9,998 requests.
+Each pass uses five requests for server, channel, bot and active thread
+data, 25 for the archive, 4,968 for messages and one for the channel recheck
+or user lookup. Post 2,485 exceeds the limit. Longer threads and more channels
+or users leave less room. Split a large server across sources with separate
+IDs and non-overlapping channel selections.
+
+- With `include`, Discord can return empty pages if the bot loses **Read Message
+  History**. If the parent channel and all its public threads return no messages,
+  fyrr keeps the channel's indexed documents. One empty thread does not block
+  updates to its siblings. HTTP 403 and 404 also preserve documents, with one
+  exception. If two channel lists omit the channel and both direct lookups
+  return HTTP 404 with **Unknown Channel** (10003), fyrr removes its documents.
+  Check `unread_parts` and restore the bot's access. Fixed readers retain access
+  to old text. With `sync`, a refusal revokes access until the connector can
+  verify it again.
 - With `channel_id`, if Discord returns an empty history, fyrr checks one
   previously indexed message before removing any (needs v0.3.0). Only Discord's
   **Unknown Message** response confirms the deletion. Otherwise the sync fails

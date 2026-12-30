@@ -20,7 +20,7 @@ def windows(messages: list[Message]) -> Iterator[list[Message]]:
     group: list[Message] = []
     size = 0
     for message in messages:
-        weight = len(message.text.encode()) + 2
+        weight = len(message.text.encode("utf-8", "replace")) + 2
         if group and (
             (message.sent - group[-1].sent).total_seconds() > WINDOW_GAP_SECONDS
             or size + weight > UNIT

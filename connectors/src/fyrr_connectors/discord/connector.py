@@ -219,7 +219,25 @@ def _readers(client, scope, guild, channel, roles, overrides, members) -> Iterat
             yield f"usr:discord:{host}:{scope.guild_id}:{uid}"
 
 
-def _select(patterns, channels, *, public_only):
+@_http.retry(_http.RetryPolicy(), lambda: ValueError("transport_failure"))
+def _probe_missing(client, key, *, _retry):
+    with client.response("GET", f"/api/v10/channels/{_snowflake(key)}", _retry) as response:
+        if response.status_code == 200:
+            raise ValueError("discord_page_invalid")  # Contradicts the catalog.
+        if response.status_code == 404:
+            # Only Unknown Channel proves deletion. Other refusals keep the roots.
+            invalid = ValueError("discord_page_invalid")
+            try:
+                data = _http.strict_json(_http.read_body(response, 64 << 10, invalid), invalid)
+            except ValueError:
+                data = None
+            code = data.get("code") if isinstance(data, dict) else None
+            if type(code) is int and code == 10003:
+                return
+        return _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE)
+
+
+def _select(patterns, channels, missing, *, public_only):
     selected = set()
     for pattern in patterns:
         matches = {
@@ -228,6 +246,10 @@ def _select(patterns, channels, *, public_only):
             if key == pattern
             or ((public or not public_only) and fnmatchcase(channel["name"], pattern))
         }
+        if pattern in missing:
+            matches.add(pattern)
+        elif pattern == "*":
+            matches.update(missing)
         if not matches:
             raise ValueError("discord_scope_mismatch")
         selected.update(matches)
@@ -256,8 +278,6 @@ def _catalog(client, scope, guild, roles):
         overrides = _overrides(channel, roles)
         public = bool(_permissions(guild, roles, overrides) & _VIEW)
         channels[key] = channel, overrides, public
-    if not channels:
-        raise invalid
     return channels
 
 
@@ -443,22 +463,23 @@ class Discord(SyncedSnapshot[Settings, Scope]):
         self._known = self.context.all_revisions(MAX_KNOWN, ValueError("revision_limit"))
         roots = self._roots({}) | self._roots({})
         roots.update(root for root in self._known if self._unread_reason(root))
-        yield from self.listing_batches(cursor, sorted(roots), lambda: True)
+        yield from self.listing_batches(
+            cursor,
+            sorted(roots),
+            complete=lambda: not self._unread_parts or self.context.next_revisions is not None,
+        )
 
     def _unread_reason(self, root: str) -> str | None:
         if root.startswith(f"discord:{self.context.scope.guild_id}:"):
             return self._unread_parts.get(root.split(":", 3)[2])
         return None
 
-    def _history(self, client, key, previous):
-        self._entries = 0
+    def _history(self, client, key):
         history = []
         for item in self._text(client, key):
             updated = _updated(item)
             sent = updated if item["edited_timestamp"] is None else _timestamp(item["timestamp"])
             history.append(Message(item["id"], item["content"], sent, updated))
-        if not self._entries and key in previous:
-            raise ValueError("discord_history_unverified")
         history.reverse()
         return history
 
@@ -469,13 +490,13 @@ class Discord(SyncedSnapshot[Settings, Scope]):
             threads[thread["id"]] = thread
             if len(threads) > _http.MAX_ENTRIES:
                 raise ValueError("document_limit")
-        if channel["type"] == 15 and not threads and key in previous:
-            raise ValueError("discord_history_unverified")
 
+        # Public threads share the parent's Read Message History permission.
+        self._entries = 0
         starters = {}
         if channel["type"] != 15:
             other = []
-            for message in self._history(client, key, previous):
+            for message in self._history(client, key):
                 # A public thread shares its ID with the message that started it.
                 if message.id in threads:
                     starters[message.id] = message
@@ -484,11 +505,13 @@ class Discord(SyncedSnapshot[Settings, Scope]):
             for group in windows(other):
                 yield document(channel, group)
         for tid, thread in threads.items():
-            group = self._history(client, tid, previous)
+            group = self._history(client, tid)
             if tid in starters:
                 group.insert(0, starters[tid])
             if group:
                 yield document(channel, group, thread)
+        if not self._entries and key in previous:
+            raise ValueError("discord_history_unverified")
 
     @contextmanager
     def _part(self, key):
@@ -506,33 +529,28 @@ class Discord(SyncedSnapshot[Settings, Scope]):
 
     def _selection(self, client, channels):
         scope = self.context.scope
-        previous = set()
-        prior_threads = set()
-        for root in self._known:
-            if root.startswith(f"discord:{scope.guild_id}:"):
-                parts = root.split(":")
-                previous.add(parts[2])
-                if len(parts) == 5 and parts[3] == "thread":
-                    prior_threads.add(parts[4])
-
-        # A channel can disappear from the bot's view altogether. A refusal
-        # preserves its documents. A successful lookup contradicts the catalog.
-        include = set(scope.include or ())
-        by_name = any(not re.fullmatch(SNOWFLAKE, pattern) for pattern in include)
-        for key in sorted(previous - channels.keys()):
-            if (by_name or key in include) and key not in (scope.exclude or ()):
-                with self._part(key):
-                    client.get(f"/api/v10/channels/{_snowflake(key)}", params={})
-                    raise ValueError("discord_page_invalid")
+        previous = {
+            root.split(":", 3)[2]
+            for root in self._known
+            if root.startswith(f"discord:{scope.guild_id}:")
+        }
+        missing = previous - channels.keys()
+        include = scope.include or ()
         wanted = _select(
-            include - self._unread_parts.keys(),
-            channels,
-            public_only=self.context.permissions == "fixed",
+            include, channels, missing, public_only=self.context.permissions == "fixed"
         )
-        excluded = _select(scope.exclude or (), channels, public_only=False)
-        if not wanted - excluded and not self._unread_parts:
+        excluded = _select(scope.exclude or (), channels, missing, public_only=False)
+        selected = wanted - excluded
+        if not selected:
             raise ValueError("discord_scope_mismatch")
-        return sorted(wanted - excluded), previous | prior_threads
+        # Indexed roots carry IDs but no names. A name pattern could have
+        # selected any missing channel unless explicitly excluded by ID.
+        by_name = any(not re.fullmatch(SNOWFLAKE, pattern) for pattern in include)
+        for key in sorted(missing - excluded):
+            if by_name or key in include:
+                with self._part(key):
+                    _probe_missing(client, key)
+        return sorted(selected - missing), previous
 
     def _selected(self, client):
         scope = self.context.scope

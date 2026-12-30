@@ -81,9 +81,11 @@ def discord(monkeypatch, calls):
             if key not in responses:
                 return self.send_json(404, {})
             result = responses[key]
+            if hasattr(result, "__next__"):
+                result = next(result)
             if isinstance(result, tuple):
                 return self.send_json(*result)
-            self.send_json(200, next(result) if hasattr(result, "__next__") else result)
+            self.send_json(200, result)
 
     with Serving(Handler) as server:
 
@@ -467,6 +469,8 @@ def test_discovery(guild, calls, monkeypatch):
     responses["/api/v10/channels/500"] = dict(original, permission_overwrites=[])
     rows = sync("content", **selection).documents[0]["body"]["changes"]
     assert [row["metadata"]["project"] for row in rows] == ["507"]
+    # Without a revision view the listing cannot restore unread roots.
+    assert not sync("reconcile", **selection).documents[-1]["body"]["complete"]
     responses["/api/v10/channels/500"] = original
     calls.clear()
     sync("content", **selection)
@@ -504,7 +508,7 @@ def test_threads_and_windows(guild, calls):
     large = "🦊" * 2048
     responses[messages("500")] = [
         dict(POST, channel_id="500"),
-        dict(POST, id="100", channel_id="500", content="second"),
+        dict(POST, id="100", channel_id="500", content="second\ud800"),
         dict(POST, id="90", channel_id="500", timestamp="2026-03-01T09:55:00Z", content="first"),
         dict(POST, id="80", channel_id="500", timestamp="2026-03-01T09:49:59Z", content="earlier"),
         dict(POST, id="70", channel_id="500", timestamp="2026-03-01T09:30:01Z", content=large),
@@ -516,7 +520,7 @@ def test_threads_and_windows(guild, calls):
         "discord:123:600:thread:610": "works?\n\nyes",
         "discord:123:500:thread:103": "Přehled 修正 🦊\n\nOK",
         "discord:123:500:thread:101": "archived",
-        "discord:123:500:window:90": "first\n\nsecond",
+        "discord:123:500:window:90": "first\n\nsecond?",
         "discord:123:500:window:80": "earlier",
         "discord:123:500:window:70": large,
         "discord:123:500:window:60": large,
@@ -530,6 +534,94 @@ def test_threads_and_windows(guild, calls):
     responses[ACTIVE]["threads"] = []
     (listing,) = sync("reconcile", known=known, include=["*"])
     assert set(listing.root_ids) == set(known)
+
+
+@pytest.mark.parametrize("case", ["deleted", "excluded", "last"])
+def test_missing_channel(guild, calls, case):
+    sync, responses, _ = guild
+    selection = dict(include=["501"] if case == "last" else ["*", "501"])
+    rows = sync("content", **selection).documents[0]["body"]["changes"]
+    known = {row["root_id"]: row["source_revision"] for row in rows}
+    responses[GUILD + "/channels"].pop(1)
+    if case == "last":
+        responses[GUILD + "/channels"].clear()
+    probe = "/api/v10/channels/501"
+    if case == "excluded":
+        selection = dict(include=["*"], exclude=["501"])
+        responses[probe] = 403, {}
+    else:
+        gone = 404, {"code": 10003}
+        for refusal in [
+            (403, {"code": 10003}),
+            (404, {}),
+            (404, {"code": "10003"}),
+            (404, b'{"code":10008,"code":10003}'),
+        ]:
+            responses[probe] = iter([gone, refusal])
+            assert not list(sync("content", known=known, **selection))
+        responses[probe] = gone
+    calls.clear()
+    (batch,) = sync("content", known=known, **selection)
+    (change,) = batch.changes.to_pylist()
+    assert (change["op"], change["root_id"]) == ("delete", "discord:123:501:window:103")
+    assert calls.count(GUILD + "/channels") == 2
+    assert calls.count(probe) == (0 if case == "excluded" else 2)
+    (listing,) = sync("reconcile", known=known, **selection)
+    assert listing.complete and set(listing.root_ids) == known.keys() - {change["root_id"]}
+
+
+@pytest.mark.parametrize(
+    ("kind", "thread_type", "starter"), [(0, 11, True), (5, 10, True), (0, 11, False)]
+)
+def test_thread_history(guild, kind, thread_type, starter):
+    sync, responses, add = guild
+    add("600", "news", kind)
+    responses[ACTIVE]["threads"] = [
+        dict(type=thread_type, guild_id="123", parent_id="600", id="610", name="post")
+    ]
+    responses[messages("600")] = [dict(POST, channel_id="600", id="610")] if starter else []
+    responses[messages("610")] = [] if starter else [dict(POST, channel_id="610", id="611")]
+    selection = dict(include=["600"], user_ids=["1"])
+    (row,) = sync("content", **selection).documents[0]["body"]["changes"]
+    root = "discord:123:600:thread:610"
+    assert row["root_id"] == root
+    known = {root: row["source_revision"]}
+    assert not list(sync("content", known=known, **selection))
+    (permissions,) = sync("permissions", known=known, **selection)
+    (members,) = sync("members", known=known, **selection)
+    assert [user.id.split(":")[-1] for user in members.users] == ["1"]
+    assert permissions.documents[0].readers == ("usr:" + members.users[0].id,)
+    responses[messages("600")].insert(0, dict(POST, channel_id="600", id="620"))
+    (batch,) = sync("content", known=known, **selection)
+    (change,) = batch.changes.to_pylist()
+    assert change["root_id"] == "discord:123:600:window:620"
+
+
+def test_forum_history(guild):
+    sync, responses, add = guild
+    add("600", "help", 15)
+    for tid in ("610", "620", "630"):
+        responses[ACTIVE]["threads"].append(
+            dict(type=11, guild_id="123", parent_id="600", id=tid, name="post")
+        )
+        responses[messages(tid)] = [dict(POST, channel_id=tid, id=tid)]
+    selection = dict(include=["600"])
+    rows = sync("content", **selection).documents[0]["body"]["changes"]
+    known = {row["root_id"]: row["source_revision"] for row in rows}
+    responses[messages("610")] = []
+    responses[messages("620")][0]["content"] = "redacted"
+    responses[messages("630")].insert(0, dict(REPLY, channel_id="630", id="631"))
+    changes = [r for b in sync("content", known=known, **selection) for r in b.changes.to_pylist()]
+    assert [(r["op"], r["root_id"].split(":")[-1]) for r in changes] == [
+        ("upsert", "620"),
+        ("upsert", "630"),
+        ("delete", "610"),
+    ]
+    assert changes[0]["sections"][0]["text"].endswith("\n\nredacted")
+    responses[messages("620")] = responses[messages("630")] = []
+    assert not list(sync("content", known=known, **selection))
+    (listing,) = sync("reconcile", known=known, **selection)
+    assert listing.complete and set(listing.root_ids) == set(known)
 
 
 @pytest.mark.parametrize("loss", ["empty", "permission", "missing", 403, 404])
@@ -587,8 +679,15 @@ def test_private_grants(guild):
         "502:window": ["2"],
     }
     assert grants() == expected
-    expected.update({"501:window": [], "501:thread": []})
+    expected["501:window"] = []
     responses[messages("501")] = []
     assert grants() == expected
+    expected["501:thread"] = []
+    thread = responses[messages("700")]
+    responses[messages("700")] = []
+    assert grants() == expected
+    (listing,) = sync("reconcile", known=known, **selection)
+    assert listing.complete and set(listing.root_ids) == set(known)
+    responses[messages("700")] = thread
     responses[messages("501")] = 403, {}
     assert grants() == expected
