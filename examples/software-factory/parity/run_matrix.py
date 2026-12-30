@@ -190,7 +190,37 @@ SIGNATURES = {
     "A.kts": "class Needle",
     "A.cs": "class Needle",
     "a.php": "function Needle()",
+    "a.c": "int Needle(void)",
+    "a.h": "int Needle(void)",
+    "include/a.h": "int Needle()",
+    "a.cc": "int Needle()",
+    "a.cpp": "int Needle()",
+    "a.cxx": "int Needle()",
+    "a.hpp": "int Needle()",
+    "a.hxx": "int Needle()",
+    "a.ipp": "int Needle()",
+    "a.inl": "int Needle()",
+    "A.scala": "class Needle",
+    "A.sc": "class Needle",
+    "a.swift": "func Needle()",
+    "a.rb": "class Needle",
+    "a.rake": "class Needle",
+    "a.gemspec": "class Needle",
+    "Gemfile": "class Needle",
+    "Rakefile": "class Needle",
+    "a.lua": "function Needle()",
+    "a.sh": "Needle()",
+    "a.bash": "Needle()",
+    "a.bats": "Needle()",
+    ".bashrc": "Needle()",
+    "sh-script": "Needle()",
 }
+
+
+def extract(path, data, info):
+    # The frozen C++ header contains no distinguishing C++ syntax.
+    override = "cpp" if path == "include/a.h" else ""
+    return code_extract.extract(path, data, override, info)
 
 
 def syntax(path, data, info):
@@ -395,14 +425,20 @@ def revisions(rows, files, docs, work, writer, ann, ben):
     # Keep the shebang first. A multibyte comment separates byte and character offsets.
     original = {}
     for p, sig in SIGNATURES.items():
-        comment = "# π" if sig.startswith("def") else "// π"
+        language = files[p]["language"]
+        if language in {"Python", "Shell", "Ruby"}:
+            comment = "# π"
+        elif language == "Lua":
+            comment = "-- π"
+        else:
+            comment = "// π"
         original[p] = docs[p]["text"].replace(sig, comment + "\r\n" + sig).encode()
     first = publish(upstream, 1, original)
     other = publish(fork, 1, {"a.rs": b"fn fork() {}"})
     for path, data in original.items():
         info: dict = {}
         fetched = read(upstream, ben, first, path)
-        code_extract.extract(path, b"".join(fetched or []), "", info)
+        extract(path, b"".join(fetched or []), info)
         row = rows[f"fyrr/{path}/syntax"]
         variant = syntax(path, data, info)
         if fetched != [data] or variant["status"] != "passed":
@@ -950,7 +986,7 @@ def run(binary, download=False):
         if text is None:
             continue
         info: dict = {}
-        sections = code_extract.extract(path, text.encode(), "", info)
+        sections = extract(path, text.encode(), info)
         status = info["extraction_status"]
         files[path].update(
             partial=int(status == "partial"),
@@ -961,6 +997,7 @@ def run(binary, download=False):
             fallback=int(status == "text_fallback"),
             reason=info.get("reason"),
             extraction=status,
+            grammar=info["language"],
         )
         if "".join(s.text for s in sections) != text:
             raise ValueError(f"{path}: extraction changed source")

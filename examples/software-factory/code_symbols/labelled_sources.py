@@ -20,9 +20,9 @@ MATRIX = [
     ("csharp", "A.cs", "//", "class A { ", "void Run() {}", " }", "Run", "void Run()"),
     ("swift", "a.swift", "//", "", "func swiftFn() {}", "", "swiftFn", "func swiftFn()"),
     ("php", "a.php", "//", "", "function phpFn() {}", "", "phpFn", "function phpFn()"),
-    ("ruby", "a.rb", "#", "", "def rubyFn; end", "", "rubyFn", "def rubyFn"),
+    ("ruby", "a.rb", "#", "class A; ", "def rubyFn; end", "; end", "rubyFn", "def rubyFn"),
     ("lua", "a.lua", "--", "", "function luaFn() end", "", "luaFn", "function luaFn()"),
-    ("shell", "script", "#", "", "deploy() { :; }", "", "deploy", "deploy()"),
+    ("shell", "script.sh", "#", "", "deploy() { :; }", "", "deploy", "deploy()"),
     ("zig", "extra.zig", "//", "", "fn extra() void {}", "", "extra", "fn extra() void"),
 ]
 

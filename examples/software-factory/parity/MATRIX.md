@@ -7,8 +7,8 @@ measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable | Exit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Offline | 469 | 0 | 2,622 | 357 | 2 |
-| With held-out files | 475 | 0 | 2,616 | 357 | 2 |
+| Offline | 493 | 0 | 2,598 | 357 | 2 |
+| With held-out files | 499 | 0 | 2,592 | 357 | 2 |
 
 ## Reproduce from the repository root
 
@@ -43,7 +43,7 @@ for coverage, and `readers` for timings and storage operations.
 ## Frozen inputs and integrations
 
 - [fyrr CI binaries](https://github.com/fyrr-ai/fyrr/actions/runs/52568707534),
-  full and reader-only 0.2.1, extractor `ts-3`, Python 3.13.15, ripgrep 16.0.0.
+  full and reader-only 0.2.1, extractor `ts-4`, Python 3.13.15, ripgrep 16.0.0.
   Each disposable local deployment uses a full writer with background
   maintenance disabled, two synthetic readers and a trusted administrator.
   Both runs had zero HTTP 429s and zero reader object-store writes. The
@@ -74,17 +74,20 @@ fixed-string line lookup runs first. Both identities must find the literal
 and fetch its revision-checked excerpt (two hits, 512 characters, lexical
 only). A private duplicate tests search and fetch denial including metadata.
 
-Of 138 offline texts, 17 parse and 121 fall back to text. Adding the
-three windows gives 18 parses and two partial files (Click and TypeScript).
+Of 138 offline texts, 42 parse and 96 fall back to text. Adding the
+three windows gives 43 parses and two partial files (Click and TypeScript).
 Unsupported grammar fallback has a reason and earns no syntax or resolution
-credit. Neither the Python host in `query.py` nor the three windows have
-structural labels. Null means unmeasured.
+credit. The hosts in `query.py` and `query.sh` parse, but neither the embedded
+SQL nor the three windows have structural labels. Null means unmeasured.
 
-- Sixteen paths round-trip through [code publication](../code_publication/README.md)
+- Forty paths round-trip through [code publication](../code_publication/README.md)
   with a multibyte comment before the declaration. Both versions must match
   the qualified name, signature, kind, UTF-8 bytes and lines. Syntax alone
   is scored beyond discovery and text for `a.js`, `a.mjs`, `a.cjs`, `a.jsx`,
-  `a.go`, `A.java`, `A.cs`, `A.kt`, `A.kts` and `a.php`.
+  `a.go`, `A.java`, `A.cs`, `A.kt`, `A.kts`, `a.php` and all 24 C, C++, Scala,
+  Swift, Ruby, Lua and shell paths. The frozen `include/a.h` contains only
+  `int Needle() { return 1; }`. Both passes use a `cpp` language override
+  for that path. The plain `a.h` uses automatic detection.
 - Rename and edit `a.rs`, `a.py`, `a.pyi`, `py-script`, `a.ts` and `a.tsx`
   to check freshness. Two repositories share a path. A grant changes
   without a content change. The adapter must refuse removed and obsolete

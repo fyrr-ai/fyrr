@@ -9,24 +9,33 @@ from fyrr_connectors.github import render
 def test_missing_grammar_is_isolated(github, index, monkeypatch):
     index.scope["repositories"][0].update(code=True, code_paths=["*"])
     github.branch(
-        1, {"a.rs": "fn f() {}", "a.py": "def f(): pass", "a.php": "<?php function f() {}"}
+        1,
+        {
+            "a.rs": "fn f() {}",
+            "a.py": "def f(): pass",
+            "a.php": "<?php function f() {}",
+            "a.c": "void f(void) {}",
+            "a.cpp": "void f() {}",
+        },
     )
 
     def sync():
         docs = [d["metadata"]["connector_map"] for d in index.sync().values()]
         return {d["language"]: d for d in docs}
 
-    with monkeypatch.context() as missing:
-        missing.setitem(sys.modules, "tree_sitter_php", None)
-        render.code_extract._grammars.cache_clear()
-        try:
-            docs = sync()
-        finally:
+    for lang in ("php", "cpp"):
+        with monkeypatch.context() as missing:
+            missing.setitem(sys.modules, f"tree_sitter_{lang}", None)
             render.code_extract._grammars.cache_clear()
-    assert docs["rust"]["extraction_status"] == docs["python"]["extraction_status"] == "parsed"
-    assert docs["php"]["extraction_status"] == "text_fallback"
-    assert docs["php"]["reason"] == "missing_extra"
-    assert sync()["php"]["extraction_status"] == "parsed"
+            try:
+                docs = sync()
+            finally:
+                render.code_extract._grammars.cache_clear()
+        for other in {"rust", "python", "c", "cpp", "php"} - {lang}:
+            assert docs[other]["extraction_status"] == "parsed"
+        assert docs[lang]["extraction_status"] == "text_fallback"
+        assert docs[lang]["reason"] == "missing_extra"
+        assert sync()[lang]["extraction_status"] == "parsed"
 
 
 def test_selected_code(github, index, monkeypatch):
@@ -57,7 +66,17 @@ def test_selected_code(github, index, monkeypatch):
         "src/run": ("python", "#!/usr/bin/env python3\ndef brew(): pass", "brew"),
         "Dockerfile": ("dockerfile", "FROM scratch\n# čaj", None),
         "src/x.dialect": ("unknown", "žluťoučký 🫖", None),
-        "src/x.h": ("cpp", "namespace čaj {}", None),
+        "src/x.h": ("cpp", "class Čaj { void brew() {} };", "Čaj.brew"),
+        "src/cup.h": ("c", "// 茶\r\nchar *brew(void) { return 0; }", "brew"),
+        "src/cup.c": ("c", "int (*brew(void))(int) { return 0; }", "brew"),
+        "src/cup.cc": ("cpp", "struct Čaj { int &brew() { return x; } };", "Čaj.brew"),
+        "src/cup.sc": ("scala", "object Čaj { def brew() = 1 }", "Čaj.brew"),
+        "src/cup.swift": ("swift", "struct Čaj { func brew() {} }", "Čaj.brew"),
+        "src/Gemfile": ("ruby", "class Tea\r\n def self.brew; end\r\nend", "Tea.brew"),
+        "src/cup.lua": ("lua", "function Čaj : brew() end", "Čaj.brew"),
+        "src/.bashrc": ("shell", "# 茶\r\nfunction brew { :; }", "brew"),
+        "src/build": ("shell", "#!/usr/bin/env bash\nbrew() { :; }", "brew"),
+        "src/check": ("shell", "#!/bin/sh\nbrew() { :; }", "brew"),
         "src/broken.py": ("python", "def unfinished(:\n", None),
         "src/long.rs": ("rust", "// " + "茶" * 2500 + "\nfn brew() {}", "brew"),
     }
@@ -211,6 +230,14 @@ def test_abstract_class_and_named_scopes(github, index):
                 "export abstract class Teapot { abstract lid(): void; pour() { return 1 } }"
                 "\nmodule Tea { class Leaf {} }"
             ),
+            "src/cup.c": "/* void ghost() {} */ struct TeaC { int x; };",
+            "src/cup.cpp": "namespace Hot { class Pot { void pour() {} }; } // class ghost {}",
+            "src/tea.cc": "void Hot :: steep() {}",
+            "src/cup.scala": "trait Pour { def serve(): Unit } // def ghost() = 1",
+            "src/cup.swift": "protocol Brew { func steep() } // func ghost() {}",
+            "src/cup.rb": 'module DrinksRb::Cup\n def čaj; "def ghost; end"; end\nend',
+            "src/cup.lua": 'function tea . pot . pour() return "function ghost() end" end',
+            "src/cup.sh": 'steep() { echo "ghost() { :; }"; }',
             "src/cup.rs": "union Cup { volume: u32, weight: f32 }",
             "src/cup.php": "<?php namespace A; class Cup {} namespace B; trait Pot {}",
             "src/cup.cs": "namespace Drinks; interface Kettle { void Pour(); }",
@@ -225,6 +252,19 @@ def test_abstract_class_and_named_scopes(github, index):
             if symbol := record.get("code_symbol"):
                 symbols[symbol["qualified_name"]] = (symbol["kind"], symbol["enclosing_symbol"])
     assert symbols == {
+        "TeaC": ("struct", None),
+        "Hot": ("module", None),
+        "Hot.steep": ("function", "Hot"),
+        "Hot.Pot": ("class", "Hot"),
+        "Hot.Pot.pour": ("method", "Hot.Pot"),
+        "Pour": ("trait", None),
+        "Pour.serve": ("method", "Pour"),
+        "Brew": ("protocol", None),
+        "Brew.steep": ("method", "Brew"),
+        "DrinksRb.Cup": ("module", "DrinksRb"),
+        "DrinksRb.Cup.čaj": ("method", "DrinksRb.Cup"),
+        "tea.pot.pour": ("function", "tea.pot"),
+        "steep": ("function", None),
         "Teapot": ("class", None),
         "Teapot.lid": ("method", "Teapot"),
         "Teapot.pour": ("method", "Teapot"),

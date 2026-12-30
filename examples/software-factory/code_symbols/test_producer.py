@@ -141,6 +141,83 @@ CASES = [
         "public function phpprobe()",
         "function unfinished(",
     ),
+    (
+        "c",
+        "nested.c",
+        "cprobe",
+        '// void ghost() {}\nconst char *msg = "void ghost() {}";',
+        "void Žluť(void)",
+        "function",
+        "struct cprobe { int x; }",
+        "struct cprobe",
+        "void unfinished(",
+    ),
+    (
+        "cpp",
+        "nested.cpp",
+        "cppprobe",
+        '// class ghost {};\nconst char *msg = "void ghost() {}";',
+        "class Žluť",
+        "class",
+        "void cppprobe(int x) {}",
+        "void cppprobe(int x)",
+        "class Unfinished {",
+    ),
+    (
+        "scala",
+        "nested.scala",
+        "scalaprobe",
+        '// def ghost() = 0\nval msg = "def ghost() = 1"',
+        "object Žluť",
+        "object",
+        'def scalaprobe(): String = /* def ghost() = 0 */ "茶"',
+        "def scalaprobe(): String",
+        "def unfinished(",
+    ),
+    (
+        "swift",
+        "nested.swift",
+        "swiftprobe",
+        '// func ghost() {}\nlet msg = "func ghost() {}"',
+        "struct Žluť",
+        "struct",
+        'func swiftprobe() -> String { return "茶" }',
+        "func swiftprobe() -> String",
+        "func unfinished(",
+    ),
+    (
+        "ruby",
+        "nested.rb",
+        "rubyprobe",
+        '# def ghost; end\nmsg = "def ghost; end"',
+        "class Tea",
+        "class",
+        'def rubyprobe(čaj)\n        "茶"\n    end',
+        "def rubyprobe(čaj)",
+        "def unfinished(",
+    ),
+    (
+        "lua",
+        "nested.lua",
+        "luaprobe",
+        '-- function ghost() end\nlocal msg = "function ghost() end"',
+        "local function Žluť()",
+        "function",
+        'local function luaprobe() return "茶" end',
+        "local function luaprobe()",
+        "function unfinished(",
+    ),
+    (
+        "shell",
+        "nested.bash",
+        "shprobe",
+        '# ghost() { :; }\nmsg="ghost() { :; }"',
+        "Žluť()",
+        "function",
+        'shprobe() { echo "茶"; }',
+        "shprobe()",
+        "unfinished() {",
+    ),
 ]
 
 
@@ -157,37 +234,50 @@ def fixtures():
             file = replace(file, facts=[])
         if file.path == "App.vue":
             lang = "vue"
-        if lang in {"scala", "swift", "lua", "zig", "shell"}:
+        if lang == "zig":
             lang = "unknown"
         if lang not in supported:
             file = replace(file, facts=[], coverage="text_fallback")
         files[file.path] = lang, file
     for lang, path, term, decoys, outer, kind, member, sig, broken in CASES:
-        python = lang == "python"
+        name = "Tea" if lang == "ruby" else "Žluť"
+        opening, closing = {
+            "python": ("", ""),
+            "ruby": ("", "\r\nend"),
+            "lua": ("", "\r\nend"),
+            "c": (" {", " local;\r\n}"),
+        }.get(lang, (" {", "\r\n}"))
+        trailing = {"go": b"\r\n", "cpp": b";"}.get(lang, b"")
+        member_kind = {"c": "struct", "python": "function", "lua": "function", "shell": "function"}
         prefix = (decoys + "\n").replace("\n", "\r\n").encode()
-        opening = (outer + ("" if python else " {") + "\r\n    ").encode()
+        opening = (outer + opening + "\r\n    ").encode()
         start = len(prefix) + len(opening)
         body = member.replace("\n", "\r\n").encode()
-        data = prefix + opening + body + (b"" if python else b"\r\n}")
+        data = prefix + opening + body + closing.encode()
         files[path] = (
             lang,
             File(
                 path,
-                data + (b"\r\n" if lang == "go" else b""),
+                data + trailing,
                 [
-                    symbol(lang, "Žluť", outer, (len(prefix), len(data)), kind=kind),
+                    symbol(lang, name, outer, (len(prefix), len(data)), kind=kind),
                     symbol(
                         lang,
-                        "Žluť." + term,
+                        name + "." + term,
                         sig,
                         (start, start + len(body)),
-                        kind="function" if python else "method",
+                        kind=member_kind.get(lang, "method"),
                     ),
                 ],
             ),
         )
+        duplicate = "copy/" + path
+        files[duplicate] = lang, replace(files[path][1], path=duplicate)
         bad = "broken" + Path(path).suffix
-        files[bad] = lang, File(bad, data + b"\r\n" + broken.encode(), [], coverage="partial")
+        files[bad] = (
+            lang,
+            File(bad, data + trailing + b"\r\n" + broken.encode(), [], coverage="partial"),
+        )
     files["rules.custom"] = (
         "rules",
         File("rules.custom", b"const customprobe: i32 = 3;", [], coverage="text_fallback"),
@@ -360,7 +450,9 @@ def check_cli(context, docs, files, binaries):
             assert data == files[path][1].data, path
 
     refs = {}
-    queries = {term: [path, "broken" + Path(path).suffix] for _, path, term, *_ in CASES}
+    queries = {
+        term: [path, "copy/" + path, "broken" + Path(path).suffix] for _, path, term, *_ in CASES
+    }
     queries.update({name: ["one.py", "copy.py", "comments.py"] for name in NAMES})
     assert not context(binaries[0], question="absent")
     assert not context(binaries[0], question=LONG)
