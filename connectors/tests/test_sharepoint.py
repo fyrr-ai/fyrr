@@ -298,6 +298,24 @@ def test_site_library_and_pages(graph, monkeypatch):
     responses.update(library_files())
     file = responses[ITEM]
     [page, item] = graph.run("content", LIBRARY).documents[0]["body"]["changes"]
+    assert [path for path, _ in graph.calls] == [
+        SITE_PATH,
+        LIST,
+        LIST,
+        DETAIL,
+        DRIVES,
+        CHILDREN,
+        ITEM + "/content",
+        ITEM,
+    ]
+    assert (
+        page["source_revision"]
+        == "503fa7fa978bacafb9d70c2239a013bd39d4d600e1257736d1530fbdbc5ff848"
+    )
+    assert item["source_revision"] == (
+        "5b14bc3e81590c8a71302581e504ece45633ca10ab781e6551c41caae893dd80:"
+        "396d17cc00293694ec8df18f715d9028bf7b812858d53ab1d899fd1902baaa56"
+    )
     assert graph.calls[4] == (DRIVES, {"$select": ["id,driveType"]})
     assert item["root_id"] == f"sharepoint:{SITE}:file:b!docs:01ABC"
     assert item["readers"] == ["grp:testkit"]
@@ -589,3 +607,267 @@ def test_only_matching_delegated_versions(graph):
     grants = {row.root_id: row.readers for row in next(api.permissions(None)).documents}
     everyone = tuple(f"usr:graph:{host}:{uid}" for uid in USERS.values())
     assert grants == {page["root_id"]: everyone, file["root_id"]: ()}
+
+
+SITES = "/v1.0/sites/getAllSites"
+MORE = "/v1.0/sites/oneDrive.getAllSites"
+GROUPS = "/v1.0/groups"
+GROUP_SITE = f"{GROUPS}/{ID}/sites/root"
+DELTA = "/v1.0/drives/b!docs/root/delta"
+
+
+def multi(graph, **scope):
+    settings = graph.source["settings"]
+    endpoint = settings["api_endpoint"]
+    files = graph.responses
+    files.update(library_files())
+    files[DRIVES] = {"value": [DRIVE]}
+    files[SITES] = {"value": [], "@odata.nextLink": endpoint + MORE + "?$skiptoken=a%2Bb"}
+    files[MORE] = {"value": [dict(files[SITE_PATH], isPersonalSite=False)]}
+    files[GROUPS] = {"value": [{"id": ID, "visibility": "Public"}]}
+    files[GROUP_SITE] = {"id": SITE}
+    files[DELTA] = {
+        "value": [DRIVE_ROOT, files[ITEM]],
+        "@odata.deltaLink": endpoint + DELTA + "?token=end",
+    }
+    known = {}
+
+    def source():
+        return scan("sharepoint", settings, {"sites": ["*"], **scope}, known)
+
+    def sync():
+        graph.calls.clear()
+        rows = [row for batch in source().content(None) for row in batch.changes.to_pylist()]
+        for row in rows:
+            if row["op"] == "delete":
+                del known[row["root_id"]]
+            else:
+                known[row["root_id"]] = row["source_revision"]
+        return rows
+
+    return source, sync, known
+
+
+def test_site_selection(graph):
+    schema = Draft202012Validator(Scope.json_schema())
+    for bad in (
+        {},
+        {"sites": []},
+        {"sites": ["docs"]},
+        {"sites": ["*"], "library": LIBRARY},
+        *(
+            {"site_id": SITE, key: value}
+            for key, value in (("sites", ["*"]), ("include_documents", False), ("exclude", []))
+        ),
+    ):
+        assert not schema.is_valid(bad)
+        with pytest.raises(ConfigError):
+            Scope.parse(bad)
+    scope = {
+        "sites": ["/sites/*", "/sites/intranet", "/personal/user", "/sites/personal"],
+        "exclude": ["/sites/social-*"],
+        "include_documents": False,
+    }
+    assert schema.is_valid(scope)
+    with pytest.raises(ConfigError, match="fixed"):
+        runtime.open_connector(dict(graph.source, scope=scope))
+    source, _, _ = multi(graph, **scope)
+    files = graph.responses
+    drives = {}
+    for i, name in enumerate(
+        ("private", "unknown", "groupless", "social-a", "intranet", "personal", "missing", "user"),
+        1,
+    ):
+        site = SITE[:-1] + format(i + 2, "x")
+        url = (
+            URL.removesuffix("/sites/docs") + ("/personal/" if name == "user" else "/sites/") + name
+        )
+        info = {"id": site, "webUrl": url, "isPersonalSite": name == "personal"}
+        if name == "missing":
+            del info["isPersonalSite"]
+        files[SITES]["value"].append(info)
+        if name in ("private", "unknown", "social-a"):
+            group = ID[:-1] + str(i)
+            row = {"id": group}
+            if name != "unknown":
+                row["visibility"] = "Private" if name == "private" else "Public"
+            files[GROUPS]["value"].append(row)
+            files[f"{GROUPS}/{group}/sites/root"] = {"id": site}
+        drives[name] = DRIVES.replace(SITE, site)
+        if name in ("intranet", "private", "unknown", "groupless"):
+            files[LIST.replace(SITE, site)] = files[drives[name]] = {"value": []}
+        if name == "intranet":
+            intranet = LIST.replace(SITE, site)
+    skipped = {}
+    config = dict(graph.source, scope=scope, permissions="fixed", readers=["grp:testkit"])
+    list(runtime.run(config, "content", None, skipped=skipped))
+    assert skipped == {"unread_parts": {"unreadable": 3}}
+    assert (MORE, {"$skiptoken": ["a+b"]}) in graph.calls
+    assert [
+        path
+        for path, _ in graph.calls
+        if path.startswith("/v1.0/sites/") and path not in (SITES, MORE)
+    ] == [
+        intranet,
+        drives["intranet"],
+        LIST,
+        LIST,
+        DETAIL,
+        DRIVES,
+    ]
+    assert len([p for p, _ in graph.calls if p.endswith("/sites/root")]) == 2
+
+    graph.calls.clear()
+    config["scope"] = {
+        "sites": ["*", "/sites/private", "/sites/unknown", "/sites/groupless"],
+        "exclude": ["/sites/social-*"],
+    }
+    skipped.clear()
+    list(runtime.run(config, "content", None, skipped=skipped))
+    assert skipped == {"unread_parts": {"unreadable": 1}}
+    assert {path for path, _ in graph.calls if path.endswith("/drives")} == {
+        DRIVES,
+        drives["private"],
+        drives["unknown"],
+        drives["groupless"],
+    }
+    graph.calls.clear()
+    config["scope"] = {"sites": ["/sites/doc-*", "/sites/intranet"]}
+    with pytest.raises(ValueError, match="sharepoint_site_invalid"):
+        list(runtime.open_connector(config).content(None))
+    assert [p for p, _ in graph.calls] == [SITES, MORE]
+    endpoint = graph.source["settings"]["api_endpoint"]
+    for link in (
+        "https://other.invalid" + MORE,
+        endpoint.replace("http:", "https:") + MORE,
+        endpoint + GROUPS,
+    ):
+        files[SITES]["@odata.nextLink"] = link + "?page=2"
+        graph.calls.clear()
+        with pytest.raises(ValueError, match="graph_next_link_invalid"):
+            list(source().content(None))
+        assert [p for p, _ in graph.calls] == [SITES]
+
+
+def test_named_site_and_documents(graph):
+    _, sync, _ = multi(graph, sites=["/sites/docs", "/personal/user"], include_documents=True)
+    files = graph.responses
+    files["/v1.0/sites/root"] = {"webUrl": "https://contoso.sharepoint.com"}
+    files["/v1.0/sites/contoso.sharepoint.com:/sites/docs"] = files[MORE]["value"][0]
+    content = word("Čtení 東京")
+    files[ITEM].update(name="Guide.DOCX", size=len(content))
+    files[ITEM + "/content"] = content
+    [_, doc] = sync()
+    assert doc["sections"][0]["text"] == "Guide.DOCX\n\nČtení 東京"
+    assert not any(p in (SITES, GROUPS) or "/personal/" in p for p, _ in graph.calls)
+    _, sync, _ = multi(graph, sites=["/sites/docs"], include_documents=False)
+    files[ITEM].update(name="Guide.DOCX", size=len(content))
+    [page] = sync()
+    assert ":page:" in page["root_id"] and (ITEM + "/content", {}) not in graph.calls
+
+
+def test_discover_and_confirm_private_site(graph, monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    source, sync, known = multi(graph)
+    files = graph.responses
+    page, file = sync()
+    assert page["root_id"] == f"sharepoint:{SITE}:page:{ID}"
+    assert file["root_id"] == f"sharepoint:{SITE}:file:b!docs:01ABC"
+    other = SITE[:-1] + "9"
+    group = USERS["alice"]
+    files[GROUPS]["value"].append({"id": group, "visibility": "public"})
+    files[f"{GROUPS}/{group}/sites/root"] = {"id": other}
+    files[MORE]["value"].append({"id": other, "webUrl": URL + "2", "isPersonalSite": False})
+    other_list = LIST.replace(SITE, other)
+    files[other_list] = {"value": [PAGE]}
+    files[DETAIL.replace(SITE, other)] = dict(
+        files[DETAIL], webUrl=URL + "2/page", parentReference={"siteId": other}
+    )
+    files[DRIVES.replace(SITE, other)] = {"value": []}
+    files[DRIVES]["value"].append(dict(DRIVE, id="second"))
+    second = DELTA.replace("b!docs", "second")
+    other_item = ITEM.replace("b!docs", "second")
+    files[other_item] = dict(files[ITEM], parentReference={"driveId": "second", "id": "folder"})
+    files[other_item + "/content"] = files[ITEM + "/content"]
+    files[second] = {
+        "value": [files[other_item]],
+        "@odata.deltaLink": graph.source["settings"]["api_endpoint"] + second + "?token=end",
+    }
+    assert {r["root_id"] for r in sync()} == {
+        f"sharepoint:{SITE}:file:second:01ABC",
+        f"sharepoint:{other}:page:{ID}",
+    }
+    assert len(known) == 4
+
+    for status in (403, 503):
+        graph.views["synthetic"] = {other_list: status, DELTA: status}
+        files[other_item]["eTag"] = str(status)
+        [changed] = sync()
+        assert ":second:" in changed["root_id"]
+        check = source()
+        [listing] = check.listing(None)
+        assert set(listing.root_ids) == known.keys()
+        assert check._unread_counts() == {
+            ("forbidden" if status == 403 else "transient_failure"): 2
+        }
+    config = dict(
+        graph.source, scope={"sites": ["*"]}, permissions="fixed", readers=["grp:testkit"]
+    )
+    assert not next(runtime.open_connector(config).listing(None)).complete
+    graph.views["synthetic"] = {GROUP_SITE: 403}
+    assert not sync() and not any(p == LIST for p, _ in graph.calls)
+    graph.views["synthetic"] = {DELTA: 401}
+    with pytest.raises(ValueError, match="http_failure"):
+        sync()
+    graph.views["synthetic"].clear()
+    files[DELTA]["value"] = [DRIVE_ROOT]
+    assert not sync()
+    assert set(next(source().listing(None)).root_ids) == known.keys()
+    public = files[GROUPS]
+    private = {"value": [dict(public["value"][0], visibility="Private"), public["value"][1]]}
+    files[GROUPS] = [private, public]
+    assert not sync()
+    files[GROUPS] = private
+    assert {r["root_id"] for r in sync() if r["op"] == "delete"} == {
+        page["root_id"],
+        file["root_id"],
+        f"sharepoint:{SITE}:file:second:01ABC",
+    }
+    assert [p for p, _ in graph.calls].count(SITES) == 2
+    assert not any(p in (LIST, DRIVES, GROUP_SITE) for p, _ in graph.calls)
+
+
+def test_full_delta_request_count(graph):
+    source, sync, _ = multi(graph)
+    files = graph.responses
+    endpoint = graph.source["settings"]["api_endpoint"]
+    folders = [
+        {"id": str(i), "folder": {}, "parentReference": files[ITEM]["parentReference"]}
+        for i in range(8000)
+    ]
+    final = files[DELTA]
+    files[DELTA] = [
+        {"value": folders[i : i + 200], "@odata.nextLink": endpoint + DELTA + f"?token={i}"}
+        for i in range(0, len(folders), 200)
+    ] + [final]
+    assert len(sync()) == 2
+    paths = [p for p, _ in graph.calls]
+    assert len(paths) == 51 and paths.count(DELTA) == 41
+    assert not any(path.endswith("/children") for path in paths)
+    assert "token" not in next(q for p, q in graph.calls if p == DELTA)
+    # A duplicate in the initial walk takes its last state. Never download a
+    # tombstone, shortcut or superseded version.
+    token_path = DELTA.replace("/root/delta", "/delta(token=next)")
+    files[DELTA] = {
+        "value": [dict(files[ITEM], eTag="old"), dict(files[ITEM], id="gone")],
+        "@odata.nextLink": endpoint + token_path,
+    }
+    files[token_path] = {
+        **final,
+        "value": [files[ITEM], {"id": "gone", "deleted": {}}, {"id": "remote", "remoteItem": {}}],
+    }
+    assert not sync()
+    assert graph.calls[-1] == (token_path, {})
+    files[DELTA] = {"value": [files[ITEM]]}
+    with pytest.raises(ValueError, match="graph_response_invalid"):
+        list(source().content(None))

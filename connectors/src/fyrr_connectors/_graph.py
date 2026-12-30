@@ -95,16 +95,19 @@ def pages(
     seen: set[str] = set()
     previous: list[dict] = []
     count = retained = expected = 0
+    delta = path.startswith("/v1.0/drives/") and path.endswith("/root/delta")
     target = path
     while True:
         data = first if first is not None else (get_page or client.get)(target, params=params)
         first = None
-        if not isinstance(data, dict) or data.keys() & {
-            "error",
-            "partial",
-            "truncated",
-            "@odata.deltaLink",
-        }:
+        if not isinstance(data, dict) or data.keys() & {"error", "partial", "truncated"}:
+            raise ValueError("graph_response_invalid")
+        # A full delta walk ends only when Graph issues a new checkpoint.
+        # Never follow it or carry it into the next walk.
+        if delta and "@odata.nextLink" not in data:
+            if not isinstance(data.get("@odata.deltaLink"), str) or not data["@odata.deltaLink"]:
+                raise ValueError("graph_response_invalid")
+        elif "@odata.deltaLink" in data:
             raise ValueError("graph_response_invalid")
         items = entries(data.get("value"), ValueError("graph_response_invalid"))
         count += len(items)
@@ -136,15 +139,30 @@ def pages(
         ):
             raise ValueError("graph_next_link_invalid")
         following = urlsplit(link)
-        if (
-            following.scheme != origin.scheme
-            or following.netloc != origin.netloc
-            or _segments(following.path) != _segments(path)
-            or not following.query
-            or following.query in seen
-        ):
+        if following.scheme != origin.scheme or following.netloc != origin.netloc:
             raise ValueError("graph_next_link_invalid")
-        # Keep Graph's opaque query intact, pinned to the original collection.
-        seen.add(following.query)
-        target, params = path + "?" + following.query, None
+        # Rebuild the target from the requested collection, allowing only
+        # Graph's documented alternate paths for sites and drive delta.
+        collection = path
+        if (
+            path == "/v1.0/sites/getAllSites"
+            and following.path == "/v1.0/sites/oneDrive.getAllSites"
+        ):
+            collection = following.path
+        if delta and not following.query:
+            drive = path.removesuffix("/root/delta")
+            if not re.fullmatch(
+                re.escape(drive) + r"(?:/root)?/delta\(token='?[A-Za-z0-9_~.=%+-]+'?\)",
+                following.path,
+            ):
+                raise ValueError("graph_next_link_invalid")
+            target = following.path
+        else:
+            if not following.query or _segments(following.path) != _segments(collection):
+                raise ValueError("graph_next_link_invalid")
+            target = collection + "?" + following.query
+        if target in seen:
+            raise ValueError("graph_next_link_invalid")
+        seen.add(target)
+        params = None
         yield from items

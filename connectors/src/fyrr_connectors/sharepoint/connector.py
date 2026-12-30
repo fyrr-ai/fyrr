@@ -3,9 +3,11 @@
 import hashlib
 import re
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
-from urllib.parse import unquote, urlsplit
+from fnmatch import fnmatchcase
+from urllib.parse import quote, unquote, urlsplit
 
 from .._file_scan import BlockedFile
 from .._files import require_documents
@@ -15,8 +17,10 @@ from .._http import entries
 from .._item_scan import ItemError
 from .._snapshot import Document, File
 from ..arrow import Upsert
-from ..onedrive.connector import GraphFiles
-from .config import GUID, Scope, Settings
+from ..config import ConfigError
+from ..connector import ListingBatch
+from ..onedrive.connector import GraphFiles, delta_items
+from .config import GUID, HOST, Library, Scope, Settings, valid_site
 
 
 def _published_version(page: dict) -> str | None:
@@ -85,6 +89,31 @@ def _path(url: str, site: str) -> str:
     return path
 
 
+def _site_id(info) -> str:
+    if (
+        not isinstance(info, dict)
+        or "error" in info
+        or not isinstance(info.get("id"), str)
+        or not valid_site(info["id"])
+    ):
+        raise ValueError("sharepoint_site_invalid")
+    return info["id"].lower()
+
+
+def _site_path(info: dict, site: str) -> str:
+    if not isinstance(info.get("webUrl"), str):
+        raise ValueError("sharepoint_site_invalid")
+    return _path(info["webUrl"], site).rstrip("/") or "/"
+
+
+def _personal(path: str) -> bool:
+    return path == "/personal" or path.startswith("/personal/")
+
+
+def _drives(api, site: str) -> Iterator[dict]:
+    return pages(api, f"/v1.0/sites/{site}/drives", params={"$select": "id,driveType"})
+
+
 @dataclass(frozen=True)
 class _Page(Document):
     etag: str
@@ -147,70 +176,245 @@ class SharePoint(GraphFiles[Scope]):
     def _of_files(self, root: str) -> bool:
         return ":file:" in root
 
-    def documents(self) -> Iterator[Document | File]:
-        site = self.context.scope.site_id.lower()
-        library = self.context.scope.library
-        if library and library.include_documents:
-            require_documents()
-        base = f"/v1.0/sites/{site}"
-        with self._session(self._client()) as api:
-            info = api.get(base, params={"$select": "id,webUrl"})
-            if (
-                not isinstance(info, dict)
-                or "error" in info
-                or not isinstance(info.get("id"), str)
-                or info["id"].lower() != site
-                or not isinstance(info.get("webUrl"), str)
-            ):
-                raise ValueError("sharepoint_site_invalid")
-            prefix = _path(info["webUrl"], site).rstrip("/") + "/"
-            seen = set()
-            for item in pages(
-                api,
-                f"{base}/pages/microsoft.graph.sitePage",
-                params={"$select": "id,publishingState"},
-                entry_limit_error=ValueError("document_limit"),
-            ):
-                identity = item.get("id")
-                if (
-                    not isinstance(identity, str)
-                    or not re.fullmatch(GUID, identity)
-                    or identity.lower() in seen
-                ):
-                    raise ValueError("sharepoint_id_invalid")
-                seen.add(identity.lower())
-                try:
-                    version = _published_version(item)
-                    if version is not None:
-                        page = api.get(
-                            f"{base}/pages/{identity}/microsoft.graph.sitePage",
-                            params={"$expand": "canvasLayout"},
-                        )
-                        yield _document(page, site, prefix, identity, version)
-                except ItemError as error:
-                    yield BlockedFile(
-                        f"sharepoint:{site}:page:{identity.lower()}", "sharepoint-page", error
-                    )
+    def __init__(self, context):
+        super().__init__(context)
+        if context.scope.sites and context.permissions != "fixed":
+            raise ConfigError("scope.sites", 'requires permissions = "fixed"')
+        self._resolved: set[str] | None = None
 
-            if library is None:
-                return
-            # A drive ID is globally addressable. Verify site membership before using it.
-            drives = pages(api, f"{base}/drives", params={"$select": "id,driveType"})
-            matches = [d for d in drives if d.get("id") == library.drive_id]
+    def _unread_counts(self) -> dict[str, int]:
+        counts = super()._unread_counts()
+        # An empty library protects old files but is not a skipped site.
+        counts.pop("empty", None)
+        return counts
+
+    def _unread_reason(self, root: str) -> str | None:
+        site = root.removeprefix("sharepoint:").partition(":")[0]
+        if self._resolved is not None and site not in self._resolved:
+            return "transient_failure"
+        return self._unread_parts.get(site) or self._unread_parts.get(root.rsplit(":", 1)[0])
+
+    def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
+        if self.context.scope.sites and self.context.next_revisions is None:
+            # Without indexed roots the SDK cannot fill in unread sites and libraries.
+            walked: dict[str, str] = {}
+            roots = self._roots(walked) | self._roots(walked)
+            complete = all(key.startswith("skipped:") for key in self._unread_parts)
+            yield from self.listing_batches(cursor, sorted(roots), lambda: complete)
+            return
+        yield from super().listing(cursor)
+
+    @contextmanager
+    def _part(self, key: str) -> Iterator[None]:
+        try:
+            yield
+        except ValueError as error:
+            status = getattr(error, "status", 0)
+            if status == 403 and not getattr(error, "transient", False):
+                self._unread_parts[key] = "forbidden"
+            elif 500 <= status < 600:
+                self._unread_parts[key] = "transient_failure"
+            else:
+                raise
+
+    def _public(self, api) -> set[str]:
+        public = set()
+        groups = pages(
+            api,
+            "/v1.0/groups",
+            params={"$filter": "groupTypes/any(c:c eq 'Unified')", "$select": "id,visibility"},
+        )
+        seen = set()
+        for group in groups:
+            key = group.get("id")
             if (
-                len(matches) != 1
-                or "error" in matches[0]
-                or matches[0].get("driveType") != "documentLibrary"
+                not isinstance(key, str)
+                or not re.fullmatch(GUID, key)
+                or key.lower() in seen
+                or "error" in group
             ):
+                raise ValueError("graph_response_invalid")
+            seen.add(key.lower())
+            visibility = group.get("visibility")
+            if not isinstance(visibility, str) or visibility.lower() != "public":
+                continue
+            with self._part("group:" + key):
+                root = api.get(f"/v1.0/groups/{key}/sites/root", params={"$select": "id"})
+                public.add(_site_id(root))
+        return public
+
+    def _named(self, api, paths: set[str]) -> Iterator[dict]:
+        # Graph's by-path address requires the tenant host, even with Sites.Selected.
+        root = api.get("/v1.0/sites/root", params={"$select": "webUrl"})
+        if not isinstance(root, dict) or "error" in root or not isinstance(root.get("webUrl"), str):
+            raise ValueError("sharepoint_site_invalid")
+        host = urlsplit(root["webUrl"]).netloc.lower()
+        if not re.fullmatch(HOST, host):
+            raise ValueError("sharepoint_site_invalid")
+        for path in sorted(paths):
+            with self._part("path:" + path):
+                info = api.get(
+                    f"/v1.0/sites/{host}:{quote(path)}",
+                    params={"$select": "id,webUrl,isPersonalSite"},
+                )
+                site = _site_id(info)
+                if site.partition(",")[0] != host or _site_path(info, site).lower() != path:
+                    raise ValueError("sharepoint_site_invalid")
+                yield info
+
+    def _sites(self, api) -> dict[str, str]:
+        scope = self.context.scope
+        patterns = {p.lower() for p in scope.sites or ()}
+        exact = {p for p in patterns if not any(c in p for c in "*?[")}
+        excluded = [p.lower() for p in scope.exclude or ()]
+        discover = patterns != exact
+        if discover:
+            candidates = pages(api, "/v1.0/sites/getAllSites")
+        else:
+            paths = {
+                p
+                for p in exact
+                if not _personal(p) and not any(fnmatchcase(p, e) for e in excluded)
+            }
+            candidates = self._named(api, paths) if paths else iter(())
+        matched = set()
+        selected = {}
+        seen = set()
+        named = set()
+        for info in candidates:
+            site = _site_id(info)
+            if site in seen:
+                raise ValueError("invalid_snapshot")
+            seen.add(site)
+            path = _site_path(info, site)
+            key = path.lower()
+            matches = {p for p in patterns if fnmatchcase(key, p)}
+            matched.update(matches)
+            if not matches or any(fnmatchcase(key, p) for p in excluded):
+                continue
+            if info.get("isPersonalSite") is not False or _personal(key):
+                continue
+            if key in exact:
+                # The same path on two tenant hosts is not an unambiguous opt-in.
+                if key in named:
+                    raise ValueError("invalid_snapshot")
+                named.add(key)
+            selected[site] = path
+
+        if discover:
+            if patterns - matched:
+                raise ValueError("sharepoint_site_invalid")
+            public = self._public(api)
+            for site, path in list(selected.items()):
+                if site not in public and path.lower() not in exact:
+                    del selected[site]
+                    # Report skipped sites without holding their old documents.
+                    self._unread_parts["skipped:" + site] = "unreadable"
+        # A failed path or group lookup does not reveal the site ID. Only
+        # resolved sites can prove deletions on this pass.
+        if any(k.startswith(("path:", "group:")) for k in self._unread_parts):
+            if self._resolved is None:
+                self._resolved = set(selected)
+            else:
+                self._resolved.intersection_update(selected)
+        return selected
+
+    def documents(self) -> Iterator[Document | File]:
+        scope = self.context.scope
+        library = scope.library
+        if scope.include_documents or (library and library.include_documents):
+            require_documents()
+        with self._session(self._client()) as api:
+            if scope.site_id:
+                site = scope.site_id.lower()
+                base = f"/v1.0/sites/{site}"
+                info = api.get(base, params={"$select": "id,webUrl"})
+                if _site_id(info) != site:
+                    raise ValueError("sharepoint_site_invalid")
+                prefix = _site_path(info, site).rstrip("/") + "/"
+                yield from self._pages(api, site, prefix)
+                if library is None:
+                    return
+                # A drive ID is globally addressable. Verify membership before using it.
+                matches = [d for d in _drives(api, site) if d.get("id") == library.drive_id]
+                if (
+                    len(matches) != 1
+                    or "error" in matches[0]
+                    or matches[0].get("driveType") != "documentLibrary"
+                ):
+                    raise ValueError("sharepoint_library_invalid")
+                yield from self._library(api, site, prefix, library)
+                return
+
+            for site, path in self._sites(api).items():
+                prefix = path.rstrip("/") + "/"
+                with self._part(site):
+                    yield from self._pages(api, site, prefix)
+                    yield from self._libraries(api, site, prefix)
+
+    def _libraries(self, api, site: str, prefix: str) -> Iterator[File]:
+        seen = set()
+        for drive in _drives(api, site):
+            if "error" in drive or not isinstance(drive.get("driveType"), str):
                 raise ValueError("sharepoint_library_invalid")
-            for file in self._folder_files(api, library, site):
-                try:
-                    if not isinstance(file, BlockedFile) and not _path(
-                        file.source_uri, site
-                    ).startswith(prefix):
-                        raise ValueError
-                except ValueError:
-                    file = BlockedFile(
-                        file.root_id, file.source_type, ItemError("sharepoint_file_invalid")
+            if drive["driveType"] != "documentLibrary":
+                continue
+            library = Library.parse(
+                dict(
+                    drive_id=drive.get("id"),
+                    include_subfolders=True,
+                    include_documents=bool(self.context.scope.include_documents),
+                )
+            )
+            if library.drive_id in seen:
+                raise ValueError("invalid_snapshot")
+            seen.add(library.drive_id)
+            key = f"sharepoint:{site}:file:{library.drive_id}"
+            with self._part(key):
+                items = delta_items(api, library)
+                if not items:
+                    self._unread_parts.setdefault(key, "empty")
+                yield from self._library(api, site, prefix, library, items)
+
+    def _pages(self, api, site: str, prefix: str) -> Iterator[Document | File]:
+        base = f"/v1.0/sites/{site}"
+        seen = set()
+        for item in pages(
+            api,
+            f"{base}/pages/microsoft.graph.sitePage",
+            params={"$select": "id,publishingState"},
+            entry_limit_error=ValueError("document_limit"),
+        ):
+            identity = item.get("id")
+            if (
+                not isinstance(identity, str)
+                or not re.fullmatch(GUID, identity)
+                or identity.lower() in seen
+            ):
+                raise ValueError("sharepoint_id_invalid")
+            seen.add(identity.lower())
+            try:
+                version = _published_version(item)
+                if version is not None:
+                    page = api.get(
+                        f"{base}/pages/{identity}/microsoft.graph.sitePage",
+                        params={"$expand": "canvasLayout"},
                     )
-                yield file
+                    yield _document(page, site, prefix, identity, version)
+            except ItemError as error:
+                yield BlockedFile(
+                    f"sharepoint:{site}:page:{identity.lower()}", "sharepoint-page", error
+                )
+
+    def _library(self, api, site: str, prefix: str, library: Library, items=None) -> Iterator[File]:
+        for file in self._folder_files(api, library, site, items=items):
+            try:
+                if not isinstance(file, BlockedFile) and not _path(
+                    file.source_uri, site
+                ).startswith(prefix):
+                    raise ValueError
+            except ValueError:
+                file = BlockedFile(
+                    file.root_id, file.source_type, ItemError("sharepoint_file_invalid")
+                )
+            yield file
