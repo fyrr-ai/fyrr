@@ -24,8 +24,12 @@ _EPHEMERAL = 1 << 6
 _MESSAGE_CONTENT = (1 << 18) | (1 << 19)  # Approved or limited application flag.
 
 
+def _is_snowflake(value: str) -> bool:
+    return re.fullmatch(SNOWFLAKE, value) is not None and int(value) < 1 << 64
+
+
 def _snowflake(value: object) -> int:
-    if not isinstance(value, str) or not re.fullmatch(SNOWFLAKE, value) or int(value) >= 1 << 64:
+    if not isinstance(value, str) or not _is_snowflake(value):
         raise ValueError("discord_id_invalid")
     return int(value)
 
@@ -237,20 +241,22 @@ def _probe_missing(client, key, *, _retry):
         return _http.json_response(response, _retry, ValueError, _http.MAX_RESPONSE)
 
 
-def _select(patterns, channels, missing, *, public_only, required=True):
+def _select(patterns, channels, missing, *, public_only, allow_missing_ids=False):
     selected = set()
     for pattern in patterns:
+        if _is_snowflake(pattern):
+            if not allow_missing_ids and pattern not in channels and pattern not in missing:
+                raise ValueError("discord_scope_mismatch")
+            selected.add(pattern)
+            continue
         matches = {
             key
             for key, (channel, _, public) in channels.items()
-            if key == pattern
-            or ((public or not public_only) and fnmatchcase(channel["name"], pattern))
+            if (public or not public_only) and fnmatchcase(channel["name"], pattern)
         }
-        if pattern in missing:
-            matches.add(pattern)
-        elif pattern == "*":
+        if pattern == "*":
             matches.update(missing)
-        if required and not matches:
+        if not matches:
             raise ValueError("discord_scope_mismatch")
         selected.update(matches)
     return selected
@@ -540,14 +546,14 @@ class Discord(SyncedSnapshot[Settings, Scope]):
             include, channels, missing, public_only=self.context.permissions == "fixed"
         )
         excluded = _select(
-            scope.exclude or (), channels, missing, public_only=False, required=False
+            scope.exclude or (), channels, missing, public_only=False, allow_missing_ids=True
         )
         selected = wanted - excluded
         if not selected:
             raise ValueError("discord_scope_mismatch")
         # Indexed roots carry IDs but no names. A name pattern could have
         # selected any missing channel unless explicitly excluded by ID.
-        by_name = any(not re.fullmatch(SNOWFLAKE, pattern) for pattern in include)
+        by_name = any(not _is_snowflake(pattern) for pattern in include)
         for key in sorted(missing - excluded):
             if by_name or key in include:
                 with self._part(key):

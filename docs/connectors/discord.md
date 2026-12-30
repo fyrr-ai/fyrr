@@ -50,15 +50,22 @@ exclude = ["random", "social-*"]
 ```
 
 Each list takes up to 64 channel IDs, case-sensitive names or patterns.
-Use `*` for any number of characters and `?` for one. Exclusions win.
-The next run picks up a new matching channel. The run fails if any `include`
-entry matches no eligible channel or if the final selection is empty.
-Unmatched `exclude` entries are ignored.
+An entry from `1` to `18446744073709551615` in decimal digits without leading
+zeros matches only a channel ID. For a channel with a numeric name, copy its
+ID from Discord. Other entries match names. Use `*` for any number of
+characters and `?` for one. Exclusions win. The next run picks up new matches.
 
-An indexed channel ID still matches if the channel disappears from the
-server's channel list. To remove its documents after the bot loses access,
-remove the ID from `include` and add it to `exclude`. You can leave it in
-`exclude` after the documents are gone.
+An unmatched name or pattern in either list, an unmatched ID in `include`
+or an empty final selection stops the run with `discord_scope_mismatch`.
+This stops permission updates for **every channel in the source**. Correct
+typos and renamed channels, then sync again.
+
+- If Discord deletes a channel, remove its entry from `include`. An indexed ID
+  still matches until its last document is removed.
+- If the bot can no longer see a channel, its name cannot match. To remove
+  its documents, remove its explicit entry from `include` and put its ID in
+  `exclude` in place of its name. An excluded ID can stay after deletion.
+
 Use `channel_id` alone for the original single-channel behavior.
 
 - With `fixed`, names and patterns select channels where `@everyone` has

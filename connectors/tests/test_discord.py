@@ -444,7 +444,7 @@ def guild(discord):
 
 def test_discovery(guild, calls, monkeypatch):
     sync, responses, add = guild
-    add("503", "social-games")
+    social = add("503", "social-games")
     add("504", "dm", 1)
     add("505", "private-thread", 12)
     add("506", "group-dm", 3)
@@ -452,14 +452,25 @@ def test_discovery(guild, calls, monkeypatch):
     (first,) = sync("content", **selection).documents[0]["body"]["changes"]
     assert first["metadata"]["project"] == "500"
     assert not any(f"/channels/{i}/" in path for i in range(501, 507) for path in calls)
-    add("507", "ops-new")
     known = {first["root_id"]: first["source_revision"]}
+    social["name"] = "hry"
+    for pattern in ("social-*", "hrz", "0503", str(1 << 64)):
+        calls.clear()
+        with pytest.raises(ValueError, match="discord_scope_mismatch"):
+            list(sync("content", known=known, include=["*"], exclude=["501", pattern]))
+        assert calls == [GUILD, GUILD + "/channels"]
+    selection["exclude"] = ["503"]
+    social["name"] = "501"  # An explicit ID must not also select a namesake.
+    add("507", "ops-new")
     (batch,) = sync("content", known=known, **selection)
     assert [row["root_id"] for row in batch.changes.to_pylist()] == ["discord:123:507:window:103"]
     rows = sync("content", include=["ops*", "501"], exclude=["507"]).documents[0]["body"]["changes"]
     assert {row["metadata"]["project"] for row in rows} == {"500", "501"}
+    for missing in ("ops-secret", "999"):
+        with pytest.raises(ValueError, match="discord_scope_mismatch"):
+            sync("content", include=["ops", missing])
     with pytest.raises(ValueError, match="discord_scope_mismatch"):
-        sync("content", include=["ops", "ops-secret"])
+        sync("content", include=["500"], exclude=["500"])
     with monkeypatch.context() as patch:
         patch.setattr(_snapshot, "MAX_ENTRIES", 1)
         with pytest.raises(ValueError, match=r"^document_limit$"):
@@ -547,8 +558,10 @@ def test_missing_channel(guild, calls, case):
         responses[GUILD + "/channels"].clear()
     probe = "/api/v10/channels/501"
     if case == "excluded":
-        selection = dict(include=["*"], exclude=["501"])
         responses[probe] = 403, {}
+        with pytest.raises(ValueError, match="discord_scope_mismatch"):
+            list(sync("content", known=known, include=["*"], exclude=["ops-secret"]))
+        selection = dict(include=["*"], exclude=["501"])
     else:
         gone = 404, {"code": 10003}
         for refusal in [
