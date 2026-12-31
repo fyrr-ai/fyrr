@@ -560,13 +560,52 @@ alone grants no access.
 
 ### What the examples verify
 
-The payment exercise restarts a Python process under the same identity.
-The [crash fixture](../examples/software-factory/cross_client_recovery/README.md)
-and [working brief replay](#resume-after-a-worker-stops) use synthetic
-client switches. **Pending integration.** A restart between
-installed clients, directed delivery, [recall after failure](../examples/software-factory/error_recall/README.md),
-promotion and a combined answer still need one packaged walkthrough.
+**Replay the payment ticket through review** (needs v0.3.0). The
+[manual exercise](#try-the-payment-ticket-locally) restarts under the same
+identity. This [automated replay](../clients/python/tests/test_factory_payment.py)
+gives the replacement and reviewer their own read-only keys. Use Linux
+with uv, Bash, curl, OpenSSL, Python 3.11 or later and the matching full
+[development build](../CONTRIBUTING.md#building) on `PATH`. Run this
+command from the repository root in a fresh shell.
 
+```bash
+uv run --locked --project clients/python pytest -qs clients/python/tests/test_factory_payment.py
+```
+
+Look for these lines and `1 passed`.
+
+```text
+review/7: first charge succeeded | gateway.py:3 changes the retry key
+repo-only: gateway ok, incident unavailable
+timeout_after_accept failed (7) | SIGKILL | sandbox removed
+replacement: 2 citations verified | original 7 | local edit 0
+review: withheld | independent check passed | received v1
+review: v2 limits reuse to the same order | withdrawn | temporary records removed
+```
+
+The local writer publishes the two sources. The reader checks each
+identity on the original revisions. The runner saves the failed check
+outside the sandbox before the first worker dies without a final hook.
+It withholds recovery from the repository-only reader. A fresh worker
+reproduces the double charge and tests a prewritten edit. Only local
+fixture code runs. Keys and raw references stay with the runner.
+
+The runner uses `fyrr send` to address one reviewer. The inbox gets only
+an ID. `fyrr recall` withholds the conclusion until a separate check
+verifies two different orders. The sender corrects the finding with
+`fyrr remember --id ID --replace 1`, then withdraws version 2 with
+`fyrr remember --id ID --withdraw 2`. The replay
+checks that pickup stops and removes the sources, approval, finding,
+runner files and temporary deployment, including its vector cache.
+
+If startup fails, check `fyrr context --help` and the full binary on
+`PATH`. The workers and assignments are synthetic. No vendor CLI, model,
+paid account or private session is involved. **Pending integration.**
+A restart between installed clients, [recall after failure](../examples/software-factory/error_recall/README.md),
+promotion and a combined answer still need one walkthrough from release artifacts.
+
+- For other interruption points, try the [crash fixture](../examples/software-factory/cross_client_recovery/README.md)
+  and [working brief replay](#resume-after-a-worker-stops).
 - For code evidence, [index selected files](../examples/software-factory/code_index/README.md),
   [publish one revision](../examples/software-factory/code_publication/README.md),
   [locate a declaration](../examples/software-factory/code_symbols/README.md)
