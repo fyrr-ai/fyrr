@@ -693,14 +693,18 @@ async fn identity_write_api_lets_one_of_many_unpublished_requests_win_its_condit
         lease.release().await.unwrap();
     };
     let (replies, ()) = tokio::join!(
-        futures::future::join_all(owners.iter().map(|owner| {
+        futures::future::join_all(owners.iter().enumerate().map(|(n, owner)| {
             let request = json!({
                 "upserts": [{"id": owner, "text": "blue shirt"}],
                 "patches": [{"id": "d1", "owner": owner}],
                 "conditions": {"d1": {"field": "owner", "op": "eq", "value": null}},
             });
-            let writer = &writer;
-            async move { writer.post(ADMIN_KEY, "dense-fixture", &request).await }
+            let (config, writer) = (&config, &writer);
+            async move {
+                // All three touch d1. An upload overtaken by another can return busy.
+                staged(config, before, n).await;
+                writer.post(ADMIN_KEY, "dense-fixture", &request).await
+            }
         })),
         release,
     );
