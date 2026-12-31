@@ -13,7 +13,7 @@ from .._file_scan import BlockedFile
 from .._files import require_documents
 from .._graph import pages
 from .._html import text
-from .._http import check_budget, entries
+from .._http import entries, source_check_budget
 from .._item_scan import ItemError
 from .._snapshot import MAX_KNOWN, Document, File
 from ..arrow import Upsert
@@ -91,7 +91,7 @@ def _path(url: str, site: str) -> str:
 
 def _invalid_metadata(info: dict) -> bool:
     return "error" in info or (
-        check_budget.get() is not None
+        source_check_budget() is not None
         and bool(info.keys() & {"partial", "truncated", "@odata.nextLink", "@odata.deltaLink"})
     )
 
@@ -284,7 +284,7 @@ class SharePoint(GraphFiles[Scope]):
         try:
             yield
         except ValueError as error:
-            if check_budget.get() is not None:
+            if source_check_budget() is not None:
                 raise  # Only sync can continue with an unread part.
             status = getattr(error, "status", 0)
             if status == 403 and not getattr(error, "transient", False):
