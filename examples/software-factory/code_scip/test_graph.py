@@ -77,12 +77,12 @@ def test_typescript():
     data = (FIX.parents[3] / "clients/typescript" / path).read_bytes()
     sources = {path: data}
     stamp, hashes, expected, raw = manifest("client", sources)
-    hashes[path] = "8956f464a328b783b91e87fd42a232971c361a6eaf1c726c101815b071d5b154"
+    hashes[path] = "9d877079e82199c6e81c28c423c5ec49ae6d000f5e10ffcb8b47348000066df0"
     graph = view(load(stamp, sources, parse, artifact=(stamp, hashes, expected, raw)))
     target = site(graph, "/checkedNodeTimeout().")
     uses = graph.walk(target, incoming=True)
     sites = [target, *(e.use for e in uses)]
-    assert [data.count(b"\n", 0, s[2][0]) + 1 for s in sites] == [492, 190, 596, 647]
+    assert [data.count(b"\n", 0, s[2][0]) + 1 for s in sites] == [502, 190, 606, 657]
     assert all(data[slice(*s[2])] == b"checkedNodeTimeout" for s in sites)
     assert all(e.caller for e in uses)
     coverage = graph.coverage[APP, path]

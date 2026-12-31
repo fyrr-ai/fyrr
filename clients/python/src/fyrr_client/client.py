@@ -337,7 +337,20 @@ def upsert_batches(
                 raise ValueError("an upsert condition cannot be null")
         row_bytes = _json_bytes(row)
         if row_bytes > 1024 * 1024:
-            raise ValueError("upsert row exceeds 1 MiB")
+            counted = row_bytes
+            sections = row.get("sections")
+            for section in sections if isinstance(sections, list | tuple) else ():
+                text = section.get("text") if isinstance(section, dict) else None
+                if (
+                    not isinstance(text, str)
+                    or not text
+                    or "\0" in text
+                    or len(text.encode()) > 16 * 1024
+                ):
+                    raise ValueError("section text must be 1 byte to 16 KiB without NUL")
+                counted -= _json_bytes(text) - 2  # Both JSON quotes count toward the row limit.
+            if counted > 1024 * 1024:
+                raise ValueError("upsert row exceeds 1 MiB excluding section text")
 
         # Count the compact JSON delimiters once, without re-encoding earlier rows.
         single = len('{"upserts":[]}') + row_bytes

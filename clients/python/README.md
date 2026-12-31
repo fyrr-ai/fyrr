@@ -32,8 +32,12 @@ guide](../../docs/guides/testing.md) explains what runs:
 source examples/guides/start
 ```
 
-It sets `READER`, `WRITER` and `ADMIN_KEY`. Save this program as `first.py` and run it with
-`python first.py` in the same shell, with your virtual environment active:
+It sets `READER`, `WRITER` and `ADMIN_KEY`. The examples use a trusted administrator
+with `read`, `write` and `admin` and no `sources` restriction. Keep this key out of
+workers and loaders. Small writes need `write`. Filters and conditions also need `admin`.
+
+Save this program as `first.py` and run it with `python first.py` in the same shell,
+with your virtual environment active:
 
 ```python
 import os
@@ -212,7 +216,72 @@ because the stored version is newer.
   that belong together in one `write`.
 - **Pass rows that are ready.** A batch waits until it is full or the rows end, so a live
   stream can hold a row back.
-- **`ValueError`** means that a row is over 1 MiB, or does not fit into `max_bytes` alone.
+- **Keep each document in one row.** The helper counts up to 1 MiB of UTF-8 JSON
+  per row, treating each `sections[].text` as `""`. Both quotes, separators, locations,
+  readers and vectors count. Each section can have up to 16 KiB of decoded UTF-8 text.
+- **The full request must fit `max_bytes`.** The helper raises `ValueError` if a row
+  exceeds the row limit or cannot fit with its condition and the JSON wrapper.
+  For rows over 1 MiB including text, it also rejects missing, non-string or empty
+  section text, text containing NUL and text over 16 KiB after decoding.
+  Raise `max_bytes` for bodies over 8 MiB. The writer separately limits the decoded
+  text of one document to [`writer.document_max_bytes`](../../docs/reader-writer.md#document-size)
+  (8 MiB by default). Writers that count the whole row toward 1 MiB reject larger
+  rows with `413 row_too_large`.
+
+### Send a large document (needs v0.3.0)
+
+If any row exceeds 1 MiB including text, the batch needs an
+[idempotency key](../../docs/http-write.md#use-an-idempotency-key) that records the
+current publication. Without a key the writer returns `413 row_too_large`.
+Only a trusted administrator with both `write` and `admin` and no `sources` restriction
+can get such a key and submit a new large write. Any `namespace_prefix` still applies.
+If the caller loses `admin` or gains a `sources` restriction but can still write,
+a new large write returns `413 row_too_large` even with a previously issued key.
+
+First declare the schema and publish a small document, as in
+[First write and search](#first-write-and-search).
+Settings alone do not count. Use only [existing attributes](../../docs/http-write.md#sections-needs-v030)
+on every row, even small ones. Omit `settings` (even unchanged), `delete_where` and `patch_where`.
+
+Use the same administrator API key to obtain an idempotency key and send the batch.
+Get one idempotency key per batch before the first attempt.
+This replaces `a` with 128 pages in one request. The helper measures the body before
+you add the key. Reserve the comma, field name, colon and quoted key within 2 MiB.
+
+```python
+import json
+
+manual = {
+    "id": "a",
+    "version": 4,
+    "readers": ["usr:admin"],
+    "sections": [
+        {"text": "Read this page. " * 512, "location": {"kind": "page", "index": i}}
+        for i in range(1, 129)
+    ],
+}
+body_limit = 2 * 1024 * 1024
+key = client.issue_write_key("notes")["idempotency_key"]
+overhead = len(b',"idempotency_key":') + len(json.dumps(key, ensure_ascii=False).encode())
+(upload,) = upsert_batches([manual], max_bytes=body_limit - overhead)
+upload["idempotency_key"] = key
+print(client.write("notes", upload))
+```
+
+Keep `upload` unchanged, including its key. On retry, repeat only the last line
+with the same API key and identical bytes. A retained receipt returns the original
+result while the caller can still write to the namespace. Conditions still need `admin`.
+
+Without a receipt, the writer checks every ID in the batch at publication. If any
+stored document or delete marker for those IDs changed since the key was issued,
+the whole batch fails with `409 idempotency_key_invalid`. This includes
+small rows and IDs a condition would skip. Changes to other IDs do not trigger
+this check. Embedding may already have run.
+
+A restore or removal of expired delete markers can erase that history.
+[Reconcile pending batches](../../docs/http-write.md#use-an-idempotency-key) before
+a restore or the end of delete retention. On a stale or expired key, check current
+content and readers. Never replace the key automatically.
 
 ## See your write at once
 
@@ -302,8 +371,8 @@ The [API reference](../../docs/api-reference.md) describes each request and answ
 | `iter_namespaces(prefix="", *, page_size=1000)` | reader | `admin` or `list` |
 | `iter_namespace_pages(prefix="", *, page_size=1000)` | reader | `admin` or `list` |
 | `describe_namespace(namespace)` | reader | `admin` or `list` |
-| `write(namespace, request)` | writer | `write`. Filters and conditions also need `admin`. |
-| `issue_write_key(namespace)` | writer | `write` |
+| `write(namespace, request)` | writer | `write`. Filters and conditions also need `admin`. New writes with [large rows](#send-a-large-document-needs-v030) need both roles and no `sources` restriction. |
+| `issue_write_key(namespace)` | writer | `write`. A key that records the publication also requires `admin` and no `sources` restriction. |
 | `patch_namespace(namespace, request)` | writer | `admin` |
 | `delete_namespace(namespace)` | writer | `admin` |
 
@@ -377,12 +446,13 @@ which never shows the key. The URLs may hold no user, password, query or fragmen
 
 | What you got | Was it written? | May you repeat it? |
 | --- | --- | --- |
-| `503 busy` | No | Yes |
+| `503 busy` | No | Wait for `Retry-After` and check for intervening changes first. |
 | `503 outcome_unknown`, `503 unavailable`, a timeout, a lost connection | Unknown | Only with an idempotency key, or after you compared with the stored documents |
 | Any other error | See [Retrying a write](../../docs/http-write.md#retrying-a-write) | Fix the cause first |
 
 Without an idempotency key, a repeat can overwrite a newer change. **Get the key before
-the first attempt**, then send the same request until an answer comes:
+the first attempt**. This example retries a small write. For
+[large rows](#send-a-large-document-needs-v030), check the retry limits above.
 
 ```python
 import time
@@ -399,7 +469,9 @@ for attempt in range(5):
         print(client.write("notes", request))
         break
     except (FyrrError, httpx.TransportError) as error:
-        if attempt == 4 or (isinstance(error, FyrrError) and error.status < 500):
+        if attempt == 4 or (
+            isinstance(error, FyrrError) and error.code not in ("outcome_unknown", "unavailable")
+        ):
             raise
         time.sleep(1)
 ```
@@ -408,7 +480,7 @@ for attempt in range(5):
 {'upserted': 1, 'deleted': 0}
 ```
 
-fyrr applies the request once, however often it arrives. The namespace must already hold
+While the receipt lasts, a repeat returns the saved result. The namespace must already hold
 documents, and the request may not change the schema.
 
 A key [expires](../../docs/http-write.md#use-an-idempotency-key) after other keyed writes.

@@ -25,11 +25,22 @@ and reader writes.
 The tests use real SCIP protobufs. The Rust fixtures come from rust-analyzer
 1.100.1 with the adjacent project manifests. For `b.scip` only the import in
 `src/lib.rs` changes to `use b::retry as rerun;`. The chain splits one build
-by crate to model three separately authorized repositories. The TypeScript
-excerpt retains the file, constructor, transport and timeout symbols from
-scip-typescript 0.6.2 on `clients/typescript` at `94fd1698d`. If the client
-changes, regenerate the excerpt and source digest together in an approved build.
-All fixtures omit machine paths.
+by crate to model three separately authorized repositories. All fixtures
+omit machine paths.
+
+The [TypeScript excerpt](fixtures/client.scip) comes from scip-typescript
+0.6.2 on `clients/typescript` at `f950d4e81`. In an approved build with
+the locked dependencies installed, run from the repository root:
+
+```sh
+(cd clients/typescript && scip-typescript index --output ../../target/client.scip)
+```
+
+Decode the index with `@scip-code/scip` and `@bufbuild/protobuf`. Keep only
+`src/client.ts` and its file, `Client` constructor, `nodeTransport` and
+`checkedNodeTimeout` symbols and occurrences. Clear external symbols, set
+the project root to `file:///workspace` and serialize the excerpt. Update
+the source SHA-256 and expected lines in [the test](test_graph.py) together.
 
 The HTTP replay changes only `public.ts` from `./generated` to `./rebound`.
 The [second index](fixtures/matrix/ts-rebound.scip) and its
