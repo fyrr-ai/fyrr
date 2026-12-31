@@ -394,6 +394,26 @@ def test_release_controls(rows, monkeypatch, tmp_path):
     monkeypatch.setattr(matrix.graph, "load", load)
     view_init = matrix.graph.View.__init__
 
+    def drop_coverage(view, *args, **kwargs):
+        view_init(view, *args, **kwargs)
+        file = matrix.PROJECT, path
+        record = view.coverage.get(file)
+        if record is not None and (record.revision, record.compiler) == stage:
+            del view.coverage[file]
+
+    monkeypatch.setattr(matrix.graph.View, "__init__", drop_coverage)
+    for path, stage, task, metric in (
+        ("src/extra.rs", ("a", "missing"), "scip_ingest", "partial"),
+        ("src/lib.rs", ("a", "matched"), "scip_ingest", "partial"),
+        ("src/lib.rs", ("b", "matched"), "scip_status", "partial"),
+        ("src/lib.rs", ("a", "stale"), "scip_status", "stale"),
+    ):
+        changed = matrix.task_rows()
+        matrix.references(changed, {k: {} for k in matrix.CALLS}, lambda source: source)
+        key = f"fyrr/shared/{task}"
+        assert changed[key]["metrics"][metric] is False, (path, stage)
+        assert matrix.release(clean | {key: changed[key]}) == "blocked"
+
     def damage_cpp(view, indexes, heads, allowed, **kwargs):
         file = matrix.PROJECT, "orders.cpp"
 
