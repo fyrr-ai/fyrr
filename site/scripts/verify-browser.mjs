@@ -13,6 +13,22 @@ try {
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
+    for (const [source, section] of [['/', '#how'], ['/use-cases', '.cases']]) {
+      await page.goto(base + source);
+      for (const size of [320, width]) {
+        await page.setViewportSize({ width: size, height: 900 });
+        assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `Overflow: ${source} at ${size}`);
+      }
+      for (const path of ['/docs/software-factory', '/docs/connect', '/docs/team-chat', '/blog/recover-a-check', '/blog/proving-a-call']) {
+        const link = page.locator(`${section} a[href="${path}"]`);
+        assert.equal(await link.count(), 1, `${source} links to ${path}`);
+        await link.click();
+        await page.waitForURL(base + path);
+        await page.locator('h1').waitFor();
+        await page.goBack();
+        await page.waitForURL(base + source);
+      }
+    }
     for (const [, entries] of navigation) for (const [file] of entries) {
       const url = docsUrl(file);
       const response = await page.goto(`${base}${url}`);
@@ -66,7 +82,7 @@ try {
     const copiedCode = await page.evaluate(() => navigator.clipboard.readText());
     assert.equal(copiedCode.trimEnd(), expectedCode.trimEnd(), 'Copy keeps the exact code text');
     await page.screenshot({ path: `${process.env.REPORT_DIR ?? '../target'}/fumadocs-${width}.png` });
-    for (const path of ['/use-cases', '/blog', '/blog/a-million-documents-in-13-ms']) {
+    for (const path of ['/blog', '/blog/a-million-documents-in-13-ms']) {
       await page.goto(`${base}${path}`);
       for (const size of [width, 320]) {
         await page.setViewportSize({ width: size, height: 900 });
@@ -87,6 +103,6 @@ try {
     }
     assert.deepEqual(errors, [], `Browser errors at ${width}`);
     await context.close();
-    console.log(`${width}px: ${navigation.reduce((count, [, entries]) => count + entries.length, 0)} docs pages, legacy URL, Unicode font loading, search, result navigation, ${width >= 992 ? 'desktop table of contents, ' : ''}exact code copying, use cases, blog passed`);
+    console.log(`${width}px: ${navigation.reduce((count, [, entries]) => count + entries.length, 0)} docs pages, legacy URL, Unicode font loading, search, result navigation, ${width >= 992 ? 'desktop table of contents, ' : ''}exact code copying, home and use cases links to factory guide, personal AI, team chat and both articles, blog passed`);
   }
 } finally { await browser.close(); }

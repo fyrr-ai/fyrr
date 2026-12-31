@@ -309,7 +309,43 @@ def syntax(path, data, info):
 SCIP = FACTORY / "code_scip/fixtures"
 # Independent call token and definition byte spans. None requires uncertain dispatch.
 BINDING = ("generated.ts", (44, 49))
-CALLS = {
+ByteSpan = tuple[int, int]
+CALLS: dict[str, tuple[str, dict[ByteSpan, tuple[str, ByteSpan] | None]]] = {
+    **{
+        f"A.{ext}": (
+            path,
+            {(180, 185): (path, (72, 77)), (198, 203): (path, (104, 109)), (222, 227): None},
+        )
+        for ext, path in (("java", "Orders.java"), ("cs", "Orders.cs"))
+    },
+    "A.kt": (
+        "Orders.kt",
+        {
+            (128, 133): ("Orders.kt", (45, 50)),
+            (141, 146): ("Orders.kt", (66, 71)),
+            (160, 165): None,
+        },
+    ),
+    "A.scala": (
+        "Orders.scala",
+        {
+            (190, 195): ("Orders.scala", (71, 76)),
+            (203, 208): ("Orders.scala", (110, 115)),
+            (222, 227): None,
+        },
+    ),
+    "a.swift": (
+        "orders.swift",
+        {
+            (138, 143): ("orders.swift", (47, 52)),
+            (151, 156): ("orders.swift", (71, 76)),
+            (170, 175): None,
+        },
+    ),
+    "a.php": ("orders.php", {(71, 76): ("orders.php", (15, 20)), (91, 96): None}),
+    "a.lua": ("orders.lua", {(71, 76): ("orders.lua", (15, 20)), (88, 93): None}),
+    "a.rb": ("orders.rb", {(71, 81): None, (93, 103): None}),
+    "a.sh": ("orders.sh", {(44, 49): None, (56, 60): None}),
     "a.c": ("meter.c", {(134, 139): ("meter.c", (36, 41)), (145, 151): None}),
     "a.cpp": (
         "orders.cpp",
@@ -422,30 +458,64 @@ def calls(view, path, gold, references=None):
     return row
 
 
-def walks(rows, original, changed):
-    lib = "src/lib.rs"
-    sample = PROJECT, lib, (40, 46)
-    run = PROJECT, "src/a.rs", (25, 28)
-    a = PROJECT, "src/a.rs", (7, 12)
-    b = PROJECT, "src/b.rs", (7, 12)
-    direct = graph.Edge(sample, (PROJECT, lib, (101, 106)), b, "confirmed_call")
-    local = graph.Edge(run, (PROJECT, "src/a.rs", (33, 38)), a, "confirmed_call")
-    via_run = graph.Edge(sample, (PROJECT, lib, (148, 151)), run, "confirmed_call")
-    incoming, outgoing, uncertain = True, True, True
-    for view, target in ((original, a), (changed, b)):
-        alias = graph.Edge(sample, (PROJECT, lib, (85, 90)), target, "confirmed_call")
-        expected = [alias, direct, via_run, local]
-        for retry in (a, b):
-            incoming &= view.walk(retry, incoming=True) == [
-                e for e in expected if e.target == retry
-            ]
-        outgoing &= view.walk(sample, incoming=False) == expected[:3]
-        site = PROJECT, lib, (136, 137)
-        uncertain &= [e for e in view.edges if e.use == site] == [
-            graph.Edge(sample, site, None, "possible_invocation")
-        ]
-    task(rows, "callers", exact=incoming, indirect=uncertain)
-    task(rows, "callees", exact=outgoing, indirect=uncertain)
+def walks(rows, original, changed, python, web):
+    def call(path, caller, use, target):
+        owner = (PROJECT, path, caller) if caller else None
+        return graph.Edge(owner, (PROJECT, path, use), (PROJECT, *target), "confirmed_call")
+
+    def labelled(key, *owners):
+        # Caller spans in source order for the confirmed tokens already labelled in CALLS.
+        path, sites = CALLS[key]
+        direct = sorted((use, target) for use, target in sites.items() if target)
+        return [call(path, owner, *site) for owner, site in zip(owners, direct, strict=True)]
+
+    sample = (40, 46)
+    alias, direct, via_run = labelled("a.rs", sample, sample, sample)
+    local = call("src/a.rs", via_run.target[2], (33, 38), alias.target[1:])
+    rust = [direct, via_run, local]
+    (retry,) = labelled("a.py", (60, 63))
+    api = [
+        retry,
+        call("api/m.py", (75, 77), (102, 108), ("api/x.py", (4, 10))),
+        call("api/m.py", (75, 77), (113, 118), ("api/__init__.py", (4, 9))),
+        call("rebound.py", None, (435, 439), ("rebound.py", (366, 370))),
+        call("rebound.py", None, (693, 699), retry.target[1:]),
+    ]
+    client = [
+        *labelled("a.ts", (218, 223), (312, 317)),
+        *labelled("a.tsx", (49, 53)),
+        *labelled("a.jsx", (49, 54)),
+        *labelled("a.js", (49, 53)),
+    ]
+    builds = [
+        ("a/", original, [alias, *rust]),
+        ("b/", changed, [replace(alias, target=direct.target), *rust]),
+        ("", python, api),
+        ("", web, client),
+    ]
+    site = PROJECT, "src/lib.rs", (136, 137)
+    uncertain = all(
+        [e for e in view.edges if e.use == site]
+        == [graph.Edge(alias.caller, site, None, "possible_invocation")]
+        for view in (original, changed)
+    )
+    for name, incoming in (("callers", True), ("callees", False)):
+        checks: dict[str, bool] = {}
+        for prefix, view, expected in builds:
+            seeds: dict[tuple, Counter] = {seed: Counter() for seed in view.definitions}
+            for edge in expected:
+                seed = edge.target if incoming else edge.caller
+                if seed is not None:
+                    seeds.setdefault(seed, Counter())[edge] += 1
+            for seed, delta in seeds.items():
+                if not incoming:
+                    checks.setdefault(prefix + seed[1], True)
+                delta.subtract(view.walk(seed, incoming=incoming))
+                # Incoming walks can share a target across dialects.
+                for edge, count in delta.items():
+                    path = prefix + (edge.use if incoming else seed)[1]
+                    checks[path] = checks.get(path, True) and count == 0
+        task(rows, name, exact=all(checks.values()), indirect=uncertain, **checks)
 
 
 def contract_checks(rows, web, api, schema):
@@ -456,7 +526,7 @@ def contract_checks(rows, web, api, schema):
     origin = (client, *BINDING)
     handler = (service, "service.py", (4, 9))
 
-    def links(stamp, data):
+    def links(stamp, data, *, hidden=None, current=heads):
         contract = (
             (client, web.stamp),
             (service, stamp),
@@ -466,8 +536,12 @@ def contract_checks(rows, web, api, schema):
             digest,
             data,
         )
-        view = graph.View(indexes, heads, lambda *_: True, contract=contract)
-        return [e for e in view.edges if e.kind == "service_contract"]
+
+        def allowed(p, path):
+            return (p, path) != hidden
+
+        view = graph.View(indexes, current, allowed, contract=contract if data else None)
+        return [e for e in view.edges if e.target and e.target[0] != e.use[0]]
 
     try:
         rejected = not links(api.stamp, schema + b" ")
@@ -479,6 +553,15 @@ def contract_checks(rows, web, api, schema):
         linked=links(api.stamp, schema)
         == [graph.Edge(origin, origin, handler, "service_contract")],
         schema=rejected,
+        isolated=not links(api.stamp, None),
+        revoked=all(
+            not links(api.stamp, schema, hidden=site)
+            for site in ((client, "openapi.json"), origin[:2], handler[:2])
+        ),
+        stale=all(
+            not links(api.stamp, schema, current=heads | {p: replace(head, dependencies="new")})
+            for p, head in heads.items()
+        ),
         build=not links(replace(api.stamp, config="other"), schema),
     )
 
@@ -533,11 +616,20 @@ def references(rows, files, read):
             stamp = graph.Stamp(path, "matrix", "lock")
             companion = excerpts.companion(path, stamp, hashes, read)
             current = graph.View({PROJECT: companion}, {PROJECT: stamp}, lambda *_: True)
+        elif key == "a.sh":
+            stamp = graph.Stamp(path, "syntax", "lock")
+            source = read({path: (matrix / path).read_bytes()})
+            shell = graph.load(stamp, source, parse, artifact=None)
+            current = graph.View({PROJECT: shell}, {PROJECT: stamp}, lambda *_: True)
         else:
             current = views[key]
+        # Dynamic-only probes must also have zero exact references.
+        if not any(gold.values()):
+            rows[f"fyrr/{key}/call"] = calls(current, path, gold, {})
+            continue
         rows[f"fyrr/{key}/call"] = calls(current, path, gold)
         covered = current.coverage[PROJECT, path].semantic_coverage
-        resolved = calls(current, path, gold, USES[key])
+        resolved = calls(current, path, gold, USES.get(key, {}))
         resolved["metrics"]["coverage"] = covered
         if covered != (sum(bool(t) for t in gold.values()), len(gold)):
             resolved["status"] = "failed"
@@ -547,7 +639,7 @@ def references(rows, files, read):
 
     path, gold = CALLS["a.rs"]
     changed, second, _, edited = build("b", (".rs",))
-    walks(rows, rust, changed)
+    walks(rows, rust, changed, python, web)
     missing = rust.coverage[PROJECT, "src/extra.rs"]
     try:
         graph.load(index.stamp, edited, parse, artifact=manifest)

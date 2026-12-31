@@ -516,9 +516,16 @@ Disabling or removing the launcher leaves the original client and hooks intact.
 | `partial` | Verify gaps, conflicting decisions or missing links before relying on a passage. |
 | `unavailable` | Continue without history. Check the ticket, key and reader. The launcher gives up after three seconds without retrying. |
 
-Linux checks used a local model endpoint to inspect the first request from
-Claude Code 2.1.358, Codex CLI 0.180.0 and Gemini CLI 0.74.1. Live model
-answers and passing references to `fyrr context read` still need verification.
+To check a passage, send `{"evidence_ref":"v1.…"}` on standard input to
+[`fyrr context read`](cli.md#read-the-evidence) with the full value from
+the startup JSON unchanged. Use the same `FYRR_READER` and `FYRR_NAMESPACE`.
+Have your secret manager supply the worker's own read-only key as
+`FYRR_API_KEY` for this call. Quote the text only if the item's status is `ok`.
+
+Linux checks covered only the first request to a local model endpoint from
+Claude Code 2.1.358, Codex CLI 0.180.0 and Gemini CLI 0.74.1. Separate tests
+used recording workers and a local reader to verify the references.
+Live model answers remain unverified.
 
 ## Look up earlier decisions
 

@@ -75,3 +75,41 @@ Primary outcome is acceptance per allocation. Report paired differences
 as 95% percentile intervals over 1,000 seeded bootstrap samples. Resample
 repositories then tasks within each repository, keeping both phases, attempts
 and arms together. Three synthetic repositories cannot establish effectiveness.
+
+## Supplementary comparison with a native handoff
+
+The maintained export in N contains rejection history. A confirmed failure
+can reach the runner before it appears in that history. To separate access
+to that fact from how the worker finds it, run a separate three-arm replay.
+
+```sh
+python3 examples/software-factory/eval/replay.py --native-handoff --seed 711 > target/handoff-first.json
+python3 examples/software-factory/eval/replay.py --native-handoff --seed 711 > target/handoff-second.json
+cmp target/handoff-first.json target/handoff-second.json
+```
+
+Expect 42 rows. Compare N+E with N for the effect of an ordinary runner
+handoff, then S+E with N+E for the same evidence through the reader. Keep
+the original five-arm report and its random order separate. Use the same
+snapshot, two identities, grants, serial worker, cold and repeat caches,
+shuffles, budgets, grader and paired acceptance intervals described above.
+Only the indexed arm uses a real local reader. The native export, job link,
+handoff, model, clock and prices are synthetic. This cannot establish live
+provider parity or throughput.
+
+N+E keeps N's export and adds the same confirmed batch and revision as S+E,
+keyed by job link. Charge one second per confirmation in either arm, even
+for stale or inaccessible records. Each native handoff write and each
+lookup costs one second and one cash unit. Count one tool call per lookup
+on an authorized export hit with a cold cache, including a handoff miss.
+Reopen the original job once for all hints on every delivery, including a
+cache hit, for one call, one second and one CI request in either arm.
+Only verified hints reach the worker. Count their tokens as above.
+
+Report acceptance per allocation and still-valid, accessible repeated check
+seconds per accepted change, alongside blocked seconds, invalid hints,
+retries, calls per eligible failure, elapsed seconds, quotas, storage and
+spend. Keep failed and timed-out jobs, no lookup and no delivery in the
+totals. Inspect attempted, delivered, verified and used separately. A stale
+failure must allow a legitimate retry. A restricted record must yield no
+hint. Neither delivery nor avoidance of a repeat earns acceptance.

@@ -220,9 +220,216 @@ def test_confluence_scope(sync):
     for ids in ([], [0], [42, 42], [2**63]):
         with pytest.raises(ConfigError):
             Scope.parse({"spaces": ids})
+    assert Scope.parse({"space_keys": ["*"]}).space_keys == ("*",)
+    for scope in (
+        {},
+        {"spaces": [42], "space_keys": ["ENG"]},
+        {"spaces": [42], "exclude": ["HR"]},
+        {"space_keys": ["ENG"], "space_names": [{"id": 42, "name": "Engineering"}]},
+        {"space_keys": []},
+        {"space_keys": ["*", "ENG"]},
+        {"space_keys": ["ENG", "ENG"]},
+        {"space_keys": ["ENG"], "exclude": ["ENG"]},
+        {"space_keys": ["*"], "exclude": ["*"]},
+        {"space_keys": ["*"], "exclude": ["HR", "HR"]},
+        {"space_keys": ["ENG\n"]},
+        {"space_keys": [""]},
+        {"space_keys": ["../OPS"]},
+        {"space_keys": ["~jane\n"]},
+        {"space_keys": ["*"], "exclude": ["~a\x7fb"]},
+    ):
+        with pytest.raises(ConfigError):
+            Scope.parse(scope)
     for accounts in (["bad id"], ["a", "a"], [""]):
         with pytest.raises(ConfigError):
             Scope.parse({"spaces": [42], "account_ids": accounts})
+
+
+SPACES = "/wiki/api/v2/spaces"
+ENG = dict(id="42", key="ENG", status="current", type="global")
+OPS = dict(id="73", key="OPS", status="current", type="collaboration")
+
+
+def source_for(settings, scope, known, mode="fixed"):
+    pages = iter([list(known.items())])
+    return runtime.open_connector(
+        dict(
+            source_id="docs",
+            provider="confluence",
+            settings=settings,
+            scope=scope,
+            permissions=mode,
+            readers=["grp:testkit"] if mode == "fixed" else [],
+            limits=asdict(testkit.DEFAULT_LIMITS),
+        ),
+        revision_view=(
+            lambda ids: {k: known[k] for k in ids if k in known},
+            lambda: next(pages, []),
+        ),
+    )
+
+
+def test_space_discovery(sync):
+    settings, replies, requests, _ = sync
+    eng = ([page(1)], {}, {})
+    ops = ([page(2, 73)], {}, {})
+    personal = dict(ENG, id="8", key="~alice", type="personal")
+    scope = {"space_keys": ["*"], "exclude": ["HR"]}
+    hr = dict(ENG, id="9", key="HR")
+    first = (
+        [ENG, personal, hr, dict(ENG, id="10", key="OLD", status="archived")],
+        {"next": SPACES + "?limit=250&cursor=more"},
+        {},
+    )
+    second = (
+        [
+            OPS,
+            dict(ENG, id="11", key="S", type="sample"),
+            dict(ENG, id="12", key="F", type="future"),
+            dict(ENG, id="14", key="TRASH", status="trashed"),
+            dict(ENG, id="15", key="OTHER", status="future"),
+        ],
+        {},
+        {},
+    )
+    known = {}
+
+    def read(selection, *responses):
+        replies.extend(responses)
+        scan = source_for(settings, selection, known)
+        rows = [r for batch in scan.content(None) for r in rows_to_json(batch.changes)]
+        assert not replies
+        return rows
+
+    [numeric] = read({"spaces": [42]}, eng)
+    assert numeric["root_id"] == f"confluence:{CLOUD}:page:1"
+    assert (
+        numeric["source_revision"]
+        == "811b4c2d1ae2444d62857b2c1ce4ca9111cab6f1afe9075784c213aa683416ae"
+    )
+    assert [r[0] for r in requests] == [GATEWAY + PATH]
+    [named] = read({"space_keys": ["ENG"]}, first, second, eng)
+    assert named["root_id"] == numeric["root_id"]
+    assert requests[1:3] == [
+        (GATEWAY + SPACES, {"limit": ["250"]}, "Bearer synthetic"),
+        (GATEWAY + SPACES, {"limit": ["250"], "cursor": ["more"]}, "Bearer synthetic"),
+    ]
+    [private] = read(
+        {"space_keys": ["~alice", "ENG"], "exclude": ["ENG"]},
+        first,
+        second,
+        ([page(3, 8)], {}, {}),
+    )
+    assert private["metadata"]["project"] == "8"
+    rows = read(scope, first, second, eng, ops)
+    assert [r["metadata"]["project"] for r in rows] == ["42", "73"]
+    known.update({r["root_id"]: r["source_revision"] for r in rows})
+    kb = dict(ENG, id="13", key="KB", type="knowledge_base")
+    original = [([ENG, OPS, hr], {}, {}), eng, ops]
+    expanded = [([ENG, OPS, hr, kb], {}, {}), eng, ops, ([page(4, 13)], {}, {})]
+    [added] = read(scope, *expanded)
+    assert added["metadata"]["project"] == "13"
+    known[added["root_id"]] = added["source_revision"]
+    assert read(scope, *original, *expanded) == []
+    [deleted] = read(scope, *original, *original)
+    assert deleted["op"] == "delete" and deleted["root_id"] == added["root_id"]
+
+
+@pytest.mark.parametrize(
+    ("scope", "space"),
+    [
+        ({"space_keys": ["*"]}, 73),
+        ({"space_keys": ["OPS"]}, 73),
+        ({"space_keys": ["~jane@example.com"]}, 1),
+        ({"space_keys": ["OPS", "~jane@example.com"], "exclude": ["~jane@example.com"]}, 73),
+    ],
+)
+def test_personal_space_keys(sync, scope, space):
+    settings, replies, requests, _ = sync
+    keys = ["~jane@example.com", "~john smith", "~a+b", "~žofie", "*"]
+    personal = [dict(ENG, id=str(i), key=k, type="personal") for i, k in enumerate(keys, 1)]
+    replies.extend([([*personal, OPS], {}, {}), ([page(1, space)], {}, {})])
+    [batch] = source_for(settings, scope, {}).content(None)
+    [row] = rows_to_json(batch.changes)
+    assert row["metadata"]["project"] == str(space)
+    assert [r[0] for r in requests] == [GATEWAY + SPACES, f"{GATEWAY}{SPACES}/{space}/pages"]
+
+
+def test_incomplete_space_list(sync):
+    settings, replies, _, _ = sync
+    for response in (
+        403,
+        ([], {}, {}),
+        ([ENG], {}, {"Content-Range": "items 0-0/2"}),
+        ([ENG, ENG], {}, {}),
+        ([ENG, dict(OPS, id="42")], {}, {}),
+        ([dict(ENG, id="../42")], {}, {}),
+        ([dict(ENG, type=None)], {}, {}),
+        ([ENG, dict(OPS, type="")], {}, {}),
+        ([ENG, dict(OPS, status=None)], {}, {}),
+        ([ENG, dict(OPS, status="")], {}, {}),
+        ([ENG, dict(OPS, key="../OPS")], {}, {}),
+        ([ENG, dict(OPS, type="personal", key="")], {}, {}),
+        ([ENG, dict(OPS, type="personal", key="~a\nb")], {}, {}),
+        ([ENG], {"next": SPACES + "?limit=25&cursor=more"}, {}),
+    ):
+        replies.append(response)
+        error = "http_failure" if response == 403 else "invalid_page|confluence_link_invalid"
+        with pytest.raises(ValueError, match=f"^({error})$"):
+            list(source_for(settings, {"space_keys": ["*"]}, {}).listing(None))
+        assert not replies
+
+
+@pytest.mark.parametrize(("status", "reason"), [(403, "forbidden"), (500, "transient_failure")])
+def test_unread_space(sync, monkeypatch, status, reason):
+    settings, replies, _, checks = sync
+    monkeypatch.setattr(_http.time, "sleep", lambda delay: None)
+    scope = {"space_keys": ["ENG", "OPS"], "include_attachments": True}
+
+    def source(known):
+        return source_for(settings, {**scope, "account_ids": ["account:123"]}, known, "sync")
+
+    spaces = ([ENG, OPS], {}, {})
+    empty = ([], {}, {})
+    replies.extend(
+        [
+            spaces,
+            ([page(1)], {}, {}),
+            ([attachment(1)], {}, {}),
+            b"abc",
+            ([page(2, 73)], {}, {}),
+            empty,
+        ]
+    )
+    [batch] = source({}).content(None)
+    known = {r["root_id"]: r["source_revision"] for r in rows_to_json(batch.changes)}
+    parent, file, old = known
+    healthy = f"confluence:{CLOUD}:page:3"
+    failure = [status] * (6 if status == 500 else 1)
+    failed = [spaces, *failure, ([page(3, 73)], {}, {}), empty]
+    replies.extend(failed * 2)
+    scan = source(known)
+    assert [
+        (r["op"], r["root_id"]) for batch in scan.content(None) for r in rows_to_json(batch.changes)
+    ] == [("upsert", healthy), ("delete", old)]
+    assert scan._unread_counts() == {reason: 1}
+    replies.extend(failed * 2)
+    [listing] = source(known).listing(None)
+    assert listing.complete and set(listing.root_ids) == {parent, file, healthy}
+    # Reconciliation without the writer's revisions cannot identify the missing roots.
+    replies.extend(failed * 2)
+    result = testkit.run_sync("confluence", "reconcile", settings=settings, scope=scope)
+    assert not result.documents[0]["body"]["complete"]
+    # The other space fails during access checks. The matching file reuses its page grant.
+    replies.extend([spaces, ([page(1)], {}, {}), ([attachment(1)], {}, {}), *failure] * 2)
+    checks.extend([(200, {"hasPermission": True})] * 2)
+    [grants] = source(known).permissions(None)
+    readers = (f"usr:atlassian.net:{CLOUD}:account:123",)
+    expected = {parent: readers, file: readers}
+    if status == 403:
+        expected[old] = ()
+    assert {g.root_id: g.readers for g in grants.documents} == expected
+    assert not replies and not checks
 
 
 def test_effective_page_access_requires_two_matching_checks(sync, monkeypatch):
@@ -536,22 +743,7 @@ def test_attachments_follow_the_page_without_a_page_edit(sync, mode):
     )
 
     def source():
-        pages = iter([list(known.items())])
-        return runtime.open_connector(
-            dict(
-                source_id="docs",
-                provider="confluence",
-                settings=settings,
-                scope=scope,
-                permissions=mode,
-                readers=readers,
-                limits=asdict(testkit.DEFAULT_LIMITS),
-            ),
-            revision_view=(
-                lambda ids: {k: known[k] for k in ids if k in known},
-                lambda: next(pages, []),
-            ),
-        )
+        return source_for(settings, scope, known, mode)
 
     def content(*responses, skipped=(0, 0, 0)):
         nonlocal cursor

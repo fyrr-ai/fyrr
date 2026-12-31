@@ -57,22 +57,10 @@ text = "The first start downloads {} MB."
 values = [{ at = "download", scale = 0.000001 }]
 
 [[figure]]
-doc = "README.md"
-results = "site/data/homepage-runs.json"
-text = "get the right context from a million documents in [~{}&nbsp;ms](https://fyrr.dev/#numbers)"
-values = ["million_repeat_p50"]
-
-[[figure]]
 doc = "site/src/page.html"
 results = "site/data/homepage-runs.json"
-text = "get the right context from a million documents in&nbsp;</span><b>~{}&nbsp;ms.</b>"
-values = ["million_repeat_p50"]
-
-[[figure]]
-doc = "site/src/use-cases.html"
-results = "site/data/homepage-runs.json"
-text = "fyrr searches a million documents in ~{}&nbsp;ms"
-values = ["million_repeat_p50"]
+text = "For fyrr 0.2.1 over a million MS MARCO passages on local disk, the median was {}&nbsp;ms per search."
+values = [{ at = "million_repeat_p50", format = ".1f" }]
 
 [[figure]]
 doc = "site/src/blog.html"

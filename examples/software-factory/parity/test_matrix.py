@@ -64,6 +64,7 @@ def test_reader(rows):
         }
     )
     resolved = {"a.rs", "a.py", "a.ts", "a.tsx", "a.js", "a.jsx", "a.c", "a.cpp", "a.go"}
+    resolved.update({"A.java", "A.cs", "A.kt", "A.scala", "a.swift", "a.php", "a.lua"})
     for path, row, source, _ in matrix.fixtures(False):
         if row["language"] in {"C", "C++", "Scala", "Swift", "Ruby", "Lua", "Shell"}:
             added.add(path)
@@ -75,7 +76,9 @@ def test_reader(rows):
         ):
             assert (rows[f"fyrr/{path}/{capability}"]["status"] == "passed") == (path in paths)
         if "call" in row["edges"].split():
-            assert (rows[f"fyrr/{path}/call"]["status"] == "passed") == (path in resolved)
+            assert (rows[f"fyrr/{path}/call"]["status"] == "passed") == (
+                path in resolved | {"a.rb", "a.sh"}
+            )
         if source is not None:
             for arm in ("native", "fyrr"):
                 assert rows[f"{arm}/{path}/text"]["status"] == "passed", path
@@ -268,6 +271,48 @@ def test_release_controls(rows, monkeypatch, tmp_path):
         assert changed[key]["status"] == "failed"
         assert rows["native/a.ipynb/text"]["status"] == "passed"
         assert matrix.release(clean | changed) == "blocked"
+
+    walk = matrix.graph.View.walk
+
+    def broken_walk(view, start, *, incoming=False):
+        edges = walk(view, start, incoming=incoming)
+        if incoming != callers or start[1] != seed:
+            return edges
+        if fault == "invent":
+            if start[2] != (458, 467):
+                return edges
+            use = (matrix.PROJECT, seed, (650, 659))
+            return [matrix.graph.Edge(None if incoming else start, use, start, "confirmed_call")]
+        if not edges:
+            return edges
+        if fault == "drop":
+            return [e for e in edges if e.use[1] != "panel.jsx"]
+        if fault == "duplicate":
+            return edges * 2
+        if fault == "target":
+            return [replace(edges[0], target=edges[1].target), edges[1]]
+        return [replace(edges[0], use=start)]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(matrix.graph.View, "walk", broken_walk)
+        for callers, seed, fault, path in (
+            (True, "generated.ts", "drop", "panel.jsx"),
+            (False, "form.tsx", "duplicate", "form.tsx"),
+            (False, "api/m.py", "target", "api/m.py"),
+            (True, "rebound.py", "site", "rebound.py"),
+            (True, "rebound.py", "invent", "rebound.py"),
+            (False, "rebound.py", "invent", "rebound.py"),
+        ):
+            changed = matrix.task_rows()
+            matrix.references(changed, {k: {} for k in matrix.CALLS}, lambda source: source)
+            bad, good = ("callers", "callees") if callers else ("callees", "callers")
+            key = "fyrr/shared/" + bad
+            assert changed[key]["status"] == "failed", (seed, fault)
+            assert {k for k, ok in changed[key]["metrics"].items() if not ok} == {"exact", path}
+            assert changed["fyrr/shared/" + good] == rows["fyrr/shared/" + good]
+            assert all(changed[f"fyrr/{k}/resolved"]["status"] == "passed" for k in matrix.CALLS)
+            assert matrix.release(clean | {key: changed[key]}) == "blocked"
+
     data = "// π\r\nfn Needle() {}".encode()
     name = "fyrr/a.rs/syntax"
     info: dict = {}
