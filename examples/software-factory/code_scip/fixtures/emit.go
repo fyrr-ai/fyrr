@@ -2,6 +2,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -12,7 +13,11 @@ import (
 
 func main() {
 	files := token.NewFileSet()
-	file, err := parser.ParseFile(files, "client.go", nil, 0)
+	source, err := os.ReadFile("client.go")
+	if err != nil {
+		panic(err)
+	}
+	file, err := parser.ParseFile(files, "client.go", source, 0)
 	if err != nil {
 		panic(err)
 	}
@@ -21,7 +26,8 @@ func main() {
 		Uses:       make(map[*ast.Ident]types.Object),
 		Selections: make(map[*ast.SelectorExpr]*types.Selection),
 	}
-	if _, err := new(types.Config).Check(os.Args[1], files, []*ast.File{file}, info); err != nil {
+	pkg, err := new(types.Config).Check(os.Args[1], files, []*ast.File{file}, info)
+	if err != nil {
 		panic(err)
 	}
 	calls := make(map[ast.Expr]string)
@@ -62,5 +68,17 @@ func main() {
 			}
 			fmt.Println(offset, n.Name, fn.FullName(), role)
 		}
+	}
+
+	// Compare just these two value method sets. Neither decides a dynamic call.
+	fmt.Printf("source %x\n", sha256.Sum256(source))
+	offset := func(obj types.Object) int { return files.PositionFor(obj.Pos(), false).Offset }
+	runner := pkg.Scope().Lookup("Runner").Type().(*types.Named)
+	iface := runner.Underlying().(*types.Interface)
+	for _, name := range []string{"Client", "Decoy"} {
+		value := pkg.Scope().Lookup(name).Type().(*types.Named)
+		method := types.NewMethodSet(value).Lookup(pkg, "Retry").Obj().(*types.Func)
+		fmt.Println("implements", offset(value.Obj()), value, offset(runner.Obj()), runner,
+			offset(method), method.FullName(), types.Implements(value, iface))
 	}
 }

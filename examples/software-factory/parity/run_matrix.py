@@ -402,6 +402,8 @@ USES = {
         (350, 356): ("client.go", (275, 281)),
         (377, 382): ("client.go", (342, 347)),
         (429, 435): ("client.go", (362, 368)),
+        (469, 474): ("client.go", (342, 347)),
+        (484, 489): ("client.go", (455, 460)),
     },
     "a.rs": {
         (4, 5): ("src/a.rs", (0, 44)),
@@ -473,6 +475,33 @@ def calls(view, path, gold, references=None):
     return row
 
 
+def go_implementation(view):
+    file = PROJECT, "client.go"
+    runner = (*file, (21, 27)), "example.org/client.Runner"
+    client = (*file, (362, 368)), "example.org/client.Client"
+    decoy = (*file, (455, 460)), "example.org/client.Decoy"
+    promoted = (*file, (306, 311)), "(example.org/client.Worker).Retry"
+    shadow = (*file, (491, 496)), "(example.org/client.Decoy).Retry"
+    dispatch = graph.Edge((*file, (169, 172)), (*file, (258, 263)), None, "possible_invocation")
+
+    def definition(site):
+        occurrence = view.definitions.get(site)
+        return site, occurrence.symbol if occurrence else None
+
+    observed = [e for e in view.edges if e.use == dispatch.use]
+    for origin, value in view.definitions.items():
+        if isinstance(value, excerpts.GoCheck):
+            interface = definition((*origin[:2], value.interface))
+            method = definition((*origin[:2], value.method))
+            observed.append((definition(origin), interface, method, value.implements))
+    return check(
+        2238,
+        "Miss the promoted method, accept a shadow with the wrong result or bind dynamic dispatch",
+        [(client, runner, promoted, True), (decoy, runner, shadow, False), dispatch],
+        observed,
+    )
+
+
 def walks(rows, original, changed, python, web, go):
     def call(path, caller, use, target):
         owner = (PROJECT, path, caller) if caller else None
@@ -503,6 +532,7 @@ def walks(rows, original, changed, python, web, go):
         *labelled("a.js", (49, 53)),
     ]
     go_calls = labelled("a.go", (116, 122), (169, 172), (391, 399))
+    rows["fyrr/a.go/implement"] = go_implementation(go)
     builds = [
         ("", go, go_calls),
         ("a/", original, [alias, *rust]),

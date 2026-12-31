@@ -18,3 +18,10 @@
 391 Promoted example.org/client.Promoted def
 429 Client example.org/client.Client ref
 438 Retry (example.org/client.Worker).Retry promoted
+455 Decoy example.org/client.Decoy type
+469 Alias example.org/client.Alias ref
+484 Decoy example.org/client.Decoy ref
+491 Retry (example.org/client.Decoy).Retry def
+source 4a3bbb8f73db612b9d9bebf832c7c9eb9755a1a989cf7c1039447e3a14321c89
+implements 362 example.org/client.Client 21 example.org/client.Runner 306 (example.org/client.Worker).Retry true
+implements 455 example.org/client.Decoy 21 example.org/client.Runner 491 (example.org/client.Decoy).Retry false

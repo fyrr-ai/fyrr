@@ -116,8 +116,13 @@ mise exec go@1.27.3 -- go run ../emit.go "$module" | diff - client.types
   `Client` embeds `Alias`, a local alias of `Worker`. The selection path
   from `go/types` marks `Client{}.Retry` as promoted. The loader checks
   both type references and the concrete receiver of `Worker.Retry`.
-  The same name on `runner.Retry` identifies an interface method and
-  leaves the target unknown. This single-package example has no imports.
+  The exporter also records the source digest, the method selected by
+  `types.NewMethodSet` and the result of `types.Implements` for two values.
+  `Client` implements `Runner` through the promoted method. `Decoy` embeds
+  the same alias, but its own `Retry(int) bool` shadows `Retry(int) int`.
+  The loader checks these declarations and signatures against the pinned
+  source. Neither result determines the target of `runner.Retry`. This
+  single-package example has no imports.
 
 The [loader](excerpts.py) accepts only these fixtures. It checks the build
 stamp and pinned hashes, including `meter.h` and `go.mod`, before matching

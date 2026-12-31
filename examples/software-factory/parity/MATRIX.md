@@ -7,8 +7,8 @@ measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable | Exit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Offline | 735 | 0 | 2,356 | 357 | 2 |
-| With held-out files | 744 | 0 | 2,347 | 357 | 2 |
+| Offline | 736 | 0 | 2,355 | 357 | 2 |
+| With held-out files | 745 | 0 | 2,346 | 357 | 2 |
 
 ## Reproduce from the repository root
 
@@ -140,8 +140,11 @@ three windows have no structural labels. Null means unmeasured.
   files. A separate shell sample checks syntax alone. Clang 21.1.8 and
   Go 1.27.3 excerpts cover function references. The Go `embed` row checks
   the two type references from `Client` through `Alias` to `Worker` and
-  the promoted call to `Worker.Retry`. Dispatch through `Runner` stays
-  uncertain. The `implement` row remains untested.
+  the promoted call to `Worker.Retry`. The `implement` row checks the
+  compiler's two value method sets against `Runner` by identity and byte
+  range. `Client` satisfies it through `Worker.Retry`. `Decoy` embeds the
+  same alias but shadows the method with a different result type.
+  Dispatch through `Runner` must stay uncertain.
   The Python `inherit` and `override` rows check each base reference,
   the receiver and the selected method value in `methods()`. Both require
   `svc.run(order)` to remain uncertain despite its static `Service.run`
@@ -169,7 +172,7 @@ three windows have no structural labels. Null means unmeasured.
   | `a.sh` | `orders.sh` | n/e | 0 | n/e | n/e |
   | `a.c` | `meter.c` | 1/2 | 1 | 2/2 | 2/2 |
   | `a.cpp` | `orders.cpp` | 2/5 | 1 | 3/3 | 3/3 |
-  | `a.go` | `client.go` | 3/4 | 6 | 9/9 | 9/9 |
+  | `a.go` | `client.go` | 3/4 | 8 | 11/11 | 11/11 |
   | `a.rs` | `src/lib.rs` | 3/4 | 9 | 12/12 | 12/12 |
   | `a.py` | `service.py` | 1/3 | 14 | 15/15 | 15/15 |
   | `a.ts` | `app.ts` | 2/5 | 8 | 10/10 | 10/10 |

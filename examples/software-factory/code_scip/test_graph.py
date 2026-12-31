@@ -515,8 +515,11 @@ def test_excerpt_size(tmp_path, monkeypatch):
     # Pad the final row so it remains valid at either side of the byte limit.
     data = (MATRIX / "client.types").read_bytes().rstrip().ljust(LIMIT + 1)
     hashes = {p: digest(source) for p, source in sources.items()}
-    hashes["client.types"] = digest(data)
+    hashes["client.types"] = digest(data[:-1])
     load_excerpt("client.go", A, sources, (A, hashes, digest(data[:-1]), data[:-1]))
+    hashes["client.types"] = digest(data)
+    with pytest.raises(ValueError):
+        load_excerpt("client.go", A, sources, (A, hashes, digest(data[:-1]), data[:-1]))
     with pytest.raises(ValueError):
         load_excerpt("client.go", A, sources, (A, hashes, digest(data), data))
     # Reject the file on disk before asking the reader for any source bytes.
@@ -608,9 +611,20 @@ def test_untrusted_excerpts():
                 ]
             )
         else:
+            positive, negative = data.splitlines(keepends=True)[-2:]
             invalid.extend(
                 [
                     data + data.splitlines(keepends=True)[-1],
+                    data.removesuffix(negative),
+                    data.replace(positive, negative),
+                    data.replace(b"implements 362", b"implements 363"),
+                    data.replace(b"21 example.org/client.Runner", b"275 example.org/client.Worker"),
+                    data.replace(
+                        b"306 (example.org/client.Worker)", b"491 (example.org/client.Decoy)"
+                    ),
+                    data.replace(b"Retry true", b"Retry false"),
+                    data.replace(b"Retry false", b"Retry true"),
+                    data.replace(b"469 Alias example.org/client.Alias ref\n", b""),
                     data.replace(b"retry value", b"retry unknown"),
                     data.replace(b"client.retry", b"client.other"),
                     data.replace(b"client.retry value", b"missing.retry value"),
@@ -627,25 +641,31 @@ def test_untrusted_excerpts():
             )
             # Recompute digests for altered inputs so the parser and value checks see them.
             source = sources[name]
+            shadow = source + b"\nfunc (Client) Retry(x int) int { return 7 }\n"
             definitions = b"".join(row for row in data.splitlines(True) if row.endswith(b" def\n"))
             for changed, excerpt in (
                 (source + b"\nfunc broken(", definitions),
                 (source.replace(b"fn := retry", b"fn =  retry"), data),
+                (source.replace(b"Retry(int) int", b"Retry(int) any"), data),
+                (shadow, data.replace(hashes[name].encode(), digest(shadow).encode())),
                 (source.ljust(LIMIT), data),
             ):
+                pins = hashes | {name: digest(changed), artifact: digest(excerpt)}
                 with pytest.raises(ValueError):
                     load_excerpt(
                         name,
                         A,
                         sources | {name: changed},
-                        (A, hashes | {name: digest(changed)}, digest(excerpt), excerpt),
+                        (A, pins, digest(excerpt), excerpt),
                     )
             with pytest.raises(ValueError):
                 load_excerpt(name, A, {name: source}, build)
         for bad in invalid:
             assert bad != data
             with pytest.raises(ValueError):
-                load_excerpt(name, A, sources, (A, hashes, digest(bad), bad))
+                load_excerpt(
+                    name, A, sources, (A, hashes | {artifact: digest(bad)}, digest(bad), bad)
+                )
 
 
 def test_untrusted_input():
