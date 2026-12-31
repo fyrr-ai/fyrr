@@ -375,7 +375,7 @@ texts = [
 [[limit]]
 doc = "docs/guides/bulk-loading.md"
 texts = [
-  "A request is at most 50,000 rows and 256 MiB, and a row is at most 1 MiB, with at most 16 KiB of text",
+  "A request is at most 50,000 rows and 256 MiB. A single-text row is at most 1 MiB, with at most 16 KiB of text",
   "clients of fyrr stop after 30 seconds by default",
 ]
 
@@ -711,7 +711,8 @@ texts = [
   "A busy one publishes for about 10 seconds",
   "expect to wait about 10 seconds for each process",
   "| Body | 256 MiB, or",
-  "| One row | 1 MiB |",
+  "[`writer.document_max_bytes`](reader-writer.md#document-size) (8 MiB by default)",
+  "| One row excluding [section text](#sections-needs-v030) | 1 MiB |",
   "| Text of a row or section | 16 KiB |",
   "| `settings` | 64 KiB |",
   "with 512 bytes for each row | 1.5 GiB |",
@@ -720,7 +721,8 @@ texts = [
   "and 8 MiB for each body",
   "A `string` holds 4096 bytes.",
   "the path exceeds 4096 bytes, or `If-Match` or `Idempotency-Key` exceeds 256 bytes.",
-  "One row is over 1 MiB.",
+  "If any upsert exceeds 1 MiB",
+  "One row exceeds 1 MiB excluding section text,",
   "One text is over 16 KiB.",
   "`settings` is over 64 KiB.",
   "it must arrive within 5 seconds.",

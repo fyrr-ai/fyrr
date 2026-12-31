@@ -3,10 +3,14 @@
 use super::*;
 
 pub(super) async fn write_key(writer: &Writer) -> Value {
+    write_key_for(writer, "dense-fixture").await
+}
+
+pub(super) async fn write_key_for(writer: &Writer, namespace: &str) -> Value {
     let response = writer
         .client
         .post(format!(
-            "{}/v1/namespaces/dense-fixture/write-key",
+            "{}/v1/namespaces/{namespace}/write-key",
             writer.base
         ))
         .bearer_auth(secret(ADMIN_KEY))

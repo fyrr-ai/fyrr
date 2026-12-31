@@ -230,6 +230,18 @@ staff can read the first page and operations can read both.
   [same limit as a single text](#rows), even if the namespace uses another
   key for the row's text.
   `"sections":null` selects the single-text form.
+- To check the [row limit](#request-limits), count the bytes of the row's
+  JSON in UTF-8 as if every section's `text` were `""`. Locations, readers and
+  vectors still count. The original request must fit the body limit.
+- If any upsert exceeds 1 MiB **including** section text and the namespace
+  already exists, use only its existing schema. Omit `settings` (even unchanged),
+  `delete_where` and `patch_where`. A new attribute on even a small row in
+  the same request also causes `413 row_too_large`. The usual
+  `409 idempotency_schema_change` takes precedence for keyed schema changes.
+  You can supply settings when the request creates the namespace.
+- After JSON decoding, all section texts together must fit
+  [`writer.document_max_bytes`](reader-writer.md#document-size) (8 MiB by
+  default). The writer replaces all sections together under one document ID.
 - A `location` has a `kind`, an optional `label` and an optional unsigned 32-bit
   `index`. The [ID and metadata limits](limits.md) apply to the kind and
   label. Use distinct, stable locations. They determine record IDs. At most
@@ -367,7 +379,8 @@ refused later.
   with `503 busy` when it finishes. A slow upsert cannot undo a delete that went ahead.
 - **Complete writes** to the same documents keep their order. Filters, settings, namespace
   creation and schema changes count as touching every document in that namespace.
-  The writer can publish other writes as each is ready.
+  A delete or a change to the readers of a document waits for an earlier complete
+  upsert of that document, including any embeddings.
 - **Waiting requests share a publication**, up to 1,000,000 rows and
   `writer.commit.group_max_bytes`.
 - **At most 8 complete requests at once.** This includes `/write-key` requests. The ninth
@@ -380,8 +393,12 @@ refused later.
 - **Two writers for one namespace** take turns. A busy one publishes for about 10 seconds
   and then pauses for half a second. So expect to wait about 10 seconds for each process
   ahead of you, plus any publication or maintenance in progress.
-- **Slow embeddings** of one request do not stop others. But a request that creates a
-  namespace or adds attributes is prepared alone, after the ones before it.
+- **Slow embeddings.** Send a delete or a change to readers by ID in a separate
+  request. It can pass an upsert waiting for embeddings once the writer knows
+  the requests touch different documents. It may still wait for a shared
+  publication or for an intervening request that touches both documents or
+  the whole namespace. A request that creates a namespace or adds attributes
+  is prepared alone, after the ones before it.
 - **Revoking a key** does not cancel a request that was already accepted.
 - **Idle namespaces cost nothing.** Without waiting writes, the committer regularly checks
   only the configured namespace.
@@ -392,7 +409,7 @@ refused later.
 | --- | --- | --- |
 | Body | 256 MiB, or `writer.commit.group_max_bytes` if that is less | `413 body_too_large` |
 | Upserts, patches and deletes together | 50,000 | `413 too_many_rows` |
-| One row | 1 MiB | `413 row_too_large` |
+| One row excluding [section text](#sections-needs-v030) | 1 MiB | `413 row_too_large` |
 | Text of a row or section | 16 KiB | `413 text_too_large` |
 | `settings` | 64 KiB | `413 settings_too_large` |
 | Records of the request | `writer.commit.group_max_bytes` | `413 request_too_large` |
@@ -414,8 +431,9 @@ written. Wait a second and send the whole request again.
 **Many documents.** `upsert_batches` in the Python client and `upsertBatches` in the
 TypeScript client split a finite list into requests, in order. The defaults are 1,000 rows
 and 8 MiB for each body, and a repeated ID starts a new request. Send each one with `write`
-and check its answer before the next. Earlier requests stay written when a later one fails,
-so keep changes that belong together in one `write`.
+and check its answer before the next. For a sectioned row over the batching helper's
+limit, send the document directly with `write`. Earlier requests stay written when a later
+one fails, so keep changes that belong together in one `write`.
 
 ## Changing the schema
 
@@ -678,8 +696,8 @@ that it [inferred](tuning.md#inferred-attributes).
 | `body_too_large` | `413` | The body is over its limit. | Split the request. |
 | `too_many_rows` | `413` | More than 50,000 upserts, patches and deletes. | Split the request. |
 | `request_too_large` | `413` | The records, or their readers and metadata, are too large together. | Split the request. |
-| `row_too_large` | `413` | One row is over 1 MiB. | Shorten the row. |
-| `text_too_large` | `413` | One text is over 16 KiB. | Split the text into several rows. |
+| `row_too_large` | `413` | One row exceeds 1 MiB excluding section text, or the request cannot use the [section text exception](#sections-needs-v030). | Shorten the row, or send sectioned documents with an existing schema and no settings or filter writes. |
+| `text_too_large` | `413` | One text is over 16 KiB. | Split the text into [sections](#sections-needs-v030). |
 | `document_too_large` | `413` | One document is over the writer's [`document_max_bytes`](reader-writer.md#writer) or `commit.group_max_bytes`. | Shorten it, or raise the setting. |
 | `settings_too_large` | `413` | `settings` is over 64 KiB. | Shorten it. |
 | `request_timeout` | `408` | The body arrived too slowly. For `PATCH` and `DELETE` it must arrive within 5 seconds. | Send smaller requests. |

@@ -490,48 +490,146 @@ async fn identity_write_api_concurrent_requests_inferring_attributes_both_succee
 }
 
 /// A request that arrives while an earlier one on the same documents waits for
-/// its embeddings is published after it: its upsert wins and its delete holds,
-/// as when they were prepared one after the other.
+/// its embeddings is published after it. Its replacement, delete and reader
+/// change hold even if the earlier response is lost and retried after restart.
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_a_later_request_on_the_same_documents_is_published_after_an_earlier_one_on_storage()
  {
-    let (config, root, writer) = started("open = true").await;
-    embed(&root, &["embedded text"]);
-    let row =
-        |id: &str, tag: &str| json!({"id": id, "text": id, "vector": vector(0, 1024), "tag": tag});
-    // A namespace infers attributes once it has a publication.
-    let first = json!({"upserts": [{"id": "first", "text": "first", "vector": vector(0, 1024)}]});
-    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &first).await.0, 200);
-    let seed = json!({"upserts": [row("same", "seed"), row("gone", "seed")]});
-    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &seed).await.0, 200);
-    root.embedding.hold();
-    let earlier = json!({"upserts": [
-        {"id": "same", "text": "embedded text", "tag": "earlier"},
-        {"id": "gone", "text": "embedded text", "tag": "earlier"},
-    ]});
-    let later = json!({"upserts": [row("same", "later")], "deletes": ["gone"]});
-    let (earlier, later) = tokio::join!(writer.post(WRITE_KEY, "dense-fixture", &earlier), async {
-        held(&root, "embedded text").await;
-        let post = writer.post(WRITE_KEY, "dense-fixture", &later);
-        tokio::pin!(post);
-        // Long enough for the later one to be published first if it could be.
-        let early = tokio::time::timeout(Duration::from_secs(3), post.as_mut()).await;
-        root.embedding.release();
-        match early {
-            Ok(answer) => answer,
-            Err(_) => post.await,
+    use super::super::http_reader::Reader;
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "[writer.serve]\nmaintenance=false");
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
+        "roles=['read','admin']\nreaders=['usr:x']",
+        "roles=['read','admin']\nreaders=['usr:y']",
+        1,
+    );
+    std::fs::write(&config, text).unwrap();
+    let writer = Writer::start(&config, &root, address).await;
+    let page = "x".repeat(16384);
+    embed(&root, &["embedded text", &page]);
+    let row = |id: &str, tag: &str| {
+        json!({"id":id,"text":id,"vector":vector(0,1024),
+        "tag":tag,"readers":["usr:x","usr:y"]})
+    };
+    let post = async |body: &Value| writer.post(ADMIN_KEY, "dense-fixture", body).await;
+    let seed = json!({"settings":{"attributes":{"tag":"string"}},
+        "upserts":[row("same","seed"),row("gone","seed"),row("private","seed"),
+                   row("other","seed"),row("unrelated","seed")]});
+    assert_eq!(post(&seed).await.0, 200);
+    let sections = (0..64)
+        .map(|i| json!({"text":page,"location":{"kind":"page","index":i}}))
+        .collect::<Vec<_>>();
+    let book = |id| json!({"id":id,"sections":sections,"readers":["usr:x","usr:y"]});
+    let never = json!({"field":"tag","op":"eq","value":"missing"});
+    let key = super::lost_answers::write_key(&writer).await;
+    let calls = root.embedding.calls();
+    let before = hosts::publication(&config).await.1.publication_id;
+    let mut new_field = book("private");
+    new_field["extra"] = json!(1);
+    new_field["readers"] = json!(["usr:y"]);
+    for body in [
+        json!({"upserts":[new_field]}),
+        json!({"upserts":[{"id":"small","text":"embedded text","extra":1},book("private")]}),
+        json!({"settings":seed["settings"],"upserts":[book("private")]}),
+        json!({"delete_where":never,"upserts":[book("private")]}),
+        json!({"patch_where":{"filter":never,"set":{"tag":"updated"}},"upserts":[book("private")]}),
+    ] {
+        assert_eq!(post(&body).await, (413, json!({"error":"row_too_large"})));
+    }
+    assert_eq!(
+        post(&json!({"idempotency_key":key,"upserts":[new_field]})).await,
+        (409, json!({"error":"idempotency_schema_change"}))
+    );
+    assert_eq!(root.embedding.calls(), calls);
+    assert_eq!(hosts::publication(&config).await.1.publication_id, before);
+
+    let visible = async |reader: &Reader, id: &str, expected: [bool; 2]| {
+        for (key, allowed) in [READ_KEY, RECALL_KEY].into_iter().zip(expected) {
+            let (status, result) = reader
+                .post(
+                    secret(key),
+                    "dense-fixture/fetch",
+                    &json!({"source_id":"_api","root_id":id,"consistency":"strong"}),
+                )
+                .await;
+            assert_eq!(status, 200, "{result}");
+            assert_eq!(
+                result["documents"].as_array().unwrap().len(),
+                usize::from(allowed),
+                "{id}"
+            );
         }
-    });
-    assert_eq!(earlier, (200, json!({"upserted": 2, "deleted": 0})));
-    assert_eq!(later, (200, json!({"upserted": 1, "deleted": 1})));
+    };
+    let reader = Reader::start_http(&config, &root).await;
+    visible(&reader, "private", [true, true]).await;
+    root.embedding.hold();
+    let earlier = json!({"idempotency_key":key,"upserts":[
+        {"id":"same","text":"embedded text","tag":"earlier"}, book("gone"), book("private")
+    ]});
+    // Lose the response after the service has detached the write.
+    tokio::select! {
+        answer = post(&earlier) => panic!("write ended before embedding: {answer:?}"),
+        () = held(&root, "embedded text") => {}
+    }
+    let revoke = |id| json!({"id":id,"readers":["usr:y"]});
+    let independent = json!({"patches":[revoke("other")],"deletes":["unrelated"]});
+    let answer = tokio::time::timeout(Duration::from_secs(10), post(&independent))
+        .await
+        .unwrap();
+    assert_eq!(answer.0, 200, "{answer:?}");
+    visible(&reader, "other", [false, true]).await;
+    visible(&reader, "unrelated", [false, false]).await;
+    let later =
+        json!({"upserts":[row("same","later")],"deletes":["gone"],"patches":[revoke("private")]});
+    {
+        let answer = post(&later);
+        tokio::pin!(answer);
+        let early = tokio::time::timeout(Duration::from_secs(3), answer.as_mut()).await;
+        root.embedding.release();
+        assert!(early.is_err(), "overlapping write passed a held upsert");
+        assert_eq!(
+            answer.await,
+            (
+                200,
+                json!({"upserted":1,"deleted":1,"patched":1,"skipped":0})
+            )
+        );
+    }
+    let check = async |reader: &Reader| {
+        visible(reader, "private", [false, true]).await;
+        visible(reader, "gone", [false, false]).await;
+        visible(reader, "other", [false, true]).await;
+    };
+    check(&reader).await;
+    drop(reader);
+    drop(writer);
+    let writer = Writer::start(&config, &root, address).await;
+    let reader = Reader::start_http(&config, &root).await;
+    check(&reader).await;
+    let before = hosts::publication(&config).await.1.publication_id;
+    let calls = root.embedding.calls();
+    assert_eq!(
+        writer.post(ADMIN_KEY, "dense-fixture", &earlier).await,
+        (200, json!({"upserted":3,"deleted":0}))
+    );
+    assert_eq!(root.embedding.calls(), calls);
+    assert_eq!(hosts::publication(&config).await.1.publication_id, before);
+    check(&reader).await;
     assert_eq!(stored(&config, "root_id = 'gone'").await.num_rows(), 0);
+    assert_eq!(
+        stored(&config, "root_id = 'private'").await.num_rows(),
+        sections.len()
+    );
     assert_eq!(
         stored(&config, "root_id = 'same' AND tag = 'later'")
             .await
             .num_rows(),
         1
     );
+    drop(reader);
+    drop(writer);
     std::fs::remove_dir_all(root).unwrap();
 }
 

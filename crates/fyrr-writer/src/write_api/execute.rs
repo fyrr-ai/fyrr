@@ -404,6 +404,17 @@ pub(super) async fn execute(
     if changes_schema && retry.is_some() {
         return Err(ApiError::KEY_SCHEMA);
     }
+    // Keep an oversized upsert from making the whole namespace wait for
+    // its embeddings. Refuse before taking the gate alone, after retries.
+    if existing.is_some()
+        && (changes_schema
+            || requested.is_some()
+            || body.delete_where.is_some()
+            || body.patch_where.is_some())
+        && body.has_large_upsert()
+    {
+        return Err(ApiError::ROW_TOO_LARGE);
+    }
     let (shared, alone) = if changes_schema {
         drop(shared_turn);
         (None, Some(gate.clone().write_owned().await))

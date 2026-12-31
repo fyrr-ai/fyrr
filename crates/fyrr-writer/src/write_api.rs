@@ -67,8 +67,8 @@ use schema::{
 const BODY_IDLE: Duration = Duration::from_secs(30);
 /// How long receiving the entire body may take, even if chunks keep trickling in.
 const BODY_TIMEOUT: Duration = Duration::from_secs(300);
-/// The most a row, or the settings of a request, may take of the body before it
-/// is read as a tree: a row holds a text of 16 KiB and attributes of 4 KiB each.
+/// The most a row may take of the body apart from section text strings.
+/// Only those strings can grow with the document, never a vector or attribute.
 pub(crate) const ROW_MAX_BYTES: usize = 1 << 20;
 const SETTINGS_MAX_BYTES: usize = 64 << 10;
 /// Uploads in progress, independent of requests being prepared or committed.

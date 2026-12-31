@@ -67,10 +67,11 @@ done
 ```
 
 **To load fast,** use large batches first. A request is at most 50,000 rows and
-256 MiB, and a row is at most 1 MiB, with at most 16 KiB of text ([request
-limits](../http-write.md#request-limits)). If that is not enough, send
-several batches at the same time, and never the same `id` in two of them. The writer takes 8
-requests at a time and answers a ninth with `503 busy`.
+256 MiB. A single-text row is at most 1 MiB, with at most 16 KiB of text
+([request limits](../http-write.md#request-limits)). For a longer document, use
+[sections](../http-write.md#sections-needs-v030) in one row (needs v0.3.0).
+To load more documents, send several batches at the same time, and never the same `id`
+in two of them. The writer takes 8 requests at a time and answers a ninth with `503 busy`.
 
 **Set the timeout of your HTTP client above 10 minutes.** A write can wait that long behind
 [maintenance](../operations.md#maintenance-and-waiting-writes). The Python and TypeScript

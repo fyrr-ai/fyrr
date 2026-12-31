@@ -84,6 +84,10 @@ name = "a patch of an attribute not declared before"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { patches = [{ id = "a", undeclared = 1 }] } }
 
 [[step]]
+name = "one document with section vectors and an inferred attribute"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "book", readers = ["grp:allow"], edition = 1, sections = [{ text = "Čaj", vector = { "$vector" = 1 } }, { text = "tea", location = { kind = "page", index = 2 }, readers = [], vector = { "$vector" = 2 } }] }] }, want = 200 }
+
+[[step]]
 name = "stop the writer"
 stop = "writer"
 requests = false
