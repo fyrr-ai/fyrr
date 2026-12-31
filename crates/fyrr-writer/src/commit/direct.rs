@@ -50,6 +50,9 @@ impl Write {
     /// The same calculation for the stored receipt and the HTTP answer.
     pub(super) fn result(&self, outcome: &Outcome) -> Result<WriteResponse, ApiError> {
         let id = &self.envelope.envelope_id;
+        if outcome.stale.contains(id) {
+            return Err(ApiError::KEY_INVALID);
+        }
         if outcome.rejected.contains(id) {
             return Err(ApiError::REJECTED);
         }

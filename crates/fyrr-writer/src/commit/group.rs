@@ -22,6 +22,8 @@ pub(crate) struct Outcome {
     pub(crate) rejected: Vec<String>,
     /// The IDs of the API's writes that end unpublished, as their rows were not read.
     pub(crate) unread: Vec<String>,
+    /// API requests refused because a document changed after key issuance.
+    pub(crate) stale: BTreeSet<String>,
     pub(crate) applied: BTreeMap<String, crate::apply::Applied>,
     /// True when the group attempted a fenced `head.writes` CAS without a new
     /// content manifest (`skipped && recorded`).
@@ -166,6 +168,13 @@ pub(crate) async fn commit_as(
     let writes = api.as_ref().map(|group| group.writes);
     if let Some(group) = api {
         work.queued = group.queued;
+        for write in group.writes {
+            if let Some(issued) = write.retry.as_ref().and_then(|r| r.issued) {
+                work.written
+                    .issued
+                    .insert(write.envelope.envelope_id.clone(), issued);
+            }
+        }
     }
     work.apply_groups(
         &non_content,
@@ -175,6 +184,10 @@ pub(crate) async fn commit_as(
         deferred.as_mut(),
     )
     .await?;
+    if !work.written.stale.is_empty() {
+        outcome.stale = std::mem::take(&mut work.written.stale);
+        envelopes.retain(|e| !outcome.stale.contains(&e.envelope_id));
+    }
     // Envelopes whose deferred `verify_files` failed on a warm commit (API
     // unread or file-binding refusal) leave `envelopes` here, matching
     // `accept_envelopes` before `verify_content` and the idle return on a

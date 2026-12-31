@@ -533,8 +533,8 @@ async fn identity_write_api_a_later_request_on_the_same_documents_is_published_a
         json!({"upserts":[new_field]}),
         json!({"upserts":[{"id":"small","text":"embedded text","extra":1},book("private")]}),
         json!({"settings":seed["settings"],"upserts":[book("private")]}),
-        json!({"delete_where":never,"upserts":[book("private")]}),
-        json!({"patch_where":{"filter":never,"set":{"tag":"updated"}},"upserts":[book("private")]}),
+        json!({"idempotency_key":key,"delete_where":never,"upserts":[book("private")]}),
+        json!({"idempotency_key":key,"patch_where":{"filter":never,"set":{"tag":"updated"}},"upserts":[book("private")]}),
     ] {
         assert_eq!(post(&body).await, (413, json!({"error":"row_too_large"})));
     }
@@ -628,6 +628,81 @@ async fn identity_write_api_a_later_request_on_the_same_documents_is_published_a
             .num_rows(),
         1
     );
+    // A second service can commit while this one is still embedding.
+    let mut writer = writer;
+    let other = another(&config, &root, address, "second").await;
+    embed(&root, &["paused", "interrupted"]);
+    let stale = (409, json!({"error":"idempotency_key_invalid"}));
+    let upsert = |key: Value, text: &str| {
+        json!({"idempotency_key":key,
+        "upserts":[book("same"),{"id":"sibling","text":text}],
+        "patches":[{"id":"private","tag":"old"}]})
+    };
+    let paused = upsert(super::lost_answers::write_key(&writer).await, "paused");
+    root.embedding.hold();
+    let (answer, before) = tokio::join!(writer.post(ADMIN_KEY, "dense-fixture", &paused), async {
+        held(&root, "paused").await;
+        let change = json!({"patches":[revoke("same")],"deletes":["other"]});
+        assert_eq!(other.post(ADMIN_KEY, "dense-fixture", &change).await.0, 200);
+        visible(&reader, "same", [false, true]).await;
+        let before = hosts::publication(&config).await.1.publication_id;
+        root.embedding.release();
+        before
+    });
+    assert_eq!(answer, stale);
+    assert_eq!(hosts::publication(&config).await.1.publication_id, before);
+
+    // Lose the process before any receipt. Even a delete of an absent
+    // sibling must fence the entire request on a fresh process.
+    let interrupted = upsert(super::lost_answers::write_key(&writer).await, "interrupted");
+    root.embedding.hold();
+    tokio::select! {
+        answer = writer.post(ADMIN_KEY, "dense-fixture", &interrupted) => panic!("{answer:?}"),
+        () = held(&root, "interrupted") => {}
+    }
+    writer.child.kill().unwrap();
+    drop(writer);
+    root.embedding.release();
+    let delete = json!({"deletes":["sibling"]});
+    assert_eq!(other.post(ADMIN_KEY, "dense-fixture", &delete).await.0, 200);
+    drop(other);
+    let _spill = crate::common::park("api-memory");
+    let writer = Writer::start(&config, &root, address).await;
+    let before = hosts::publication(&config).await.1.publication_id;
+    let data = objects(&config, "dataset.lance/data");
+    assert_eq!(
+        writer.post(ADMIN_KEY, "dense-fixture", &interrupted).await,
+        stale
+    );
+    assert_eq!(hosts::publication(&config).await.1.publication_id, before);
+    visible(&reader, "same", [false, true]).await;
+    assert_eq!(stored(&config, "root_id = 'sibling'").await.num_rows(), 0);
+
+    removed(&config, &data).await;
+    // Both requests wait for one publication. A stale delete in the
+    // second must refuse its upsert too, before any condition can skip it.
+    let key = super::lost_answers::write_key(&writer).await;
+    let second = json!({"idempotency_key":key,"upserts":[book("other")],
+        "deletes":["same"],"conditions":{"same":never}});
+    let first = json!({"upserts":[row("same","fresh")]});
+    let post = async |body: &Value| writer.post(ADMIN_KEY, "dense-fixture", body).await;
+    let lease = held_lease(&config).await;
+    let files = objects(&config, "dataset.lance/data").len();
+    let (a, b, ()) = tokio::join!(
+        post(&first),
+        async {
+            staged(&config, files, 1).await;
+            post(&second).await
+        },
+        async {
+            enqueued(&writer, &config, files, 2).await;
+            lease.release().await.unwrap();
+        }
+    );
+    assert_eq!(a.0, 200);
+    assert_eq!(b, stale);
+    visible(&reader, "other", [false, false]).await;
+    assert_eq!(stored(&config, "tag = 'fresh'").await.num_rows(), 1);
     drop(reader);
     drop(writer);
     std::fs::remove_dir_all(root).unwrap();

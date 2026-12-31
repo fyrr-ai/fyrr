@@ -1558,10 +1558,20 @@ async fn identity_write_api_mixed_inputs_on_storage() {
             let mut book = json!({"id":"a","edition":1,"readers":["usr:x"],"sections":sections});
             assert_eq!(
                 writer
+                    .post(ADMIN_KEY, "books", &json!({"upserts":[book]}))
+                    .await,
+                (413, json!({"error":"row_too_large"}))
+            );
+            let seed = json!({"settings":{"attributes":{"edition":"int"}},
+                "upserts":[{"id":"a","text":"first","readers":["usr:x"]}]});
+            assert_eq!(writer.post(ADMIN_KEY, "books", &seed).await.0, 200);
+            let key = async || super::lost_answers::write_key_for(&writer, "books").await;
+            assert_eq!(
+                writer
                     .post(
                         ADMIN_KEY,
                         "books",
-                        &json!({"settings":{"attributes":{"edition":"int"}},"upserts":[book]})
+                        &json!({"idempotency_key":key().await,"upserts":[book]})
                     )
                     .await,
                 (200, json!({"upserted":1,"deleted":0}))
@@ -1630,7 +1640,7 @@ async fn identity_write_api_mixed_inputs_on_storage() {
                     "document_too_large",
                 ),
             ] {
-                let request = json!({"upserts":[{"id":"a","text":"replacement"},bad]});
+                let request = json!({"idempotency_key":key().await,"upserts":[{"id":"a","text":"replacement"},bad]});
                 assert_eq!(
                     writer.post(ADMIN_KEY, "books", &request).await,
                     (413, json!({"error":code}))
@@ -1638,7 +1648,7 @@ async fn identity_write_api_mixed_inputs_on_storage() {
                 assert_eq!(hosts::publication(&books).await.1.publication_id, before);
             }
             book["edition"] = json!(2);
-            let retry = json!({"upserts":[book],"idempotency_key":super::lost_answers::write_key_for(&writer, "books").await});
+            let retry = json!({"upserts":[book],"idempotency_key":key().await});
             assert_eq!(post(retry.clone()).await["upserted"], 1);
             let updated = hosts::publication(&books).await.1.publication_id;
             assert_ne!(first, revision(2).await);

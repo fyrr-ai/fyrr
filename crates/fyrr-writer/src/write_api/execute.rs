@@ -348,6 +348,10 @@ pub(super) async fn execute(
         spent,
         turn,
     } = held;
+    let large = body.has_large_upsert();
+    if large && key.is_none() {
+        return Err(ApiError::ROW_TOO_LARGE);
+    }
     if key.is_some() && body.settings.is_some() {
         return Err(ApiError::KEY_SCHEMA);
     }
@@ -374,7 +378,7 @@ pub(super) async fn execute(
             .as_ref()
             .filter(|(h, _)| h.content.is_some())
             .ok_or(ApiError::KEY_INVALID)?;
-        let retry = Retry::bind(head, &subject, &key, payload)?;
+        let retry = Retry::bind(head, &subject, &key, payload, large)?;
         if let Some(receipt) = retry.lookup(head)? {
             drop((turn, shared_turn, room, body));
             durable(config).await?;
@@ -404,14 +408,12 @@ pub(super) async fn execute(
     if changes_schema && retry.is_some() {
         return Err(ApiError::KEY_SCHEMA);
     }
-    // Keep an oversized upsert from making the whole namespace wait for
-    // its embeddings. Refuse before taking the gate alone, after retries.
-    if existing.is_some()
-        && (changes_schema
-            || requested.is_some()
+    // A legacy key can replay a receipt but has no publication to
+    // compare. Filters would also touch documents outside the request.
+    if large
+        && (retry.as_ref().is_none_or(|r| r.issued.is_none())
             || body.delete_where.is_some()
             || body.patch_where.is_some())
-        && body.has_large_upsert()
     {
         return Err(ApiError::ROW_TOO_LARGE);
     }
