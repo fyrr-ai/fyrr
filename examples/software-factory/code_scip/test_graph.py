@@ -282,6 +282,7 @@ def test_matrix():
     assert all(e.target is None or e.use[0] == e.target[0] for e in graph.edges)
     for caller, callee in (
         ("c:@F@run", "c:@F@retry"),
+        ("example.org/client.Promoted", "(example.org/client.Worker).Retry"),
         ("example.org/client.Run", "example.org/client.helper"),
         ("example.org/client.helper", "example.org/client.retry"),
     ):
@@ -415,7 +416,7 @@ def test_matrix():
     [
         ("meter.c", (1, 2)),
         ("orders.cpp", (2, 5)),
-        ("client.go", (2, 3)),
+        ("client.go", (3, 4)),
         ("Orders.java", (2, 3)),
         ("Orders.cs", (2, 3)),
         ("Orders.kt", (2, 3)),
@@ -441,6 +442,23 @@ def test_excerpt_visibility(path, coverage):
             for e in current.edges
         )
         assert len({e.target for e in current.edges if e.target}) == coverage[0]
+
+    if path == "client.go":
+        # A second definition remains ambiguous even if the other file is hidden.
+        method = site(current, "(example.org/client.Worker).Retry")
+        duplicate = {"other.go": ("go", [current.definitions[method]])}
+        ambiguous = replace(
+            index,
+            syntax=index.syntax | {"other.go": index.syntax[path]},
+            documents=index.documents | duplicate,
+        )
+        denied = View({APP: ambiguous}, {APP: A}, lambda _, name: name != "other.go")
+        assert "other.go" not in repr(vars(denied))
+        assert not view(ambiguous).walk(method, incoming=True)
+        assert denied.coverage[APP, path].semantic_coverage == (2, 4)
+        assert not denied.walk(method, incoming=True)
+        uncertain = [e for e in denied.edges if e.kind == "possible_invocation"]
+        assert [(e.use[2], e.target) for e in uncertain] == [((258, 263), None), ((438, 443), None)]
 
     hidden = View({APP: index}, {APP: A}, lambda _, name: name != path)
     assert not hidden.edges and not hidden.definitions
@@ -568,6 +586,11 @@ def test_untrusted_excerpts():
                     data.replace(b"retry value", b"retry unknown"),
                     data.replace(b"client.retry", b"client.other"),
                     data.replace(b"client.retry value", b"missing.retry value"),
+                    data.replace(b"Runner).Retry call", b"Worker).Retry promoted"),
+                    data.replace(b"Worker).Retry promoted", b"Runner).Retry promoted"),
+                    data.replace(b"Worker).Retry", b"Client).Retry"),
+                    data.replace(b"377 Alias example.org/client.Alias ref\n", b""),
+                    data.replace(b"client.Alias ref", b"client.Alias type"),
                     b"71 func example.org/client.func def",
                     b"152 retry example.org/client.retry def",
                     b"-1 retry example.org/client.retry def",

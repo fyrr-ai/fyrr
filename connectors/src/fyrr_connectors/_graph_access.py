@@ -31,7 +31,7 @@ class Settings(TokenSettings):
         description="Microsoft Graph OAuth access token", required=False
     )
     app: App | None = setting(
-        description="Microsoft Entra app for fixed readers or Outlook team sources", default=None
+        description="Microsoft Entra app for fixed readers or owner-only team sources", default=None
     )
 
     def __post_init__(self):

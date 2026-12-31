@@ -119,7 +119,7 @@ supports `fixed`.
 | [JSON Lines](jsonl.md) (needs v0.3.0) | `jsonl` | One file of exported documents | Fixed readers only | Local file tests |
 | [Local files](local-files.md) | `local-files` | Files in directories on the writer's host | Local accounts you list | Daily |
 | [Nextcloud](nextcloud.md) | `nextcloud` | Files in a folder or tree | Profiles | Daily |
-| [OneDrive](onedrive.md) | `onedrive` | Files in a folder or tree | Profiles | Simulated |
+| [OneDrive](onedrive.md) | `onedrive` | Files in a folder, tree or Entra group (team drives need v0.3.0) | Profiles or drive owners | Simulated |
 | [S3](s3.md) | `s3` | Files under one bucket prefix | Profiles | Reads daily, on a compatible server |
 | [SharePoint](sharepoint.md) | `sharepoint` | Pages of one site and a library folder or tree | Profiles | Simulated |
 | [SMB](smb.md) | `smb` | Files in a folder or tree on an encrypted share | Profiles | Daily |
@@ -215,8 +215,9 @@ To run SharePoint, OneDrive, Teams, Outlook or Outlook Calendar unattended, use 
 The writer gets a Graph token and renews it before it expires, even during a scan.
 App-only renewal has not been tested against a real Microsoft tenant.
 
-1. For [Outlook team mail](outlook.md#team-mailboxes-needs-v030) and
-   [team calendars](outlook-calendar.md#team-calendars-needs-v030), choose
+1. For [Outlook team mail](outlook.md#team-mailboxes-needs-v030),
+   [team calendars](outlook-calendar.md#team-calendars-needs-v030) and
+   [OneDrive team drives](onedrive.md#team-drives-needs-v030), choose
    `permissions = "sync"`. For other app sources, choose
    `permissions = "fixed"`. Every listed reader can see everything the
    source indexes. The app does not check each person's Microsoft rights.

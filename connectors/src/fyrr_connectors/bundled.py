@@ -160,7 +160,7 @@ _SPECS: tuple[_Spec, ...] = (
         "Notion pages and database rows under the configured root pages",
         min_sdk="0.1.0",
     ),
-    _Spec("onedrive", "OneDrive", "Text and optional documents in one OneDrive folder"),
+    _Spec("onedrive", "OneDrive", "Files in a folder, a tree or the drives of an Entra group"),
     _Spec("onenote", "OneNote", "Pages in one OneNote section"),
     _Spec("outline", "Outline", "Published Outline documents", conn=_SYNC_FIXED),
     _Spec("outlook", "Outlook", "Messages in one Outlook mail folder"),

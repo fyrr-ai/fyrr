@@ -4,7 +4,7 @@ import re
 
 from .._graph_access import Settings as Settings
 from ..config import ConfigError, ConfigModel, setting
-from ..onedrive.config import Scope as Library
+from ..onedrive.config import Drive as Library
 
 GUID = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
 HOST = r"(?:[a-zA-Z0-9][a-zA-Z0-9-]{0,62}\.)+[a-zA-Z]{2,63}"
