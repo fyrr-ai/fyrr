@@ -16,8 +16,9 @@ from ..validate import MAX_CONNECTOR_MAP_BYTES
 if TYPE_CHECKING:
     from tree_sitter import Language, Node, Query, Range
 
-# Bump for grammar pins, detection, queries or section layout changes.
-EXTRACTOR_VERSION = "ts-8"
+# Bump both for shared changes, only the affected version for language-specific rules.
+EXTRACTOR_VERSION = "ts-7"
+NOTEBOOK_VERSION = "ts-8"
 PARSE_BYTES = 256 * 1024
 SECTION_BYTES = 4096
 _LANGUAGES = {
@@ -208,13 +209,16 @@ def _grammars() -> dict[str, tuple[Language, Query] | None]:
     return result
 
 
-def version() -> str:
+def version(language: str, *, oversized: bool = False) -> str:
     grammars = _grammars()
     if not grammars:
         return "text-" + EXTRACTOR_VERSION
+    rules = EXTRACTOR_VERSION
+    if language == "ipynb" and not oversized and grammars.get("python"):
+        rules = NOTEBOOK_VERSION
     # Invalidate fallback records when an installation gains a grammar.
     missing = sum(1 << i for i, grammar in enumerate(grammars.values()) if grammar is None)
-    return f"{EXTRACTOR_VERSION}-{missing:x}" if missing else EXTRACTOR_VERSION
+    return f"{rules}-{missing:x}" if missing else rules
 
 
 def _go_receiver(node: Node) -> Node | None:
@@ -1000,10 +1004,15 @@ def _add_sql(
 
 
 def extract(
-    path: str, data: bytes | None, override: str, metadata: dict[str, Any]
+    path: str,
+    data: bytes | None,
+    override: str,
+    metadata: dict[str, Any],
+    *,
+    oversized: bool = False,
 ) -> list[Section]:
     language = override or identify(path, (data or b"")[:1024])
-    metadata.update(language=language, extractor_version=version())
+    metadata.update(language=language, extractor_version=version(language, oversized=oversized))
     reason = None
     if data is None:
         reason = "size_limit"

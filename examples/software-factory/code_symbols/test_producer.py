@@ -622,11 +622,11 @@ def branch(world, files, repo=1):
     return rev
 
 
-def snapshot(fetch, files, revision, version):
+def snapshot(fetch, files, revision, version, notebook_version):
     docs = {}
     for path, (lang, file) in files.items():
         [doc] = fetch(path)
-        check_file(doc, file, revision, lang, version)
+        check_file(doc, file, revision, lang, notebook_version if lang == "ipynb" else version)
         docs[path] = doc
     return docs
 
@@ -699,7 +699,7 @@ def test_producer(tmp_path):
         branch(world, {"denied.py": files.pop("denied.py"), book: files[book]}, 2)
         revision = branch(world, files)
         with github(tmp_path / "live", world) as (fetch, context, sync):
-            docs = snapshot(fetch, files, revision, code_extract.version())
+            docs = snapshot(fetch, files, revision, "ts-7", "ts-8")
             assert not fetch("denied.py", 2)
             assert not fetch(book, 2)
             [private] = fetch("denied.py", 2, "BEN")
@@ -720,9 +720,9 @@ def test_producer(tmp_path):
             edited = branch(world, files)
             sync()
             [corrected] = fetch(book)
-            check_file(corrected, files[book][1], edited, "ipynb", code_extract.version())
+            check_file(corrected, files[book][1], edited, "ipynb", "ts-8")
             [doc] = fetch(file.path)
-            check_file(doc, file, edited, lang, code_extract.version())
+            check_file(doc, file, edited, lang, "ts-7")
             for binary in binaries:
                 assert context(binary, uri=docs[book]["source_uri"]) == [{"status": "unavailable"}]
                 assert read(context, binary, uri=corrected["source_uri"])[0] == files[book][1].data
@@ -742,7 +742,7 @@ from tree_sitter import Query
 registry = code_extract._grammars()
 rust, _ = registry["rust"]
 registry["rules"] = rust, Query(rust, "(const_item) @constant")
-code_extract.EXTRACTOR_VERSION = "test-rules"
+code_extract.EXTRACTOR_VERSION = code_extract.NOTEBOOK_VERSION = "test-rules"
 """)
             sync(plugin)
             assert not fetch("copy.py")
@@ -751,10 +751,10 @@ code_extract.EXTRACTOR_VERSION = "test-rules"
                 lang, "customprobe", file.data.decode(), (0, len(file.data)), kind="constant"
             )
             files[file.path] = lang, replace(file, facts=[fact], coverage="ok")
-            after = snapshot(fetch, files, revision, "test-rules")
+            after = snapshot(fetch, files, revision, "test-rules", "test-rules")
             [hit] = context(binaries[0], question="customprobe")
             assert hit["root_id"] == after[file.path]["root_id"]
             for binary in binaries:
                 assert read(context, binary, evidence_ref=hit["evidence_ref"])[0] == file.data
         with github(tmp_path / "clean", world, plugin) as (fetch, *_):
-            assert snapshot(fetch, files, revision, "test-rules") == after
+            assert snapshot(fetch, files, revision, "test-rules", "test-rules") == after

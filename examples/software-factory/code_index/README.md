@@ -31,8 +31,8 @@ ambiguous files. The Bash grammar handles `.sh`, `.bash`, `.bats`, `.bashrc`
 and scripts identified by a shell shebang. Ruby includes `Gemfile` and
 `Rakefile`.
 
-Extractor `ts-8` recognizes `.pyw` as Python. For Jupyter notebooks
-(`.ipynb` or the `ipynb` override), it parses each code cell as Python,
+Extractor `ts-7` recognizes `.pyw` as Python. For Jupyter notebooks
+(`.ipynb` or the `ipynb` override), `ts-8` parses each code cell as Python,
 joining a list of source strings when needed. Markdown, raw cells, outputs
 and metadata stay text. If either `metadata.kernelspec.language` or
 `metadata.language_info.name` specifies a language other than `python`,
@@ -148,9 +148,17 @@ keeps its original reason even when its map fills up.
 
 Each source section is at most 4,096 bytes. Imports, comments and long
 bodies stay in order. Change a trusted override to correct detection.
-Bump `EXTRACTOR_VERSION` when changing detection, grammar pins or queries.
+Bump `NOTEBOOK_VERSION` for notebook rules, `EXTRACTOR_VERSION` for other
+files and both for shared changes to detection, grammar pins or queries.
 The connector rechecks selected files when that stamp or
 `document_max_bytes` changes, including files previously over the limit.
+
+On upgrade from `ts-7`, the first sync with the Python grammar refreshes
+selected notebooks once, except those the Git tree already shows exceed
+the document or parse limit. This includes healthy and malformed notebooks.
+The old revision stamp carries no parse status, so the connector cannot
+identify affected cells before reading the blob. Other files retain their
+existing stamps, including `.ipynb` files overridden to another language.
 
 ## Reproduce the decision
 
