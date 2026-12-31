@@ -106,6 +106,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - The [GitLab connector](docs/connectors/gitlab.md) can follow a group and its subgroups, with separate readers for each project.
 - [Self-managed GitLab](docs/connectors/gitlab.md#match-by-company-e-mail-needs-v030) can link members by confirmed company e-mail when you set `corporate_domains` and use an administrator token (needs v0.3.0).
 - [`fyrr writer connect onedrive`](docs/connectors/onedrive.md#browser-sign-in) signs in through a browser, stores the token encrypted and prints a source for the folder and readers you choose (needs v0.3.0).
+- [SharePoint](docs/connectors/sharepoint.md#read-multiple-sites-needs-v030) sources with `sites` can use `writer check` to count sites skipped for lack of a public group (needs v0.3.0).
 - [Check a source](docs/cli.md#check-a-source) with `fyrr writer check SOURCE` before syncing Slack, GitHub, Notion or Linear (needs v0.3.0).
 - Select [Notion pages](docs/connectors/notion.md#setup) by link and [Linear teams](docs/connectors/linear.md#setup) by key (needs v0.3.0).
 - Follow [public Linear teams](docs/connectors/linear.md#follow-a-workspace-needs-v030) with `team_ids = ["*"]` and skip teams by key or UUID with `exclude` (needs v0.3.0).

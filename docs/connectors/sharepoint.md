@@ -145,12 +145,24 @@ Reconcile reports an incomplete listing when it keeps documents this way,
 unless it must apply confirmed removals elsewhere. In that case the listing
 includes the affected document IDs from the index.
 
+With `sites`, run [`fyrr writer check engineering-pages`](../cli.md#check-a-source)
+to count matching sites skipped because no public group owns them. This includes
+sites with a private group, a group with no stated visibility or no group.
+It omits sites named by their full path, personal sites and excluded paths.
+The check reads only site and group metadata. If all named paths are excluded
+or under `/personal/`, it cannot verify the credential and fails without a request.
+
+The check makes at most eight requests. With patterns, it uses one per page
+of sites or groups and one per public group to find its root site. App sign-in
+also uses one request.
+If the check needs a ninth request, it reports `Skipped site count unknown`.
+Use a dry run for a full scan or for a source with `site_id`.
+
 Use `fyrr writer sync SOURCE --dry-run` before publishing and
-`fyrr writer status --sources` afterwards. SharePoint has no `writer check`
-command. Under `unread_parts`, `unreadable` counts matching sites skipped for
-lack of a public group and locked resources. `forbidden` counts access denials,
-`not_found` counts missing resources and `transient_failure` counts server
-failures. Counts omit names.
+`fyrr writer status --sources` afterwards. Under `unread_parts`, `unreadable`
+counts matching sites skipped for lack of a public group and locked resources.
+`forbidden` counts access denials, `not_found` counts missing resources and
+`transient_failure` counts server failures. Counts omit names.
 
 **Test coverage.** Multi-site reads have been tested with simulated Graph HTTP
 responses only. No live Microsoft 365 tenant has been used.

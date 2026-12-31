@@ -40,8 +40,18 @@ class CheckBudget:
     # Source checks make one attempt. A sync may reserve time for retries.
     retry_seconds: float | None = None
 
+    def consume(self) -> None:
+        if not self.remaining:
+            raise CheckLimit
+        self.remaining -= 1
+
 
 check_budget: ContextVar[CheckBudget | None] = ContextVar("check_budget", default=None)
+
+
+def source_check_budget() -> CheckBudget | None:
+    budget = check_budget.get()
+    return budget if budget is not None and budget.retry_seconds is None else None
 
 
 def request_timeout(default):
@@ -53,9 +63,7 @@ def request_timeout(default):
         raise TimeoutError
     if budget.retry_seconds is not None:
         # Count each HTTP request, including redirects and retries.
-        if not budget.remaining:
-            raise CheckLimit
-        budget.remaining -= 1
+        budget.consume()
         connect, read = default
         return urllib3.util.Timeout(connect=connect, read=read, total=seconds)
     return urllib3.util.Timeout(total=seconds)
@@ -197,12 +205,9 @@ def retry(policy: RetryPolicy, transport_error, budget_error=None):
     def decorate(operation):
         @wraps(operation)
         def run(self, *args, _initial_wait=0, _unsent_only=False, **kwargs):
-            budget = check_budget.get()
-            if budget is not None and budget.retry_seconds is None:
+            if budget := source_check_budget():
                 # A nested installation-token request consumes its own attempt.
-                if not budget.remaining:
-                    raise CheckLimit
-                budget.remaining -= 1
+                budget.consume()
                 try:
                     result = operation(
                         self, *args, _retry=Retries(policy, transport_error()), **kwargs

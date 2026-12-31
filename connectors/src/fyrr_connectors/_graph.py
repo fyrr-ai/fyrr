@@ -71,7 +71,7 @@ def pages(
     get_page=None,
     entry_limit_error: ValueError | None = None,
 ) -> Iterator[dict]:
-    from ._http import MAX_ENTRIES, entries
+    from ._http import MAX_ENTRIES, entries, source_check_budget
 
     origin = urlsplit(client.origin)
     seen: set[str] = set()
@@ -95,7 +95,7 @@ def pages(
         count += len(items)
         # Teams can report the size of one page or the whole collection.
         reported = data.get("@odata.count")
-        if path.startswith("/v1.0/teams/") and reported is not None:
+        if reported is not None and (path.startswith("/v1.0/teams/") or source_check_budget()):
             if type(reported) is not int or reported < len(items):
                 raise ValueError("graph_response_invalid")
             expected = max(expected, reported)

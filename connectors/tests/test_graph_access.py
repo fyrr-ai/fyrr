@@ -239,7 +239,8 @@ def test_graph_app_renewal(monkeypatch, caplog, capsys):
         if status != 200:
             return status, error, {}
         if request.url == origin + next_page:
-            return 200, {"value": []}, {}
+            # A normal folder listing does not request a collection count.
+            return 200, {"value": [], "@odata.count": 2}, {}
         if path == listing:
             now += 115
             return 200, {"value": [FILE], "@odata.nextLink": origin + next_page}, {}
@@ -265,6 +266,17 @@ def test_graph_app_renewal(monkeypatch, caplog, capsys):
     assert [path for path, _ in calls] == [listing, download, download, DRIVE + "/01ABC", listing]
     assert [auth for _, auth in calls] == [f"Bearer {token}{n}" for n in (1, 2, 3, 3, 4)]
     outputs = [header, repr(rows.to_pylist())]
+    # Even with no retry wait left, sync can renew a rejected token. Each
+    # login and Graph request must fit exactly once in the HTTP budget.
+    calls.clear()
+    issued = 0
+    budget = _http.CheckBudget(_http.time.monotonic() + 60, 9, retry_seconds=0)
+    previous = _http.check_budget.set(budget)
+    try:
+        list(runtime.run(source, "content", None))
+        assert issued == 4 and len(calls) == 5 and budget.remaining == 0
+    finally:
+        _http.check_budget.reset(previous)
     for refusal, count, cause in [
         (400, 0, "credential_refused"),
         (403, 1, "permission_missing"),
@@ -294,3 +306,45 @@ def test_graph_app_renewal(monkeypatch, caplog, capsys):
     outputs.extend([caplog.text, *capsys.readouterr()])
     for value in (secret, token):
         assert all(value not in output for output in outputs)
+
+
+def test_sharepoint_check_counts_app_login(monkeypatch):
+    from fake_http import check_source
+
+    monkeypatch.setenv("FYRR_TEST_APP", "synthetic")
+    calls = []
+    status = 200
+
+    def answer(request):
+        calls.append(request.method)
+        if request.method == "POST":
+            return 200, {"access_token": "synthetic", "expires_in": 3600}, {}
+        assert request.headers["Authorization"] == "Bearer synthetic"
+        return (
+            status,
+            {
+                "value": [],
+                "@odata.nextLink": f"https://graph.microsoft.com/v1.0/sites/getAllSites?page={len(calls)}",
+            },
+            {},
+        )
+
+    original = _http.session
+
+    def session(headers=None):
+        opened = original(headers)
+        opened.mount("https://", WorldAdapter(answer))
+        return opened
+
+    monkeypatch.setattr(_http, "session", session)
+    assert check_source("sharepoint", {"app": APP}, {"sites": ["*"]}) == {
+        "t": "limited",
+        "count": 0,
+    }
+    assert calls == ["POST"] + ["GET"] * 7
+    calls.clear()
+    status = 401
+    assert (
+        check_source("sharepoint", {"app": APP}, {"sites": ["*"]})["cause"] == "credential_refused"
+    )
+    assert calls == ["POST", "GET"]

@@ -13,7 +13,7 @@ from .._file_scan import BlockedFile
 from .._files import require_documents
 from .._graph import pages
 from .._html import text
-from .._http import entries
+from .._http import entries, source_check_budget
 from .._item_scan import ItemError
 from .._snapshot import MAX_KNOWN, Document, File
 from ..arrow import Upsert
@@ -89,10 +89,17 @@ def _path(url: str, site: str) -> str:
     return path
 
 
+def _invalid_metadata(info: dict) -> bool:
+    return "error" in info or (
+        source_check_budget() is not None
+        and bool(info.keys() & {"partial", "truncated", "@odata.nextLink", "@odata.deltaLink"})
+    )
+
+
 def _site_id(info) -> str:
     if (
         not isinstance(info, dict)
-        or "error" in info
+        or _invalid_metadata(info)
         or not isinstance(info.get("id"), str)
         or not valid_site(info["id"])
     ):
@@ -194,6 +201,14 @@ class SharePoint(GraphFiles[Scope]):
         self._named_sites: dict[str, str | None] = {}
         self._failed_paths: set[str] = set()
 
+    def _check(self) -> Iterator[int]:
+        with self._client() as api:
+            self._sites(api)
+            if not api.pages:  # Every named path was excluded before contacting Graph.
+                raise ValueError("sharepoint_site_invalid")
+        # No site is a confirmed skip until the last public group has been checked.
+        yield sum(key.startswith("skipped:") for key in self._unread_parts)
+
     def _unread_counts(self) -> dict[str, int]:
         counts = super()._unread_counts()
         # An empty library protects old files but is not a skipped site.
@@ -269,6 +284,8 @@ class SharePoint(GraphFiles[Scope]):
         try:
             yield
         except ValueError as error:
+            if source_check_budget() is not None:
+                raise  # Only sync can continue with an unread part.
             status = getattr(error, "status", 0)
             if status == 403 and not getattr(error, "transient", False):
                 self._unread_parts[key] = "forbidden"
@@ -297,7 +314,7 @@ class SharePoint(GraphFiles[Scope]):
                 not isinstance(key, str)
                 or not re.fullmatch(GUID, key)
                 or key.lower() in seen
-                or "error" in group
+                or _invalid_metadata(group)
             ):
                 raise ValueError("graph_response_invalid")
             seen.add(key.lower())
@@ -331,7 +348,11 @@ class SharePoint(GraphFiles[Scope]):
     def _named(self, api, paths: set[str]) -> Iterator[dict]:
         # Graph's by-path address requires the tenant host, even with Sites.Selected.
         root = api.get("/v1.0/sites/root", params={"$select": "webUrl"})
-        if not isinstance(root, dict) or "error" in root or not isinstance(root.get("webUrl"), str):
+        if (
+            not isinstance(root, dict)
+            or _invalid_metadata(root)
+            or not isinstance(root.get("webUrl"), str)
+        ):
             raise ValueError("sharepoint_site_invalid")
         host = urlsplit(root["webUrl"]).netloc.lower()
         if not re.fullmatch(HOST, host):

@@ -33,6 +33,12 @@ class OAuthToken:
         now = monotonic()
         if not refresh and self._token and now < self._renew_at:
             return self._token
+        if self.provider == "graph" and (budget := _http.source_check_budget()):
+            # A source check reserves the Graph request separately and never
+            # retries a rejected bearer. Sync counts each request at send time.
+            if refresh:
+                raise _http.ApiError("http_failure", status=401)
+            budget.consume()
         self._token = ""
         form = {
             key: value.reveal() if isinstance(value, Secret) else value

@@ -77,6 +77,7 @@ pub(super) fn answer(config: &Config, path: &Path, id: &str) -> (ExitCode, Strin
         "github" => ("repository", "repositories"),
         "notion" => ("root page", "root pages"),
         "linear" => ("team", "teams"),
+        "sharepoint" if source.scope.contains_key("sites") => ("skipped site", "skipped sites"),
         _ => {
             return (
                 ExitCode::FAILURE,
@@ -100,6 +101,9 @@ pub(super) fn answer(config: &Config, path: &Path, id: &str) -> (ExitCode, Strin
         .and_then(worker::Outcome::result_line)
         .and_then(|bytes| serde_json::from_slice(bytes).ok());
     let message = match report {
+        Some(Report::Limited { count: 0 }) if source.provider == "sharepoint" => {
+            return (ExitCode::SUCCESS, "Credential accepted. Check limit reached. Skipped site count unknown.".into());
+        }
         Some(Report::Done { count } | Report::Limited { count }) => {
             let unit = if count == 1 { one } else { many };
             let bound = if matches!(report, Some(Report::Limited { .. })) {
@@ -145,17 +149,17 @@ pub(crate) async fn worker(config: &Config, id: &str) -> ExitCode {
         return ExitCode::FAILURE;
     };
     // Reader profiles are used only during sync.
-    let key = match source.provider.as_str() {
-        "github" => "private_key",
-        "linear" => "api_key",
-        "notion" | "slack" => "token",
+    let settings = &source.settings;
+    let credential = match source.provider.as_str() {
+        "github" => settings.get("private_key"),
+        "linear" => settings.get("api_key"),
+        "notion" | "slack" => settings.get("token"),
+        "sharepoint" if source.scope.contains_key("sites") => settings
+            .get("access_token")
+            .or_else(|| settings.get("app")?.get("client_secret")),
         _ => return ExitCode::FAILURE,
     };
-    let Some(reference) = source
-        .settings
-        .get(key)
-        .and_then(|v| SecretRef::deserialize(v).ok())
-    else {
+    let Some(reference) = credential.and_then(|v| SecretRef::deserialize(v).ok()) else {
         return ExitCode::FAILURE;
     };
     let mut credentials = Credentials::default();

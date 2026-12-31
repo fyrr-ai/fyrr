@@ -1,0 +1,64 @@
+# A private group site on the second page. No page, library or file reads.
+storage = ["local"]
+
+[fixture]
+documents = 0
+sources = false
+env = { FYRR_TEST_SHAREPOINT = "synthetic" }
+
+[fixture.fake]
+script = "test_sharepoint.py"
+request_log = true
+source = """
+[[sources]]
+id = "docs"
+type = "sharepoint"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+access_token = { env = "FYRR_TEST_SHAREPOINT" }
+api_endpoint = "{endpoint}"
+[sources.scope]
+sites = ["*"]
+"""
+
+[[step]]
+name = "count skipped sites"
+run = ["writer", "check", "docs"]
+want = { head = 0 }
+snapshot = false
+
+[[step]]
+name = "exhaust the site check budget"
+fake = [{ op = "add_public_groups" }]
+run = ["writer", "check", "docs"]
+want = { head = 0 }
+snapshot = false
+
+[[expect]]
+match = '^(count skipped sites|exhaust the site check budget) \| (exit: 1 -> 0|report: \[\] -> -)$'
+why = "Both checks succeed and print a result."
+
+[[expect]]
+match = '^count skipped sites \| report\[0\]: - -> "Credential accepted\. Scope: 1 skipped site\."$'
+why = "The check succeeds and counts the private group site."
+required = true
+
+[[expect]]
+match = '^(count skipped sites|exhaust the site check budget) \| messages\[(0\]: "Source check unavailable for this provider\. Try fyrr writer sync --dry-run docs\." -> "warning: sources\[0\]\.permissions: fixed connection: .*"|1\]: "warning: sources\[0\]\.permissions: fixed connection: .*" -> -)$'
+why = "Only the fixed reader warning remains on stderr."
+
+[[expect]]
+match = '''^count skipped sites \| provider_requests: \[\] -> \[\["/v1\.0/sites/getAllSites", \{\}\], \["/v1\.0/sites/oneDrive\.getAllSites", \{"\$skiptoken": \["a\+b"\]\}\], \["/v1\.0/groups", \{"\$filter": \["groupTypes/any\(c:c eq 'Unified'\)"\], "\$select": \["id,visibility"\]\}\]\]$'''
+why = "The previously unsupported check reads two pages of sites and one group list."
+required = true
+
+[[expect]]
+match = '^exhaust the site check budget \| report\[0\]: - -> "Credential accepted\. Check limit reached\. Skipped site count unknown\."$'
+why = "The last public group still needs a lookup, so the count is unknown."
+required = true
+
+[[expect]]
+match = '''^exhaust the site check budget \| provider_requests: \[\] -> \[\["/v1\.0/sites/getAllSites", \{\}\], \["/v1\.0/sites/oneDrive\.getAllSites", \{"\$skiptoken": \["a\+b"\]\}\], \["/v1\.0/groups", \{"\$filter": \["groupTypes/any\(c:c eq 'Unified'\)"\], "\$select": \["id,visibility"\]\}\](, \["/v1\.0/groups/33333333-3333-4333-8333-33333333333[4-8]/sites/root", \{"\$select": \["id"\]\}\]){5}\]$'''
+why = "Two site pages and the group list leave room for five of six group roots."
+required = true
