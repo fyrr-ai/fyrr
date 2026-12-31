@@ -117,7 +117,9 @@ If one team or channel returns `403`, `404` or repeated `500` responses, its
 indexed threads stay searchable while the others keep syncing. The same
 applies if a channel that had posts returns an empty list, or if Graph lists
 no channels for a team or omits every channel's `membershipType`. Check the
-unread counts in `writer sync` or `writer status`.
+unread counts in the content results of `writer sync`. To see them for the
+last completed content read, run [`writer status --sources`](../cli.md#status).
+The `--sources` flag makes extra storage requests.
 
 ### How often to check for changes
 
