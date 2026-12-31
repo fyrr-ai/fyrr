@@ -1,0 +1,65 @@
+# A change to notebook extraction must leave an existing Python revision untouched.
+storage = ["local"]
+
+[fixture]
+documents = 1
+
+[fixture.fake]
+request_log = true
+script = "github/fake_github.py"
+env = { FYRR_TEST_GITHUB_KEY = "private_key" }
+source = """
+[[sources]]
+id = "github"
+type = "github"
+permissions = "fixed"
+readers = ["grp:allow"]
+[sources.settings]
+app_id = 10
+installation_id = 20
+account_id = 30
+private_key = { env = "FYRR_TEST_GITHUB_KEY" }
+api_endpoint = "{endpoint}"
+[[sources.scope.repositories]]
+id = 1
+branch = "main"
+code = true
+code_paths = ["*"]
+"""
+
+[[step]]
+name = "index window.pyw on main"
+fake = [
+  { op = "branch", args = { repo_id = 1, files = { "window.pyw" = "def window(): pass" } } },
+]
+connector = "base"
+run = ["writer", "sync", "github", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "publish window.pyw"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "verify idle scan on main"
+connector = "base"
+run = ["writer", "sync", "github", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "resume with unchanged Python source"
+run = ["writer", "sync", "github", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit after deployment"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "rescan unchanged window.pyw"
+run = ["writer", "sync", "github", "--kind", "content"]
+snapshot = false

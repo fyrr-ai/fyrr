@@ -376,6 +376,28 @@ def components():
         yield lang, File(path, data, facts), b"<script>function unfinished(</script>"
 
 
+def notebook(path, *, broken=False):
+    first = "def bookprobe(): return '茶'"
+    middle = "def Čaj(): pass"
+    last = "def bookprobe(): return '酒'"
+    edit = r"\ndef unfinished(" if broken else ""
+    data = (
+        f'{{"metadata":{{"source":"{first}"}},"cells":[\r\n'
+        f'{{"cell_type":"markdown","source":"{first}"}},\r\n'
+        f'{{"cell_type":"code","outputs":[{{"text":"{first}"}}],"source":["# π\\n",\r\n'
+        f'"{first}\\r\\n"]}},\r\n'
+        f'{{"cell_type":"code","source":"{middle}{edit}"}},\r\n'
+        f'{{"cell_type":"code","source":"{last}"}}]}}'
+    ).encode()
+    facts = []
+    for name, body in (("bookprobe", first), ("Čaj", middle), ("bookprobe", last)):
+        if broken and body == middle:
+            continue
+        start = data.rindex(body.encode())
+        facts.append(symbol("ipynb", name, f"def {name}():", (start, start + len(body.encode()))))
+    return File(path, data, facts, coverage="partial" if broken else "ok")
+
+
 def fixtures():
     supported = {row[0] for row in CASES + FORMATS}
     assert set(code_extract._grammars()) == supported
@@ -436,16 +458,6 @@ def fixtures():
             File(bad, data + trailing + b"\r\n" + broken.encode(), [], coverage="partial"),
         )
     extra = list(components())
-    signature = "def bookprobe():"
-    body = signature + " return '茶'"
-    prefix = (
-        f'{{"metadata":{{"source":"{body}"}},"cells":[\r\n'
-        f'{{"cell_type":"markdown","source":"{body}"}},\r\n'
-        f'{{"cell_type":"code","outputs":[{{"text":"{body}"}}],"source":["# π\\n",\r\n"'
-    ).encode()
-    data = prefix + body.encode() + b'\\n"]}]}'
-    fact = symbol("ipynb", "bookprobe", signature, (len(prefix), len(prefix) + len(body.encode())))
-    extra.append(("ipynb", File("book.ipynb", data, [fact]), b"def unfinished("))
     for lang, path, before, kind, name, sig, body, tail, broken in FORMATS:
         header = {"sql": "-- π", "markdown": "<!-- π -->"}.get(lang, "# π")
         prefix = header + "\n" + before
@@ -462,15 +474,13 @@ def fixtures():
         files[copy] = lang, replace(file, path=copy)
         bad = "broken/" + file.path
         changed = file.data + b"\r\n" + edit
-        if lang == "ipynb":
-            changed = (
-                file.data.removesuffix(b"]}") + b',{"cell_type":"code","source":"' + edit + b'"}]}'
-            )
         # An unclosed fence is valid Markdown through EOF.
         if lang == "markdown":
             files[bad] = lang, replace(file, path=bad, data=changed)
         else:
             files[bad] = lang, File(bad, changed, [], coverage="partial")
+    for path in ("book.ipynb", "copy/book.ipynb", "broken/book.ipynb"):
+        files[path] = "ipynb", notebook(path, broken=path.startswith("broken/"))
     files["rules.custom"] = (
         "rules",
         File("rules.custom", b"const customprobe: i32 = 3;", [], coverage="text_fallback"),
@@ -612,11 +622,11 @@ def branch(world, files, repo=1):
     return rev
 
 
-def snapshot(fetch, files, revision, version):
+def snapshot(fetch, files, revision, version, notebook_version):
     docs = {}
     for path, (lang, file) in files.items():
         [doc] = fetch(path)
-        check_file(doc, file, revision, lang, version)
+        check_file(doc, file, revision, lang, notebook_version if lang == "ipynb" else version)
         docs[path] = doc
     return docs
 
@@ -685,11 +695,13 @@ def test_producer(tmp_path):
         world.repo(2)
         world.collaborator(1, 7)
         world.collaborator(2, 8)
-        branch(world, {"denied.py": files.pop("denied.py")}, 2)
+        book = "broken/book.ipynb"
+        branch(world, {"denied.py": files.pop("denied.py"), book: files[book]}, 2)
         revision = branch(world, files)
         with github(tmp_path / "live", world) as (fetch, context, sync):
-            docs = snapshot(fetch, files, revision, code_extract.version())
+            docs = snapshot(fetch, files, revision, "ts-7", "ts-8")
             assert not fetch("denied.py", 2)
+            assert not fetch(book, 2)
             [private] = fetch("denied.py", 2, "BEN")
             [hit] = context(binaries[0], "BEN", question=NAMES[0])
             assert hit["root_id"] == private["root_id"]
@@ -704,11 +716,16 @@ def test_producer(tmp_path):
             lang, file = files["inner.py"]
             file = replace(file, data=file.data.replace("茶".encode(), "酒".encode()))
             files[file.path] = lang, file
+            files[book] = "ipynb", notebook(book)
             edited = branch(world, files)
             sync()
+            [corrected] = fetch(book)
+            check_file(corrected, files[book][1], edited, "ipynb", "ts-8")
             [doc] = fetch(file.path)
-            check_file(doc, file, edited, lang, code_extract.version())
+            check_file(doc, file, edited, lang, "ts-7")
             for binary in binaries:
+                assert context(binary, uri=docs[book]["source_uri"]) == [{"status": "unavailable"}]
+                assert read(context, binary, uri=corrected["source_uri"])[0] == files[book][1].data
                 assert context(binary, evidence_ref=refs["inner.py"][0]) == [{"status": "changed"}]
                 assert context(binary, cursor=refs["nested.rs"][1]) == [{"status": "stale_cursor"}]
 
@@ -725,7 +742,7 @@ from tree_sitter import Query
 registry = code_extract._grammars()
 rust, _ = registry["rust"]
 registry["rules"] = rust, Query(rust, "(const_item) @constant")
-code_extract.EXTRACTOR_VERSION = "test-rules"
+code_extract.EXTRACTOR_VERSION = code_extract.NOTEBOOK_VERSION = "test-rules"
 """)
             sync(plugin)
             assert not fetch("copy.py")
@@ -734,10 +751,10 @@ code_extract.EXTRACTOR_VERSION = "test-rules"
                 lang, "customprobe", file.data.decode(), (0, len(file.data)), kind="constant"
             )
             files[file.path] = lang, replace(file, facts=[fact], coverage="ok")
-            after = snapshot(fetch, files, revision, "test-rules")
+            after = snapshot(fetch, files, revision, "test-rules", "test-rules")
             [hit] = context(binaries[0], question="customprobe")
             assert hit["root_id"] == after[file.path]["root_id"]
             for binary in binaries:
                 assert read(context, binary, evidence_ref=hit["evidence_ref"])[0] == file.data
         with github(tmp_path / "clean", world, plugin) as (fetch, *_):
-            assert snapshot(fetch, files, revision, "test-rules") == after
+            assert snapshot(fetch, files, revision, "test-rules", "test-rules") == after

@@ -78,7 +78,9 @@ YAML and Markdown check a workflow job and a heading outside a code fence.
 Python and shell check SQL table names inside literal arguments. The
 interpolated SQL example uses manual labels only. Each case includes a
 duplicate path, CRLF, Unicode, decoys and an unfinished edit. Syntax errors
-drop symbols but keep the text. An open Markdown fence hides headings
+drop symbols but keep the text. In notebooks this applies only to the
+broken cell. The replay checks duplicate names on either side of the edit
+and the corrected cell after sync. An open Markdown fence hides headings
 through the end of the file. Zig exercises text fallback.
 
 The [matrix](../parity/MATRIX.md) checks 56 syntax paths. Both builds
