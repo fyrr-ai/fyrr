@@ -687,6 +687,7 @@ def test_untrusted_excerpts():
             with pytest.raises(ValueError):
                 load_excerpt(name, A, sources, (A, hashes | {artifact: "wrong"}, *build[2:]))
             for changed in (
+                sources[name].replace(b"retry(1);", b"retry(1); // \\ \t"),
                 sources[name].replace(b"Client::retry(1.0)", b"Client::retry(1  )"),
                 sources[name].replace(b"Service &svc", b"Ser&svc"),
                 sources[name].replace(b"svc.retry(2.0)", b"svc.retry(2  )"),
