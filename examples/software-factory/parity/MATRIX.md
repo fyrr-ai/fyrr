@@ -7,8 +7,8 @@ measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable | Exit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Offline | 732 | 0 | 2,359 | 357 | 2 |
-| With held-out files | 741 | 0 | 2,350 | 357 | 2 |
+| Offline | 733 | 0 | 2,358 | 357 | 2 |
+| With held-out files | 742 | 0 | 2,349 | 357 | 2 |
 
 ## Reproduce from the repository root
 
@@ -43,8 +43,8 @@ HTTP errors by status.
 
 ## Frozen inputs and integrations
 
-- [fyrr CI binaries](https://github.com/fyrr-ai/fyrr/actions/runs/52755446969)
-  from merge group `6873baf16`, reused at `2065196b5` on main.
+- [fyrr CI binaries](https://github.com/fyrr-ai/fyrr/actions/runs/52934416563)
+  from merge group `e4cde7b51`, reused at `b0603b4fd` on main.
   Full and reader-only 0.2.1, extractor `ts-7`, Python 3.13.15, ripgrep 16.0.0.
   Each main deployment uses a full writer with background
   maintenance disabled, two synthetic readers and a trusted administrator.
@@ -138,7 +138,10 @@ three windows have no structural labels. Null means unmeasured.
   and `coverage.unwatch` remain untested.
 - [Compiler fixtures](../code_scip/README.md) label every call site in 17
   files. A separate shell sample checks syntax alone. Clang 21.1.8 and
-  Go 1.27.3 excerpts cover function references.
+  Go 1.27.3 excerpts cover function references. The Go `embed` row checks
+  the two type references from `Client` through `Alias` to `Worker` and
+  the promoted call to `Worker.Retry`. Dispatch through `Runner` stays
+  uncertain. The `implement` row remains untested.
   SCIP fixtures also cover module and parameter references. In JavaScript
   and JSX, `scip-typescript` 0.6.2 resolves the import and call of `send` to
   `retry` in `generated.ts`. The callback `f()` stays uncertain. Both readers
@@ -162,7 +165,7 @@ three windows have no structural labels. Null means unmeasured.
   | `a.sh` | `orders.sh` | n/e | 0 | n/e | n/e |
   | `a.c` | `meter.c` | 1/2 | 1 | 2/2 | 2/2 |
   | `a.cpp` | `orders.cpp` | 2/5 | 1 | 3/3 | 3/3 |
-  | `a.go` | `client.go` | 2/3 | 1 | 3/3 | 3/3 |
+  | `a.go` | `client.go` | 3/4 | 6 | 9/9 | 9/9 |
   | `a.rs` | `src/lib.rs` | 3/4 | 9 | 12/12 | 12/12 |
   | `a.py` | `service.py` | 1/3 | 6 | 7/7 | 7/7 |
   | `a.ts` | `app.ts` | 2/5 | 8 | 10/10 | 10/10 |
@@ -175,6 +178,7 @@ three windows have no structural labels. Null means unmeasured.
   and target by file and UTF-8 byte range for each direct result. Report
   failures by call site file. Both Rust builds have
   four calls. Changing the import moves only `rerun` to `b::retry`.
+  Go has two package calls and one call through the embedded alias.
   Two TypeScript calls and one each in TSX, JSX and JavaScript reach
   `generated.ts` through the re-export. Python has three calls from functions,
   including two on one line in `api/m.py`. Two more in `rebound.py` have no
