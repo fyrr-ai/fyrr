@@ -527,6 +527,15 @@ def test_excerpt_visibility(path, coverage):
         assert len({e.target for e in current.edges if e.target}) == coverage[0]
 
     if path == "orders.cpp":
+        derived = site(current, "c:@S@Child")
+        service = site(current, "c:@S@Service")
+        inheritance = current.definitions[derived]
+        assert isinstance(inheritance, excerpts.CppInheritance)
+        assert derived[2] == (88, 93) and inheritance.mention == (96, 103)
+        assert inheritance.base == service[2] == (7, 14)
+        assert not current.walk(derived, references=True)
+        assert not current.walk(service, incoming=True, references=True)
+
         child = site(current, "c:@S@Child@F@retry#I#")
         base = site(current, "c:@S@Service@F@retry#I#")
         (override,) = (
@@ -678,6 +687,7 @@ def test_untrusted_excerpts():
             with pytest.raises(ValueError):
                 load_excerpt(name, A, sources, (A, hashes | {artifact: "wrong"}, *build[2:]))
             for changed in (
+                sources[name].replace(b"struct Service {", b"struct Service final {"),
                 sources[name].replace(b": Service", b": Client "),
                 sources[name].replace(b"int) override", b"int) final   "),
                 sources[name].replace(b"retry(int) override", b"retry(double) override"),
@@ -685,9 +695,29 @@ def test_untrusted_excerpts():
                 pins = hashes | {name: digest(changed)}
                 with pytest.raises(ValueError):
                     load_excerpt(name, A, {name: changed}, (A, pins, *build[2:]))
+            rows = data.splitlines(keepends=True)
+            override = next(row for row in rows if b"[Overrides @" in row)
+            classes = [row for row in rows if b": kind: struct |" in row]
+            service, child, specifier, reference = classes
+            invalid.extend(data.replace(row, b"") for row in (*classes, override))
             invalid.extend(
                 [
-                    data.replace(data.splitlines(keepends=True)[2], b""),
+                    data + reference,
+                    data.replace(
+                        service, service.replace(b"(Definition)", b"(Definition) [Overrides @2:16]")
+                    ),
+                    data.replace(b"StructDecl=Service:1:8", b"StructDecl=Service:5:16"),
+                    data.replace(child, child.replace(b"c:@S@Child", b"c:@S@Service")),
+                    data.replace(specifier, specifier.replace(b"c:@S@Service", b"c:@S@Client")),
+                    data.replace(b"isVirtual=false", b"isVirtual=true"),
+                    data.replace(b"loc: 5:16", b"loc: 5:15", 1),
+                    data.replace(reference, reference.replace(b"5:16", b"13:10")),
+                    data.replace(reference, reference.replace(b"c:@S@Child", b"c:@S@Client")),
+                    data.replace(b"TypeRef=struct Service:1:8", b"TypeRef=struct Service:5:8"),
+                    data.replace(
+                        b"retry:2:16 (Definition) (virtual)",
+                        b"retry:2:16 (Definition) (virtual) [Overrides @3:16]",
+                    ),
                     data.replace(b" [Overrides @2:16]", b""),
                     data.replace(b"attribute(override)", b"attribute(final)"),
                     data.replace(b"Overrides @2:16", b"Overrides @2:16] [Overrides @3:16"),

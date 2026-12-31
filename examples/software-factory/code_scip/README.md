@@ -117,7 +117,9 @@ the output byte for byte. Run them only in an approved build environment.
 ```sh
 cd examples/software-factory/code_scip/fixtures/matrix
 /usr/lib/llvm-21/bin/c-index-test -index-file -std=c17 meter.c | grep -E '^[^|]+[|] name: (retry|run) ' | diff - meter.clang
-/usr/lib/llvm-21/bin/c-index-test -index-file -std=c++17 orders.cpp | grep -E '^[^|]+[|] name: (retry|run) ' | diff - orders.clang
+/usr/lib/llvm-21/bin/c-index-test -index-file -std=c++17 orders.cpp | awk -F ' [|] ' '
+  $2 ~ /^name: (retry|run|Child)$/ || ($2 == "name: Service" && $7 != "<parent>:: kind: function")
+' | diff - orders.clang
 module=$(mise exec go@1.27.3 -- go list -m)
 mise exec go@1.27.3 -- go run ../emit.go "$module" | diff - client.types
 ```
@@ -127,13 +129,18 @@ mise exec go@1.27.3 -- go run ../emit.go "$module" | diff - client.types
   resolves to the definition. Taking its address is a reference. The call
   through `fn_ptr` stays uncertain.
 - In [C++](fixtures/matrix/orders.cpp), distinct USRs identify the static
-  `int` and `double` overloads through a type alias. Clang reports
-  `[Overrides @2:16]` on `Child::retry(int)`. In a current, readable view,
-  this definition is a `CppOverride`. Its `base` is the byte span of
-  `Service::retry(int)` in the same file. Look up that span in
-  `View.definitions` with the same project and path to verify the base USR.
-  The loader checks the three structs, method signatures and declaration
-  positions in this fixture only. The override adds no call or reference.
+  `int` and `double` overloads through a type alias. A current, readable
+  view shows two distinct facts in `View.definitions`.
+  - `Child` (`c:@S@Child`) is a `CppInheritance`. Its `base` points to the
+    declaration of `Service` (`c:@S@Service`). Its `mention` marks `Service`
+    in `struct Child : Service`. Clang's `<base>` and `TypeRef` must agree
+    at 5:16 and the reference must name `Child` as its parent.
+  - `Child::retry(int)` is a `CppOverride`. Its `base` points to
+    `Service::retry(int)` from Clang's `[Overrides @2:16]`.
+
+  These spans count UTF-8 bytes from zero and exclude the end byte.
+  Look up each `base` in the same project and path to verify its USR.
+  The loader checks only this fixture. Neither fact adds a call or reference.
   Both virtual calls and the function pointer call keep unknown targets.
   Taking the address of `Client::retry(double)` remains a reference.
 - In [Go](fixtures/matrix/client.go), the [exporter](fixtures/emit.go)
