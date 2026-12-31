@@ -151,9 +151,15 @@ three windows have no structural labels. Null means unmeasured.
   | `a.js` | `worker.js` | 1/2 | 1 | 2/2 | 2/2 |
   | `a.jsx` | `panel.jsx` | 1/2 | 1 | 2/2 | 2/2 |
 
-- For `callers` and `callees`, walk both Rust builds in both directions.
-  Changing only the import moves the `rerun` call from `a::retry` to
-  `b::retry`. The direct calls stay put and `f()` has no target.
+- For `callers` and `callees`, compare every direct result per definition
+  by caller, call token and target, including file and UTF-8 byte ranges.
+  Each direction reports failures by call site file. Both Rust builds have
+  four calls. Changing the import moves only `rerun` to `b::retry`.
+  Two TypeScript calls and one each in TSX, JSX and JavaScript reach
+  `generated.ts` through the re-export. Python has three calls from functions,
+  including two on one line in `api/m.py`. Two more in `rebound.py` have no
+  enclosing function and appear only on incoming walks. Imports, dynamic
+  dispatch and reassigned functions earn no call credit.
   `scip_ingest` checks missing compiler coverage for an extra source file
   and rejects the original artifact against the edited bytes at the same
   build stamp. For `contract`, link the TypeScript client to the Python
