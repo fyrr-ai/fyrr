@@ -86,10 +86,12 @@ def smoke(wheel: Path, sdk: Path, root: Path) -> None:
             writer.close()
             try:
                 server.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                # uvx runs the CLI as a child that inherits stderr.
-                with suppress(ProcessLookupError):
-                    os.killpg(server.pid, signal.SIGKILL)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                # wait() may have reaped uvx before raising KeyboardInterrupt.
+                if server.returncode is None:
+                    with suppress(ProcessLookupError):
+                        os.killpg(server.pid, signal.SIGKILL)
+                    server.wait()
                 raise
         if server.returncode:
             raise RuntimeError(f"fyrr mcp exited with {server.returncode}")
