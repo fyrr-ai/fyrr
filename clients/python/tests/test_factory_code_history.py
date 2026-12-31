@@ -3,6 +3,7 @@
 import json
 import shutil
 import socket
+import subprocess
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -20,7 +21,7 @@ from .test_deployment import fresh_namespace
 from .test_factory_refs import context
 
 sys.path.insert(0, str(ROOT / "examples/software-factory"))
-from code_history import history  # type: ignore[import-not-found]
+from code_history import history, regression_fixture  # type: ignore[import-not-found]
 from code_memory import replay  # type: ignore[import-not-found]
 from code_symbols.labelled_sources import File, symbol  # type: ignore[import-not-found]
 from code_symbols.lookup import attributes, documents  # type: ignore[import-not-found]
@@ -375,3 +376,126 @@ def test_payment_history(deployment: Deployment, monkeypatch: pytest.MonkeyPatch
         assert lookup(ann, {"incidents": True})["timeline"] == []
         capped = lookup(ann, {"issues": True})
         assert len(capped["timeline"]) == 5 and "issues" in capped["history_gaps"]
+
+
+def test_regression_window(deployment: Deployment, tmp_path: Path) -> None:
+    namespace = fresh_namespace()
+    repo = tmp_path / "frozen git"
+    frozen = regression_fixture.freeze(repo)
+    request = frozen["request"]
+    assert request["good"] == "1cfaffaa1ea02c65ace427ac743b0f8f83118c90"
+    assert request["bad"] == "5f2a14c9185739a36ebe9440b02d8c56799ffb64"
+    native = subprocess.check_output(
+        ["git", "-C", repo, "rev-list", "--first-parent", "main~4..main"], text=True
+    ).splitlines()
+    bad, undo, move, retry = native
+    with (
+        Client(
+            deployment.reader_url,
+            deployment.writer_url,
+            api_key=deployment.admin_key,
+            timeout=WRITE_TIMEOUT,
+        ) as writer,
+        Client(deployment.reader_url, api_key=deployment.read_key) as ann,
+        Client(deployment.reader_url, api_key=deployment.bob_key) as bob,
+    ):
+        writer.write(
+            namespace,
+            {
+                "settings": {"write_api": {"open": False}},
+                "upserts": frozen["rows"],
+            },
+        )
+
+        def publication() -> str:
+            return ann.query(
+                namespace, {"order": "updated_at", "limit": 1, "consistency": "strong"}
+            )["metadata"]["publication_id"]
+
+        pin = publication()
+
+        def run(reader: Client, settings: dict[str, object] = SETTINGS, **changes: str) -> Any:
+            return history.regression(
+                reader, namespace, settings=settings, publication=pin, **(request | changes)
+            )
+
+        result = run(bob)
+        assert [edge["commit"] for edge in result["ancestry"]] == [*native, request["good"]]
+        assert result["history_gaps"] == [] and "Cause unknown" in result["uncertainty"]
+        items = result["bisect_candidates"]
+        assert [item["pr"] for item in items] == [3, 4, 6, 5]
+        assert {item["commit"] for item in items} == set(native)
+        original, rename, picked, reverted = items
+        assert original["path"] == regression_fixture.OLD and rename["path"] == request["path"]
+        assert original["reverted_by"] == undo and reverted["reverts"] == retry
+        assert picked["cherry_pick_of"] == retry and picked["first_build"] is None
+        first = original["first_build"]
+        assert first["build"] == "v4" and first["commit"] == move
+        assert first["kind"] == "carrier" and rename["first_build"]["kind"] == "named"
+        assert reverted["first_build"]["build"] == "v5"
+        refs = [
+            original["review_ref"],
+            first["evidence_ref"],
+            result["ancestry"][2]["evidence_ref"],
+        ]
+        reopened = context(
+            FULL, deployment.reader_url, namespace, deployment.bob_key, evidence_refs=refs
+        )
+        review, build, edge = [json.loads(row["text"]) for row in reopened]
+        assert review["pr"] == 3 and build["build"] == "v4" and edge["parent"] == retry
+        for changes in (dict(good=bad), dict(bad=request["good"], good=bad), dict(good="a" * 40)):
+            assert run(bob, **changes)["bisect_candidates"] == []
+        assert run(bob, dict(SETTINGS, history_depth=0))["bisect_candidates"] == []
+        assert run(bob, dict(SETTINGS, pull_requests=False))["bisect_candidates"] == []
+        no_ci = run(bob, dict(SETTINGS, checks=False))
+        assert no_ci["history_gaps"] == ["checks"] and len(no_ci["bisect_candidates"]) == 4
+        assert all(item["first_build"] is None for item in no_ci["bisect_candidates"])
+
+        writer.write(
+            namespace,
+            {
+                "patches": [
+                    {"id": key, "readers": ["usr:ann"]}
+                    for key in ("pr-4", "carrier", "later", "direct")
+                ]
+            },
+        )
+        stale = run(bob)
+        assert not stale["bisect_candidates"] and "publication" in stale["history_gaps"]
+        pin = publication()
+        assert run(ann) == result
+        denied = run(bob)
+        assert {item["pr"] for item in denied["bisect_candidates"]} == {3, 5, 6}
+        assert all(item["first_build"] is None for item in denied["bisect_candidates"])
+        assert all(key not in str(denied) for key in (rename["review_ref"], first["evidence_ref"]))
+        assert (
+            context(
+                FULL,
+                deployment.reader_url,
+                namespace,
+                deployment.bob_key,
+                evidence_refs=[rename["review_ref"], first["evidence_ref"]],
+            )
+            == [{"status": "unavailable"}] * 2
+        )
+
+        # A run naming the exact SHA on a different branch cannot win.
+        other = snapshot(
+            "carrier",
+            "check",
+            5,
+            move,
+            "built",
+            "Package",
+            branch="stable",
+            path=request["path"],
+            build="v4",
+        )
+        writer.write(namespace, {"upserts": [other]})
+        pin = publication()
+        after = run(ann)["bisect_candidates"]
+        assert after[0]["first_build"]["build"] == "v5"
+        writer.write(namespace, {"deletes": ["move"]})
+        pin = publication()
+        missing = run(ann)
+        assert not missing["bisect_candidates"] and "commits" in missing["history_gaps"]

@@ -13,8 +13,8 @@ cd clients/python
 uv run --locked pytest -qs tests/test_factory_code_history.py
 ```
 
-Expect one passing test. It writes synthetic documents to a private
-namespace and runs the same lookup with two reader keys. The repository
+Expect two tests per reader build. Both write synthetic documents to a
+private namespace and run lookups with two reader keys. The repository
 reader gets exactly the same answer before and after a private incident
 is indexed. The other reader sees the incident and the failed check.
 
@@ -89,3 +89,63 @@ five documents per enabled group and path. `unavailable_sources` lists
 disabled groups. `history_gaps` also covers missing visible evidence,
 invalid snapshots and cutoffs. Check the index settings and narrow the
 path. Retry if the reader failed or the publication changed during lookup.
+
+## Which merged PRs and builds should I inspect?
+
+Use the Python adapter in the trusted runner with the worker's reader,
+the repository's effective settings and a pinned publication. Supply the
+observed good and bad SHAs and the path at the bad revision. For example,
+after indexing the frozen rows below, pass their `request` object.
+
+```python
+from code_history import history
+
+result = history.regression(reader, namespace, settings=settings, publication=pin, **request)
+for item in result["bisect_candidates"]:
+    print(item["pr"], item["commit"], item["first_build"])
+```
+
+This reuses one bounded trace. In the closed namespace, the owner writes
+approved snapshots through the write API with separate grants per row.
+Use the same project, target branch, full SHA and exact path at that SHA
+on the matching events.
+
+| Source | Evidence in the JSON record | Meaning of `updated_at` |
+| --- | --- | --- |
+| `git-change` | Actual first `parent` SHA and `previous_path` on moves | Branch landing |
+| `review` | `status="merged"` and positive integer `pr` on the merge SHA | Merge time |
+| `check` | `status="built"` and a nonempty `build` ID from CI on the built SHA | Run start |
+
+The adapter needs a continuous chain of visible changes for this path
+through both endpoints. It walks parents from bad to good, excluding good
+from the candidates. Inspect `ancestry` and `review_ref` via `fyrr context read`.
+Edits precede renames, then trailer-marked reverts and cherry-picks.
+Ties follow the walk. Trailer marks are leads. Order cannot establish cause.
+
+`first_build` is the earliest **visible** qualifying run in this window,
+on the merge SHA (`named`) or a descendant (`carrier`). Its start must
+follow or equal both the merge and the built revision's landing. Ancestry
+survives a revert even when the code does not. A green check alone proves
+nothing about artifacts. Null means unknown. Check `history_gaps` for
+missing sources or cutoffs. Refresh a stale pin before retrying.
+
+### Reuse the same input without fyrr
+
+From the repository root, create a local Git checkout and synthetic
+review and CI snapshots. The fixture requires Python and Git only.
+
+```sh
+work=$(mktemp -d)
+python3 examples/software-factory/code_history/regression_fixture.py "$work/repo" > "$work/input.json"
+git -C "$work/repo" rev-list --first-parent main~4..main
+git -C "$work/repo" merge-base --is-ancestor main~3 main~2
+```
+
+Git lists four commits and confirms the rename descends from the retry.
+Use `request` and `rows` in the JSON for the same branch, permissions,
+review ledger and run times in another runner. Git alone has no CI data.
+The [executable replay](../../../clients/python/tests/test_factory_code_history.py)
+indexes the rows and verifies that PR 3 first appears in visible build
+`v4` at the rename, ahead of the later rebuild of the merge itself.
+A [Loom comparison](../parity/LOOM.md) still needs its own mirror and
+tracker import. This fixture does not score that comparison.
