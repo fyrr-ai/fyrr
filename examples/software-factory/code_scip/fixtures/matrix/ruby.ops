@@ -1,0 +1,2 @@
+opt_send_without_block <calldata!mid:send_order, FCALL|ARGS_SIMPLE>
+opt_send_without_block <calldata!mid:send_order, ARGS_SIMPLE>

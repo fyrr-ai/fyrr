@@ -19,6 +19,7 @@ DRIVER_PID=
 # Stop the guide's shell, whose own trap stops the services it started, then
 # remove the work directory. A signal to the runner ends in the same cleanup.
 cleanup() {
+  trap '' TERM INT
   if [[ -n "$DRIVER_PID" ]]; then
     kill "$DRIVER_PID" 2>/dev/null || true
     wait "$DRIVER_PID" 2>/dev/null || true
@@ -48,7 +49,8 @@ blocks = re.findall(r"^```(\w*)\n(.*?)^```$", guide.read_text(), re.S | re.M)
 driver = [
     "set -euo pipefail",
     "trap 'declare -F fyrr_stop >/dev/null && fyrr_stop' EXIT",
-    "trap 'exit 143' TERM",
+    # Both the process group and cleanup can send TERM. Keep waiting for the writer.
+    """trap 'trap "" TERM; exit 143' TERM""",
     # A block's stdout, with a newline at the end if it lacks one.
     'norm() { cat "$1"; [[ -z "$(tail -c1 "$1")" ]] || echo; }',
 ]

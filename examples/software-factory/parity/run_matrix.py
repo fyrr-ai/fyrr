@@ -59,6 +59,7 @@ auto = import_module("auto_learning")
 handoff = import_module("handoff")
 brief = import_module("working_brief")
 quality = import_module("recall_quality")
+startup = import_module("startup.startup")
 recall = import_module("error_recall")
 events = import_module("recovery.check_event")
 httpx = import_module("httpx")
@@ -308,7 +309,43 @@ def syntax(path, data, info):
 SCIP = FACTORY / "code_scip/fixtures"
 # Independent call token and definition byte spans. None requires uncertain dispatch.
 BINDING = ("generated.ts", (44, 49))
-CALLS = {
+ByteSpan = tuple[int, int]
+CALLS: dict[str, tuple[str, dict[ByteSpan, tuple[str, ByteSpan] | None]]] = {
+    **{
+        f"A.{ext}": (
+            path,
+            {(180, 185): (path, (72, 77)), (198, 203): (path, (104, 109)), (222, 227): None},
+        )
+        for ext, path in (("java", "Orders.java"), ("cs", "Orders.cs"))
+    },
+    "A.kt": (
+        "Orders.kt",
+        {
+            (128, 133): ("Orders.kt", (45, 50)),
+            (141, 146): ("Orders.kt", (66, 71)),
+            (160, 165): None,
+        },
+    ),
+    "A.scala": (
+        "Orders.scala",
+        {
+            (190, 195): ("Orders.scala", (71, 76)),
+            (203, 208): ("Orders.scala", (110, 115)),
+            (222, 227): None,
+        },
+    ),
+    "a.swift": (
+        "orders.swift",
+        {
+            (138, 143): ("orders.swift", (47, 52)),
+            (151, 156): ("orders.swift", (71, 76)),
+            (170, 175): None,
+        },
+    ),
+    "a.php": ("orders.php", {(71, 76): ("orders.php", (15, 20)), (91, 96): None}),
+    "a.lua": ("orders.lua", {(71, 76): ("orders.lua", (15, 20)), (88, 93): None}),
+    "a.rb": ("orders.rb", {(71, 81): None, (93, 103): None}),
+    "a.sh": ("orders.sh", {(44, 49): None, (56, 60): None}),
     "a.c": ("meter.c", {(134, 139): ("meter.c", (36, 41)), (145, 151): None}),
     "a.cpp": (
         "orders.cpp",
@@ -421,30 +458,64 @@ def calls(view, path, gold, references=None):
     return row
 
 
-def walks(rows, original, changed):
-    lib = "src/lib.rs"
-    sample = PROJECT, lib, (40, 46)
-    run = PROJECT, "src/a.rs", (25, 28)
-    a = PROJECT, "src/a.rs", (7, 12)
-    b = PROJECT, "src/b.rs", (7, 12)
-    direct = graph.Edge(sample, (PROJECT, lib, (101, 106)), b, "confirmed_call")
-    local = graph.Edge(run, (PROJECT, "src/a.rs", (33, 38)), a, "confirmed_call")
-    via_run = graph.Edge(sample, (PROJECT, lib, (148, 151)), run, "confirmed_call")
-    incoming, outgoing, uncertain = True, True, True
-    for view, target in ((original, a), (changed, b)):
-        alias = graph.Edge(sample, (PROJECT, lib, (85, 90)), target, "confirmed_call")
-        expected = [alias, direct, via_run, local]
-        for retry in (a, b):
-            incoming &= view.walk(retry, incoming=True) == [
-                e for e in expected if e.target == retry
-            ]
-        outgoing &= view.walk(sample, incoming=False) == expected[:3]
-        site = PROJECT, lib, (136, 137)
-        uncertain &= [e for e in view.edges if e.use == site] == [
-            graph.Edge(sample, site, None, "possible_invocation")
-        ]
-    task(rows, "callers", exact=incoming, indirect=uncertain)
-    task(rows, "callees", exact=outgoing, indirect=uncertain)
+def walks(rows, original, changed, python, web):
+    def call(path, caller, use, target):
+        owner = (PROJECT, path, caller) if caller else None
+        return graph.Edge(owner, (PROJECT, path, use), (PROJECT, *target), "confirmed_call")
+
+    def labelled(key, *owners):
+        # Caller spans in source order for the confirmed tokens already labelled in CALLS.
+        path, sites = CALLS[key]
+        direct = sorted((use, target) for use, target in sites.items() if target)
+        return [call(path, owner, *site) for owner, site in zip(owners, direct, strict=True)]
+
+    sample = (40, 46)
+    alias, direct, via_run = labelled("a.rs", sample, sample, sample)
+    local = call("src/a.rs", via_run.target[2], (33, 38), alias.target[1:])
+    rust = [direct, via_run, local]
+    (retry,) = labelled("a.py", (60, 63))
+    api = [
+        retry,
+        call("api/m.py", (75, 77), (102, 108), ("api/x.py", (4, 10))),
+        call("api/m.py", (75, 77), (113, 118), ("api/__init__.py", (4, 9))),
+        call("rebound.py", None, (435, 439), ("rebound.py", (366, 370))),
+        call("rebound.py", None, (693, 699), retry.target[1:]),
+    ]
+    client = [
+        *labelled("a.ts", (218, 223), (312, 317)),
+        *labelled("a.tsx", (49, 53)),
+        *labelled("a.jsx", (49, 54)),
+        *labelled("a.js", (49, 53)),
+    ]
+    builds = [
+        ("a/", original, [alias, *rust]),
+        ("b/", changed, [replace(alias, target=direct.target), *rust]),
+        ("", python, api),
+        ("", web, client),
+    ]
+    site = PROJECT, "src/lib.rs", (136, 137)
+    uncertain = all(
+        [e for e in view.edges if e.use == site]
+        == [graph.Edge(alias.caller, site, None, "possible_invocation")]
+        for view in (original, changed)
+    )
+    for name, incoming in (("callers", True), ("callees", False)):
+        checks: dict[str, bool] = {}
+        for prefix, view, expected in builds:
+            seeds: dict[tuple, Counter] = {seed: Counter() for seed in view.definitions}
+            for edge in expected:
+                seed = edge.target if incoming else edge.caller
+                if seed is not None:
+                    seeds.setdefault(seed, Counter())[edge] += 1
+            for seed, delta in seeds.items():
+                if not incoming:
+                    checks.setdefault(prefix + seed[1], True)
+                delta.subtract(view.walk(seed, incoming=incoming))
+                # Incoming walks can share a target across dialects.
+                for edge, count in delta.items():
+                    path = prefix + (edge.use if incoming else seed)[1]
+                    checks[path] = checks.get(path, True) and count == 0
+        task(rows, name, exact=all(checks.values()), indirect=uncertain, **checks)
 
 
 def contract_checks(rows, web, api, schema):
@@ -455,7 +526,7 @@ def contract_checks(rows, web, api, schema):
     origin = (client, *BINDING)
     handler = (service, "service.py", (4, 9))
 
-    def links(stamp, data):
+    def links(stamp, data, *, hidden=None, current=heads):
         contract = (
             (client, web.stamp),
             (service, stamp),
@@ -465,8 +536,12 @@ def contract_checks(rows, web, api, schema):
             digest,
             data,
         )
-        view = graph.View(indexes, heads, lambda *_: True, contract=contract)
-        return [e for e in view.edges if e.kind == "service_contract"]
+
+        def allowed(p, path):
+            return (p, path) != hidden
+
+        view = graph.View(indexes, current, allowed, contract=contract if data else None)
+        return [e for e in view.edges if e.target and e.target[0] != e.use[0]]
 
     try:
         rejected = not links(api.stamp, schema + b" ")
@@ -478,6 +553,15 @@ def contract_checks(rows, web, api, schema):
         linked=links(api.stamp, schema)
         == [graph.Edge(origin, origin, handler, "service_contract")],
         schema=rejected,
+        isolated=not links(api.stamp, None),
+        revoked=all(
+            not links(api.stamp, schema, hidden=site)
+            for site in ((client, "openapi.json"), origin[:2], handler[:2])
+        ),
+        stale=all(
+            not links(api.stamp, schema, current=heads | {p: replace(head, dependencies="new")})
+            for p, head in heads.items()
+        ),
         build=not links(replace(api.stamp, config="other"), schema),
     )
 
@@ -532,11 +616,20 @@ def references(rows, files, read):
             stamp = graph.Stamp(path, "matrix", "lock")
             companion = excerpts.companion(path, stamp, hashes, read)
             current = graph.View({PROJECT: companion}, {PROJECT: stamp}, lambda *_: True)
+        elif key == "a.sh":
+            stamp = graph.Stamp(path, "syntax", "lock")
+            source = read({path: (matrix / path).read_bytes()})
+            shell = graph.load(stamp, source, parse, artifact=None)
+            current = graph.View({PROJECT: shell}, {PROJECT: stamp}, lambda *_: True)
         else:
             current = views[key]
+        # Dynamic-only probes must also have zero exact references.
+        if not any(gold.values()):
+            rows[f"fyrr/{key}/call"] = calls(current, path, gold, {})
+            continue
         rows[f"fyrr/{key}/call"] = calls(current, path, gold)
         covered = current.coverage[PROJECT, path].semantic_coverage
-        resolved = calls(current, path, gold, USES[key])
+        resolved = calls(current, path, gold, USES.get(key, {}))
         resolved["metrics"]["coverage"] = covered
         if covered != (sum(bool(t) for t in gold.values()), len(gold)):
             resolved["status"] = "failed"
@@ -546,7 +639,7 @@ def references(rows, files, read):
 
     path, gold = CALLS["a.rs"]
     changed, second, _, edited = build("b", (".rs",))
-    walks(rows, rust, changed)
+    walks(rows, rust, changed, python, web)
     missing = rust.coverage[PROJECT, "src/extra.rs"]
     try:
         graph.load(index.stamp, edited, parse, artifact=manifest)
@@ -575,7 +668,7 @@ def references(rows, files, read):
     )
 
 
-def publish(writer, repo, event, data):
+def publish(writer, repo, event, data, *, limit=1000):
     blobs = {p: lookup.blob_sha(b) for p, b in data.items()}
     repo.publish(
         writer,
@@ -583,8 +676,138 @@ def publish(writer, repo, event, data):
         str(event) * 40 if data else None,
         blobs,
         {p: publication.File(blobs[p], (b.decode(),)) for p, b in data.items()},
+        limit=limit,
     )
     return repo.status()[0]
+
+
+def branch_checks(rows, work, writer, ann, ben, read, search):
+    branch = publication.Source(work / "stable")
+    branch.initialize(writer)
+    branch.access(writer, 1, TEAM, minimum=1)
+    path = "a.rs"
+    local = work / path
+    local.write_bytes(b"fn stable() {}")
+    tree = {path: local.read_bytes()}
+    old = publish(writer, branch, 1, tree)
+
+    def closed(source, version):
+        return (
+            read(source, ann, version, path) is None
+            and search(source, ben, version, "stable") is None
+        )
+
+    before = read(branch, ann, old, path)
+    local.write_bytes(b"fn draftonly() {}")
+    task(
+        rows,
+        "overlay",
+        published=all(read(branch, user, old, path) == [tree[path]] for user in (ann, ben)),
+        visible=search(branch, ann, old, "stable") == ["file:a.rs"],
+        private=all(search(branch, user, old, "draftonly") == [] for user in (ann, ben)),
+    )
+
+    def rejected(event, revision, expected, files):
+        try:
+            branch.publish(writer, event, revision, expected, files)
+        except ValueError as error:
+            return str(error) == "partial scan"
+        return False
+
+    incomplete = rejected(2, None, None, {})
+    scan = branch.status() == (old, "scan") and closed(branch, old)
+    sha = lookup.blob_sha(tree[path])
+    unrendered = (
+        rejected(
+            3,
+            "3" * 40,
+            {path: sha, "lib.rs": "0" * 40},
+            {path: publication.File(sha, (tree[path].decode(),))},
+        )
+        and branch.status() == (old, "scan")
+        and closed(branch, old)
+    )
+
+    # Lose the first acknowledgement of a two-batch update. The reader now
+    # has new bytes for a.rs while the dependent file has not been written.
+    updated = {path: b"fn stable() { repair(); }", "lib.rs": b"fn repair() {}"}
+    target = replace(old, event=4, revision="4" * 40)
+    write = writer.write
+
+    def interrupt(namespace, request):
+        write(namespace, request)
+        raise httpx.ReadError("lost reply")
+
+    with patch.object(writer, "write", interrupt):
+        try:
+            publish(writer, branch, target.event, updated, limit=1)
+        except httpx.ReadError:
+            cancelled = True
+        else:
+            cancelled = False
+    pending = branch.status() == (old, "write")
+    task(
+        rows,
+        "index_status",
+        incomplete=incomplete,
+        scan=scan,
+        unrendered=unrendered,
+        pending=pending,
+    )
+    task(
+        rows,
+        "refresh",
+        cancelled=cancelled and pending,
+        stale=closed(branch, old),
+        partial=closed(branch, target),
+    )
+
+    def write_blocked():
+        return branch.status() == (old, "write") and closed(branch, old) and closed(branch, target)
+
+    branch = publication.Source(work / "stable")
+    reopened = write_blocked()
+    blocked = False
+
+    def repair(namespace, request):
+        nonlocal blocked
+        if any(row["id"] == "file:lib.rs" for row in request["upserts"]):
+            blocked = write_blocked()
+        return write(namespace, request)
+
+    with patch.object(writer, "write", repair):
+        current = publish(writer, branch, target.event, updated, limit=1)
+    task(
+        rows,
+        "reindex",
+        reopened=reopened,
+        blocked=blocked,
+        ready=branch.status() == (target, None),
+        repaired=all(read(branch, ann, current, p) == [data] for p, data in updated.items()),
+        indexed=sorted(search(branch, ben, current, "repair") or [])
+        == ["file:a.rs", "file:lib.rs"],
+        obsolete=closed(branch, old),
+    )
+
+    replica = publication.Source(work / "replica")
+    replica.initialize(writer)
+    replica.access(writer, 1, TEAM, minimum=target.event)
+    behind = publish(writer, replica, 1, tree)
+    expected = replace(target, namespace=behind.namespace)
+    refused = closed(replica, behind) and closed(replica, expected)
+    synced = publish(writer, replica, target.event, updated)
+    task(
+        rows,
+        "shipping",
+        refused=refused,
+        synced=replica.status() == (expected, None),
+        complete=all(read(replica, ben, synced, p) == [data] for p, data in updated.items()),
+    )
+    removed = publish(writer, branch, 5, {})
+    return dict(
+        branch=before == [tree[path]],
+        removed=removed.revision is None and closed(branch, current) and closed(branch, removed),
+    )
 
 
 def revisions(rows, files, docs, work, writer, ann, ben):
@@ -600,6 +823,12 @@ def revisions(rows, files, docs, work, writer, ann, ben):
         except publication.Unavailable:
             return None
         return [r["text"].encode() for d in page["documents"] for r in d["records"]]
+
+    def search(source, user, version, word):
+        try:
+            return [h["root_id"] for h in source.search(user, writer, version, word)["hits"]]
+        except publication.Unavailable:
+            return None
 
     # Keep the shebang first. A multibyte comment separates byte and character offsets.
     original = {}
@@ -623,6 +852,7 @@ def revisions(rows, files, docs, work, writer, ann, ben):
         original[p] = docs[p]["text"].replace(sig, comment + "\r\n" + sig).encode()
     first = publish(writer, upstream, 1, original)
     other = publish(writer, fork, 1, {"a.rs": b"fn fork() {}"})
+    branch = branch_checks(rows, work, writer, ann, ben, read, search)
     for path, data in original.items():
         info: dict = {}
         fetched = read(upstream, ben, first, path)
@@ -633,6 +863,20 @@ def revisions(rows, files, docs, work, writer, ann, ben):
             row["status"] = "failed"
         row["metrics"]["unicode"] = variant["metrics"]
     before = read(upstream, ben, first, "a.rs")
+    separate = dict(
+        upstream=before == [original["a.rs"]],
+        fork=read(fork, ben, other, "a.rs") == [b"fn fork() {}"],
+    )
+    task(
+        rows,
+        "repo.add",
+        **branch,
+        **separate,
+        isolated=read(upstream, ann, other, "a.rs") is None
+        and read(fork, ann, first, "a.rs") is None
+        and search(upstream, ann, other, "fork") is None
+        and search(fork, ann, first, "Needle") is None,
+    )
     upstream.access(writer, 2, ["usr:ann"], minimum=1)
     grant = upstream.status()[0]
     task(
@@ -644,12 +888,7 @@ def revisions(rows, files, docs, work, writer, ann, ben):
         old=read(upstream, ben, first, "a.rs") is None,
         owner=read(upstream, ann, grant, "a.rs") == before,
     )
-    task(
-        rows,
-        "repos",
-        upstream=before == [original["a.rs"]],
-        fork=read(fork, ben, other, "a.rs") == [b"fn fork() {}"],
-    )
+    task(rows, "repos", **separate)
     moved = {"č/" + p: original[p].replace(b"Needle", b"Moved") for p in FRESHNESS}
     new = publish(writer, upstream, 2, moved)
     for p in FRESHNESS:
@@ -1172,6 +1411,82 @@ def impact_checks(rows, writer, server, reader, url, key):
     )
 
 
+def scoped_recall(rows, work, writer, ann, url, key, job):
+    # The check ID identifies the tool that produced this failure.
+    target = dict(repo=job["repo"], check_id=job["check_id"], path="src/č.py", symbol="size")
+    variants = dict(repo="fork", path="test/č.py", symbol="limit", check_id="lint")
+    roots = {}
+    texts = {}
+    docs = []
+    scopes = {field: target | {field: value} for field, value in variants.items()}
+    for field, fields in {"match": target, **scopes}.items():
+        root = recall.scope_id(**fields, error_category="capacity")
+        roots[field] = root
+        fix = "Use four" if field == "match" else f"Foreign {field}"
+        texts[root] = json.dumps(
+            dict(revision=REV, fix=fix, applies_when="capacity", next_check="batch")
+        )
+        docs.append(
+            dict(
+                id=root, text=texts[root], source_uri=f"https://example.test/{field}", readers=TEAM
+            )
+        )
+    writer.write("task", {"upserts": docs})
+    approved = {root: pin(ann, root) for root in texts}
+    trigger = recall.Recall(work, "ann", url, "task")
+
+    def lookup_hints():
+        return trigger.lookup(
+            job,
+            "capacity",
+            api_key=key,
+            approved=approved,
+            path=target["path"],
+            symbol=target["symbol"],
+        )
+
+    hints = lookup_hints()
+    scope = quality.Scope("team", job["repo"], frozenset(TEAM))
+    query = quality.Context(scope, job["task"], target["symbol"], REV, "capacity", "")
+    choices = [
+        quality.Advice(query, ((h["root_id"], texts[h["root_id"]]),), 1, 1, reviewed=True)
+        for h in hints
+    ]
+    ranking = quality.Replay(scope, ann, "task").rank(query, choices, job["task"], 2)
+    selected = [k for decision in ranking.suggestions for k in decision.evidence_ids]
+
+    def evidence(documents):
+        if not documents:
+            return None
+        packet = startup.lookup(ann, "task", "", documents)
+        return json.loads(packet.removeprefix(startup.NOTICE.encode()))
+
+    root = roots["match"]
+    token = approved[root].tokens[0]
+    expected = dict(link="https://example.test/match", excerpt=texts[root], evidence_ref=token)
+    first = evidence([dict(source_id="_api", root_id=k) for k in selected])
+    task(
+        rows,
+        "scoped-recall",
+        advice=[(h["fix"], h["evidence_ref"]) for h in hints] == [("Use four", token)],
+        ranked=selected == [root],
+        startup=first == dict(outcome="ok", evidence=[expected]),
+        **{field: roots[field] not in selected for field in variants},
+    )
+    with patch.object(trigger, "_fetch", wraps=trigger._fetch) as fetch:
+        repeated = lookup_hints()
+    follow_up = [approved[root].references("task")[0].document()]
+    manual = evidence(follow_up)
+    writer.write("task", {"patches": [dict(id=root, readers=["usr:ben"])]})
+    task(
+        rows,
+        "follow-up",
+        once=bool(hints) and repeated == [] and trigger.counts.lookups == 1 and not fetch.called,
+        manual=manual == dict(outcome="ok", evidence=[expected]),
+        revoked=evidence(follow_up) == dict(outcome="empty", evidence=[]),
+    )
+
+
 def feedback(rows, work, writer, ann, url, key, notes, root):
     job = dict(
         tenant="team",
@@ -1202,6 +1517,7 @@ def feedback(rows, work, writer, ann, url, key, notes, root):
         )
 
     failed = run(1, initial)
+    scoped_recall(rows, work, writer, ann, url, key, job)
     trigger = recall.Recall(work, "ann", url, "task")
 
     def hints(current, category="capacity"):

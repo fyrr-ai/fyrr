@@ -2,12 +2,15 @@
 
 > **In short**
 >
+> - **With `fixed`**, everyone in `readers` sees every page the service account can
+>   open in the selected spaces, including restricted pages. Limit the account's access
+>   to what all those readers may see.
+> - **With `sync`**, [list up to 64 accounts](#synchronized-access) per source.
+>   At 64 accounts, a pass can check at most 156 pages.
 > - **Reads** current pages and nested pages. You can include
 >   [footer comments](#footer-comments-needs-v030) and [attachments](#attachments-needs-v030).
 > - **Leaves out** inline comments, embedded media, blog posts and old versions.
 > - **Needs** the API token of a service account.
-> - **Rights with `sync`** come from Confluence, for
->   [the accounts you list](#synchronized-access).
 
 For a server that you run yourself, use
 [Confluence Data Center](confluence-dc.md).
@@ -19,9 +22,9 @@ For a server that you run yourself, use
    with `read:page:confluence`. Put it into `FYRR_CONFLUENCE_TOKEN` in the writer's
    environment.
 2. Open `https://<site>.atlassian.net/_edge/tenant_info` and copy the `cloudId`.
-3. Find the numeric ID of each space: it is the `spaceId` of any
+3. [Choose spaces by key](#choose-spaces-by-key-needs-v030) or use numeric IDs as
+   below. The ID of a space is the `spaceId` of any
    [page](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-page/) in it.
-   The space's key and a page's ID are something else.
 4. Add the source, then [try it and publish it](README.md#add-a-source).
 
 ```toml
@@ -43,8 +46,37 @@ spaces = [12345, 67890]
 - **`site_url`** has no `/wiki` and no trailing slash.
 - **`spaces`** holds 1 to 256 IDs.
 
-With `fixed`, the restrictions of spaces and pages are not copied. Let the service account
-open only pages that all your readers may see.
+## Choose spaces by key (needs v0.3.0)
+
+Only `space_keys` needs the additional token scope `read:space:confluence`. Replace
+`spaces` with the following scope to follow all current team spaces except HR.
+The next run picks up new spaces.
+
+```toml
+[sources.scope]
+space_keys = ["*"]
+exclude = ["HR"]
+```
+
+- `["*"]` selects only current spaces of type `global`, `collaboration` or
+  `knowledge_base`. It skips personal, sample and unknown space types.
+  Selection by key always skips archived, trashed and other non-current spaces.
+- For specific spaces, use `space_keys = ["ENG", "OPS"]`. To include a current
+  personal space, name its exact key, for example `space_keys = ["ENG", "~jane@example.com"]`.
+  Preserve spaces, punctuation and Unicode characters in `space_keys` and `exclude`.
+  Use `*` on its own. The optional `exclude` wins over either selection.
+- Match the case of each key. If the account cannot list a named key, including an
+  exclusion, or the selection is empty, the run fails. Check the keys and access.
+
+A source with `spaces` skips discovery and keeps its revisions. Switching to
+`space_keys` keeps document IDs and republishes each page and attachment once to record
+its space in the revision. With `sync`, run content before permissions.
+
+If listing one space's pages returns `403`, `404` or `500`, its indexed pages and
+attachments stay while other spaces continue. With `sync`, a refusal hides the
+space's content and a temporary failure preserves existing grants. `writer status`
+counts unread spaces by reason. With `["*"]`, two complete lists that both omit a
+space remove its documents. A failed space list cannot confirm a deletion.
 
 ## Documents
 
@@ -123,6 +155,25 @@ fyrr reads UTF-8 text, Markdown, CSV, HTML, PDF, DOCX, XLSX and PPTX.
 `unsupported_type` and blank files or scans without a text layer as
 `without_text`. A commit removes any previously indexed text for these files.
 
+## Request limits
+
+For **5,000 pages in one space**, one content pass takes the following number of
+requests. These figures assume 25 pages per request, empty comment and attachment
+lists, no retries and one [space list](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-space/)
+request with `space_keys`.
+
+| Content | `spaces` | `space_keys` |
+| --- | ---: | ---: |
+| Pages only | 200 | 201 |
+| Pages and footer comments | 5,200 | 5,201 |
+| Pages and attachments | 5,200 | 5,201 |
+| Pages, footer comments and attachments | 10,200 | 10,201 |
+
+The last row exceeds **10,000 requests per pass** even before reading replies or
+downloading files. Split the spaces into smaller sources or turn off an option.
+Each space starts a new batch of pages. Discovery lists up to 250 spaces per request,
+including spaces you exclude. Confirming deletions takes a second pass.
+
 ## Synchronized access
 
 Confluence itself answers whether a person may open a page. You list the people, and the
@@ -156,9 +207,25 @@ service account asks for each of them:
 3. [Connect](access.md#connect-accounts-to-people)
    `usr:atlassian.net:<cloud-id>:<account-id>` to each person.
 
-Each page takes one [permission
-check](https://developer.atlassian.com/cloud/confluence/rest/v1/api-group-content-permissions/)
-for every account, and one pass may make 10,000 requests. So divide 10,000 by the number
-of accounts to get the most pages a source can have: with 64 accounts, 156 pages. Above
-that, the run fails before the first check with `provider_failure`. List fewer accounts,
-or split the spaces into several sources.
+Both `permissions` and `members` make two passes each. In each pass, fyrr checks
+only pages whose current revision matches the index. It asks Confluence for one
+[read decision](https://developer.atlassian.com/cloud/confluence/rest/v1/api-group-content-permissions/)
+per page and account. The [v2 permissions API](https://developer.atlassian.com/cloud/confluence/rest/v2/api-group-content-permissions/)
+returns only direct permissions for one page. Its restriction state omits
+inherited restrictions. The [v1 search expansion](https://community.developer.atlassian.com/t/new-confluence-v2-content-permissions-rest-apis/103298)
+can omit permission entries. Neither proves that two pages have the same readers.
+
+Each pass allows **10,000 permission requests**, including retries. The
+[page listing](#request-limits) has a separate budget. These figures assume no retries.
+
+| Accounts | Maximum matching pages | Checks per pass | Checks per permissions run |
+| ---: | ---: | ---: | ---: |
+| 20 | 500 | 10,000 | 20,000 |
+| 64 | 156 | 9,984 | 19,968 |
+
+For 5,000 matching pages and 150 accounts, a permissions run would need
+750,000 checks per pass, or 1,500,000 in total. A source rejects more than
+64 accounts at configuration time. If matching pages × accounts exceeds
+10,000, the pass stops before its first permission check. On
+`provider_failure: request_limit` (needs v0.3.0), list fewer accounts or
+split the spaces into non-overlapping sources.

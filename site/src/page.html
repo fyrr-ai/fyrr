@@ -2,10 +2,10 @@
 <html lang="en">
 <head>
 <!--HEAD-->
-<title>fyrr — open source search for teams and their agents</title>
-<meta name="description" content="fyrr is open source full-text and vector search for teams and their agents. Connect your apps, index them in your own S3 bucket, and everyone finds only what they may read.">
-<meta property="og:title" content="fyrr — open source search for teams and their agents">
-<meta property="og:description" content="Connect your apps, index them in your own S3 bucket, and everyone finds only what they may read.">
+<title>fyrr — context for software factories</title>
+<meta name="description" content="Give coding agents the history behind a ticket. Find the original review and source lines, verify a failed check, or search from your AI client and team chat.">
+<meta property="og:title" content="fyrr — context for software factories">
+<meta property="og:description" content="Follow a payment retry from the original incident review to a failed check in a lost sandbox.">
 <style>
 /*BASE*/
   /* ===== hero: the chart fills the first screen ===== */
@@ -26,17 +26,18 @@
   @media (max-width: 860px) { .hero { padding-inline: 8px; } }
   @media (max-width: 640px) { .caption { font-size: 24px; } .scale { display: none; } }
 
-  /* ===== what fyrr is: white says what, grey says how, yellow is the result ===== */
-  .say p { max-width: 960px; font-size: 48px; line-height: 1.2; font-weight: 600; letter-spacing: -.035em; color: #f5f5f5; }
-  .say p > span { color: #7f7f84; }
-  .say p > b { font-weight: 600; white-space: nowrap; color: var(--yellow); }
+  /* ===== the ticket and the ways to search ===== */
+  .say .lead { max-width: 960px; font-size: 48px; line-height: 1.2; font-weight: 600; letter-spacing: -.035em; color: #f5f5f5; }
+  .say .lead > span { color: #a1a1a1; }
+  .say .lead a { color: var(--yellow); }
+  .say p + p { max-width: 800px; margin-top: 24px; font-size: clamp(18px, 2vw, 23px); line-height: 1.45; text-wrap: pretty; }
   .marks { position: relative; top: .01em; display: inline-flex; align-items: center; height: 1.16em; margin: 0 .04em 0 .02em; vertical-align: top; letter-spacing: 0; }
   .marks > * { display: flex; align-items: center; justify-content: center; width: .98em; height: .98em; margin-left: -.17em; border: 1px solid #3a3a3d; border-radius: 50%; background: #161618; font-style: normal; }
   .marks > :first-child { margin-left: 0; }
   .marks img { width: .5em; height: .5em; }
   .marks small { font-size: .36em; line-height: 1; letter-spacing: -.02em; color: #f5f5f5; }
-  @media (max-width: 1240px) { .say p { font-size: 44px; } }
-  @media (max-width: 860px) { .say p { font-size: min(34px, 8.8vw); } }
+  @media (max-width: 1240px) { .say .lead { font-size: 44px; } }
+  @media (max-width: 860px) { .say .lead { font-size: min(34px, 8.8vw); } }
 
   /* ===== five products at the size the reader sets; table.js fills it ===== */
   .versus { background: #1c34c8; }
@@ -188,7 +189,7 @@
   <section class="hero">
     <div class="hero-row">
       <div class="hero-text" id="hero-text">
-        <h1 class="caption">Navigate your islands of knowledge.</h1>
+        <h1 class="caption">Context for software factories.</h1>
       </div>
       <div class="scale" id="scale" aria-label="Scale: tokens">
         <div class="scale-bar"><i></i><i></i><i></i><i></i></div>
@@ -202,7 +203,10 @@
 <main>
 <section class="screen say" id="how">
   <canvas class="bottom" data-seed="3" data-ship aria-hidden="true"></canvas>
-  <p>fyrr is open source full&#8209;text and vector search for teams and their agents: blazing fast, scalable and cheap. <span>Connect <span class="marks" role="img" aria-label="Slack, Notion, Jira, Google Drive and 53 more"><i><img src="/art/logos/slack.svg" alt=""></i><i><img src="/art/logos/notion.svg" alt=""></i><i><img src="/art/logos/jira.svg" alt=""></i><i><img src="/art/logos/google-drive.svg" alt=""></i><i><small>+53</small></i></span> apps, index them in your own S3 bucket and get the right context from a million documents in&nbsp;</span><b>~13&nbsp;ms.</b></p>
+  <p class="lead">Why did a payment retry charge a customer twice? <span>Before editing the gateway, a worker can search your apps <span class="marks" role="img" aria-label="Slack, Notion, Jira, Google Drive and 53 more"><i><img src="/art/logos/slack.svg" alt=""></i><i><img src="/art/logos/notion.svg" alt=""></i><i><img src="/art/logos/jira.svg" alt=""></i><i><img src="/art/logos/google-drive.svg" alt=""></i><i><small>+53</small></i></span> for the incident review and open the exact line that changed the retry key.</span> <a href="/docs/software-factory">Try the ticket locally.</a></p>
+  <p>With a v0.3.0 development build, discard the sandbox and <a href="/blog/recover-a-check">verify the failed check without a transcript</a>. A separate offline example shows <a href="/blog/proving-a-call">how the same call syntax can resolve to a different function</a>.</p>
+  <p>The runner checks the reviewer’s assignment and source access before sharing a worker’s finding. Recovery and handoff across installed clients are still in development.</p>
+  <p>Use fyrr’s open source full-text and vector search in <a href="/docs/connect">your AI client</a> or <a href="/docs/team-chat">team chat</a> without a runner.</p>
 </section>
 
 <section class="screen versus" id="numbers">
@@ -211,7 +215,7 @@
     <label>Documents <output></output><input type="range" name="docs" min="0" max="300" value="100"></label>
   </div>
   <div class="runs"></div>
-  <p class="fine">One search is the median of a repeated search over MS MARCO passages, searches per second are with eight at a time, both on an i5&#8209;12500 server and interpolated between <a href="/homepage-runs.json">our runs</a>. Past a product's largest run, ~ is our estimate and &ge; or &le; carries that run's figure on. PipesHub ran short of memory in its searches at a million documents, so they do not count as a run. RAGFlow 1.1.0 <a href="https://github.com/infiniflow/ragflow/issues/22961">fails to search</a> more than about 65,000 documents.</p>
+  <p class="fine">One search is the median of 250 repeated queries from one client. For fyrr 0.2.1 over a million MS MARCO passages on local disk, the median was 13.1&nbsp;ms per search. This measures reader latency only. Searches per second count answers with eight clients. We interpolate between <a href="/homepage-runs.json">runs on an i5&#8209;12500 server</a>. Past a product's largest run, ~ is our estimate and &ge; or &le; carries that run's figure on. PipesHub ran short of memory in its searches at a million documents, so they do not count as a run. RAGFlow 1.1.0 <a href="https://github.com/infiniflow/ragflow/issues/22961">fails to search</a> more than about 65,000 documents.</p>
 </section>
 
 <section class="screen versus" id="price">

@@ -3,14 +3,20 @@
 from collections import Counter
 from pathlib import Path
 
+import tree_sitter_bash as bash
 import tree_sitter_c as c
 import tree_sitter_c_sharp as csharp
 import tree_sitter_cpp as cpp
 import tree_sitter_go as go
 import tree_sitter_java as java
+import tree_sitter_kotlin as kotlin
+import tree_sitter_lua as lua
 import tree_sitter_php as php
 import tree_sitter_python as python
+import tree_sitter_ruby as ruby
 import tree_sitter_rust as rust
+import tree_sitter_scala as scala
+import tree_sitter_swift as swift
 import tree_sitter_typescript as ts
 from tree_sitter import Language, Parser, Query, QueryCursor
 
@@ -27,6 +33,12 @@ _CS = Language(csharp.language())
 _C = Language(c.language())
 _CPP = Language(cpp.language())
 _PHP = Language(php.language_php())
+_BASH = Language(bash.language())
+_KOTLIN = Language(kotlin.language())
+_LUA = Language(lua.language())
+_RUBY = Language(ruby.language())
+_SCALA = Language(scala.language())
+_SWIFT = Language(swift.language())
 GRAMMARS = {
     ".rs": _RUST,
     ".py": _PYTHON,
@@ -38,6 +50,12 @@ GRAMMARS = {
     ".java": _JAVA,
     ".cs": _CS,
     ".c": _C,
+    ".sh": _BASH,
+    ".kt": _KOTLIN,
+    ".lua": _LUA,
+    ".rb": _RUBY,
+    ".scala": _SCALA,
+    ".swift": _SWIFT,
     ".php": _PHP,
     **dict.fromkeys((".cpp", ".cc", ".cxx", ".hpp", ".hxx", ".ipp", ".inl"), _CPP),
 }
@@ -48,6 +66,8 @@ _TAGS = {
     _CS: Query(_CS, csharp.TAGS_QUERY),
     _C: Query(_C, c.TAGS_QUERY),
     _CPP: Query(_CPP, cpp.TAGS_QUERY),
+    _RUBY: Query(_RUBY, ruby.TAGS_QUERY),
+    _LUA: Query(_LUA, lua.TAGS_QUERY),
     _PHP: Query(_PHP, php.TAGS_QUERY),
     _RUST: Query(_RUST, rust.TAGS_QUERY),
     _PYTHON: Query(_PYTHON, python.TAGS_QUERY),
@@ -159,8 +179,26 @@ def parse(path, data):
 
 
 def _callee(node, grammar):
+    if grammar == _JAVA and node.type == "method_invocation":
+        return node.child_by_field_name("name"), not node.child_by_field_name("object")
+    if grammar == _BASH and node.type == "command":
+        return node.child_by_field_name("name"), False
+    if grammar == _RUBY and node.type == "call":
+        return node.child_by_field_name("method"), False
+    if grammar == _LUA and node.type == "function_call":
+        name = node.child_by_field_name("name")
+        if name and name.type in ("method_index_expression", "dot_index_expression"):
+            return name.child_by_field_name("method") or name.child_by_field_name("field"), False
+        return name, bool(name and name.type == "identifier")
+    if grammar in (_KOTLIN, _SWIFT) and node.type == "call_expression":
+        name = node.named_child(0)
+        if name and name.type == "navigation_expression":
+            name = name.named_child(name.named_child_count - 1) if name.named_child_count else None
+            if name and name.type == "navigation_suffix":
+                name = name.child_by_field_name("suffix")
+            return name, False
+        return name, bool(name and name.type in ("identifier", "simple_identifier"))
     if node.type in (
-        "method_invocation",
         "scoped_call_expression",
         "member_call_expression",
         "nullsafe_member_call_expression",
@@ -220,6 +258,8 @@ def _callee(node, grammar):
         target = target.child_by_field_name("name")
     if target and target.type == "generic_name":
         target = target.named_child(0)
+    if grammar == _PHP and target and target.type == "name":
+        return target, True
     if grammar == _PHP and target and target.type == "qualified_name":
         target = next((child for child in target.named_children if child.type == "name"), None)
     return target, direct
@@ -231,7 +271,7 @@ def syntax(path, root):
     path = Path(path)
     suffix = path.suffix
     grammar = GRAMMARS[suffix]
-    tags = QueryCursor(_TAGS[grammar]).captures(root)
+    tags = QueryCursor(_TAGS[grammar]).captures(root) if grammar in _TAGS else {}
     rebound, imports = _bindings(root, path)
     stable = not root.has_error and rebound is not None
     imported_calls = {}
@@ -263,6 +303,7 @@ def syntax(path, root):
             "function_item",
             "function_definition",
             "function_declaration",
+            "method",
             "method_definition",
             "method_declaration",
             "function_signature",
@@ -299,7 +340,7 @@ def syntax(path, root):
         definitions,
         calls,
         tagged_definitions,
-        None if grammar in (_TS, _TSX, _C, _CPP) else tagged,
+        None if grammar not in _TAGS or grammar in (_TS, _TSX, _C, _CPP) else tagged,
         functions,
         imported_calls,
     )

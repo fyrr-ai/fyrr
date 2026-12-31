@@ -7,8 +7,8 @@ measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable | Exit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Offline | 576 | 0 | 2,515 | 357 | 2 |
-| With held-out files | 582 | 0 | 2,509 | 357 | 2 |
+| Offline | 600 | 0 | 2,491 | 357 | 2 |
+| With held-out files | 606 | 0 | 2,485 | 357 | 2 |
 
 ## Reproduce from the repository root
 
@@ -42,8 +42,9 @@ for coverage, and `readers` for timings and storage operations.
 
 ## Frozen inputs and integrations
 
-- [fyrr CI binaries](https://github.com/fyrr-ai/fyrr/actions/runs/52748432229)
-  for `61f106d93`, full and reader-only 0.2.1, extractor `ts-7`, Python 3.13.15, ripgrep 16.0.0.
+- [fyrr CI binaries](https://github.com/fyrr-ai/fyrr/actions/runs/52755446969)
+  from merge group `6873baf16`, reused at `2065196b5` on main.
+  Full and reader-only 0.2.1, extractor `ts-7`, Python 3.13.15, ripgrep 16.0.0.
   Each main deployment uses a full writer with background
   maintenance disabled, two synthetic readers and a trusted administrator.
   Both builds recorded zero reader HTTP 429s and zero reader object-store
@@ -59,8 +60,9 @@ for coverage, and `readers` for timings and storage operations.
 - [Engram study](https://engineering.atlassian.com/blog/engram-memory-for-coding-agents)
   (2026-12-17) and [EAP plugin](https://github.com/atlassian-labs/atlassian-agent-plugins-beta/blob/d1356c9b621901ae4564c0fc712f5211a89a6043/docs/plugins/memory/README.md)
   0.1.1 (2026-12-09), TWG 1.3.7 upload and recall on connected GitHub or
-  Bitbucket. Gemini automation is unconfirmed. Both alternatives and all
-  live clients are disabled and untested. Target Claude Code 2.1.358,
+  Bitbucket. Gemini automation is unconfirmed. The release replay leaves both
+  alternatives and live clients untested. The [optional Loom replay](LOOM.md)
+  reports offline discovery and literal lookup separately. Target Claude Code 2.1.358,
   Codex 0.180.0 and Gemini CLI 0.74.1. No vendor scores enter the matrix.
 
 ## What counts
@@ -105,8 +107,30 @@ three windows have no structural labels. Null means unmeasured.
   absent from the original namespace after removal. Native Python AST
   controls also check the notebook definition and use spans. Only the
   definition earns fyrr syntax credit.
-- [Compiler fixtures](../code_scip/README.md) label every call site in nine
-  files. Clang 21.1.8 and Go 1.27.3 excerpts cover function references.
+- For `repo.add`, give upstream, fork and a branch separate publication
+  directories. Upstream and fork must reject each other's pins for both
+  fetch and search. Removing the branch blocks both its saved and current pins
+  while upstream and fork stay readable.
+  For `overlay`, edit the workspace file after publication. Using the frozen
+  published pin, Ann and Ben must each fetch the original bytes and find
+  no search hits for the local edit (`draftonly`).
+  For `index_status`, reject both an unknown revision and a known revision
+  with an unrendered `lib.rs` as partial scans. Each must leave the last
+  completed generation at stage `scan` and block reads.
+  For `refresh`, lose the reply after the first of two writes. Stage `write`
+  must block search and fetch for both generations. For `reindex`, verify
+  the same status and read restrictions immediately after reopening the
+  journal and again just before the retry writes the dependency.
+  Check both files after repair. For `shipping`,
+  a separate local source with a minimum event on its grant must refuse
+  reads until it has the complete tree. This tests the adapter locally.
+  Remote replication, `repo.add_branch`, `repo.remote_branches`,
+  `repo.set_source`, `repo.set_documents`, `repo_group.*`, `coverage`,
+  `index_errors`, `recent_commits`, `changed_paths`, `coverage.watch`
+  and `coverage.unwatch` remain untested.
+- [Compiler fixtures](../code_scip/README.md) label every call site in 17
+  files. A separate shell sample checks syntax alone. Clang 21.1.8 and
+  Go 1.27.3 excerpts cover function references.
   SCIP fixtures also cover module and parameter references. In JavaScript
   and JSX, `scip-typescript` 0.6.2 resolves the import and call of `send` to
   `retry` in `generated.ts`. The callback `f()` stays uncertain. Both readers
@@ -119,6 +143,15 @@ three windows have no structural labels. Null means unmeasured.
 
   | Row | Companion | Confirmed calls / sites | Non-call references | Precision | Recall |
   | --- | --- | ---: | ---: | ---: | ---: |
+  | `A.java` | `Orders.java` | 2/3 | 0 | 2/2 | 2/2 |
+  | `A.cs` | `Orders.cs` | 2/3 | 0 | 2/2 | 2/2 |
+  | `A.kt` | `Orders.kt` | 2/3 | 0 | 2/2 | 2/2 |
+  | `A.scala` | `Orders.scala` | 2/3 | 0 | 2/2 | 2/2 |
+  | `a.swift` | `orders.swift` | 2/3 | 0 | 2/2 | 2/2 |
+  | `a.php` | `orders.php` | 1/2 | 0 | 1/1 | 1/1 |
+  | `a.lua` | `orders.lua` | 1/2 | 0 | 1/1 | 1/1 |
+  | `a.rb` | `orders.rb` | 0/2 | 0 | n/e | n/e |
+  | `a.sh` | `orders.sh` | n/e | 0 | n/e | n/e |
   | `a.c` | `meter.c` | 1/2 | 1 | 2/2 | 2/2 |
   | `a.cpp` | `orders.cpp` | 2/5 | 1 | 3/3 | 3/3 |
   | `a.go` | `client.go` | 2/3 | 1 | 3/3 | 3/3 |
@@ -129,13 +162,24 @@ three windows have no structural labels. Null means unmeasured.
   | `a.js` | `worker.js` | 1/2 | 1 | 2/2 | 2/2 |
   | `a.jsx` | `panel.jsx` | 1/2 | 1 | 2/2 | 2/2 |
 
-- For `callers` and `callees`, walk both Rust builds in both directions.
-  Changing only the import moves the `rerun` call from `a::retry` to
-  `b::retry`. The direct calls stay put and `f()` has no target.
+- For `callers` and `callees`, walk every definition in both directions,
+  including those with no expected calls. Compare the caller, call token
+  and target by file and UTF-8 byte range for each direct result. Report
+  failures by call site file. Both Rust builds have
+  four calls. Changing the import moves only `rerun` to `b::retry`.
+  Two TypeScript calls and one each in TSX, JSX and JavaScript reach
+  `generated.ts` through the re-export. Python has three calls from functions,
+  including two on one line in `api/m.py`. Two more in `rebound.py` have no
+  enclosing function and appear only on incoming walks. Imports, dynamic
+  dispatch and reassigned functions earn no call credit.
   `scip_ingest` checks missing compiler coverage for an extra source file
   and rejects the original artifact against the edited bytes at the same
   build stamp. For `contract`, link the TypeScript client to the Python
-  handler only with the pinned OpenAPI digest and matching build.
+  handler only with the pinned OpenAPI digest and matching builds. Without
+  the contract, the two `retry` definitions yield no cross-project edge.
+  Revoke either endpoint or the schema, or change either dependency stamp.
+  Each case must remove the edge. Ruby and shell only score call detection.
+  Both sites in each file must have unknown targets.
   Examples, verification, registrations and path guards remain untested.
 - [History](../code_history/README.md) follows `účtuj` from `src/účtuj.py`
   to `src/pay.py`. For `history` and `symbol_history`, compare path and
@@ -166,6 +210,14 @@ three windows have no structural labels. Null means unmeasured.
   revocation, correction and withdrawal. A [private finding](../task_memory/README.md)
   remains readable by Ann alone even when Ben joins the assignment.
   On `main` after a simulated merge, neither Ann nor Ben can read it.
+- For `scoped-recall`, publish five readable [failure hints](../error_recall/README.md).
+  Vary one field at a time across four decoys by changing the repository,
+  path, symbol or tool (check ID). Only the match may reach
+  [ranking](../recall_quality/README.md) and [startup](../startup/startup.py).
+  Check its fix, exact excerpt, link and pinned reference. For `follow-up`,
+  repeating the unchanged failure must leave the lookup count at one,
+  fetch no evidence and return no hints. An explicit
+  startup fetch reopens the reference until Ann loses access.
 - Each active reader executable runs [`fyrr context`](../../../docs/cli.md#fyrr-context)
   against its own HTTP service. `ask` checks the exact excerpt and reference.
   For `verify_citations`, `context read` returns the original passage, then

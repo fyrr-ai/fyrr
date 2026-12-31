@@ -211,17 +211,25 @@ def exercise(
         config += (
             f'[identity.directory]\nprovider="snapshot"\nsnapshot_file={toml(str(snapshot))}\n'
         )
-    config += '[[sources]]\nid="live"\n'
-    config += f"type={toml(name)}\nsettings={toml(settings)}\n"
-    if reader:
-        config += 'permissions="sync"\nintervals={permissions="15m",members="15m"}\n'
-    else:
-        config += 'permissions="fixed"\nreaders=["usr:me"]\n'
+    scopes = {"live": scope}
+    readers = [reader or "usr:me"]
+    if name == "coda":
+        # Both sources follow the same document through one revoke/restore cycle.
+        scopes["live-list"] = {"doc_ids": [scope["doc_id"]]}
+        readers.append("usr:profile:live-list:alice")
+    for source, selection in scopes.items():
+        config += f"[[sources]]\nid={toml(source)}\n"
+        config += f"type={toml(name)}\nsettings={toml(settings)}\n"
+        if reader:
+            config += 'permissions="sync"\nintervals={permissions="15m",members="15m"}\n'
+        else:
+            config += 'permissions="fixed"\nreaders=["usr:me"]\n'
+        config += f"scope={toml(selection)}\n"
 
-    def identity(user, principal):
+    def identity(user, principals):
         text = config.replace('stdio_user = "me"', "stdio_user = " + toml(user))
-        text = text.replace('stdio_readers = ["usr:me"]', "stdio_readers = " + toml([principal]))
-        Path(env["FYRR_CONFIG"]).write_text(text + f"scope={toml(scope)}\n")
+        text = text.replace('stdio_readers = ["usr:me"]', "stdio_readers = " + toml(principals))
+        Path(env["FYRR_CONFIG"]).write_text(text)
 
     rights = ["--kind", "permissions"] + (["--kind", "members"] if name in GROUPED else [])
 
@@ -237,13 +245,13 @@ def exercise(
         )
         return process.stdout
 
-    identity("me", reader or "usr:me")
+    identity("me", readers)
     cli("writer", "namespace", "create")
     if name in GROUPED:
         cli("writer", "sync", "--directory")
-    cli("writer", "sync", "live", "--kind", "content")
+    cli("writer", "sync", *scopes, "--kind", "content")
     if reader:
-        cli("writer", "sync", "live", *rights)
+        cli("writer", "sync", *scopes, *rights)
     cli("writer", "commit")
 
     def hits(term=query):
@@ -280,6 +288,12 @@ def exercise(
             ok = {hit["project"] for hit in found} == projects and any(
                 hit["root_id"] == root_id for hit in found
             )
+        elif name == "coda":
+            ok = {
+                hit["source_id"]
+                for hit in found
+                if hit["root_id"] == root_id and hit["project"] == scope["doc_id"]
+            } == {"live", "live-list"}
         elif name == "imap":
             ok = {
                 hit["root_id"].rsplit(":", 3)[1] for hit in found if query in (hit["content"] or "")
@@ -342,7 +356,7 @@ def exercise(
         deadline = time.monotonic() + (60 if name == "google-calendar" else 0)
         while True:
             try:
-                report = cli("writer", "sync", "live", *rights)
+                report = cli("writer", "sync", *scopes, *rights)
                 if name == "gitlab" and root_id is None:
                     [permissions] = json.loads(report)["kinds"]
                     assert permissions["stats"]["unread_parts"] == {"forbidden": 1}
@@ -361,12 +375,12 @@ def exercise(
         from live_simulated.teams import check_thread
 
         check_thread(cli, hits(), query)
-    identity("outsider", "usr:outsider")
+    identity("outsider", ["usr:outsider"])
     cli("writer", "commit")
     if hits():
         raise AssertionError("unexpected outsider result")
     if revoke:
-        identity("me", reader)
+        identity("me", readers)
         cli("writer", "commit")
         visible()
         revoke()
