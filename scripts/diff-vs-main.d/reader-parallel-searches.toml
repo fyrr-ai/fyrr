@@ -1,6 +1,8 @@
 # Twelve searches start together on a warm version. On a host with more than
 # eight CPU threads the default `reader.concurrency` runs those beyond eight at
 # once, with the answers and the storage requests of searches that wait.
+snapshot = false
+
 [fixture]
 documents = 240
 sources = false
@@ -31,13 +33,11 @@ paths = ["sources"]
 name = "create"
 run = ["writer", "namespace", "create"]
 want = 0
-snapshot = false
 
 [[step]]
 name = "sync"
 run = ["writer", "sync", "allowed", "--full"]
 want = 0
-snapshot = false
 
 [[step]]
 name = "commit"
@@ -45,13 +45,11 @@ run = ["writer", "commit"]
 want = 0
 # Parallel index builds make 91 to 97 of these reads on identical binaries.
 ignore_requests = ['^GET ok dataset\.lance/data/\{hex\}\.lance$']
-snapshot = false
 
 [[step]]
 name = "publish the key"
 run = ["writer", "keys"]
 want = 0
-snapshot = false
 
 [[step]]
 name = "fill the mirror"
@@ -59,12 +57,10 @@ bin = "reader"
 background = "reader"
 run = ["reader", "serve"]
 ready = { path = "/readyz", field = "warm_ready" }
-snapshot = false
 
 [[step]]
 name = "admit the caller"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "document 1", limit = 10, output = "metadata", consistency = "strong", deadline_ms = 120000 } }
-snapshot = false
 
 # The version check of the first request sleeps. The others share the next one.
 [[step]]
@@ -87,9 +83,7 @@ parallel = [
   { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "document 123", limit = 10, output = "metadata", consistency = "strong", deadline_ms = 120000 } },
   { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "document 123", vector = { "$vector" = 123 }, limit = 10, output = "metadata", consistency = "strong", deadline_ms = 120000 } },
 ]
-snapshot = false
 
 [[step]]
 name = "stop the reader"
 stop = "reader"
-snapshot = false

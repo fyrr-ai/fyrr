@@ -155,10 +155,7 @@ async fn acquire_copy_claim(
     store: &dyn ObjectStore,
     root: &Path,
 ) -> Result<HeldCopyClaim> {
-    let mut nonce = [0; 16];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce)
-        .map_err(|_| WriterError::RuntimeUnavailable)?;
-    let holder = format!("copy-{}", hex::encode(nonce));
+    let holder = format!("copy-{}", crate::random_hex_16()?);
     let ttl = fyrr_storage::lease_ttl();
     let path = root.clone().join(COPY_CLAIM);
     for attempt in 0..3 {
@@ -1457,8 +1454,6 @@ mod tests {
                 "stalled copy must not publish head.json (stall_refresh={stall_refresh})"
             );
         }
-
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

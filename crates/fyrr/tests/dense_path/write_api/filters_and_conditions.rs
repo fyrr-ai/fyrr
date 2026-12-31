@@ -300,17 +300,14 @@ async fn identity_write_api_refuses_a_filter_that_matches_too_many_documents_on_
         json!({"id": format!("d{n}"), "text": format!("text {n}"), "team": team,
             "vector": vector(0, 16)})
     };
-    assert_eq!(
-        writer
-            .post(
-                WRITE_KEY,
-                namespace,
-                &json!({"settings": {"embedding": {"dimensions": 16}, "attributes": {"team": "string"}},
-                    "upserts": [row(0, "keep")]})
-            )
-            .await,
-        (200, json!({"upserted": 1, "deleted": 0}))
-    );
+    writer
+        .upsert(
+            namespace,
+            &json!({"settings": {"embedding": {"dimensions": 16}, "attributes": {"team": "string"}},
+                    "upserts": [row(0, "keep")]}),
+            1,
+        )
+        .await;
     let mut rows: Vec<_> = (1..=MAX).map(|n| row(n, "big")).collect();
     rows.push(row(MAX + 1, "extra"));
     assert_eq!(
@@ -371,9 +368,7 @@ async fn identity_write_api_refuses_a_filter_that_matches_too_many_documents_on_
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_applies_a_change_only_when_its_condition_holds_on_storage() {
     use super::namespaces::{copied, elsewhere};
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, address) = crate::dense_path::write_service::configured("");
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(
         &config,
@@ -676,19 +671,16 @@ async fn identity_write_api_lets_one_of_many_unpublished_requests_win_its_condit
     let _spill = crate::common::park("api-memory");
     let (config, root, writer) = started("").await;
     embed(&root, &["blue shirt"]);
-    assert_eq!(
-        writer
-            .post(
-                WRITE_KEY,
-                "dense-fixture",
-                &json!({
-                    "settings": {"attributes": {"owner": "string"}},
-                    "upserts": [{"id": "d1", "text": "blue shirt"}],
-                })
-            )
-            .await,
-        (200, json!({"upserted": 1, "deleted": 0}))
-    );
+    writer
+        .upsert(
+            "dense-fixture",
+            &json!({
+                "settings": {"attributes": {"owner": "string"}},
+                "upserts": [{"id": "d1", "text": "blue shirt"}],
+            }),
+            1,
+        )
+        .await;
     // The committer finds the lease taken and publishes nothing until it is
     // released, so the requests below are all prepared against the same document.
     let lease = held_lease(&config).await;
@@ -701,14 +693,18 @@ async fn identity_write_api_lets_one_of_many_unpublished_requests_win_its_condit
         lease.release().await.unwrap();
     };
     let (replies, ()) = tokio::join!(
-        futures::future::join_all(owners.iter().map(|owner| {
+        futures::future::join_all(owners.iter().enumerate().map(|(n, owner)| {
             let request = json!({
                 "upserts": [{"id": owner, "text": "blue shirt"}],
                 "patches": [{"id": "d1", "owner": owner}],
                 "conditions": {"d1": {"field": "owner", "op": "eq", "value": null}},
             });
-            let writer = &writer;
-            async move { writer.post(ADMIN_KEY, "dense-fixture", &request).await }
+            let (config, writer) = (&config, &writer);
+            async move {
+                // All three touch d1. An upload overtaken by another can return busy.
+                staged(config, before, n).await;
+                writer.post(ADMIN_KEY, "dense-fixture", &request).await
+            }
         })),
         release,
     );

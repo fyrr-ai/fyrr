@@ -1,11 +1,4 @@
-"""Bundled HubSpot provider. Discovery loads only its configuration."""
+from ..bundled import _lazy_connector
 
 __all__ = ["HubSpot"]
-
-
-def __getattr__(name):
-    if name == "HubSpot":
-        from .connector import HubSpot
-
-        return HubSpot
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

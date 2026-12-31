@@ -9,7 +9,7 @@ from .._delegated import FILE_SCAN_FAILURES, DelegatedSnapshot
 from .._http import MAX_ENTRIES, entries
 from .._profiles import Principal
 from .._snapshot import Document, Grant
-from .._snapshot_http import client
+from .._snapshot_http import bearer_client
 from .config import DATABASE_ID, Scope, Settings, short_name
 
 _FIELDS = "id,idReadable,summary,description,updated,project(id,name),isDraft,visibility"
@@ -92,12 +92,7 @@ class YouTrack(DelegatedSnapshot[Settings, Scope]):
     Scope = Scope
 
     def _client(self):
-        settings = self.context.settings
-        headers = {
-            "Authorization": f"Bearer {settings.token.reveal()}",
-            "Accept": "application/json",
-        }
-        return client(settings.api_endpoint, headers)
+        return bearer_client(self.context.settings, accept=True)
 
     def _projects(self, api) -> dict[str, str]:
         scope = self.context.scope

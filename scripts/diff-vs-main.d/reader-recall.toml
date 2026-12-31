@@ -2,21 +2,7 @@
 # hundredth search reads what the others read: no background exact reference
 # runs after it (the expectations are the reads of the sampler that #1459
 # removed, on its base). The explicit recall answers the same on both sides.
-[[expect]]
-match = '^the hundredth search \| (request|requests by kind) GET (ok )?head\.json: 6 -> 4$'
-why = "main's sample checked the grant before and after its exact scan, one head read each"
-
-[[expect]]
-match = '^the hundredth search \| metrics\.fyrr_reader_object_store_(requests_total: 8\.0 -> 6\.0|bytes_total: 6416\.0 -> 4414\.0)$'
-why = "the two head reads of main's sample"
-
-[[expect]]
-match = '^the hundredth search \| metrics\.fyrr_reader_mirror_hits_total: 4\.0 -> 3\.0$'
-why = "main's sample scanned the vectors from the mirror"
-
-[[expect]]
-match = '^the hundredth search \| metrics\.fyrr_reader_recall_samples_total\{outcome="completed"\}: 1\.0 -> -$'
-why = "the metric is gone"
+snapshot = false
 
 [fixture]
 reader_live = false
@@ -37,7 +23,6 @@ metrics_listen = "127.0.0.1:{port2}"
 name = "publish the key"
 host = "commit"
 run = ["writer", "keys"]
-snapshot = false
 
 [[step]]
 name = "start the reader"
@@ -45,28 +30,19 @@ background = "reader"
 bin = "reader"
 run = ["reader", "serve"]
 ready = { path = "/readyz", field = "warm_ready" }
-snapshot = false
 
 [[step]]
 name = "first 99 dense searches"
 http = { repeat = 99, method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { vector = { "$vector" = 0 }, limit = 1, output = "metadata" } }
-snapshot = false
 
 [[step]]
 name = "the hundredth search"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { vector = { "$vector" = 1 }, limit = 1, output = "metadata" }, settle = 0.5, metrics = { port = 2, prefixes = ["fyrr_reader_object_store", "fyrr_reader_mirror_hits", "fyrr_reader_recall_samples"] } }
-snapshot = false
 
 [[step]]
 name = "measure the same grant on demand"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/recall", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { count = 2 } }
-snapshot = false
 
 [[step]]
 name = "stop the reader"
 stop = "reader"
-snapshot = false
-
-[[expect]]
-match = '^measure the same grant on demand \| (request GET ok|requests by kind GET) api-keys\.json: 4 -> 3$'
-why = "The namespace precheck reads one API key snapshot for both admin and read. The later grant checks still run."

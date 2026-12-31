@@ -1,11 +1,4 @@
-"""Discover Trello settings without importing the HTTP client."""
+from ..bundled import _lazy_connector
 
 __all__ = ["Trello"]
-
-
-def __getattr__(name):
-    if name == "Trello":
-        from .connector import Trello
-
-        return Trello
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

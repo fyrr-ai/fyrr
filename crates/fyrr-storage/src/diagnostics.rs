@@ -458,35 +458,12 @@ fn chained_native_wrapper(
     mirror: Option<Arc<dyn lance_io::object_store::WrappingObjectStore>>,
 ) -> Arc<dyn lance_io::object_store::WrappingObjectStore> {
     type Wrapper = Arc<dyn lance_io::object_store::WrappingObjectStore>;
-    type WeakWrapper = std::sync::Weak<dyn lance_io::object_store::WrappingObjectStore>;
-    type WrapperCache = std::collections::HashMap<usize, (WeakWrapper, WeakWrapper)>;
-
     // Lance keys the stores it builds by the wrapper's address: one shared
     // wrapper lets it reuse them.
     static NATIVE: OnceLock<Wrapper> = OnceLock::new();
-    static CHAINED: OnceLock<Mutex<WrapperCache>> = OnceLock::new();
-
-    let native = || NATIVE.get_or_init(|| Arc::new(Native)).clone();
-
-    let Some(mirror) = mirror else {
-        return native();
-    };
-    let mut cache = crate::sync::lock(CHAINED.get_or_init(Default::default));
-    cache.retain(|_, (_, wrapped)| wrapped.strong_count() > 0);
-    let key = Arc::as_ptr(&mirror) as *const () as usize;
-    if let Some((orig, wrapped)) = cache.get(&key)
-        && let Some(wrapped) = wrapped.upgrade()
-        && orig
-            .upgrade()
-            .is_some_and(|orig| Arc::ptr_eq(&orig, &mirror))
-    {
-        return wrapped;
-    }
-    let wrapped: Wrapper = Arc::new(lance_io::object_store::ChainedWrappingObjectStore::new(
-        vec![native(), Arc::clone(&mirror)],
-    ));
-    cache.insert(key, (Arc::downgrade(&mirror), Arc::downgrade(&wrapped)));
-    wrapped
+    static CHAINED: OnceLock<Mutex<super::dataset::WrapperCache>> = OnceLock::new();
+    let native = NATIVE.get_or_init(|| Arc::new(Native)).clone();
+    super::dataset::chain_cached(&CHAINED, native, mirror)
 }
 
 #[cfg(test)]

@@ -295,7 +295,7 @@ mod tests {
     /// the namespace exists.
     #[tokio::test]
     async fn a_namespace_that_takes_the_name_of_the_row_key_is_not_created() {
-        let (config, root) = crate::lease::tests::local_config("row-key");
+        let (config, _root) = crate::lease::tests::local_config("row-key");
         let resolve = async |settings: Value| {
             resolve_namespace(&config, Some(&settings))
                 .await
@@ -342,7 +342,6 @@ mod tests {
         }
         // A request cannot create a namespace that the API does not write.
         assert_eq!(resolve(json!({})).await, Err((400, "settings_invalid")));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Creates a namespace of the write API on local storage with what
@@ -363,7 +362,7 @@ mod tests {
     /// are what a schema change that asks for nothing would make of them.
     #[tokio::test]
     async fn a_write_without_settings_takes_the_stored_ones() {
-        let (mut config, root) = crate::lease::tests::local_config("stored-settings");
+        let (mut config, _root) = crate::lease::tests::local_config("stored-settings");
         config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
         let dimensions = config.embedding.dimensions;
         let stored = created(
@@ -394,7 +393,6 @@ mod tests {
         assert_eq!(settings, stored);
         assert_eq!(settings, policy.settings);
         assert_eq!(changed_schema(&policy.settings, None).unwrap(), settings);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// What the settings of an ordinary write cost, with few and with many
@@ -424,7 +422,7 @@ mod tests {
             )
         }
         for count in [0, 8, 128] {
-            let (mut config, root) = crate::lease::tests::local_config("settings-timing");
+            let (mut config, _root) = crate::lease::tests::local_config("settings-timing");
             config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
             let attributes: serde_json::Map<_, _> = (0..count)
                 .map(|n| (format!("attribute_{n:03}"), json!("string")))
@@ -443,7 +441,6 @@ mod tests {
                 timed(|| changed_schema(std::hint::black_box(&stored), None).unwrap()),
                 timed(|| std::hint::black_box(&stored).clone()),
             );
-            std::fs::remove_dir_all(root).unwrap();
         }
     }
 

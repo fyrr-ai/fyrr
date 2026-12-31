@@ -66,10 +66,7 @@ async fn identity_write_api_upserts_searches_fetches_deletes_and_refuses_on_stor
 
     // The first request creates the namespace with its settings and answers
     // when the head serves the rows.
-    assert_eq!(
-        writer.post(WRITE_KEY, namespace, &create).await,
-        (200, json!({"upserted": 3, "deleted": 0}))
-    );
+    writer.upsert(namespace, &create, 3).await;
     let head = fyrr_storage::optional_head(&loaded.config)
         .await
         .unwrap()
@@ -145,10 +142,7 @@ async fn identity_write_api_upserts_searches_fetches_deletes_and_refuses_on_stor
         "sections":[{"text":"blue shirt"},{"text":"green coat","location":{"kind":"page","index":2}}],
         "source_uri":uri,"source_type":"page","author":"Žofie","project":"Shop",
         "updated_at":"2026-09-23T14:00:00+02:00"}]});
-    assert_eq!(
-        writer.post(WRITE_KEY, namespace, &replace).await,
-        (200, json!({"upserted":1,"deleted":0}))
-    );
+    writer.upsert(namespace, &replace, 1).await;
     let changed = super::super::hosts::publication(&config).await.1;
     assert_eq!(
         changed.settings.namespace.attributes,
@@ -408,16 +402,13 @@ async fn identity_write_api_upserts_searches_fetches_deletes_and_refuses_on_stor
     assert_eq!(hits(&config, "red hat"), ["a2"]);
     assert!(!hits(&config, "blue shirt").contains(&"a1".to_owned()));
     // A deleted document written again is readable as its request says, at once.
-    assert_eq!(
-        writer
-            .post(
-                WRITE_KEY,
-                namespace,
-                &json!({"upserts": [{"id": "a1", "text": "blue shirt", "readers": ["grp:allow"]}]})
-            )
-            .await,
-        (200, json!({"upserted": 1, "deleted": 0}))
-    );
+    writer
+        .upsert(
+            namespace,
+            &json!({"upserts": [{"id": "a1", "text": "blue shirt", "readers": ["grp:allow"]}]}),
+            1,
+        )
+        .await;
     assert!(hits(&config, "blue shirt").contains(&"a1".to_owned()));
     // The same published key expires on both listeners, without a new publication.
     let end = fyrr_core::clock::now() + chrono::Duration::minutes(5);
@@ -840,16 +831,7 @@ async fn identity_write_api_refuses_whole_and_keeps_connector_namespaces_apart_o
 async fn identity_write_api_open_namespace_is_read_by_every_subject_on_storage() {
     let (config, root, writer) = started("open = true").await;
     embed(&root, &["blue shirt", "red hat"]);
-    assert_eq!(
-        writer
-            .post(
-                WRITE_KEY,
-                "dense-fixture",
-                &json!({"upserts": [{"id": "a", "text": "blue shirt"}, {"id": "b", "text": "red hat"}]})
-            )
-            .await,
-        (200, json!({"upserted": 2, "deleted": 0}))
-    );
+    writer.upsert("dense-fixture", &json!({"upserts": [{"id": "a", "text": "blue shirt"}, {"id": "b", "text": "red hat"}]}), 2).await;
     let mut found = hits(&config, "blue shirt");
     found.sort();
     assert_eq!(found, ["a", "b"]);
@@ -863,9 +845,7 @@ async fn identity_write_api_open_namespace_is_read_by_every_subject_on_storage()
 async fn identity_write_api_patches_many_documents_in_pages_on_storage() {
     use arrow_array::{Array, cast::AsArray};
     let n = 300;
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, address) = crate::dense_path::write_service::configured("");
     let log = root.join("objects.jsonl");
     let diagnostics = [("FYRR_OBJECT_STORE_DIAGNOSTICS", log.to_str().unwrap())];
     let writer = Writer::start_with(&config, &root, address, &diagnostics).await;
@@ -953,10 +933,7 @@ async fn identity_write_api_a_delete_is_never_quarantined_for_its_size_on_storag
     .unwrap();
     embed(&root, &["first"]);
     let readers = json!({"upserts": [{"id": "first", "text": "first", "readers": ["usr:x"]}]});
-    assert_eq!(
-        writer.post(WRITE_KEY, "dense-fixture", &readers).await,
-        (200, json!({"upserted": 1, "deleted": 0}))
-    );
+    writer.upsert("dense-fixture", &readers, 1).await;
     drop(writer);
 
     // The delete as the request checks it, and as it is written.
@@ -1307,9 +1284,7 @@ async fn identity_write_api_stores_the_request_revision_on_every_document_on_sto
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn private_notes_on_the_writer() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "");
+    let (config, root, address) = crate::dense_path::write_service::configured("");
     let disabled = Writer::start(&config, &root, address).await;
     let url = format!("{}/mcp", disabled.base);
     let status = async |w: &Writer| w.client.post(&url).send().await.unwrap().status();
@@ -1476,9 +1451,8 @@ async fn identity_write_api_mixed_inputs_on_storage() {
     };
     let text = "Příliš žluťoučký needle";
     for open in [true, false] {
-        let (config, root) = setup_sized(Backend::Local, 0);
-        let address = free_address();
-        configure(&config, &address, &format!("open={open}"));
+        let (config, root, address) =
+            crate::dense_path::write_service::configured(&format!("open={open}"));
         let mut api = std::fs::read_to_string(&config)
             .unwrap()
             .replace(

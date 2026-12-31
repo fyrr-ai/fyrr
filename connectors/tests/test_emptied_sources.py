@@ -8,15 +8,15 @@ import pytest
 from fake_http import JsonHandler, Serving
 
 from fyrr_connectors import SourceContext, testkit
-from fyrr_connectors.azure_blob import AzureBlob
-from fyrr_connectors.box import Box
-from fyrr_connectors.dropbox import Dropbox
-from fyrr_connectors.gcs import GCS
-from fyrr_connectors.nextcloud import Nextcloud
-from fyrr_connectors.onedrive import OneDrive
-from fyrr_connectors.s3 import S3
-from fyrr_connectors.sharepoint import SharePoint
-from fyrr_connectors.smb import SMB
+from fyrr_connectors.azure_blob.connector import AzureBlob
+from fyrr_connectors.box.connector import Box
+from fyrr_connectors.dropbox.connector import Dropbox
+from fyrr_connectors.gcs.connector import GCS
+from fyrr_connectors.nextcloud.connector import Nextcloud
+from fyrr_connectors.onedrive.connector import OneDrive
+from fyrr_connectors.s3.connector import S3
+from fyrr_connectors.sharepoint.connector import SharePoint
+from fyrr_connectors.smb.connector import SMB
 
 TOKEN = {"env": "FYRR_TEST_EMPTIED"}
 SITE = (

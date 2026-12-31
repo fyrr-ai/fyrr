@@ -30,7 +30,6 @@ INPUTS = [
     "scripts/ci",
     "scripts/ci-cases",
     "scripts/ci-cases.json",
-    "scripts/ci-shards.json",
     "scripts/check-reader-only",
     "scripts/ci-rows-build",
     ".github/actions/setup-forge",

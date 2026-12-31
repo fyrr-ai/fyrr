@@ -47,14 +47,6 @@ name = "prepare the thread"
 run = ["writer", "sync", "slack", "--kind", "content"]
 snapshot = false
 
-[[expect]]
-match = '^prepare the thread \| report\[0\]: (.+)"deletes": 1(.+)"deletes": 1(.+) -> \1"deletes": 0\2"deletes": 0\3$'
-why = "only the delete of the original window waits for acknowledgment"
-
-[[expect]]
-match = '^prepare the thread \| (request GET ok dataset\.lance/_indices/\{uuid\}/page_data\.lance: 1 -> 0|requests by kind GET dataset\.lance: 13 -> 12)$'
-why = "preparing the thread alone does not look up the old window for deletion"
-
 [[step]]
 name = "publish the thread"
 host = "commit"

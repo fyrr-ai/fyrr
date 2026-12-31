@@ -1,11 +1,4 @@
-"""Bundled Outline provider. Discovery loads only its configuration."""
+from ..bundled import _lazy_connector
 
 __all__ = ["Outline"]
-
-
-def __getattr__(name):
-    if name == "Outline":
-        from .connector import Outline
-
-        return Outline
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

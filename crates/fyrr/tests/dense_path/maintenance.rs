@@ -1106,7 +1106,6 @@ async fn maintenance_purges_the_denied_documents_of_a_source_on_storage() {
         after.1 <= before.1,
         "index segments {before:?} -> {after:?}"
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Another process takes the grant of a document away between two turns of one
@@ -1271,7 +1270,6 @@ async fn denied_between_turns(
     assert_eq!(of(&after, denied, "content").len(), 0, "{after:?}");
     assert_eq!(of(&after, denied, "state").len(), 1, "{after:?}");
     assert_eq!(markers(&after), 1, "{after:?}");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Another process publishes a permission read that takes the readers of `a` away, between
@@ -1357,7 +1355,6 @@ async fn a_permission_read_passes_after_one_index(after_it: bool) {
     assert!(!merged.contains("vector_idx") && !merged.contains("fts_idx"));
     let reader = reader_config(&worker, &root, "interval");
     assert!(!readable(&fetch(&mut mcp::Mcp::open(&reader), "a")));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -1471,7 +1468,6 @@ async fn maintenance_a_purge_step_out_of_time_halves_its_documents_on_storage() 
     assert_eq!(after.len(), DENIED, "{after:?}");
     let verified = run(&commit, &["writer", "verify"]);
     assert!(verified.status.success(), "{}", report(&verified));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -1748,7 +1744,6 @@ async fn maintenance_deletes_history_outside_the_purge_window_on_storage() {
     history_round(&worker, &root, 11);
     publish(&commit);
     assert_eq!(command(&commit, &["writer", "verify"])["verified"], true);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Clustered unit-scale test vectors: 64 centers, each row a small
@@ -1893,7 +1888,6 @@ async fn maintenance_repartitions_the_vector_index_of_a_growing_namespace_on_sto
     assert!(recall >= 0.90, "recall@10 {recall}, partitions {sizes:?}");
     assert!(read <= 0.10, "rows read {read}, partitions {sizes:?}");
     drop(client);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The rows of each vector segment at `version` of the head's dataset, in
@@ -1957,7 +1951,6 @@ async fn maintenance_trains_again_a_model_whose_segment_lost_its_rows_on_storage
     assert_eq!(partitions, vec![Some(12); partitions.len()]);
     let found = searched(&config, "model doc 377 b");
     assert!(found.contains("model doc 377 b"), "{found}");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A first write of 100 rows of 32-row partitions has a model of 4, and 1,500
@@ -1996,7 +1989,6 @@ async fn maintenance_grows_a_model_the_rows_outgrew_to_the_largest_that_fits_on_
         .insert_both(query, clustered(1234 % 64, 1234));
     let hits = searched(&config, query);
     assert!(hits.contains("outgrown doc 1234\""), "{hits}");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A vector attribute that few rows hold: 64 rows of 32-row partitions with an
@@ -2010,7 +2002,7 @@ async fn maintenance_grows_a_model_the_rows_outgrew_to_the_largest_that_fits_on_
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_grows_the_model_of_a_sparse_vector_attribute_on_storage() {
     use super::write_service::run_when_free;
-    let (config, root, writer) = sparse_writer(&[]).await;
+    let (config, _root, writer) = sparse_writer(&[]).await;
     let row = |n: usize| sparse_row(n, n < 64 || n.is_multiple_of(4));
     let settings = json!({"vectors": {"image": {"dimensions": 16}}});
     let writes = (0..4).map(|write| (json!({}), 64 + 400 * write..464 + 400 * write));
@@ -2029,7 +2021,6 @@ async fn maintenance_grows_the_model_of_a_sparse_vector_attribute_on_storage() {
     assert_eq!(fragments(&config).await.len(), 1);
     assert_eq!(partitions(&config, "vec_image_idx").await, [Some(14)]);
     image_finds(&config, 200);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A vector attribute of 64 rows of 32-row partitions has a model of 2. Then
@@ -2045,7 +2036,7 @@ async fn maintenance_compacts_a_sparse_vector_attribute_whole_on_storage() {
     use super::write_service::{NO_READ_BACK, digests_hold, run_when_free_with};
     // Every file is written by the process that publishes it, or by a worker
     // that prepared it: no publication reads one back for its digest.
-    let (config, root, writer) = sparse_writer(&[NO_READ_BACK]).await;
+    let (config, _root, writer) = sparse_writer(&[NO_READ_BACK]).await;
     let upserts = |rows: std::ops::Range<usize>, image: bool| json!({"upserts": rows.map(|n| sparse_row(n, image)).collect::<Vec<_>>()});
     let mut first = upserts(0..64, true);
     first["settings"] = json!({"vectors": {"image": {"dimensions": 16}}});
@@ -2061,17 +2052,14 @@ async fn maintenance_compacts_a_sparse_vector_attribute_whole_on_storage() {
     assert_eq!(partitions(&config, "vec_image_idx").await, [Some(2)]);
     digests_hold(&config).await;
     image_finds(&config, 3);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A writer of 32-row partitions, with `env`, whose maintenance runs when a test asks for it.
 async fn sparse_writer(
     env: &[(&str, &str)],
 ) -> (PathBuf, FixtureRoot, super::write_service::Writer) {
-    use super::write_service::{Writer, configure};
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    use super::write_service::Writer;
+    let (config, root, address) = crate::dense_path::write_service::configured("open = true");
     let text = std::fs::read_to_string(&config).unwrap();
     let text = text.replace_exactly(PARTITIONS_32.0, PARTITIONS_32.1, 1);
     std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
@@ -2095,7 +2083,7 @@ fn sparse_row(n: usize, image: bool) -> Value {
 /// row `found`.
 async fn sparse_writes(then: Value, found: usize) {
     use super::write_service::run_when_free;
-    let (config, root, writer) = sparse_writer(&[]).await;
+    let (config, _root, writer) = sparse_writer(&[]).await;
     let first = json!({
         "settings": {"vectors": {"image": {"dimensions": 16}}},
         "upserts": (0..64).map(|n| sparse_row(n, true)).collect::<Vec<_>>(),
@@ -2105,7 +2093,6 @@ async fn sparse_writes(then: Value, found: usize) {
     run_when_free(&config, &["writer", "maintain"]).await;
     drop(writer);
     image_finds(&config, found);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A write that deletes every row of the namespace, of which every row has an
@@ -2200,7 +2187,6 @@ async fn a_crowded_index_that_no_step_can_merge_makes_no_writes_on_storage() {
     assert_eq!(events("published"), 0);
     assert_eq!(events("maintained"), 0);
     assert_eq!(publication(&config).await.1.lance_version, version);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The partitions of each segment of the index `name`, in publication order.
@@ -2356,7 +2342,6 @@ async fn maintenance_grows_the_vector_model_in_bounded_steps_on_storage() {
     assert_eq!(command(&config, &["writer", "verify"])["verified"], true);
     assert!(found("seg doc 77"));
     assert!(!found("seg doc 9001"));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// What Lance would compact in the served version: the fragments of each task that
@@ -2551,7 +2536,6 @@ async fn maintenance_joins_a_run_of_neighbors_in_one_step_on_storage() {
     shape.sort_unstable();
     assert_eq!(shape, [(1, false), (11, false), (SINGLE, false)]);
     assert_eq!((ids().await, answers().await), (rows, before));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The indexes whose segments differ between two publications.
@@ -2588,7 +2572,6 @@ async fn maintenance_joins_no_more_than_the_budget_of_a_step_on_storage() {
         [(10, false), (10, false), (10, false), (2, false)]
     );
     assert_eq!(command(&config, &["writer", "verify"])["verified"], true);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A row of a multi-vector attribute holds a list, and a step copies each of its vectors: 12
@@ -2620,7 +2603,6 @@ async fn maintenance_copies_no_more_vectors_than_the_budget_of_a_step_on_storage
     assert!(vectors.len() < 12, "no step copied: {vectors:?}");
     assert!(vectors.iter().all(|&v| v <= 3000), "{vectors:?}");
     assert_eq!(command(&config, &["writer", "verify"])["verified"], true);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A copy step packs neighbors by their vectors, not by rows at the mean of the index: a row of
@@ -2657,7 +2639,6 @@ async fn maintenance_copies_short_lists_beside_a_long_one_on_storage() {
     vectors.sort_unstable();
     assert_eq!(vectors, [128, 3000]);
     assert_eq!(command(&config, &["writer", "verify"])["verified"], true);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The vectors each segment of the vector index `index` holds, in the order of the manifest.
@@ -2797,7 +2778,6 @@ async fn maintenance_merges_no_more_text_than_the_budget_of_a_step_on_storage() 
     let whole = segments(&config).await;
     assert!(whole.values().all(|&n| n == 1), "{whole:?}");
     assert_eq!(scores(&config, &root, &worded_queries()).await, before);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A segment that no other fits next to is merged with none, so it would count the documents of
@@ -2860,7 +2840,6 @@ async fn maintenance_scores_as_one_merge_after_rows_of_a_full_segment_are_gone_o
     assert_eq!(segments(&config).await["fts_idx"], 1);
     assert_eq!(scores(&config, &root, &queries).await, tiered);
     assert_ne!(stale, tiered);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A run that Lance packs by the rows that are left can read far more than a step: here two
@@ -2909,7 +2888,6 @@ async fn maintenance_rewrites_stale_text_before_a_run_whose_files_pass_a_step_on
     maintained(&config, "64").await;
     assert_eq!(segments(&config).await["fts_idx"], 1);
     assert_eq!(scores(&config, &root, &worded_queries()[..3]).await, tiered);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A writer killed in the second of two tiers, before each write of it: the first one stands and
@@ -2970,7 +2948,6 @@ async fn maintenance_killed_between_two_tiers_of_text_converges_on_storage() {
         assert_eq!(scores(&config, &root, queries).await, before, "{boundary}");
     }
     each_once(&config, (0..rows).map(|n| format!("s{n}")), "").await;
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A writer killed before each write of a step that joins many fragments, its rewrite, its
@@ -3046,7 +3023,6 @@ async fn maintenance_killed_while_it_joins_neighbors_converges_on_storage() {
         }
         assert_eq!(command(&config, &["writer", "verify"])["verified"], true);
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A wide step that runs out of time does not end the run: six fragments with a deletion
@@ -3108,7 +3084,6 @@ async fn maintenance_goes_on_narrow_after_a_wide_step_ran_out_of_time_on_storage
             .is_some()
     );
     assert_eq!(command(&config, &["writer", "verify"])["verified"], true);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A join that no step can finish does not keep a run from its end. Of three fragments only
@@ -3121,9 +3096,7 @@ async fn maintenance_goes_on_narrow_after_a_wide_step_ran_out_of_time_on_storage
 async fn maintenance_completes_without_a_join_that_runs_out_of_time_on_storage() {
     let _spill = crate::common::park("api-memory");
     use super::write_service::{WRITE_KEY, vector};
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    write_service::configure(&config, &address, "open = true");
+    let (config, root, address) = crate::dense_path::write_service::configured("open = true");
     append(
         &config,
         "[writer.serve]\nmaintenance=false\n[writer.maintenance]\nstep_max_duration='5s'\n",
@@ -3198,7 +3171,6 @@ async fn maintenance_completes_without_a_join_that_runs_out_of_time_on_storage()
             assert!(done["deleted_files"].as_u64().unwrap() > 0, "{done}");
         }
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// An applied members snapshot stored again under another name is still the
@@ -3233,7 +3205,6 @@ async fn maintenance_ignores_an_alias_of_an_applied_member_snapshot() {
         "writer maintain: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Maintenance drains authorization at every boundary, but reads a pending
@@ -3276,7 +3247,6 @@ async fn maintenance_reads_a_pending_content_envelope_a_bounded_number_of_times(
     );
     let gets = gets.load(Ordering::SeqCst);
     assert!(gets <= 4, "{gets} GETs of the one pending content envelope");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A revision conflict is rejected, never applied: it has no receipt while the
@@ -3316,7 +3286,6 @@ async fn maintenance_a_receipt_of_a_revision_conflict_is_unpublished_then_expire
     command(&commit, &["writer", "maintain"]);
     assert!(gone(&store, &path).await);
     receipt_fails(&commit, id, "receipt_expired");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A retained manifest that is missing is no error of `writer status`, which warns,
@@ -3364,7 +3333,6 @@ async fn maintenance_status_warns_of_a_missing_retained_manifest_near_the_purge_
         .output()
         .unwrap();
     assert!(String::from_utf8_lossy(&maintain.stderr).contains("publication_invalid"));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// On a namespace with a short history, status and a retained receipt read the

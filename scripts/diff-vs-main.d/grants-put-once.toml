@@ -9,14 +9,6 @@
 [fixture]
 documents = 1
 
-[[expect]]
-match = '^commit the three reads \| (request (GET|PUT) ok grants/3-\{hex\}\.json: 3 -> 1|requests by kind GET grants: 5 -> 3|requests by kind PUT grants: 3 -> 1)$'
-why = "the commit reads the stored grant set and puts the merged one once, where main read and put it for each of the three envelopes"
-
-[[expect]]
-match = '^commit the three reads \| state\.objects: '
-why = "two grant sets fewer: main put one for each of the first two envelopes, which no identity names"
-
 [[step]]
 name = "content, grants and members"
 input = { epoch = 1, content = [[
@@ -69,7 +61,3 @@ run = ["writer", "commit"]
 # Lance reads the index's auxiliary file 3 or 4 times in a commit, whichever build
 # runs it (see `commit-envelope-recreated-before-read`).
 ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
-
-[[expect]]
-match = '^(commit the first grant \| request GET ok dataset\.lance/data/\{hex\}\.lance: 27 -> 26|commit the first grant \| requests by kind GET dataset\.lance: 100 -> 99)$'
-why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from .. import _http
 from .._snapshot import Document, Grant, SyncedSnapshot
-from .._snapshot_http import client
+from .._snapshot_http import bearer_client
 from .config import UUID, Scope, Settings
 
 _WORKSPACE_LIMIT = 100
@@ -126,10 +126,7 @@ class Outline(SyncedSnapshot[Settings, Scope]):
     Scope = Scope
 
     def _client(self):
-        settings = self.context.settings
-        return client(
-            settings.api_endpoint, {"Authorization": f"Bearer {settings.api_key.reveal()}"}
-        )
+        return bearer_client(self.context.settings, "api_key")
 
     def _collections(self, api) -> set[str]:
         scope = self.context.scope

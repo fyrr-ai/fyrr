@@ -1,6 +1,8 @@
 # Each source has 0.txt through 1535.txt. Each key admits one source.
 # In filename order, root_id < "8" keeps 1,314 rows, above the 1,200-row
 # sparse take limit. Change the vector, then the filter, then the grant.
+snapshot = false
+
 [fixture]
 documents = 1536
 publish = false
@@ -31,14 +33,12 @@ run = ["writer", "commit"]
 # 1090 vs 1107 times. Compare every request from the reader and deletion.
 ignore_requests = ['^GET ok dataset\.lance/data/\{hex\}\.lance$']
 want = 0
-snapshot = false
 
 [[step]]
 name = "publish the keys"
 host = "commit"
 run = ["writer", "keys"]
 want = 0
-snapshot = false
 
 [[step]]
 name = "start the reader"
@@ -46,51 +46,42 @@ bin = "reader"
 background = "reader"
 run = ["reader", "serve"]
 ready = { path = "/readyz", field = "warm_ready" }
-snapshot = false
 
 [[step]]
 name = "first filtered vector"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = 0 }, exact = true, filter = { field = "root_id", op = "lt", value = "8" }, consistency = "strong", limit = 10, output = "metadata", fields = { scores = true } } }
-snapshot = false
 
 [[step]]
 name = "different vector over the same rows"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = 1 }, exact = true, filter = { field = "root_id", op = "lt", value = "8" }, consistency = "strong", limit = 10, output = "metadata", fields = { scores = true } } }
-snapshot = false
 
 [[step]]
 name = "same vector with a wider filter"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = 1 }, exact = true, filter = { field = "root_id", op = "lt", value = "9" }, consistency = "strong", limit = 10, output = "metadata", fields = { scores = true } } }
-snapshot = false
 
 [[step]]
 name = "residual regex over the narrower selection"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = 1 }, exact = true, filter = { field = "root_id", op = "matches", value = "^[0-7]" }, consistency = "strong", limit = 10, output = "metadata", fields = { scores = true } } }
-snapshot = false
 
 [[step]]
 name = "return to the narrower filter"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = 1 }, exact = true, filter = { field = "root_id", op = "lt", value = "8" }, consistency = "strong", limit = 10, output = "metadata", fields = { scores = true } } }
-snapshot = false
 
 [[step]]
 name = "the wider filter under the other grant"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_OTHER_KEY" }, body = { vector = { "$vector" = 1 }, exact = true, filter = { field = "root_id", op = "lt", value = "9" }, consistency = "strong", limit = 10, output = "metadata", fields = { scores = true } } }
-snapshot = false
 
 [[step]]
 name = "delete a nearest match while the reader is running"
 files = { "sources/493.txt" = false }
 run = ["writer", "sync", "denied"]
 want = 0
-snapshot = false
 
 [[step]]
 name = "publish the deletion"
 host = "commit"
 run = ["writer", "commit"]
 want = 0
-snapshot = false
 
 [[step]]
 name = "the first strong response excludes the deleted match"
@@ -98,24 +89,14 @@ name = "the first strong response excludes the deleted match"
 # another or to the warm publication. Each distinct cold copy costs a GET.
 lookup_aliases = true
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_OTHER_KEY" }, body = { vector = { "$vector" = 1 }, exact = true, filter = { field = "root_id", op = "lt", value = "9" }, consistency = "strong", limit = 10, output = "metadata", fields = { scores = true } } }
-snapshot = false
 
 [[step]]
 name = "residual regex after deletion under the other grant"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_OTHER_KEY" }, body = { vector = { "$vector" = 1 }, exact = true, filter = { field = "root_id", op = "matches", value = "^[0-8]" }, consistency = "strong", limit = 10, output = "metadata", fields = { scores = true } } }
-snapshot = false
 
 [[step]]
 name = "stop the reader"
 stop = "reader"
-snapshot = false
 
 # Both selections stay charged until the next miss or admission pressure.
 # Only their exact byte counts may differ at each admission.
-[[expect]]
-match = '^stop the reader \| messages\[1\]: "(authorization_cache subjects=1 estimated_private_bytes=948 accounted_bytes=)2952970( capacity_subjects=1024 capacity_bytes=134217728)" -> "\1(?:5673722)\2"$'
-why = "The narrower input remains charged alongside the wider one."
-
-[[expect]]
-match = '^stop the reader \| messages\[2\]: "(authorization_cache subjects=2 estimated_private_bytes=1888 accounted_bytes=)2726964( capacity_subjects=1024 capacity_bytes=134217728)" -> "\1(?:5676820)\2"$'
-why = "The wider input stays charged after returning to the narrower filter."

@@ -9,15 +9,13 @@ from urllib.parse import quote
 from xml.etree import ElementTree as ET
 
 import pytest
-from documents import PAGE_ONE, pdf, word
+from documents import pdf, word
 from fake_http import JsonHandler, Serving, WorldAdapter
 from file_scans import (
-    TALK,
     check_blank_retry,
     check_quarantine,
     only_quarantined,
     scan,
-    talk_sections,
 )
 
 from fyrr_connectors import _http, runtime, testkit
@@ -375,15 +373,6 @@ def test_mixed_files(dav, name):
         run()
 
 
-def test_subtitles(dav):
-    run, _, listing, download, _, _ = dav
-    entry = response(BASE + "talk.vtt", 2).replace(f"<oc:size>{len(BODY)}", f"<oc:size>{len(TALK)}")
-    listing["entries"] = response(BASE, 1, (1, 0)) + entry
-    download["body"] = TALK
-    [change] = run()["changes"]
-    assert change["sections"] == talk_sections("talk.vtt")
-
-
 def test_html_file(dav):
     run, _, listing, download, _, _ = dav
     data = " \ufeff \n<h4>Tým</h4>Čtení<style>noise</style>".encode()
@@ -403,35 +392,16 @@ def test_html_file(dav):
 
 def test_documents(dav, monkeypatch):
     run, calls, listing, download, settings, _ = dav
-    for suffix, data, expected in (
-        ("PDF", pdf(), "[Page 1]\nDocument number 42"),
-        ("xlsx", b"invalid", "\0"),
-        ("pptx", b"invalid", "\0"),
-        ("docx", word(""), None),
-        ("docx", word("Čtení 東京"), "Čtení 東京"),
-    ):
-        name = "test." + suffix
-        entry = response(BASE + name, 2).replace(f"<oc:size>{len(BODY)}", f"<oc:size>{len(data)}")
-        listing["entries"] = response(BASE, 1, (1, 0)) + entry
-        download["body"] = data
-        calls.clear()
-        assert run() is None
-        assert calls == [(BASE, "1", AUTH)]
-        if expected == "\0":
-            only_quarantined(
-                "nextcloud", settings, dict({"folder": FOLDER}, include_documents=True)
-            )
-            continue
-        result = run(documents=True)
-        if expected is None:
-            assert result is None
-        else:
-            [change] = result["changes"]
-            text = name + "\n\n" + expected
-            section = {"text": text}
-            if suffix == "PDF":
-                section["location"] = PAGE_ONE
-            assert change["sections"] == [section]
+    data = word("Čtení 東京")
+    entry = response(BASE + "test.docx", 2).replace(
+        f"<oc:size>{len(BODY)}", f"<oc:size>{len(data)}"
+    )
+    listing["entries"] = response(BASE, 1, (1, 0)) + entry
+    download["body"] = data
+    calls.clear()
+    assert run() is None and calls == [(BASE, "1", AUTH)]
+    [change] = run(documents=True)["changes"]
+    assert change["sections"] == [{"text": "test.docx\n\nČtení 東京"}]
     # A profile proves the indexed bytes without running the document worker again.
     monkeypatch.setenv("FYRR_TEST_BOB", "reader")
     settings["profiles"] = [

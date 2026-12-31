@@ -623,7 +623,7 @@ mod tests {
     /// Lance fragment.
     #[tokio::test]
     async fn a_first_publication_does_not_take_a_fragment_that_is_not_one() {
-        let (config, root) = crate::lease::tests::created("staged-fragment").await;
+        let (config, _root) = crate::lease::tests::created("staged-fragment").await;
         let lease = crate::lease::LeaseGuard::acquire(&config).await.unwrap();
         let head = lease.head().await.unwrap();
         assert!(head.content.is_none() && config.namespace.settings.write_api.is_none());
@@ -651,13 +651,12 @@ mod tests {
         assert!(rejected.is_empty(), "{rejected:?}");
         drop(work);
         lease.release().await.unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A table whose columns name one twice is not created.
     #[tokio::test]
     async fn a_table_that_names_a_column_twice_is_not_created() {
-        let (mut config, root) = crate::lease::tests::created("schema-twice").await;
+        let (mut config, _root) = crate::lease::tests::created("schema-twice").await;
         let settings = &mut config.namespace.settings;
         settings.attributes.insert(
             "summary".into(),
@@ -676,6 +675,5 @@ mod tests {
         );
         drop(work);
         lease.release().await.unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

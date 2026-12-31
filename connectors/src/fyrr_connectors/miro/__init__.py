@@ -1,11 +1,4 @@
-"""Discover Miro settings without importing the HTTP client."""
+from ..bundled import _lazy_connector
 
 __all__ = ["Miro"]
-
-
-def __getattr__(name):
-    if name == "Miro":
-        from .connector import Miro
-
-        return Miro
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

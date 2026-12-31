@@ -611,7 +611,6 @@ pub(super) fn envelope_work(config: &Config, envelope: &PreparedEnvelope) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fyrr_core::envelope::leased_envelope_id;
     use fyrr_core::publication::ContentPointer;
 
     /// Exact reference implementation of the pre-optimization selection loop
@@ -731,15 +730,7 @@ mod tests {
         env.source_id = source.into();
         env.sequence = seq;
         env.created_at = fyrr_core::clock::now();
-        env.envelope_id = leased_envelope_id(
-            &env.namespace,
-            &env.source_id,
-            env.kind,
-            env.sequence,
-            env.rejection_generation,
-            env.cursor.start.as_deref(),
-            env.lease_generation,
-        );
+        env.envelope_id = env.derived_id();
         env
     }
 

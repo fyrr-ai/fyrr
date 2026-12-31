@@ -2,6 +2,8 @@
 # rankings to the scoring provider when the caller supplies scoring text.
 storage = ["local"]
 
+snapshot = false
+
 [fixture]
 documents = 4
 env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000077" }
@@ -27,14 +29,12 @@ public_url = "http://127.0.0.1:{port}/mcp"
 name = "publish the key"
 host = "commit"
 run = ["writer", "keys"]
-snapshot = false
 
 [[step]]
 name = "start the reader"
 background = "reader"
 run = ["reader", "serve"]
 ready = "/readyz"
-snapshot = false
 
 [[step]]
 name = "score only the text query before fusion"
@@ -43,7 +43,6 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200
     { query = "fixture document 0", limit = 1 },
   ], fusion = { method = "rrf", weights = [2.0, 1.0] }, limit = 4, output = "metadata", consistency = "strong" } }
 requests = "local"
-snapshot = false
 
 [[step]]
 name = "score both queries with an override"
@@ -52,9 +51,7 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200
     { query = "fixture document 0", limit = 2 },
   ], rerank = { query = "fixture" }, output = "metadata", consistency = "strong" } }
 requests = "local"
-snapshot = false
 
 [[step]]
 name = "stop the reader"
 stop = "reader"
-snapshot = false

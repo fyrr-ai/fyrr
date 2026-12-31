@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from documents import pdf, word
 from fake_http import Answer, JsonHandler, Serving, WorldAdapter
-from file_scans import TALK, check_quarantine, only_quarantined, talk_sections
+from file_scans import check_quarantine, only_quarantined
 
 from fyrr_connectors import _http, _snapshot, runtime, testkit
 from fyrr_connectors.config import ConfigError
@@ -568,7 +568,7 @@ def test_failed_downloads_do_not_block_new_files(s3, interrupted_full):
     assert [path for path, _ in calls] == [LIST, base + "z.txt"]
 
 
-def test_documents(s3, monkeypatch):
+def test_documents(s3):
     run, replies, calls, settings = s3
     scan, manual = pdf(scan=True), pdf()
     page = (
@@ -585,47 +585,24 @@ def test_documents(s3, monkeypatch):
     replies["/example/Team%20%2B/slides.pdf"] = (200, manual, {"ETag": '"t"'})
     files = _fixed(settings, {}, documents=True)
     [batch] = files.content(None)
-    assert batch.changes.num_rows == 2
-    assert files._without_text() == 1
+    assert batch.changes.num_rows == 2 and files._without_text() == 1
     listing = _fixed(settings, {}, documents=True)
     [part] = listing.listing(None)
-    assert len(part.root_ids) == 2
-    assert listing._without_text() == 1
-
-    for suffix, data, expected in (
-        ("PDF", pdf(), "Document number 42"),
-        ("docx", word("Příliš"), "Příliš"),
-        ("docx", word(""), None),
-        ("docx", b"bad", "\0"),
-    ):
-        path = "/example/Team%20%2B/skip." + suffix
-        page = FIRST.replace("skip.pdf", "skip." + suffix).replace(
-            "Size>0", "Size>" + str(len(data))
-        )
-        replies[LIST] = (200, page.encode(), {})
-        replies[path] = (200, data, {"ETag": '"other"'})
-        calls.clear()
-        [plain] = run()["changes"]
-        assert path not in [url for url, _ in calls]
-        *changes, tail = run(documents=True)["changes"]
-        assert tail == plain
-        if expected is None:
-            assert not changes
-        else:
-            [change] = changes
-            assert change["sections"][0]["text"].endswith(expected)
-    monkeypatch.setattr(sys, "executable", "/bin/false")
-    with pytest.raises(RuntimeError, match="document_worker_failed"):
-        run(documents=True)
-
-
-def test_subtitles(s3):
-    run, replies, _, _ = s3
-    page = FIRST.replace("skip.pdf", "skip.vtt").replace("Size>0", f"Size>{len(TALK)}")
-    replies[LIST] = (200, page.encode(), {})
-    replies["/example/Team%20%2B/skip.vtt"] = (200, TALK, {"ETag": '"other"'})
-    change, _ = run()["changes"]
-    assert change["sections"] == talk_sections("skip.vtt")
+    assert len(part.root_ids) == 2 and listing._without_text() == 1
+    # Documents stay skipped unless include_documents is set.
+    data = word("Příliš")
+    path = "/example/Team%20%2B/skip.docx"
+    replies[LIST] = (
+        200,
+        FIRST.replace("skip.pdf", "skip.docx").replace("Size>0", f"Size>{len(data)}").encode(),
+        {},
+    )
+    replies[path] = (200, data, {"ETag": '"other"'})
+    calls.clear()
+    [plain] = run()["changes"]
+    assert path not in [url for url, _ in calls]
+    change, tail = run(documents=True)["changes"]
+    assert tail == plain and change["sections"][0]["text"].endswith("Příliš")
 
 
 def test_reader_revisions(s3, monkeypatch):

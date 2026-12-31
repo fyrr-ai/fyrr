@@ -1,11 +1,4 @@
-"""Discover S3 settings without importing the signing and HTTP libraries."""
+from ..bundled import _lazy_connector
 
 __all__ = ["S3"]
-
-
-def __getattr__(name):
-    if name == "S3":
-        from .connector import S3
-
-        return S3
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

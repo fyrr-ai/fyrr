@@ -11,16 +11,13 @@ async fn identity_write_api_freezes_a_namespace_and_refuses_what_it_had_not_publ
     let (config, root, writer) = started("open = true").await;
     embed(&root, &["blue shirt", "red hat", "green coat"]);
     let namespace = "dense-fixture";
-    assert_eq!(
-        writer
-            .post(
-                WRITE_KEY,
-                namespace,
-                &json!({"upserts": [{"id": "d1", "text": "blue shirt"}]})
-            )
-            .await,
-        (200, json!({"upserted": 1, "deleted": 0}))
-    );
+    writer
+        .upsert(
+            namespace,
+            &json!({"upserts": [{"id": "d1", "text": "blue shirt"}]}),
+            1,
+        )
+        .await;
     // Only a key with the `admin` role switches it, and only for a namespace it names.
     let forbidden = (403, json!({"error": "forbidden"}));
     let not_found = (404, json!({"error": "not_found"}));
@@ -106,16 +103,13 @@ async fn identity_write_api_freezes_a_namespace_and_refuses_what_it_had_not_publ
             json!({"namespace": namespace, "read_only": false, "changed": true})
         )
     );
-    assert_eq!(
-        writer
-            .post(
-                WRITE_KEY,
-                namespace,
-                &json!({"upserts": [{"id": "d3", "text": "green coat"}]})
-            )
-            .await,
-        (200, json!({"upserted": 1, "deleted": 0}))
-    );
+    writer
+        .upsert(
+            namespace,
+            &json!({"upserts": [{"id": "d3", "text": "green coat"}]}),
+            1,
+        )
+        .await;
     assert_eq!(stored(&config, "root_id = 'd3'").await.num_rows(), 1);
 }
 
@@ -128,16 +122,9 @@ async fn identity_write_api_deletes_the_namespace_of_the_path_only_on_storage() 
     embed(&root, &["blue shirt", "red hat"]);
     let (kept, doomed) = ("dense-fixture", "shop-doomed");
     for (name, text) in [(kept, "blue shirt"), (doomed, "red hat")] {
-        assert_eq!(
-            writer
-                .post(
-                    WRITE_KEY,
-                    name,
-                    &json!({"upserts": [{"id": "d1", "text": text}]})
-                )
-                .await,
-            (200, json!({"upserted": 1, "deleted": 0}))
-        );
+        writer
+            .upsert(name, &json!({"upserts": [{"id": "d1", "text": text}]}), 1)
+            .await;
     }
     let own = root.join(format!("{doomed}.toml"));
     std::fs::write(
@@ -173,16 +160,13 @@ async fn identity_write_api_deletes_the_namespace_of_the_path_only_on_storage() 
     assert_eq!(stored(&config, "root_id = 'd1'").await.num_rows(), 1);
 
     // The name is free again: a write creates a new namespace, with no trace of the old.
-    assert_eq!(
-        writer
-            .post(
-                WRITE_KEY,
-                doomed,
-                &json!({"upserts": [{"id": "d2", "text": "blue shirt"}]})
-            )
-            .await,
-        (200, json!({"upserted": 1, "deleted": 0}))
-    );
+    writer
+        .upsert(
+            doomed,
+            &json!({"upserts": [{"id": "d2", "text": "blue shirt"}]}),
+            1,
+        )
+        .await;
     assert!(published(&own).await);
     assert_eq!(stored(&own, "root_id = 'd2'").await.num_rows(), 1);
     assert_eq!(stored(&own, "root_id = 'd1'").await.num_rows(), 0);
@@ -319,7 +303,6 @@ async fn identity_write_api_serves_a_namespace_created_again_at_the_same_lance_v
     }
     stop.store(true, Ordering::SeqCst);
     drop((writer, replacing));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// One process writes to many namespaces at once: each is created by its
@@ -331,9 +314,7 @@ async fn identity_write_api_serves_a_namespace_created_again_at_the_same_lance_v
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_writes_to_many_namespaces_from_one_process_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    let (config, root, address) = crate::dense_path::write_service::configured("open = true");
     let names = ["dense-fixture", "shop-a", "shop-b", "shop-c", "shop-d"];
     let texts = [
         "blue shirt",
@@ -477,16 +458,7 @@ async fn identity_write_api_takes_current_settings_and_refuses_unknown_ones_on_s
             "{settings}"
         );
     }
-    assert_eq!(
-        writer
-            .post(
-                WRITE_KEY,
-                namespace,
-                &json!({"settings": {"fts_positions": true, "vectors": {"image": {"dimensions": 16, "multi": false}}}, "upserts": upsert})
-            )
-            .await,
-        (200, json!({"upserted": 1, "deleted": 0}))
-    );
+    writer.upsert(namespace, &json!({"settings": {"fts_positions": true, "vectors": {"image": {"dimensions": 16, "multi": false}}}, "upserts": upsert}), 1).await;
     let (_, manifest) = super::hosts::publication(&config).await;
     assert!(manifest.settings.namespace.fts_positions);
     // An existing namespace refuses an unknown key as it refuses a changed setting.
@@ -507,7 +479,7 @@ async fn identity_write_api_takes_current_settings_and_refuses_unknown_ones_on_s
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_creates_no_namespace_that_takes_the_row_key_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
+    let (config, _root) = setup_sized(Backend::Local, 0);
     let text = std::fs::read_to_string(&config).unwrap();
     let base = &text[..text.find("[[sources]]").unwrap()];
     for (settings, created) in [
@@ -528,7 +500,6 @@ async fn identity_write_api_creates_no_namespace_that_takes_the_row_key_on_stora
         assert_eq!(report(&create).contains("settings_invalid"), !created);
         assert_eq!(storage(&config).join("head.json").exists(), created);
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// One that has an attribute `id` is written, read and maintained with a file that
@@ -536,9 +507,7 @@ async fn identity_write_api_creates_no_namespace_that_takes_the_row_key_on_stora
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_serves_a_namespace_with_an_attribute_of_the_row_key_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    let (config, root, address) = crate::dense_path::write_service::configured("open = true");
     embed(&root, &["blue shirt"]);
     publish_keys(&config);
     success(&config, &["writer", "namespace", "create"]);
@@ -570,7 +539,6 @@ async fn identity_write_api_serves_a_namespace_with_an_attribute_of_the_row_key_
     assert_eq!(hits(&config, "blue shirt"), ["a"]);
     run_when_free(&config, &["writer", "maintain"]).await;
     drop(writer);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Two requests that create one namespace with the same settings at once both
@@ -579,7 +547,7 @@ async fn identity_write_api_serves_a_namespace_with_an_attribute_of_the_row_key_
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_two_requests_creating_one_namespace_at_once_both_succeed_on_storage() {
-    let (_config, root, writer) = started("open = true").await;
+    let (_config, _root, writer) = started("open = true").await;
     let create = |id: &str| {
         json!({"settings": {"attributes": {"price": "float"}},
             "upserts": [{"id": id, "text": id, "price": 1.5, "vector": vector(0, 1024)}]})
@@ -591,7 +559,6 @@ async fn identity_write_api_two_requests_creating_one_namespace_at_once_both_suc
         writer.post(WRITE_KEY, "dense-created", &b),
     );
     assert_eq!((a, b), (one.clone(), one));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// What a deleted namespace left refuses its creation at once; while the deletion
@@ -599,9 +566,7 @@ async fn identity_write_api_two_requests_creating_one_namespace_at_once_both_suc
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real HTTP and local storage; scripts/ci"]
 async fn identity_write_api_creates_no_namespace_over_what_a_deleted_one_left_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    let (config, root, address) = crate::dense_path::write_service::configured("open = true");
     let text = std::fs::read_to_string(&config).unwrap();
     let serve = "[writer.serve]\nmaintenance=false\n# fyrr-test-lease-ttl = 3s\n";
     std::fs::write(&config, text + serve).unwrap();
@@ -630,7 +595,6 @@ async fn identity_write_api_creates_no_namespace_over_what_a_deleted_one_left_on
     assert_eq!(writer.delete(ADMIN_KEY, "dense-fixture").await, deleted);
     assert_eq!(write().await, one);
     drop(writer);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A write that the fence of a deletion refused, and that looks for the fence when the
@@ -640,9 +604,7 @@ async fn identity_write_api_creates_no_namespace_over_what_a_deleted_one_left_on
 async fn identity_write_api_creates_a_namespace_as_its_deletion_ends_on_storage() {
     use super::boundary::{RequestGate, proxied, proxy_at_boundary};
     use std::sync::{Arc, atomic::AtomicBool};
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    let (config, root, address) = crate::dense_path::write_service::configured("open = true");
     let text = std::fs::read_to_string(&config).unwrap();
     let serve = "[writer.serve]\nmaintenance=false\n# fyrr-test-lease-ttl = 3s\n";
     std::fs::write(&config, text + serve).unwrap();
@@ -684,7 +646,6 @@ async fn identity_write_api_creates_a_namespace_as_its_deletion_ends_on_storage(
     drop(writer);
     drop(gate);
     drop(guard);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Where the store does not honor `If-Match` on DELETE, a deletion over HTTP can
@@ -724,7 +685,6 @@ async fn http_delete_needs_a_store_with_conditional_delete_on_real_s3() {
     let head = fyrr_storage::optional_head(&loaded.config).await;
     assert!(head.unwrap().is_some(), "nothing is deleted");
     drop(writer);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A namespace that is deleted and created again while a request for it is
@@ -737,9 +697,7 @@ async fn identity_write_api_writes_nothing_into_a_namespace_created_again_meanwh
     use super::boundary::{RequestGate, proxied, proxy_at_boundary};
     use std::sync::{Arc, atomic::AtomicBool};
     for queued in [true, false] {
-        let (config, root) = setup_sized(Backend::Local, 0);
-        let address = free_address();
-        configure(&config, &address, "open = true");
+        let (config, root, address) = crate::dense_path::write_service::configured("open = true");
         // A deletion waits for the lease to run out, twice.
         let text = std::fs::read_to_string(&config).unwrap();
         std::fs::write(
@@ -823,6 +781,5 @@ async fn identity_write_api_writes_nothing_into_a_namespace_created_again_meanwh
             .unwrap();
         assert_eq!(head.content, None);
         removed(&config, &Default::default()).await;
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

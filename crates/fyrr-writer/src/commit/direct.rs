@@ -1170,7 +1170,7 @@ pub(crate) mod tests {
     /// earlier try may have published keeps its rows.
     #[tokio::test]
     async fn a_write_over_a_head_of_a_newer_minor_does_not_wait() {
-        let (config, root) = crate::lease::tests::local_config("newer");
+        let (config, _root) = crate::lease::tests::local_config("newer");
         let mut head = crate::lease::tests::put_head(&config).await;
         head.schema_version.minor += 1;
         let (store, ns) = namespace_store(&config).unwrap();
@@ -1200,7 +1200,6 @@ pub(crate) mod tests {
             let ApiError(status, answered) = answer.try_recv().unwrap().unwrap_err();
             assert_eq!((status, answered), (503, code));
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A publication that fails for a reason a retry cannot pass answers its writes
@@ -1250,14 +1249,13 @@ pub(crate) mod tests {
         let ApiError(status, code) = answer.try_recv().unwrap().unwrap_err();
         assert_eq!((status, code), (409, "namespace_not_writable"));
         assert!(queue.waiting.is_empty() && !ApiError(status, code).retryable());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A try that failed is looked up only for a write of it that still waits: it is
     /// forgotten unread when every one gave up, however far the served one is.
     #[tokio::test]
     async fn a_try_that_nobody_waits_for_is_not_looked_up() {
-        let (config, root) = crate::lease::tests::local_config("tried");
+        let (config, _root) = crate::lease::tests::local_config("tried");
         let mut head = crate::lease::tests::put_head(&config).await;
         // No manifest is stored: a look at the history fails.
         head.content = Some(ContentPointer {
@@ -1292,14 +1290,13 @@ pub(crate) mod tests {
             assert_eq!(queue.tried.is_none(), !waits);
             drop(kept);
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A lease that another holds is asked for while the committer does nothing for
     /// it, and is given back when the committer does not come, or stops.
     #[tokio::test(start_paused = true)]
     async fn a_taken_lease_is_held_for_the_committer_for_a_turn() {
-        let (config, root) = crate::lease::tests::local_config("asked");
+        let (config, _root) = crate::lease::tests::local_config("asked");
         crate::lease::tests::put_head(&config).await;
 
         let (stop, (writes, mut queue)) = (AtomicBool::new(false), Queue::new());
@@ -1354,7 +1351,6 @@ pub(crate) mod tests {
         assert!(released.elapsed() <= RETRY / 5 && !free().await);
         queue.close().await;
         assert!(free().await);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A process that always has a write leaves the lease once per turn, for longer
@@ -1482,7 +1478,7 @@ pub(crate) mod tests {
     /// `manifest.sequence < self.sequence`.
     #[tokio::test]
     async fn tried_published_stops_once_manifest_sequence_falls_below_target() {
-        let (config, root) = crate::lease::tests::local_config("tried-early-stop");
+        let (config, _root) = crate::lease::tests::local_config("tried-early-stop");
         let (store, ns) = namespace_store(&config).unwrap();
         let base: ContentManifest = serde_json::from_str(include_str!(
             "../../../../fixtures/contracts/content-manifest/manifest.json"
@@ -1671,7 +1667,6 @@ pub(crate) mod tests {
             writes_tried.published(&config, &recreated).await,
             Ok(Some(false))
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// `PublicationSequenceOverflow` and confirmed missing storage files (with
@@ -1848,7 +1843,6 @@ pub(crate) mod tests {
             answer.try_recv().unwrap().unwrap_err(),
             ApiError::OUTCOME_UNKNOWN
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// When a group published (`published.is_some()`) and a subsequent step

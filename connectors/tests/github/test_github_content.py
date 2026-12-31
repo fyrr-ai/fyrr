@@ -10,8 +10,9 @@ from github_kit import Index
 
 from fyrr_connectors import _http, testkit
 from fyrr_connectors.arrow import rows_to_json
-from fyrr_connectors.github import GitHub, render
+from fyrr_connectors.github import render
 from fyrr_connectors.github.client import ApiError
+from fyrr_connectors.github.connector import GitHub
 from fyrr_connectors.github.feeds import ConversationRef, FeedKind, Repository
 from fyrr_connectors.github.tree import FileRef
 from fyrr_connectors.provider import provider_info

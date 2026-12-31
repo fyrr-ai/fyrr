@@ -11,12 +11,6 @@ class Settings(ConfigModel):
     bot_email: str = setting(description="Zulip bot email address", pattern=r"^[^:@\s]+@[^:@\s]+$")
     api_key: Secret = secret(description="Zulip bot API key")
 
-    def __post_init__(self):
-        if self.api_endpoint != self.api_endpoint.strip():
-            raise ConfigError("settings.api_endpoint", "unexpected whitespace")
-        if self.bot_email != self.bot_email.strip():
-            raise ConfigError("settings.bot_email", "unexpected whitespace")
-
 
 class Scope(ConfigModel):
     stream_id: int | None = setting(

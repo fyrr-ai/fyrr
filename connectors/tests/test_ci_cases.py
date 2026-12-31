@@ -333,3 +333,32 @@ def test_pool_fails_a_stuck_worker_even_after_libtest_passes(tmp_path, monkeypat
     progress = capsys.readouterr().err
     assert "ci-worker sample waiting" in progress and "group/example" in progress
     assert "timed out" in progress and "worker exit, 0/1 pending" in progress
+
+
+def test_hash_sharding_partitions_cases_once_and_keeps_child_parents_together():
+    prefix = "full:fyrr:test:integration/dense_path::mod::"
+    cases = {f"{prefix}case_{i}": False for i in range(12)}
+    child = f"{prefix}child"
+    cases[child] = False
+    manifest = {
+        "row": {
+            "title": "local: mod",
+            "kind": "rust",
+            "shards": 3,
+            "owns": {prefix: {"tier": "full", "seconds": 1}},
+            "children": {
+                child: {
+                    "tier": "full",
+                    "parents": [f"{prefix}case_0", f"{prefix}case_1"],
+                }
+            },
+        }
+    }
+    ci_cases.validate(manifest, cases)
+    sharded = ci_cases.expand_sharded(manifest, cases)[0]
+    assert list(sharded) == ["row-1", "row-2", "row-3"]
+    seen = [c for spec in sharded.values() for c in [*spec["cases"], *spec.get("children", {})]]
+    assert sorted(seen) == sorted(cases)
+    holders = [r for r, spec in sharded.items() if child in spec.get("children", {})]
+    assert len(holders) == 1
+    assert {f"{prefix}case_0", f"{prefix}case_1"} <= sharded[holders[0]]["cases"].keys()

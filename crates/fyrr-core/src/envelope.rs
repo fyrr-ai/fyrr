@@ -422,6 +422,22 @@ pub struct ReconcilePayload {
     pub root_ids: Vec<String>,
 }
 
+impl PreparedEnvelope {
+    /// Deterministic envelope ID derived from its header fields.
+    #[must_use]
+    pub fn derived_id(&self) -> String {
+        leased_envelope_id(
+            &self.namespace,
+            &self.source_id,
+            self.kind,
+            self.sequence,
+            self.rejection_generation,
+            self.cursor.start.as_deref(),
+            self.lease_generation,
+        )
+    }
+}
+
 impl Contract for PreparedEnvelope {
     const NAME: &'static str = "prepared-envelope";
     const VERSION: SchemaVersion = ENVELOPE_CONTRACT_VERSION;
@@ -433,16 +449,7 @@ impl Contract for PreparedEnvelope {
     fn validate(&self) -> Result<(), String> {
         check_id("namespace", &self.namespace)?;
         check_id("source_id", &self.source_id)?;
-        let expected = leased_envelope_id(
-            &self.namespace,
-            &self.source_id,
-            self.kind,
-            self.sequence,
-            self.rejection_generation,
-            self.cursor.start.as_deref(),
-            self.lease_generation,
-        );
-        if self.envelope_id != expected {
+        if self.envelope_id != self.derived_id() {
             return Err("envelope_id does not match its derivation".into());
         }
         if let Some(previous) = &self.previous

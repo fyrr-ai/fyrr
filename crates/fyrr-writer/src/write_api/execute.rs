@@ -563,10 +563,7 @@ fn touches(anything: bool, changes: &[ContentChange]) -> super::order::Touches {
 
 /// The ID of a write, which no other has.
 pub(super) fn new_id() -> Result<String> {
-    let mut id = [0; 16];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut id)
-        .map_err(|_| WriterError::RuntimeUnavailable)?;
-    Ok(format!("env-{}", hex::encode(id)))
+    Ok(format!("env-{}", crate::random_hex_16()?))
 }
 
 /// Removes the data files of a write that failed, unless it is not known to be
@@ -689,7 +686,7 @@ mod tests {
     /// own: it asked for no setting, so it is `busy` once and then goes through.
     #[tokio::test]
     async fn an_attribute_that_another_service_added_is_no_refusal() {
-        let (mut config, root) = crate::lease::tests::local_config("schema-race");
+        let (mut config, _root) = crate::lease::tests::local_config("schema-race");
         config.namespace.settings.write_api =
             Some(serde_json::from_value(serde_json::json!({"open": true})).unwrap());
         config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
@@ -733,7 +730,6 @@ mod tests {
             );
         }
         assert_eq!(answers, [Err((503, "busy")), Ok(())]);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// The rows of a large body are checked off the runtime: a task beside the

@@ -6,14 +6,6 @@
 # The first service answers the seed write to `diff-other` during its pull on
 # the branch and after it on main (accepted by the owner, 2026-12-05), so the
 # pull's own requests fall outside that step's window on the branch.
-[[expect]]
-match = '^a write to another namespace during the pull \| requests? '
-why = "accepted: a write to another namespace is answered during the pull; the pull's requests come after its answer"
-
-[[expect]]
-match = '^stop writer \| messages\[\d+\]: .*"writer_service event=(maintained|published|started)"$'
-why = "how many turns of maintenance ran by the stop depends on time (see the stop step)"
-
 [fixture]
 sources = false
 config = { worker = "[writer.serve]\nmaintenance = true\n", commit = "[writer.serve]\nmaintenance = false\n" }
@@ -59,7 +51,6 @@ sleep = 3
 http = { method = "POST", path = "/v1/namespaces/diff-other/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "other", text = "other", vector = { "$vector" = 1 } }] } }
 snapshot = false
 
-
 [[step]]
 name = "stop seed service after first pull"
 sleep = 14
@@ -80,7 +71,6 @@ sleep = 1
 http = { async = "held", method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "held", text = "held", vector = { "$vector" = 0 } }] } }
 snapshot = false
 
-
 [[step]]
 name = "configured write answer"
 collect = "held"
@@ -98,11 +88,3 @@ snapshot = false
 name = "stop writer"
 stop = "writer"
 snapshot_parts = ["identity"]
-
-[[expect]]
-match = '^start the writer > inspect configured namespace while foreign maintenance holds the lease \| (state\.head\.content\.sequence: 1 -> 2|state\.history: \[("#1 v14 rows=1 files=23 deletions=0 ")\] -> \[\2, "#2 v14 rows=1 files=23 deletions=0 "\])$'
-why = "A second maintenance slot lets the configured namespace complete maintenance while its sibling holds the lease. The data version, files, deletions and rows are unchanged."
-
-[[expect]]
-match = '^configured write answer \| state\.head\.lease: "released" -> "held"$'
-why = "The write answers before the scheduled pull releases the shared lease."

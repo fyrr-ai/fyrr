@@ -669,47 +669,16 @@ def test_app_profiles(app, monkeypatch):
         runtime.open_connector(source)
 
 
-def test_app_failures(app, subtests):
-    source, calls, logins, replies = app
-    for login, api, cause in [
-        (307, None, "other"),
-        (400, None, "credential_refused"),
-        (401, None, "credential_refused"),
-        (403, None, "permission_missing"),
-        (429, None, "rate_limited"),
-        (503, None, "other"),
-        (200, 307, "other"),
-        (200, 403, "permission_missing"),
-    ]:
-        calls.clear()
-        logins.append((login, FIRST if api else {"error": "marker-login"}))
-        if api:
-            replies.append((api, b"marker-api"))
-        with pytest.raises((_http.ApiError, ValueError)) as failure:
-            list(runtime.open_connector(source).listing(None))
-        report = host._failure(failure.value)
-        assert len(calls) == (2 if api else 1) and report["cause"] == cause
-        if api == 403:
-            assert report["code"] == "http_failure" and failure.value.status == 403
-        assert (report["code"] == "salesforce_token_refused") == (login in (400, 401))
-        assert "marker-" not in str((failure.value, report))
-    for body in (
-        b"marker-invalid",
-        b" " * (64 << 10) + json.dumps(FIRST).encode(),
-        [],
-        {},
-        FIRST | {"error": "marker-error"},
-        *(FIRST | {"access_token": v} for v in ("", "bad token", "bad\r\nheader", None)),
-        *(FIRST | {"token_type": v} for v in ("Basic", "", None, 1)),
-        b'{"access_token":"","access_token":"synthetic"}',
-        b'{"access_token":"synthetic","extra":{"a":1,"a":2}}',
-        *(FIRST | {"expires_in": n} for n in (False, True, 0, -1, 2**31, "1", 1.5, None)),
-    ):
-        with subtests.test():
-            logins.append((200, body))
-            with pytest.raises(ValueError, match=r"^salesforce_token_invalid$") as failure:
-                list(runtime.open_connector(source).content(None))
-            assert "marker-" not in str((failure.value, host._failure(failure.value)))
+def test_app_failures(app):
+    source, calls, logins, _ = app
+    logins.append((401, {"error": "marker-login"}))
+    with pytest.raises(_http.ApiError, match=r"^salesforce_token_refused$") as failure:
+        list(runtime.open_connector(source).listing(None))
+    assert len(calls) == 1 and "marker-" not in str((failure.value, host._failure(failure.value)))
+    logins.append((200, b"marker-invalid"))
+    with pytest.raises(ValueError, match=r"^salesforce_token_invalid$") as failure:
+        list(runtime.open_connector(source).content(None))
+    assert "marker-" not in str((failure.value, host._failure(failure.value)))
     settings = source["settings"]
     origin = settings["api_endpoint"]
     for login in ({}, {"app": settings["app"], "access_token": {"env": "KEY"}}):

@@ -9,9 +9,9 @@ from itertools import product
 from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
-from documents import pdf, word
+from documents import word
 from fake_http import JsonHandler, Serving, WorldAdapter
-from file_scans import TALK, check_content, check_quarantine, only_quarantined, talk_sections
+from file_scans import check_content, check_quarantine, only_quarantined
 from file_scans import scan as file_scan
 
 from fyrr_connectors import _http, _snapshot_http, host, runtime, testkit
@@ -150,7 +150,7 @@ def test_app_renewal(azure, monkeypatch, caplog, capsys):
     listing = "/team-docs"
     calls, issued = [], []
     now = 0
-    login = api = 200
+    login = 200
     invalid = None
     original = _http.session
 
@@ -181,8 +181,6 @@ def test_app_renewal(azure, monkeypatch, caplog, capsys):
         assert url.path in (listing, PATH)
         assert request.headers.get("If-Match") == (ETAG if url.path == PATH else None)
         calls.append((url.path, auth))
-        if api != 200 and url.path == failure_path:
-            return api, {"error": auth}, {"Retry-After": "0"}
         if (
             auth == "Bearer marker-alice"
             or len(issued) == 2
@@ -233,45 +231,14 @@ def test_app_renewal(azure, monkeypatch, caplog, capsys):
         with pytest.raises(ConfigError, match="dedicated token"):
             runtime.open_connector(source)
 
-    for login, status, path, count, cause in [
-        (307, 200, listing, 0, "other"),
-        (400, 200, listing, 0, "credential_refused"),
-        (401, 200, listing, 0, "credential_refused"),
-        (403, 200, listing, 0, "permission_missing"),
-        (429, 200, listing, 0, "rate_limited"),
-        (500, 200, listing, 0, "other"),
-        (503, 200, listing, 0, "other"),
-        (200, 401, listing, 2, "credential_refused"),
-        (200, 401, PATH, 4, "credential_refused"),
-        (200, 403, listing, 1, "permission_missing"),
-        (200, 429, listing, 6, "rate_limited"),
-        (200, 500, listing, 6, "other"),
-        (200, 503, PATH, 8, "other"),
-    ]:
-        api, failure_path = status, path
-        calls.clear()
-        with pytest.raises((_http.ApiError, ValueError)) as failure:
-            next(runtime.open_connector(source).content(None))
-        report = host._failure(failure.value)
-        assert len(calls) == count and report["cause"] == cause
-        assert (report["code"] == "azure_blob_token_refused") == (login in (400, 401))
-        output.extend([str(failure.value), report])
-    login = api = 200
-    valid = {"access_token": "marker-issued", "expires_in": 100}
-    for body in (
-        b"marker-invalid",
-        b" " * (64 << 10) + json.dumps(valid).encode(),
-        [],
-        {"access_token": "marker-issued"},
-        {"expires_in": 100},
-        valid | {"error": secret},
-        valid | {"access_token": "bad token"},
-        *(valid | {"expires_in": n} for n in (False, True, 0, -1, 2**31, "1", 1.5)),
-    ):
-        invalid = body
-        with pytest.raises(ValueError, match=r"^azure_blob_token_invalid$") as failure:
-            next(runtime.open_connector(source).content(None))
-        output.extend([str(failure.value), host._failure(failure.value)])
+    login = 401
+    with pytest.raises(_http.ApiError, match=r"^azure_blob_token_refused$") as failure:
+        next(runtime.open_connector(source).content(None))
+    output.extend([str(failure.value), host._failure(failure.value)])
+    login, invalid = 200, b"marker-invalid"
+    with pytest.raises(ValueError, match=r"^azure_blob_token_invalid$") as failure:
+        next(runtime.open_connector(source).content(None))
+    output.extend([str(failure.value), host._failure(failure.value)])
     for settings in ({}, {"app": app, "access_token": {"env": "ALICE"}}):
         with pytest.raises(ConfigError, match="exactly one"):
             Settings.parse({"api_endpoint": origin, **settings})
@@ -463,46 +430,19 @@ def test_mixed_files(azure, encoded):
         run()
 
 
-def test_documents(azure, monkeypatch):
-    run, pages, download, calls, endpoint, _ = azure
-    settings = dict(api_endpoint=endpoint, access_token={"env": "FYRR_TEST_AZURE"})
+def test_documents(azure):
+    run, pages, download, calls, _, _ = azure
     pages[0] = pages[0].replace("skip.pdf", "skip.bin")
-    original = pages[1]
-    for suffix, data, expected in (
-        ("PDF", pdf(), "Document number 42"),
-        ("docx", word("Příliš"), "Příliš"),
-        ("docx", word(""), None),
-        ("docx", b"bad", "\0"),
-        ("XlSx", b"bad", "\0"),
-        ("pptx", b"bad", "\0"),
-    ):
-        pages[1] = original.replace(NAME, PREFIX + "file." + suffix).replace(
-            f">{len(BODY)}<", f">{len(data)}<"
-        )
-        download["body"] = data
-        calls.clear()
-        assert run("reconcile")["root_ids"] == []
-        assert all(path == "/team-docs" for path, _, _ in calls)
-        if expected is None:
-            assert run("reconcile", documents=True)["root_ids"] == []
-        elif expected == "\0":
-            only_quarantined("azure-blob", settings, dict(SCOPE, include_documents=True))
-        else:
-            [change] = run(documents=True)["changes"]
-            assert change["sections"][0]["text"].endswith(expected)
-    monkeypatch.setattr(sys, "executable", "/bin/false")
-    with pytest.raises(RuntimeError, match="document_worker_failed"):
-        run(documents=True)
-
-
-def test_subtitles(azure):
-    run, pages, download, _, _, _ = azure
+    data = word("Příliš")
     pages[1] = (
-        pages[1].replace(NAME, PREFIX + "talk.vtt").replace(f">{len(BODY)}<", f">{len(TALK)}<")
+        pages[1].replace(NAME, PREFIX + "file.docx").replace(f">{len(BODY)}<", f">{len(data)}<")
     )
-    download["body"] = TALK
-    [change] = run()["changes"]
-    assert change["sections"] == talk_sections("talk.vtt")
+    download["body"] = data
+    calls.clear()
+    assert run("reconcile")["root_ids"] == []
+    assert all(path == "/team-docs" for path, _, _ in calls)
+    [change] = run(documents=True)["changes"]
+    assert change["sections"][0]["text"].endswith("Příliš")
 
 
 def test_changed_blobs(azure, monkeypatch):

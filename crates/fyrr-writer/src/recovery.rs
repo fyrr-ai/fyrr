@@ -395,7 +395,6 @@ mod tests {
                 !root.join("namespaces").join(name).join("pages").exists(),
                 "no sidecar written under pages/ (confirm={confirm})"
             );
-            std::fs::remove_dir_all(root).unwrap();
         }
     }
 }

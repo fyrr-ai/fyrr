@@ -26,10 +26,6 @@ listen = "127.0.0.1:{port2}"
 public_url = "http://127.0.0.1:{port2}/mcp"
 """
 
-[[expect]]
-match = '^stop the reader \| messages\[\d+\]: ("authorization_cache subjects=1 estimated_private_bytes=622 accounted_bytes=1806 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=614 accounted_bytes=1806 capacity_subjects=1024 capacity_bytes=134217728"|"authorization_cache subjects=1 estimated_private_bytes=726 accounted_bytes=2038 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=718 accounted_bytes=2038 capacity_subjects=1024 capacity_bytes=134217728")$'
-why = "A complete admission stores its row count as u64, saving 8 bytes per cached subject. The reservation is unchanged."
-
 [[step]]
 name = "publish the keys"
 run = ["writer", "keys"]
@@ -96,15 +92,3 @@ snapshot = false
 name = "stop the reader"
 stop = "reader"
 snapshot = false
-
-[[expect]]
-match = '^rank arrays \| answer\.metadata\.telemetry\.lexical_candidates_fetched: 412 -> 202$'
-why = "The refill skips the 210 elements of a and fetches only b."
-
-[[expect]]
-match = '^write arrays \| (request GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx: (1 -> 2|2 -> 1)|requests by kind GET dataset\.lance: (91 -> 92|92 -> 91|84 -> 85|85 -> 84|74 -> 75|75 -> 74))$'
-why = "The writer reads auxiliary.idx once or twice during setup. Self-comparisons give 74 or 75 GETs on 86169a4a50, 84 or 85 on fed57dac38 and 91 or 92 on 006e139cb. All reader requests are compared."
-
-[[expect]]
-match = '^(write arrays \| request GET ok dataset\.lance/data/\{hex\}\.lance: 22 -> 16|write arrays \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|write arrays \| requests by kind GET dataset\.lance: 91 -> 86|write arrays \| requests by kind PUT dataset\.lance: 75 -> 74)$'
-why = "API rows pass directly to the committer without a temporary Lance file (#1095)."

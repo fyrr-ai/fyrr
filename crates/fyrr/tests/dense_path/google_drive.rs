@@ -408,12 +408,7 @@ async fn google_drive_full_sync_indexes_the_name_of_a_file_published_without_it_
         assert_eq!(result["isError"], false, "{result}");
         let body = &result["structuredContent"];
         assert_eq!(body["metadata"]["degraded"], json!(["dense"]));
-        body["hits"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|hit| hit["root_id"].as_str().unwrap().to_owned())
-            .collect::<Vec<_>>()
+        crate::dense_path::hit_roots(body)
     };
 
     // The release before: its export format and order, and no name in the text.

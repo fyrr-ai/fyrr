@@ -7,14 +7,6 @@ storage = ["local"]
 [fixture]
 documents = 2
 
-[[expect]]
-match = '^a loses its reader, killed in the content \|'
-why = "a second worker reads the permissions and members that the killed one left unread"
-
-[[expect]]
-match = '^commit what was read \|'
-why = "the commit has the permissions, which take the reader from `a`"
-
 [[step]]
 name = "publish a"
 input = { epoch = 1, content = [[{ id = "a", revision = "r1", texts = ["fixture document 0"] }]], permissions = [[{ id = "a", revision = "p1", readers = ["grp:group"] }]] }

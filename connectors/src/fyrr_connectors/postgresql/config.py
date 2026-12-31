@@ -3,7 +3,7 @@
 import re
 from ipaddress import IPv6Address
 
-from .._profiles import Principal, profiles
+from .._profiles import Principal, check_profiles, profiles
 from ..config import ConfigError, ConfigModel, Secret, secret, setting
 
 
@@ -27,14 +27,10 @@ class Settings(ConfigModel):
                     raise ValueError
             except ValueError:
                 raise ConfigError("settings.host", "expected a single server name or IP") from None
-        if any(p.user_id != p.user_id.strip() for p in self.profiles):
-            raise ConfigError("settings.profiles.user_id", "unexpected whitespace")
-        if len({p.user_id for p in self.profiles}) != len(self.profiles):
-            raise ConfigError("settings.profiles", "duplicate user ID")
         roles = [self.username, *(p.username for p in self.profiles)]
-        passwords = [self.password, *(p.password for p in self.profiles)]
-        if len(set(roles)) != len(roles) or len(set(passwords)) != len(passwords):
+        if len(set(roles)) != len(roles):
             raise ConfigError("settings.profiles", "use separate roles and passwords")
+        check_profiles(self, message="use separate roles and passwords")
         for name in (self.database, *roles):
             if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]{0,62}", name):
                 raise ConfigError("settings", "expected simple database and login names")

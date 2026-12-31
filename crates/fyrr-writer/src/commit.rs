@@ -947,15 +947,7 @@ mod chain_tests {
         envelope.sequence = sequence;
         envelope.lease_generation = 1;
         envelope.previous = previous.map(|p| p.envelope_id.clone());
-        envelope.envelope_id = fyrr_core::envelope::leased_envelope_id(
-            &envelope.namespace,
-            "source",
-            envelope.kind,
-            sequence,
-            0,
-            None,
-            1,
-        );
+        envelope.envelope_id = envelope.derived_id();
         envelope
     }
 
@@ -1005,7 +997,7 @@ mod chain_tests {
     /// there then, so the read is busy, not lost; without it, it is lost.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_chain_a_concurrent_first_read_confirmed_is_busy_not_lost_on_local_storage() {
-        let (config, root) = crate::lease::tests::local_config("cursor-race");
+        let (config, _root) = crate::lease::tests::local_config("cursor-race");
         confirmed_chain(&config).await;
         let (store, ns) = namespace_store(&config).unwrap();
         // No publication yet, as on a first read.
@@ -1031,7 +1023,6 @@ mod chain_tests {
         assert_eq!(new().await.err(), Some(WriterError::SyncBusy));
         store.delete(&path).await.unwrap();
         assert_eq!(new().await.err(), Some(WriterError::PermissionCursorLost));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn end(id: &PreparedEnvelope) -> LastEnvelope {
@@ -1077,7 +1068,7 @@ mod chain_tests {
     /// late, or not yet, is still applied before the ones that follow it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_chain_is_read_by_id_whatever_a_listing_shows_on_local_storage() {
-        let (config, root) = crate::lease::tests::local_config("chain-by-id");
+        let (config, _root) = crate::lease::tests::local_config("chain-by-id");
         let links = confirmed_chain(&config).await;
         // The listing shows the newest envelope and not the two before it, which the
         // walk reads by ID.
@@ -1089,14 +1080,13 @@ mod chain_tests {
         );
         // Everything taken: nothing to do, and nothing read.
         assert_eq!(walk(&config, Some(&links[2]), &[]).await, Some(vec![]));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A chain that does not reach what the manifest applied blocks its source:
     /// nothing is skipped.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_chain_that_does_not_reach_the_applied_envelope_blocks_its_source_on_local_storage() {
-        let (config, root) = crate::lease::tests::local_config("chain-blocked");
+        let (config, _root) = crate::lease::tests::local_config("chain-blocked");
         let links = confirmed_chain(&config).await;
         let mut elsewhere = links[0].clone();
         elsewhere.envelope_id.push('0');
@@ -1111,14 +1101,13 @@ mod chain_tests {
             .await
             .unwrap();
         assert_eq!(walk(&config, None, &[&links[2]]).await, None);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A cursor that holds no envelope is whole only when the manifest applied
     /// none: otherwise the chain it held is lost, and the source is blocked.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cursor_without_a_confirmed_envelope_blocks_a_source_with_a_chain_on_local_storage() {
-        let (config, root) = crate::lease::tests::local_config("chain-lost");
+        let (config, _root) = crate::lease::tests::local_config("chain-lost");
         let links = confirmed_chain(&config).await;
         let (store, ns) = namespace_store(&config).unwrap();
         let source = "source".to_owned();
@@ -1141,7 +1130,6 @@ mod chain_tests {
             );
         }
         assert_eq!(found, [true, false], "nothing applied: nothing lost");
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Only a complete read of what waits sets what a namespace adds to the pending gauge. The
@@ -1149,8 +1137,8 @@ mod chain_tests {
     /// that waits. A complete read that finds none clears it, and another namespace's stays.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_authorization_drain_keeps_the_pending_count_of_waiting_content_on_local_storage() {
-        let (config, root) = crate::lease::tests::local_config("pending-drain");
-        let (other, other_root) = crate::lease::tests::local_config("pending-drain-other");
+        let (config, _root) = crate::lease::tests::local_config("pending-drain");
+        let (other, _other_root) = crate::lease::tests::local_config("pending-drain-other");
         let observed = |config: &Config| crate::telemetry::pending_of(&config.namespace.name);
         let mut links = Vec::new();
         for config in [&other, &config] {
@@ -1206,8 +1194,6 @@ mod chain_tests {
         assert_eq!(observed(&config), None);
         assert_eq!(observed(&other), Some(3));
         lease.release().await.unwrap();
-        std::fs::remove_dir_all(root).unwrap();
-        std::fs::remove_dir_all(other_root).unwrap();
     }
 
     /// `drain` refreshes `config` from the policy read under the lease, so a
@@ -1215,7 +1201,7 @@ mod chain_tests {
     /// `NamespaceSettingsFixed`.
     #[tokio::test]
     async fn drain_refreshes_config_from_policy_under_lease() {
-        let (config, root) = crate::lease::tests::created("drain-refresh").await;
+        let (config, _root) = crate::lease::tests::created("drain-refresh").await;
         let (store, ns) = namespace_store(&config).unwrap();
         let lease = LeaseGuard::acquire(&config).await.unwrap();
         let head = lease.head().await.unwrap();
@@ -1279,15 +1265,7 @@ mod chain_tests {
         perm.namespace = config.namespace.name.clone();
         perm.source_id = "purged-auth".into();
         perm.sequence = 1;
-        perm.envelope_id = fyrr_core::envelope::leased_envelope_id(
-            &perm.namespace,
-            &perm.source_id,
-            perm.kind,
-            perm.sequence,
-            perm.rejection_generation,
-            perm.cursor.start.as_deref(),
-            perm.lease_generation,
-        );
+        perm.envelope_id = perm.derived_id();
         let perm_path = ns
             .clone()
             .join("envelopes")
@@ -1310,6 +1288,5 @@ mod chain_tests {
         );
 
         lease.release().await.unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

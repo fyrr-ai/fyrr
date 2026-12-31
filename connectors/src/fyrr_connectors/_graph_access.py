@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 from ._delegated import DelegatedSnapshot
 from ._graph import App, AppToken
 from ._graph import Settings as GraphSettings
-from ._profiles import Principal, profiles
+from ._profiles import Principal, check_app_auth, check_profiles, profiles
 from .config import ConfigError, Secret, secret, setting
 from .connector import ScopeT, SourceContext
 
@@ -23,15 +23,7 @@ class TokenSettings(GraphSettings):
     profiles: list[Profile] = profiles()
 
     def __post_init__(self):
-        if self.api_endpoint != self.api_endpoint.strip():
-            raise ConfigError("settings.api_endpoint", "unexpected whitespace")
-        if any(p.user_id != p.user_id.strip() for p in self.profiles):
-            raise ConfigError("settings.profiles.user_id", "unexpected whitespace")
-        if len({p.user_id for p in self.profiles}) != len(self.profiles):
-            raise ConfigError("settings.profiles", "duplicate user ID")
-        tokens = {self.access_token, *(p.access_token for p in self.profiles)}
-        if len(tokens) != 1 + len(self.profiles):
-            raise ConfigError("settings.profiles", "use a dedicated token for each account")
+        check_profiles(self)
 
 
 class Settings(TokenSettings):
@@ -39,17 +31,15 @@ class Settings(TokenSettings):
         description="Microsoft Graph OAuth access token", required=False
     )
     app: App | None = setting(
-        description="Microsoft Entra app for fixed readers or Outlook team sources", default=None
+        description="Microsoft Entra app for fixed readers or owner-only team sources", default=None
     )
 
     def __post_init__(self):
-        super().__post_init__()
-        if (self.access_token is None) == (self.app is None):
-            raise ConfigError("settings", "set exactly one of access_token or app")
-        if self.app and self.profiles:
-            raise ConfigError("settings.profiles", "cannot be used with app")
-        if self.app and self.api_endpoint != "https://graph.microsoft.com":
-            raise ConfigError("settings.api_endpoint", "use the default Graph endpoint with app")
+        check_app_auth(
+            self,
+            endpoint_error="use the default Graph endpoint with app",
+            allow_profiles_with_app=False,
+        )
 
 
 class GraphSnapshot(DelegatedSnapshot[TokenSettings, ScopeT]):

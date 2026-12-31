@@ -5,10 +5,6 @@
 
 storage = ["local"]
 
-[[expect]]
-match = '^(restore|commit again|sync again|commit the sync|writer verify) \| '
-why = "main stays stuck and has no `--missing-head`; here the restore publishes the version without the document, the delete taken again is refused, and the document stays deleted"
-
 [fixture]
 documents = 8
 publish = true

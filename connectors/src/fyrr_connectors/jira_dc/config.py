@@ -8,7 +8,13 @@ from ..config import ConfigError, ConfigModel, setting
 PROJECT_KEY = re.compile(r"[A-Z][A-Z0-9_]*")
 
 
-class Scope(ConfigModel):
+class Scope(
+    ConfigModel,
+    schema={
+        "oneOf": [{"required": ["project_id"]}, {"required": ["project_keys"]}],
+        "dependentRequired": {"exclude": ["project_keys"]},
+    },
+):
     project_id: int | None = setting(
         description="Numeric Jira project ID", minimum=1, maximum=2**63 - 1, default=None
     )
@@ -18,14 +24,6 @@ class Scope(ConfigModel):
     exclude: tuple[str, ...] | None = setting(
         description="Project keys to omit from project_keys", min_items=1, default=None
     )
-
-    @classmethod
-    def json_schema(cls) -> dict:
-        return {
-            **super().json_schema(),
-            "oneOf": [{"required": ["project_id"]}, {"required": ["project_keys"]}],
-            "dependentRequired": {"exclude": ["project_keys"]},
-        }
 
     def __post_init__(self):
         if (self.project_id is None) == (self.project_keys is None):

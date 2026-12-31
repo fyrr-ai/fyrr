@@ -41,9 +41,7 @@ enum Namespace {
 async fn lost_patch(change: Namespace) {
     use super::boundary::{RequestGate, proxied, proxy_at_boundary};
     use std::sync::{Arc, atomic::AtomicBool};
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    let (config, root, address) = crate::dense_path::write_service::configured("open = true");
     // Maintenance would publish too. Deletion waits for the lease to drain.
     let text = std::fs::read_to_string(&config).unwrap();
     let serve = "[writer.serve]\nmaintenance=false\n# fyrr-test-lease-ttl = 3s\n";
@@ -109,7 +107,6 @@ async fn lost_patch(change: Namespace) {
     if change == Namespace::Kept {
         assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Each write keeps its own condition and filter counts, also when another
@@ -122,9 +119,7 @@ async fn identity_write_api_counts_what_its_own_publication_applied_on_storage()
     use std::sync::{Arc, atomic::AtomicBool};
     let _spill = crate::common::park("api-memory");
     for lost in [false, true] {
-        let (config, root) = setup_sized(Backend::Local, 0);
-        let address = free_address();
-        configure(&config, &address, "open = true");
+        let (config, root, address) = crate::dense_path::write_service::configured("open = true");
         // Maintenance would publish too.
         let text = std::fs::read_to_string(&config).unwrap();
         std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
@@ -213,7 +208,6 @@ async fn identity_write_api_counts_what_its_own_publication_applied_on_storage()
         );
         assert_eq!(stored(&config, "root_id = 'b'").await.num_rows(), 0);
         drop(writer);
-        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -233,9 +227,7 @@ async fn lost_receipts(mixed: bool) {
     use super::boundary::{RequestGate, proxied, proxy_at_boundary};
     use std::sync::{Arc, atomic::AtomicBool};
     let _spill = crate::common::park("api-memory");
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    let (config, root, address) = crate::dense_path::write_service::configured("open = true");
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
     let (gate, hook) = RequestGate::rejecting(|request, body, after| {
@@ -358,9 +350,7 @@ async fn lost_head(written: bool, meanwhile: Meanwhile) {
     let _spill = crate::common::park("api-memory");
     use super::boundary::{RequestGate, proxied, proxy_at_boundary};
     use std::sync::{Arc, atomic::AtomicBool};
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    let (config, root, address) = crate::dense_path::write_service::configured("open = true");
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
     let (gate, hook) = RequestGate::rejecting(move |request, body, after| {
@@ -425,12 +415,7 @@ async fn lost_head(written: bool, meanwhile: Meanwhile) {
             for _ in 0..2 {
                 run_when_free(&config, &["writer", "maintain"]).await;
             }
-            let loaded = fyrr_core::config::load(&config).unwrap();
-            let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
-            let head = fyrr_storage::optional_head(&loaded.config)
-                .await
-                .unwrap()
-                .unwrap();
+            let (store, ns, head) = crate::dense_path::load_head(&config).await;
             let chain = fyrr_storage::manifest_chain(
                 store,
                 ns,
@@ -502,7 +487,6 @@ async fn lost_head(written: bool, meanwhile: Meanwhile) {
     let log = std::fs::read_to_string(root.join("service.stderr")).unwrap();
     assert!(log.contains("code=head_cas_failed"), "{log}");
     assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A publication whose head is served although its answer was lost is found by the
@@ -553,9 +537,7 @@ async fn identity_write_api_a_head_whose_sequence_another_took_is_published_agai
 async fn identity_write_api_a_write_that_fails_anywhere_is_answered_once_on_storage() {
     use super::boundary::{BoundaryHook, proxied, proxy_at_boundary};
     use std::sync::{Arc, Mutex, atomic::AtomicBool};
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    let (config, root, address) = crate::dense_path::write_service::configured("open = true");
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
     // The writes to pass, and whether the next one fails before it or after it.
@@ -619,7 +601,6 @@ async fn identity_write_api_a_write_that_fails_anywhere_is_answered_once_on_stor
     assert!(published > 4, "{published} of them published");
     drop(writer);
     assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A writer killed while it publishes a request, at the boundaries of
@@ -644,9 +625,7 @@ async fn identity_write_api_killed_while_it_publishes_converges_when_repeated_on
         ("keyed-after", "/head.json", true, true),
     ];
     for (name, boundary, after, published) in cases {
-        let (config, root) = setup_sized(Backend::Local, 0);
-        let address = free_address();
-        configure(&config, &address, "open = true");
+        let (config, root, address) = crate::dense_path::write_service::configured("open = true");
         // Maintenance would publish too.
         let text = std::fs::read_to_string(&config).unwrap();
         let mut service = text.replace("[writer]", "[writer]\ndelete_version_retention='7d'")
@@ -665,10 +644,7 @@ async fn identity_write_api_killed_while_it_publishes_converges_when_repeated_on
         let writer = Writer::start(&config, &root, address).await;
         let first = json!({"settings": {"attributes": attributes}, "upserts": [
             {"id": "kept", "text": "blue shirt"}, {"id": "gone", "text": "red hat", "version": 1}]});
-        assert_eq!(
-            writer.post(WRITE_KEY, namespace, &first).await,
-            (200, json!({"upserted": 2, "deleted": 0}))
-        );
+        writer.upsert(namespace, &first, 2).await;
         drop(writer);
         // The served documents: all, those before the request, those after it.
         let served = async || {
@@ -890,6 +866,5 @@ async fn identity_write_api_killed_while_it_publishes_converges_when_repeated_on
             true,
             "{name}"
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

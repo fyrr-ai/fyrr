@@ -291,10 +291,10 @@ need no migration.
 | Namespace | Content manifest | Policy | `settings.embedding` |
 | --- | --- | --- | --- |
 | With vectors, including vectors supplied by clients | 6.0 or 6.1 | 5.0 | Embedding profile |
-| Keyword search only (needs v0.3.0) | [7.0](../schemas/content-manifest-vectorless.schema.json) | [6.0](../schemas/policy-artifact-vectorless.schema.json) | Explicit `null` |
+| Keyword search only (needs v0.3.0) | [7.0](../schemas/content-manifest.schema.json) | [6.0](../schemas/policy-artifact.schema.json) | Explicit `null` |
 
 **Before [hiding a document](cli.md#hide-one-document) (needs v0.3.0), upgrade
-all readers and then all writers.** Both formats use [policy 7.0](../schemas/policy-artifact-hidden.schema.json)
+all readers and then all writers.** Both formats use [policy 7.0](../schemas/policy-artifact.schema.json)
 while any document is hidden. At their next version check, within 60 seconds,
 readers of 0.2.1 refuse policy 7.0 with `authorization_unavailable`. They already
 refuse keyword-only manifests.

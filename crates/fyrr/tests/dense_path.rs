@@ -156,6 +156,44 @@ fn success(config: &Path, args: &[&str]) -> Value {
     serde_json::from_slice(&output.stdout).expect("JSON output")
 }
 
+fn hit_roots(value: &Value) -> Vec<String> {
+    value["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["root_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+async fn load_head(
+    config: &Path,
+) -> (
+    std::sync::Arc<dyn object_store::ObjectStore>,
+    object_store::path::Path,
+    ServingHead,
+) {
+    let loaded = fyrr_core::config::load(config).unwrap();
+    let (store, ns) = fyrr_storage::namespace_store(&loaded.config).unwrap();
+    let head = fyrr_storage::optional_head(&loaded.config)
+        .await
+        .unwrap()
+        .unwrap();
+    (store, ns, head)
+}
+
+fn write_variant(src: &Path, dst: PathBuf, replacements: &[(&str, &str)]) -> PathBuf {
+    let mut text = std::fs::read_to_string(src).unwrap();
+    for (from, to) in replacements {
+        text = text.replace_exactly(from, to, 1);
+    }
+    std::fs::write(&dst, text).unwrap();
+    dst
+}
+
+fn patch_file(path: &Path, replacements: &[(&str, &str)]) {
+    write_variant(path, path.to_path_buf(), replacements);
+}
+
 fn initialize_stdio(input: &mut impl Write, output: &mut impl BufRead) {
     writeln!(input, "{}", json!({"jsonrpc":"2.0","id":"initialize","method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"fyrr-tests","version":"1"}}})).unwrap();
     input.flush().unwrap();

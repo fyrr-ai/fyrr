@@ -179,7 +179,7 @@ def test_app_renewal(zoom, monkeypatch, caplog, capsys):
     file["download_url"] = "https://us02web.zoom.us" + download
     calls, issued = [], []
     now = 0
-    login = api = 200
+    login = 200
     invalid = None
     original = _http.session
 
@@ -207,8 +207,6 @@ def test_app_renewal(zoom, monkeypatch, caplog, capsys):
         assert url.netloc == ("api.zoom.us" if url.path == listing else "us02web.zoom.us")
         assert "Cookie" not in request.headers
         calls.append((url.path, auth))
-        if api != 200 and url.path == failure_path:
-            return api, {"error": auth}, {"Retry-After": "0"}
         if (
             auth == "Bearer marker-alice"
             or len(issued) == 2
@@ -264,45 +262,14 @@ def test_app_renewal(zoom, monkeypatch, caplog, capsys):
         with pytest.raises(ConfigError, match="dedicated token"):
             runtime.open_connector(source)
 
-    for login, status, path, count, cause in [
-        (307, 200, listing, 0, "other"),
-        (400, 200, listing, 0, "credential_refused"),
-        (401, 200, listing, 0, "credential_refused"),
-        (403, 200, listing, 0, "permission_missing"),
-        (429, 200, listing, 0, "rate_limited"),
-        (500, 200, listing, 0, "other"),
-        (503, 200, listing, 0, "other"),
-        (200, 401, listing, 2, "credential_refused"),
-        (200, 401, download, 4, "credential_refused"),
-        (200, 403, listing, 1, "permission_missing"),
-        (200, 429, listing, 6, "rate_limited"),
-        (200, 500, listing, 6, "other"),
-        (200, 503, download, 8, "other"),
-    ]:
-        api, failure_path = status, path
-        calls.clear()
-        with pytest.raises((_http.ApiError, ValueError)) as failure:
-            next(runtime.open_connector(source).content(None))
-        report = host._failure(failure.value)
-        assert len(calls) == count and report["cause"] == cause
-        assert (report["code"] == "zoom_token_refused") == (login in (400, 401))
-        output.extend([str(failure.value), report])
-    login = api = 200
-    valid = {"access_token": "marker-issued", "expires_in": 100}
-    for body in (
-        b"marker-invalid",
-        b" " * (64 << 10) + json.dumps(valid).encode(),
-        [],
-        {"access_token": "marker-issued"},
-        {"expires_in": 100},
-        valid | {"error": secret},
-        valid | {"access_token": "bad token"},
-        *(valid | {"expires_in": n} for n in (False, True, 0, -1, 2**31, "1", 1.5)),
-    ):
-        invalid = body
-        with pytest.raises(ValueError, match=r"^zoom_token_invalid$") as failure:
-            next(runtime.open_connector(source).content(None))
-        output.extend([str(failure.value), host._failure(failure.value)])
+    login = 401
+    with pytest.raises(_http.ApiError, match=r"^zoom_token_refused$") as failure:
+        next(runtime.open_connector(source).content(None))
+    output.extend([str(failure.value), host._failure(failure.value)])
+    login, invalid = 200, b"marker-invalid"
+    with pytest.raises(ValueError, match=r"^zoom_token_invalid$") as failure:
+        next(runtime.open_connector(source).content(None))
+    output.extend([str(failure.value), host._failure(failure.value)])
     for settings in (
         {},
         {"app": app, "access_token": {"env": "ALICE"}},

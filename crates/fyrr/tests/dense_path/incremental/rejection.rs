@@ -372,15 +372,7 @@ async fn rejected_authorization(kind: SyncKind) {
         .unwrap()
         + 1;
     late.created_at = fyrr_core::clock::now();
-    late.envelope_id = fyrr_core::envelope::leased_envelope_id(
-        &late.namespace,
-        &late.source_id,
-        late.kind,
-        late.sequence,
-        late.rejection_generation,
-        late.cursor.start.as_deref(),
-        late.lease_generation,
-    );
+    late.envelope_id = late.derived_id();
     store
         .put(
             &ns.clone()

@@ -946,6 +946,25 @@ async fn delete_checked_chunks(
     Ok((deleted, true))
 }
 
+/// Staged data files of a purged content envelope that no retained manifest names.
+fn purged_content_files(
+    root: &Path,
+    named: &BTreeSet<&String>,
+    payload: &fyrr_core::envelope::ContentPayload,
+) -> Vec<Path> {
+    // A refused envelope stays in the log with any name: a name the committer
+    // does not take never stops the purge and is left in place.
+    payload
+        .fragments
+        .iter()
+        .flat_map(|fragment| &fragment.files)
+        .filter(|file| {
+            crate::apply::staged_name(&file.path).is_some() && !named.contains(&file.path)
+        })
+        .map(|file| fyrr_storage::object_path(root, &format!("dataset.lance/{}", file.path)))
+        .collect()
+}
+
 /// Maintenance variant of [`discard_purged`]: bounds discovery reads and
 /// destructive deletes by `deadline` and checks `lease.held_in_storage()` before
 /// every non-empty delete chunk. Returns `(policy, made_progress, complete)`.
@@ -980,24 +999,8 @@ async fn discard_purged_within(
         let mut with_files = Vec::new();
         for (path, envelope) in purged {
             match envelope.payload {
-                EnvelopePayload::Content(payload) => {
-                    // A refused envelope stays in the log with any name: a name the
-                    // committer does not take never stops the purge and is left in place.
-                    let files: Vec<_> = payload
-                        .fragments
-                        .iter()
-                        .flat_map(|fragment| &fragment.files)
-                        .filter(|file| {
-                            crate::apply::staged_name(&file.path).is_some()
-                                && !named.contains(&file.path)
-                        })
-                        .map(|file| {
-                            fyrr_storage::object_path(
-                                &root,
-                                &format!("dataset.lance/{}", file.path),
-                            )
-                        })
-                        .collect();
+                EnvelopePayload::Content(ref payload) => {
+                    let files = purged_content_files(&root, &named, payload);
                     if files.is_empty() {
                         batch_envelopes.push(path);
                     } else {
@@ -1067,19 +1070,7 @@ pub(crate) async fn discard(
     let mut retired = Vec::new();
     for (path, envelope) in purged {
         if let EnvelopePayload::Content(payload) = &envelope.payload {
-            // A refused envelope stays in the log with any name: a name the
-            // committer does not take never stops the purge and is left in place.
-            let files = payload
-                .fragments
-                .iter()
-                .flat_map(|fragment| &fragment.files)
-                .filter(|file| {
-                    crate::apply::staged_name(&file.path).is_some() && !named.contains(&file.path)
-                })
-                .map(|file| {
-                    fyrr_storage::object_path(&root, &format!("dataset.lance/{}", file.path))
-                })
-                .collect();
+            let files = purged_content_files(&root, &named, payload);
             crate::io::delete_held(lease, store.as_ref(), files).await?;
             // The envelope is the retry index for these retired fragments.
             // Persist their disappearance before removing that index entry.
@@ -1275,9 +1266,7 @@ async fn cleanup_held_with_limit(
 mod tests {
     use super::*;
     use fyrr_core::{
-        Contract, SchemaVersion,
-        envelope::{QuarantineEntry, leased_envelope_id},
-        publication::ContentPointer,
+        Contract, SchemaVersion, envelope::QuarantineEntry, publication::ContentPointer,
         write_contract,
     };
     use serde::{Deserialize, Deserializer, Serialize};
@@ -1392,15 +1381,7 @@ mod tests {
             envelope.cursor.start = Some(marker.clone());
             envelope.lease_generation = cursor.lease.as_ref().unwrap().epoch;
             envelope.previous = cursor.last.as_ref().map(|last| last.id.clone());
-            envelope.envelope_id = leased_envelope_id(
-                &envelope.namespace,
-                &envelope.source_id,
-                envelope.kind,
-                envelope.sequence,
-                envelope.rejection_generation,
-                envelope.cursor.start.as_deref(),
-                envelope.lease_generation,
-            );
+            envelope.envelope_id = envelope.derived_id();
             cursor.sequence = envelope.sequence;
             cursor.last = Some(fyrr_core::connector::LastEnvelope {
                 sequence: envelope.sequence,
@@ -1537,7 +1518,7 @@ mod tests {
     /// older than `MAX_ENVELOPE_AGE`.
     #[tokio::test]
     async fn cleanup_held_keeps_future_skewed_envelopes() {
-        let (config, root) = crate::lease::tests::created("clock-skew-envelopes").await;
+        let (config, _root) = crate::lease::tests::created("clock-skew-envelopes").await;
         let lease = crate::lease::LeaseGuard::acquire(&config).await.unwrap();
         let (store, ns) = namespace_store(&config).unwrap();
         let base: PreparedEnvelope = serde_json::from_str(include_str!(
@@ -1549,15 +1530,7 @@ mod tests {
             env.namespace = config.namespace.name.clone();
             env.sequence = seq;
             env.created_at = created_at;
-            env.envelope_id = leased_envelope_id(
-                &env.namespace,
-                &env.source_id,
-                env.kind,
-                env.sequence,
-                env.rejection_generation,
-                env.cursor.start.as_deref(),
-                env.lease_generation,
-            );
+            env.envelope_id = env.derived_id();
             env
         };
         let now = fyrr_core::clock::now();
@@ -1670,15 +1643,7 @@ mod tests {
             env.namespace = config.namespace.name.clone();
             env.source_id = "purged-src".into();
             env.sequence = seq;
-            env.envelope_id = leased_envelope_id(
-                &env.namespace,
-                &env.source_id,
-                env.kind,
-                env.sequence,
-                env.rejection_generation,
-                env.cursor.start.as_deref(),
-                env.lease_generation,
-            );
+            env.envelope_id = env.derived_id();
             if let EnvelopePayload::Content(ref mut payload) = env.payload
                 && let Some(fragment) = payload.fragments.first_mut()
                 && let Some(file) = fragment.files.first_mut()
@@ -1830,7 +1795,6 @@ mod tests {
         );
         let _ = lease.release().await;
         let _ = paced_lease.release().await;
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -1848,15 +1812,7 @@ mod tests {
             let mut env = base.clone();
             env.namespace = "ns".into();
             env.sequence = seq;
-            env.envelope_id = leased_envelope_id(
-                &env.namespace,
-                &env.source_id,
-                env.kind,
-                env.sequence,
-                env.rejection_generation,
-                env.cursor.start.as_deref(),
-                env.lease_generation,
-            );
+            env.envelope_id = env.derived_id();
             let path = Path::from(format!("envelopes/{seq:02}-{}.json", env.envelope_id));
             let bytes = write_contract(&env);
             let size = bytes.len() as u64;

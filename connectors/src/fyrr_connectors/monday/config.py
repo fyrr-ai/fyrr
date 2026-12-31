@@ -2,15 +2,12 @@
 
 import re
 
-from .._profiles import Principal, profiles
+from .._profiles import ApiToken as Profile
+from .._profiles import ProfiledSettings, profiles
 from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 
-class Profile(Principal):
-    api_token: Secret = secret(description="Personal monday.com API token environment reference")
-
-
-class Settings(ConfigModel):
+class Settings(ProfiledSettings):
     profiles: list[Profile] = profiles()
     api_token: Secret = secret(description="monday.com API v2 token with board read access")
     api_endpoint: str = setting(
@@ -18,13 +15,6 @@ class Settings(ConfigModel):
         default="https://api.monday.com",
         pattern=ORIGIN,
     )
-
-    def __post_init__(self):
-        if len({p.user_id for p in self.profiles}) != len(self.profiles):
-            raise ConfigError("settings.profiles", "duplicate user ID")
-        tokens = {self.api_token, *(p.api_token for p in self.profiles)}
-        if len(tokens) != 1 + len(self.profiles):
-            raise ConfigError("settings.profiles", "use a dedicated token for each account")
 
 
 class Scope(ConfigModel):

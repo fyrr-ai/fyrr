@@ -785,7 +785,7 @@ mod write_and_with_tests {
             ("s3-412", true, false, true),
             ("local-503", false, true, true),
         ] {
-            let (config, root) = tests::local_config(&format!("write-kind-{label}"));
+            let (config, _root) = tests::local_config(&format!("write-kind-{label}"));
             let head = tests::put_head(&config).await;
             let mut lease = LeaseGuard::acquire(&config).await.unwrap();
             let store = fyrr_storage::hooked::Hooked::new(lease.store.clone()).on_put(
@@ -811,7 +811,6 @@ mod write_and_with_tests {
                 Some(WriterError::HeadCasFailed)
             );
             assert_eq!(lease.write_uncertain().await, expected_uncertain, "{label}");
-            std::fs::remove_dir_all(root).unwrap();
         }
     }
 
@@ -821,7 +820,7 @@ mod write_and_with_tests {
     #[tokio::test]
     async fn held_with_preserves_committed_result_when_release_fails() {
         for publish_in_body in [true, false] {
-            let (config, root) = tests::local_config(&format!("with-release-{publish_in_body}"));
+            let (config, _root) = tests::local_config(&format!("with-release-{publish_in_body}"));
             tests::put_head(&config).await;
             let mut held = Held::acquire_unscanned(&config).await.unwrap();
             let fail_release = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -863,7 +862,6 @@ mod write_and_with_tests {
             } else {
                 assert_eq!(result, Err(WriterError::HeadCasFailed));
             }
-            std::fs::remove_dir_all(root).unwrap();
         }
     }
 }

@@ -126,7 +126,7 @@ async fn identity_write_api_largest_body_stays_under_the_worker_memory_limit_on_
 async fn identity_write_api_refused_writes_block_no_later_write_on_storage() {
     use super::hosts::publication;
     use fyrr_core::limits::write::MAX_FILTER_WRITE_DOCUMENTS as MAX;
-    let (config, root, writer) = started("open = true").await;
+    let (config, _root, writer) = started("open = true").await;
     let namespace = "dense-fixture";
     let row = |n: usize, team: &str| {
         json!({"id": format!("d{n}"), "text": format!("text {n}"), "team": team,
@@ -172,7 +172,6 @@ async fn identity_write_api_refused_writes_block_no_later_write_on_storage() {
     let status = success(&config, &["writer", "status"]);
     assert_eq!(status["blocked_sources"], json!([]), "{status}");
     assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Writers that come at once share publications, in the order they came, and no
@@ -184,7 +183,7 @@ async fn identity_write_api_publishes_concurrent_writers_together_on_storage() {
     use super::hosts::publication;
     const WRITERS: usize = 8;
     const REQUESTS: usize = 4;
-    let (config, root, writer) = started("open = true").await;
+    let (config, _root, writer) = started("open = true").await;
     let one = (200, json!({"upserted": 2, "deleted": 0}));
     // Every request also writes `shared`.
     let request = |id: &str| {
@@ -261,7 +260,6 @@ async fn identity_write_api_publishes_concurrent_writers_together_on_storage() {
         assert!(objects(&config, prefix).is_empty(), "{prefix}");
     }
     assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Writes to distinct ids that one publication takes, including conditions
@@ -275,7 +273,7 @@ async fn identity_write_api_commits_disjoint_writes_of_a_publication_together_on
     use super::incremental_source::row_readers;
     const WRITERS: usize = 8;
     // A maintenance step between the writes would be a publication of its own.
-    let (config, root, writer) = started("[writer.serve]\nmaintenance = false").await;
+    let (config, _root, writer) = started("[writer.serve]\nmaintenance = false").await;
     let one = (200, json!({"upserted": 1, "deleted": 0}));
     let request = |id: &str| {
         json!({"upserts": [{
@@ -345,7 +343,6 @@ async fn identity_write_api_commits_disjoint_writes_of_a_publication_together_on
         assert!(objects(&config, prefix).is_empty(), "{prefix}");
     }
     assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A write that brings its vectors is prepared and published while a larger
@@ -388,7 +385,6 @@ async fn identity_write_api_stages_a_small_write_while_a_large_one_waits_on_its_
     });
     assert_eq!(small, one);
     assert_eq!(large, one);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Two requests that add attributes meanwhile both succeed: the second is
@@ -486,7 +482,6 @@ async fn identity_write_api_concurrent_requests_inferring_attributes_both_succee
             .num_rows(),
         1
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A request that arrives while an earlier one on the same documents waits for
@@ -741,7 +736,6 @@ async fn identity_write_api_a_later_request_on_the_same_documents_is_published_a
     assert_eq!(stored(&config, "tag = 'fresh'").await.num_rows(), 1);
     drop(reader);
     drop(writer);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Wait for the writer to start reading before sending the next request.
@@ -776,7 +770,7 @@ async fn finish(mut stream: TcpStream, rest: &str) -> String {
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_checks_the_schema_without_an_unfinished_upload_on_storage() {
-    let (_config, root, writer) = started("open = true").await;
+    let (_config, _root, writer) = started("open = true").await;
     let first = json!({"upserts": [{"id": "first", "text": "first", "vector": vector(0, 1024)}]});
     assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &first).await.0, 200);
     let earlier = json!({"settings": {"attributes": {"r": "int"}}}).to_string();
@@ -800,7 +794,6 @@ async fn identity_write_api_checks_the_schema_without_an_unfinished_upload_on_st
     let answer = finish(stream, &earlier).await;
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
     assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &later).await.0, 200);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A filter write is published after an earlier request that may write what
@@ -835,14 +828,13 @@ async fn identity_write_api_a_later_filter_write_is_published_after_an_earlier_u
     assert_eq!(earlier, (200, json!({"upserted": 1, "deleted": 0})));
     assert_eq!(later.0, 200, "{later:?}");
     assert_eq!(stored(&config, "team = 't1'").await.num_rows(), 0);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A slow upload must not occupy the slots or bytes needed by a complete write.
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_completes_writes_during_uploads_on_storage() {
-    let (config, root, writer) = started("open = true").await;
+    let (config, _root, writer) = started("open = true").await;
     let ns = "dense-fixture";
     let row = |id: &str| json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});
     assert_eq!(writer.post(WRITE_KEY, ns, &row("gone")).await.0, 200);
@@ -907,7 +899,6 @@ async fn identity_write_api_completes_writes_during_uploads_on_storage() {
         writer.post(WRITE_KEY, ns, &row("extra")).await,
         (503, json!({"error":"busy"}))
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The bodies in preparation together stay within the largest body: one that
@@ -916,9 +907,7 @@ async fn identity_write_api_completes_writes_during_uploads_on_storage() {
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_bodies_in_preparation_stay_within_the_largest_body_on_storage() {
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
+    let (config, root, address) = crate::dense_path::write_service::configured("open = true");
     // A body of at most 256 KiB.
     let text = std::fs::read_to_string(&config).unwrap();
     let text = text
@@ -1032,5 +1021,4 @@ async fn identity_write_api_bodies_in_preparation_stay_within_the_largest_body_o
     for answer in [large.unwrap(), fits, waits] {
         assert_eq!(answer.status(), 200);
     }
-    std::fs::remove_dir_all(root).unwrap();
 }

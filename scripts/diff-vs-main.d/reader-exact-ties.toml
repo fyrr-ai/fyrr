@@ -1,5 +1,7 @@
 # A single document with 304 equal-distance records. The exact scan must
 # keep the same record keys and order across the cutoff, with less work.
+snapshot = false
+
 [fixture]
 documents = 1
 env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000077" }
@@ -12,10 +14,6 @@ readers = ["grp:group"]
 listen = "127.0.0.1:{port}"
 public_url = "http://127.0.0.1:{port}/mcp"
 """
-
-[[expect]]
-match = '^stop the reader \| messages\[\d+\]: ("authorization_cache subjects=1 estimated_private_bytes=617 accounted_bytes=1796 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=609 accounted_bytes=1796 capacity_subjects=1024 capacity_bytes=134217728")$'
-why = "A complete admission stores its row count as u64, saving 8 bytes per cached subject. The reservation is unchanged."
 
 [[step]]
 name = "initial"
@@ -63,19 +61,16 @@ input = { epoch = 1, content = [[
     ] },
   ]], permissions = [[{ id = "a", revision = "p1", readers = ["grp:group"] }]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
 run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
-snapshot = false
 
 [[step]]
 name = "commit"
 host = "commit"
 run = ["writer", "commit"]
-snapshot = false
 
 [[step]]
 name = "publish the key"
 host = "commit"
 run = ["writer", "keys"]
-snapshot = false
 
 [[step]]
 name = "start the reader"
@@ -84,23 +79,15 @@ background = "reader"
 host = "worker"
 run = ["reader", "serve"]
 ready = { path = "/readyz", field = "warm_ready" }
-snapshot = false
 
 [[step]]
 name = "exact tie"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { vector = { "$vector" = 0 }, exact = true, group_documents = false, limit = 75, output = "metadata", deadline_ms = 120000 } }
-snapshot = false
 
 [[step]]
 name = "filtered exact tie"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { vector = { "$vector" = 0 }, filter = { field = "root_id", op = "eq", value = "a" }, exact = true, group_documents = false, limit = 75, fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
-snapshot = false
 
 [[step]]
 name = "stop the reader"
 stop = "reader"
-snapshot = false
-
-[[expect]]
-match = '^filtered exact tie \| answer\.metadata\.telemetry\.dense_candidates_fetched: 380 -> 304$'
-why = "Take all 304 filtered rows once instead of fetching 76 and then 304 to resolve the tie."

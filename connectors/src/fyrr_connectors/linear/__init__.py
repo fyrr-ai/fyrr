@@ -1,11 +1,4 @@
-"""Bundled Linear provider. Discovery loads only its configuration."""
+from ..bundled import _lazy_connector
 
 __all__ = ["Linear"]
-
-
-def __getattr__(name):
-    if name == "Linear":
-        from .connector import Linear
-
-        return Linear
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

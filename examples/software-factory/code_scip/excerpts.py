@@ -5,7 +5,7 @@ from pathlib import Path
 
 from .graph import Index
 from .syntax import parse, syntax
-from .wire import LIMIT, Occurrence, require
+from .wire import LIMIT, Occurrence, Span, require
 
 MATRIX = Path(__file__).parent / "fixtures/matrix"
 CLANG = ("clang", "21.1.8")
@@ -84,8 +84,34 @@ def _clang(rows, sources, path):
 def _go(rows):
     for row in rows:
         offset, name, symbol, role = row.split()
-        require(role in {"def", "call", "value"} and symbol.endswith("." + name))
-        yield role, int(offset), name.encode(), symbol, not symbol.startswith("(")
+        require(role in {"def", "call", "value", "type", "ref", "promoted"})
+        require(symbol.endswith("." + name))
+        direct = role not in {"type", "ref"} and not symbol.startswith("(")
+        yield role, int(offset), name.encode(), symbol, direct
+
+
+def _go_type(owner, types, occurrences):
+    name = owner.child_by_field_name("type")
+    require(name and name.byte_range in occurrences)
+    use = occurrences[name.byte_range]
+    require(not use.definition and use.symbol in types)
+    return use.symbol
+
+
+def _promoted(node, types, occurrences):
+    # This excerpt has one level of embedding through a local type alias.
+    # Require compiler references at each step, including the receiver literal.
+    operand = node.parent.child_by_field_name("operand")
+    require(operand and operand.type == "composite_literal")
+    struct = types[_go_type(operand, types, occurrences)].child_by_field_name("type")
+    require(struct and struct.type == "struct_type")
+    fields = struct.named_child(0)
+    require(fields and fields.named_child_count == 1)
+    field = fields.named_child(0)
+    require(field.type == "field_declaration" and field.named_child_count == 1)
+    alias = types[_go_type(field, types, occurrences)]
+    require(alias.type == "type_alias")
+    return _go_type(alias, types, occurrences)
 
 
 # The pinned run bodies are straight-line, with one instruction per call in
@@ -188,8 +214,9 @@ def load_excerpt(path, stamp, sources, build):
         uses = _bytecode(path, rows, root, tree)
         return Index(stamp, {}, {path: tree}, producer, {path: (language, uses)})
     records = _clang(rows, sources, path) if producer == CLANG else _go(rows)
-    occurrences = {}
+    occurrences: dict[Span, Occurrence] = {}
     definitions = {}
+    types = {}
     header = None
     for role, start, token, symbol, direct in records:
         if role == "header":
@@ -200,22 +227,44 @@ def load_excerpt(path, stamp, sources, build):
         require(0 <= start < span[1] <= root.end_byte and span not in occurrences)
         node = root.descendant_for_byte_range(*span)
         require(node and node.byte_range == span and node.text == token)
-        require(node.type in ("identifier", "field_identifier"))
         parent = node.parent
         enclosing = None
+        if role in {"type", "ref"}:
+            require(node.type == "type_identifier" and not symbol.startswith("("))
+            if role == "type":
+                require(parent.type in {"type_spec", "type_alias"})
+                require(parent.child_by_field_name("name") == node)
+                types[symbol] = parent
+                role = "def"
+            else:
+                require(parent.child_by_field_name("type") == node)
+        else:
+            require(node.type in ("identifier", "field_identifier"))
         if role == "def":
             if parent.type == "function_declarator":
                 parent = parent.parent
             require(
                 parent.byte_range in tree.definitions
+                or types.get(symbol) == parent
                 or (parent.type == "method_elem" and not direct)
             )
+            if path == "client.go" and parent.type == "method_declaration":
+                receiver = parent.child_by_field_name("receiver")
+                require(receiver and receiver.named_child_count == 1)
+                owner = _go_type(receiver.named_child(0), types, occurrences)
+                require(symbol == f"({owner}).{token.decode()}")
+                direct = True
             require(symbol not in definitions)
             definitions[symbol] = token, direct
             enclosing = parent.byte_range
+        elif role == "promoted":
+            require(span in tree.calls and not tree.calls[span])
+            receiver = _promoted(node, types, occurrences)
+            require(symbol == f"({receiver}).{token.decode()}")
+            tree.calls[span] = direct = True
         elif role == "call":
             require(span in tree.calls and tree.calls[span] == direct)
-        else:
+        elif role == "value":
             if parent.type == "qualified_identifier":
                 parent = parent.parent
             value = "expression_list" if path == "client.go" else "pointer_expression"

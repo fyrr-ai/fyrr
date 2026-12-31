@@ -529,7 +529,6 @@ fn responses() -> Vec<Case> {
 }
 
 /// Catalog bodies, each searched for [`MODEL`].
-#[cfg(feature = "writer-support")]
 fn catalogs() -> Vec<(String, Vec<u8>)> {
     let mut cases: Vec<(String, Vec<u8>)> = [
         ("openai", r#"{"object":"list","data":[{"id":"other","object":"model","created":1,"owned_by":"x"},{"id":"test/model","object":"model"}]}"#),
@@ -549,6 +548,7 @@ fn catalogs() -> Vec<(String, Vec<u8>)> {
         ("id twice", r#"{"data":[{"id":"test/model","id":"x"}]}"#),
         ("no id", r#"{"data":[{"name":"test/model"}]}"#),
         ("null id", r#"{"data":[{"id":null}]}"#),
+        ("null id then a match", r#"{"data":[{"id":null,"id":"test/model"}]}"#),
         ("number id", r#"{"data":[{"id":1}]}"#),
         ("array id", r#"{"data":[{"id":["test/model"]}]}"#),
         ("data twice", r#"{"data":[],"data":[]}"#),
@@ -661,26 +661,24 @@ fn every_body_keeps_its_recorded_verdict() {
         }
     }
     assert!(changed.is_empty(), "{changed:#?}");
-    #[cfg(feature = "writer-support")]
-    {
-        let cases = catalogs();
-        let verdicts = recorded(include_str!("catalogs.tsv"));
-        assert_eq!(cases.len(), verdicts.len());
-        for ((name, body), (recorded_name, expected)) in cases.iter().zip(verdicts) {
-            assert_eq!(name, recorded_name);
-            let verdict = match super::catalog_has_model(body, MODEL) {
-                Ok(found) => found.to_string(),
-                // A refusal never copies the body into its message.
-                Err(error) => {
-                    let message = error.to_string();
-                    assert!(
-                        message.len() < 100 && !message.contains("sentinel"),
-                        "{message}"
-                    );
-                    "err".into()
-                }
-            };
-            assert_eq!(verdict, expected, "{name}");
-        }
+
+    let cases = catalogs();
+    let verdicts = recorded(include_str!("catalogs.tsv"));
+    assert_eq!(cases.len(), verdicts.len());
+    for ((name, body), (recorded_name, expected)) in cases.iter().zip(verdicts) {
+        assert_eq!(name, recorded_name);
+        let verdict = match super::catalog_has_model(body, MODEL) {
+            Ok(found) => found.to_string(),
+            // A refusal never copies the body into its message.
+            Err(error) => {
+                let message = error.to_string();
+                assert!(
+                    message.len() < 100 && !message.contains("sentinel"),
+                    "{message}"
+                );
+                "err".into()
+            }
+        };
+        assert_eq!(verdict, expected, "{name}");
     }
 }

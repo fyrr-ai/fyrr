@@ -362,6 +362,7 @@ CALLS: dict[str, tuple[str, dict[ByteSpan, tuple[str, ByteSpan] | None]]] = {
             (152, 157): ("client.go", (76, 81)),
             (239, 245): ("client.go", (116, 122)),
             (258, 263): None,
+            (438, 443): ("client.go", (306, 311)),
         },
     ),
     "a.rs": (
@@ -394,7 +395,14 @@ CALLS: dict[str, tuple[str, dict[ByteSpan, tuple[str, ByteSpan] | None]]] = {
 USES = {
     "a.c": {(109, 114): ("meter.c", (36, 41))},
     "a.cpp": {(392, 397): ("orders.cpp", (197, 202))},
-    "a.go": {(208, 213): ("client.go", (76, 81))},
+    "a.go": {
+        (180, 186): ("client.go", (21, 27)),
+        (208, 213): ("client.go", (76, 81)),
+        (298, 304): ("client.go", (275, 281)),
+        (350, 356): ("client.go", (275, 281)),
+        (377, 382): ("client.go", (342, 347)),
+        (429, 435): ("client.go", (362, 368)),
+    },
     "a.rs": {
         (4, 5): ("src/a.rs", (0, 44)),
         (11, 12): ("src/b.rs", (0, 18)),
@@ -457,7 +465,7 @@ def calls(view, path, gold, references=None):
     return row
 
 
-def walks(rows, original, changed, python, web):
+def walks(rows, original, changed, python, web, go):
     def call(path, caller, use, target):
         owner = (PROJECT, path, caller) if caller else None
         return graph.Edge(owner, (PROJECT, path, use), (PROJECT, *target), "confirmed_call")
@@ -486,12 +494,29 @@ def walks(rows, original, changed, python, web):
         *labelled("a.jsx", (49, 54)),
         *labelled("a.js", (49, 53)),
     ]
+    go_calls = labelled("a.go", (116, 122), (169, 172), (391, 399))
     builds = [
+        ("", go, go_calls),
         ("a/", original, [alias, *rust]),
         ("b/", changed, [replace(alias, target=direct.target), *rust]),
         ("", python, api),
         ("", web, client),
     ]
+
+    # Client embeds Alias, which names Worker. Check the owners of the two
+    # type references as well as the method selected on the Client literal.
+    def go_ref(owner, use):
+        site = PROJECT, "client.go"
+        return graph.Edge((*site, owner), (*site, use), (PROJECT, *USES["a.go"][use]), "reference")
+
+    embedded = [go_ref((362, 368), (377, 382)), go_ref((342, 347), (350, 356)), go_calls[-1]]
+    sites = {edge.use for edge in embedded}
+    rows["fyrr/a.go/embed"] = check(
+        2238,
+        "Lose the embedded alias or select the interface method",
+        embedded,
+        [e for e in go.edges if e.use in sites],
+    )
     site = PROJECT, "src/lib.rs", (136, 137)
     uncertain = all(
         [e for e in view.edges if e.use == site]
@@ -614,14 +639,13 @@ def references(rows, files, read):
         if path in excerpts.EXCERPTS:
             stamp = graph.Stamp(path, "matrix", "lock")
             companion = excerpts.companion(path, stamp, hashes, read)
-            current = graph.View({PROJECT: companion}, {PROJECT: stamp}, lambda *_: True)
+            views[key] = graph.View({PROJECT: companion}, {PROJECT: stamp}, lambda *_: True)
         elif key == "a.sh":
             stamp = graph.Stamp(path, "syntax", "lock")
             source = read({path: (matrix / path).read_bytes()})
             shell = graph.load(stamp, source, parse, artifact=None)
-            current = graph.View({PROJECT: shell}, {PROJECT: stamp}, lambda *_: True)
-        else:
-            current = views[key]
+            views[key] = graph.View({PROJECT: shell}, {PROJECT: stamp}, lambda *_: True)
+        current = views[key]
         # Dynamic-only probes must also have zero exact references.
         if not any(gold.values()):
             rows[f"fyrr/{key}/call"] = calls(current, path, gold, {})
@@ -638,7 +662,7 @@ def references(rows, files, read):
 
     path, gold = CALLS["a.rs"]
     changed, second, _, edited = build("b", (".rs",))
-    walks(rows, rust, changed, python, web)
+    walks(rows, rust, changed, python, web, views["a.go"])
     missing = rust.coverage[PROJECT, "src/extra.rs"]
     try:
         graph.load(index.stamp, edited, parse, artifact=manifest)

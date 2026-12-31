@@ -113,10 +113,7 @@ async fn identity_the_documented_paths_are_the_served_ones_on_storage() {
     let writer = Writer::start(&config, &root, address).await;
     embed(&root, &["alpha"]);
     let document = json!({"upserts": [{"id": "a", "text": "alpha", "readers": ["usr:x"]}]});
-    assert_eq!(
-        writer.post(WRITE_KEY, "dense-fixture", &document).await,
-        (200, json!({"upserted": 1, "deleted": 0}))
-    );
+    writer.upsert("dense-fixture", &document, 1).await;
     let reader = super::http_reader::Reader::start_appended(&config, &root, |address, base| {
         format!(
             "\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\nmetrics_listen='{reader_metrics}'\n"

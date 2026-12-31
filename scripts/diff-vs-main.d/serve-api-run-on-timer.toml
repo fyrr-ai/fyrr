@@ -18,14 +18,6 @@
 # each per step. The stop steps leave out `idle` lines and compare every other
 # line of the log, in order.
 
-[[expect]]
-match = '^a write to another namespace \| (request|requests by kind) (GET (ok )?head\.json|LIST (ok )?envelopes): '
-why = "the configured namespace's idle timer rounds go on while another namespace's write publishes (#892), one read of the head and one list of envelopes per tick; how many fall into the write's answer depends on time"
-
-[[expect]]
-match = '^a write to another namespace \| (request GET ok (identity|policy)/\d+-\{hex\}\.json|requests by kind GET (identity|policy)): [01] -> [01]$'
-why = "the configured namespace's identity and policy are loaded once, in this step or the one before it, depending on time"
-
 [fixture]
 sources = false
 config = { worker = "[writer.serve]\nmaintenance = true\n", commit = "[writer.serve]\nmaintenance = false\n" }
@@ -94,7 +86,3 @@ name = "stop writer"
 stop = "writer"
 snapshot_parts = ["history"]
 ignore_messages = ['^writer_service event=idle$']
-
-[[expect]]
-match = '^(a write to another namespace \| request GET ok namespaces/diff-other/dataset\.lance/data/\{hex\}\.lance: 12 -> 7|a write to another namespace \| request PUT ok namespaces/diff-other/dataset\.lance/data/\{hex\}\.lance: 2 -> 1|a write to another namespace \| requests by kind GET namespaces: 83 -> 78|a write to another namespace \| requests by kind PUT namespaces: 71 -> 70)$'
-why = "API rows pass directly to the committer without a temporary Lance file (#1095)."

@@ -62,6 +62,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - [Zoom](docs/connectors/zoom.md#renew-the-content-token) can renew its content token during a scan with a Server-to-Server OAuth app (needs v0.3.0).
 - [Dropbox](docs/connectors/dropbox.md#renew-the-content-token) can renew its content token during a scan with an offline refresh token (needs v0.3.0).
 - [Dropbox](docs/connectors/dropbox.md#scope) can index a folder tree or the whole token root with `include_subfolders = true` (needs v0.3.0).
+- [OneDrive team drives](docs/connectors/onedrive.md#team-drives-needs-v030) follow an Entra group. Only the drive owner can search each copy (needs v0.3.0).
 - [OneDrive](docs/connectors/onedrive.md#read-a-tree-needs-v030) and [SharePoint](docs/connectors/sharepoint.md#add-a-library-folder) can index a folder tree or a whole drive or library with `include_subfolders = true` (needs v0.3.0).
 - [Box](docs/connectors/box.md#renew-the-content-token) can renew its content token during a scan with a Client Credentials Grant app (needs v0.3.0).
 - [Box](docs/connectors/box.md#scope) can index a folder tree or the whole account with `include_subfolders = true` (needs v0.3.0).

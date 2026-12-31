@@ -289,8 +289,11 @@ mod tests {
     use fyrr_storage::hooked::Hooked;
     use std::sync::atomic::AtomicUsize;
 
-    /// A namespace lease on local storage, and the directory to remove.
-    async fn held() -> (Arc<crate::lease::LeaseGuard>, std::path::PathBuf) {
+    /// A namespace lease on local storage, and its temporary root directory.
+    async fn held() -> (
+        Arc<crate::lease::LeaseGuard>,
+        fyrr_test_support::temp::TempDir,
+    ) {
         let (config, root) = crate::lease::tests::local_config("held-delete");
         crate::lease::tests::put_head(&config).await;
         (

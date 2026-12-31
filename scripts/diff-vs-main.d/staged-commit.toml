@@ -49,7 +49,6 @@ host = "commit"
 run = ["writer", "commit"]
 events = [{ phase = "after", method = "PUT", path = "/_versions/", do = "crash" }]
 
-
 # The killed process held the lease: it expires.
 [[step]]
 name = "the crashed lease expires"
@@ -73,7 +72,6 @@ name = "commit with the reply lost"
 host = "commit"
 run = ["writer", "commit"]
 events = [{ phase = "after", method = "PUT", path = "/_versions/", do = "fail" }]
-
 
 # The killed process held the lease: it expires.
 [[step]]
@@ -101,7 +99,6 @@ events = [
   { method = "PUT", path = "/_versions/", do = ["replace", "run"], target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" }, steps = [{ name = "the other commit", host = "commit", run = ["writer", "commit"] }] },
 ]
 
-
 # The killed process held the lease: it expires.
 [[step]]
 name = "the taken lease expires"
@@ -112,39 +109,3 @@ snapshot = false
 name = "commit after the takeover"
 host = "commit"
 run = ["writer", "commit"]
-
-[[expect]]
-match = '^(commit initial \| request GET ok dataset\.lance/data/\{hex\}\.lance: 25 -> 24|commit initial \| requests by kind GET dataset\.lance: 101 -> 100|commit the change \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14|commit the change \| requests by kind GET dataset\.lance: 88 -> 87|commit crashed after the version \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9|commit crashed after the version \| requests by kind GET dataset\.lance: 29 -> 28|commit after the crash \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14|commit after the crash \| requests by kind GET dataset\.lance: 98 -> 97|commit with the reply lost \| request GET ok dataset\.lance/data/\{hex\}\.lance: 12 -> 11|commit with the reply lost \| requests by kind GET dataset\.lance: 89 -> 88|commit taken over > the other commit \| request GET ok dataset\.lance/data/\{hex\}\.lance: 12 -> 11|commit taken over > the other commit \| requests by kind GET dataset\.lance: 87 -> 86|commit taken over \| request GET ok dataset\.lance/data/\{hex\}\.lance: 7 -> 6|commit taken over \| requests by kind GET dataset\.lance: 31 -> 30)$'
-why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
-
-[[expect]]
-match = '^(setup: commit \| (request GET ok publications/pub-\{hex\}\.json|requests by kind GET publications): 1 -> 0|commit initial \| (request GET ok publications/pub-\{hex\}\.json|requests by kind GET publications): 7 -> 4|(commit the change|commit after the crash|commit with the reply lost|commit taken over > the other commit) \| (request GET ok publications/pub-\{hex\}\.json|requests by kind GET publications): 3 -> 2)$'
-why = "The writer keeps the immutable manifest from each successful publication for its receipt."
-
-[[expect]]
-match = '^(commit initial \| (request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 17 -> 13|requests by kind GET dataset\.lance: 100 -> 96)|commit the change \| (request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 12 -> 9|requests by kind GET dataset\.lance: 87 -> 84)|commit after the crash \| (request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 12 -> 9|requests by kind GET dataset\.lance: 96 -> 93)|commit with the reply lost \| (request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 12 -> 9|requests by kind GET dataset\.lance: 88 -> 85)|commit taken over > the other commit \| (request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: 12 -> 9|requests by kind GET dataset\.lance: 86 -> 83))$'
-why = "Lance checks the format and the metric of each small vector segment with one download per index commit."
-
-[[expect]]
-match = '^(setup: commit|commit initial|commit the change|commit after the crash|commit with the reply lost|commit taken over > the other commit) \| request GET ok dataset\.lance/_indices/\{uuid\}/index\.idx: (3 -> 1|13 -> 9|9 -> 7)$'
-why = "Each new vector segment takes two fewer reads to count its partitions. The initial commit adds two segments."
-
-[[expect]]
-match = '^(setup: commit|commit initial|commit the change|commit after the crash|commit with the reply lost|commit taken over > the other commit) \| requests by kind GET dataset\.lance: (131 -> 129|96 -> 92|84 -> 82|93 -> 91|85 -> 83|83 -> 81)$'
-why = "The total falls by the same two reads per segment."
-
-[[expect]]
-match = '^commit the change \| (request GET ok dataset\.lance/_indices/\{uuid\}/bitmap_page_lookup\.lance: 15 -> 9|request GET ok dataset\.lance/_indices/\{uuid\}/metadata\.lance: 4 -> 2|request GET ok dataset\.lance/_indices/\{uuid\}/page_lookup\.lance: 16 -> 9|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_docs\.lance: 2 -> 1|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_invert\.lance: 2 -> 1|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_tokens\.lance: 2 -> 1|requests by kind GET dataset\.lance: 82 -> 64)$'
-why = "an append builds a scalar or full-text index against its newest segment alone and no longer opens its older segments to compare their types, as Lance's split plan does (#1315)"
-
-[[expect]]
-match = '^commit after the crash \| (request GET ok dataset\.lance/_indices/\{uuid\}/bitmap_page_lookup\.lance: 17 -> 11|request GET ok dataset\.lance/_indices/\{uuid\}/metadata\.lance: 4 -> 2|request GET ok dataset\.lance/_indices/\{uuid\}/page_lookup\.lance: 17 -> 10|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_docs\.lance: 2 -> 1|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_invert\.lance: 2 -> 1|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_tokens\.lance: 2 -> 1|requests by kind GET dataset\.lance: 91 -> 73)$'
-why = "an append builds a scalar or full-text index against its newest segment alone and no longer opens its older segments to compare their types, as Lance's split plan does (#1315)"
-
-[[expect]]
-match = '^commit with the reply lost \| (request GET ok dataset\.lance/_indices/\{uuid\}/bitmap_page_lookup\.lance: 17 -> 11|request GET ok dataset\.lance/_indices/\{uuid\}/metadata\.lance: 4 -> 2|request GET ok dataset\.lance/_indices/\{uuid\}/page_lookup\.lance: 17 -> 10|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_docs\.lance: 2 -> 1|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_invert\.lance: 2 -> 1|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_tokens\.lance: 2 -> 1|requests by kind GET dataset\.lance: 83 -> 65)$'
-why = "an append builds a scalar or full-text index against its newest segment alone and no longer opens its older segments to compare their types, as Lance's split plan does (#1315)"
-
-[[expect]]
-match = '^commit taken over > the other commit \| (request GET ok dataset\.lance/_indices/\{uuid\}/bitmap_page_lookup\.lance: 17 -> 11|request GET ok dataset\.lance/_indices/\{uuid\}/metadata\.lance: 4 -> 2|request GET ok dataset\.lance/_indices/\{uuid\}/page_lookup\.lance: 17 -> 10|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_docs\.lance: 2 -> 1|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_invert\.lance: 2 -> 1|request GET ok dataset\.lance/_indices/\{uuid\}/part_\{n\}_tokens\.lance: 2 -> 1|requests by kind GET dataset\.lance: 81 -> 63)$'
-why = "an append builds a scalar or full-text index against its newest segment alone and no longer opens its older segments to compare their types, as Lance's split plan does (#1315)"

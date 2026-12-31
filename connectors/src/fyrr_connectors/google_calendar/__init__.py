@@ -1,11 +1,4 @@
-"""Discover Google Calendar settings without importing the HTTP client."""
+from ..bundled import _lazy_connector
 
 __all__ = ["GoogleCalendar"]
-
-
-def __getattr__(name):
-    if name == "GoogleCalendar":
-        from .connector import GoogleCalendar
-
-        return GoogleCalendar
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

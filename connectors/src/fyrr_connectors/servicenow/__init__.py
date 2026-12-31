@@ -1,11 +1,4 @@
-"""Bundled ServiceNow provider. Discovery loads only its configuration."""
+from ..bundled import _lazy_connector
 
 __all__ = ["ServiceNow"]
-
-
-def __getattr__(name):
-    if name == "ServiceNow":
-        from .connector import ServiceNow
-
-        return ServiceNow
-    raise AttributeError(name)
+__getattr__ = _lazy_connector(__name__)

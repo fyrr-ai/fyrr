@@ -2,7 +2,8 @@
 
 import re
 
-from .._profiles import Principal, profiles
+from .._profiles import AccessToken as Profile
+from .._profiles import check_app_auth, profiles
 from ..config import ORIGIN, ConfigError, ConfigModel, Secret, secret, setting
 
 API_NAME = r"^[A-Za-z][A-Za-z0-9_]*$"
@@ -25,10 +26,6 @@ UNSAFE = (
 )
 
 
-class Profile(Principal):
-    access_token: Secret = secret(description="Personal Salesforce OAuth token for this user")
-
-
 class App(ConfigModel):
     client_id: str = setting(description="Salesforce consumer key", pattern="^[!-~]+$")
     client_secret: Secret = secret(description="Salesforce consumer secret")
@@ -46,23 +43,13 @@ class Settings(ConfigModel):
     )
 
     def __post_init__(self):
-        if (self.access_token is None) == (self.app is None):
-            raise ConfigError("settings", "set exactly one of access_token or app")
-        if self.app and not re.fullmatch(
-            r"https://[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[a-z]{1,63})?\.my\.salesforce\.com",
-            self.api_endpoint,
-        ):
-            raise ConfigError(
-                "settings.api_endpoint", "use a Salesforce My Domain endpoint with app"
-            )
         if any(not re.fullmatch(r"005[A-Za-z0-9]{15}", p.user_id) for p in self.profiles):
             raise ConfigError("settings.profiles", "expected an 18-character Salesforce user ID")
-        if len({p.user_id for p in self.profiles}) != len(self.profiles):
-            raise ConfigError("settings.profiles", "duplicate user ID")
-        content = self.app.client_secret if self.app else self.access_token
-        tokens = {content, *(p.access_token for p in self.profiles)}
-        if len(tokens) != len(self.profiles) + 1:
-            raise ConfigError("settings.profiles", "use a dedicated token for each account")
+        check_app_auth(
+            self,
+            endpoint_error="use a Salesforce My Domain endpoint with app",
+            endpoint_pattern=r"https://[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[a-z]{1,63})?\.my\.salesforce\.com",
+        )
 
 
 def _fields_schema(schema: dict) -> dict:

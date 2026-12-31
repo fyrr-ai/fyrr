@@ -46,10 +46,6 @@ api_endpoint = "{endpoint}"
 projects = [1, 2, 3]
 """
 
-[[expect]]
-match = '^commit the third sync \| state\.status\.directory\.(principals|tokens): (3 -> 2|5 -> 4)$'
-why = "the account whose address has no local part is no longer linked by a verified corporate address, after the listings too"
-
 [[step]]
 name = "a Jira with three projects, one without an issue"
 snapshot = false
@@ -123,22 +119,6 @@ snapshot = false
 name = "commit the third sync"
 host = "commit"
 run = ["writer", "commit"]
-
-[[expect]]
-match = '^commit the second syncs \| (request GET ok dataset\.lance/data/\{hex\}\.lance: 86 -> 87|requests by kind GET dataset\.lance: 188 -> 189)$'
-why = "The new Jira attributes grow the Lance file by 281 bytes, adding one data GET on commit and none on search (#1889)."
-
-[[expect]]
-match = '^publish the new audience \| (request GET ok dataset\.lance/data/\{hex\}\.lance: 20 -> 21|requests by kind GET dataset\.lance: 76 -> 77)$'
-why = "The 281 extra bytes of Jira attributes in the Lance file add one data GET on permissions publication and none on search (#1889)."
-
-[[expect]]
-match = '^commit the second syncs \| (request GET ok dataset\.lance/(data|_indices)/\S+|requests by kind GET dataset\.lance): \d+ -> \d+$'
-why = "the envelopes of a commit step read the stored state once, not once each (#1096): a few data pages fewer or more, read in one scan, and the index pages it looks up in another order"
-
-[[expect]]
-match = '^(commit the first syncs \| request GET ok dataset\.lance/data/\{hex\}\.lance: 61 -> 59|commit the first syncs \| requests by kind GET dataset\.lance: 138 -> 136)$'
-why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
 
 [[step]]
 name = "change the comment audience"
