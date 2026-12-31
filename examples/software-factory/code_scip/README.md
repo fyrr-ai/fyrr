@@ -31,6 +31,18 @@ scip-typescript 0.6.2 on `clients/typescript` at `94fd1698d`. If the client
 changes, regenerate the excerpt and source digest together in an approved build.
 All fixtures omit machine paths.
 
+The HTTP replay changes only `public.ts` from `./generated` to `./rebound`.
+The [second index](fixtures/matrix/ts-rebound.scip) and its
+[SHA-256 pins](fixtures/matrix/ts-rebound.json) cover the same eight web files.
+Both builds used scip-typescript 0.6.2 with the following LF-terminated files
+and a project URI normalized to `file:///workspace` in the output.
+
+- `package.json` contains `{"name":"client","version":"1.0.0"}`.
+- `tsconfig.json` contains `{"compilerOptions":{"strict":true,"jsx":"preserve","allowJs":true,"checkJs":true},"include":["*"]}`.
+
+All five unchanged calls now refer to the declaration in `rebound.js`.
+Because it reassigns `retry = other`, the graph leaves their targets unknown.
+
 The [matrix](fixtures/matrix) pairs scip-typescript 0.6.2 and scip-python
 0.6.8 output with [source and artifact hashes](fixtures/matrix/sha256.json).
 Python output lacks a position encoding, so this example accepts only ASCII
