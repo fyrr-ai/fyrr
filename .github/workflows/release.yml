@@ -156,8 +156,19 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           dir="$PWD/dist/fyrr-$VERSION"
-          uvx --python "$(cat connectors/.python-version)" --find-links "$dir" \
-            --from "$dir"/fyrr-*.whl fyrr --version
+          uvx --python "$(cat connectors/.python-version)" --from "$dir"/fyrr-*.whl \
+            --with "$dir"/fyrr_connectors-*.whl fyrr --version
+
+      - name: Search and edit a folder over MCP with the release wheels
+        if: matrix.platform == 'linux-x86_64'
+        timeout-minutes: 5
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          UV_OFFLINE: "1"
+        run: |
+          dir="$PWD/dist/fyrr-$VERSION"
+          uv run --no-project --python "$(cat connectors/.python-version)" python packaging/pypi/smoke.py \
+            "$dir"/fyrr-*.whl "$dir"/fyrr_connectors-*.whl
 
       - name: Check release binaries in supported runtime images
         env:
