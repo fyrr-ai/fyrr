@@ -7,8 +7,8 @@ measures parser coverage.
 
 | Replay | Passed | Failed | Untested | Unavailable | Exit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Offline | 742 | 0 | 2,349 | 357 | 2 |
-| With held-out files | 751 | 0 | 2,340 | 357 | 2 |
+| Offline | 744 | 0 | 2,347 | 357 | 2 |
+| With held-out files | 753 | 0 | 2,338 | 357 | 2 |
 
 ## Reproduce from the repository root
 
@@ -145,6 +145,15 @@ three windows have no structural labels. Null means unmeasured.
   range. `Client` satisfies it through `Worker.Retry`. `Decoy` embeds the
   same alias but shadows the method with a different result type.
   Dispatch through `Runner` must stay uncertain.
+  In [orders.cpp](../code_scip/fixtures/matrix/orders.cpp), the `a.cpp`
+  `inherit` row checks the definitions of `Child` and `Service` and the
+  base mention in `struct Child : Service`. The `override` row checks
+  `Child::retry(int)` against `Service::retry(int)`. The `double` overload
+  and the static methods on `Client` cannot satisfy that check. Each row
+  requires exactly one relationship with matching Clang USRs and UTF-8 byte
+  ranges in the existing reader view. Neither adds a call or reference.
+  Both virtual calls and the call through `saved` must stay uncertain.
+  Other C++ extensions receive no credit for these checks.
   The Rust `use` and `impl` rows share one additional test publication.
   Each reader fetches [lib.rs](../code_scip/fixtures/dispatch/lib.rs) and
   [worker.rs](../code_scip/fixtures/dispatch/worker.rs) at the same pin

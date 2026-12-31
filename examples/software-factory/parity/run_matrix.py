@@ -565,6 +565,45 @@ def rust_dispatch(rows, read, parse):
     )
 
 
+def cpp_relationships(rows, view):
+    file = PROJECT, "orders.cpp"
+    run = *file, (244, 247)
+    uncertain = [
+        graph.Edge(run, (*file, (311, 316)), None, "possible_invocation"),
+        graph.Edge(run, (*file, (327, 332)), None, "possible_invocation"),
+        graph.Edge(None, (*file, (402, 407)), None, "possible_invocation"),
+    ]
+    sites = {e.use for e in uncertain}
+    dispatch = Counter(e for e in view.edges if e.use in sites) == Counter(uncertain)
+
+    # The base-clause mention and the overridden method are distinct Clang facts.
+    child = excerpts.CppInheritance(
+        (88, 93), "c:@S@Child", True, (81, 137), False, (7, 14), (96, 103)
+    )
+    service = graph.Occurrence((7, 14), "c:@S@Service", True, (0, 79), False)
+    override = excerpts.CppOverride(
+        (113, 118), "c:@S@Child@F@retry#I#", True, (108, 135), False, (32, 37)
+    )
+    base = graph.Occurrence((32, 37), "c:@S@Service@F@retry#I#", True, (19, 45), False)
+    for kind, source, target in (("inherit", child, service), ("override", override, base)):
+        observed = [
+            (site, value, view.definitions.get((*site[:2], value.base)))
+            for site, value in view.definitions.items()
+            if isinstance(value, type(source))
+        ]
+        row = check(
+            2238,
+            f"Miss {source.symbol}, select the wrong base or bind uncertain dispatch",
+            [((*file, source.span), source, target)],
+            observed,
+        )
+        # Neither relationship may promote virtual or indirect calls.
+        row["metrics"]["uncertain_dispatch"] = dispatch
+        if not dispatch:
+            row["status"] = "failed"
+        rows[f"fyrr/a.cpp/{kind}"] = row
+
+
 def go_implementation(view):
     file = PROJECT, "client.go"
     runner = (*file, (21, 27)), "example.org/client.Runner"
@@ -890,6 +929,7 @@ def references(rows, files, read):
         files[key]["incorrect_exact_edges"] = resolved["metrics"]["incorrect_exact_edges"]
         files[key]["reference_source"] = path
 
+    cpp_relationships(rows, views["a.cpp"])
     path, gold = CALLS["a.rs"]
     changed, second, _, edited = build("b", (".rs",))
     walks(rows, rust, changed, python, web, views["a.go"])
