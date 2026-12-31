@@ -396,7 +396,11 @@ impl PreparedReader {
         let one_per_doc_uncapped = self.manifest.document_layout().one_record_per_document
             && args.members.caps.is_none()
             && args.members.boosts.is_none();
-        let (dense_k, lexical_k) = if dense_requested && text.is_some() {
+        // Inspect the same admitted records before grouping at every page size.
+        let identifier = args.members.query_match == Some(TermMatch::Identifier);
+        let (dense_k, lexical_k) = if identifier {
+            (DENSE_CANDIDATES, lexical::IDENTIFIER_ROWS + 1)
+        } else if dense_requested && text.is_some() {
             hybrid_mode.candidate_limits(depth, one_per_doc_uncapped)
         } else {
             (DENSE_CANDIDATES, LEXICAL_CANDIDATES)
@@ -413,7 +417,8 @@ impl PreparedReader {
         // lane can read the remaining identity columns with the winning rows.
         let layout = self.manifest.document_layout();
         let page_source = layout.single_source.as_deref().filter(|_| {
-            layout.one_record_per_document
+            !identifier
+                && layout.one_record_per_document
                 && args.members.boosts.is_none()
                 && args.members.caps.is_none()
                 && rerank::configured(self, args.members.rerank.as_ref()).is_none()
@@ -535,7 +540,7 @@ impl PreparedReader {
         };
         let (dense, embedding_failed) = dense?;
         self.stage(&mut telemetry, "retrieval_concurrent", start, counters);
-        let ranked_queries = if matches!(target, LexicalTarget::Page { .. }) {
+        let ranked_queries = if identifier || matches!(target, LexicalTarget::Page { .. }) {
             let (start, counters) = (Instant::now(), self.mirror.counters());
             let ranked = lexical
                 .into_iter()
@@ -1689,7 +1694,19 @@ impl PreparedReader {
             vec![]
         };
         let choice = args.members.rerank.as_ref();
-        if !defer_root
+        let mut identifier = Vec::new();
+        if args.members.query_match == Some(TermMatch::Identifier) {
+            let (start, before) = (Instant::now(), self.mirror.counters());
+            identifier = self
+                .identifier_hits(
+                    &mut ranked_queries[0],
+                    args,
+                    telemetry.lexical_tie_bound_hits != 0,
+                    &mut degraded,
+                )
+                .await?;
+            self.stage(&mut telemetry, "fusion", start, before);
+        } else if !defer_root
             && (args.has_text() || choice.is_some_and(|r| r.query.is_some()))
             && rerank::apply(self, queries, &mut ranked_queries, choice, &mut telemetry).await?
         {
@@ -1702,6 +1719,9 @@ impl PreparedReader {
                 .sum(),
         );
         let mut selected = select_hits(ranked_queries, queries, args, output, k, max_documents);
+        for (hit, checked) in selected.iter_mut().zip(identifier) {
+            hit.identifier = Some(checked);
+        }
         if defer_root {
             for hit in &mut selected {
                 hit.defer_root = true;

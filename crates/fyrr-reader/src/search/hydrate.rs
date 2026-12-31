@@ -449,7 +449,8 @@ impl PreparedReader {
         if deferred_record {
             columns.push("record_id");
         }
-        if all_text {
+        let checked = selected.first().is_some_and(|hit| hit.identifier.is_some());
+        if all_text && !checked {
             columns.push("searchable_text");
         }
         columns.extend(returned.iter().map(String::as_str));
@@ -611,7 +612,21 @@ impl PreparedReader {
         }
         // Keep only the text buffers. A uniform page already has a row map
         // for its authorized take, even if a tie changed the ranking order.
-        let (text, text_rows) = if all_text {
+        let (text, text_rows) = if checked {
+            let mut rows = BTreeMap::new();
+            let mut texts = Vec::with_capacity(selected.len());
+            for hit in &selected {
+                rows.insert(hit.candidate.row_id, texts.len());
+                texts.push(
+                    hit.identifier
+                        .as_ref()
+                        .ok_or(SearchResultInvalid)?
+                        .0
+                        .as_str(),
+                );
+            }
+            (Some(StringArray::from(texts)), rows)
+        } else if all_text {
             (Some(strings(&batch, "searchable_text")?.clone()), rows)
         } else {
             let text_ids = unique(
@@ -736,7 +751,9 @@ impl PreparedReader {
                 if fields.is_some_and(|fields| fields.highlights) {
                     highlights.push((index, row, terms.clone()));
                 }
-                if parallel_excerpts {
+                if let Some((_, excerpt)) = hit.identifier {
+                    Some(excerpt)
+                } else if parallel_excerpts {
                     excerpt_jobs.push((index, row, terms, hit.excerpt_chars));
                     None
                 } else {

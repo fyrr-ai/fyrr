@@ -122,6 +122,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - Search hits and fetched records link directly to the [Jira comment](docs/connectors/jira.md#documents) you can read (needs v0.3.0).
 - Search hits and fetched records open the exact [GitHub issue comment, pull request comment or submitted review](docs/connectors/github.md#documents), including inline comments (needs v0.3.0).
 - HTTP search can show the [matching field and spelling](docs/http-search.md#matching-field) with `fields.snippet`, including fuzzy matches and array positions (needs v0.3.0).
+- HTTP search can match [whole code identifiers](docs/http-search.md#one-code-identifier) with exact case using `query_match: "identifier"` (needs v0.3.0).
 - [Search hits](docs/mcp-tools.md) show `excerpt.head_only` when no query word matches and the record continues beyond the opening passage, so assistants know to call `fetch` (needs v0.3.0).
 - One [Slack source](docs/connectors/slack.md) can read 300 channels. `writer status --sources` shows how many still need their first read.
 - [File connectors](docs/connectors/README.md#html-files-needs-v030) read HTML as text split at headings, without tags, scripts or styles. The upgrade alone keeps the text of already indexed local files (needs v0.3.0).
