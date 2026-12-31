@@ -140,7 +140,10 @@ mise exec go@1.27.3 -- go run ../emit.go "$module" | diff - client.types
 
   These spans count UTF-8 bytes from zero and exclude the end byte.
   Look up each `base` in the same project and path to verify its USR.
-  The loader checks only this fixture. Neither fact adds a call or reference.
+  Neither fact adds a call or reference. For this fixture only, the loader
+  checks the signature of `run` and matches each literal or function pointer
+  cast to the overload in the Clang excerpt. If the argument changes from
+  `1.0` to `1`, regenerate the excerpt before updating the hashes.
   Both virtual calls and the function pointer call keep unknown targets.
   Taking the address of `Client::retry(double)` remains a reference.
 - In [Go](fixtures/matrix/client.go), the [exporter](fixtures/emit.go)

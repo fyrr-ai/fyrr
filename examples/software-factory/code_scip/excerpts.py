@@ -106,6 +106,46 @@ def _cpp_inheritance(service, child, bases, occurrences):
     )
 
 
+_CPP_RUN = "c:@F@run#&$@S@Service#"
+
+
+def _cpp_run(run, declarations, occurrences):
+    result, decl, body = run.named_children
+    require(result.text == b"void" and decl.text == b"run(Service &svc)")
+    token = decl.child_by_field_name("declarator")
+    require(token and body.type == "compound_statement")
+    _, lang, cursor = _cpp_declaration(token, _CPP_RUN, "[TU]", declarations, occurrences)
+    require(
+        lang == "lang: C"
+        and cursor == f"cursor: FunctionDecl=run:{_clang_position(token)} (Definition)"
+    )
+
+    # Check only the straight-line calls, address and indirect call in orders.cpp.
+    *calls, address, indirect = [n for n in body.named_children if n.type != "comment"]
+    require(address.text == b"auto saved = static_cast<void (*)(double)>(&Alias::retry);")
+    require(indirect.text == b"saved(1);")
+    uses = [o for o in occurrences.values() if not o.definition]
+    *invocations, value = sorted(uses, key=lambda o: o.span)
+    require(address.start_byte <= value.span[0] < address.end_byte)
+    require(value.symbol == "c:@S@Client@F@retry#d#S")
+    literals = {b"1": "I", b"1.0": "d", b"2": "I", b"2.0": "d"}
+    names = (b"Alias::retry", b"Client::retry", b"svc.retry", b"svc.retry")
+    for statement, use, name in zip(calls, invocations, names, strict=True):
+        (call,) = statement.named_children
+        require(statement.type == "expression_statement" and call.type == "call_expression")
+        callee, args = call.named_children
+        (argument,) = args.named_children
+        require(callee.text == name and argument.text in literals)
+        require(callee.start_byte <= use.span[0] < callee.end_byte)
+        code = literals[argument.text]
+        expected = (
+            f"c:@S@Service@F@retry#{code}#"
+            if name == b"svc.retry"
+            else f"c:@S@Client@F@retry#{code}#S"
+        )
+        require(use.symbol == expected)
+
+
 def _cpp_checks(root, declarations, bases, occurrences):
     # Only the three structs and inline overloads in orders.cpp are supported.
     service, child, client, alias, run = root.named_children
@@ -160,6 +200,7 @@ def _cpp_checks(root, declarations, bases, occurrences):
             occurrences[token.byte_range] = CppOverride(
                 token.byte_range, usr, True, method.byte_range, False, target.span
             )
+    _cpp_run(run, declarations, occurrences)
     require(not declarations)
     _cpp_inheritance(service, child, bases, occurrences)
 
@@ -187,7 +228,8 @@ def _clang(rows, sources, path, declarations, bases):
         )
         token = name[6:].encode()
         symbol = usr[5:]
-        if event == "[indexDeclaration]" and category != "function":
+        if event == "[indexDeclaration]" and path == "orders.cpp":
+            require((category == "function") == (symbol == _CPP_RUN))
             declarations[symbol] = lang, cursor, loc, rest
         else:
             expected = "lang: C" if category == "function" else "lang: C++"
@@ -211,6 +253,25 @@ def _clang(rows, sources, path, declarations, bases):
                 "role: ref addr": "value",
             }.get(rest[-1], "")
             require(role and rest[-1].endswith(" dyn") == (category == "c++-instance-method"))
+            if path == "orders.cpp":
+                require(
+                    category != "function" and symbol in declarations and _CPP_RUN in declarations
+                )
+                target = declarations[symbol][2].removeprefix("loc: ")
+                owner = declarations[_CPP_RUN][2].removeprefix("loc: ")
+                expr = "MemberRefExpr" if category == "c++-instance-method" else "DeclRefExpr"
+                require(cursor.startswith(f"cursor: {expr}=retry:{target} "))
+                require(
+                    rest[:-1]
+                    == [
+                        "<parent>:: kind: function",
+                        "name: run",
+                        "USR: " + _CPP_RUN,
+                        "lang: C",
+                        f"container: [run:{owner}]",
+                        "refkind: direct",
+                    ]
+                )
         yield role, start, token, symbol, category in {"function", "c++-static-method"}
 
 
