@@ -476,6 +476,7 @@ pub(super) fn schema_file<T: Contract + JsonSchema>() -> GeneratedFile {
                 json!(fyrr_core::publication::HiddenRows::MAX_RANGES);
             rows["properties"]["ranges"]["uniqueItems"] = json!(true);
             value["properties"]["hidden_rows"] = rows;
+            value["dependentRequired"] = json!({"hidden_rows": ["hidden_documents"]});
             let profile = value["$defs"]["NamespaceSettings"]["properties"]["embedding"].take();
             value["$defs"]["NamespaceSettings"]["properties"]["embedding"] =
                 json!({"anyOf": [profile.clone(), {"type": "null"}]});

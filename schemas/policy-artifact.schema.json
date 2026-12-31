@@ -762,6 +762,11 @@
     "6.0",
     "7.0"
   ],
+  "dependentRequired": {
+    "hidden_rows": [
+      "hidden_documents"
+    ]
+  },
   "allOf": [
     {
       "if": {

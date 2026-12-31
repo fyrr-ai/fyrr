@@ -168,6 +168,10 @@ fn vectorless_publications_require_explicit_null_and_their_own_major() {
             .unwrap();
     let mut policy = common::read_json("fixtures/contracts/policy-artifact/valid.json");
     assert!(!policy_validator.is_valid(&with_version(&policy, "8.0")));
+    let mut orphan = policy.clone();
+    orphan["hidden_rows"] = json!({"dataset_version": 1, "ranges": [[0, 1]]});
+    assert!(!policy_validator.is_valid(&orphan));
+    assert!(parse::<PolicyArtifact>(&orphan).is_err());
     policy["hidden_documents"] = json!([{"source_id":"s","root_id":"článek '1'"}]);
     assert!(!policy_validator.is_valid(&policy));
     assert!(parse::<PolicyArtifact>(&policy).is_err());
